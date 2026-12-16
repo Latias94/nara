@@ -121,7 +121,7 @@ impl DeviceData {
 
 #[derive(Clone, Copy)]
 pub(super) enum DrawPass {
-    Scene(wgpu::TextureFormat, MsaaSamples),
+    Scene(wgpu::TextureFormat, MsaaSamples, super::pipeline::OpaqueMrt),
     Probe,
     Wireframe(wgpu::TextureFormat, MsaaSamples),
     Depth(MsaaSamples, bool),

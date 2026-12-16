@@ -2,6 +2,42 @@ use nara_render_core::gpu::ViewStepId;
 
 pub(in crate::gpu) mod texture {
     use nara_render_core::gpu::GraphResourceKey;
+    // Scratch indices and scope aliases also belong to the renderer.
+    pub(in crate::gpu::schedule) fn reserved(resource: GraphResourceKey) -> bool {
+        resource.domain == "nara.3d"
+            && (matches!(
+                key(resource.name),
+                DEPTH
+                    | DEPTH_SNAPSHOT
+                    | NORMAL
+                    | VELOCITY
+                    | VELOCITY_SAMPLES
+                    | PREVIOUS_VELOCITY
+                    | CSM
+                    | ATLAS
+                    | GTAO_RAW
+                    | GTAO
+                    | ENVIRONMENT_BAKE
+                    | PROBE_RADIANCE
+                    | COLOR
+                    | RESOLVE_COLOR
+                    | COPY_SOURCE
+                    | COPY_DESTINATION
+                    | OPAQUE_COLOR
+                    | DECAL_EXCLUSIONS
+                    | SSR_SURFACE
+                    | SSR_F0
+                    | SSR_ENVIRONMENT
+                    | OUTLINE
+                    | TRANSMISSION_RESOLVE
+                    | SCENE_COLOR_MIPS
+                    | FEATURE_SCRATCH
+            ) || matches!(
+                resource.name,
+                "previous_depth" | "previous_normals" | crate::Render3dShared::REACTIVE_MASK_LABEL
+            ))
+    }
+
     const fn key(name: &'static str) -> GraphResourceKey {
         GraphResourceKey::new("nara.3d", name)
     }
@@ -68,9 +104,12 @@ pub(in crate::gpu) const BEFORE_TRANSPARENT: ViewStepId = ViewStepId::new("befor
 pub(in crate::gpu) const FEATURE_SCRATCH: ViewStepId = ViewStepId::new("feature_scratch");
 pub(in crate::gpu) const SHARED_PREPARE: ViewStepId = ViewStepId::new("shared_prepare");
 pub(in crate::gpu) const AUTO_EXPOSURE: ViewStepId = ViewStepId::new("auto_exposure");
+pub(in crate::gpu) const FEATURE_DEPTH_SURFACES: ViewStepId =
+    ViewStepId::new("feature_depth_surfaces");
+pub(in crate::gpu) const MOTION_SEED: ViewStepId = ViewStepId::new("motion_seed");
+pub(in crate::gpu) const MOTION_INPUTS: ViewStepId = ViewStepId::new("motion_inputs");
 pub(in crate::gpu) const MOTION_BACKGROUND: ViewStepId = ViewStepId::new("motion_background");
 pub(in crate::gpu) const MOTION: ViewStepId = ViewStepId::new("motion");
-pub(in crate::gpu) const MOTION_LOAD: ViewStepId = ViewStepId::new("motion_load");
 pub(in crate::gpu) const MOTION_RESOLVE: ViewStepId = ViewStepId::new("motion_resolve");
 pub(in crate::gpu) const REFLECTANCE: ViewStepId = ViewStepId::new("reflectance");
 pub(in crate::gpu) const SSR_RESOLVE: ViewStepId = ViewStepId::new("ssr_resolve");

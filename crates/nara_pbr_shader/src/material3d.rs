@@ -122,7 +122,9 @@ pub struct Material3dOptions {
 }
 
 impl Material3dOptions {
-    fn supports_transmission(self) -> bool {
+    /// Whether the selected base shader already includes the transmission and surface view bindings.
+    #[must_use]
+    pub fn supports_transmission(self) -> bool {
         self.uses_scene_color && self.tier == MaterialLayoutTier::FullPbr
     }
 

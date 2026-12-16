@@ -116,6 +116,10 @@ impl ImageBindings {
         }
     }
 
+    pub(super) fn prewarm_scalar_packer(&mut self, device: &wgpu::Device) {
+        self.packer.get_or_insert_with(|| ScalarPacker::new(device));
+    }
+
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.views.clear();
         self.pending.clear();

@@ -97,14 +97,15 @@ fn multimesh_lod_motion_vectors_and_shading_normals_match_depth() {
             projected(mapping, shifted[side]) - projected(mapping, positions[side]),
             view.viewport,
         );
+        let delta = projected(mapping, shifted[side]) - projected(mapping, positions[side]);
+        opaque_mrt::assert_half(pixels.velocity[index].x, delta.x);
+        opaque_mrt::assert_half(pixels.velocity[index].y, delta.y);
         let [x, y, z, valid] = normals[index];
         assert_eq!(valid, 1.0);
         let expected = [normal_lod1, normal_lod2][side];
-        assert!(
-            (Vec3::new(x, y, z) - expected).length() < 0.01,
-            "LOD {side} normal at {index}: {:?}",
-            normals[index]
-        );
+        for (actual, component) in [x, y, z].into_iter().zip(expected.to_array()) {
+            opaque_mrt::assert_half(actual, component);
+        }
         coverage[side] += 1;
     }
     assert!(

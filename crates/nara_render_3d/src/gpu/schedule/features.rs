@@ -59,6 +59,8 @@ pub(in crate::gpu) struct SharedPlan {
     outputs: Vec<(GraphResourceKey, PooledTextureDescriptor)>,
     submission_textures: Vec<GraphResourceKey>,
     reads: Vec<(ViewStepId, GraphResourceKey)>,
+    pub(in crate::gpu) mrt: crate::gpu::pipeline::OpaqueMrt,
+    pub(super) motion_inputs: bool,
     pub(in crate::gpu) metadata: crate::ViewMetadata,
     pub(in crate::gpu) order: Vec<(usize, usize)>,
     pub(in crate::gpu) stages: [StageNeeds; 4],
@@ -108,6 +110,12 @@ impl SharedPlan {
                 let mut runs_compute = declared.flags.contains(FeatureFlags::EARLY_COMPUTE);
                 for output in declared.shared_writes {
                     let producer = location(output.hook);
+                    if texture::reserved(output.key) {
+                        return Err(plan
+                            .metadata
+                            .texture_error(output.key, producer, ErrorKind::ReservedAttachment)
+                            .into());
+                    }
                     // Cascade preparation may never run when all layers are reused or inactive.
                     if !matches!(
                         output.hook,
@@ -139,6 +147,7 @@ impl SharedPlan {
                     .iter()
                     .filter(|input| hook_enabled(input.hook, declared.flags, has_csm))
                 {
+                    plan.motion_inputs |= input.hook == FeatureHook::Motion;
                     inputs.push((
                         *input,
                         location(input.hook),

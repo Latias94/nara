@@ -50,8 +50,8 @@ pub(super) fn surface_feature(
 }
 
 use attachments::{
-    depth_descriptor, needs_gtao, plan_attachment, plan_depth, plan_depth_resolve, plan_gtao,
-    plan_motion, plan_normals, plan_outline, plan_reflectance, plan_shading_normals,
+    depth_descriptor, extend_surfaces, needs_gtao, plan_attachment, plan_depth, plan_depth_resolve,
+    plan_gtao, plan_motion, plan_normals, plan_outline, plan_reflectance, plan_shading_normals,
 };
 use features::with_feature_scratch;
 pub(super) use features::{
@@ -112,7 +112,7 @@ pub(super) fn plan(
             feature.publish_view_metadata(view, &mut metadata);
         }
     }
-    let shared_plan =
+    let mut shared_plan =
         SharedPlan::with_submission_textures(feature_stages, view, has_csm, metadata, |key| {
             graph.has_submission_texture(key)
         })?;
@@ -426,7 +426,58 @@ pub(super) fn plan(
             })
         })
     };
+    let fuse = !multisampled
+        && batches.shading != crate::CameraShading3d::Wireframe
+        && !batches.all_opaque().is_empty();
+    let mrt = super::pipeline::OpaqueMrt {
+        normal: fuse && publish_normal,
+        velocity: fuse && motion,
+    };
+    shared_plan.mrt = mrt;
     let (mut opaque_inputs, mut opaque_writes) = shared_plan.bindings(OPAQUE, &shared);
+    let mut surfaces = attachments::SurfaceLayers::default();
+    if mrt.normal {
+        // Depth-only features need geometric normals. A viewport must also clear just its own pixels.
+        let normal = if feature_depth || preserves_outside {
+            let seed = plan_normals(graph, depth, preserves_outside)?;
+            opaque_inputs.push(seed);
+            graph.next_version(seed)
+        } else {
+            plan_attachment(
+                graph,
+                Render3dShared::NORMAL_LABEL,
+                texture::NORMAL,
+                gtao::normal_descriptor(extent),
+                true,
+                false,
+            )?
+            .0
+        };
+        surfaces.handles.push(normal);
+    }
+    if mrt.velocity {
+        let (seed, prior) = plan_attachment(
+            graph,
+            Render3dShared::VELOCITY_LABEL,
+            texture::VELOCITY,
+            PooledTextureDescriptor::target(extent, super::motion::FORMAT),
+            true,
+            preserves_outside,
+        )?;
+        let reads: Vec<_> = std::iter::once(depth).chain(prior).collect();
+        graph.add_pass(
+            PassId(Render3dShared::VELOCITY_LABEL),
+            MOTION_SEED,
+            &reads,
+            &[seed],
+        );
+        opaque_inputs.push(seed);
+        surfaces.handles.push(graph.next_version(seed));
+    }
+    if after_opaque {
+        surfaces.before_feature(graph, depth, None);
+    }
+    opaque_writes.extend_from_slice(&surfaces.handles);
     opaque_inputs.extend(
         [depth]
             .into_iter()
@@ -536,23 +587,18 @@ pub(super) fn plan(
         } else {
             post_opaque_copy.unwrap_or(next_depth)
         };
-        let writes = [
-            color.with_key(texture::COLOR),
-            if resolves {
-                resolve_target.with_key(texture::RESOLVE_COLOR)
-            } else {
-                next_depth
-            },
-            next_depth,
-        ];
+        let mut writes = vec![color.with_key(texture::COLOR), next_depth];
+        writes.extend(resolves.then_some(resolve_target.with_key(texture::RESOLVE_COLOR)));
         let (mut inputs, _) = shared_plan.bindings(SCENE_COLOR_OPAQUE, &shared);
         inputs.extend([raster_depth, copy, mesh_color]);
+        surfaces.finish_features(graph, raster_depth);
+        extend_surfaces(graph, &mut surfaces.handles, &mut inputs, &mut writes);
         inputs.extend(lighting_inputs.into_iter().flatten());
         graph.add_pass(
             PassId("3d.scene_color_opaque"),
             SCENE_COLOR_OPAQUE,
             &inputs,
-            &writes[..2 + usize::from(resolves)],
+            &writes,
         );
         mesh_color = color;
         raster_depth = next_depth;
@@ -621,6 +667,7 @@ pub(super) fn plan(
         } else {
             (mesh_color, raster_depth)
         };
+        surfaces.finish_features(graph, raster_depth);
         let color = graph
             .process_opaque_color(opaque_color, &[(Render3dShared::SSR_DEPTH_LABEL, depth)])?;
         if multisampled && after_ssr {
@@ -661,6 +708,7 @@ pub(super) fn plan(
     let plan_feature_layer =
         |graph: &mut ViewGraph<'_>,
          (step, name): (ViewStepId, &'static str),
+         surfaces: &mut attachments::SurfaceLayers,
          needs: StageNeeds,
          final_color: bool,
          (color, depth): (GraphTextureHandle, GraphTextureHandle)| {
@@ -669,6 +717,7 @@ pub(super) fn plan(
             let mut inputs = vec![depth, color];
             if !read_only {
                 inputs.extend(feature_scene_color.filter(|_| needs.scene_color));
+                let mut prior_depth = None;
                 if needs.opaque_depth {
                     let (resolve, copy) = if step == BEFORE_TRANSPARENT {
                         (
@@ -694,7 +743,9 @@ pub(super) fn plan(
                         &[snapshot.with_key(texture::DEPTH)],
                     );
                     inputs.push(snapshot);
+                    prior_depth = Some(snapshot);
                 }
+                surfaces.before_feature(graph, depth, prior_depth);
             }
             let color = graph.next_version(color);
             let resolved = (multisampled && final_color).then(|| graph.next_version(prior_scene));
@@ -737,8 +788,14 @@ pub(super) fn plan(
         ),
     ] {
         if needs.active {
-            (mesh_color, raster_depth, scene_color) =
-                plan_feature_layer(graph, stage, needs, final_color, (mesh_color, raster_depth));
+            (mesh_color, raster_depth, scene_color) = plan_feature_layer(
+                graph,
+                stage,
+                &mut surfaces,
+                needs,
+                final_color,
+                (mesh_color, raster_depth),
+            );
         }
     }
     if transparent {
@@ -756,8 +813,10 @@ pub(super) fn plan(
         let mut outputs = vec![color.with_key(texture::COLOR)];
         outputs.extend(resolves.then_some(scene_color.with_key(texture::RESOLVE_COLOR)));
         if transmission_depth {
+            surfaces.finish_features(graph, raster_depth);
             raster_depth = graph.next_version(raster_depth);
             outputs.push(raster_depth);
+            extend_surfaces(graph, &mut surfaces.handles, &mut inputs, &mut outputs);
         }
         let label = if batches.stock_transmission {
             // One pair of scratch textures is reused between all ordered refraction layers.
@@ -787,11 +846,13 @@ pub(super) fn plan(
         (_, raster_depth, scene_color) = plan_feature_layer(
             graph,
             (AFTER_TRANSPARENT, "3d.after_transparent"),
+            &mut surfaces,
             after,
             true,
             (mesh_color, raster_depth),
         );
     }
+    surfaces.finish_features(graph, raster_depth);
     graph.set_scene_color(scene_color);
 
     let final_depth = if resolve_final {
@@ -810,15 +871,14 @@ pub(super) fn plan(
     if keep_depth {
         graph.set_view_depth(final_depth);
     }
-    if publish_normal {
+    if publish_normal && !mrt.normal {
         let normals = plan_normals(graph, final_depth, preserves_outside)?;
         if shading_normals {
             plan_shading_normals(
                 graph,
                 raster_depth,
                 normals,
-                samples,
-                replay_reads(raster_depth, SHADING_NORMALS).collect(),
+                &replay_reads(raster_depth, SHADING_NORMALS).collect::<Vec<_>>(),
             );
             capture(
                 DrawPass::SurfaceReplay(samples, SurfaceReplay::Normals),
@@ -826,7 +886,11 @@ pub(super) fn plan(
             );
         }
     }
-    if motion {
+    if mrt.velocity && shared_plan.motion_inputs {
+        // Motion hooks may consume outputs produced after opaque rasterization.
+        let (reads, _) = shared_plan.bindings(MOTION, &shared);
+        graph.add_pass(PassId("3d.motion_inputs"), MOTION_INPUTS, &reads, &[]);
+    } else if motion && !mrt.velocity {
         // Features and scene-color opaque draws can advance the raster depth after the prepass.
         plan_motion(
             graph,
@@ -850,7 +914,7 @@ pub(super) fn plan(
     materials.capture(
         &renderer.scene,
         batches,
-        (graph.format(), samples),
+        (graph.format(), samples, mrt),
         (
             graph.has_shared_transient_consumer(Outline3d::MASK_LABEL),
             cloud,

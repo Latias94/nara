@@ -201,6 +201,7 @@ impl Gpu3dPass {
             .get(&view.id)
             .ok_or(WgpuRenderError::InvalidTarget("missing 3D view plan"))?;
         let [opaque, before, composite, after] = shared_plan.stages;
+        let mrt = shared_plan.mrt;
         let has_decals = batches.has_decal_receivers(opaque.active)
             && self
                 .effects
@@ -374,7 +375,7 @@ impl Gpu3dPass {
         let input_hook = match step {
             schedule::ATLAS => Some(FeatureHook::LocalShadow),
             schedule::CULL_MAIN => Some(FeatureHook::Cull),
-            schedule::MOTION | schedule::MOTION_LOAD => Some(FeatureHook::Motion),
+            schedule::MOTION | schedule::MOTION_INPUTS => Some(FeatureHook::Motion),
             schedule::TRANSPARENT => Some(FeatureHook::Transparent),
             _ => None,
         };
@@ -405,6 +406,9 @@ impl Gpu3dPass {
                     feature.prepare_pass_inputs(hook, &mut gpu, &mut board)?;
                 }
             }
+        }
+        if step == schedule::MOTION_INPUTS {
+            return Ok(());
         }
         if step == schedule::SHARED_PREPARE {
             let depth = pass
@@ -622,6 +626,14 @@ impl Gpu3dPass {
                 );
                 return Ok(());
             }
+            schedule::FEATURE_DEPTH_SURFACES => {
+                return gpu.normal.feature_surfaces(
+                    context,
+                    (view, jitter),
+                    pass,
+                    gpu.motion.prepared.as_ref(),
+                );
+            }
             schedule::NORMAL | schedule::NORMAL_LOAD => {
                 return gpu.normal.record(context, (view, jitter), pass, step);
             }
@@ -727,7 +739,9 @@ impl Gpu3dPass {
             after_opaque: opaque.active,
             has_decals,
             cloud_shadow,
-            surface_replay: ((self.normal_views.contains(&view.id)
+            mrt,
+            surface_replay: ((samples == MsaaSamples::X4
+                && self.normal_views.contains(&view.id)
                 && batches.shading != crate::CameraShading3d::Wireframe)
                 || settings.is_some_and(|settings| settings.ssr))
                 && !batches.all_opaque().is_empty(),
@@ -758,7 +772,6 @@ impl Gpu3dPass {
                     | schedule::DEPTH_RECOVER
                     | schedule::OPAQUE
                     | schedule::MOTION
-                    | schedule::MOTION_LOAD
                     | schedule::REFLECTANCE
                     | schedule::SHADING_NORMALS
             ))
@@ -777,13 +790,13 @@ impl Gpu3dPass {
             schedule::SHADING_NORMALS => {
                 gpu.record_surface_replay(context, record, pass, SurfaceReplay::Normals)
             }
-            schedule::MOTION | schedule::MOTION_LOAD => gpu.record_motion(
+            schedule::MOTION_SEED | schedule::MOTION => gpu.record_motion(
                 context,
                 record,
                 pass,
                 motion_inputs(),
                 &mut self.motion,
-                step == schedule::MOTION_LOAD,
+                step == schedule::MOTION_SEED,
             ),
             schedule::CSM | schedule::ATLAS => unreachable!("shadow steps handled above"),
             schedule::DEPTH | schedule::DEPTH_LOAD => gpu.record_depth(

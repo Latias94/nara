@@ -38,6 +38,8 @@ mod material_parameters;
 mod multi_skin;
 #[path = "multimesh_lod.rs"]
 mod multimesh_lod;
+#[path = "opaque_mrt.rs"]
+mod opaque_mrt;
 
 const EXTENT: Extent2d = Extent2d {
     width: 128,
@@ -217,6 +219,10 @@ impl Fixture {
     }
 
     fn with_config(config: OffscreenRunnerConfig) -> Self {
+        Self::with_probe(config, PostProcessStage::AfterToneMapping)
+    }
+
+    fn with_probe(config: OffscreenRunnerConfig, stage: PostProcessStage) -> Self {
         let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
         let adapter = gpu.adapter().get_info();
         assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
@@ -252,7 +258,7 @@ impl Fixture {
             .non_send_mut::<RenderPassRegistry>()
             .register_post_process(
                 PassId("test.motion_readback"),
-                PostProcessStage::AfterToneMapping,
+                stage,
                 Probe {
                     buffer: buffer.clone(),
                     row,
@@ -750,20 +756,21 @@ fn multi_mesh_tracks_separate_poses_and_resets_on_count_change_or_teleport() {
 }
 
 #[derive(Default)]
-struct DepthSurface(Option<wgpu::RenderPipeline>);
+struct DepthSurface {
+    color: Option<wgpu::RenderPipeline>,
+    prepass: Option<wgpu::RenderPipeline>,
+    detail: bool,
+}
 
-impl RenderFeature3d for DepthSurface {
-    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
-        nara_render_3d::FeatureDescriptor::new(nara_render_3d::RenderFeature3dStage::AfterOpaque)
-    }
-
-    fn prepare(
-        &mut self,
+impl DepthSurface {
+    fn prepare_pipeline(
+        slot: &mut Option<wgpu::RenderPipeline>,
+        depth_only: bool,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        self.0.get_or_insert_with(|| {
+        slot.get_or_insert_with(|| {
             let device = gpu.device();
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("motion test depth surface"),
@@ -801,7 +808,7 @@ impl RenderFeature3d for DepthSurface {
                     count: view.sample_count,
                     ..Default::default()
                 },
-                fragment: Some(wgpu::FragmentState {
+                fragment: (!depth_only).then_some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
@@ -813,13 +820,58 @@ impl RenderFeature3d for DepthSurface {
         });
         Ok(())
     }
+}
+
+impl RenderFeature3d for DepthSurface {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        let mut descriptor = nara_render_3d::FeatureDescriptor::new(
+            nara_render_3d::RenderFeature3dStage::AfterOpaque,
+        );
+        if self.detail {
+            descriptor.flags |= nara_render_3d::FeatureFlags::DEPTH_PREPASS;
+        }
+        descriptor
+    }
+
+    fn prepare_depth_prepass(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Self::prepare_pipeline(&mut self.prepass, true, gpu, board)
+    }
+
+    fn depth_prepass(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        _: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        // The coarse patch leaves the middle of the moving mesh visible.
+        pass.set_pipeline(self.prepass.as_ref().unwrap());
+        pass.set_scissor_rect(40, 32, 8, 32);
+        pass.draw(0..6, 0..1);
+        Ok(())
+    }
+
+    fn prepare(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Self::prepare_pipeline(&mut self.color, false, gpu, board)
+    }
 
     fn draw(
         &mut self,
         pass: &mut wgpu::RenderPass<'_>,
         _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        pass.set_pipeline(self.0.as_ref().unwrap());
+        pass.set_pipeline(self.color.as_ref().unwrap());
+        if self.detail {
+            pass.set_scissor_rect(40, 32, 8, 32);
+            pass.draw(0..6, 0..1);
+            pass.set_scissor_rect(64, 32, 1, 32);
+        }
         pass.draw(0..6, 0..1);
         Ok(())
     }
@@ -831,6 +883,12 @@ fn camera_translation_reprojects_depth_written_by_a_render_feature() {
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut fixture = Fixture::new();
         let camera = fixture.camera(samples, PERSPECTIVE, Transform3d::default());
+        // A moving mesh behind the depth-only patch must not leak its MRT velocity.
+        let mesh = spawn_mesh(
+            fixture.world(),
+            geometry::quad(Vec2::splat(2.5)).unwrap(),
+            Vec3::NEG_Z * 4.0,
+        );
         fixture
             .world()
             .non_send_mut::<RenderPassRegistry>()
@@ -842,6 +900,7 @@ fn camera_translation_reprojects_depth_written_by_a_render_feature() {
         let previous = harness.observe(camera).view.mapping_3d().unwrap();
         harness.change(|world| {
             world.get_mut::<Transform3d>(camera).unwrap().translation.x = 0.25;
+            world.get_mut::<Transform3d>(mesh).unwrap().translation.x = -0.5;
         });
         harness.frame();
         let current = harness.observe(camera).view;
@@ -912,6 +971,10 @@ fn camera_translation_rotation_and_sky_match_unjittered_reprojection() {
                 |clip: ViewMapping3d| uv(clip.world_to_clip_matrix() * ray.direction().extend(0.0));
             let expected = to_uv(mapping) - to_uv(previous);
             assert!(expected.length() > 0.03);
+            if samples == MsaaSamples::Off {
+                opaque_mrt::assert_half(velocity.x, expected.x);
+                opaque_mrt::assert_half(velocity.y, expected.y);
+            }
             assert_velocity(velocity, expected, current.view.viewport);
         }
         readback.capture("camera-reprojection", samples);

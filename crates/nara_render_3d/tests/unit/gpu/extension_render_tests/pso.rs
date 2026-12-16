@@ -196,7 +196,7 @@ fn invalid_stock_and_fallback_prewarm_variants_stay_out_of_the_shared_cache() {
         let report = pass
             .prewarm_pso_manifest(&gpu, &manifest, &target, |_| None)
             .unwrap();
-        let mesh_variants = 16 * (1 + usize::from(pass.driven.supports_indirect()));
+        let mesh_variants = 64 * (1 + usize::from(pass.driven.supports_indirect()));
         assert_eq!(
             (report.failed, report.skipped),
             (mesh_variants * 2, mesh_variants),
@@ -229,7 +229,7 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
     let first = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
-    let per_group = 16 * (1 + usize::from(pass.driven.supports_indirect()));
+    let per_group = 64 * (1 + usize::from(pass.driven.supports_indirect()));
     assert_eq!(
         (first.compiled, first.skipped, first.failed),
         (per_group, per_group, 0)
@@ -287,8 +287,9 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
     let first = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
-    let per_sample = 16 * (1 + usize::from(pass.driven.supports_indirect()));
-    assert_eq!((first.compiled, first.skipped), (per_sample, per_sample));
+    let msaa = 16 * (1 + usize::from(pass.driven.supports_indirect()));
+    let single = 4 * msaa;
+    assert_eq!((first.compiled, first.skipped), (single, single));
     target.sample_counts.push(MsaaSamples::X4);
     let expanded = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
@@ -300,7 +301,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
             expanded.skipped,
             expanded.failed
         ),
-        (per_sample * 2, per_sample, per_sample, 0),
+        (msaa * 2, single, single, 0),
         "{expanded:?}"
     );
     ready.set(true);
@@ -319,7 +320,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
             complete.skipped,
             complete.failed
         ),
-        (0, per_sample * 4, 0, 0),
+        (0, (msaa + single) * 2, 0, 0),
         "{complete:?}"
     );
 }
@@ -609,7 +610,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         .unwrap();
     assert_eq!(
         first.compiled,
-        140 + 52 * usize::from(pass.driven.supports_indirect())
+        236 + 100 * usize::from(pass.driven.supports_indirect())
     );
     assert_eq!((first.cache_hits, first.skipped, first.failed), (0, 0, 0));
     let second = pass
@@ -634,7 +635,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
             unavailable.skipped,
             unavailable.failed
         ),
-        (0, first.compiled - 16, 16, 0)
+        (0, first.compiled - 40, 40, 0)
     );
 
     let before_draw = pass.gpu.as_ref().unwrap().pipelines.creations.get();
@@ -771,7 +772,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
             .unwrap();
         assert_eq!(
             report.compiled,
-            108 + 52 * usize::from(pass.driven.supports_indirect())
+            156 + 100 * usize::from(pass.driven.supports_indirect())
         );
         assert_eq!((report.skipped, report.failed), (0, 0));
         Renderer::new(gpu.clone()).check_errors().unwrap();
@@ -801,7 +802,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
         .unwrap();
     assert_eq!(
         report.compiled,
-        108 + 52 * usize::from(pass.driven.supports_indirect())
+        156 + 100 * usize::from(pass.driven.supports_indirect())
     );
     assert!(pass.pipeline_cache.is_none());
     assert_eq!(pass.gpu.as_ref().unwrap().epoch, next.epoch());
@@ -967,8 +968,8 @@ fn pso_shares_one_validation_and_custom_bind_group_for_instanced_materials() {
         let device = pass.gpu.as_ref().unwrap();
         assert_eq!(
             device.pipelines.creations.get(),
-            2,
-            "one custom color and one tier depth pipeline"
+            5,
+            "four custom output combinations and one shared tier depth pipeline"
         );
         assert_eq!(device.custom_bindings.creations, 1, "frame {frame}");
         renderer.check_errors().unwrap();
@@ -1071,6 +1072,10 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
     })));
     for (frame, gain, complete) in [(1, 0.25, false), (2, 0.5, false), (3, 0.75, true)] {
         ready.set(complete);
+        // Switch output demand while validation is pending and again on promotion.
+        world.entity_mut(camera).insert(crate::MotionVectors3d {
+            enabled: frame == 2,
+        });
         candidate.set_parameters(&Parameters { gain }).unwrap();
         for entity in entities {
             world.entity_mut(entity).insert(candidate.clone());
@@ -1078,7 +1083,7 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
         let expected = if complete { Vec3::Y * gain } else { Vec3::X };
         assert_eq!(
             render(&mut renderer, &world, frame, expected),
-            initial_count + 1
+            initial_count + 4
         );
     }
 }

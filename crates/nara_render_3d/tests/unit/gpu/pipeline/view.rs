@@ -63,6 +63,11 @@ fn webgpu_core_stock_and_custom_pipeline_layouts() {
     };
     use nara_pbr_shader::Material3dBindingKind as Kind;
 
+    nara_pbr_shader::binding_budget::assert_webgpu_core(
+        "feature_surfaces",
+        crate::shader::builtin::FEATURE_SURFACES,
+        false,
+    );
     check("PBR sky", &[&sky_entries()]);
     check("Atmospheric sky", &[&atmosphere_entries()]);
     let geometry = geometry_entries();
@@ -74,11 +79,17 @@ fn webgpu_core_stock_and_custom_pipeline_layouts() {
         let stock = stock_material_entries(tier);
         for pass in [
             color,
+            if color == PbrViewPass::Lit {
+                PbrViewPass::LitMotion
+            } else {
+                PbrViewPass::UnlitMotion
+            },
             PbrViewPass::Depth,
             PbrViewPass::Motion,
             PbrViewPass::Shadow,
         ] {
-            let cloud = tier == MaterialLayoutTier::FullPbr && pass == PbrViewPass::Lit;
+            let cloud = tier == MaterialLayoutTier::FullPbr
+                && matches!(pass, PbrViewPass::Lit | PbrViewPass::LitMotion);
             let label = format!("{tier:?}/{pass:?}");
             check(
                 &label,
@@ -104,11 +115,18 @@ fn webgpu_core_stock_and_custom_pipeline_layouts() {
                     Kind::Sampler,
                     samplers - usize::from(scene_color),
                 ));
-                let custom = kinds
+                let mut custom = kinds
                     .enumerate()
                     .map(|(i, ty)| custom_entry(i as u32, ty))
                     .collect::<Vec<_>>();
-                let view = PbrViewLayoutKey::new(pass, cloud, true).entries();
+                let key = PbrViewLayoutKey::new(pass, cloud, true);
+                if key.mrt_velocity() {
+                    custom.push(wgpu::BindGroupLayoutEntry {
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ..custom_entry(custom.len() as u32, Kind::Uniform { min_size: 16 })
+                    });
+                }
+                let view = key.entries();
                 check(
                     &format!("Custom {label}, scene color={scene_color}"),
                     &[&view, &geometry, &stock, &custom],
@@ -116,14 +134,16 @@ fn webgpu_core_stock_and_custom_pipeline_layouts() {
             }
         }
     }
-    let view = PbrViewLayoutKey::new(PbrViewPass::Transmission, true, false).entries();
-    check(
-        "Stock transmission",
-        &[
-            &view,
-            &geometry,
-            &stock_material_entries(MaterialLayoutTier::FullPbr),
-            &TRANSMISSION_ENTRIES,
-        ],
-    );
+    for pass in [PbrViewPass::Transmission, PbrViewPass::TransmissionMotion] {
+        let view = PbrViewLayoutKey::new(pass, true, false).entries();
+        check(
+            "Stock transmission",
+            &[
+                &view,
+                &geometry,
+                &stock_material_entries(MaterialLayoutTier::FullPbr),
+                &TRANSMISSION_ENTRIES,
+            ],
+        );
+    }
 }

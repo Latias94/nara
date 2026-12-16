@@ -96,15 +96,19 @@ fn surface_tangent(
 ) -> vec3f {
     let before = depth_at(pixel - axis);
     let after = depth_at(pixel + axis);
-    if before > 0.0 {
-        if after == 0.0 ||
-            depth_slope_error(depth, before, depth_at(pixel - 2 * axis)) <
-                depth_slope_error(depth, after, depth_at(pixel + 2 * axis)) {
-            return center - position_at(pixel - axis, before);
-        }
-    }
-    if after > 0.0 {
-        return position_at(pixel + axis, after) - center;
+    if before == 0.0 && after == 0.0 { return fallback; }
+    let left = before > 0.0 && (after == 0.0 ||
+        depth_slope_error(depth, before, depth_at(pixel - 2 * axis)) <
+        depth_slope_error(depth, after, depth_at(pixel + 2 * axis)));
+    let sign = select(1, -1, left);
+    let tangent = (position_at(pixel + sign * axis, select(after, before, left)) - center) * f32(sign);
+    // Reject jumps longer than eight pixel footprints in world space. This works for
+    // both projections, including a lone sample at the viewport boundary.
+    if dot(tangent, tangent) <= 64.0 * dot(fallback, fallback) { return tangent; }
+    let other = select(before, after, left);
+    if other > 0.0 {
+        let alternate = (center - position_at(pixel - sign * axis, other)) * f32(sign);
+        if dot(alternate, alternate) <= 64.0 * dot(fallback, fallback) { return alternate; }
     }
     return fallback;
 }

@@ -52,15 +52,10 @@ impl MaterialRequests {
         &mut self,
         scene: &Scene,
         view: &ViewBatches,
-        (format, samples): (wgpu::TextureFormat, crate::MsaaSamples),
+        (format, samples, mrt): (wgpu::TextureFormat, crate::MsaaSamples, super::OpaqueMrt),
         (outlines, cloud): (bool, bool),
     ) {
         let wireframe = view.shading == CameraShading3d::Wireframe;
-        let color = if wireframe {
-            DrawPass::Wireframe(format, samples)
-        } else {
-            DrawPass::Scene(format, samples)
-        };
         for sample in &view.materials {
             let index = sample.index;
             self.add(
@@ -73,7 +68,13 @@ impl MaterialRequests {
             self.add(
                 scene,
                 index,
-                color,
+                if wireframe {
+                    DrawPass::Wireframe(format, samples)
+                } else if sample.layer == DrawLayer::Transparent {
+                    DrawPass::Scene(format, samples, super::OpaqueMrt::COLOR)
+                } else {
+                    DrawPass::Scene(format, samples, mrt)
+                },
                 (wireframe, cloud),
                 sample.mesh.indirect,
             );

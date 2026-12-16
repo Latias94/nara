@@ -511,7 +511,11 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
             requests.capture(
                 &scene,
                 view,
-                (wgpu::TextureFormat::Rgba16Float, samples),
+                (
+                    wgpu::TextureFormat::Rgba16Float,
+                    samples,
+                    crate::gpu::pipeline::OpaqueMrt::COLOR,
+                ),
                 (false, false),
             );
             assert_eq!(requests.insertions, 5);
@@ -706,7 +710,11 @@ fn indirect_outline_requests_only_sample_visible_host_variants() {
     requests.capture(
         &scene,
         view,
-        (wgpu::TextureFormat::Rgba16Float, crate::MsaaSamples::Off),
+        (
+            wgpu::TextureFormat::Rgba16Float,
+            crate::MsaaSamples::Off,
+            crate::gpu::pipeline::OpaqueMrt::COLOR,
+        ),
         (true, false),
     );
     assert_eq!(requests.insertions, 5);

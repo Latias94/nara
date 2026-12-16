@@ -230,3 +230,55 @@ fn pbr_buffer_structs_match_host_sizes() {
         assert_eq!(span as usize, bytes, "{name}");
     }
 }
+
+#[test]
+fn opaque_mrt_shader_variants_link_with_scene_color_wind_and_history_parameters() {
+    let hook = r"
+        struct MaterialParameters { scale: vec4f }
+        @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+        @group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
+        fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            let wind = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0).r;
+            let offset = material_storage[0].xyz * wind * material_parameters.scale.x;
+            return VertexDisplacement(offset, input.world_normal, input.world_tangent);
+        }
+    ";
+    let normal = include_str!(concat!(env!("OUT_DIR"), "/mrt_normal.wgsl"));
+    let both = include_str!(concat!(env!("OUT_DIR"), "/mrt_both.wgsl"));
+    let glass_normal = include_str!(concat!(env!("OUT_DIR"), "/mrt_glass_normal.wgsl"));
+    let glass_both = include_str!(concat!(env!("OUT_DIR"), "/mrt_glass_both.wgsl"));
+    let velocity = include_str!(concat!(env!("OUT_DIR"), "/mrt_velocity.wgsl"));
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        let options = crate::Material3dOptions {
+            tier,
+            uses_scene_color: true,
+            vertex_bounds_padding: 1.0,
+        };
+        let shader = nara_pbr_shader::compile_material_3d(hook, None, options).unwrap();
+        let base = shader.gpu_source(true);
+        let (n, nv) = if options.supports_transmission() {
+            (glass_normal, glass_both)
+        } else {
+            (normal, both)
+        };
+        for (extension, history) in [(n, false), (velocity, true), (nv, true)] {
+            let (prefix, mut source) = replay::append_source(&base, "nara_motion_", extension);
+            if history {
+                source = shader.motion_parameter_source(&source, &prefix).unwrap();
+            }
+            let counts =
+                nara_pbr_shader::binding_budget::assert_webgpu_core("opaque_mrt", &source, true);
+            assert_eq!(
+                counts
+                    .iter()
+                    .filter(|(name, _)| name.contains("mrt_fs_"))
+                    .count(),
+                4
+            );
+        }
+    }
+}

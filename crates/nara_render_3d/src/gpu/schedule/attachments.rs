@@ -23,6 +23,68 @@ pub(super) fn plan_gtao(
     filtered
 }
 
+// A feature without a prepass can cover mesh pixels. Compare its
+// depth against the preceding mesh layer, reusing the feature's own snapshot when possible.
+#[derive(Default)]
+pub(super) struct SurfaceLayers {
+    pub handles: Vec<GraphTextureHandle>,
+    snapshot: Option<GraphTextureHandle>,
+}
+
+impl SurfaceLayers {
+    pub fn before_feature(
+        &mut self,
+        graph: &mut ViewGraph<'_>,
+        depth: GraphTextureHandle,
+        snapshot: Option<GraphTextureHandle>,
+    ) {
+        if self.handles.is_empty() || self.snapshot.is_some() {
+            return;
+        }
+        self.snapshot = Some(snapshot.unwrap_or_else(|| {
+            let copy = graph.transient(
+                texture::DEPTH_SNAPSHOT,
+                depth_descriptor(graph.extent(), MsaaSamples::Off, true),
+            );
+            graph.add_pass(
+                PassId("3d.feature_surface_depth"),
+                DEPTH_COPY,
+                &[depth],
+                &[copy.with_key(texture::DEPTH)],
+            );
+            copy
+        }));
+    }
+
+    pub fn finish_features(&mut self, graph: &mut ViewGraph<'_>, depth: GraphTextureHandle) {
+        if let Some(snapshot) = self.snapshot.take() {
+            let mut reads = vec![depth, snapshot];
+            let mut writes = Vec::new();
+            extend_surfaces(graph, &mut self.handles, &mut reads, &mut writes);
+            graph.add_pass(
+                PassId("3d.feature_depth_surfaces"),
+                FEATURE_DEPTH_SURFACES,
+                &reads,
+                &writes,
+            );
+        }
+    }
+}
+
+// Each subsequent depth-writing layer loads the preceding version of the same attachments.
+pub(super) fn extend_surfaces(
+    graph: &mut ViewGraph<'_>,
+    surfaces: &mut [GraphTextureHandle],
+    reads: &mut Vec<GraphTextureHandle>,
+    writes: &mut Vec<GraphTextureHandle>,
+) {
+    for handle in surfaces {
+        reads.push(*handle);
+        *handle = graph.next_version(*handle);
+        writes.push(*handle);
+    }
+}
+
 pub(super) fn plan_motion(
     graph: &mut ViewGraph<'_>,
     depth: Option<(GraphTextureHandle, MsaaSamples)>,
@@ -81,7 +143,7 @@ pub(super) fn plan_motion(
         reads.extend(prior);
         graph.add_pass(
             PassId(Render3dShared::VELOCITY_LABEL),
-            if prior.is_some() { MOTION_LOAD } else { MOTION },
+            MOTION,
             &reads,
             &[velocity],
         );
@@ -182,39 +244,28 @@ pub(super) fn plan_shading_normals(
     graph: &mut ViewGraph<'_>,
     depth: GraphTextureHandle,
     normals: GraphTextureHandle,
-    samples: MsaaSamples,
-    mut reads: Vec<GraphTextureHandle>,
+    reads: &[GraphTextureHandle],
 ) {
     let shaded = graph.next_version(normals);
-    if samples == MsaaSamples::X4 {
-        let mut descriptor = multisampled_color_descriptor(graph.extent(), reflectance::FORMAT, 4);
-        descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
-        let multisampled = graph.transient(texture::NORMAL, descriptor);
-        graph.add_pass(
-            PassId("3d.shading_normals"),
-            SHADING_NORMALS,
-            &reads,
-            &[multisampled],
-        );
-        graph.add_pass(
-            PassId("3d.shading_normals_resolve"),
-            SHADING_NORMALS_RESOLVE,
-            &[
-                depth,
-                multisampled,
-                normals.with_key(GraphResourceKey::new("nara.3d", "previous_normals")),
-            ],
-            &[shaded],
-        );
-    } else {
-        reads.push(normals);
-        graph.add_pass(
-            PassId("3d.shading_normals"),
-            SHADING_NORMALS,
-            &reads,
-            &[shaded],
-        );
-    }
+    let mut descriptor = multisampled_color_descriptor(graph.extent(), reflectance::FORMAT, 4);
+    descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+    let multisampled = graph.transient(texture::NORMAL, descriptor);
+    graph.add_pass(
+        PassId("3d.shading_normals"),
+        SHADING_NORMALS,
+        reads,
+        &[multisampled],
+    );
+    graph.add_pass(
+        PassId("3d.shading_normals_resolve"),
+        SHADING_NORMALS_RESOLVE,
+        &[
+            depth,
+            multisampled,
+            normals.with_key(GraphResourceKey::new("nara.3d", "previous_normals")),
+        ],
+        &[shaded],
+    );
 }
 
 pub(super) fn plan_reflectance(

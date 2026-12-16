@@ -43,6 +43,6 @@ fn expands_auxiliary_variants_for_direct_and_indirect_draws() {
         aux[kind] += usize::from(key.has_aux);
         indirect += usize::from(key.indirect);
     }
-    assert_eq!(aux, [16, 12, 4, 8, 2]);
-    assert_eq!(indirect, 28);
+    assert_eq!(aux, [64, 12, 4, 8, 2]);
+    assert_eq!(indirect, 76);
 }

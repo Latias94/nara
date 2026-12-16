@@ -459,6 +459,7 @@ impl Pipelines {
                 .copied()
                 .filter(|pass| pass.uses_hooks(shader))
                 .map(|pass| pass.for_tier(shader.options().tier))
+                .flat_map(PassPipeline::mrt_variants)
                 .collect(),
             active,
             (frame, false),
@@ -731,7 +732,7 @@ impl Pipelines {
     }
     fn publish_group(&mut self, group: &PipelineGroup, frame: u64) {
         for (&pass, prepared) in &group.passes {
-            if !matches!(pass, PassPipeline::Motion(..))
+            if !pass.uses_motion()
                 && let Some(layout) = &prepared.1
                 && let Some(custom) = &group.material.custom
                 && self.custom_layouts.len() < 1024
@@ -756,7 +757,7 @@ impl Pipelines {
 type CustomView = (PassPipeline, PbrViewLayoutKey, wgpu::BindGroupLayout);
 
 fn previous_parameters(pass: PassPipeline, shader: &CompiledMaterial3d) -> Option<u32> {
-    if matches!(pass, PassPipeline::Motion(..)) {
+    if pass.uses_motion() {
         shader.previous_parameters_binding()
     } else {
         None
@@ -783,15 +784,13 @@ impl PipelineCompiler {
                             label: Some("nara_custom_material_3d"),
                             source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
                         });
-                    (source, module, ReplayShaders::default())
+                    (source, module, ReplayShaders::for_material(shader))
                 });
-            let (replay, layout) = if let PassPipeline::Motion(_, samples, _) = pass
-                && let Some(binding) = previous_parameters(pass, shader)
-            {
+            let (replay, layout) = if let Some(binding) = previous_parameters(pass, shader) {
                 if motion_layout.is_none() {
                     motion_layout = Some(self.create_motion_layout(shader, binding)?);
                 }
-                let replay = replays.parameter_motion(&self.device, shader, source, samples)?;
+                let replay = replays.parameter_motion(&self.device, shader, source, pass)?;
                 (Some(replay), motion_layout.as_ref())
             } else {
                 let replay =

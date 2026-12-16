@@ -48,6 +48,7 @@ fn dynamic_material_parameters_reuse_gpu_slots_and_replay_submitted_vertex_displ
         ..Default::default()
     });
     fixture.observations.borrow_mut().capture_color = true;
+    fixture.observations.borrow_mut().capture_normals = true;
     let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
     fixture
         .world()
@@ -147,6 +148,12 @@ fn dynamic_material_parameters_reuse_gpu_slots_and_replay_submitted_vertex_displ
             let expected = current_uv - previous_uv;
             assert!(expected.x.abs() > 0.05);
             assert_velocity(velocity, expected, view.viewport);
+            opaque_mrt::assert_half(velocity.x, expected.x);
+            opaque_mrt::assert_half(velocity.y, expected.y);
+            assert_eq!(
+                pixels.normal.as_ref().unwrap()[(row * EXTENT.width + column) as usize],
+                [0.0, 0.0, 1.0, 1.0]
+            );
             let color = pixels.color.as_ref().unwrap()[(row * EXTENT.width + column) as usize];
             assert!((color[0] - red).abs() < 0.01, "frame {index}: {color:?}");
 

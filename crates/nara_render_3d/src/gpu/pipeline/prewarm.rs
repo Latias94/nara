@@ -184,12 +184,10 @@ fn expand(
             let layer = DrawLayer::new(mesh.alpha, entry.uses_scene_color, false);
             let mut add = |pass, key: MeshPipeline, occluded| {
                 for has_aux in [false, true] {
-                    variants.insert(PassPipeline::new(
-                        pass,
-                        MeshPipeline { has_aux, ..key },
-                        occluded,
-                        layer,
-                    ));
+                    variants.extend(
+                        PassPipeline::new(pass, MeshPipeline { has_aux, ..key }, occluded, layer)
+                            .mrt_variants(),
+                    );
                 }
             };
             if entry.passes.contains(PsoPassMask::SHADOW) {
@@ -214,7 +212,11 @@ fn expand(
                 }
                 for &format in &target.color_formats {
                     if entry.passes.contains(PsoPassMask::MESH) {
-                        add(DrawPass::Scene(format, samples), mesh, false);
+                        add(
+                            DrawPass::Scene(format, samples, super::OpaqueMrt::COLOR),
+                            mesh,
+                            false,
+                        );
                     }
                     if wireframe {
                         add(DrawPass::Wireframe(format, samples), mesh, false);

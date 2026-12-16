@@ -81,7 +81,7 @@ pub(super) fn binding_key(entry: &wgpu::BindGroupEntry<'_>) -> (u32, CachedBindi
 pub(super) type PbrViewGroupKey = (
     PbrViewLayoutKey,
     Vec<(u32, CachedBindingKey)>,
-    [Option<GpuAllocationId>; 9],
+    [Option<GpuAllocationId>; 10],
 );
 
 #[derive(Default)]
@@ -492,16 +492,19 @@ impl FrameData {
         id: RenderViewId,
         key: PbrViewLayoutKey,
         fog: (&wgpu::TextureView, Option<GpuAllocationId>),
-        lighting: Option<&PbrLightingBindings>,
+        (lighting, motion): (
+            Option<&PbrLightingBindings>,
+            Option<&super::motion::MotionGeometry>,
+        ),
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let view = self.view_bindings(id)?;
         let mut entries = vec![view.main.entry(0, &self.buffer)];
-        let mut residency = [None; 9];
+        let mut residency = [None; 10];
         let mut cloud_fallback = None;
         if key.lit() {
             let light =
                 lighting.ok_or(WgpuRenderError::InvalidTarget("missing 3D view lighting"))?;
-            residency[3..].copy_from_slice(&light.residency);
+            residency[3..9].copy_from_slice(&light.residency);
             entries.extend([
                 view.lighting.data.entry(1, &self.buffer),
                 texture_binding(4, &light.shadows[0]),
@@ -514,7 +517,7 @@ impl FrameData {
                 texture_binding(25, &light.contact_shadows),
             ]);
             entries.extend(light.ibl.entries());
-            if key.pass != PbrViewPass::Transmission {
+            if key.screen_ao() {
                 entries.push(texture_binding(14, &light.screen_indirect_ao));
             }
             if key.cloud_shadow {
@@ -526,7 +529,14 @@ impl FrameData {
                 entries.push(texture_binding(CLOUD_SHADOW_BINDING, cloud));
             }
         }
-        if key.lit() || key.pass == PbrViewPass::Unlit {
+        if key.mrt_velocity() {
+            let geometry = motion.ok_or(WgpuRenderError::InvalidTarget(
+                "missing opaque motion history",
+            ))?;
+            entries.extend(geometry.entries());
+            residency[9] = Some(geometry.residency());
+        }
+        if key.shading() {
             residency[2] = fog.1;
             entries.extend([
                 froxel_lut_entry(21, fog.0),
@@ -552,7 +562,7 @@ impl FrameData {
                 wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE),
             ));
         }
-        Ok(self.bind_view(device, pipelines, key, entries, [None; 9]))
+        Ok(self.bind_view(device, pipelines, key, entries, [None; 10]))
     }
 
     fn bind_view<'a>(
@@ -561,7 +571,7 @@ impl FrameData {
         pipelines: &Pipelines,
         key: PbrViewLayoutKey,
         mut entries: Vec<wgpu::BindGroupEntry<'a>>,
-        mut residency: [Option<GpuAllocationId>; 9],
+        mut residency: [Option<GpuAllocationId>; 10],
     ) -> wgpu::BindGroup {
         residency[0] = Some(self.buffer_residency);
         if key.wind_field {

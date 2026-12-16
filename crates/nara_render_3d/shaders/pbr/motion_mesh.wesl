@@ -111,12 +111,16 @@ fn nara_motion_vs_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) draw_i
 
 fn nara_motion_vertex(base: Vertex, vertex_index: u32, draw_slot: u32, instance: u32, aux: AuxVertex, has_aux: bool) -> nara_motion_varyings {
     let current = mesh_varyings(base, vertex_index, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, aux, has_aux);
-    let previous = nara_motion_draws[instance - nara_motion_view.first_instance_and_reset.x];
+    var previous_clip = vec4f(0.0);
+    if nara_motion_view.first_instance_and_reset.y == 0u {
+        let previous = nara_motion_draws[instance - nara_motion_view.first_instance_and_reset.x];
+        previous_clip = nara_motion_previous(base, vertex_index, current, previous, aux, has_aux);
+    }
     return nara_motion_varyings(
         current.position, current.world, current.normal, current.tangent, current.uv,
         current.color, current.draw_index, current.relative,
         nara_motion_view.current_clip * vec4f(current.relative, 1.0),
-        nara_motion_previous(base, vertex_index, current, previous, aux, has_aux),
+        previous_clip,
     );
 }
 

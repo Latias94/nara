@@ -399,6 +399,13 @@ impl GpuDriven {
         }
     }
 
+    pub(super) fn prewarm_culling(&mut self, device: &wgpu::Device) {
+        if self.cull_limits().is_some() {
+            self.pipelines
+                .get_or_insert_with(|| (CullPipeline::new(device), HizPipelines::new(device)));
+        }
+    }
+
     pub(super) fn supports_indirect(&self) -> bool {
         self.limits.is_some()
     }

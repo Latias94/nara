@@ -58,6 +58,36 @@ fn assert_error(descriptors: &[FeatureDescriptor], kind: ErrorKind) -> FeatureTe
 }
 
 #[test]
+fn feature_writes_cannot_alias_internal_attachments() {
+    const WRITES: &[&[FeatureTextureWrite]] = &[
+        &[FeatureTextureWrite {
+            key: texture::NORMAL,
+            hook: FeatureHook::Prepare,
+        }],
+        &[FeatureTextureWrite {
+            key: texture::VELOCITY,
+            hook: FeatureHook::Compute,
+        }],
+        &[FeatureTextureWrite {
+            key: texture::DEPTH,
+            hook: FeatureHook::Prepare,
+        }],
+        &[FeatureTextureWrite {
+            key: texture::FEATURE_SCRATCH.indexed(3),
+            hook: FeatureHook::Prepare,
+        }],
+    ];
+    for &shared_writes in WRITES {
+        let feature = FeatureDescriptor {
+            shared_writes,
+            ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+        };
+        let error = assert_error(&[feature], ErrorKind::ReservedAttachment);
+        assert_eq!(error.key, shared_writes[0].key);
+    }
+}
+
+#[test]
 fn read_only_features_cannot_read_a_later_color_stage_or_hook() {
     let consumer = FeatureDescriptor {
         shared_reads: &[FeatureTextureRead {

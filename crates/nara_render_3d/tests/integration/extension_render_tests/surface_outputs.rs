@@ -202,6 +202,14 @@ fn feature_surface_outputs_are_analytical_and_reactive_mask_is_on_demand() {
             ))
             .id();
         let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+        // The central feature occludes part of the mesh, leaving the outer probe on stock MRT.
+        spawn_quad(
+            &mut world,
+            Vec2::splat(0.94),
+            Vec3::NEG_Z * 4.0,
+            StandardMaterial::default(),
+        );
+        propagate_scene(&mut world);
         let mut pass = Gpu3dPass::default();
         pass.register_feature(Feature::default());
         let mut renderer = renderer(&gpu, pass);
@@ -259,7 +267,13 @@ fn feature_surface_outputs_are_analytical_and_reactive_mask_is_on_demand() {
         }
         half(16, 0x3000);
         half(18, 0xb400);
-        assert_eq!(&bytes[8..16], &[0; 8]);
+        for (channel, bits) in [0, 0, 0x3c00, 0x3c00].into_iter().enumerate() {
+            assert_eq!(
+                u16::from_le_bytes(bytes[8 + channel * 2..10 + channel * 2].try_into().unwrap())
+                    & 0x7fff,
+                bits
+            );
+        }
         for channel in bytes[24..28].as_chunks::<2>().0 {
             assert_eq!(u16::from_le_bytes(*channel) & 0x7fff, 0);
         }
@@ -553,4 +567,217 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         }
         renderer.check_errors().unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn opaque_mrt_demand_adds_only_one_background_draw_and_no_steady_allocations() {
+    struct Demand(bool);
+    impl PostProcessPass for Demand {
+        fn required_view_transients(&self) -> &[&'static str] {
+            if self.0 {
+                &[Render3dShared::NORMAL_LABEL]
+            } else {
+                &[]
+            }
+        }
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            _: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            drop(begin_color_pass(
+                context.encoder,
+                context.target.view,
+                "MRT demand",
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            ));
+            Ok(())
+        }
+    }
+    let gpu = vulkan();
+    let image = image_target(32, 32);
+    let target = RenderFrameTarget::Image(image);
+    let mut baseline = None;
+    for (normal, velocity) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut world = scene_world();
+        let camera = world
+            .spawn((
+                Camera3d {
+                    msaa: MsaaSamples::Off,
+                    ..Default::default()
+                },
+                MotionVectors3d { enabled: velocity },
+            ))
+            .id();
+        for x in [-0.6, 0.0, 0.6] {
+            spawn_quad(
+                &mut world,
+                Vec2::splat(0.25),
+                Vec3::new(x, 0.0, -3.0),
+                StandardMaterial::default(),
+            );
+        }
+        propagate_scene(&mut world);
+        let input = RenderInput::capture(
+            &world,
+            single_target(image, [full_view(image, camera, Mat4::IDENTITY)]),
+        );
+        let mut renderer = renderer(&gpu, Gpu3dPass::default());
+        renderer
+            .passes_mut()
+            .register_post_process(
+                PassId("test.mrt_demand"),
+                PostProcessStage::BeforeToneMapping,
+                Demand(normal),
+            )
+            .unwrap();
+        for frame in 0..8 {
+            let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+            let passes = report.pass_ids(target);
+            assert!(!passes.contains(&PassId("3d.shading_normals")));
+            assert!(!passes.contains(&PassId("3d.velocity_samples")));
+            let shared = report.shared_outputs(target);
+            assert_eq!(shared.contains(&Render3dShared::NORMAL_LABEL), normal);
+            assert_eq!(shared.contains(&Render3dShared::VELOCITY_LABEL), velocity);
+            if frame >= 5 {
+                let draws = report.draw_calls(target);
+                assert_eq!(
+                    draws,
+                    *baseline.get_or_insert(draws) + usize::from(velocity)
+                );
+                assert_allocation_free(&report);
+                assert_eq!(report.work.created_pipeline_calls, 0);
+            }
+            drop(output);
+            wait_for_submission(&gpu, report.submission);
+        }
+        renderer.check_errors().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn mrt_prewarm_avoids_cold_pipelines_on_first_opaque_frame() {
+    use nara_pbr_shader::{
+        MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
+    };
+    let gpu = vulkan();
+    let manifest = PsoManifest::new([PsoManifestEntry {
+        tier: MaterialLayoutTier::FullPbr,
+        alpha: PsoAlphaMode::Opaque,
+        topology: nara_asset::model::MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: None,
+        passes: PsoPassMask::MESH | PsoPassMask::DEPTH,
+    }])
+    .unwrap();
+    // IBL bakes its BRDF table on the first lighting request in a submitted frame.
+    // Initialize it without any mesh or motion pipeline, then disable this feature.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Lighting(Arc<AtomicBool>);
+    impl RenderFeature3d for Lighting {
+        fn is_active_for_view(&self, _: &ExtractedView) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+        fn descriptor(&self) -> FeatureDescriptor {
+            FeatureDescriptor {
+                flags: FeatureFlags::SCENE_LIGHTING,
+                ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+            }
+        }
+    }
+    let lighting = Arc::new(AtomicBool::new(true));
+    let mut pass = Gpu3dPass::default();
+    pass.register_feature(Lighting(lighting.clone()));
+    let mut renderer = renderer(&gpu, pass);
+    let pipeline = nara_render_core::ViewPipelineId::RENDER_3D;
+    nara_post_process_3d::register_camera_post_process(renderer.passes_mut(), pipeline).unwrap();
+    let image = image_target(32, 32);
+    let mut world = scene_world();
+    let camera = world
+        .spawn((
+            Camera3d {
+                msaa: MsaaSamples::Off,
+                ..Default::default()
+            },
+            MotionVectors3d { enabled: false },
+            nara_render_3d::TaaSettings::default(),
+            nara_render_3d::GtaoSettings {
+                enabled: true,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("first MRT frame"),
+        size: 48,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    renderer
+        .passes_mut()
+        .register_post_process(
+            PassId("test.mrt_first_frame"),
+            PostProcessStage::BeforeToneMapping,
+            SurfaceProbe {
+                buffer,
+                reactive: Rc::default(),
+            },
+        )
+        .unwrap();
+    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    let (_, lit) = renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
+        .unwrap();
+    assert!(
+        !lit.pass_ids(RenderFrameTarget::Image(image))
+            .contains(&PassId("3d.velocity"))
+    );
+    lighting.store(false, Ordering::Relaxed);
+    // Initialize TAA and compositor caches with sky only. No opaque PSO was used yet.
+    world
+        .entity_mut(camera)
+        .insert(MotionVectors3d { enabled: true });
+    let (_, sky) = renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
+        .unwrap();
+    assert!(
+        !sky.pass_ids(RenderFrameTarget::Image(image))
+            .contains(&PassId("3d.opaque_sky"))
+    );
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(pipeline)
+        .unwrap();
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    let warm = pass
+        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| None)
+        .unwrap();
+    assert_eq!((warm.skipped, warm.failed), (0, 0));
+    spawn_quad(
+        &mut world,
+        Vec2::splat(0.8),
+        Vec3::NEG_Z * 3.0,
+        StandardMaterial::default(),
+    );
+    propagate_scene(&mut world);
+    let input = RenderInput::capture(&world, packet);
+    let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+    let passes = report.pass_ids(RenderFrameTarget::Image(image));
+    for name in [
+        "3d.gtao",
+        "3d.velocity",
+        "nara.3d.taa",
+        "test.mrt_first_frame",
+    ] {
+        assert!(passes.contains(&PassId(name)), "{passes:?}");
+    }
+    assert_eq!(report.work.created_pipeline_calls, 0, "{passes:?}");
+    renderer.check_errors().unwrap();
 }
