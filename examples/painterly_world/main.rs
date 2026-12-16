@@ -13,16 +13,20 @@
 //! for controls, verification, and benchmarking.
 
 mod pipeline;
+#[cfg(not(target_arch = "wasm32"))]
 mod runner;
 mod scene;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_cli.rs"]
 mod showcase_cli;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_verify.rs"]
 mod showcase_verify;
 
 use std::error::Error;
 
 use nara::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use showcase_cli::{Mode, Options};
 
 use crate::{
@@ -32,6 +36,7 @@ use crate::{
 
 type DemoResult<T> = Result<T, Box<dyn Error>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 const HELP: &str = "Painterly World | A summer valley in five rendering styles
 
 Usage:
@@ -55,6 +60,7 @@ Clean-room attribution
   GodotGrass (MIT), SunshineClouds2 (MIT), and Sky3D (MIT).
   All example code, shaders, geometry, and textures are original.";
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> DemoResult<()> {
     let mut settings = PainterlySettings::default();
     let mut preset = None;
@@ -80,23 +86,37 @@ fn main() -> DemoResult<()> {
         Mode::Bench { extent, frames } => {
             runner::run_bench(extent, u64::from(frames), settings, preset)
         }
-        Mode::Interactive => {
-            let mut app = App::new();
-            app.add_plugins(
-                DefaultPlugins::new("Painterly World | Summer in the valley")
-                    .with_window_size(1440, 810)
-                    .without_gamepad(),
-            )?;
-            setup_world(
-                &mut app,
-                RenderTarget::PrimaryWindow,
-                settings,
-                preset,
-                SceneMotion::Interactive,
-            )?;
-            println!("1–5 styles · S split view · T time of day · Space pause · F3 Debug HUD");
-            app.run()?;
-            Ok(())
-        }
+        Mode::Interactive => interactive(settings, preset),
     }
 }
+
+fn interactive(
+    settings: PainterlySettings,
+    preset: scene::TimePreset,
+) -> Result<(), Box<dyn Error>> {
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins::new("Painterly World | Summer in the valley")
+            .with_window_size(1440, 810)
+            .without_gamepad(),
+    )?;
+    setup_world(
+        &mut app,
+        RenderTarget::PrimaryWindow,
+        settings,
+        preset,
+        SceneMotion::Interactive,
+    )?;
+    println!("1–5 styles · S split view · T time of day · Space pause · F3 Debug HUD");
+    app.run()?;
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[path = "../common/web_entry.rs"]
+mod web_entry;
+#[cfg(target_arch = "wasm32")]
+web_entry::web_entry!({
+    let settings = PainterlySettings::default();
+    interactive(settings, settings.style.default_preset())
+});

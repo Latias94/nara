@@ -20,21 +20,27 @@ mod cameras;
 mod ecosystem;
 mod hud;
 mod materials;
+#[cfg(not(target_arch = "wasm32"))]
 mod runner;
 // Keep the shared Wave 21D contracts read-only in this track.
 #[allow(clippy::unnecessary_cast)]
 mod seasons;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_cli.rs"]
 mod showcase_cli;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_verify.rs"]
 mod showcase_verify;
 mod terrain_river;
 #[allow(clippy::needless_bool)]
 mod world_layout;
 
-use std::{error::Error, path::PathBuf};
+use std::error::Error;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 
 use nara::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use showcase_cli::{Mode, Options};
 
 use crate::{
@@ -44,6 +50,7 @@ use crate::{
 
 pub type DemoResult<T> = Result<T, Box<dyn Error>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 const HELP: &str = "The Mill of Four Winds (纸灯溪) | Stylized PBR x Ghibli 4-Season Showcase
 
 Usage:
@@ -90,7 +97,11 @@ pub struct ShowcaseQuality {
 impl Default for ShowcaseQuality {
     fn default() -> Self {
         Self {
-            tier: RenderQualityTier::High,
+            tier: if cfg!(target_arch = "wasm32") {
+                RenderQualityTier::Medium
+            } else {
+                RenderQualityTier::High
+            },
             skip_grass: false,
             skip_forest: false,
             skip_tree_shadows: false,
@@ -319,6 +330,7 @@ fn tick_showcase_world(world: &mut World) {
     sync_world_step(world, dt, false);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> DemoResult<()> {
     // The shared parser reserves --output-dir for --verify. Parse the other capture mode here.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -415,29 +427,49 @@ fn main() -> DemoResult<()> {
             raw_pbr,
             quality,
         ),
-        Mode::Interactive => {
-            let mut app = App::new();
-            app.add_plugins(
-                DefaultPlugins::new("The Mill of Four Winds | 纸灯溪")
-                    .with_window_size(1600, 900)
-                    .without_gamepad(),
-            )?;
-            let mut ctrl = SeasonController::at(season.season_t(), time);
-            ctrl.active_shot = shot;
-            if raw_pbr {
-                ctrl.painterly_enabled = false;
-                ctrl.ink_enabled = false;
-            }
-            setup_world(
-                &mut app,
-                RenderTarget::PrimaryWindow,
-                quality.reflection_extent(),
-                ctrl,
-                quality,
-                true,
-            )?;
-            app.run()?;
-            Ok(())
-        }
+        Mode::Interactive => interactive(season, time, shot, raw_pbr, quality),
     }
 }
+
+fn interactive(
+    season: SeasonId,
+    time: TimeOfDay,
+    shot: CameraShotKind,
+    raw_pbr: bool,
+    quality: ShowcaseQuality,
+) -> Result<(), Box<dyn Error>> {
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins::new("The Mill of Four Winds | 纸灯溪")
+            .with_window_size(1600, 900)
+            .without_gamepad(),
+    )?;
+    let mut ctrl = SeasonController::at(season.season_t(), time);
+    ctrl.active_shot = shot;
+    if raw_pbr {
+        ctrl.painterly_enabled = false;
+        ctrl.ink_enabled = false;
+    }
+    setup_world(
+        &mut app,
+        RenderTarget::PrimaryWindow,
+        quality.reflection_extent(),
+        ctrl,
+        quality,
+        true,
+    )?;
+    app.run()?;
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[path = "../common/web_entry.rs"]
+mod web_entry;
+#[cfg(target_arch = "wasm32")]
+web_entry::web_entry!(interactive(
+    SeasonId::Spring,
+    TimeOfDay::Noon,
+    CameraShotKind::HeroPanorama,
+    false,
+    ShowcaseQuality::default()
+));

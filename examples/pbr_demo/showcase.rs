@@ -1,8 +1,13 @@
-use std::{error::Error, sync::Arc, time::Duration};
+use std::{error::Error, sync::Arc};
 
-use nara::{prelude::*, render_core::ExtractedViews, render3d::geometry};
+use nara::{prelude::*, render3d::geometry};
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::{offscreen_builder, read_pixels};
+#[cfg(not(target_arch = "wasm32"))]
+use nara::render_core::ExtractedViews;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 pub(super) const WINDOW_SIZE: (u32, u32) = (960, 720);
 const COLUMNS: [(f32, f32); 3] = [(-1.35, 0.06), (0.0, 0.32), (1.35, 0.85)];
@@ -30,6 +35,7 @@ pub(super) fn setup(world: &mut World, target: RenderTarget) -> Result<(), Box<d
                     .roughness(roughness)
                     .metallic(metallic),
                 Transform3d::from_translation(center),
+                Visibility::Inherited,
             ));
             #[cfg(feature = "debug-draw")]
             if target == RenderTarget::PrimaryWindow {
@@ -89,6 +95,7 @@ pub(super) fn studio_camera(
     Ok(camera)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     app.add_plugins(DefaultPlugins::offscreen())?;
     let extent = Extent2d::new(320, 240).unwrap();
@@ -129,6 +136,51 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     println!(
         "{backend:?}: dielectric {smooth_dielectric}, metal {smooth_metal}, smooth contrast {smooth_contrast}, rough contrast {rough_contrast}"
     );
+    runner.finish()?;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn capture(mut app: App, dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    std::fs::create_dir_all(dir)?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
+    let extent = Extent2d::new(1280, 720).unwrap();
+    let mut builder = offscreen_builder(app, extent, None)?;
+    let target = RenderTarget::Image(builder.primary_image().image());
+    setup(builder.app_mut().world_mut()?, target)?;
+    let mut runner = builder.start()?;
+    let step = Duration::from_millis(17);
+    let grid = runner.step(step)?;
+    runner.write_primary_png(&grid, dir.join("pbr_demo.png"))?;
+    // Isolate the metallic row and keep the studio softboxes out of the background.
+    runner
+        .runtime_mut()
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                for (pose, mut visibility) in world
+                    .query_filtered::<(&Transform3d, &mut Visibility), With<Mesh3d>>()
+                    .iter_mut(world)
+                {
+                    if pose.translation.y == ROWS[0].0 {
+                        *visibility = Visibility::Hidden;
+                    }
+                }
+                let (mut camera, mut pose) = world
+                    .query::<(&mut Camera3d, &mut Transform3d)>()
+                    .single_mut(world)?;
+                camera.projection = Projection3d::Perspective {
+                    fov_y: 35.0_f32.to_radians(),
+                    near: 0.1,
+                    far: Some(12.0),
+                };
+                pose.rotation = Quat::from_rotation_y(-0.24);
+                pose.translation = Vec3::new(-0.16, ROWS[1].0, 0.0) + pose.rotation * Vec3::Z * 3.7;
+                Ok::<_, Box<dyn Error>>(())
+            })
+        })?
+        .output?;
+    let materials = runner.step(step)?;
+    runner.write_primary_png(&materials, dir.join("pbr_materials.png"))?;
     runner.finish()?;
     Ok(())
 }

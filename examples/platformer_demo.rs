@@ -1,9 +1,9 @@
-use std::{
-    error::Error,
-    time::{Duration, Instant},
-};
-
-use nara::{app::FrameExecutionStart, prelude::*, render_wgpu::desktop::DesktopPresentation};
+use nara::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use nara::{app::FrameExecutionStart, render_wgpu::desktop::DesktopPresentation};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+use std::{error::Error, time::Duration};
 
 #[derive(Component)]
 struct Jumper {
@@ -16,6 +16,7 @@ struct Jumper {
 #[derive(Component)]
 struct Coin;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Resource)]
 struct DemoRun {
     deadline: Instant,
@@ -25,14 +26,91 @@ struct DemoRun {
     landed_at: Option<u64>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
-    let verify = std::env::args().nth(1).as_deref() == Some("--verify");
+    const USAGE: &str = "Usage: platformer_demo [--verify [--output-dir DIR]]";
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    match args.as_slice() {
+        [] => interactive(false),
+        [flag] if flag == "--help" || flag == "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        [flag] if flag == "--verify" => interactive(true),
+        [verify, output, dir]
+            if verify == "--verify" && output == "--output-dir" && !dir.is_empty() =>
+        {
+            capture(std::path::Path::new(dir))
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[path = "common/web_entry.rs"]
+mod web_entry;
+#[cfg(target_arch = "wasm32")]
+web_entry::web_entry!(interactive(false));
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "common/showcase_verify.rs"]
+mod showcase_verify;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn capture(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    use nara::render_wgpu::{OffscreenRunner, OffscreenRunnerConfig};
+
+    std::fs::create_dir_all(dir)?;
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen())?;
+    configure(&mut app)?;
+    script_input(&mut app)?;
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
+    let timeout = showcase_verify::submission_timeout(
+        gpu.adapter().get_info().device_type,
+        std::time::Duration::from_secs(30),
+    );
+    let config = OffscreenRunnerConfig {
+        gpu_timeout: timeout,
+        readback_timeout: timeout,
+        ..Default::default()
+    };
+    let extent = Extent2d::new(1280, 720).unwrap();
+    let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
+    let target = RenderTarget::Image(builder.primary_image().image());
+    builder.app_mut().add_systems(
+        Startup,
+        (move |mut camera: Single<&mut Camera2d>| {
+            camera.target = target;
+        })
+        .after(setup),
+    )?;
+    let mut runner = builder.start()?;
+    let step = Duration::from_nanos(16_666_667);
+    // Simulate up to takeoff without submitting every intermediate frame to software Vulkan.
+    for _ in 0..120 {
+        runner.runtime_mut().drive(step)?;
+        if runner.runtime().world().resource::<DemoRun>().jumped {
+            for _ in 0..23 {
+                runner.runtime_mut().drive(step)?;
+            }
+            let output = runner.step(step)?;
+            runner.write_primary_png(&output, dir.join("platformer_demo.png"))?;
+            runner.finish()?;
+            return Ok(());
+        }
+    }
+    Err("platformer did not jump after climbing the slope".into())
+}
+
+fn interactive(verify: bool) -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins::new("Nara Platformer — A/D or arrows, Space to jump")
             .with_window_size(960, 600),
     )?;
     configure(&mut app)?;
+    #[cfg(not(target_arch = "wasm32"))]
     if verify {
         script_input(&mut app)?;
         app.add_systems(Last, verify_presentation)?;
@@ -57,6 +135,7 @@ fn configure(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn script_input(app: &mut App) -> Result<(), PluginError> {
     app.insert_resource(DemoRun {
         deadline: Instant::now() + Duration::from_secs(12),
@@ -172,7 +251,7 @@ fn jump(
     actions: Res<FixedActionState>,
     physics: Res<PhysicsWorld2d>,
     time: Res<FixedTime>,
-    demo: Option<ResMut<DemoRun>>,
+    #[cfg(not(target_arch = "wasm32"))] demo: Option<ResMut<DemoRun>>,
     mut player: Single<(Entity, &mut Jumper, &mut Transform2d)>,
 ) -> SystemResult {
     let (entity, player, pose) = &mut *player;
@@ -210,6 +289,7 @@ fn jump(
     if player.grounded || motion.hit_ceiling {
         player.speed = 0.0;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(mut demo) = demo {
         demo.climbed_slope |=
             motion.grounded && motion.slope_angle.is_some_and(|angle| angle > 0.2);
@@ -222,7 +302,7 @@ fn collect_coins(
     mut events: MessageReader<SensorEvent2d>,
     player: Single<Entity, With<Jumper>>,
     coins: Query<(), With<Coin>>,
-    mut demo: Option<ResMut<DemoRun>>,
+    #[cfg(not(target_arch = "wasm32"))] mut demo: Option<ResMut<DemoRun>>,
 ) {
     for &event in events.read() {
         if matches!(event, SensorEvent2d::Entered { .. })
@@ -230,6 +310,7 @@ fn collect_coins(
             && coins.contains(coin)
         {
             commands.entity(coin).despawn();
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(demo) = demo.as_deref_mut() {
                 demo.picked_up = true;
             }
@@ -237,6 +318,7 @@ fn collect_coins(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn demo_input(
     mut edges: MessageWriter<InputEdge>,
     mut demo: ResMut<DemoRun>,
@@ -262,6 +344,7 @@ fn demo_input(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_presentation(
     presentation: Res<DesktopPresentation>,
     time: Res<FrameExecutionStart>,
@@ -308,7 +391,7 @@ fn verify_presentation(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

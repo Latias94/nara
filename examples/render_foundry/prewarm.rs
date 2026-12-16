@@ -10,8 +10,12 @@ use nara::{
         Material3dShaderAsset, MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry,
         PsoPassMask,
     },
+    render3d::Gpu3dPass,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use nara::{
     render_wgpu::{GpuContext, wgpu},
-    render3d::{Gpu3dPass, MsaaSamples, PsoPrewarmTarget},
+    render3d::{MsaaSamples, PsoPrewarmTarget},
 };
 
 pub struct FoundryPrewarm {
@@ -96,6 +100,7 @@ impl FoundryPrewarm {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn prewarm(
         &self,
         gpu: &GpuContext,
@@ -137,6 +142,7 @@ impl FoundryPrewarm {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct PsoCounts {
     pub compiled: usize,
     pub cache_hits: usize,

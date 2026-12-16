@@ -3,16 +3,19 @@
 mod acoustics;
 mod characters;
 mod navigation;
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "Kinetic Field Lab has no benchmark mode")
 )]
 #[path = "../common/showcase_cli.rs"]
 mod showcase_cli;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_verify.rs"]
 mod showcase_verify;
 mod stage;
 mod vehicle;
+#[cfg(not(target_arch = "wasm32"))]
 mod verify;
 
 use std::{error::Error, time::Duration};
@@ -156,6 +159,7 @@ fn interactive() -> DemoResult {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> DemoResult {
     use showcase_cli::Mode;
 
@@ -171,3 +175,9 @@ fn main() -> DemoResult {
         None => Ok(()),
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+#[path = "../common/web_entry.rs"]
+mod web_entry;
+#[cfg(target_arch = "wasm32")]
+web_entry::web_entry!(interactive());

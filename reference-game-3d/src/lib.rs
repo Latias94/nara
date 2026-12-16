@@ -29,7 +29,7 @@ const TITLE: &str = "Relay Vault";
 #[cfg(target_arch = "wasm32")]
 const PROJECT_ID: &str = "b2e65352-1b77-4780-8989-4b60c968d8fe";
 #[cfg(not(target_arch = "wasm32"))]
-const USAGE: &str = "relay-vault [--archive <game.npak> | --project <dir>] [--verify-3d | --verify-audio | --verify-replay | --record-replay <log.json> | --verify-window]";
+const USAGE: &str = "relay-vault [--archive <game.npak> | --project <dir>] [--verify-gallery <DIR> | --verify-3d | --verify-audio | --verify-replay | --record-replay <log.json> | --verify-window]";
 
 #[cfg(target_arch = "wasm32")]
 pub async fn start_segmented() -> Result<(), wasm_bindgen::JsValue> {
@@ -69,6 +69,7 @@ pub fn run() -> GameResult<()> {
     let mut project = None;
     let mut mode = None;
     let mut record = None;
+    let mut gallery = None;
     #[cfg(feature = "editor-play")]
     let mut snapshot = None;
     let mut arguments = std::env::args_os().skip(1);
@@ -95,6 +96,15 @@ pub fn run() -> GameResult<()> {
                         .next()
                         .ok_or("--editor-play requires a scene snapshot path")?,
                 ));
+            }
+            Some("--verify-gallery") if mode.is_none() => {
+                gallery = Some(PathBuf::from(
+                    arguments
+                        .next()
+                        .filter(|dir| !dir.is_empty())
+                        .ok_or(USAGE)?,
+                ));
+                mode = Some(argument);
             }
             Some("--record-replay") if record.is_none() => {
                 record = Some(PathBuf::from(arguments.next().ok_or(USAGE)?));
@@ -124,6 +134,9 @@ pub fn run() -> GameResult<()> {
         return editor_play::run(window_app(&source, None)?, document);
     }
     let replay_input = std::env::var_os(nara::input::replay::NARA_REPLAY_LOG_ENV);
+    if gallery.is_some() && replay_input.is_some() {
+        return Err("--verify-gallery cannot be combined with replay input".into());
+    }
     if record.is_some() && (mode.is_some() || replay_input.is_some()) {
         return Err("--record-replay requires a standalone replay recording".into());
     }
@@ -182,6 +195,9 @@ pub fn run() -> GameResult<()> {
             archive.display()
         )
     })?;
+    if let Some(dir) = gallery {
+        return probe::verify_gallery(source, &dir);
+    }
     match mode.as_deref().and_then(OsStr::to_str) {
         Some("--verify-3d") => probe::verify_gpu(source),
         Some("--verify-audio") => presentation::verify_audio(source),

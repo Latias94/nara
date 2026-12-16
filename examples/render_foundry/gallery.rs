@@ -6,6 +6,10 @@ use nara::prelude::*;
 
 use crate::exhibits::crystal_mesh;
 
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "native probes inspect these scene handles")
+)]
 pub struct Gallery {
     pub camera: Entity,
     pub crystal: Entity,

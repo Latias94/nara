@@ -49,19 +49,22 @@ pub(crate) fn authored_node(tree: &UiTree, root: NodeId, key: &str) -> Option<No
         .find_map(|&child| authored_node(tree, child, key))
 }
 
+pub(crate) fn mount_hud(world: &mut World, target: RenderTarget) -> Result<UiId, Box<dyn Error>> {
+    let reference = AssetProductRef::primary(VAULT_UI.parse()?);
+    Ok(mount_ui_asset(
+        world,
+        reference,
+        "VaultHud",
+        UiSurfaceMode::ScreenOverlay { target },
+    )?)
+}
+
 pub(super) fn install(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn Error>> {
     let world = app.world_mut()?;
     let reference = AssetProductRef::primary(VAULT_UI.parse()?);
     let hud = target
         .window_id(None)
-        .map(|_| {
-            mount_ui_asset(
-                world,
-                reference,
-                "VaultHud",
-                UiSurfaceMode::ScreenOverlay { target },
-            )
-        })
+        .map(|_| mount_hud(world, target))
         .transpose()?;
     let terminal = mount_ui_asset(world, reference, "GateTerminal", terminal_surface())?;
     world.insert_resource(VaultUi { hud, terminal });

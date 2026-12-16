@@ -49,6 +49,7 @@ impl PainterlyStyle {
         Self::NightCafe,
     ];
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pbr => "PBR",

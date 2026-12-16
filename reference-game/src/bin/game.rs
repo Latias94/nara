@@ -2,9 +2,9 @@
 use std::error::Error;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "editor-play"))]
-const USAGE: &str = "game [--verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --verify-replay | --record-replay <log.json> | --editor-play <scene-path>]";
+const USAGE: &str = "game [--verify-gallery <DIR> | --verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --verify-replay | --record-replay <log.json> | --editor-play <scene-path>]";
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "editor-play")))]
-const USAGE: &str = "game [--verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --verify-replay | --record-replay <log.json>]";
+const USAGE: &str = "game [--verify-gallery <DIR> | --verify-first-present | --verify-gameplay | --verify-r1 <save-dir> | --verify-r2 <save-dir> | --verify-r3 <save-dir> | --verify-replay | --record-replay <log.json>]";
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
@@ -31,6 +31,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         (None, None) if argument.is_none() => nara_reference_game::desktop::run(false),
         (Some("--verify-first-present"), None) => nara_reference_game::desktop::run(true),
         (Some("--verify-gameplay"), None) => nara_reference_game::desktop::verify_gameplay(),
+        (Some("--verify-gallery"), Some(directory))
+            if arguments.next().is_none() && !directory.is_empty() =>
+        {
+            nara_reference_game::desktop::verify_gallery(std::path::Path::new(&directory))
+        }
         (Some("--verify-r1"), Some(directory)) if arguments.next().is_none() => {
             nara_reference_game::desktop::verify_r1(std::path::Path::new(&directory))
         }

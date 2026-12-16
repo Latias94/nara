@@ -32,7 +32,7 @@ use crate::{
 
 const STEP: Duration = Duration::from_millis(17);
 const GPU_TIMEOUT: Duration = Duration::from_secs(30);
-const SOFTWARE_GPU_TIMEOUT: Duration = Duration::from_secs(60);
+const SOFTWARE_GPU_TIMEOUT: Duration = Duration::from_secs(180);
 const MIN_WARM_FRAMES: usize = 8;
 
 mod terminal;
@@ -103,14 +103,15 @@ pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
     Ok(())
 }
 
-pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
+fn offscreen(
+    source: RuntimeAssetSource,
+    extent: Extent2d,
+    gallery: bool,
+) -> GameResult<(OffscreenRunner, RenderFrameTarget)> {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::headless())?
-        .add_plugins(RenderPlugin::default())?;
-    let extent = Extent2d::new(320, 208).ok_or("invalid Relay Vault probe extent")?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let gpu = OffscreenRunner::request_gpu(None, None)?;
     let adapter_info = gpu.adapter().get_info();
-    let backend = adapter_info.backend;
     let timeout = if adapter_info.device_type == wgpu::DeviceType::Cpu {
         SOFTWARE_GPU_TIMEOUT
     } else {
@@ -129,8 +130,67 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         &source,
         false,
     )?;
-    let mut runner = builder.start()?;
-    let target = RenderFrameTarget::Image(image);
+    if gallery {
+        use crate::presentation::hud;
+        let world = builder.app_mut().world_mut()?;
+        let id = hud::mount_hud(world, RenderTarget::Image(image.image()))?;
+        world.resource_mut::<hud::VaultUi>().hud = Some(id);
+    }
+    Ok((builder.start()?, RenderFrameTarget::Image(image)))
+}
+
+pub(crate) fn verify_gallery(source: RuntimeAssetSource, dir: &std::path::Path) -> GameResult<()> {
+    use crate::presentation::{TERMINAL_POSITION, look_rotation};
+    std::fs::create_dir_all(dir)?;
+    let (mut runner, _) = offscreen(source, Extent2d::new(1280, 720).unwrap(), true)?;
+    // Move the pilot into the vault before framing the gate and the patrol.
+    key(
+        runner.runtime_mut(),
+        KeyCode::KeyW,
+        ButtonTransitionPhase::Pressed,
+    )?;
+    for _ in 0..16 {
+        runner.runtime_mut().drive(STEP)?;
+    }
+    key(
+        runner.runtime_mut(),
+        KeyCode::KeyW,
+        ButtonTransitionPhase::Released,
+    )?;
+    let overview = runner.step_frames(2, STEP)?;
+    runner.write_primary_png(&overview, dir.join("relay_vault.png"))?;
+
+    runner
+        .runtime_mut()
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.resource_mut::<Run>().phase = Phase::ChargeGate;
+                let camera = world
+                    .query_filtered::<Entity, With<Camera3d>>()
+                    .single(world)?;
+                let offset = Vec3::new(-0.72, 0.33, 2.55);
+                world
+                    .entity_mut(camera)
+                    .remove::<(SpringArm3d, CameraTarget3d)>()
+                    .insert(Transform3d {
+                        translation: TERMINAL_POSITION + offset,
+                        rotation: look_rotation(-offset),
+                        ..Default::default()
+                    });
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+        })?
+        .output?;
+    let terminal = runner.step_frames(2, STEP)?;
+    runner.write_primary_png(&terminal, dir.join("relay_vault_terminal.png"))?;
+    runner.finish()?;
+    Ok(())
+}
+
+pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
+    let extent = Extent2d::new(320, 208).ok_or("invalid Relay Vault probe extent")?;
+    let (mut runner, target) = offscreen(source, extent, false)?;
+    let backend = runner.renderer().context().adapter().get_info().backend;
     let mut motion_states = BTreeSet::new();
     let mut rest = Vec::new();
     let mut rest_joints = Vec::new();

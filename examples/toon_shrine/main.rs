@@ -5,16 +5,20 @@
 //! for the interactive, offscreen verification, and GPU benchmark options.
 
 mod pipeline;
+#[cfg(not(target_arch = "wasm32"))]
 mod runner;
 mod scene;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_cli.rs"]
 mod showcase_cli;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_verify.rs"]
 mod showcase_verify;
 
 use std::error::Error;
 
 use nara::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use showcase_cli::{Mode, Options};
 
 use crate::{
@@ -22,6 +26,7 @@ use crate::{
     scene::setup_shrine,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 const HELP: &str = "Sky Shrine
 
 Usage:
@@ -30,6 +35,7 @@ Usage:
   toon_shrine --bench [--frames N] [--resolution WxH] [--preset PRESET] [--style STYLE]
   toon_shrine --help";
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
     let mut style = ToonStyle::AnimeCel;
     let mut time_of_day = TimeOfDay::Noon;
@@ -75,22 +81,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     match mode {
         Mode::Verify { output_dir } => runner::run_verify(output_dir),
         Mode::Bench { extent, frames } => runner::run_bench(extent, frames, style, time_of_day),
-        Mode::Interactive => {
-            let mut app = App::new();
-            app.add_plugins(
-                DefaultPlugins::new("Nara Sky Shrine | Production Toon / Cel-Shading Pipeline")
-                    .with_window_size(1440, 810)
-                    .without_gamepad(),
-            )?;
-            setup_shrine(
-                &mut app,
-                RenderTarget::PrimaryWindow,
-                style,
-                time_of_day,
-                true,
-            )?;
-            app.run()?;
-            Ok(())
-        }
+        Mode::Interactive => interactive(style, time_of_day),
     }
 }
+
+fn interactive(style: ToonStyle, time_of_day: TimeOfDay) -> Result<(), Box<dyn Error>> {
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins::new("Nara Sky Shrine | Production Toon / Cel-Shading Pipeline")
+            .with_window_size(1440, 810)
+            .without_gamepad(),
+    )?;
+    setup_shrine(
+        &mut app,
+        RenderTarget::PrimaryWindow,
+        style,
+        time_of_day,
+        true,
+    )?;
+    app.run()?;
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[path = "../common/web_entry.rs"]
+mod web_entry;
+#[cfg(target_arch = "wasm32")]
+web_entry::web_entry!(interactive(ToonStyle::AnimeCel, TimeOfDay::Noon));
