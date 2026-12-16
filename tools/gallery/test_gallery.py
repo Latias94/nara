@@ -555,17 +555,27 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         self.assertTrue(set(links.previews) <= set(links.ids))
 
     def test_automated_gallery_matches_the_baseline_and_both_ci_matrices(self):
-        entries = automated_entries(read_entries(DEFAULT_MANIFEST))
+        all_entries = read_entries(DEFAULT_MANIFEST)
+        entries = automated_entries(all_entries)
         baseline = load_baseline(GALLERY_BASELINE)
         self.assertEqual(set(baseline.images), {f"{entry.slug}/{name}" for entry in entries for name in entry.captures()})
         expected = sorted(entry.slug for entry in entries)
         text = (REPO / ".github/workflows/gallery.yml").read_text(encoding="utf-8")
         block = re.search(r"(?ms)^  capture-showcases:\n(.*?)(?=^  [\w-]+:|\Z)", text)
         self.assertIsNotNone(block, "missing capture-showcases in gallery.yml")
-        matrix = re.search(r"(?m)^    strategy:\n(?:^      [^\n]*\n)*?^      matrix:\n"
-                           r"^        showcase: \[([^\]\n]+)\]$", block[1])
-        self.assertIsNotNone(matrix, "missing capture-showcases.strategy.matrix.showcase in gallery.yml")
-        self.assertEqual(sorted(name.strip() for name in matrix[1].split(",")), expected)
+        slug_lines = re.findall(r"(?m)^            slugs: ([^\n]+)$", block[1])
+        self.assertTrue(slug_lines, "missing capture-showcases.strategy.matrix.include[*].slugs in gallery.yml")
+        captured = [name for line in slug_lines for name in line.split()]
+        self.assertEqual(len(captured), len(set(captured)), "duplicate showcase in gallery.yml capture matrix")
+        self.assertEqual(sorted(captured), expected)
+
+        export_block = re.search(r"(?ms)^  export-web-demos:\n(.*?)(?=^  [\w-]+:|\Z)", text)
+        self.assertIsNotNone(export_block, "missing export-web-demos in gallery.yml")
+        groups = re.search(r"(?m)^        group: \[([^\]\n]+)\]$", export_block[1])
+        self.assertIsNotNone(groups, "missing export-web-demos.strategy.matrix.group in gallery.yml")
+        expected_groups = sorted({entry.web_group for entry in all_entries if entry.web_export})
+        self.assertTrue(all(expected_groups), "every web_export entry must declare a web_group")
+        self.assertEqual(sorted(name.strip() for name in groups[1].split(",")), expected_groups)
 
     def test_png_decodes_rgb_rgba_split_idat_and_every_filter(self):
         rgb, rgba = self.root / "rgb.png", self.root / "rgba.png"

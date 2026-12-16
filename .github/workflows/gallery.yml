@@ -11,6 +11,7 @@ name: WebGPU Examples Gallery
       - 'reference-game/**'
       - 'reference-game-3d/**'
       - 'examples/**'
+      - 'tests/gallery_first_game_capture.rs'
       - 'tools/gallery/**'
       - 'tools/webgpu_e2e/fixtures/**'
       - 'tools/webgpu_e2e/qualify.py'
@@ -37,13 +38,29 @@ env:
 
 jobs:
   capture-showcases:
-    name: Capture ${{ matrix.showcase }} (software Vulkan)
+    name: Capture ${{ matrix.bucket }} (software Vulkan)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        showcase: [render_foundry, toon_shrine, archipelago_stress, painterly_world, ghibli_seasons, character_physics_showcase]
+        include:
+          - bucket: render_foundry
+            slugs: render_foundry
+          - bucket: toon_shrine
+            slugs: toon_shrine
+          - bucket: archipelago_stress
+            slugs: archipelago_stress
+          - bucket: painterly_world
+            slugs: painterly_world
+          - bucket: ghibli_seasons
+            slugs: ghibli_seasons
+          - bucket: character_physics_showcase
+            slugs: character_physics_showcase
+          - bucket: core-examples
+            slugs: first_game platformer_demo pbr_demo game_ui
+          - bucket: reference-games
+            slugs: night_relay relay_vault
     env:
       WGPU_BACKEND: vulkan
       NARA_WGPU_FORCE_FALLBACK: "1"
@@ -56,7 +73,10 @@ jobs:
       - uses: &rust-cache Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: gallery-showcases
-          workspaces: . -> target
+          workspaces: |
+            . -> target
+            reference-game -> target
+            reference-game-3d -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Install software Vulkan and device libraries
@@ -65,16 +85,21 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libudev-dev mesa-vulkan-drivers pkg-config
-      - name: Capture and compare the showcase
+      - name: Capture and compare the showcase bucket
         env:
-          SHOWCASE: ${{ matrix.showcase }}
+          SLUGS: ${{ matrix.slugs }}
         run: |
-          python tools/gallery/capture_showcases.py --showcase "$SHOWCASE" --out "$RUNNER_TEMP/gallery-captures"
-          python tools/gallery/check_screenshots.py --check-captures examples/gallery.toml "$RUNNER_TEMP/gallery-captures" \
-            --showcase "$SHOWCASE" --baseline tools/gallery/baseline.json
+          mkdir -p "$RUNNER_TEMP/gallery-captures"
+          for slug in $SLUGS; do
+            stage="$RUNNER_TEMP/gallery-stage/$slug"
+            python tools/gallery/capture_showcases.py --showcase "$slug" --out "$stage"
+            python tools/gallery/check_screenshots.py --check-captures examples/gallery.toml "$stage" \
+              --showcase "$slug" --baseline tools/gallery/baseline.json
+            mv "$stage/$slug" "$RUNNER_TEMP/gallery-captures/$slug"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gallery-captures-${{ matrix.showcase }}
+          name: gallery-captures-${{ matrix.bucket }}
           path: ${{ runner.temp }}/gallery-captures
           if-no-files-found: error
           compression-level: 0
@@ -86,13 +111,67 @@ jobs:
           : "${CARGO_TARGET_DIR:?}"
           for profile in debug wasm-release; do
             rm -rf -- "$CARGO_TARGET_DIR/$profile/examples" "$CARGO_TARGET_DIR/$profile/incremental"
+            rm -rf -- "$CARGO_TARGET_DIR/wasm32-unknown-unknown/$profile/examples" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/$profile/incremental"
           done
+
+  export-web-demos:
+    name: Export WebGPU demos (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [projects, examples-2d, examples-3d-core, examples-3d-dev]
+    steps:
+      - *checkout
+      - run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
+      - uses: *rust-cache
+        with:
+          key: gallery-web-${{ matrix.group }}
+          workspaces: |
+            . -> target
+            reference-game -> target
+            reference-game-3d -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: wasm-bindgen@0.2.130
+          fallback: none
+      - name: Install native build dependencies and the Wasm optimizer
+        run: >-
+          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
+          libasound2-dev libudev-dev pkg-config &&
+          bash tools/ci/install_wasm_opt.sh
+      - name: Build Nara CLI for project exports
+        if: matrix.group == 'projects'
+        run: cargo build --locked -p nara_cli --bin nara
+      - name: Export WebGPU demo group
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          cli_args=()
+          if [[ "$GROUP" == "projects" ]]; then
+            cli_args=(--cli "$CARGO_TARGET_DIR/debug/nara")
+          fi
+          python tools/gallery/export_web_demos.py --group "$GROUP" "${cli_args[@]}" \
+            --scratch-dir "$RUNNER_TEMP" --out "$RUNNER_TEMP/web-demos"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gallery-web-demos-${{ matrix.group }}
+          path: ${{ runner.temp }}/web-demos
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - *prune-cache
 
   build:
     name: Build gallery
-    needs: capture-showcases
+    needs: [capture-showcases, export-web-demos]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     permissions:
       contents: read
       pages: read
@@ -105,10 +184,17 @@ jobs:
           pattern: gallery-captures-*
           merge-multiple: true
           path: ${{ runner.temp }}/gallery-captures
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gallery-web-demos-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/web-demos
       - name: Compare the assembled captures with the baseline
         run: >-
           python tools/gallery/check_screenshots.py --check-captures examples/gallery.toml
           "$RUNNER_TEMP/gallery-captures" --baseline tools/gallery/baseline.json
+      - name: Run gallery unit tests
+        run: python -m unittest tools/gallery/test_gallery.py
       - name: Check if GitHub Pages uses Actions
         id: pages
         if: github.ref == 'refs/heads/main'
@@ -130,45 +216,21 @@ jobs:
             cat "$error" >&2
             exit 1
           fi
-      - run: rustup toolchain install 1.100.0 --profile minimal --target wasm32-unknown-unknown
-      - uses: *rust-cache
-        with:
-          key: gallery-web
-          workspaces: . -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: Check for the First Game browser fixture
-        id: first-game
-        run: |
-          if [[ -f tools/webgpu_e2e/fixtures/first_game/src/web.rs ]]; then
-            echo 'available=true' >> "$GITHUB_OUTPUT"
-          fi
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
-        if: steps.first-game.outputs.available == 'true'
-        with:
-          tool: wasm-bindgen@0.2.130
-          fallback: none
-      - name: Install native build dependencies and the Wasm optimizer
-        if: steps.first-game.outputs.available == 'true'
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends libasound2-dev libudev-dev pkg-config
-          bash tools/ci/install_wasm_opt.sh
-      - name: Export First Game to WebGPU
-        if: steps.first-game.outputs.available == 'true'
-        run: |
-          cargo build --locked -p nara_cli --bin nara --no-default-features --features delivery
-          python tools/gallery/export_first_game.py --cli "$CARGO_TARGET_DIR/debug/nara" \
-            --scratch-dir "$RUNNER_TEMP" --out "$RUNNER_TEMP/web-demos/first_game"
       - name: Generate the static gallery
         run: |
           python tools/gallery/build_gallery.py --require-web-demos --captures-dir "$RUNNER_TEMP/gallery-captures" \
             --web-demos-dir "$RUNNER_TEMP/web-demos" --out "$RUNNER_TEMP/gallery-site"
+          python - "$RUNNER_TEMP/gallery-site/manifest.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          missing = [e["slug"] for e in data["examples"] if e["web_export"] and not e["web_demo"]]
+          if missing:
+              raise SystemExit(f"Missing WebGPU demos in built gallery: {missing}")
+          print(f"Verified {len(data['examples'])} examples and {sum(bool(e['web_demo']) for e in data['examples'])} live WebGPU demos.")
+          PY
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: ${{ runner.temp }}/gallery-site
-      - *prune-cache
 
   deploy:
     name: Deploy gallery to GitHub Pages

@@ -1,22 +1,27 @@
 # Entries appear in file order. Values use the JSON-compatible subset of TOML so the
 # gallery tools can read this manifest on Python 3.9 as well as newer versions.
 # Captures live at <captures-dir>/<slug>/<filename>. Automated entries are captured
-# with --verify. Other entries can use screenshots supplied at the same paths.
-# web_export marks entries eligible for a link when a Nara Web export is supplied.
+# with --verify (or capture_cmd). web_export marks entries published as live WebGPU demos.
 schema_version = 1
 
 [[example]]
 slug = "first_game"
 title = "First Game"
-category = "WebGPU"
+category = "2D"
 description = "The first Nara game brings together a tilemap, a two-frame sprite, a wall collider, and a Fret HUD."
 run = "cargo run --locked --example first_game --no-default-features --features full-2d"
 features = ["full-2d"]
 primary_capture = "first_game.png"
 secondary_captures = []
 capture_size = [1280, 720]
-automated = false
+automated = true
+capture_cmd = "cargo test --locked --test gallery_first_game_capture --no-default-features --features full-2d -- --ignored --exact capture_first_game_gallery"
 web_export = true
+web_kind = "project"
+web_project = "fixture:first_game"
+web_group = "projects"
+controls = "WASD Move · Bump the red wall for audio feedback and HUD hit counter"
+source = "examples/first_game.rs"
 
 [[example]]
 slug = "render_foundry"
@@ -29,7 +34,12 @@ primary_capture = "foundry_pbr.png"
 secondary_captures = ["foundry_custom_toon.png", "foundry_rtt.png", "foundry_ssr_off.png", "foundry_refraction_off.png", "foundry_fog_off.png", "foundry_shaft_off.png", "foundry_cookie_off.png", "foundry_softbox_off.png"]
 capture_size = [1280, 720]
 automated = true
-web_export = false
+web_export = true
+web_kind = "example"
+web_features = ["dev-3d"]
+web_group = "examples-3d-dev"
+controls = "1–5 Shading (Lit / Unlit / Wireframe / Normals / AO) · M MSAA · G GTAO · B Bloom · T EdgeScan · L Lights"
+source = "examples/render_foundry/main.rs"
 
 [[example]]
 slug = "ghibli_seasons"
@@ -42,7 +52,12 @@ primary_capture = "ghibli_spring_panorama.png"
 secondary_captures = ["ghibli_summer_creek.png", "ghibli_autumn_maple.png", "ghibli_winter_twilight.png", "ghibli_transition_autumn_winter.png", "ghibli_raw_pbr.png"]
 capture_size = [1280, 720]
 automated = true
-web_export = false
+web_export = true
+web_kind = "example"
+web_features = ["dev-3d"]
+web_group = "examples-3d-dev"
+controls = "1–5 Shots · F1–F4 Seasons · Q/E Scrub · T Time · P Painterly · I Ink · C Auto-cycle · Space Pause · Right-drag Orbit"
+source = "examples/ghibli_seasons/main.rs"
 
 [[example]]
 slug = "archipelago_stress"
@@ -55,7 +70,12 @@ primary_capture = "archipelago_sunset_godrays.png"
 secondary_captures = ["archipelago_dawn.png", "archipelago_noon.png", "archipelago_starry_night.png", "archipelago_gerstner_ocean.png", "archipelago_taa_current_only.png", "archipelago_taa_resolved.png", "archipelago_rebase_before.png", "archipelago_rebase_after.png"]
 capture_size = [1280, 720]
 automated = true
-web_export = false
+web_export = true
+web_kind = "example"
+web_features = ["full-3d", "debug-hud"]
+web_group = "examples-3d-core"
+controls = "1–4 Cameras · T Time of day · G FFT/Gerstner ocean · Space Pause · F3 Debug HUD"
+source = "examples/archipelago_stress/main.rs"
 
 [[example]]
 slug = "painterly_world"
@@ -68,7 +88,12 @@ primary_capture = "painterly_impasto_oil.png"
 secondary_captures = ["painterly_pbr.png", "painterly_ghibli_toon.png", "painterly_watercolor.png", "painterly_night_cafe.png", "painterly_split_compare.png"]
 capture_size = [1280, 720]
 automated = true
-web_export = false
+web_export = true
+web_kind = "example"
+web_features = ["full-3d", "debug-hud"]
+web_group = "examples-3d-core"
+controls = "1–5 Styles (PBR / Ghibli / Oil / Watercolor / Night Cafe) · S Split compare · T Time · Space Pause · F3 Debug HUD"
+source = "examples/painterly_world/main.rs"
 
 [[example]]
 slug = "toon_shrine"
@@ -81,7 +106,12 @@ primary_capture = "toon_sunset.png"
 secondary_captures = ["toon_noon.png", "toon_night.png", "toon_halftone.png"]
 capture_size = [1280, 720]
 automated = true
-web_export = false
+web_export = true
+web_kind = "example"
+web_features = ["dev-3d"]
+web_group = "examples-3d-dev"
+controls = "1–3 Style (Anime Cel / Comic Halftone / Soft Ghibli) · T Time of day · O Outlines · C Shadows · B Bloom"
+source = "examples/toon_shrine/main.rs"
 
 [[example]]
 slug = "character_physics_showcase"
@@ -94,7 +124,12 @@ primary_capture = "overview_arena.png"
 secondary_captures = ["acoustic_baffle.png", "ragdoll_and_ik_closeup.png", "vehicle_and_nav_course.png", "buggy_suspension_closeup.png"]
 capture_size = [1280, 720]
 automated = true
-web_export = false
+web_export = true
+web_kind = "example"
+web_features = ["full-3d", "debug-hud"]
+web_group = "examples-3d-core"
+controls = "1–5 Cameras · Arrows Orbit · Q/E Zoom · R Ragdoll · B Barrier · L Listener · WASD Buggy · Space Brake · V Reset"
+source = "examples/character_physics_showcase/main.rs"
 
 [[example]]
 slug = "platformer_demo"
@@ -106,8 +141,13 @@ features = ["scene-cooked", "physics-2d", "render-2d", "desktop-winit"]
 primary_capture = "platformer_demo.png"
 secondary_captures = []
 capture_size = [1280, 720]
-automated = false
-web_export = false
+automated = true
+web_export = true
+web_kind = "example"
+web_features = ["full-2d"]
+web_group = "examples-2d"
+controls = "A/D or Arrows Move · Space Jump"
+source = "examples/platformer_demo.rs"
 
 [[example]]
 slug = "pbr_demo"
@@ -119,8 +159,13 @@ features = ["render-3d", "desktop-winit"]
 primary_capture = "pbr_demo.png"
 secondary_captures = ["pbr_materials.png"]
 capture_size = [1280, 720]
-automated = false
-web_export = false
+automated = true
+web_export = true
+web_kind = "example"
+web_features = ["full-3d", "debug-hud"]
+web_group = "examples-3d-core"
+controls = "Dielectric (top row) vs Metallic (bottom row) · Smooth to Rough"
+source = "examples/pbr_demo.rs"
 
 [[example]]
 slug = "game_ui"
@@ -132,8 +177,13 @@ features = ["desktop-winit", "debug-hud", "audio-device", "gamepad"]
 primary_capture = "game_ui.png"
 secondary_captures = []
 capture_size = [640, 400]
-automated = false
-web_export = false
+automated = true
+web_export = true
+web_kind = "example"
+web_features = ["full-2d"]
+web_group = "examples-2d"
+controls = "Click Pulse · Type Callsign (supports CJK IME) · Tab / Gamepad Navigate"
+source = "examples/game_ui/main.rs"
 
 [[example]]
 slug = "night_relay"
@@ -145,8 +195,14 @@ features = ["desktop", "hot-reload"]
 primary_capture = "night_relay.png"
 secondary_captures = ["night_relay_sector_2.png"]
 capture_size = [1280, 720]
-automated = false
+automated = true
+capture_cmd = "cargo run --locked --manifest-path reference-game/Cargo.toml --features desktop,hot-reload --bin game -- --verify-gallery {output_dir}"
 web_export = true
+web_kind = "project"
+web_project = "reference-game"
+web_group = "projects"
+controls = "WASD / Arrows Fly · Collect 3 amber cells · R / Enter Restart"
+source = "reference-game/src/bin/game.rs"
 
 [[example]]
 slug = "relay_vault"
@@ -159,5 +215,11 @@ features = ["desktop"]
 primary_capture = "relay_vault.png"
 secondary_captures = ["relay_vault_terminal.png"]
 capture_size = [1280, 720]
-automated = false
+automated = true
+capture_cmd = "cargo run --locked --manifest-path reference-game-3d/Cargo.toml --no-default-features --features desktop --bin relay-vault -- --project reference-game-3d --verify-gallery {output_dir}"
 web_export = true
+web_kind = "project"
+web_project = "reference-game-3d"
+web_group = "projects"
+controls = "WASD / Arrows Move · Space Jump · E Fire pulse · Click Gate Terminal · R Restart"
+source = "reference-game-3d/src/main.rs"
