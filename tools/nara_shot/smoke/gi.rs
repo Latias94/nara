@@ -310,8 +310,23 @@ fn strict_capture_distinguishes_ssil_history_exhaustion_from_warmup() {
     scene.entities.push(receiver);
     write_quad_archive(&archive, &scene);
 
+    // Cap history pairs at 64 so 14 multi-effect views (70 pairs) exercise exhaustion cleanly.
+    let cap_history_budget = |app: &mut nara::app::App| {
+        app.insert_resource(nara::render_wgpu::RenderMemoryBudget {
+            max_history_pairs: Some(64),
+            ..Default::default()
+        })
+        .unwrap();
+    };
+
     settings.extend(["--camera", &names[0]]);
-    let warmup = capture_archive(&archive, &folder.join("warmup.png"), &settings).unwrap();
+    let warmup = super::capture_archive_with_setup(
+        &archive,
+        &folder.join("warmup.png"),
+        &settings,
+        cap_history_budget,
+    )
+    .unwrap();
     assert!(warmup.ok, "{:?}", warmup.diagnostics);
     let warmup = warmup.evidence.unwrap();
     assert!(warmup.pixel_summary.non_black_pixels > 0);
@@ -322,7 +337,13 @@ fn strict_capture_distinguishes_ssil_history_exhaustion_from_warmup() {
     for name in &names[1..] {
         settings.extend(["--camera", name]);
     }
-    let degraded = capture_archive(&archive, &folder.join("exhausted.png"), &settings).unwrap();
+    let degraded = super::capture_archive_with_setup(
+        &archive,
+        &folder.join("exhausted.png"),
+        &settings,
+        cap_history_budget,
+    )
+    .unwrap();
     assert!(!degraded.ok);
     let views = degraded.evidence.unwrap().views;
     let exhausted = views

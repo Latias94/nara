@@ -178,6 +178,14 @@ pub(super) fn adapter_info(renderer: &Renderer) -> CaptureAdapter {
 }
 
 pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError> {
+    run_with_setup(options, out, |_| {})
+}
+
+pub(crate) fn run_with_setup(
+    options: &Options,
+    out: &Path,
+    configure_app: impl FnOnce(&mut App),
+) -> Result<CaptureReport, CaptureError> {
     let archive_path = options.archive.as_path();
     let protected: Vec<_> = std::iter::once(archive_path)
         .chain(options.compare.as_deref())
@@ -201,6 +209,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
         spawned,
         default_light_applied,
     } = prepare_preview(archive, scene, outputs.views.len(), options)?;
+    configure_app(&mut app);
     let fixed_steps = app.world().resource::<FixedTime>().tick();
     let mut renderer = preview_renderer(&mut app, options.backend)?;
     let adapter = adapter_info(&renderer);

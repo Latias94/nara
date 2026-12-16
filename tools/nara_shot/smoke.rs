@@ -64,6 +64,15 @@ fn capture_archive(
     out: &Path,
     settings: &[&str],
 ) -> Result<CaptureReport, capture::CaptureError> {
+    capture_archive_with_setup(archive, out, settings, |_| {})
+}
+
+fn capture_archive_with_setup(
+    archive: &Path,
+    out: &Path,
+    settings: &[&str],
+    configure_app: impl FnOnce(&mut nara::app::App),
+) -> Result<CaptureReport, capture::CaptureError> {
     let arguments = [
         "--archive".into(),
         archive.as_os_str().to_owned(),
@@ -76,7 +85,7 @@ fn capture_archive(
     let Command::Capture(options, out) = args::parse(arguments).unwrap() else {
         panic!("expected capture options");
     };
-    capture::run(&options, &out)
+    capture::run_with_setup(&options, &out, configure_app)
 }
 
 fn smoke_output(prefix: &str) -> (PathBuf, Option<tempfile::TempDir>) {
