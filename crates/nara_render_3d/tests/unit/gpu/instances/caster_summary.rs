@@ -121,7 +121,7 @@ fn fifty_thousand_appearance_movement_and_maximum_shrink() {
     record.color = Vec4::splat(0.5);
     record.custom = Vec4::X;
     edit(&mut world, owner, 251, record);
-    assert_eq!(refresh(&mut table, &world), [251]);
+    refresh(&mut table, &world).assert_slots(&[], &[251]);
     work(&table, 0, 0);
     assert_eq!(table.caster_revision, revision);
     assert_eq!(bits(buckets(&table, owner)), initial);
@@ -205,6 +205,59 @@ fn multi_mesh_appearance_tracks_scattered_dense_slots_and_pending_edits() {
     assert_eq!(table.appearances[0].instance_color, Vec4::X.to_array());
     assert_eq!(table.appearances[1].instance_color, Vec4::Z.to_array());
     work(&table, 256, 1);
+}
+
+#[test]
+fn appearance_signed_zero_invalidates_custom_coverage_and_survives_swap_remove() {
+    let mut world = World::new();
+    let material = Material3d::from_wgsl(
+        "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            return VertexDisplacement(input.instance_color.xyz, input.world_normal, input.world_tangent);
+        }",
+    ).unwrap();
+    let positive = Vec4::W;
+    let negative = positive.with_x(-0.0);
+    let mut multi = forest(1);
+    multi.instances.set_colors(0, &[positive]).unwrap();
+    let first = world.spawn((multi.clone(), material.clone())).id();
+    let last = world.spawn((multi, material)).id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world).assert_slots(&[0, 1], &[0, 1]);
+    for color in [negative, positive, negative] {
+        let before = table.caster_revision;
+        if color.x.is_sign_negative() {
+            world
+                .get_mut::<MultiMesh3d>(last)
+                .unwrap()
+                .instances
+                .set_colors(0, &[color])
+                .unwrap();
+        } else {
+            edit(
+                &mut world,
+                last,
+                0,
+                MultiMesh3dInstance {
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        refresh(&mut table, &world).assert_slots(&[], &[1]);
+        work(&table, 0, 0);
+        assert_ne!(table.caster_revision, before);
+        assert_eq!(
+            table.appearances[1].instance_color[0].to_bits(),
+            color.x.to_bits()
+        );
+    }
+    world.despawn(first);
+    refresh(&mut table, &world).assert_slots(&[], &[0]);
+    assert_eq!(table.draws[0].entity, last);
+    assert_eq!(
+        table.appearances[0].instance_color[0].to_bits(),
+        (-0.0_f32).to_bits()
+    );
 }
 
 #[test]
@@ -313,7 +366,12 @@ fn coverage_texture_refresh_invalidates_shadows_with_or_without_rgb_edits() {
                     },
                 );
             }
-            refresh(&mut table, &world);
+            refresh(&mut table, &world).assert_slots(&[], if rgb { &[0] } else { &[] });
+            assert_eq!(table.multi.work.appearance_only_slots, usize::from(rgb));
+            assert_eq!(
+                table.appearances[table.order[0]].instance_color,
+                if rgb { [0.5, 0.5, 0.5, 1.0] } else { [1.0; 4] }
+            );
             assert_eq!(
                 table.caster_revision != before,
                 expected,

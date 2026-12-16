@@ -43,11 +43,30 @@ fn propagate(world: &mut World) {
     schedule.run(world);
 }
 
-fn refresh(table: &mut InstanceTable, world: &World) -> Vec<usize> {
+struct Dirty {
+    geometry: Vec<usize>,
+    appearance: Vec<usize>,
+}
+
+impl Dirty {
+    fn is_empty(&self) -> bool {
+        self.geometry.is_empty() && self.appearance.is_empty()
+    }
+
+    #[track_caller]
+    fn assert_slots(&self, geometry: &[usize], appearance: &[usize]) {
+        assert_eq!(self.geometry, geometry, "geometry");
+        assert_eq!(self.appearance, appearance, "appearance");
+    }
+}
+
+fn refresh(table: &mut InstanceTable, world: &World) -> Dirty {
     table.begin_extraction();
     assert!(table.sync(world, &LodViews::default()));
-    table.dirty.extend(table.dirty_appearances.drain(..));
-    std::mem::take(&mut table.dirty).into_iter().collect()
+    Dirty {
+        geometry: std::mem::take(&mut table.dirty).into_iter().collect(),
+        appearance: std::mem::take(&mut table.dirty_appearances),
+    }
 }
 
 #[test]
@@ -64,12 +83,12 @@ fn removing_draws_repairs_dense_slots_and_preserves_extraction_order() {
     });
     propagate(&mut world);
     let mut table = InstanceTable::default();
-    assert_eq!(refresh(&mut table, &world), [0, 1, 2]);
+    refresh(&mut table, &world).assert_slots(&[0, 1, 2], &[0, 1, 2]);
     assert!(!table.sync(&world, &LodViews::default()));
     assert!(refresh(&mut table, &world).is_empty());
 
     world.despawn(first);
-    assert_eq!(refresh(&mut table, &world), [0]);
+    refresh(&mut table, &world).assert_slots(&[0], &[]);
     assert_eq!(table.authored_slot(last).unwrap(), 0);
     assert_eq!(table.authored_slot(middle).unwrap(), 1);
     let mut query = world.query::<(Entity, &Mesh3d)>();
@@ -84,10 +103,10 @@ fn removing_draws_repairs_dense_slots_and_preserves_extraction_order() {
     );
 
     world.entity_mut(last).insert(InheritedVisibility::HIDDEN);
-    assert_eq!(refresh(&mut table, &world), [0]);
+    refresh(&mut table, &world).assert_slots(&[0], &[]);
     assert_eq!(table.authored_slot(middle).unwrap(), 0);
     world.entity_mut(last).insert(InheritedVisibility::VISIBLE);
-    assert_eq!(refresh(&mut table, &world), [1]);
+    refresh(&mut table, &world).assert_slots(&[1], &[1]);
     world.get_mut::<Transform3d>(last).unwrap().scale = Vec3::ZERO;
     propagate(&mut world);
     assert!(refresh(&mut table, &world).is_empty());
@@ -96,7 +115,7 @@ fn removing_draws_repairs_dense_slots_and_preserves_extraction_order() {
     let world_id = table.world();
     let mut other = World::new();
     other.spawn(mesh);
-    assert_eq!(refresh(&mut table, &other), [0]);
+    refresh(&mut table, &other).assert_slots(&[0], &[0]);
     assert_ne!(table.world(), world_id);
     assert_eq!(table.data.len(), 1);
     assert!(refresh(&mut table, &other).is_empty());
@@ -183,7 +202,7 @@ fn mesh_and_transform_edits_survive_the_change_detection_age_limit() {
         .unwrap()
         .set_last_changed(edit_tick);
 
-    assert_eq!(refresh(&mut table, &world), [0]);
+    refresh(&mut table, &world).assert_slots(&[0], &[]);
     assert!(Arc::ptr_eq(&table.draws[0].mesh.0, &replacement));
     assert_eq!(Vec3::from(table.draws[0].transform.translation), Vec3::X);
     assert!(refresh(&mut table, &world).is_empty());
@@ -215,7 +234,7 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
     let first = world.spawn((mesh.clone(), standard.clone())).id();
     let second = world.spawn((mesh, standard)).id();
     let mut table = InstanceTable::default();
-    assert_eq!(refresh(&mut table, &world), [0, 1]);
+    refresh(&mut table, &world).assert_slots(&[0, 1], &[0, 1]);
     assert_eq!(table.draws[0].material, table.draws[1].material);
 
     *world
@@ -228,7 +247,7 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
     .unwrap();
     let standard = snapshot(&world);
     world.entity_mut(second).insert(standard);
-    assert_eq!(refresh(&mut table, &world), [1]);
+    refresh(&mut table, &world).assert_slots(&[1], &[]);
     assert!(table.materials.get(table.draws[0].material).alpha == PsoAlphaMode::Opaque);
     assert!(
         table.materials.get(table.draws[1].material).alpha
@@ -353,7 +372,7 @@ fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
     assert!(table.draws[slot].bounds.unwrap().max().y > initial_bounds.max().y + 0.4);
     assert!(refresh(&mut table, &world).is_empty());
     world.despawn(joint);
-    assert_eq!(refresh(&mut table, &world), [slot]);
+    refresh(&mut table, &world).assert_slots(&[slot], &[]);
     assert_eq!(table.data[slot].skin_count, 0);
     assert!(released.upgrade().is_some());
     world.despawn(entity);
@@ -421,7 +440,7 @@ fn multi_mesh_shares_deformation_and_encloses_authored_and_deformed_bounds() {
         .id();
     propagate(&mut world);
     let mut table = InstanceTable::default();
-    assert_eq!(refresh(&mut table, &world), [0, 1]);
+    refresh(&mut table, &world).assert_slots(&[0, 1], &[0, 1]);
     assert_eq!(
         table.joints,
         [Mat4::from_translation(joint_offset).to_cols_array_2d()]
@@ -482,7 +501,7 @@ fn multi_mesh_shares_deformation_and_encloses_authored_and_deformed_bounds() {
         .instances
         .set_range(1, &[updated])
         .unwrap();
-    assert_eq!(refresh(&mut table, &world), [1]);
+    refresh(&mut table, &world).assert_slots(&[], &[1]);
     assert_eq!(table.appearances[1].custom, [0x8000_0000, 0, 0, 0]);
     assert_eq!(table.extracted, 0);
     assert_eq!(table.multi.work.appearance_only_slots, 1);
@@ -530,7 +549,7 @@ fn multi_mesh_uploads_changes_to_the_sub_ulp_translation() {
         (Vec3::from_array(data.world_from_local_rows.map(|row| row[3])) - base)
             + data.translation_low()
     };
-    assert_eq!(refresh(&mut table, &world), [0]);
+    refresh(&mut table, &world).assert_slots(&[0], &[0]);
     assert_eq!(relative(table.data[0]), Vec3::new(0.5, 0.0, -4.0));
     let bounds = table.draws[0].bounds.unwrap();
     assert!(bounds.min().x <= base.x && bounds.max().x > base.x);
@@ -543,7 +562,7 @@ fn multi_mesh_uploads_changes_to_the_sub_ulp_translation() {
         .instances
         .set_range(0, &[record(local + 0.125 * Vec3::X)])
         .unwrap();
-    assert_eq!(refresh(&mut table, &world), [0]);
+    refresh(&mut table, &world).assert_slots(&[0], &[]);
     assert_eq!(table.draws[0].transform, rounded);
     assert_eq!(relative(table.data[0]), Vec3::new(0.75, 0.0, -4.0));
 }
@@ -612,7 +631,7 @@ fn static_grove_reuses_order_and_extracts_only_the_changed_ordinal() {
     let mut world = World::new();
     let owner = world.spawn(grove(2048)).id();
     let mut table = InstanceTable::default();
-    assert_eq!(refresh(&mut table, &world).len(), 2048);
+    assert_eq!(refresh(&mut table, &world).geometry.len(), 2048);
     assert_eq!(table.extracted, 2048);
     let order = table.order.clone();
     assert!(refresh(&mut table, &world).is_empty());
@@ -627,7 +646,7 @@ fn static_grove_reuses_order_and_extracts_only_the_changed_ordinal() {
         .instances
         .set_range(1357, &[edit])
         .unwrap();
-    assert_eq!(refresh(&mut table, &world), [order[1357]]);
+    refresh(&mut table, &world).assert_slots(&[order[1357]], &[]);
     assert_eq!(table.extracted, 1);
     assert_eq!(table.order, order);
     assert_eq!(table.draws[order[1357]].transform, edit.transform);
@@ -752,7 +771,7 @@ fn static_mesh_tables_check_membership_ticks_origin_and_asset_replacement() {
     assert_eq!(table.extracted, 0);
     world.get_mut::<Transform3d>(entity).unwrap().translation = Vec3::Z;
     propagate(&mut world);
-    assert_eq!(refresh(&mut table, &world), [42]);
+    refresh(&mut table, &world).assert_slots(&[42], &[]);
     world.entity_mut(entity).insert(InheritedVisibility::HIDDEN);
     refresh(&mut table, &world);
     assert!(table.authored_slot(entity).is_none());
@@ -809,7 +828,7 @@ fn dynamic_table_does_not_invalidate_other_static_tables() {
     refresh(&mut table, &world);
     world.get_mut::<MaterialInstanceData3d>(actor).unwrap().0 = Vec4::ZERO;
     let slot = table.authored_slot(actor).unwrap();
-    assert_eq!(refresh(&mut table, &world), [slot]);
+    refresh(&mut table, &world).assert_slots(&[], &[slot]);
     assert_eq!(table.extracted, 1);
 }
 
@@ -847,7 +866,7 @@ fn static_mesh_same_table_sparse_rows_and_swap_removal() {
     for row in [0, 25_000, 49_999] {
         world.get_mut::<Transform3d>(ids[row]).unwrap().translation = Vec3::Y;
         propagate(&mut world);
-        assert_eq!(refresh(&mut table, &world), [row]);
+        refresh(&mut table, &world).assert_slots(&[row], &[]);
         assert_eq!(table.mesh_calls, 1);
         assert_static_parity(&world, &table);
     }
@@ -891,7 +910,7 @@ fn static_mesh_parent_propagation_and_custom_material_fallback() {
         .unwrap()
         .translation = Vec3::X;
     propagate(&mut world);
-    assert_eq!(refresh(&mut table, &world), [1]);
+    refresh(&mut table, &world).assert_slots(&[1], &[]);
     assert_eq!(table.mesh_calls, 1);
     assert_eq!(table.draws[1].transform.translation, Vec3::X.into());
     let shader = |value| {
@@ -1146,7 +1165,8 @@ fn multi_mesh_3d_sparse_and_consecutive_edits_extract_only_dirty_slots() {
     let mut table = InstanceTable::default();
     let initial_dirty = refresh(&mut table, &world);
     assert_eq!(table.extracted, COUNT);
-    assert_eq!(initial_dirty.len(), COUNT);
+    assert_eq!(initial_dirty.geometry.len(), COUNT);
+    assert_eq!(initial_dirty.appearance.len(), COUNT);
     assert_eq!(table.order.len(), COUNT);
 
     // Idle frame extracts zero instances.
@@ -1183,7 +1203,8 @@ fn multi_mesh_3d_sparse_and_consecutive_edits_extract_only_dirty_slots() {
         table.extracted, 2,
         "head+tail consecutive set_range edits must extract exactly 2 of 50,000 instances"
     );
-    assert_eq!(head_tail_dirty.len(), 2);
+    assert_eq!(head_tail_dirty.geometry.len(), 2);
+    assert!(head_tail_dirty.appearance.is_empty());
     assert_eq!(table.order.len(), COUNT);
     assert_eq!(
         table.data[table.order[0]].world_from_local_rows[0][3],
@@ -1224,7 +1245,8 @@ fn multi_mesh_3d_sparse_and_consecutive_edits_extract_only_dirty_slots() {
     }
     let interior_dirty = refresh(&mut table, &world);
     assert_eq!(table.extracted, 2);
-    assert_eq!(interior_dirty.len(), 2);
+    assert_eq!(interior_dirty.geometry.len(), 2);
+    assert!(interior_dirty.appearance.is_empty());
     assert_eq!(
         table.data[table.order[1_000]].world_from_local_rows[0][3],
         1_000.5
@@ -1257,7 +1279,8 @@ fn multi_mesh_3d_sparse_and_consecutive_edits_extract_only_dirty_slots() {
     }
     let dispersed_dirty = refresh(&mut table, &world);
     assert_eq!(table.extracted, 16);
-    assert_eq!(dispersed_dirty.len(), 16);
+    assert_eq!(dispersed_dirty.geometry.len(), 16);
+    assert!(dispersed_dirty.appearance.is_empty());
 }
 
 #[test]
@@ -1386,7 +1409,7 @@ fn static_mesh_detects_bypassed_instance_bits_once() {
         .bypass_change_detection()
         .0 = value;
     let slot = table.authored_slot(ids[1]).unwrap();
-    assert_eq!(refresh(&mut table, &world), [slot]);
+    refresh(&mut table, &world).assert_slots(&[], &[slot]);
     assert_eq!(table.mesh_calls, 1);
     assert_eq!(
         table.appearances[slot].custom,

@@ -1242,6 +1242,30 @@ fn rotating_bones_use_the_previous_palette_for_both_skin_components() {
             }
         }
         readback.capture("skinned-motion", samples);
+        let motion_bytes = |harness: &mut Harness| {
+            harness
+                .runner
+                .renderer_mut()
+                .passes_mut()
+                .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+                .unwrap()
+                .multi_mesh_update_metrics()
+                .motion_upload_bytes
+        };
+        assert_eq!(motion_bytes(&mut harness), 2 * (224 + 64));
+        // After switching to displacement, the history capture writes the palettes.
+        // Replaying that buffer does not upload them a second time.
+        harness.change(|world| {
+            world.entity_mut(direct).insert(Material3d::from_wgsl(
+                "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+                    return VertexDisplacement(input.instance_color.xyz * 0.01, input.world_normal, input.world_tangent);
+                }",
+            ).unwrap());
+        });
+        for _ in 0..3 {
+            harness.frame();
+        }
+        assert_eq!(motion_bytes(&mut harness), 2 * 64);
     }
 }
 
@@ -1800,13 +1824,22 @@ fn consecutive_submissions_use_the_immediately_previous_morph_pose() {
         harness.change(|world| world.get_mut::<MorphWeights3d>(wall).unwrap().weights[0] = weight);
         harness.runner.runtime_mut().drive(STEP).unwrap();
         let runtime = harness.runner.runtime();
-        render_offscreen_frame(
+        let output = render_offscreen_frame(
             &mut renderer,
             runtime.world(),
             index,
             runtime.generation().into(),
         )
-        .unwrap()
+        .unwrap();
+        let work = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .multi_mesh_update_metrics();
+        // The first replay populates the pose. The next repacks its weight offset as
+        // the current weight becomes zero. Each also uploads one historical weight.
+        assert_eq!(work.motion_upload_bytes, 224 + 4);
+        output
     };
     let second = submit(2, 0.36);
     assert_eq!(second.report.ticket.status(), GpuWorkStatus::Pending);

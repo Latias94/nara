@@ -39,7 +39,7 @@ pub struct MultiMesh3dInstance {
 impl PartialEq for MultiMesh3dInstance {
     fn eq(&self, other: &Self) -> bool {
         self.transform == other.transform
-            && self.color == other.color
+            && self.color.to_array().map(f32::to_bits) == other.color.to_array().map(f32::to_bits)
             && self.bounds == other.bounds
             && self.custom.to_array().map(f32::to_bits) == other.custom.to_array().map(f32::to_bits)
     }
@@ -189,16 +189,16 @@ impl MultiMesh3dInstances {
         self.edit_field(
             edits,
             |bits| Vec4::from_array(bits.map(f32::from_bits)),
-            |r| r.custom.to_array().map(f32::to_bits),
+            |r| r.custom,
             |r, v| r.custom = v,
         )
     }
 
-    fn edit_field<T: Copy + PartialEq>(
+    fn edit_field<T: Copy>(
         &mut self,
         edits: &[(usize, &[T])],
         decode: impl Fn(T) -> Vec4,
-        read: impl Fn(&MultiMesh3dInstance) -> T,
+        read: impl Fn(&MultiMesh3dInstance) -> Vec4,
         write: impl Fn(&mut MultiMesh3dInstance, Vec4),
     ) -> Result<(), MultiMesh3dInstancesError> {
         use MultiMesh3dInstancesError::{InvalidInstance, OutOfRange};
@@ -217,25 +217,25 @@ impl MultiMesh3dInstances {
         // Stream ordered edits directly. Resolve overlaps before comparing or taking a COW copy.
         let values = edits
             .iter()
-            .flat_map(|&(first, values)| (first..).zip(values.iter().copied()));
+            .flat_map(|&(first, values)| (first..).zip(values.iter().copied().map(&decode)));
         if ordered {
-            return self.apply_field(values, read, |r, v| write(r, decode(v)));
+            return self.apply_field(values, read, write);
         }
         let final_values: std::collections::BTreeMap<_, _> = values.collect();
-        self.apply_field(final_values.iter().map(|(&i, &v)| (i, v)), read, |r, v| {
-            write(r, decode(v))
-        })
+        self.apply_field(final_values.iter().map(|(&i, &v)| (i, v)), read, write)
     }
 
-    fn apply_field<T: Copy + PartialEq>(
+    fn apply_field(
         &mut self,
-        changes: impl Iterator<Item = (usize, T)> + Clone,
-        read: impl Fn(&MultiMesh3dInstance) -> T,
-        write: impl Fn(&mut MultiMesh3dInstance, T),
+        changes: impl Iterator<Item = (usize, Vec4)> + Clone,
+        read: impl Fn(&MultiMesh3dInstance) -> Vec4,
+        write: impl Fn(&mut MultiMesh3dInstance, Vec4),
     ) -> Result<(), MultiMesh3dInstancesError> {
         let mut spans = Vec::new();
         for (index, value) in changes.clone() {
-            if read(&self.records[index]) != value {
+            if read(&self.records[index]).to_array().map(f32::to_bits)
+                != value.to_array().map(f32::to_bits)
+            {
                 extend_span(&mut spans, index);
             }
         }
@@ -245,9 +245,7 @@ impl MultiMesh3dInstances {
         let revision = next_revision()?;
         let records = Arc::make_mut(&mut self.records);
         for (index, value) in changes {
-            if read(&records[index]) != value {
-                write(&mut records[index], value);
-            }
+            write(&mut records[index], value);
         }
         self.history.record(self.revision, spans);
         self.revision = revision;

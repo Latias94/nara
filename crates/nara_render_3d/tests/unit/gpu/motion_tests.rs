@@ -1,4 +1,23 @@
 use super::*;
+
+#[test]
+fn motion_history_obeys_the_matrix_aligned_binding_limit() {
+    const LIMIT: u64 = 128 << 20;
+    let stride = size_of::<super::super::instances::DrawAppearance>() as u64;
+    for slots in 1..=2 {
+        assert_eq!(
+            history_size(LIMIT - 64, stride * slots, LIMIT).unwrap(),
+            LIMIT
+        );
+    }
+    for (joints, slots) in [(LIMIT, 1), (LIMIT - 64, 3), (u64::MAX, 1)] {
+        assert!(matches!(
+            history_size(joints, stride * slots, LIMIT),
+            Err(WgpuRenderError::Capacity("3D motion history"))
+        ));
+    }
+}
+
 #[test]
 fn static_previous_poses_write_zero_bytes_and_one_move_writes_one_pose() {
     let resident =

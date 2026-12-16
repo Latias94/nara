@@ -86,10 +86,17 @@ pub(super) struct DrawData {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct DrawAppearance {
     pub(super) custom: [u32; 4],
     pub(super) instance_color: [f32; 4],
+}
+
+impl PartialEq for DrawAppearance {
+    fn eq(&self, other: &Self) -> bool {
+        self.custom == other.custom
+            && self.instance_color.map(f32::to_bits) == other.instance_color.map(f32::to_bits)
+    }
 }
 
 impl DrawAppearance {
@@ -112,7 +119,8 @@ pub struct MultiMesh3dUpdateMetrics {
     pub appearance_only_slots: usize,
     pub appearance_upload_bytes: usize,
     pub draw_upload_bytes: usize,
-    /// Previous-pose writes across all motion-enabled views (excludes camera uniforms).
+    /// CPU writes of previous poses, joint palettes and morph weights across all motion views.
+    /// Excludes camera uniforms, padding, empty bindings and GPU copies.
     pub motion_upload_bytes: usize,
 }
 
@@ -317,10 +325,7 @@ impl super::Gpu3dPass {
     #[must_use]
     pub fn multi_mesh_update_metrics(&self) -> MultiMesh3dUpdateMetrics {
         MultiMesh3dUpdateMetrics {
-            motion_upload_bytes: self
-                .gpu
-                .as_ref()
-                .map_or(0, |gpu| gpu.motion.pose_upload_bytes),
+            motion_upload_bytes: self.motion.pose_upload_bytes,
             ..self.scene.instances.multi.work
         }
     }

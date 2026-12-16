@@ -81,7 +81,8 @@ fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw
     var custom = vec4f(0.0);
     var tint = vec4f(1.0);
     let history = nara_motion_view.first_instance_and_reset.w;
-    if history != 0u {
+    // Ordinary draws can follow the last displaced slot in this view.
+    if history != 0u && history - 1u + draw.morph.w / 2u < arrayLength(&nara_motion_joints) {
         let pair = nara_motion_joints[history - 1u + draw.morph.w / 2u];
         let column = (draw.morph.w % 2u) * 2u;
         custom = pair[column];

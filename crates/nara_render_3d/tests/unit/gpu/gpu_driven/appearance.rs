@@ -11,6 +11,83 @@ fn pass(probe: &mut Probe) -> &mut Gpu3dPass {
 
 #[test]
 #[ignore = "requires native Vulkan WGPU"]
+fn motion_metrics_accumulate_views_and_reset_before_target_validation() {
+    let mut probe = Probe::new();
+    for cycle in [false, true] {
+        let mut world = World::new();
+        let targets = std::array::from_fn::<_, 2, _>(|_| {
+            let image = image_target(32, 32);
+            let view = spawn_view(&mut world, image);
+            world
+                .entity_mut(view.camera_entity)
+                .insert(MotionVectors3d::default());
+            (image, view)
+        });
+        let host = world
+            .spawn((
+                MultiMesh3d::from_mesh(
+                    geometry::quad(Vec2::ONE).unwrap(),
+                    MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
+                ),
+                Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+                unlit([255; 3]),
+            ))
+            .id();
+        propagate_scene(&mut world);
+        let (image, view) = targets[0];
+        let producer = if cycle { image } else { image_target(32, 32) };
+        let first = probe.render(&world, targets);
+        probe.finish(first);
+        world
+            .get_mut::<MultiMesh3d>(host)
+            .unwrap()
+            .instances
+            .set_colors(0, &[Vec4::X])
+            .unwrap();
+        let second = probe.render(&world, targets);
+        probe.finish(second);
+        let work = pass(&mut probe).multi_mesh_update_metrics();
+        assert_eq!(work.motion_upload_bytes, 2 * 224);
+        assert_eq!(work.appearance_upload_bytes, 32);
+
+        world.entity_mut(host).insert(
+            unlit([255; 3])
+                .base_color_texture(nara_asset::TextureRef::render_target(producer.image())),
+        );
+        let mut views = ExtractedViews::default();
+        views.push(view);
+        probe.frame += 1;
+        let packet = build_image_render_frame_packet(probe.generation, probe.frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let error = probe
+            .renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .err();
+        if cycle {
+            assert!(matches!(
+                error,
+                Some(WgpuRenderError::Frame(
+                    RenderFramePacketError::TargetCycle { .. }
+                ))
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                Some(WgpuRenderError::Frame(
+                    RenderFramePacketError::MissingTarget { .. }
+                ))
+            ));
+        }
+        assert_eq!(
+            pass(&mut probe).multi_mesh_update_metrics(),
+            Default::default()
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
 fn multi_mesh_50000_color_updates_skip_geometry_and_motion() {
     const COUNT: usize = 50_000;
     let mut probe = Probe::new();

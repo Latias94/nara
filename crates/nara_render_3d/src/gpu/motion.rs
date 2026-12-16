@@ -42,6 +42,8 @@ const HISTORY_CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D motion h
 
 #[derive(Default)]
 pub(super) struct MotionFrame {
+    pub(super) pose_upload_bytes: usize,
+    pending_morph_bytes: usize,
     pub(super) history: nara_render_core::gpu::ViewHistory<Snapshot>,
     previous_morphs: HashMap<(RenderViewId, u32), [u32; 4]>,
     previous_poses: Vec<DrawData>,
@@ -116,6 +118,14 @@ fn pose_key(draw: &super::instances::Draw) -> PoseKey {
     )
 }
 
+fn history_size(joints: u64, appearances: u64, limit: u64) -> Result<u64, WgpuRenderError> {
+    joints
+        .checked_add(appearances)
+        .and_then(|bytes| bytes.checked_next_multiple_of(size_of::<Matrix>() as u64))
+        .filter(|&bytes| bytes <= limit)
+        .ok_or(HISTORY_CAPACITY)
+}
+
 impl Snapshot {
     // Binding 20 holds joint matrices followed by two appearance records per matrix.
     // Copy directly on the GPU so a tint-driven displacement never dirties CPU poses.
@@ -124,16 +134,13 @@ impl Snapshot {
         context: &mut RenderPassContext<'_>,
         source: &wgpu::Buffer,
         bytes: u64,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<usize, WgpuRenderError> {
         let joints = bytemuck::cast_slice(&self.skin.matrices);
-        let needed = (joints.len() as u64 + bytes).next_multiple_of(size_of::<Matrix>() as u64);
         let limits = context.device.limits();
         let limit = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
-        if needed > limit {
-            return Err(HISTORY_CAPACITY);
-        }
+        let needed = history_size(joints.len() as u64, bytes, limit)?;
         if self.displacement.as_ref().is_none_or(|b| b.size() < needed) {
             self.displacement = Some(context.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("3D displacement history"),
@@ -149,7 +156,7 @@ impl Snapshot {
         context
             .encoder
             .copy_buffer_to_buffer(source, 0, buffer, joints.len() as u64, bytes);
-        Ok(())
+        Ok(joints.len())
     }
 
     fn pose(&self, key: PoseKey, position: usize) -> Option<&Pose> {
@@ -363,6 +370,7 @@ impl MotionFrame {
     ) -> Result<(), WgpuRenderError> {
         self.previous_morphs.clear();
         table.morph.reset_previous();
+        let current_words = table.morph.words.len();
         for view in context.frame.views() {
             let Some(settings) = views
                 .get(&view.id)
@@ -417,6 +425,7 @@ impl MotionFrame {
                 self.previous_morphs.insert((view.id, index), packed);
             }
         }
+        self.pending_morph_bytes = std::mem::size_of_val(&table.morph.words[current_words..]);
         Ok(())
     }
 
@@ -445,6 +454,7 @@ impl MotionFrame {
         self.bytes.clear();
         let uniform = MotionUniform::new(inputs, previous, draws.map_or(0, |(_, _, first)| first));
         let uniform = append(&mut self.bytes, bytemuck::bytes_of(&uniform), 1)?;
+        let mut replay_bytes = 0;
         let joints = if let Some((table, indices, _)) = draws {
             let mut rebuild = next.poses.len() != indices.len();
             next.poses.truncate(indices.len());
@@ -458,6 +468,7 @@ impl MotionFrame {
             let mut last_entity = None;
             let mut compatible = false;
             let mut displaced = false;
+            let mut appearance_slots = 0;
             let mut parameters = None;
             for (position, &index) in indices.iter().enumerate() {
                 let draw = &table.draws[index as usize];
@@ -480,9 +491,12 @@ impl MotionFrame {
                         .and_then(|sample| sample.materials.get(&draw.entity))
                         .and_then(Option::as_ref);
                     compatible = compatible_material(old, material.as_ref());
-                    displaced |= material.is_some();
+                    displaced = material.is_some();
                     parameters = old.and_then(|m| m.parameters.as_ref());
                     last_entity = Some(draw.entity);
+                }
+                if displaced {
+                    appearance_slots = appearance_slots.max(index as usize + 1);
                 }
                 if !inputs.temporal.reset_geometry {
                     // Replay uses the submitted pose and camera origin in their original basis.
@@ -554,11 +568,11 @@ impl MotionFrame {
                 next.lookup
                     .extend(next.poses.iter().enumerate().map(|(i, p)| (p.key, i)));
             }
-            if displaced {
-                next.capture_displacement(
+            if appearance_slots != 0 {
+                self.pose_upload_bytes += next.capture_displacement(
                     context,
                     appearances.ok_or(HISTORY_CAPACITY)?,
-                    std::mem::size_of_val(table.appearances.as_slice()) as u64,
+                    std::mem::size_of_val(&table.appearances[..appearance_slots]) as u64,
                 )?;
             } else {
                 next.displacement = None;
@@ -568,12 +582,11 @@ impl MotionFrame {
             } else if let Some(buffer) = previous.and_then(|p| p.displacement.as_ref()) {
                 Some(MotionPalette::Displaced(buffer.clone()))
             } else {
+                let palette = previous.map_or(&[][..], |frame| frame.skin.matrices.as_slice());
+                replay_bytes = std::mem::size_of_val(palette);
                 Some(MotionPalette::Frame(append_storage(
                     &mut self.bytes,
-                    nonempty(
-                        previous.map_or(&[], |frame| frame.skin.matrices.as_slice()),
-                        &Matrix::zeroed(),
-                    ),
+                    nonempty(palette, &Matrix::zeroed()),
                     &context.device.limits(),
                 )?))
             }
@@ -591,6 +604,7 @@ impl MotionFrame {
             };
         let (buffer, residency) =
             context.upload_buffer_with_allocation("3D motion frame", usage, &self.bytes)?;
+        self.pose_upload_bytes += replay_bytes;
         self.history
             .stage(context.frame, view, inputs.temporal, next);
         Ok(MotionUpload {
@@ -737,7 +751,6 @@ impl PoseMirror {
 
 #[derive(Default)]
 pub(super) struct MotionPipelines {
-    pub(super) pose_upload_bytes: usize,
     pub(super) prepared: Option<MotionGeometry>,
     poses: HashMap<(nara_render_core::RenderTarget, RenderViewId), PoseBuffer>,
     shader: Option<wgpu::ShaderModule>,
@@ -788,7 +801,6 @@ impl MotionBindings {
 impl MotionPipelines {
     pub(super) fn prune(&mut self, frame: u64) {
         self.prepared = None;
-        self.pose_upload_bytes = 0;
         self.groups.begin_frame();
         self.poses
             .retain(|_, poses| frame.saturating_sub(poses.used) <= 3);
@@ -901,6 +913,8 @@ impl DeviceData {
         inputs: MotionInputs,
         motion: &mut MotionFrame,
     ) -> Result<MotionGeometry, WgpuRenderError> {
+        // FrameData has uploaded the shared weights for all views of this target.
+        motion.pose_upload_bytes += std::mem::take(&mut motion.pending_morph_bytes);
         let batches = record.batches.all_opaque();
         let instances = instance_range(batches).map(|range| {
             (
@@ -939,7 +953,7 @@ impl DeviceData {
                 &mut motion.revisions,
             )?;
             let poses = poses.clone();
-            self.motion.pose_upload_bytes += buffer.mirror.stats.uploaded_bytes;
+            motion.pose_upload_bytes += buffer.mirror.stats.uploaded_bytes;
             Some((
                 poses,
                 std::mem::size_of_val(motion.previous_poses.as_slice()) as u64,
