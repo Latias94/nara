@@ -77,6 +77,16 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
+        if let Some(native) = self.native.get_mut() {
+            native.pipelines.finish_submission();
+            native.staging.finish_frame();
+            native.tiles.finish_frame();
+        }
+        self.uniform_bytes.clear();
+        self.uniform_usage.trim_vec(&mut self.uniform_bytes);
+        for view in &mut self.prepared {
+            view.draw_usage.trim_vec(&mut view.draws);
+        }
         self.particle_simulation.finish(submitted);
         self.captures.clear();
         if !self.auxiliary.particles.is_empty() {
@@ -122,6 +132,9 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn abort_frame(&mut self) {
+        if let Some(native) = self.native.get_mut() {
+            native.pipelines.finish_submission();
+        }
         self.particle_simulation.finish(false);
         self.clear_capture();
         self.lighting.abort_frame();

@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use nara_core::Vec2;
 use nara_render_core::{
     CapturedRenderTime, ExtractedView,
@@ -29,6 +27,7 @@ use super::{
 #[derive(Default)]
 pub(super) struct PreparedView {
     pub(super) draws: Vec<Draw>,
+    pub(super) draw_usage: crate::sprite_render::capacity::Usage,
     pub(super) canvas_commands: CanvasCommands,
     pub(super) view_binding: Option<wgpu::BindGroup>,
     pub(super) canvas_uniforms: Option<wgpu::Buffer>,
@@ -44,6 +43,7 @@ pub(super) struct NativeScene {
     pub(super) materials: LastGoodMaterials,
     pub(super) diagnostics: MaterialDrawDiagnostics2d,
     pub(super) tiles: TileBuffers,
+    pub(super) staging: FrameGeometry,
     pub(super) meshes: MeshBuffers2d,
     pub(super) palettes: skin::PaletteBuffers,
     pub(super) multi_meshes: MultiMeshBuffers,
@@ -68,7 +68,7 @@ impl SpriteTilePass {
             return;
         }
         let mut scene = self.native.borrow_mut();
-        let submission = self.frame.saturating_add(1);
+        let submission = self.frame;
         let Some(native) = scene.as_mut() else { return };
         let target = lighting.draw_target(graph.format());
         for &index in candidates {
@@ -135,8 +135,8 @@ impl SpriteTilePass {
         let submission = self.frame;
         let native = NativeScene::get(self.native.get_mut(), ctx.gpu_context(), submission);
         native.diagnostics = self.diagnostics.clone();
-        let mut custom = HashMap::new();
-        let selected;
+        let staging = std::mem::take(&mut native.staging);
+        let mut selected = Vec::new();
         let mut geometry = if self.custom_batches.iter().all(Vec::is_empty) {
             let batches =
                 self.sprites
@@ -151,6 +151,7 @@ impl SpriteTilePass {
                         ))
                     });
             FrameGeometry::collect(
+                staging,
                 views,
                 batches,
                 &self.view_lighting,
@@ -166,12 +167,10 @@ impl SpriteTilePass {
             )?;
             let batches = selected.iter().map(|selected| {
                 let batch = selected.batch.as_ref();
-                if let Some(material) = selected.material.as_deref() {
-                    custom.insert(std::ptr::from_ref(batch), material);
-                }
                 (selected.view_index, selected.position, batch)
             });
             FrameGeometry::collect(
+                staging,
                 views,
                 batches,
                 &self.view_lighting,
@@ -179,6 +178,12 @@ impl SpriteTilePass {
             )?
         };
 
+        // Stock batches retain their packet index even when a target filters views.
+        // Custom material selection can split one packet batch into multiple runs.
+        let batch_for = |draw: &BatchGeometry| match selected.get(draw.source_index) {
+            Some(source) => source.batch.as_ref(),
+            None => &self.sprites.as_slice()[draw.position.0],
+        };
         let alignment = ctx
             .device
             .limits()
@@ -188,6 +193,7 @@ impl SpriteTilePass {
         pack_uniforms(
             uniform_bytes,
             &mut geometry,
+            batch_for,
             views,
             (packet.captured_time(), self.globals),
             native.tile_projection,
@@ -197,6 +203,7 @@ impl SpriteTilePass {
             .pack_uniforms(uniform_bytes, alignment as usize)?;
         self.canvas
             .pack_uniforms(uniform_bytes, alignment as usize)?;
+        self.uniform_usage.observe(uniform_bytes.len());
         let uniforms = (!uniform_bytes.is_empty())
             .then(|| {
                 ctx.upload_buffer(
@@ -233,13 +240,13 @@ impl SpriteTilePass {
                 )
             })
             .transpose()?;
-        let mut chunks = HashMap::new();
+        let staging = &mut geometry;
 
         let mesh_transforms = self.auxiliary.prepare_transforms(ctx)?;
         let mut mesh_instance = 0u32;
         for (index, ((view, geometry), lighting)) in views
             .iter()
-            .zip(geometry.views)
+            .zip(&staging.views)
             .zip(&self.view_lighting)
             .enumerate()
         {
@@ -251,11 +258,16 @@ impl SpriteTilePass {
             let mut meshes = self.auxiliary.for_view(index).iter().enumerate().peekable();
             // Write directly into the retained draw vector. A sprite-only view has no
             // intermediate draw or merge allocation, even in a frame with meshes elsewhere.
-            for draw in geometry.batches {
-                let normal_mapped = lighting.normal_mapped(draw.batch);
-                let buffer: &wgpu::Buffer = if let Some(chunk) = &draw.batch.tile_chunk {
-                    let key = (chunk.entity, chunk.change.coord, chunk.geometry.as_ptr());
-                    match chunks.entry(key) {
+            for draw in &geometry.batches {
+                let batch = batch_for(draw);
+                let normal_mapped = lighting.normal_mapped(batch);
+                let buffer: &wgpu::Buffer = if let Some(chunk) = &batch.tile_chunk {
+                    let key = (
+                        chunk.entity,
+                        chunk.change.coord,
+                        chunk.geometry.as_ptr().addr(),
+                    );
+                    match staging.chunks.entry(key) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             entry.insert(native.tiles.prepare(
@@ -267,7 +279,7 @@ impl SpriteTilePass {
                         }
                     }
                 } else {
-                    let buffer = if draw.batch.kind == SpriteBatchKind::Trail {
+                    let buffer = if batch.kind == SpriteBatchKind::Trail {
                         &trails
                     } else if normal_mapped {
                         &normals
@@ -278,13 +290,19 @@ impl SpriteTilePass {
                         "scene instance buffer is missing",
                     ))?
                 };
-                let key = native.pipeline_key(draw.batch, target, lighting);
+                let key = native.pipeline_key(batch, target, lighting);
                 let mut sprite = native.prepare_draw(
                     ctx,
-                    &draw,
+                    draw,
+                    batch,
                     buffer,
                     uniforms.as_ref().zip(draw.uniform_offset),
-                    (key, custom.get(&std::ptr::from_ref(draw.batch)).copied()),
+                    (
+                        key,
+                        selected
+                            .get(draw.source_index)
+                            .and_then(|source| source.material.as_deref()),
+                    ),
                 )?;
                 sprite.view_binding = uniforms
                     .as_ref()
@@ -292,7 +310,7 @@ impl SpriteTilePass {
                     .map(|(buffer, offset)| native.bind_view(ctx, buffer, offset))
                     .transpose()?;
                 if sprite.projection == Projection::TileImmediate
-                    && let Some(chunk) = &draw.batch.tile_chunk
+                    && let Some(chunk) = &batch.tile_chunk
                     && chunk.world_translation != Vec2::ZERO
                 {
                     sprite.immediates = Some(WgpuTileView::projecting_translation(
@@ -345,8 +363,11 @@ impl SpriteTilePass {
             if lighting.canvas {
                 prepared.canvas_uniforms = uniforms.clone();
             }
+            prepared.draw_usage.observe(prepared.draws.len());
             prepared.immediates = immediates;
         }
+        staging.finish_target();
+        native.staging = geometry;
         Ok(())
     }
 }
@@ -372,6 +393,7 @@ impl NativeScene {
             materials: LastGoodMaterials::default(),
             diagnostics: MaterialDrawDiagnostics2d::default(),
             tiles: TileBuffers::default(),
+            staging: FrameGeometry::default(),
             meshes: MeshBuffers2d::default(),
             palettes: skin::PaletteBuffers::default(),
             multi_meshes: MultiMeshBuffers::default(),
@@ -431,12 +453,12 @@ impl NativeScene {
     fn prepare_draw(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-        geometry: &BatchGeometry<'_>,
+        geometry: &BatchGeometry,
+        batch: &SpriteBatch,
         buffer: &wgpu::Buffer,
         uniform: Option<(&wgpu::Buffer, u64)>,
         (key, active): (DrawPipelineKey, Option<&BoundMaterial>),
     ) -> Result<Draw, WgpuRenderError> {
-        let batch = geometry.batch;
         let (pipelines, texture, material) = if let Some(active) = active {
             let (buffer, offset) = uniform.ok_or_else(|| {
                 WgpuRenderError::Validation(
@@ -497,9 +519,10 @@ impl NativeScene {
     }
 }
 
-pub(super) fn pack_uniforms(
+pub(super) fn pack_uniforms<'a>(
     bytes: &mut Vec<u8>,
-    geometry: &mut FrameGeometry<'_>,
+    geometry: &mut FrameGeometry,
+    batch_for: impl Fn(&BatchGeometry) -> &'a SpriteBatch,
     views: &[ExtractedView],
     (time, globals): (
         Option<CapturedRenderTime>,
@@ -510,15 +533,18 @@ pub(super) fn pack_uniforms(
 ) -> Result<(), WgpuRenderError> {
     let alignment = alignment.max(4) as usize;
     bytes.clear();
-    let mut material_offsets = HashMap::new();
+    let material_offsets = &mut geometry.material_offsets;
+    let shifted_views = &mut geometry.shifted_views;
+    let geometry_shifted_usage = &mut geometry.shifted_usage;
+    material_offsets.clear();
     for (geometry, view) in geometry.views.iter_mut().zip(views) {
-        let mut shifted_views = HashMap::new();
+        shifted_views.clear();
         for draw in &mut geometry.batches {
-            let material = draw.batch.material_extension.as_ref();
-            let projection = tile_projection.for_batch(draw.batch);
+            let batch = batch_for(draw);
+            let material = batch.material_extension.as_ref();
+            let projection = tile_projection.for_batch(batch);
             if projection.needs_view_uniform(material.is_some()) {
-                let translation = draw
-                    .batch
+                let translation = batch
                     .tile_chunk
                     .as_ref()
                     .map_or(Vec2::ZERO, |chunk| chunk.world_translation);
@@ -551,7 +577,7 @@ pub(super) fn pack_uniforms(
                 continue;
             };
             let offset =
-                match material_offsets.entry(std::sync::Arc::as_ptr(material)) {
+                match material_offsets.entry(std::sync::Arc::as_ptr(material).addr()) {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
                         append_uniform(bytes, alignment, material.binding.uniform_bytes())?,
@@ -559,6 +585,7 @@ pub(super) fn pack_uniforms(
                 };
             draw.uniform_offset = Some(offset);
         }
+        geometry_shifted_usage.observe(shifted_views.len());
     }
     Ok(())
 }

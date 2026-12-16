@@ -159,6 +159,7 @@ fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
         )
         .unwrap()
         .unwrap();
+    assert_eq!(layout.decals.len(), 2_048 * size_of::<DecalData>());
     let uploaded = gpu.bytes[layout.decals]
         .as_chunks::<{ size_of::<DecalData>() }>()
         .0
@@ -179,7 +180,7 @@ fn each_view_uploads_its_own_decal_budget() {
     let mut world = World::new();
     let layer_a = RenderLayers::DEFAULT;
     let layer_b = RenderLayers::layer(3);
-    for order in 0..130 {
+    for order in 0..Decal3d::MAX_PER_FRAME as i32 + 2 {
         world.spawn((
             Decal3d {
                 order,
@@ -192,7 +193,7 @@ fn each_view_uploads_its_own_decal_budget() {
     world.spawn((
         Decal3d {
             color: Color::rgba(accent[0], accent[1], accent[2], accent[3]),
-            order: 130,
+            order: Decal3d::MAX_PER_FRAME as i32 + 2,
             ..Default::default()
         },
         layer_b,
@@ -601,4 +602,97 @@ fn check_shader_bindings(wgsl: &str, multisampled: bool) {
         module.types[binding(6).ty].inner,
         naga::TypeInner::Sampler { comparison: false }
     ));
+}
+
+#[test]
+fn decal_storage_checks_both_binding_and_aligned_buffer_limits() {
+    for (binding, buffer) in [(95, 1024), (96, 351)] {
+        let limits = wgpu::Limits {
+            max_storage_buffer_binding_size: binding,
+            max_buffer_size: buffer,
+            min_storage_buffer_offset_alignment: 256,
+            ..Default::default()
+        };
+        let mut bytes = vec![0; 4];
+        assert!(matches!(
+            append_storage(&mut bytes, &[0; 96], &limits),
+            Err(WgpuRenderError::Capacity(_))
+        ));
+        assert_eq!(bytes.len(), 4);
+    }
+}
+
+#[test]
+fn draw_groups_release_earlier_runs_when_a_later_upload_fails() {
+    let mut storage = Vec::new();
+    let reference = std::sync::Arc::new(());
+    for error in [WgpuRenderError::TargetsBusy, CAPACITY] {
+        let result = (|| -> Result<(), WgpuRenderError> {
+            let scratch = DrawGroups(&mut storage);
+            scratch.0.push(reference.clone());
+            Err(error)?
+        })();
+        assert!(result.is_err());
+        assert_eq!(std::sync::Arc::strong_count(&reference), 1);
+        assert!(storage.is_empty());
+        assert!(storage.capacity() > 0);
+    }
+}
+
+#[test]
+fn two_full_views_keep_all_alternating_decal_runs_until_idle() {
+    let mut world = World::new();
+    let image = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        image,
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255; 4],
+        )
+        .unwrap(),
+    );
+    for order in 0..2048 {
+        let mut entity = world.spawn(Decal3d {
+            order,
+            ..Default::default()
+        });
+        if order % 2 == 0 {
+            entity.insert(DecalMaterial3d::from_image(image));
+        }
+    }
+    let mut scene = DecalScene::default();
+    scene.capture(
+        &world,
+        std::iter::once((RenderLayers::ALL, frustum_at(0.0))),
+    );
+    let mut gpu = GpuDecals::default();
+    let mut cache = DecalGroups::new();
+    let mut keys = Vec::new();
+    for x in [0.0, 0.1] {
+        let view = orthographic_view_at(x);
+        gpu.prepare(
+            &scene,
+            (&view, &RenderLayers::DEFAULT.into(), Default::default()),
+            ViewFog::default(),
+            false,
+            &wgpu::Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(gpu.runs.len(), 2048);
+        for run in &gpu.runs {
+            let key = ((view.id, run.clusters.clone()), [None; 3]);
+            cache.get(&key, 1, || keys.len());
+            keys.push(key);
+        }
+    }
+    assert_eq!(cache.entries.len(), 4096);
+    for (index, key) in keys.iter().enumerate() {
+        assert_eq!(cache.get(key, 1, || panic!("active run evicted")), index);
+    }
+    cache.begin_frame(2);
+    cache.begin_frame(3);
+    assert_eq!(cache.entries.len(), 2048);
 }

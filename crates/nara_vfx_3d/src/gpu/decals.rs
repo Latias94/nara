@@ -11,9 +11,9 @@ use nara_ecs::{CachedQuery, Entity, World};
 use nara_render_core::{
     ExtractedView,
     gpu::{
-        RasterPipeline, RenderPassContext, RenderPipelineCache, RenderTargetView,
-        ResidencyBindGroupCache, WgpuRenderError, begin_raster_pass, bind_group, buffer_binding,
-        color_attachment, sampler_binding, set_viewport, texture_binding, validate_viewport,
+        GpuAllocationId, RasterPipeline, RenderPassContext, RenderPipelineCache, RenderTargetView,
+        WgpuRenderError, begin_raster_pass, bind_group, buffer_binding, color_attachment,
+        sampler_binding, set_viewport, texture_binding, validate_viewport,
     },
 };
 use nara_render_data::RenderLayers;
@@ -208,25 +208,64 @@ struct DecalGroupKey {
     sampler: wgpu::Sampler,
 }
 
-#[derive(Default)]
+type Residency = [Option<GpuAllocationId>; 3];
+type DecalGroups<K, V> =
+    super::active_groups::ActiveGroups<(K, Residency), V, { Decal3d::MAX_PER_FRAME }>;
+
+fn live(ids: &Residency) -> bool {
+    ids.iter().flatten().all(|id| id.is_live())
+}
+
+// The scratch allocation is reusable. Its references must never outlive recording,
+// even when a later image in the run list is still being uploaded.
+struct DrawGroups<'a, T>(&'a mut Vec<T>);
+impl<T> Drop for DrawGroups<'_, T> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
 pub(super) struct GpuDecals {
     gpu: Option<DecalPipelines>,
-    groups: ResidencyBindGroupCache<DecalGroupKey>,
+    groups: DecalGroups<DecalGroupKey, wgpu::BindGroup>,
     data: Vec<DecalData>,
     clusters: ClusterLists,
     bytes: Vec<u8>,
     runs: Vec<DecalRun>,
+    draw_groups: Vec<wgpu::BindGroup>,
     boxes: Vec<nara_core::Aabb3d>,
 }
 
+impl Default for GpuDecals {
+    fn default() -> Self {
+        Self {
+            gpu: None,
+            groups: DecalGroups::new(),
+            data: Vec::new(),
+            clusters: ClusterLists::default(),
+            bytes: Vec::new(),
+            runs: Vec::new(),
+            draw_groups: Vec::new(),
+            boxes: Vec::new(),
+        }
+    }
+}
+
 impl GpuDecals {
-    pub(super) fn begin_frame(&mut self) {
-        self.groups.begin_frame();
+    pub(super) fn begin_frame(&mut self, frame: u64) {
+        self.abort_frame();
+        self.groups.entries.retain(|(_, ids), _| live(ids));
+        self.groups.begin_frame(frame);
+    }
+
+    pub(super) fn abort_frame(&mut self) {
+        self.draw_groups.clear();
     }
 
     pub(super) fn clear_caches(&mut self) {
         self.gpu = None;
-        self.groups.clear();
+        self.groups.entries.clear();
+        self.draw_groups.clear();
     }
 
     /// Loads scene color and reconstructs the projection at the matching depth sample.
@@ -238,6 +277,7 @@ impl GpuDecals {
         view: EffectView3d<'_>,
         targets: DecalTargets3d<'_>,
     ) -> Result<(), WgpuRenderError> {
+        self.draw_groups.clear();
         let EffectView3d {
             view,
             visibility,
@@ -289,10 +329,11 @@ impl GpuDecals {
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
         let excluded_depth = excluded.unwrap_or(depth).view;
         let excluded_alloc = excluded_residency.or(depth_residency);
-        let mut groups = Vec::new();
-        groups
-            .try_reserve_exact(self.runs.len())
-            .map_err(|_| CAPACITY)?;
+        let scratch = DrawGroups(&mut self.draw_groups);
+        let groups = &mut *scratch.0;
+        let ids = [Some(buffer_alloc), depth_residency, excluded_alloc];
+        let cacheable = live(&ids);
+        groups.try_reserve(self.runs.len()).map_err(|_| CAPACITY)?;
         for run in &self.runs {
             let image = match &scene.items[run.texture_source].image {
                 Some(image) => context.sampled_image(image)?,
@@ -309,26 +350,27 @@ impl GpuDecals {
                 image: image.clone(),
                 sampler: sampler.clone(),
             };
-            let group = self.groups.optional(
-                key,
-                [Some(buffer_alloc), depth_residency, excluded_alloc],
-                || {
-                    bind_group(
-                        context.device,
-                        LABEL,
-                        &bind_group_layout,
-                        &[
-                            buffer_entry(0, &buffer, &layout.view),
-                            texture_binding(1, depth.view),
-                            buffer_entry(2, &buffer, &layout.decals),
-                            buffer_entry(3, &buffer, &run.clusters),
-                            texture_binding(4, excluded_depth),
-                            texture_binding(5, &image),
-                            sampler_binding(6, &sampler),
-                        ],
-                    )
-                },
-            );
+            let create = || {
+                bind_group(
+                    context.device,
+                    LABEL,
+                    &bind_group_layout,
+                    &[
+                        buffer_entry(0, &buffer, &layout.view),
+                        texture_binding(1, depth.view),
+                        buffer_entry(2, &buffer, &layout.decals),
+                        buffer_entry(3, &buffer, &run.clusters),
+                        texture_binding(4, excluded_depth),
+                        texture_binding(5, &image),
+                        sampler_binding(6, &sampler),
+                    ],
+                )
+            };
+            let group = if cacheable {
+                self.groups.get(&(key, ids), frame, create)
+            } else {
+                create()
+            };
             groups.push(group);
         }
         {
@@ -432,6 +474,7 @@ impl GpuDecals {
         data.try_reserve(capacity).map_err(|_| CAPACITY)?;
         self.runs.try_reserve(capacity).map_err(|_| CAPACITY)?;
         let boxes = &mut self.boxes;
+        boxes.clear();
         boxes.try_reserve(capacity).map_err(|_| CAPACITY)?;
         // Draw the runs bottom to top. Group only adjacent textures in the visible list so each
         // cluster retains its composition order, including repeated textures in later runs.

@@ -16,6 +16,7 @@ use nara_scene::spatial::Frustum;
 
 use crate::vfx::{VfxQueries, VfxScene};
 
+mod active_groups;
 mod decals;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/common/mod.rs"]
@@ -82,12 +83,13 @@ impl RenderEffects3d for Effects {
                 .any(|packet| !packet.views().is_empty() && packet.target().logical_id() == *target)
         });
         self.transparency.begin_frame(frame);
-        self.decals.begin_frame();
+        self.decals.begin_frame(frame);
     }
 
     fn abort_frame(&mut self) {
         self.active = None;
         self.transparency.abort_frame();
+        self.decals.abort_frame();
     }
 
     fn clear_caches(&mut self) {

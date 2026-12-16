@@ -1,5 +1,5 @@
 const TILE_WIDTH = 16u;
-const WORDS_PER_TILE = 16u;
+const WORDS_PER_TILE = 32u;
 
 struct LocalLight {
     position: vec2<f32>,

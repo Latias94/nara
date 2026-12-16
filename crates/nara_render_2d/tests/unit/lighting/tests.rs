@@ -229,7 +229,8 @@ fn capture_freezes_propagated_positions_bounds_and_visibility() {
 }
 
 #[test]
-fn capture_caps_by_entity_order_across_archetypes() {
+fn occluder_and_light_caps_follow_entity_order_across_archetypes() {
+    assert_eq!((MAX_LIGHTS_2D, MAX_LIGHT_OCCLUDERS), (1024, 1024));
     let mut world = World::new();
     let mut lights = Vec::new();
     for index in 0..MAX_LIGHTS_2D + 4 {
@@ -241,9 +242,12 @@ fn capture_caps_by_entity_order_across_archetypes() {
         lights.push((entity.id().to_bits(), x));
     }
     let mut blockers = Vec::new();
-    for index in 0..MAX_LIGHT_OCCLUDERS + 4 {
+    for index in 0..2 * MAX_LIGHT_OCCLUDERS + 4 {
         let x = index as f32;
-        let mut entity = world.spawn((LightOccluder2d::default(), Transform2d::from_xy(x, 0.0)));
+        let mut entity = world.spawn((
+            LightOccluder2d::default(),
+            Transform2d::from_xy(x * 0.5, 0.0),
+        ));
         if index % 2 == 0 {
             entity.insert(Visibility::Visible);
         }
@@ -259,15 +263,15 @@ fn capture_caps_by_entity_order_across_archetypes() {
     assert_eq!(stats.point_lights.submitted, MAX_LIGHTS_2D + 4);
     assert_eq!(stats.point_lights.applied, MAX_LIGHTS_2D);
     assert_eq!(stats.point_lights.dropped(), 4);
-    assert_eq!(stats.occluders.submitted, MAX_LIGHT_OCCLUDERS + 4);
+    assert_eq!(stats.occluders.submitted, 2 * MAX_LIGHT_OCCLUDERS + 4);
     assert_eq!(stats.occluders.applied, MAX_LIGHT_OCCLUDERS);
-    assert_eq!(stats.occluders.dropped(), 4);
+    assert_eq!(stats.occluders.dropped(), MAX_LIGHT_OCCLUDERS + 4);
     for (light, (_, x)) in snapshot.point_lights().iter().zip(lights) {
         assert_eq!(light.position.x, x);
     }
     assert_eq!(snapshot.occluders().len(), MAX_LIGHT_OCCLUDERS);
     for (blocker, (_, x)) in snapshot.occluders().iter().zip(blockers) {
-        assert_eq!(blocker.min.x, x - 16.0);
+        assert_eq!(blocker.min.x, x * 0.5 - 16.0);
     }
 }
 

@@ -1,37 +1,26 @@
 use std::collections::HashMap;
 
+use super::super::frame_cache::FrameCache;
 use crate::material::SamplerDescriptor;
 use crate::sprite_render::batching::{NormalMapState, PreparedTexture2d};
-use nara_asset::Handle;
-use nara_render_core::RenderImage2d;
 use nara_render_core::gpu::{
     RenderPassContext, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
-use nara_render_core::image::{
-    ImageColorSpace, ImageContentHash, PreparedImageResource, PreparedImageSnapshot,
-};
+use nara_render_core::image::{ImageColorSpace, PreparedImageResource, PreparedImageSnapshot};
 
-const MAX_CACHED_IMAGES: usize = 1024;
+const RETAIN_IMAGES: usize = 1_024;
+const MAX_CACHED_IMAGES: usize = 16_384;
 const RETAIN_BINDING_FRAMES: u64 = 3;
 
 pub(super) struct SpriteTextureCache {
     pub(super) layout: wgpu::BindGroupLayout,
-    bindings: HashMap<TextureKey, ImageBindings>,
+    bindings: FrameCache<wgpu::TextureView, ImageBindings, RETAIN_IMAGES, MAX_CACHED_IMAGES>,
     flat_normal_linear: wgpu::TextureView,
     flat_normal_srgb: wgpu::TextureView,
 }
 
-struct ImageBindings {
-    view: wgpu::TextureView,
-    bindings: HashMap<SamplerDescriptor, wgpu::BindGroup>,
-    last_used: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum TextureKey {
-    Image(Option<ImageContentHash>),
-    RenderTarget(Handle<RenderImage2d>),
-}
+// Physical view identity also distinguishes simultaneous versions of a render target.
+type ImageBindings = HashMap<SamplerDescriptor, wgpu::BindGroup>;
 
 impl SpriteTextureCache {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
@@ -41,7 +30,7 @@ impl SpriteTextureCache {
         });
         Self {
             layout,
-            bindings: HashMap::new(),
+            bindings: FrameCache::default(),
             flat_normal_linear: create_flat_normal(device, queue, wgpu::TextureFormat::Rgba8Unorm),
             flat_normal_srgb: create_flat_normal(
                 device,
@@ -52,8 +41,7 @@ impl SpriteTextureCache {
     }
 
     pub(super) fn prune(&mut self, frame: u64) {
-        self.bindings
-            .retain(|_, image| frame.saturating_sub(image.last_used) <= RETAIN_BINDING_FRAMES);
+        self.bindings.prune(frame, RETAIN_BINDING_FRAMES);
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]
@@ -103,12 +91,11 @@ impl SpriteTextureCache {
         sampler: SamplerDescriptor,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let hash = snapshot.map(PreparedImageResource::content_hash);
         let view = match snapshot {
             Some(snapshot) => ctx.sampled_prepared_image(snapshot)?,
             None => ctx.white_image()?,
         };
-        Ok(self.bind_view(ctx, TextureKey::Image(hash), view, sampler, frame))
+        Ok(self.bind_view(ctx, view, sampler, frame))
     }
 
     pub(super) fn texture_view(
@@ -137,48 +124,21 @@ impl SpriteTextureCache {
         sampler: SamplerDescriptor,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let (key, view) = match texture {
-            None => return self.bind(ctx, None, sampler, frame),
-            Some(PreparedTexture2d::Image(image) | PreparedTexture2d::Product(_, image)) => {
-                return self.bind(ctx, Some(image.resource()), sampler, frame);
-            }
-            Some(PreparedTexture2d::Inline(image)) => (
-                TextureKey::Image(Some(image.content_hash())),
-                ctx.sampled_prepared_image(image)?,
-            ),
-            Some(texture @ PreparedTexture2d::RenderTarget(target)) => (
-                TextureKey::RenderTarget(*target),
-                Self::texture_view(ctx, texture)?,
-            ),
+        let view = match texture {
+            None => ctx.white_image()?,
+            Some(texture) => Self::texture_view(ctx, texture)?,
         };
-        Ok(self.bind_view(ctx, key, view, sampler, frame))
+        Ok(self.bind_view(ctx, view, sampler, frame))
     }
 
     fn bind_view(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-        key: TextureKey,
         view: wgpu::TextureView,
         sampler: SamplerDescriptor,
         frame: u64,
     ) -> wgpu::BindGroup {
-        if self.bindings.len() >= MAX_CACHED_IMAGES && !self.bindings.contains_key(&key) {
-            self.bindings.retain(|key, image| match key {
-                TextureKey::Image(hash) => ctx.resident_image(*hash) == Some(&image.view),
-                TextureKey::RenderTarget(_) => image.last_used == frame,
-            });
-        }
-        let image = self.bindings.entry(key).or_insert_with(|| ImageBindings {
-            view: view.clone(),
-            bindings: HashMap::new(),
-            last_used: frame,
-        });
-        image.last_used = frame;
-        if image.view != view {
-            image.view = view;
-            image.bindings.clear();
-        }
-        let binding = image.bindings.entry(sampler).or_insert_with(|| {
+        let mut create = || {
             let sampler = ctx.image_sampler(sampler);
             nara_render_core::gpu::GpuContext::create_bind_group(
                 ctx.device,
@@ -188,7 +148,7 @@ impl SpriteTextureCache {
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&image.view),
+                            resource: wgpu::BindingResource::TextureView(&view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -197,8 +157,16 @@ impl SpriteTextureCache {
                     ],
                 },
             )
-        });
-        binding.clone()
+        };
+        if let Some(bindings) = self.bindings.get_mut(&view, frame) {
+            return bindings.entry(sampler).or_insert_with(create).clone();
+        }
+        let group = create();
+        if self.bindings.has_room(frame) {
+            self.bindings
+                .insert(view, HashMap::from([(sampler, group.clone())]), frame);
+        }
+        group
     }
 }
 

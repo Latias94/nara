@@ -553,6 +553,10 @@ pub(super) struct CanvasQueueOrder {
 }
 
 impl QueuedSpriteItems {
+    pub(super) fn trim(&mut self, usage: &mut super::capacity::Usage) {
+        usage.trim_vec(&mut self.items);
+    }
+
     pub(crate) fn clear(&mut self) {
         self.items.clear();
     }

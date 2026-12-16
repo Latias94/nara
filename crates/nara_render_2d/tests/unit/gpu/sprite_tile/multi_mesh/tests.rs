@@ -2,6 +2,15 @@ use nara_render_core::gpu::OffscreenRunner;
 
 use super::*;
 
+fn upload_spans(data: &MultiMesh2dInstances, previous: u64) -> Vec<Range<usize>> {
+    let mut plan = UploadPlan::default();
+    for range in data.dirty_spans_since(previous) {
+        plan.push(range, [true, false, false]);
+    }
+    plan.coalesce(data.as_slice().len());
+    plan.spans.into_iter().next().unwrap()
+}
+
 #[test]
 fn multimesh_upload_coalesces_small_gaps_and_limits_fragmented_writes() {
     let base = MultiMesh2dInstance::default();
@@ -41,6 +50,8 @@ fn budget_evicts_the_least_recent_idle_revision_before_the_working_set() {
         buffers.revisions.insert(
             **revision,
             ResidentInstances {
+                usage: Usage::default(),
+                streams: Streams::default(),
                 buffer: gpu.device().create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: 64,
@@ -59,4 +70,88 @@ fn budget_evicts_the_least_recent_idle_revision_before_the_working_set() {
     buffers.prune_to_budget(10, 0);
     assert!(!buffers.revisions.contains_key(&8));
     assert!(buffers.revisions.contains_key(&9));
+}
+
+#[test]
+fn multi_mesh_streams_track_tint_transform_and_signed_zero_independently() {
+    let mut streams = Streams::default();
+    streams.resize(2).unwrap();
+    let mut item = MultiMesh2dInstance::default();
+    assert_eq!(streams.update(0, &[item; 2], true), [true; 3]);
+    item.color.r = 0.25;
+    assert_eq!(streams.update(1, &[item], false), [false, true, false]);
+    item.rotation = 1.0;
+    assert_eq!(streams.update(1, &[item], false), [true, false, false]);
+    item.custom_data.x = -0.0;
+    assert_eq!(streams.update(1, &[item], false), [false, false, true]);
+    assert_eq!(streams.update(1, &[item], false), [false; 3]);
+    assert_eq!(streams.tints[0], [1.0; 4]);
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn low_utilization_counts_consecutive_submissions_once_and_keeps_50k_stable() {
+    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let mut resident = ResidentInstances {
+        buffer: gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 65536 * STRIDE,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        }),
+        streams: Streams::default(),
+        usage: Usage::default(),
+        revision: Weak::new(),
+        last_used: 0,
+    };
+    for frame in 1..=128 {
+        assert_eq!(resident.shrink_target(frame, 50_000), None);
+    }
+    for frame in 129..192 {
+        for _ in 0..2 {
+            assert_eq!(resident.shrink_target(frame, 32), None);
+        }
+    }
+    assert_eq!(resident.shrink_target(192, 16384), None);
+    for frame in 193..256 {
+        assert_eq!(resident.shrink_target(frame, 32), None);
+    }
+    assert_eq!(resident.shrink_target(256, 32), Some(1024));
+}
+
+#[test]
+fn multi_mesh_mirrors_reclaim_a_spike_after_64_low_frames() {
+    let mut streams = Streams::default();
+    let mut usage = Usage::default();
+    streams.resize(50_000).unwrap();
+    let storage = (
+        streams.transforms.as_ptr(),
+        streams.tints.as_ptr(),
+        streams.attributes.as_ptr(),
+    );
+    for _ in 0..128 {
+        streams.resize(50_000).unwrap();
+        usage.observe(50_000);
+        assert_eq!(usage.finish(65_536, 1024), None);
+        assert_eq!(
+            storage,
+            (
+                streams.transforms.as_ptr(),
+                streams.tints.as_ptr(),
+                streams.attributes.as_ptr()
+            )
+        );
+    }
+    streams.resize(32).unwrap();
+    for frame in 1..=64 {
+        usage.observe(32);
+        let target = usage.finish(65_536, 1024);
+        assert_eq!(target, (frame == 64).then_some(1024));
+        if let Some(target) = target {
+            streams.shrink_to(target);
+        }
+    }
+    assert_eq!(streams.transforms.capacity(), 1024);
+    assert_eq!(streams.tints.capacity(), 1024);
+    assert_eq!(streams.attributes.capacity(), 1024);
 }

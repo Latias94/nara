@@ -1008,3 +1008,57 @@ fn distinct_keys_share_one_stream_and_retained_ranges_keep_their_frame() {
     queue::fill_batches(&items, &mut batches);
     assert_ne!(retained.instances[0], batches[0].instances[0]);
 }
+
+#[test]
+#[ignore = "CPU throughput measurement"]
+fn throughput_sprite_batches_10k() {
+    let items: Vec<_> = (0..10_000).map(queued_item).collect();
+    let mut batches = build_sprite_batches(&items);
+    let ptr = batches[0].instances.as_ptr();
+    let mut samples = [Duration::ZERO; 101];
+    for sample in &mut samples {
+        let start = std::time::Instant::now();
+        queue::fill_batches(std::hint::black_box(&items), &mut batches);
+        *sample = start.elapsed();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].instances.len(), items.len());
+        assert_eq!(batches[0].instances.as_ptr(), ptr);
+    }
+    samples.sort_unstable();
+    eprintln!("10k fill_batches median {:?}", samples[50]);
+}
+
+#[test]
+fn sprite_batches_shrink_a_spike_then_reuse_the_10k_stream() {
+    let mut queued = QueuedSpriteItems::default();
+    let mut batches = SpriteBatches::default();
+    let mut usage = queue::BatchUsage::default();
+    for i in 0..65_536 {
+        queued.push(QueuedSpriteItem {
+            sort_key: i as i32,
+            ..queued_item(i)
+        });
+    }
+    queue::finish_batches(&mut queued, &mut batches, &mut usage);
+    assert_eq!(batches.len(), 65_536);
+    queued.clear();
+    for i in 0..10_000 {
+        queued.push(queued_item(i));
+    }
+    for _ in 0..63 {
+        queue::finish_batches(&mut queued, &mut batches, &mut usage);
+    }
+    assert_eq!(batches.batches[0].instances.data.capacity(), 65536);
+    assert!(batches.batches.capacity() >= 65536);
+    queue::finish_batches(&mut queued, &mut batches, &mut usage);
+    assert_eq!(batches.batches[0].instances.data.capacity(), 16384);
+    assert_eq!(batches.batches.capacity(), 16384);
+    let ptr = batches.batches[0].instances.as_ptr();
+    let queue_ptr = queued.as_slice().as_ptr();
+    for _ in 0..65 {
+        queue::finish_batches(&mut queued, &mut batches, &mut usage);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches.batches[0].instances.as_ptr(), ptr);
+        assert_eq!(queued.as_slice().as_ptr(), queue_ptr);
+    }
+}

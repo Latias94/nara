@@ -382,7 +382,7 @@ fn srgb_byte(linear: f32) -> u8 {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn tiled_512_lights_match_analytic_pixels_and_isolate_views() {
+fn tiled_1024_lights_match_analytic_pixels_and_isolate_views() {
     // Two different views of the same world with non-aligned edges and distinct render layers.
     let (mut app, image) = lighting_fixture(101, 33, Color::BLACK);
     let groups = [
@@ -790,7 +790,8 @@ fn hard_shadow_checks_for_a_blocker_beyond_a_long_grazing_wall() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn full_budget_overlapping_polygons_preserve_the_silhouette() {
+fn full_budget_overlapping_occluder_polygons_preserve_the_silhouette() {
+    use crate::lighting::MAX_LIGHT_OCCLUDERS;
     let (mut app, image) = lighting_fixture(864, 864, Color::BLACK);
     let world = app.world_mut().unwrap();
     world.spawn(
@@ -806,13 +807,13 @@ fn full_budget_overlapping_polygons_preserve_the_silhouette() {
         },
         Transform2d::from_xy(-250.0, 0.0),
     ));
-    for i in 0..128 {
+    for i in 0..MAX_LIGHT_OCCLUDERS {
         let vertices = (0..64)
             .map(|j| {
                 let angle = j as f32 * std::f32::consts::TAU / 64.0;
                 let radius = if j % 2 == 0 { 78.0 } else { 57.0 };
                 Vec2::new(angle.cos() * radius, angle.sin() * radius)
-                    + Vec2::splat(i as f32 / 128.0)
+                    + Vec2::splat(i as f32 / MAX_LIGHT_OCCLUDERS as f32)
             })
             .collect();
         world.spawn(LightOccluderShape2d::polygon(vertices).unwrap());
@@ -873,7 +874,13 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
             pixels
         };
     let receiver = 16 * 48 + 32;
-    let below = render(&mut runtime, &mut renderer, 1, 511, 127);
+    let below = render(
+        &mut runtime,
+        &mut renderer,
+        1,
+        MAX_LIGHTS_2D - 1,
+        MAX_LIGHT_OCCLUDERS - 1,
+    );
     runtime
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
@@ -888,7 +895,13 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
             })
         })
         .unwrap();
-    let exact_lights = render(&mut runtime, &mut renderer, 2, 512, 127);
+    let exact_lights = render(
+        &mut runtime,
+        &mut renderer,
+        2,
+        MAX_LIGHTS_2D,
+        MAX_LIGHT_OCCLUDERS - 1,
+    );
     assert_eq!(below[receiver][1], 0);
     assert!(exact_lights[receiver][1] > 60);
     runtime
@@ -905,7 +918,13 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
             })
         })
         .unwrap();
-    let extra_light = render(&mut runtime, &mut renderer, 3, 513, 127);
+    let extra_light = render(
+        &mut runtime,
+        &mut renderer,
+        3,
+        MAX_LIGHTS_2D + 1,
+        MAX_LIGHT_OCCLUDERS - 1,
+    );
     assert_eq!(exact_lights, extra_light);
     runtime
         .with_driver_scope(|scope| {
@@ -919,7 +938,13 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
             })
         })
         .unwrap();
-    let exact_blockers = render(&mut runtime, &mut renderer, 4, 513, 128);
+    let exact_blockers = render(
+        &mut runtime,
+        &mut renderer,
+        4,
+        MAX_LIGHTS_2D + 1,
+        MAX_LIGHT_OCCLUDERS,
+    );
     assert_eq!(&exact_blockers[receiver][..3], &[0, 0, 0]);
     runtime
         .with_driver_scope(|scope| {
@@ -933,7 +958,13 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
             })
         })
         .unwrap();
-    let extra_blocker = render(&mut runtime, &mut renderer, 5, 513, 129);
+    let extra_blocker = render(
+        &mut runtime,
+        &mut renderer,
+        5,
+        MAX_LIGHTS_2D + 1,
+        MAX_LIGHT_OCCLUDERS + 1,
+    );
     assert_eq!(exact_blockers, extra_blocker);
 }
 

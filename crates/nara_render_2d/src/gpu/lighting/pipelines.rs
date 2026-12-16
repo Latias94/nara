@@ -1,4 +1,4 @@
-use nara_render_core::gpu::ResidencyBindGroupCache;
+use super::super::frame_cache::FrameCache;
 
 use crate::shader::builtin::{
     LIGHTING_2D, SHADOW_FIELD_2D, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE,
@@ -508,7 +508,7 @@ fn shader(device: &wgpu::Device, label: &'static str, source: &'static str) -> w
     })
 }
 
-const MAX_BIND_GROUPS: usize = 512;
+const MAX_BIND_GROUPS: usize = 4_096;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum BindingKey {
@@ -518,52 +518,55 @@ enum BindingKey {
 
 // Each cache serves one layout. Bound the lifetime so cached views cannot retain evicted
 // graph textures indefinitely.
-type GroupKey = (wgpu::BindGroupLayout, Vec<(u32, BindingKey)>);
+type GroupKey = (wgpu::BindGroupLayout, [Option<(u32, BindingKey)>; 6]);
+type Residency = [Option<super::GpuAllocationId>; 2];
+
+#[derive(Default)]
 struct BindGroups {
-    groups: ResidencyBindGroupCache<GroupKey>,
+    groups: FrameCache<GroupKey, (Residency, wgpu::BindGroup), 512, MAX_BIND_GROUPS>,
+    frame: u64,
 }
-impl Default for BindGroups {
-    fn default() -> Self {
-        Self {
-            groups: ResidencyBindGroupCache::new(MAX_BIND_GROUPS, 2),
-        }
-    }
-}
+
 impl BindGroups {
     fn begin_frame(&mut self) {
-        self.groups.begin_frame();
+        self.frame = self.frame.saturating_add(1);
+        self.groups
+            .retain(|_, (ids, _), _| ids.iter().flatten().all(|id| id.is_live()));
+        self.groups.prune(self.frame, 2);
     }
+
     fn get(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        residency: [Option<super::GpuAllocationId>; 2],
+        residency: Residency,
         entries: &[wgpu::BindGroupEntry<'_>],
     ) -> wgpu::BindGroup {
-        let key = entries
-            .iter()
-            .map(|entry| {
-                match &entry.resource {
-                    wgpu::BindingResource::Buffer(buffer) => Some(BindingKey::Buffer(
-                        buffer.buffer.clone(),
-                        buffer.offset,
-                        buffer.size,
-                    )),
-                    wgpu::BindingResource::TextureView(view) => {
-                        Some(BindingKey::Texture((*view).clone()))
-                    }
-                    _ => None,
-                }
-                .map(|key| (entry.binding, key))
-            })
-            .collect::<Option<Vec<_>>>();
-        if let Some(key) = key {
-            self.groups.optional((layout.clone(), key), residency, || {
-                bind(device, layout, entries)
-            })
-        } else {
-            bind(device, layout, entries)
+        // The largest layout is the six-entry composite. Keep cache hits heap-free.
+        let mut bindings = std::array::from_fn(|_| None);
+        if entries.len() > bindings.len() || !residency.iter().flatten().all(|id| id.is_live()) {
+            return bind(device, layout, entries);
         }
+        for (slot, entry) in bindings.iter_mut().zip(entries) {
+            let key = match &entry.resource {
+                wgpu::BindingResource::Buffer(buffer) => {
+                    BindingKey::Buffer(buffer.buffer.clone(), buffer.offset, buffer.size)
+                }
+                wgpu::BindingResource::TextureView(view) => BindingKey::Texture((*view).clone()),
+                _ => return bind(device, layout, entries),
+            };
+            *slot = Some((entry.binding, key));
+        }
+        let key = (layout.clone(), bindings);
+        if let Some((ids, group)) = self.groups.get_mut(&key, self.frame)
+            && *ids == residency
+        {
+            return group.clone();
+        }
+        let group = bind(device, layout, entries);
+        self.groups
+            .insert(key, (residency, group.clone()), self.frame);
+        group
     }
 }
 

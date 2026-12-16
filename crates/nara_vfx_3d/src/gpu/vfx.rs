@@ -1,8 +1,8 @@
 use nara_render_core::gpu::mesh_asset::{index_ranges, primitive_topology};
-use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
+use std::{mem::size_of, ops::Range, sync::Arc};
 
 use nara_asset::{
-    image::{ImageAsset, ImageContentHash, SamplerDescriptor},
+    image::{ImageAsset, SamplerDescriptor},
     model::MeshAsset,
 };
 use nara_render_core::{
@@ -30,8 +30,9 @@ mod tests;
 use geometry::{Instance, ViewInstances, ViewUniform};
 use pipeline::{PipelineKey, Pipelines};
 
-const CACHE_FRAMES: u64 = 3;
-const CACHE_CAPACITY: usize = 256;
+const RETAIN_IMAGES: usize = 1_024;
+#[cfg(all(test, not(target_family = "wasm")))]
+use super::active_groups::MAX_GROUPS as MAX_IMAGES;
 
 #[derive(Default)]
 pub(super) struct GpuVfx {
@@ -47,8 +48,7 @@ impl GpuVfx {
         self.abort_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.view_groups.begin_frame();
-            gpu.images
-                .retain(|_, group| frame.saturating_sub(group.used) <= CACHE_FRAMES);
+            gpu.images.begin_frame(frame);
         }
     }
 
@@ -208,14 +208,10 @@ struct DeviceVfx {
     device: wgpu::Device,
     pipelines: Pipelines,
     view_groups: ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView)>,
-    images: HashMap<Option<ImageContentHash>, ImageBinding>,
+    images: ImageGroups<wgpu::TextureView, wgpu::BindGroup>,
 }
 
-struct ImageBinding {
-    view: wgpu::TextureView,
-    group: wgpu::BindGroup,
-    used: u64,
-}
+type ImageGroups<K, V> = super::active_groups::ActiveGroups<K, V, RETAIN_IMAGES>;
 
 impl DeviceVfx {
     fn new(device: &wgpu::Device) -> Self {
@@ -223,7 +219,7 @@ impl DeviceVfx {
             device: device.clone(),
             pipelines: Pipelines::new(device),
             view_groups: ResidencyBindGroupCache::default(),
-            images: HashMap::new(),
+            images: ImageGroups::new(),
         }
     }
 
@@ -285,30 +281,14 @@ impl DeviceVfx {
         image: Option<&ImageAsset>,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let key = image.map(ImageAsset::content_hash);
         let view = match image {
             Some(image) => context.sampled_image(image)?,
             None => context.white_image()?,
         };
-        if let Some(resident) = self.images.get_mut(&key)
-            && resident.view == view
-        {
-            resident.used = frame;
-            return Ok(resident.group.clone());
-        }
-        let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
-        let group = self.pipelines.image_group(context.device, &view, &sampler);
-        if self.images.len() < CACHE_CAPACITY || self.images.contains_key(&key) {
-            self.images.insert(
-                key,
-                ImageBinding {
-                    view,
-                    group: group.clone(),
-                    used: frame,
-                },
-            );
-        }
-        Ok(group)
+        Ok(self.images.get(&view, frame, || {
+            let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
+            self.pipelines.image_group(context.device, &view, &sampler)
+        }))
     }
 }
 

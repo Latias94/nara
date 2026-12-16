@@ -306,7 +306,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
         let frame = runner.step(STEP).unwrap();
         let work = &frame.report.work;
         assert_eq!(work.dirty_draw_slots, indices.len());
-        assert_eq!(work.draw_data_uploaded_bytes, indices.len() as u64 * 72);
+        assert_eq!(work.draw_data_uploaded_bytes, indices.len() as u64 * 32);
         assert_eq!(work.issued_buffer_write_calls, steady_writes + writes);
     }
 
@@ -388,7 +388,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
     });
     let edited = runner.step(STEP).unwrap();
     assert_eq!(edited.report.work.dirty_draw_slots, 1);
-    assert_eq!(edited.report.work.draw_data_uploaded_bytes, 72);
+    assert_eq!(edited.report.work.draw_data_uploaded_bytes, 16);
     assert_eq!(
         pixel(
             &runner.readback_primary(&edited).unwrap(),
@@ -427,7 +427,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
         mesh.instances.set_range(50_000, &[last]).unwrap();
     });
     let hidden = runner.step(STEP).unwrap();
-    assert_eq!(hidden.report.work.draw_data_uploaded_bytes, 72);
+    assert_eq!(hidden.report.work.draw_data_uploaded_bytes, 16);
     drop(hidden);
     edit(&mut runner, |world| {
         world.get_mut::<MultiMesh2d>(entity).unwrap().visible_count = None;
@@ -495,7 +495,7 @@ fn multimesh_disjoint_color_writes_update_both_quads_and_preserve_the_middle() {
     let frame = runner.step(STEP).unwrap();
     let work = &frame.report.work;
     assert_eq!(work.dirty_draw_slots, 2);
-    assert_eq!(work.draw_data_uploaded_bytes, 144);
+    assert_eq!(work.draw_data_uploaded_bytes, 32);
     assert_eq!(work.issued_buffer_write_calls, steady_writes + 2);
     assert_eq!(
         sample(&runner.readback_primary(&frame).unwrap()),
@@ -1321,4 +1321,182 @@ fn split_screen_keeps_canvas_masks_and_parallax_instancing_local_to_each_view() 
     drop(output);
     runner.renderer_mut().check_errors().unwrap();
     runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn throughput_multi_mesh_50k_tint_and_transform() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let mut instances: Vec<_> = (0..50_000)
+        .map(|i| MultiMesh2dInstance {
+            translation: Vec2::new((i % 250) as f32 - 125.0, (i / 250) as f32 - 100.0),
+            ..Default::default()
+        })
+        .collect();
+    let entity = world
+        .spawn(MultiMesh2d {
+            instances: MultiMesh2dInstances::new(instances.clone()).unwrap(),
+            alpha_mode: AlphaMode::Opaque,
+            lit: false,
+            ..Default::default()
+        })
+        .id();
+    let mut runner = start(app, packet);
+    let steady = runner.step_frames(8, STEP).unwrap();
+    let writes = steady.report.work.issued_buffer_write_calls;
+    drop(steady);
+    for (tint, stride) in [(true, 16), (false, 24)] {
+        let mut samples = [Duration::ZERO; 31];
+        for (i, sample) in samples.iter_mut().enumerate() {
+            for item in &mut instances {
+                if tint {
+                    item.color = if i % 2 == 0 { RED } else { GREEN };
+                } else {
+                    item.rotation = (i + 1) as f32 * 0.01;
+                }
+            }
+            let start = std::time::Instant::now();
+            edit(&mut runner, |world| {
+                world
+                    .get_mut::<MultiMesh2d>(entity)
+                    .unwrap()
+                    .instances
+                    .set_range(0, &instances)
+                    .unwrap();
+            });
+            let frame = runner.step(STEP).unwrap();
+            *sample = start.elapsed();
+            let work = &frame.report.work;
+            assert_eq!(work.dirty_draw_slots, 50_000);
+            assert_eq!(work.draw_data_uploaded_bytes, 50_000 * stride);
+            assert_eq!(work.issued_buffer_write_calls, writes + 1);
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "50k tint={tint} bytes={} edit + step median {:?}",
+            50_000 * stride,
+            samples[15]
+        );
+    }
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn multi_mesh_sparse_three_plane_edits_share_sixteen_writes() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let mut items = vec![
+        MultiMesh2dInstance {
+            translation: Vec2::splat(100.),
+            ..Default::default()
+        };
+        512
+    ];
+    for i in 0..16 {
+        items[i * 32].translation = Vec2::new(i as f32 - 7.5, 1.);
+        items[i * 32].color = GREEN;
+        items[i * 32 + 1].translation = Vec2::new(i as f32 - 7.5, 0.);
+        items[i * 32 + 1].color = BLUE;
+    }
+    let entity = world
+        .spawn(MultiMesh2d {
+            instances: MultiMesh2dInstances::new(items.clone()).unwrap(),
+            alpha_mode: AlphaMode::Opaque,
+            lit: false,
+            ..MultiMesh2d::default().rect(Vec2::splat(0.5))
+        })
+        .id();
+    let mut runner = start(app, packet);
+    let steady = runner.step_frames(5, STEP).unwrap();
+    let writes = steady.report.work.issued_buffer_write_calls;
+    let before = runner.readback_primary(&steady).unwrap();
+    drop(steady);
+    edit(&mut runner, |world| {
+        let mut mesh = world.get_mut::<MultiMesh2d>(entity).unwrap();
+        for index in (0..512).step_by(32) {
+            items[index].translation.y = -1.;
+            items[index].color = RED;
+            items[index].custom_data.x += 1.;
+            mesh.instances
+                .set_range(index, &items[index..=index])
+                .unwrap();
+        }
+    });
+    let edited = runner.step(STEP).unwrap();
+    let work = &edited.report.work;
+    assert_eq!(work.dirty_draw_slots, 16);
+    assert_eq!(work.issued_buffer_write_calls - writes, 16);
+    // All 15 tint and transform gaps, then only two of the larger attribute gaps.
+    assert_eq!(
+        work.draw_data_uploaded_bytes,
+        16 * 72 + 31 * (15 * 40 + 2 * 32)
+    );
+    let pixels = runner.readback_primary(&edited).unwrap();
+    capture(&runner, &edited, "sparse-three-plane.png");
+    for i in 0..16 {
+        let x = i as f32 - 7.5;
+        assert_eq!(at(&before, x, 1.), [0, 255, 0, 255]);
+        assert_eq!(at(&pixels, x, 1.), [0, 0, 0, 255]);
+        assert_eq!(at(&pixels, x, 0.), [0, 0, 255, 255]);
+        assert_eq!(at(&pixels, x, -1.), [255, 0, 0, 255]);
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn multi_mesh_shrinks_and_reuploads_only_on_low_frame_64() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let mut items = vec![
+        MultiMesh2dInstance {
+            translation: Vec2::splat(100.),
+            ..Default::default()
+        };
+        50_000
+    ];
+    items[31].translation = Vec2::ZERO;
+    items[31].color = GREEN;
+    let entity = world
+        .spawn(MultiMesh2d {
+            instances: MultiMesh2dInstances::new(items.clone()).unwrap(),
+            alpha_mode: AlphaMode::Opaque,
+            lit: false,
+            ..Default::default()
+        })
+        .id();
+    let mut runner = start(app, packet);
+    runner.step_frames(5, STEP).unwrap();
+    items.truncate(32);
+    edit(&mut runner, |world| {
+        world.get_mut::<MultiMesh2d>(entity).unwrap().instances =
+            MultiMesh2dInstances::new(items).unwrap();
+    });
+    for frame in 1..=65 {
+        if frame == 64 {
+            runner.warm_up_again(1);
+        }
+        let output = runner.step(STEP).unwrap();
+        let work = &output.report.work;
+        assert_eq!(
+            work.created_buffer_calls,
+            if frame == 64 { 1 } else { 0 },
+            "frame {frame}"
+        );
+        assert_eq!(
+            work.draw_data_uploaded_bytes,
+            if matches!(frame, 1 | 64) { 32 * 72 } else { 0 },
+            "frame {frame}"
+        );
+        if frame >= 64 {
+            assert_eq!(
+                at(&runner.readback_primary(&output).unwrap(), 0., 0.),
+                [0, 255, 0, 255]
+            );
+        }
+    }
 }

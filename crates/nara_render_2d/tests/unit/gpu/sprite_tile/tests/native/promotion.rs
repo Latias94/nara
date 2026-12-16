@@ -487,3 +487,203 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     assert_eq!(failure.stage, crate::gpu::MaterialDrawStage2d::BaseTexture);
     assert!(matches!(failure.error, WgpuRenderError::Capacity(_)));
 }
+
+fn masked_candidate() -> Arc<PreparedMaterial2d> {
+    let declaration = Material2dDeclaration::from_parameters::<Tint>(
+        "test.overflow",
+        1,
+        AlphaMode::Mask { cutoff: 0.5 },
+        vec![],
+    )
+    .unwrap();
+    let generation = Material2dGeneration::from_shader_source(
+        declaration,
+        &tint_shader("material_parameters.rgba"),
+    )
+    .unwrap();
+    Arc::new(PreparedMaterial2d {
+        binding: generation
+            .bind(
+                &Tint {
+                    rgba: Vec4::new(0.0, 1.0, 0.0, 1.0),
+                },
+                BTreeMap::new(),
+            )
+            .unwrap(),
+        textures: Vec::new(),
+    })
+}
+
+fn scene(harness: &mut NativeSceneTest) -> &mut NativeScene {
+    harness
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
+        .unwrap()
+        .native
+        .get_mut()
+        .as_mut()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn custom_pipeline_513_renders_across_views_and_recovers_residency() {
+    let mut harness = NativeSceneTest::new();
+    let views = [
+        view(
+            harness.logical_target(),
+            0,
+            0,
+            ViewLoadOp::Clear(Color::BLACK),
+        ),
+        view(harness.logical_target(), 1, 4, ViewLoadOp::Load),
+    ];
+    let material = masked_candidate();
+    let batches: Vec<_> = (0..513)
+        .map(|i| {
+            let v = usize::from(i == 512);
+            let mut draw = batch(&views[v], v, Color::rgb(1.0, 0.0, 0.0), None);
+            draw.material.alpha_mode = AlphaMode::Mask {
+                cutoff: i as f32 / 1024.0,
+            };
+            draw.material_extension = Some(material.clone());
+            draw
+        })
+        .collect();
+    for round in 0..3 {
+        let frame = harness.input(&views, batches.clone());
+        let (pixels, work) = harness.draw(&frame);
+        assert_eq!(pixels, [[GREEN; 4]; 2]);
+        let counts = scene(&mut harness).pipelines.counts();
+        assert_eq!(&counts[2..], &[512, 0]);
+        if round > 0 {
+            assert_eq!(work.created_pipeline_calls, 1);
+        }
+    }
+    // Remove the first key while keeping the last owner in the second view.
+    for round in 0..2 {
+        let frame = harness.input(&views, batches[1..].to_vec());
+        let (pixels, work) = harness.draw(&frame);
+        assert_eq!(pixels, [[GREEN; 4]; 2]);
+        assert_eq!(&scene(&mut harness).pipelines.counts()[2..], &[512, 0]);
+        assert_eq!(work.created_pipeline_calls, u64::from(round == 0));
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn stock_pipeline_513_is_created_once_per_submission() {
+    let mut harness = NativeSceneTest::new();
+    let first = view(
+        harness.logical_target(),
+        0,
+        0,
+        ViewLoadOp::Clear(Color::BLACK),
+    );
+    let mut draws: Vec<_> = (0..513)
+        .map(|i| {
+            let mut draw = batch(&first, 0, Color::rgb(1.0, 0.0, 0.0), None);
+            draw.material.alpha_mode = AlphaMode::Mask {
+                cutoff: i as f32 / 1024.0,
+            };
+            draw
+        })
+        .collect();
+    draws.extend(std::iter::repeat_n(draws[512].clone(), 32));
+    for round in 0..3 {
+        let input = harness.input(&[first], draws.clone());
+        let (pixels, work) = harness.draw(&input);
+        assert_eq!(pixels[0], [RED; 4]);
+        assert_eq!(&scene(&mut harness).pipelines.counts()[..2], &[512, 0]);
+        if round > 0 {
+            assert_eq!(work.created_pipeline_calls, 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn mask_promotion_replaces_only_the_same_owners_raster_slot() {
+    let mut harness = NativeSceneTest::new();
+    let first = view(
+        harness.logical_target(),
+        0,
+        0,
+        ViewLoadOp::Clear(Color::BLACK),
+    );
+    let material = masked_candidate();
+    for i in 1..12 {
+        let mut draw = batch(&first, 0, Color::WHITE, None);
+        draw.material_extension = Some(material.clone());
+        let mut other = draw.clone();
+        other.material.alpha_mode = AlphaMode::Mask { cutoff: 0.75 };
+        draw.material.alpha_mode = AlphaMode::Mask {
+            cutoff: i as f32 / 32.0,
+        };
+        let input = harness.input(&[first], vec![draw, other]);
+        assert_eq!(harness.draw(&input).0[0], [GREEN; 4]);
+        assert_eq!(scene(&mut harness).materials.len(), 2);
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn capacity_diagnostics_are_bounded_and_reset_after_admission() {
+    let harness = NativeSceneTest::new();
+    let epoch = harness.renderer.context().epoch();
+    let material = masked_candidate();
+    let generation = material.binding.generation();
+    let diagnostics = MaterialDrawDiagnostics2d::default();
+    let reject = |i, frame| {
+        let alpha = AlphaMode::Mask {
+            cutoff: i as f32 / 1024.0,
+        };
+        let format = NativeSceneTest::FORMAT;
+        let draw = DrawPipelineKey::new((format, false, false), alpha, Projection::Clip, false);
+        let key = pipeline::CustomPipelineKey::new(draw, generation);
+        diagnostics.push(
+            key,
+            frame,
+            MaterialDrawDiagnostic2d {
+                epoch,
+                generation: generation.clone(),
+                error: WgpuRenderError::Capacity("test"),
+                stage: MaterialDrawStage2d::Pipeline,
+                format,
+                alpha,
+                mixed: false,
+            },
+        );
+        key
+    };
+    let key = reject(0, 1);
+    for _ in 0..1024 {
+        reject(0, 1);
+    }
+    assert_eq!(diagnostics.take().len(), 1);
+    reject(0, 2);
+    assert!(diagnostics.take().is_empty());
+    diagnostics.admitted((epoch, key, MaterialDrawStage2d::Pipeline));
+    for i in 0..300 {
+        reject(i, 3);
+    }
+    assert_eq!(diagnostics.dropped(), 44);
+    diagnostics.admitted((epoch, key, MaterialDrawStage2d::Pipeline));
+    assert_eq!(diagnostics.take().len(), 255);
+    reject(0, 4);
+    assert_eq!(diagnostics.take().len(), 1);
+    reject(300, 6);
+    assert_eq!(diagnostics.take().len(), 1);
+    assert_eq!(diagnostics.dropped(), 44);
+    for i in 0..256 {
+        reject(i, 7);
+    }
+    assert_eq!(diagnostics.dropped(), 45);
+    // A repeated key stays active. A new key sweeps the other 255 unread entries.
+    reject(300, 10);
+    assert_eq!(diagnostics.dropped(), 45);
+    reject(301, 10);
+    assert_eq!(diagnostics.dropped(), 300);
+    assert_eq!(diagnostics.take().len(), 1);
+}

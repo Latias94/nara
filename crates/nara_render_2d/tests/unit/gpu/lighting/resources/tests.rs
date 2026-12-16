@@ -81,3 +81,21 @@ fn field_identity_ignores_lighting_but_tracks_geometry_bounds_and_resolution() {
     resized.uniform.field_extent = [16, 16];
     assert!(!base.same_field(&resized));
 }
+
+#[test]
+fn full_light_budget_fits_core_storage_and_shader_tile_stride() {
+    let limits = wgpu::Limits::default();
+    let axis = 8192;
+    let grid = tile_grid(ViewportRect::new(0, 0, axis, axis).unwrap());
+    let masks = u64::from(grid[0]) * u64::from(grid[1]) * u64::from(TILE_WORDS) * 4;
+    assert_eq!(masks, 32 * 1024 * 1024);
+    for size in [masks, (MAX_LIGHTS_2D * size_of::<GpuLight>()) as u64] {
+        assert!(
+            size <= limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size)
+        );
+    }
+    let shader = include_str!("../../../../../shaders/render2d/lighting_data.wesl");
+    assert!(shader.contains(&format!("const WORDS_PER_TILE = {TILE_WORDS}u;")));
+}
