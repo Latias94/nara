@@ -215,6 +215,7 @@ fn pbr_buffer_structs_match_host_sizes() {
         ("ProbeHeader", size_of::<ProbeHeader>()),
         ("ReflectionProbeData", size_of::<ReflectionProbeData>()),
         ("DrawData", size_of::<DrawData>()),
+        ("DrawAppearance", size_of::<DrawAppearance>()),
         ("SurfaceData", size_of::<SurfaceData>()),
         ("Light", size_of::<LightData>()),
         ("LocalShadowTile", size_of::<TileData>()),

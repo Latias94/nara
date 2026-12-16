@@ -2,6 +2,13 @@
 
 pub use wgpu;
 
+/// Device-wide allocator totals, including resources held by other users of the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuResidencySnapshot {
+    pub active_bytes: u64,
+    pub reserved_bytes: u64,
+}
+
 mod allocation;
 mod cache;
 mod canvas;
@@ -33,7 +40,7 @@ mod hiz;
 pub mod mesh_asset;
 mod msaa;
 #[cfg(not(target_family = "wasm"))]
-mod offscreen;
+pub(crate) mod offscreen;
 mod output;
 pub mod pass;
 mod pipeline_cache;
@@ -100,14 +107,8 @@ pub use frame_graph::{
 pub use hiz::{DepthPyramid, HizPipelines};
 pub use msaa::{MsaaPipelines, multisampled_color_descriptor};
 pub use nara_render_settings::GpuDrivenConfig;
-#[cfg(all(not(target_family = "wasm"), feature = "timestamp-support"))]
-pub use offscreen::OffscreenPassSummary;
 #[cfg(not(target_family = "wasm"))]
-pub use offscreen::{
-    OffscreenDurationSummary, OffscreenFrame, OffscreenRunner, OffscreenRunnerBuilder,
-    OffscreenRunnerConfig, OffscreenRunnerError, OffscreenTimingSummary, SteadyStateBudget,
-    render_offscreen_frame,
-};
+pub use offscreen::*;
 pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,

@@ -83,8 +83,37 @@ pub(super) struct DrawData {
     pub(super) lightmap_meta: [u32; 3],
     outline_color: u32,
     pub(super) shadowmask_lights: [[u32; 4]; 4],
-    custom: [u32; 4],
-    instance_color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
+pub(super) struct DrawAppearance {
+    pub(super) custom: [u32; 4],
+    pub(super) instance_color: [f32; 4],
+}
+
+impl DrawAppearance {
+    fn new(custom: Vec4, color: Vec4) -> Self {
+        Self {
+            custom: custom.to_array().map(f32::to_bits),
+            instance_color: color.to_array(),
+        }
+    }
+}
+
+/// Work in the latest instance extraction. Slot and bounds counts cover MultiMesh3d
+/// hosts. Bytes count actual writes to the two shared buffers, including ordinary draws,
+/// coalesced gaps, and full uploads after a resize or world change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MultiMesh3dUpdateMetrics {
+    pub visited_bounds: usize,
+    pub rebuilt_chunks: usize,
+    pub geometry_slots: usize,
+    pub appearance_only_slots: usize,
+    pub appearance_upload_bytes: usize,
+    pub draw_upload_bytes: usize,
+    /// Previous-pose writes across all motion-enabled views (excludes camera uniforms).
+    pub motion_upload_bytes: usize,
 }
 
 impl DrawData {
@@ -215,6 +244,7 @@ struct Host {
     no_decal_receiver: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
 struct Deformation {
     skin_offset: u32,
     skin_count: u32,
@@ -251,6 +281,8 @@ pub(super) struct InstanceTable {
     pub(super) lods: LodFrame,
     pub(super) draws: Vec<Draw>,
     pub(super) data: Vec<DrawData>,
+    pub(super) appearances: Vec<DrawAppearance>,
+    pub(super) dirty_appearances: Vec<usize>,
     pub(super) order: Vec<usize>,
     pub(super) dirty: BTreeSet<usize>,
     pub(super) caster_revision: u64,
@@ -277,6 +309,20 @@ pub(super) fn pack_outline_color(color: Color) -> u32 {
         0
     } else {
         u32::from_le_bytes(bytes)
+    }
+}
+
+impl super::Gpu3dPass {
+    /// Returns a copy of the latest instance work counters.
+    #[must_use]
+    pub fn multi_mesh_update_metrics(&self) -> MultiMesh3dUpdateMetrics {
+        MultiMesh3dUpdateMetrics {
+            motion_upload_bytes: self
+                .gpu
+                .as_ref()
+                .map_or(0, |gpu| gpu.motion.pose_upload_bytes),
+            ..self.scene.instances.multi.work
+        }
     }
 }
 
@@ -315,6 +361,19 @@ impl InstanceTable {
                 self.dirty.insert(slot);
             }
         }
+    }
+
+    pub(super) fn metrics(&mut self) -> &mut MultiMesh3dUpdateMetrics {
+        &mut self.multi.work
+    }
+
+    fn update_appearance(&mut self, slot: usize, appearance: DrawAppearance) -> bool {
+        if self.appearances[slot] == appearance {
+            return false;
+        }
+        self.appearances[slot] = appearance;
+        self.dirty_appearances.push(slot);
+        true
     }
 
     pub(super) fn begin_extraction(&mut self) {
@@ -470,6 +529,12 @@ impl InstanceTable {
                 }
             }
         }
+        // Extraction order is usually dense. Keep the allocation across frames and
+        // canonicalize pending writes after swap removal and any skipped submissions.
+        self.dirty_appearances
+            .retain(|&slot| slot < self.draws.len());
+        self.dirty_appearances.sort_unstable();
+        self.dirty_appearances.dedup();
         if self.caster_changed {
             use std::sync::atomic::{AtomicU64, Ordering};
             static REVISION: AtomicU64 = AtomicU64::new(1);
@@ -575,20 +640,17 @@ impl InstanceTable {
             ..
         } = *host;
         let lightmap = host.lightmap.clone();
-        let custom = multi
-            .map_or_else(
-                || {
+        let appearance = multi.map_or_else(
+            || {
+                DrawAppearance::new(
                     entity
                         .get::<MaterialInstanceData3d>()
-                        .map_or(Vec4::ZERO, |data| data.0)
-                },
-                |source| source.record.custom,
-            )
-            .to_array()
-            .map(f32::to_bits);
-        let color = multi
-            .map_or(Vec4::ONE, |source| source.record.color)
-            .to_array();
+                        .map_or(Vec4::ZERO, |data| data.0),
+                    Vec4::ONE,
+                )
+            },
+            |source| DrawAppearance::new(source.record.custom, source.record.color),
+        );
         let shared_deformation = multi.and_then(|source| source.deformation);
         let deformed =
             multi.map_or_else(|| has_deformation(mesh), |_| shared_deformation.is_some());
@@ -645,13 +707,11 @@ impl InstanceTable {
             let fade = request.fade.to_bits();
             let flags = (data.flags & !NO_SHADOW_RECEIVER)
                 | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
-            if (data.flags, data.morph[3], data.custom, data.instance_color)
-                != (flags, fade, custom, color)
-            {
-                (data.flags, data.morph[3], data.custom, data.instance_color) =
-                    (flags, fade, custom, color);
+            if (data.flags, data.morph[3]) != (flags, fade) {
+                (data.flags, data.morph[3]) = (flags, fade);
                 self.dirty.insert(slot);
             }
+            self.update_appearance(slot, appearance);
             self.mark_live(slot);
             return Ok(());
         }
@@ -663,8 +723,6 @@ impl InstanceTable {
             previous_data
         };
         let Some(mut data) = data else { return Ok(()) };
-        data.custom = custom;
-        data.instance_color = color;
         if let Some(previous) = previous_data {
             data.surface_index = previous.surface_index;
             data.lightmap_uv_rect = previous.lightmap_uv_rect;
@@ -753,6 +811,7 @@ impl InstanceTable {
         };
         let slot = if let Some(slot) = slot {
             self.draws[slot] = draw;
+            self.update_appearance(slot, appearance);
             if bytemuck::bytes_of(&self.data[slot]) != bytemuck::bytes_of(&data) {
                 self.data[slot] = data;
                 self.dirty.insert(slot);
@@ -760,12 +819,15 @@ impl InstanceTable {
             slot
         } else {
             self.draws.try_reserve(1).map_err(|_| CAPACITY)?;
+            self.appearances.try_reserve(1).map_err(|_| CAPACITY)?;
             self.data.try_reserve(1).map_err(|_| CAPACITY)?;
             self.slots.try_reserve(1).map_err(|_| CAPACITY)?;
             let slot = self.draws.len();
             self.slots.insert(key, slot);
             self.draws.push(draw);
             self.data.push(data);
+            self.appearances.push(appearance);
+            self.dirty_appearances.push(slot);
             self.dirty.insert(slot);
             slot
         };
@@ -824,6 +886,7 @@ impl InstanceTable {
     fn remove(&mut self, slot: usize) {
         let removed = self.draws.swap_remove(slot);
         let removed_data = self.data.swap_remove(slot);
+        let removed_appearance = self.appearances.swap_remove(slot);
         self.caster_changed |= !removed.no_shadow_caster;
         self.slots.remove(&removed.key());
         self.materials.release(removed.material);
@@ -831,6 +894,9 @@ impl InstanceTable {
         if let Some(swapped) = self.draws.get(slot) {
             self.slots.insert(swapped.key(), slot);
             self.order[swapped.order] = slot;
+            if removed_appearance != self.appearances[slot] {
+                self.dirty_appearances.push(slot);
+            }
             if bytemuck::bytes_of(&removed_data) != bytemuck::bytes_of(&self.data[slot]) {
                 self.dirty.insert(slot);
             }

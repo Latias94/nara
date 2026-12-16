@@ -686,6 +686,78 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
 
 #[test]
 #[ignore = "requires native Vulkan WGPU"]
+fn multi_mesh_replays_submitted_tint_and_custom_without_pose_uploads() {
+    let mut fixture = Fixture::new();
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
+    let shader = Material3d::from_wgsl(
+        r"
+        fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            return VertexDisplacement(vec3f(input.instance_color.x, input.instance_custom.y, 0.0),
+                input.world_normal, input.world_tangent);
+        }",
+    )
+    .unwrap();
+    let center = Vec3::NEG_Z * 4.0;
+    let records = [-Vec3::X, Vec3::X].map(|offset| MultiMesh3dInstance {
+        transform: Affine3A::from_translation(center + offset),
+        color: Vec4::W,
+        ..Default::default()
+    });
+    let entity = fixture
+        .world()
+        .spawn((
+            MultiMesh3d::from_mesh(
+                geometry::quad(Vec2::splat(0.9)).unwrap(),
+                MultiMesh3dInstances::new(records.to_vec()).unwrap(),
+            )
+            .with_displacement_margin(0.5),
+            shader,
+        ))
+        .id();
+    let mut harness = fixture.start();
+    harness.frame();
+    harness.frame();
+    let mut prior = Vec3::ZERO;
+    for offset in [Vec3::X * 0.2, Vec3::Y * 0.3, Vec3::ZERO] {
+        harness.change(|world| {
+            let mut batch = world.get_mut::<MultiMesh3d>(entity).unwrap();
+            batch
+                .instances
+                .set_colors(1, &[Vec4::W + Vec4::X * offset.x])
+                .unwrap();
+            batch
+                .instances
+                .set_custom_ranges(&[(1, &[(Vec4::Y * offset.y).to_array().map(f32::to_bits)])])
+                .unwrap();
+        });
+        harness.frame();
+        let metrics = harness
+            .runner
+            .renderer_mut()
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .multi_mesh_update_metrics();
+        assert_eq!(metrics.appearance_upload_bytes, 32);
+        assert_eq!(metrics.draw_upload_bytes, 0);
+        assert_eq!(metrics.motion_upload_bytes, 0);
+        let view = harness.observe(camera).view;
+        let mapping = view.mapping_3d().unwrap();
+        let point = center + Vec3::X;
+        let screen = view.world_to_viewport_3d(point + offset).unwrap();
+        let (motion, depth) = harness.readback().at(screen.x as u32, screen.y as u32);
+        assert!(depth > 0.0);
+        assert_velocity(
+            motion,
+            projected(mapping, point + offset) - projected(mapping, point + prior),
+            view.viewport,
+        );
+        prior = offset;
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
 fn multi_mesh_tracks_separate_poses_and_resets_on_count_change_or_teleport() {
     let mut fixture = Fixture::new();
     let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);

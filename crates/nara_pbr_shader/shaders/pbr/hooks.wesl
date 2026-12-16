@@ -15,6 +15,7 @@ struct VertexDisplaceInput {
     // Draw index shared by the camera and shadow passes.
     instance_index: u32,
     instance_custom: vec4f,
+    instance_color: vec4f,
     time_seconds: f32,
     wind_direction_speed: vec4f,
     // Integrated gust phase in turns, noise tile size, virtual seconds, and turbulence.
@@ -50,6 +51,7 @@ struct SurfaceOverrideInput {
     front_facing: bool,
     time_seconds: f32,
     instance_custom: vec4f,
+    instance_color: vec4f,
 };
 
 struct SurfaceOverrideOutput {
@@ -80,6 +82,7 @@ struct DirectLightingInput {
     vertex_color: vec4f,
     time_seconds: f32,
     instance_custom: vec4f,
+    instance_color: vec4f,
     stock_diffuse: vec3f,
     stock_specular: vec3f,
 };
@@ -100,6 +103,7 @@ struct IndirectLightingInput {
     metallic: f32,
     roughness: f32,
     instance_custom: vec4f,
+    instance_color: vec4f,
     time_seconds: f32,
     stock_diffuse: vec3f,
     stock_specular: vec3f,
@@ -126,6 +130,7 @@ struct LightingCustomInput {
     screen_uv: vec2f,
     time_seconds: f32,
     instance_custom: vec4f,
+    instance_color: vec4f,
     screen_lighting: vec4f,
 };
 

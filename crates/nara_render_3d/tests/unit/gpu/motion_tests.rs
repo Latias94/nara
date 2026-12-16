@@ -15,7 +15,7 @@ fn static_previous_poses_write_zero_bytes_and_one_move_writes_one_pose() {
     next[1500] =
         DrawData::from_transform(nara_core::Affine3A::from_translation(Vec3::X), Vec3::ZERO)
             .unwrap();
-    assert_eq!(upload(&next), (1500, 256));
+    assert_eq!(upload(&next), (1500, 224));
     assert_eq!(pose_changes(&next, &next, None).len(), 0);
     next[42].skin_offset = INVALID_POSE;
     assert_eq!(pose_changes(&resident, &next, None), [42..43, 1500..1501]);
@@ -30,7 +30,7 @@ fn motion_50000_slots_bound_write_count_and_preserve_reorders() {
     let mut mirror = PoseMirror::default();
     let mut data = vec![DrawData::zeroed(); 50_000];
     let mut revisions: Vec<_> = (1..=50_000).collect();
-    let mut gpu = vec![0xff; 12_800_000];
+    let mut gpu = vec![0xff; 11_200_000];
     let mut upload = |data: &[DrawData], hints: &[u64], bytes, calls| {
         let mut writes = Vec::new();
         mirror
@@ -51,31 +51,31 @@ fn motion_50000_slots_bound_write_count_and_preserve_reorders() {
         assert!(gpu[..std::mem::size_of_val(data)] == *bytemuck::cast_slice::<_, u8>(data));
         writes
     };
-    upload(&data, &revisions, 12_800_000, 1);
+    upload(&data, &revisions, 11_200_000, 1);
     upload(&data, &revisions, 0, 0);
     for i in [0, 49_999] {
         data[i].skin_offset = 1;
         revisions[i] += 50_000;
     }
     assert_eq!(
-        upload(&data, &revisions, 512, 2),
-        [(0, 256), (49_999 * 256, 256)]
+        upload(&data, &revisions, 448, 2),
+        [(0, 224), (49_999 * 224, 224)]
     );
     for i in [0, 1] {
         data[i].skin_offset = 2;
         revisions[i] += 100_000;
     }
-    assert_eq!(upload(&data, &revisions, 512, 1), [(0, 512)]);
+    assert_eq!(upload(&data, &revisions, 448, 1), [(0, 448)]);
     data.swap(0, 49_999);
     revisions.swap(0, 49_999);
-    upload(&data, &revisions, 512, 2);
+    upload(&data, &revisions, 448, 2);
     upload(&data[..40_000], &revisions[..40_000], 0, 0);
-    upload(&data, &revisions, 2_560_000, 1);
+    upload(&data, &revisions, 2_240_000, 1);
     for i in (0..170).step_by(10) {
         data[i].skin_offset = INVALID_POSE;
         revisions[i] = 0;
     }
-    upload(&data, &revisions, 12_800_000, 1);
+    upload(&data, &revisions, 11_200_000, 1);
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -206,7 +206,7 @@ fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
                 assert_eq!(buffer.mirror.stats, PoseUploadStats::default());
             }
             if matches!(frame, 4 | 5) {
-                assert_eq!(buffer.mirror.stats.uploaded_bytes, 512);
+                assert_eq!(buffer.mirror.stats.uploaded_bytes, 448);
                 assert_eq!(
                     buffer.mirror.stats.write_calls,
                     if frame == 4 { 2 } else { 1 }

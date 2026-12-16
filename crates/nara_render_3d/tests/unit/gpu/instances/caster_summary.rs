@@ -36,7 +36,7 @@ fn edit(world: &mut World, owner: Entity, ordinal: usize, record: MultiMesh3dIns
 
 #[track_caller]
 fn work(table: &InstanceTable, visits: usize, chunks: usize) {
-    assert_eq!(table.multi.work.visited_bounds_count, visits);
+    assert_eq!(table.multi.work.visited_bounds, visits);
     assert_eq!(table.multi.work.rebuilt_chunks, chunks);
 }
 
@@ -161,6 +161,53 @@ fn fifty_thousand_appearance_movement_and_maximum_shrink() {
 }
 
 #[test]
+fn multi_mesh_appearance_tracks_scattered_dense_slots_and_pending_edits() {
+    let mut world = World::new();
+    let prefix = world
+        .spawn(Mesh3d::from_mesh(triangle(MeshAttributes::default())))
+        .id();
+    let owner = world.spawn(forest(600)).id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    world.despawn(prefix);
+    refresh(&mut table, &world);
+    // Swap removal placed the last ordinal at the beginning of the dense table.
+    assert_eq!(table.order[599], 0);
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .instances
+        .set_color_ranges(&[(599, &[Vec4::X]), (0, &[Vec4::Y])])
+        .unwrap();
+    table.begin_extraction();
+    assert!(table.sync(&world, &LodViews::default()));
+    assert_eq!(table.dirty_appearances, [0, 1]);
+    assert!(table.dirty.is_empty());
+    assert_eq!(table.multi.work.appearance_only_slots, 2);
+    work(&table, 0, 0);
+
+    // Re-extract before upload. A mixed edit must preserve pending writes exactly once.
+    edit(
+        &mut world,
+        owner,
+        0,
+        MultiMesh3dInstance {
+            color: Vec4::Z,
+            ..at(1.0, 0.0)
+        },
+    );
+    table.begin_extraction();
+    assert!(table.sync(&world, &LodViews::default()));
+    assert_eq!(table.multi.work.geometry_slots, 1);
+    assert_eq!(table.multi.work.appearance_only_slots, 0);
+    assert_eq!(table.dirty_appearances, [0, 1]);
+    assert_eq!(table.dirty, BTreeSet::from([1]));
+    assert_eq!(table.appearances[0].instance_color, Vec4::X.to_array());
+    assert_eq!(table.appearances[1].instance_color, Vec4::Z.to_array());
+    work(&table, 256, 1);
+}
+
+#[test]
 fn coverage_edits_refresh_shadows_without_spatial_work() {
     let mut world = World::new();
     let owner = world
@@ -272,7 +319,7 @@ fn coverage_texture_refresh_invalidates_shadows_with_or_without_rgb_edits() {
                 expected,
                 "height={height}, transmission={transmission}, rgb={rgb}"
             );
-            assert_eq!(table.extracted, usize::from(rgb));
+            assert_eq!(table.extracted, 0);
             work(&table, 0, 0);
         }
     }

@@ -282,7 +282,7 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         (scene, pool, frame, view): (&Scene, &MeshPool, u64, RenderViewId),
         (draws, wind, clusters, bytes): (
-            &wgpu::Buffer,
+            &super::InstanceStreams,
             &WindField3d,
             &mut ClusterLists,
             &mut Vec<u8>,

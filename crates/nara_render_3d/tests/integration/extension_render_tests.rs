@@ -18,7 +18,7 @@ mod surface_outputs;
 mod transparent_state;
 mod wind;
 
-// GPU DrawData, including the per-instance tint and four shadowmask light UUIDs.
+// Full instance upload combines DrawData (224 bytes) and DrawAppearance (32 bytes).
 const DRAW_DATA_BYTES: u64 = 256;
 
 #[test]

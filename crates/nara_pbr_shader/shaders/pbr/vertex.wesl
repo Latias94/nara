@@ -1,6 +1,6 @@
 import package::core::math::{unit};
 import package::pbr::bindings::{
-    REFLECTED_SKIN, REFLECTED_TRANSFORM, Vertex, draws, view,
+    REFLECTED_SKIN, REFLECTED_TRANSFORM, Vertex, appearances, draws, view,
 };
 import package::pbr::hooks::{VertexDisplaceInput, vertex_displace};
 import package::pbr::morph::morph_vertex;
@@ -21,10 +21,14 @@ struct Varyings {
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) draw_index: u32,
     @location(6) relative: vec3f, // Relative to the projection origin.
+    // A custom storage binding can fill the eighth fragment slot. Fetch both values in the vertex stage.
+    @location(9) @interpolate(flat) instance_custom: vec4f,
+    @location(10) @interpolate(flat) instance_color: vec4f,
 };
 
 fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f, origin: vec3f, aux: AuxVertex, has_aux: bool) -> Varyings {
     let draw = draws[draw_index];
+    let appearance = appearances[draw_index];
     let vertex = morph_vertex(base, vertex_index, draw.morph);
     let pose = skin(vertex, draw);
     let local = pose * vec4(vertex.position, 1.0);
@@ -57,7 +61,7 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let displaced = vertex_displace(VertexDisplaceInput(
         local.xyz, local_unit_normal, vec4f(local_tangent, vertex.tangent.w * skin_sign),
         world, world_normal, world_tangent, vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw_index,
-        draw.custom, view.globals.wind_motion.z, view.globals.wind, view.globals.wind_motion,
+        appearance.custom, appearance.instance_color, view.globals.wind_motion.z, view.globals.wind, view.globals.wind_motion,
         view.globals.wind_tile.xy + camera_relative.xz / max(view.globals.wind_motion.y, 0.001),
         select(vec4f(local_unit_normal, 1.0), aux.normal_thickness, has_aux),
         aux.motion_accumulation, aux.cluster_flags,
@@ -65,6 +69,6 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let displaced_relative = relative + displaced.world_offset;
     return Varyings(
         projection * vec4f(displaced_relative, 1.0), world + displaced.world_offset, displaced.world_normal,
-        displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, draw_index, displaced_relative,
+        displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, draw_index, displaced_relative, appearance.custom, appearance.instance_color,
     );
 }

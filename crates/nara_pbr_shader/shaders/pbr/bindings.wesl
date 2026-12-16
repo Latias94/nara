@@ -81,7 +81,10 @@ struct DrawData {
     lightmap_meta: vec3u,
     outline_color: u32,
     shadowmask_lights: array<vec4u, 4>,
-    custom: vec4<f32>,
+};
+
+struct DrawAppearance {
+    custom: vec4f,
     instance_color: vec4f,
 };
 
@@ -161,6 +164,7 @@ struct ShadowView {
 @group(1) @binding(2) var<storage, read> instance_draws: array<u32>;
 @group(1) @binding(3) var<storage, read> surfaces: array<SurfaceData>;
 @group(1) @binding(4) var<storage, read> morph_words: array<u32>;
+@group(1) @binding(7) var<storage, read> appearances: array<DrawAppearance>;
 @if(COOK_MATERIAL_ABI) @group(1) @binding(5) var world_wind_noise: texture_2d<f32>;
 @if(COOK_MATERIAL_ABI) @group(1) @binding(6) var world_wind_sampler: sampler;
 

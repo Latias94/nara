@@ -74,6 +74,7 @@ use gpu_driven::{GpuDriven, IndirectView};
 use gtao::GtaoPipelines;
 pub(super) mod screen_lighting;
 use ibl::IblCache;
+pub use instances::MultiMesh3dUpdateMetrics;
 pub use lightmap::{LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource};
 use lightmap::{LightmapCache, LightmapViews};
 use lod::LodViews;

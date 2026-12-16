@@ -31,7 +31,7 @@ use super::{
     batch::DrawLayer,
     frame::PbrViewGroupKey,
     ibl::VIEW_LAYOUT_ENTRIES,
-    instances::DrawData,
+    instances::{DrawAppearance, DrawData},
     material::{SurfaceData, TEXTURE_SLOTS, stock_texture_binding},
     reflections::ProbeBufferLayout,
     scene::ViewData,
@@ -683,7 +683,7 @@ fn atmosphere_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
     ]
 }
 
-fn geometry_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+fn geometry_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     let vertex = wgpu::ShaderStages::VERTEX;
     [
         storage_entry::<DrawData>(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
@@ -691,6 +691,7 @@ fn geometry_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
         storage_entry::<u32>(2, vertex),
         storage_entry::<SurfaceData>(3, wgpu::ShaderStages::FRAGMENT),
         storage_entry::<u32>(4, vertex),
+        storage_entry::<DrawAppearance>(7, vertex),
     ]
 }
 

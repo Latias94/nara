@@ -46,6 +46,7 @@ fn propagate(world: &mut World) {
 fn refresh(table: &mut InstanceTable, world: &World) -> Vec<usize> {
     table.begin_extraction();
     assert!(table.sync(world, &LodViews::default()));
+    table.dirty.extend(table.dirty_appearances.drain(..));
     std::mem::take(&mut table.dirty).into_iter().collect()
 }
 
@@ -482,7 +483,10 @@ fn multi_mesh_shares_deformation_and_encloses_authored_and_deformed_bounds() {
         .set_range(1, &[updated])
         .unwrap();
     assert_eq!(refresh(&mut table, &world), [1]);
-    assert_eq!(table.data[1].custom, [0x8000_0000, 0, 0, 0]);
+    assert_eq!(table.appearances[1].custom, [0x8000_0000, 0, 0, 0]);
+    assert_eq!(table.extracted, 0);
+    assert_eq!(table.multi.work.appearance_only_slots, 1);
+    assert_eq!(table.multi.work.visited_bounds, 0);
 }
 
 #[test]
@@ -1289,7 +1293,7 @@ fn static_mesh_custom_parameter_and_instance_changes_refresh_only_dirty_rows() {
     world.increment_change_tick();
     refresh(&mut table, &world);
     assert_eq!(table.mesh_calls, 2);
-    assert_eq!(table.data[4].custom, [0; 4]);
+    assert_eq!(table.appearances[4].custom, [0; 4]);
     assert_eq!(
         table
             .materials
@@ -1384,7 +1388,10 @@ fn static_mesh_detects_bypassed_instance_bits_once() {
     let slot = table.authored_slot(ids[1]).unwrap();
     assert_eq!(refresh(&mut table, &world), [slot]);
     assert_eq!(table.mesh_calls, 1);
-    assert_eq!(table.data[slot].custom, value.to_array().map(f32::to_bits));
+    assert_eq!(
+        table.appearances[slot].custom,
+        value.to_array().map(f32::to_bits)
+    );
     assert!(refresh(&mut table, &world).is_empty());
     assert_eq!(table.mesh_calls, 0);
 }

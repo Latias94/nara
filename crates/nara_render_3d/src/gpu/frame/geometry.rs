@@ -1,11 +1,11 @@
 use nara_render_core::gpu::GpuAllocationId;
 use nara_render_core::gpu::{BindGroupKind, RenderPassContext, bind_group_with_kind, binding};
 
-use super::Binding;
+use super::{Binding, InstanceStreams};
 
 #[derive(Default)]
 pub(in crate::gpu) struct GeometryBindings {
-    draws: Option<wgpu::Buffer>,
+    streams: Option<InstanceStreams>,
     arena: crate::gpu::morph::MorphArena,
     morph: Option<wgpu::Buffer>,
     entries: Vec<GeometryBinding>,
@@ -47,7 +47,7 @@ impl GeometryBindings {
         &mut self,
         context: &mut RenderPassContext<'_>,
         layout: &wgpu::BindGroupLayout,
-        draws: &wgpu::Buffer,
+        streams: &InstanceStreams,
         (buffer, residency): (&wgpu::Buffer, GpuAllocationId),
         ranges: [Binding; 4],
         frame: &crate::gpu::morph::MorphFrame,
@@ -55,10 +55,10 @@ impl GeometryBindings {
         let resident = self
             .arena
             .prepare(context, frame, buffer, ranges[3].offset)?;
-        if self.draws.as_ref() != Some(draws) || self.morph != resident {
+        if self.streams.as_ref() != Some(streams) || self.morph != resident {
             self.morph = resident;
             self.entries.clear();
-            self.draws = Some(draws.clone());
+            self.streams = Some(streams.clone());
         } else {
             self.prune();
         }
@@ -78,7 +78,8 @@ impl GeometryBindings {
             "nara_3d_geometry",
             layout,
             &[
-                binding(0, draws.as_entire_binding()),
+                binding(0, streams.draws.as_entire_binding()),
+                binding(7, streams.appearances.as_entire_binding()),
                 joints.entry(1, buffer),
                 instances.entry(2, buffer),
                 surfaces.entry(3, buffer),
