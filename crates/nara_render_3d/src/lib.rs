@@ -109,9 +109,10 @@ pub use gpu::scene_lighting_layout_entries;
 pub use gpu::screen_lighting::{ScreenLightingFallbacks, contact_shadow_layout};
 #[cfg(feature = "wgpu")]
 pub use gpu::{
-    CameraGeometry3d, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats,
-    LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource, PsoPrewarmReport,
-    PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass, ViewVisibility, configure_pso_prewarm,
+    CameraGeometry3d, CascadeRedraw, CascadeStats, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode,
+    GpuDrivenStats, LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource,
+    PsoPrewarmReport, PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass, ViewVisibility,
+    configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]
 pub use gpu::{clusters, fog as view_fog};

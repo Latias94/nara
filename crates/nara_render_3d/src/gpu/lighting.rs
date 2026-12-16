@@ -368,6 +368,7 @@ impl SceneLights {
         for light in &self.directional {
             if layers.intersects(light.layers) {
                 if light.shadows {
+                    view.sun_entity.get_or_insert(light.entity);
                     view.sun_shadow.get_or_insert(view.data.len());
                 }
                 view.push(light);
@@ -397,6 +398,7 @@ fn light_shadowmask_key(entity: &EntityRef<'_>) -> [u32; 4] {
 pub(super) struct ViewLights {
     pub(super) ambient: Vec3,
     pub(super) directional_count: usize,
+    pub(super) sun_entity: Option<Entity>,
     pub(super) sun_shadow: Option<usize>,
     pub(super) data: Vec<LightData>,
     pub(super) local_shadow_candidates: Vec<(usize, Entity)>,
@@ -408,6 +410,7 @@ impl ViewLights {
         ambient: Vec3::ZERO,
         directional_count: 0,
         sun_shadow: None,
+        sun_entity: None,
         data: Vec::new(),
         local_shadow_candidates: Vec::new(),
         cookies: Vec::new(),

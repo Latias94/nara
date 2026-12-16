@@ -7,8 +7,7 @@ use nara_render_core::gpu::{
 };
 
 use crate::{
-    FeatureHook, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
-    render_feature::RenderFeature3dLocalShadowView,
+    FeatureHook, RenderFeature3dShadowCasterView, render_feature::RenderFeature3dLocalShadowView,
 };
 
 use super::{
@@ -51,148 +50,19 @@ pub(super) struct IndirectShadowGroup {
     instance_count: u32,
 }
 
-impl DeviceData {
-    pub(super) fn record_cascades(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
-        driven: &mut GpuDriven,
-        graph: ViewPassResources<'_>,
-        (feature_base, features, metadata): (
-            FeatureViewBase<'_>,
-            &mut [FeatureSlice<'_>],
-            &mut crate::ViewMetadata,
-        ),
-    ) -> Result<(), WgpuRenderError> {
-        let attachment = graph.write(texture::CSM)?;
-        let texture = attachment.texture.ok_or(WgpuRenderError::DeviceLost)?;
-        let id = attachment
-            .allocation_id
-            .ok_or(WgpuRenderError::DeviceLost)?;
-        self.shadow_layers.retain(|(id, _), _| id.is_live());
-        let cameras = record.data.cascades(record.view.id);
-        let cascade_res = texture.width() as f32;
-        let cascade_bias = record.scene.shadow_config.cascade_lod_bias;
-        let resolutions = |_: usize| [cascade_res, cascade_res];
-        let lod_biases = |layer: usize| if cascade_bias { layer.min(2) as u32 } else { 0 };
-        self.prepare_shadow_commands(context, record, driven, cameras, resolutions, lod_biases)?;
-        let views = self.shadow_view_groups(context.device, record)?;
-        let indirect_shadows = if !driven.shadow_scratch.is_empty() {
-            Some(driven.cull_shadows(
-                context,
-                record.view.id,
-                ShadowTarget::Csm,
-                record.batches.shadows.eye(),
-                record.scene.shadow_config.lod_distance_scale,
-            )?)
-        } else {
-            None
-        };
-        let mut draws = 0;
-        let casts = |feature: &dyn crate::RenderFeature3d| {
-            feature
-                .descriptor()
-                .flags
-                .contains(crate::FeatureFlags::CAST_SHADOWS)
-                && feature.is_active_for_view(record.view)
-        };
-        for (layer, camera) in cameras.iter().enumerate() {
-            #[cfg(feature = "debug-draw")]
-            context.record_shadow_frustum(
-                camera.projection.relative_to(nara_core::Vec3::ZERO),
-                nara_core::Color::rgb(1.0, 0.52, 0.14),
-            );
-            let depth = self
-                .shadow_layers
-                .entry((id, layer as u32))
-                .or_insert_with(|| {
-                    texture.create_view(&wgpu::TextureViewDescriptor {
-                        label: Some("nara_3d_shadow_layer"),
-                        dimension: Some(wgpu::TextureViewDimension::D2),
-                        aspect: wgpu::TextureAspect::DepthOnly,
-                        base_array_layer: layer as u32,
-                        array_layer_count: Some(1),
-                        ..Default::default()
-                    })
-                });
-            let mut feature_view = feature_base.build(context.target.format, None, None, None);
-            feature_view.sample_count = 1;
-            let cascade = RenderFeature3dShadowCasterView {
-                camera: feature_view,
-                cascade_index: layer,
-                projection: camera.projection,
-                resolution: texture.width(),
-                tile: None,
-            };
-            let mut gpu = RenderFeature3dPrepare {
-                context,
-                scratch: None,
-                scene_lighting_layout: None,
-            };
-            for (index, feature) in features
-                .iter_mut()
-                .flat_map(|stage| stage.iter_mut().enumerate())
-                .filter(|(_, f)| casts(f.as_ref()))
-            {
-                let mut board = crate::ViewBlackboard::new(
-                    metadata,
-                    graph,
-                    &cascade.camera,
-                    feature.as_ref(),
-                    index,
-                    FeatureHook::ShadowPrepare,
-                );
-                feature.prepare_shadow_cascade(&cascade, &mut gpu, &mut board)?;
-            }
-            let mut pass = begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", depth);
-            pass.set_bind_group(1, &record.data.geometry, &[]);
-            if let Some(indirect) = indirect_shadows {
-                draws += record_indirect_shadow_groups(
-                    &mut pass,
-                    &self.commands,
-                    &self.indirect_shadow_groups,
-                    &views,
-                    camera.offset,
-                    indirect,
-                    (layer as u32, lod_biases(layer) as usize),
-                )?;
-            }
-            draws += record_spans(
-                &mut pass,
-                record.scene,
-                &self.commands,
-                &self.shadow_commands,
-                &views,
-                camera.offset,
-                (layer, cascade_bias),
-            )?;
-            for (index, feature) in features
-                .iter_mut()
-                .flat_map(|stage| stage.iter_mut().enumerate())
-                .filter(|(_, f)| casts(f.as_ref()))
-            {
-                let size = cascade.resolution;
-                pass.set_viewport(0.0, 0.0, size as f32, size as f32, 0.0, 1.0);
-                pass.set_scissor_rect(0, 0, size, size);
-                let mut board = crate::ViewBlackboard::new(
-                    metadata,
-                    graph,
-                    &cascade.camera,
-                    feature.as_ref(),
-                    index,
-                    FeatureHook::ShadowDraw,
-                );
-                feature.shadow_cascade(&cascade, &mut pass, &mut board)?;
-            }
-        }
-        context.record_draw_calls(draws);
-        self.commands.clear();
-        self.shadow_commands.clear();
-        self.indirect_shadow_groups.clear();
-        Ok(())
-    }
+fn shadow_features<'a>(
+    features: &'a mut [FeatureSlice<'_>],
+    active: impl Fn(&dyn crate::RenderFeature3d) -> bool + 'a,
+) -> impl Iterator<Item = (usize, &'a mut dyn crate::RenderFeature3d)> {
+    features
+        .iter_mut()
+        .flat_map(|stage| stage.iter_mut().enumerate())
+        .filter(move |(_, f)| active(f.as_ref()))
+        .map(|(i, f)| (i, f.as_mut() as &mut dyn crate::RenderFeature3d))
+}
 
-    pub(super) fn record_atlas(
+impl DeviceData {
+    pub(super) fn record_shadows(
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
@@ -203,152 +73,185 @@ impl DeviceData {
             &mut [FeatureSlice<'_>],
             &mut crate::ViewMetadata,
         ),
+        history: &mut nara_render_core::gpu::ViewHistory<shadows::Cache>,
     ) -> Result<(), WgpuRenderError> {
-        let (layout, cameras) =
+        let view = record.view;
+        let cascades = record.data.cascades(view.id);
+        let config = record.scene.shadow_config;
+        let side = shadows::resolution(config, context.device);
+        let (target, layout, cameras) = if graph.has_write(texture::ATLAS) {
+            let (layout, cameras) = record
+                .data
+                .local_atlas(view.id)
+                .ok_or(WgpuRenderError::InvalidTarget("missing shadow tiles"))?;
+            (ShadowTarget::Atlas, Some(layout), cameras)
+        } else {
+            (ShadowTarget::Csm, None, cascades)
+        };
+        let bias = layout.is_none() && config.cascade_lod_bias;
+        let resolution = |i: usize| {
+            layout.map_or([side as f32; 2], |atlas| {
+                let tile = atlas.tile(i as u32);
+                [tile.physical_width as f32, tile.physical_height as f32]
+            })
+        };
+        let lod = |i: usize| if bias { i.min(2) as u32 } else { 0 };
+        let animated =
+            self.prepare_shadow_commands(context, record, driven, cameras, resolution, lod)?;
+        let mut views = PbrViewGroups::default();
+        views.prepare(self.commands.iter().map(|c| c.view), |key| {
             record
                 .data
-                .local_atlas(record.view.id)
-                .ok_or(WgpuRenderError::InvalidTarget(
-                    "3D shadow atlas requires a tile layout",
-                ))?;
-        let depth = graph.write(texture::ATLAS)?.target;
-        let resolutions = |index: usize| {
-            let vp = layout.tile(index as u32);
-            [vp.physical_width as f32, vp.physical_height as f32]
-        };
-        let lod_biases = |_: usize| 0u32;
-        self.prepare_shadow_commands(context, record, driven, cameras, resolutions, lod_biases)?;
-        let views = self.shadow_view_groups(context.device, record)?;
-        let indirect_shadows = if !driven.shadow_scratch.is_empty() {
-            Some(driven.cull_shadows(
-                context,
-                record.view.id,
-                ShadowTarget::Atlas,
-                record.batches.shadows.eye(),
-                record.scene.shadow_config.lod_distance_scale,
-            )?)
-        } else {
-            None
-        };
-        let make_tile = |index: usize, camera: &ShadowCamera, format| {
-            let viewport = layout.tile(index as u32);
-            let mut view = feature_base.build(format, None, None, None);
-            view.sample_count = 1;
-            RenderFeature3dLocalShadowView {
-                camera: view,
-                cascade_index: index,
-                projection: camera.projection,
-                resolution: viewport.physical_width,
-                tile: Some(viewport),
-            }
-        };
-        let has_csm = !record.data.cascades(record.view.id).is_empty();
-        let active = |feature: &dyn crate::RenderFeature3d| {
-            feature
-                .descriptor()
-                .flags
-                .contains(crate::FeatureFlags::CAST_LOCAL_SHADOWS)
-                && super::schedule::feature_active(feature, record.view, has_csm)
-        };
-        let format = context.target.format;
-        for (index, camera) in cameras.iter().enumerate() {
-            for stage in features.iter_mut() {
-                for (feature_index, feature) in stage
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(_, f)| active(f.as_ref()))
-                {
-                    let tile = make_tile(index, camera, format);
-                    let mut board = crate::ViewBlackboard::new(
-                        metadata,
-                        graph,
-                        &tile.camera,
-                        feature.as_ref(),
-                        feature_index,
-                        FeatureHook::LocalShadow,
-                    );
-                    let mut gpu = RenderFeature3dPrepare {
-                        context,
-                        scratch: None,
-                        scene_lighting_layout: None,
-                    };
-                    feature.prepare_local_shadow(&tile, &mut gpu, &mut board)?;
+                .camera_view(context.device, &self.pipelines, view.id, key)
+        })?;
+        let driven_config = driven.config;
+        let indirect = (!driven.shadow_scratch.is_empty())
+            .then(|| {
+                driven.cull_shadows(
+                    context,
+                    view.id,
+                    target,
+                    record.batches.shadows.eye(),
+                    config.lod_distance_scale,
+                )
+            })
+            .transpose()?;
+        let scene = record.scene;
+        let mut draws = 0;
+        let mut draw_layer =
+            |pass: &mut wgpu::RenderPass<'_>, i: usize| -> Result<(), WgpuRenderError> {
+                let offset = cameras[i].offset;
+                let commands = &self.commands;
+                let groups = &self.indirect_shadow_groups;
+                pass.set_bind_group(1, &record.data.geometry, &[]);
+                if let Some(args) = indirect {
+                    let layer = (i as u32, lod(i) as usize);
+                    draws += record_indirect_shadow_groups(
+                        pass, commands, groups, &views, offset, args, layer,
+                    )?;
                 }
+                let spans = &self.shadow_commands;
+                draws += record_spans(pass, scene, commands, spans, &views, offset, (i, bias))?;
+                Ok(())
+            };
+        let mut camera = feature_base.build(context.target.format, None, None, None);
+        camera.sample_count = 1;
+        let active = |feature: &dyn crate::RenderFeature3d| {
+            use crate::FeatureFlags as F;
+            let flags = feature.descriptor().flags;
+            if layout.is_some() {
+                flags.contains(F::CAST_LOCAL_SHADOWS)
+                    && super::schedule::feature_active(feature, view, !cascades.is_empty())
+            } else {
+                flags.contains(F::CAST_SHADOWS) && feature.is_active_for_view(view)
             }
-        }
+        };
         #[cfg(feature = "debug-draw")]
         for camera in cameras {
-            context.record_shadow_frustum(
-                camera.projection.relative_to(nara_core::Vec3::ZERO),
-                nara_core::Color::rgb(0.28, 0.75, 1.0),
-            );
+            let color = if layout.is_some() {
+                nara_core::Color::rgb(0.28, 0.75, 1.)
+            } else {
+                nara_core::Color::rgb(1., 0.52, 0.14)
+            };
+            context
+                .record_shadow_frustum(camera.projection.relative_to(nara_core::Vec3::ZERO), color);
         }
-        let mut pass = begin_depth_pass(context.encoder, "nara_3d_local_shadow_atlas", depth.view);
-        let mut draws = 0;
-        for (index, camera) in cameras.iter().enumerate() {
-            let viewport = layout.tile(index as u32);
-            set_viewport(&mut pass, viewport);
-            pass.set_bind_group(1, &record.data.geometry, &[]);
-            if let Some(indirect) = indirect_shadows {
-                draws += record_indirect_shadow_groups(
-                    &mut pass,
-                    &self.commands,
-                    &self.indirect_shadow_groups,
-                    &views,
-                    camera.offset,
-                    indirect,
-                    (index as u32, 0),
-                )?;
-            }
-            draws += record_spans(
-                &mut pass,
-                record.scene,
-                &self.commands,
-                &self.shadow_commands,
-                &views,
-                camera.offset,
-                (index, false),
-            )?;
-            for stage in features.iter_mut() {
-                for (feature_index, feature) in stage
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(_, f)| active(f.as_ref()))
-                {
-                    set_viewport(&mut pass, viewport);
-                    let tile = make_tile(index, camera, format);
-                    let mut board = crate::ViewBlackboard::new(
-                        metadata,
-                        graph,
-                        &tile.camera,
-                        feature.as_ref(),
-                        feature_index,
-                        FeatureHook::LocalShadow,
-                    );
-                    feature.local_shadow(&tile, &mut pass, &mut board)?;
+        if let Some(layout) = layout {
+            let tile = |i: usize| RenderFeature3dLocalShadowView {
+                camera: camera.clone(),
+                cascade_index: i,
+                projection: cameras[i].projection,
+                resolution: layout.tile(i as u32).physical_width,
+                tile: Some(layout.tile(i as u32)),
+            };
+            let hook = FeatureHook::LocalShadow;
+            let mut gpu = super::record::feature_prepare(context);
+            for i in 0..cameras.len() {
+                let tile = tile(i);
+                for (index, f) in shadow_features(features, active) {
+                    let mut board =
+                        crate::ViewBlackboard::new(metadata, graph, &camera, f, index, hook);
+                    f.prepare_local_shadow(&tile, &mut gpu, &mut board)?;
                 }
             }
+            let depth = graph.write(texture::ATLAS)?.target.view;
+            let mut pass = begin_depth_pass(context.encoder, "nara_3d_local_shadow_atlas", depth);
+            for i in 0..cameras.len() {
+                let tile = tile(i);
+                let viewport = layout.tile(i as u32);
+                set_viewport(&mut pass, viewport);
+                draw_layer(&mut pass, i)?;
+                for (index, f) in shadow_features(features, active) {
+                    set_viewport(&mut pass, viewport);
+                    let mut board =
+                        crate::ViewBlackboard::new(metadata, graph, &camera, f, index, hook);
+                    f.local_shadow(&tile, &mut pass, &mut board)?;
+                }
+            }
+        } else {
+            let animated = if shadow_features(features, active).next().is_some() {
+                u64::MAX
+            } else {
+                animated
+            };
+            let temporal = feature_base.frame_context.temporal;
+            let cache = shadows::Cache::prepare(
+                context,
+                history,
+                record,
+                temporal,
+                driven_config,
+                animated,
+            );
+            for (i, layer) in cameras.iter().enumerate() {
+                if cache.stats.reused_cascades[i] != 0 {
+                    continue;
+                }
+                let cascade = RenderFeature3dShadowCasterView {
+                    camera: camera.clone(),
+                    cascade_index: i,
+                    projection: layer.projection,
+                    resolution: side,
+                    tile: None,
+                };
+                let mut gpu = super::record::feature_prepare(context);
+                for (index, f) in shadow_features(features, active) {
+                    let hook = FeatureHook::ShadowPrepare;
+                    let mut board =
+                        crate::ViewBlackboard::new(metadata, graph, &camera, f, index, hook);
+                    f.prepare_shadow_cascade(&cascade, &mut gpu, &mut board)?;
+                }
+                let depth = &cache.depth.layers[i];
+                let mut pass = begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", depth);
+                draw_layer(&mut pass, i)?;
+                for (index, f) in shadow_features(features, active) {
+                    pass.set_viewport(0., 0., side as f32, side as f32, 0., 1.);
+                    pass.set_scissor_rect(0, 0, side, side);
+                    let hook = FeatureHook::ShadowDraw;
+                    let mut board =
+                        crate::ViewBlackboard::new(metadata, graph, &camera, f, index, hook);
+                    f.shadow_cascade(&cascade, &mut pass, &mut board)?;
+                }
+            }
+            if graph.has_write(texture::CSM) {
+                let texture = cache.depth.view.texture();
+                let output = graph
+                    .write(texture::CSM)?
+                    .texture
+                    .ok_or(WgpuRenderError::DeviceLost)?;
+                context.encoder.copy_texture_to_texture(
+                    texture.as_image_copy(),
+                    output.as_image_copy(),
+                    texture.size(),
+                );
+            }
+            history.stage(context.frame, view, temporal, cache);
         }
-        drop(pass);
         context.record_draw_calls(draws);
         self.commands.clear();
         self.shadow_commands.clear();
         self.indirect_shadow_groups.clear();
         Ok(())
-    }
-
-    fn shadow_view_groups(
-        &self,
-        device: &wgpu::Device,
-        record: ViewRecord<'_>,
-    ) -> Result<PbrViewGroups, WgpuRenderError> {
-        let mut views = PbrViewGroups::default();
-        views.prepare(self.commands.iter().map(|command| command.view), |key| {
-            record
-                .data
-                .camera_view(device, &self.pipelines, record.view.id, key)
-        })?;
-        Ok(views)
     }
 
     fn prepare_shadow_commands(
@@ -359,7 +262,8 @@ impl DeviceData {
         cameras: &[ShadowCamera],
         resolution_for: impl Fn(usize) -> [f32; 2],
         lod_bias_for: impl Fn(usize) -> u32,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<u64, WgpuRenderError> {
+        let mut animated = 0;
         self.commands.clear();
         self.shadow_commands.clear();
         self.indirect_shadow_groups.clear();
@@ -369,29 +273,14 @@ impl DeviceData {
 
         let min_texels = driven.config.resolved_shadow_min_texels();
         let limits = driven.shadow_limits().filter(|_| !cameras.is_empty());
-        let layer_count = cameras.len() as u64;
-        let max_slots_per_layer = limits.map_or(0u32, |limits| {
-            let max_total = limits.max_storage_bytes / INDIRECT_INSTANCE_STRIDE;
-            (max_total / layer_count.max(1)).min(u64::from(u32::MAX / 2)) as u32
-        });
-        let max_templates = limits.map_or(0u32, |limits| {
-            let arg_stride = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
-            let max_flat = limits.max_storage_bytes / (2 * arg_stride);
-            (max_flat / layer_count.max(1)).min(u64::from(u32::MAX / 4)) as u32
-        });
-        let max_bounds = limits.map_or(0u32, |limits| {
-            (limits.max_storage_bytes / std::mem::size_of::<ShadowInstanceBounds>() as u64)
-                .min(u64::from(u32::MAX / 2)) as u32
-        });
-        let max_groups = limits.map_or(0u32, |limits| {
-            (limits.max_storage_bytes / std::mem::size_of::<ShadowHostGroup>() as u64)
-                .min(u64::from(u32::MAX / 2)) as u32
-        });
-
-        let mut remaining_slots = max_slots_per_layer;
-        let mut remaining_templates = max_templates;
-        let mut remaining_bounds = max_bounds;
-        let mut remaining_groups = max_groups;
+        let layers = cameras.len().max(1) as u64;
+        let bytes = limits.map_or(0, |l| l.max_storage_bytes);
+        let capacity = |stride: u64, cap: u32| (bytes / stride).min(u64::from(cap)) as u32;
+        let args = size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
+        let mut remaining_slots = capacity(INDIRECT_INSTANCE_STRIDE * layers, u32::MAX / 2);
+        let mut remaining_templates = capacity(2 * args * layers, u32::MAX / 4);
+        let mut remaining_bounds = capacity(size_of::<ShadowInstanceBounds>() as u64, u32::MAX / 2);
+        let mut remaining_groups = capacity(size_of::<ShadowHostGroup>() as u64, u32::MAX / 2);
         let mut host = HostCommands::default();
         let mesh_ctx = (
             record.scene,
@@ -411,12 +300,30 @@ impl DeviceData {
             let material = record.scene.instances.materials.get(draw.material);
             let mesh = &draw.mesh.0;
             let alpha = shadows::coverage_alpha(material.alpha, draw.route.stock_transmission);
+            // Custom displacement, live render targets and deforming meshes
+            // can change without an ECS transform edit.
+            let live_targets = material.images.targets().next().is_some();
+            if cameras.len() == shadows::CASCADE_COUNT
+                && (material.custom.is_some()
+                    || (alpha == PsoAlphaMode::Mask && live_targets)
+                    || draw.dithered
+                    || mesh.attributes().skin.is_some()
+                    || !mesh.morph_targets().is_empty())
+            {
+                for (i, camera) in cameras.iter().enumerate().skip(2) {
+                    if animated & (1 << i) == 0
+                        && draw.bounds.is_none_or(|bounds| camera.intersects(bounds))
+                    {
+                        animated |= 1 << i;
+                    }
+                }
+            }
             let eligible_indirect = limits.is_some_and(|limits| {
                 draw.bounds.is_some()
                     && mesh.attributes().skin.is_none()
                     && mesh.morph_targets().is_empty()
                     && !mesh.indices().is_empty()
-                    && material.images.targets().next().is_none()
+                    && !live_targets
                     && material.custom.as_ref().is_none_or(|custom| {
                         custom.textures().all(|image| image.target().is_none())
                     })
@@ -618,7 +525,7 @@ impl DeviceData {
                 ));
             }
         }
-        Ok(())
+        Ok(animated)
     }
 }
 

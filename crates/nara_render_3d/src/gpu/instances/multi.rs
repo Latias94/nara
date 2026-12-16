@@ -190,6 +190,7 @@ impl MultiExtractor {
                 .map_or(0..records.len(), |cached| {
                     multi.instances.dirty_range_since(cached.revision)
                 });
+            table.caster_changed |= !fingerprint.host.no_shadow_caster && !dirty.is_empty();
             let host = Mat4::from(world_from_host).as_dmat4();
             let host_origin = host.w_axis.truncate();
             let mut ordinal = dirty.start.min(records.len());

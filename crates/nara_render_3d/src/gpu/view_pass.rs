@@ -99,17 +99,54 @@ impl TargetCaptures {
 }
 
 impl Gpu3dPass {
-    fn publish_submitted_target(&mut self, frame: &RenderFramePacket) {
-        self.gi.finish(frame, true);
+    fn retire_target(
+        &mut self,
+        world: &World,
+        target: RenderTarget,
+        stamp: Option<RenderPresentationStamp>,
+    ) {
+        let same = |candidate| candidate == target;
+        let matches =
+            |candidate, submitted| same(candidate) && stamp.is_none_or(|stamp| stamp == submitted);
+        self.gi.retire(matches);
+        self.view_jitters.lock().retire_target(target, stamp);
+        self.motion.history.retire_target(target, stamp);
+        self.csm.retire_target(target, stamp);
+        for feature in self.features_mut() {
+            feature.retire_targets(&matches);
+        }
+        if let Some(gpu) = &mut self.gpu {
+            if matches!(target, RenderTarget::Image(_)) {
+                gpu.ibl.discard(target, stamp);
+            }
+            gpu.custom_bindings.retire_targets(same);
+        }
+        if self.driven.retire_target(target, stamp) || matches!(target, RenderTarget::Window(_)) {
+            self.scene.instances.lods.retire_targets(same);
+        }
+
+        presentation::MeshPresentation::invalidate(world, target, stamp);
+    }
+
+    fn finish_target(&mut self, frame: &RenderFramePacket, publish: bool, submitted: bool) {
+        self.gi.finish(frame, publish);
         self.scene
             .instances
             .lods
-            .finish_target(frame.target().logical_id(), true);
-        self.view_jitters.lock().finish(frame, true);
-        self.motion.history.finish(frame, true);
-        for feature in self.features_mut() {
-            feature.finish_target(frame, true);
+            .finish_target(frame.target().logical_id(), publish);
+        self.view_jitters.lock().finish(frame, publish);
+        self.motion.history.finish(frame, publish);
+        self.csm.finish(frame, publish);
+        for view in frame.views() {
+            self.csm.take_recycled(view.id);
         }
+        for feature in self.features_mut() {
+            feature.finish_target(frame, submitted);
+        }
+    }
+
+    fn publish_submitted_target(&mut self, frame: &RenderFramePacket) {
+        self.finish_target(frame, true, true);
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.submitted(frame);
             gpu.images.finish_target(frame, true);
@@ -289,16 +326,19 @@ impl RenderViewPass for Gpu3dPass {
             feature.inspect_demand(world, frames);
         }
         self.mesh_presentation.set_enabled(world);
-        self.view_jitters.lock().stage_retirements(
-            |camera| world.get::<crate::Camera3d>(camera).is_some(),
-            frames,
-            complete,
-        );
-        self.motion.history.stage_retirements(
-            |camera| world.get::<crate::Camera3d>(camera).is_some(),
-            frames,
-            complete,
-        );
+        let alive = |camera| world.get::<crate::Camera3d>(camera).is_some();
+        self.view_jitters
+            .lock()
+            .stage_retirements(alive, frames, complete);
+        self.motion
+            .history
+            .stage_retirements(alive, frames, complete);
+        // Manual views have no camera identity. ECS identities survive camera removal.
+        use nara_render_core::view::CameraViewIdentity;
+        type Identity = CameraViewIdentity<crate::Camera3d>;
+        let manual = |e| world.entities().contains(e) && world.get::<Identity>(e).is_none();
+        self.csm
+            .stage_retirements(|e| alive(e) || manual(e), frames, complete);
         self.driven.config = world
             .get_resource::<GpuDrivenConfig>()
             .copied()
@@ -424,6 +464,7 @@ impl RenderViewPass for Gpu3dPass {
         self.extraction_started = false;
         self.view_jitters.lock().finish_retirements(submitted);
         self.motion.history.finish_retirements(submitted);
+        self.csm.finish_retirements(submitted);
         self.driven.finish_retirements(submitted);
         self.scene.instances.lods.finish_extraction(submitted);
         for feature in self.submission_features_mut() {
@@ -435,12 +476,19 @@ impl RenderViewPass for Gpu3dPass {
         self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
         self.motion.history = Default::default();
+        self.csm = Default::default();
     }
 
     fn abort_frame(&mut self) {
         self.gi.pending.clear();
         self.view_jitters.lock().abort();
         self.motion.history.abort();
+        self.csm.abort();
+        for capture in &self.target_captures.targets {
+            for view in capture.views.as_deref().unwrap_or_default() {
+                self.csm.take_recycled(view.id);
+            }
+        }
         self.scene.instances.lods.finish_extraction(false);
         self.mesh_presentation.abort_recording();
         self.target_captures.clear();
@@ -466,15 +514,9 @@ impl RenderViewPass for Gpu3dPass {
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         self.driven.discard(frame);
-        self.gi.finish(frame, false);
-        self.scene
-            .instances
-            .lods
-            .finish_target(frame.target().logical_id(), false);
-        self.view_jitters.lock().finish(frame, false);
-        self.motion.history.finish(frame, false);
-        for feature in self.features_mut() {
-            feature.finish_target(frame, submitted);
+        self.finish_target(frame, false, submitted);
+        if submitted {
+            self.csm.retire_target(frame.temporal_target(), None);
         }
         if let Some(gpu) = &mut self.gpu {
             gpu.images.finish_target(frame, submitted);
@@ -580,6 +622,7 @@ impl RenderViewPass for Gpu3dPass {
         self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
         self.motion = motion::MotionFrame::default();
+        self.csm = Default::default();
         self.wind_noise = None;
         self.mesh_presentation = presentation::MeshPresentation::default();
         self.target_captures.clear();
@@ -634,55 +677,15 @@ impl RenderPresentationHook for Gpu3dPass {
 
     fn on_image_invalidated(
         &mut self,
-        _world: &World,
+        world: &World,
         image: Handle<RenderImage2d>,
         stamp: Option<RenderPresentationStamp>,
     ) {
-        let target = RenderTarget::Image(image);
-        self.gi.retire(|candidate, submitted| {
-            candidate == target && stamp.is_none_or(|stamp| stamp == submitted)
-        });
-        self.view_jitters.lock().retire_target(target, stamp);
-        self.motion.history.retire_target(target, stamp);
-        for feature in self.features_mut() {
-            feature.retire_targets(&|candidate, submitted| {
-                candidate == target && stamp.is_none_or(|stamp| stamp == submitted)
-            });
-        }
-        if let Some(gpu) = &mut self.gpu {
-            gpu.ibl.discard(target, stamp);
-            gpu.custom_bindings
-                .retire_targets(|candidate| candidate == target);
-        }
-        if self.driven.retire_target(target, stamp) {
-            self.scene
-                .instances
-                .lods
-                .retire_targets(|candidate| candidate == target);
-        }
-
-        presentation::MeshPresentation::invalidate(_world, target, stamp);
+        self.retire_target(world, RenderTarget::Image(image), stamp);
     }
 
-    fn on_surface_invalidated(&mut self, _world: &mut World, window: nara_window::WindowId) {
-        let target = RenderTarget::Window(window);
-        self.gi.retire(|candidate, _| candidate == target);
-        self.view_jitters.lock().retire_target(target, None);
-        self.motion.history.retire_target(target, None);
-        self.driven.retire_target(target, None);
-        self.scene
-            .instances
-            .lods
-            .retire_targets(|candidate| candidate == target);
-        for feature in self.features_mut() {
-            feature.retire_targets(&|candidate, _| candidate == target);
-        }
-
-        if let Some(gpu) = &mut self.gpu {
-            gpu.custom_bindings
-                .retire_targets(|candidate| candidate == target);
-        }
-        presentation::MeshPresentation::invalidate(_world, target, None);
+    fn on_surface_invalidated(&mut self, world: &mut World, window: nara_window::WindowId) {
+        self.retire_target(world, RenderTarget::Window(window), None);
     }
 
     fn on_surface_detached(&mut self, _world: &mut World) {
@@ -690,6 +693,7 @@ impl RenderPresentationHook for Gpu3dPass {
         self.gi.retire(|target, _| window_target(target));
         self.view_jitters.lock().retire_windows();
         self.motion.history.retire_windows();
+        self.csm.retire_windows();
         self.driven.retire_targets(window_target, None);
         self.scene.instances.lods.retire_targets(window_target);
         for feature in self.features_mut() {

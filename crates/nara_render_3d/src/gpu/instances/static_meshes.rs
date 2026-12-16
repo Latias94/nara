@@ -1,25 +1,20 @@
 use super::*;
-use nara_asset::{AssetServer, AssetStates, Assets, image::ImageAsset};
-use nara_ecs::{
-    Component, DetectChanges, QueryState, With,
-    bevy_ecs::change_detection::{ContiguousRef, MAX_CHANGE_AGE},
-};
+use nara_asset::{AssetProductRef, AssetVersion};
+use nara_ecs::{Component, QueryState, With, bevy_ecs::change_detection::ContiguousRef};
 use nara_scene::spatial::{ChildOf, WorldOriginOffset3d};
 
 type MeshQuery = (
     Entity,
     Ref<'static, Mesh3d>,
-    &'static GlobalTransform3d,
+    Ref<'static, GlobalTransform3d>,
     Ref<'static, InheritedVisibility>,
 );
 type Column<T> = Option<QueryState<(Entity, Ref<'static, T>), With<Mesh3d>>>;
 
 // Include the extraction tick itself. A caller with direct World access can mutate
 // components between two extractions without advancing the clock.
-fn changed(ticks: &[Tick], since: Tick, now: Tick) -> bool {
-    ticks
-        .iter()
-        .any(|&tick| tick == since || tick.is_newer_than(since, now))
+fn changed(tick: Tick, since: Tick, now: Tick) -> bool {
+    tick == since || tick.is_newer_than(since, now)
 }
 
 // Split optional columns into independent queries so an unregistered component does
@@ -29,7 +24,7 @@ fn collect_changes<T: Component>(
     world: &World,
     since: Tick,
     now: Tick,
-    dirty: &mut HashSet<u32>,
+    tables_cache: &mut HashMap<u32, CachedTable>,
 ) -> bool {
     if column.is_none() {
         *column = QueryState::try_new(world);
@@ -40,8 +35,9 @@ fn collect_changes<T: Component>(
     };
     for (entities, values) in tables {
         let (_, ticks) = ContiguousRef::split(values);
-        if changed(ticks.changed(), since, now) {
-            dirty.insert(world.entity(entities[0]).location().table_id.as_u32());
+        let id = world.entity(entities[0]).location().table_id.as_u32();
+        if let Some(cached) = tables_cache.get_mut(&id) {
+            cached.collect(ticks.changed(), since, now);
         }
     }
     true
@@ -50,17 +46,70 @@ fn collect_changes<T: Component>(
 #[derive(Default)]
 struct CachedTable {
     entities: Vec<Entity>,
-    order: Range<usize>,
     dynamic: bool,
     seen: bool,
+    dirty: Vec<usize>,
+    // Prefix sum of emitted draws. Hidden, missing and singular rows occupy no slot.
+    offsets: Vec<usize>,
+}
+
+impl CachedTable {
+    fn collect(&mut self, ticks: &[Tick], since: Tick, now: Tick) {
+        for (row, &tick) in ticks.iter().enumerate() {
+            if changed(tick, since, now) {
+                self.dirty.push(row);
+            }
+        }
+    }
+}
+
+// The store revision fixes iteration order. Only resident handles can change a draw
+// through a catalogue remap or a publication becoming unusable without a store edit.
+#[derive(Default)]
+struct Store {
+    revision: Option<AssetSlotRevision>,
+    bindings: Vec<(Option<AssetProductRef>, Option<AssetVersion>)>,
+}
+
+impl Store {
+    fn changed<T: Asset>(&mut self, world: &World, inspect: bool) -> bool {
+        let revision = store_revision::<T>(world);
+        let edited = self.revision != revision;
+        if !edited && !inspect {
+            return false;
+        }
+        let server = world.get_resource::<AssetServer>();
+        let states = world.get_resource::<AssetStates>();
+        let assets = world.get_resource::<Assets<T>>();
+        let entries = || {
+            assets.into_iter().flat_map(Assets::iter).map(|(h, _)| {
+                let product = server
+                    .filter(|s| s.get_handle::<T>(h.id()).is_some())
+                    .and_then(|s| s.product(h.id()));
+                let state = states.and_then(|s| s.state(h.id()));
+                (
+                    product,
+                    state.map_or(Some(AssetVersion::ZERO), |s| s.usable_version()),
+                )
+            })
+        };
+        if !edited && self.bindings.iter().copied().eq(entries()) {
+            return false;
+        }
+        self.revision = revision;
+        self.bindings.clear();
+        self.bindings.extend(entries());
+        true
+    }
 }
 
 #[derive(Default)]
 pub(super) struct StaticMeshes {
     query: Option<QueryState<MeshQuery>>,
     tables: HashMap<u32, CachedTable>,
-    dirty: HashSet<u32>,
-    assets: [Option<Tick>; 5],
+    outline: Column<Outline3d>,
+    meshes: Store,
+    materials: Store,
     origin: Option<WorldOriginOffset3d>,
     lightmaps: bool,
     material: Column<StandardMaterial>,
@@ -73,6 +122,7 @@ impl StaticMeshes {
         &mut self,
         world: &World,
         since: Option<Tick>,
+        inspect: bool,
         table: &mut InstanceTable,
     ) -> Result<(), &'static str> {
         if self.query.is_none() {
@@ -86,51 +136,34 @@ impl StaticMeshes {
             self.tables.clear();
             for (id, mesh, transform, visibility) in query.iter(world) {
                 if visibility.get() {
-                    table.extract_mesh(world, id, &mesh, transform)?;
+                    table.extract_mesh(world, id, &mesh, &transform)?;
                 }
             }
             return Ok(());
         };
         let now = world.read_change_tick();
-        let assets = [
-            world
-                .get_resource_ref::<AssetServer>()
-                .map(|r| r.last_changed()),
-            world
-                .get_resource_ref::<AssetStates>()
-                .map(|r| r.last_changed()),
-            world
-                .get_resource_ref::<Assets<MeshAsset>>()
-                .map(|r| r.last_changed()),
-            world
-                .get_resource_ref::<Assets<Material3dAsset>>()
-                .map(|r| r.last_changed()),
-            world
-                .get_resource_ref::<Assets<ImageAsset>>()
-                .map(|r| r.last_changed()),
-        ];
+        let edited = self.meshes.changed::<MeshAsset>(world, inspect)
+            | self.materials.changed::<Material3dAsset>(world, inspect);
         let origin = world.get_resource::<WorldOriginOffset3d>().copied();
         let lightmaps = has_lightmaps(world);
-        self.dirty.clear();
+        for cached in self.tables.values_mut() {
+            cached.seen = false;
+            cached.dirty.clear();
+        }
         let since = since.filter(|&since| {
-            now.get().wrapping_sub(since.get()) < MAX_CHANGE_AGE
+            !edited
                 && self.lightmaps == lightmaps
-                && self.assets == assets
                 && self.origin == origin
-                && !assets.iter().flatten().any(|&t| t == since)
-                && collect_changes(&mut self.material, world, since, now, &mut self.dirty)
-                && collect_changes(&mut self.layers, world, since, now, &mut self.dirty)
-                && collect_changes(&mut self.teleport, world, since, now, &mut self.dirty)
+                && collect_changes(&mut self.material, world, since, now, &mut self.tables)
+                && collect_changes(&mut self.outline, world, since, now, &mut self.tables)
+                && collect_changes(&mut self.layers, world, since, now, &mut self.tables)
+                && collect_changes(&mut self.teleport, world, since, now, &mut self.tables)
         });
-        self.assets = assets;
         self.origin = origin;
         self.lightmaps = lightmaps;
         let global = world
             .component_id::<GlobalTransform3d>()
             .expect("registered mesh query");
-        for cached in self.tables.values_mut() {
-            cached.seen = false;
-        }
         for (entities, meshes, transforms, visibility) in tables {
             let first = world.entity(entities[0]);
             let id = first.location().table_id;
@@ -138,45 +171,76 @@ impl StaticMeshes {
             cached.seen = true;
             let (meshes, mesh_ticks) = ContiguousRef::split(meshes);
             let (visibility, visibility_ticks) = ContiguousRef::split(visibility);
-            // Dense marker additions/removals move the entity to another table. Compare
-            // the exact ordered membership even if the new table has the same length.
-            if let Some(since) = since
-                && !cached.dynamic
-                && !self.dirty.contains(&id.as_u32())
-                && cached.order.start == table.live
-                && cached.entities == entities
-                && world.storages().tables[id]
-                    .get_summary_tick(global)
-                    .is_some_and(|summary| {
-                        let tick = summary.get();
-                        tick != since && !tick.is_newer_than(since, now)
-                    })
-                && !changed(mesh_ticks.changed(), since, now)
-                && !changed(visibility_ticks.changed(), since, now)
-            {
-                table.live = cached.order.end;
-                continue;
-            }
-            cached.entities.clear();
-            cached.entities.extend_from_slice(entities);
+            let (transforms, transform_ticks) = ContiguousRef::split(transforms);
             let start = table.live;
-            // These inputs may depend on other entities, shader admission or per-frame palettes.
-            cached.dynamic = first.contains::<Material3d>()
-                || first.contains::<MaterialInstanceData3d>()
-                || first.contains::<SkinnedMesh>()
-                || first.contains::<MeshSkin3d>()
-                || first.contains::<MorphWeights3d>()
-                || first.contains::<ModelMorphWeights>()
-                || first.contains::<crate::Lightmap3d>()
-                || first.contains::<crate::Lightmap3dSource>()
-                || (lightmaps && first.contains::<ChildOf>());
-            for (i, &entity) in entities.iter().enumerate() {
-                if visibility[i].get() {
-                    cached.dynamic |=
-                        table.extract_mesh(world, entity, &meshes[i], &transforms[i])?;
+            // Dense markers change membership. Compare the ordered entity IDs even
+            // when a removal and an insertion happen to cancel in the row count.
+            if let Some(since) = since.filter(|_| {
+                !cached.dynamic
+                    && cached.offsets.first() == Some(&start)
+                    && cached.entities == entities
+            }) {
+                if world.storages().tables[id]
+                    .get_summary_tick(global)
+                    .is_none_or(|t| changed(t.get(), since, now))
+                {
+                    cached.collect(transform_ticks.changed(), since, now);
+                }
+                cached.collect(mesh_ticks.changed(), since, now);
+                cached.collect(visibility_ticks.changed(), since, now);
+                if cached.dirty.is_empty() {
+                    table.live = cached.offsets[entities.len()];
+                    continue;
+                }
+                cached.dirty.sort_unstable();
+                cached.dirty.dedup();
+                let mut cursor = 0;
+                for i in cached.dirty.iter().copied().chain([entities.len()]) {
+                    // Repair only shifted order entries after a row starts/stops emitting.
+                    if table.live == cached.offsets[cursor] {
+                        table.live = cached.offsets[i];
+                    } else {
+                        for (row, &entity) in entities.iter().enumerate().take(i).skip(cursor) {
+                            let order = table.live;
+                            if cached.offsets[row] != cached.offsets[row + 1] {
+                                let slot =
+                                    table.slots[&InstanceKey(entity, Variant::Authored, None)];
+                                table.draws[slot].order = table.live;
+                                table.mark_live(slot);
+                            }
+                            cached.offsets[row] = order;
+                        }
+                    }
+                    cached.offsets[i] = table.live;
+                    if i < entities.len() && visibility[i].get() {
+                        cached.dynamic |=
+                            table.extract_mesh(world, entities[i], &meshes[i], &transforms[i])?;
+                    }
+                    cursor = i + 1;
+                }
+            } else {
+                cached.entities.clear();
+                cached.entities.extend_from_slice(entities);
+                // These inputs may depend on other entities, shader admission or per-frame palettes.
+                cached.dynamic = first.contains::<Material3d>()
+                    || first.contains::<MaterialInstanceData3d>()
+                    || first.contains::<SkinnedMesh>()
+                    || first.contains::<MeshSkin3d>()
+                    || first.contains::<MorphWeights3d>()
+                    || first.contains::<ModelMorphWeights>()
+                    || first.contains::<crate::Lightmap3d>()
+                    || first.contains::<crate::Lightmap3dSource>()
+                    || (lightmaps && first.contains::<ChildOf>());
+                cached.offsets.clear();
+                cached.offsets.push(start);
+                for (i, &entity) in entities.iter().enumerate() {
+                    if visibility[i].get() {
+                        cached.dynamic |=
+                            table.extract_mesh(world, entity, &meshes[i], &transforms[i])?;
+                    }
+                    cached.offsets.push(table.live);
                 }
             }
-            cached.order = start..table.live;
         }
         self.tables.retain(|_, cached| cached.seen);
         Ok(())
@@ -191,6 +255,10 @@ impl InstanceTable {
         mesh: &Mesh3d,
         transform: &GlobalTransform3d,
     ) -> Result<bool, &'static str> {
+        #[cfg(test)]
+        {
+            self.mesh_calls += 1;
+        }
         let entity = world.entity(id);
         if !entity.contains::<LodGroup3d>()
             && let Some(mesh) = self.mesh_snapshots.resolve(world, &mesh.0)

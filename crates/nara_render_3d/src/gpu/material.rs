@@ -10,15 +10,12 @@ mod tests;
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
-    BlendMode, Handle,
+    AssetResolutionState, AssetResolver, BlendMode, Handle, TextureRef,
     image::{
         AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageContentHash, ImageFormat,
         MipmapFilterMode, SamplerDescriptor,
     },
-    model::{
-        AlphaMode, Material3dDescriptor, ShadingModel3d, TextureBinding3d, TextureUvSet,
-        UvTransform2d,
-    },
+    model::{AlphaMode, Material3dDescriptor, ShadingModel3d, TextureUvSet, UvTransform2d},
 };
 use nara_ecs::World;
 use nara_render_core::{
@@ -263,6 +260,7 @@ pub(super) struct MaterialImages {
 
 #[derive(Default)]
 struct SampledSlot {
+    resolution: Option<(Option<Handle<ImageAsset>>, AssetResolutionState)>,
     image: Option<ImageAsset>,
     target: Option<Handle<RenderImage2d>>,
     sampler: SamplerDescriptor,
@@ -280,7 +278,19 @@ impl MaterialImages {
         material: &Material3dDescriptor,
         preserve_all_slots: bool,
     ) -> Self {
-        let maps = material.texture_slots();
+        let mut images = Self::default();
+        images.refresh(world, material, preserve_all_slots);
+        images
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        world: &World,
+        material: &Material3dDescriptor,
+        preserve_all_slots: bool,
+    ) -> u16 {
+        let mut changed = 0;
+
         let active = |index| match index {
             5..=7 => material.clearcoat_factor > 0.0,
             8 | 9 => material.sheen_color.to_vec3().max_element() > 0.0,
@@ -291,27 +301,30 @@ impl MaterialImages {
             14 => material.height_scale > 0.0,
             _ => true,
         };
-        let slots = std::array::from_fn(|index| {
-            match maps[index]
-                .1
-                .filter(|_| preserve_all_slots || active(index))
-            {
-                Some(TextureBinding3d {
-                    texture,
-                    sampler,
-                    uv_set,
-                    uv_transform,
-                }) => SampledSlot {
-                    image: texture.resolve(world).cloned(),
-                    target: texture.target(),
-                    sampler: *sampler,
-                    uv1: *uv_set == TextureUvSet::Uv1,
-                    transform: *uv_transform,
-                },
-                None => SampledSlot::default(),
+        for (i, (_, map)) in material.texture_slots().into_iter().enumerate() {
+            let Some(map) = map.filter(|_| preserve_all_slots || active(i)) else {
+                continue;
+            };
+            let slot = &mut self.slots[i];
+            if let TextureRef::Image(source) = &map.texture {
+                let r = AssetResolver::resolve(world, Some(source));
+                let key = Some((r.handle, r.state));
+                if slot.resolution == key
+                    && slot.image.as_ref().map(ImageAsset::content_hash)
+                        == r.value.map(ImageAsset::content_hash)
+                {
+                    continue;
+                }
+                slot.resolution = key;
+                slot.image = r.value.cloned();
+                changed |= 1 << i;
             }
-        });
-        Self { slots }
+            slot.target = map.texture.target();
+            slot.sampler = map.sampler;
+            slot.uv1 = map.uv_set == TextureUvSet::Uv1;
+            slot.transform = map.uv_transform;
+        }
+        changed
     }
 
     pub(super) fn surface_data(&self, material: &Material3dDescriptor) -> SurfaceData {

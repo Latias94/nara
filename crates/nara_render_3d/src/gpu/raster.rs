@@ -153,10 +153,7 @@ impl DeviceData {
         let feature_group = feature_lighting
             .then(|| bindings.groups.get(PbrViewLayoutKey::LIT).cloned())
             .transpose()?;
-        let feature_shadow_map = record
-            .after_opaque_needs_cascades
-            .then(|| graph.read(texture::CSM).map(|read| read.target.view))
-            .transpose()?;
+        let feature_shadow_map = record.csm.filter(|_| record.after_opaque_needs_cascades);
         let cookie_atlas = feature_uses_directional_cookies(
             features,
             record.view,
@@ -167,8 +164,12 @@ impl DeviceData {
             (atlas.clone(), id)
         });
         let feature_view = if record.after_opaque {
-            let mut view =
-                feature_base.build(attachments.color.format, None, None, feature_shadow_map);
+            let mut view = feature_base.build(
+                attachments.color.format,
+                None,
+                None,
+                feature_shadow_map.map(|d| &d.view),
+            );
             view.scene_lighting_group = feature_group.as_ref();
             view.light_cookies = cookie_atlas
                 .as_ref()
@@ -178,9 +179,7 @@ impl DeviceData {
                         .feature_light_cookies(record.view.id, (atlas, *id))
                 })
                 .transpose()?;
-            if feature_shadow_map.is_some() {
-                view.shadow_cascades_residency = graph.read(texture::CSM)?.allocation_id;
-            }
+            view.shadow_cascades_residency = feature_shadow_map.map(|d| d.id.id());
             super::screen_lighting::feature_inputs(&mut view, graph)?;
             Some(view)
         } else {
@@ -216,18 +215,17 @@ impl DeviceData {
         cloud_shadow: Option<GraphTexture<'_>>,
     ) -> Result<PbrLightingBindings, WgpuRenderError> {
         let lit = record.batches.needs_lighting();
-        let has_csm = !record.data.cascades(record.view.id).is_empty();
         let has_atlas = lit && record.data.local_atlas(record.view.id).is_some();
-        let csm = has_csm.then(|| graph.read(texture::CSM)).transpose()?;
+        let csm = record.csm;
         let atlas = has_atlas.then(|| graph.read(texture::ATLAS)).transpose()?;
         let maps = match (csm, atlas) {
-            (Some(csm), Some(atlas)) => [csm.target.view, atlas.target.view],
+            (Some(csm), Some(atlas)) => [&csm.view, atlas.target.view],
             (csm, atlas) => {
                 let fallback = self
                     .shadow_fallback
                     .get_or_insert_with(|| ShadowFallback::new(context));
                 [
-                    csm.map_or(&fallback.cascades, |texture| texture.target.view),
+                    csm.map_or(&fallback.cascades, |d| &d.view),
                     atlas.map_or(&fallback.atlas, |texture| texture.target.view),
                 ]
             }
@@ -256,7 +254,7 @@ impl DeviceData {
                 .clone(),
             cloud_shadow: cloud_shadow.map(|read| read.target.view.clone()),
             residency: [
-                csm.and_then(|read| read.allocation_id),
+                csm.map(|d| d.id.id()),
                 atlas.and_then(|read| read.allocation_id),
                 screen_indirect_ao.and_then(|read| read.allocation_id),
                 contact_shadows.and_then(|read| read.allocation_id),
@@ -613,6 +611,7 @@ pub(super) fn opaque_scene_color(
 }
 
 pub(super) struct FeatureStageRecord<'a> {
+    pub(super) csm: Option<&'a super::shadows::Depth>,
     pub(super) label: &'static str,
     pub(super) resolves: bool,
     pub(super) read_only_depth: bool,
@@ -651,12 +650,12 @@ pub(super) fn record_feature_stage(
     let snapshot = |key| graph.read(key).ok();
     let color = snapshot(texture::OPAQUE_COLOR);
     let depth = snapshot(texture::DEPTH_SNAPSHOT);
-    let shadow = snapshot(texture::CSM);
+    let shadow = stage.csm;
     let mut view = feature_base.build(
         attachments.color.format,
         color.map(|texture| texture.target.view),
         depth.map(|texture| texture.target.view),
-        shadow.map(|texture| texture.target.view),
+        shadow.map(|d| &d.view),
     );
     if stage.read_only_depth {
         view.raster_depth = Some(attachments.depth);
@@ -664,7 +663,7 @@ pub(super) fn record_feature_stage(
     }
     view.opaque_scene_color_residency = color.and_then(|texture| texture.allocation_id);
     view.opaque_depth_residency = depth.and_then(|texture| texture.allocation_id);
-    view.shadow_cascades_residency = shadow.and_then(|texture| texture.allocation_id);
+    view.shadow_cascades_residency = shadow.map(|d| d.id.id());
     super::screen_lighting::feature_inputs(&mut view, graph)?;
     view.scene_lighting_group = stage.scene_lighting.map(|(_, group)| group);
     view.light_cookies = stage.light_cookies;
@@ -868,18 +867,7 @@ fn transmission_layer(
     }
     (rects.len(), last_level)
 }
-#[test]
-fn transmission_layers_preserve_overlap_order_and_max_mip() {
-    let mut scratch = Vec::new();
-    let rect = |x| nara_render_core::ViewportRect::new(x, 0, 10, 20).unwrap();
-    let windows = (0..20).map(|i| (rect(10 * i), i % 4));
-    assert_eq!(transmission_layer(&mut scratch, windows.clone()), (20, 3));
-    assert_eq!(
-        transmission_layer(&mut scratch, windows.chain([(rect(4), 8), (rect(250), 4)])),
-        (20, 3)
-    );
-    assert_eq!(
-        transmission_layer(&mut scratch, [(rect(4), 8), (rect(250), 4)].into_iter()),
-        (2, 8)
-    );
-}
+
+#[cfg(test)]
+#[path = "../../tests/unit/gpu/transmission_tests.rs"]
+mod transmission_tests;

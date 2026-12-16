@@ -7,14 +7,14 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
-    AssetSnapshots,
+    Asset, AssetServer, AssetSlotRevision, AssetSnapshots, AssetStates, Assets,
     model::{Material3dAsset, MeshAsset, MeshTopology},
 };
 use nara_core::{Aabb3d, Affine3A, Color, Mat4, Vec3, Vec4};
 use nara_ecs::{
     Entity, Ref, World,
     bevy_ecs::{
-        change_detection::Tick,
+        change_detection::{MAX_CHANGE_AGE, Tick},
         world::{EntityRef, WorldId},
     },
 };
@@ -219,6 +219,12 @@ struct Deformation {
     bounds: Option<Aabb3d>,
 }
 
+fn store_revision<T: Asset>(world: &World) -> Option<AssetSlotRevision> {
+    world
+        .get_resource::<Assets<T>>()
+        .map(Assets::store_revision)
+}
+
 fn has_deformation(mesh: &MeshAsset) -> bool {
     mesh.attributes().skin.is_some() || !mesh.default_morph_weights().is_empty()
 }
@@ -232,6 +238,9 @@ pub(super) struct InstanceTable {
     live: usize,
     #[cfg(test)]
     extracted: usize,
+    #[cfg(test)]
+    pub(super) mesh_calls: usize,
+    catalog: [bool; 2],
     multi: MultiExtractor,
     lod_groups: CachedQuery<LodQuery>,
     slots: HashMap<InstanceKey, usize>,
@@ -240,6 +249,9 @@ pub(super) struct InstanceTable {
     pub(super) data: Vec<DrawData>,
     pub(super) order: Vec<usize>,
     pub(super) dirty: BTreeSet<usize>,
+    pub(super) caster_revision: u64,
+    caster_changed: bool,
+    pub(super) pose_revisions: Vec<u64>,
     pub(super) materials: MaterialTable,
     pub(super) live_materials: LiveMaterialSnapshots,
     pub(super) last_good: HashMap<Entity, Material3dOptions>,
@@ -354,15 +366,32 @@ impl InstanceTable {
         #[cfg(test)]
         {
             self.extracted = 0;
+            self.mesh_calls = 0;
         }
         self.material_edits.clear();
         self.joints.clear();
         self.morph.clear();
         self.deformed_meshes.clear();
         self.live_materials.begin();
-        self.materials.refresh_images(world, since);
-
-        meshes.extract(world, since, self)?;
+        let now = world.read_change_tick();
+        let since = since.filter(|t| {
+            now.get()
+                .checked_sub(t.get())
+                .is_some_and(|age| age < MAX_CHANGE_AGE)
+        });
+        // Catalogue ticks only prompt a resolution check. Idle load systems borrow the server mutably.
+        let ticks = [
+            world.get_resource_change_ticks::<AssetServer>(),
+            world.get_resource_change_ticks::<AssetStates>(),
+        ];
+        let present = ticks.each_ref().map(Option::is_some);
+        let touched = |t: Tick| since.is_none_or(|s| s == t || t.is_newer_than(s, now));
+        let inspect = since.is_none()
+            || present != self.catalog
+            || ticks.into_iter().flatten().any(|t| touched(t.changed));
+        self.catalog = present;
+        self.caster_changed = self.materials.refresh_images(world, inspect, &self.draws);
+        meshes.extract(world, since, inspect, self)?;
         let mut lods = std::mem::take(&mut self.lods);
         lods.begin();
         let lod_result: Result<(), &'static str> = (|| {
@@ -413,6 +442,11 @@ impl InstanceTable {
                     self.remove(slot);
                 }
             }
+        }
+        if self.caster_changed {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static REVISION: AtomicU64 = AtomicU64::new(1);
+            self.caster_revision = REVISION.fetch_add(1, Ordering::Relaxed);
         }
         self.finish_materials(world)?;
         self.mesh_snapshots.prune();
@@ -547,6 +581,15 @@ impl InstanceTable {
                 != local_bounds;
         let material_changed =
             previous.is_none_or(|draw| host.material != self.materials.get(draw.material).key);
+        self.caster_changed |= previous.is_none_or(|old| {
+            old.no_shadow_caster != no_shadow_caster
+                || (!no_shadow_caster
+                    && (geometry_changed
+                        || material_changed
+                        || old.layers != layers
+                        || old.route != route
+                        || old.teleport_generation != teleport_generation))
+        });
         if self.live == self.order.len() {
             self.order.try_reserve(1).map_err(|_| CAPACITY)?;
         }
@@ -568,22 +611,15 @@ impl InstanceTable {
             draw.lightmap = lightmap;
             draw.unresolved_lightmap = unresolved_lightmap;
             draw.multi = multi;
-            let flags = &mut self.data[slot].flags;
-            if (*flags & NO_SHADOW_RECEIVER != 0) != no_shadow_receiver {
-                *flags ^= NO_SHADOW_RECEIVER;
-                self.dirty.insert(slot);
-            }
+            let data = &mut self.data[slot];
             let fade = request.fade.to_bits();
-            if self.data[slot].morph[3] != fade {
-                self.data[slot].morph[3] = fade;
-                self.dirty.insert(slot);
-            }
-            if self.data[slot].custom != custom {
-                self.data[slot].custom = custom;
-                self.dirty.insert(slot);
-            }
-            if self.data[slot].instance_color != color {
-                self.data[slot].instance_color = color;
+            let flags = (data.flags & !NO_SHADOW_RECEIVER)
+                | (u32::from(no_shadow_receiver) * NO_SHADOW_RECEIVER);
+            if (data.flags, data.morph[3], data.custom, data.instance_color)
+                != (flags, fade, custom, color)
+            {
+                (data.flags, data.morph[3], data.custom, data.instance_color) =
+                    (flags, fade, custom, color);
                 self.dirty.insert(slot);
             }
             self.mark_live(slot);
@@ -758,6 +794,7 @@ impl InstanceTable {
     fn remove(&mut self, slot: usize) {
         let removed = self.draws.swap_remove(slot);
         let removed_data = self.data.swap_remove(slot);
+        self.caster_changed |= !removed.no_shadow_caster;
         self.slots.remove(&removed.key());
         self.materials.release(removed.material);
         self.dirty.remove(&self.draws.len());
