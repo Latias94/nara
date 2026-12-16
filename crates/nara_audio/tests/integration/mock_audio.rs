@@ -1893,7 +1893,7 @@ fn assert_silent(meter: AudioBusMeter) {
     assert_eq!(meter, AudioBusMeter::default());
 }
 
-fn add_tone(world: &mut World, millis: u32) -> Handle<AudioClip> {
+pub(super) fn add_tone(world: &mut World, millis: u32) -> Handle<AudioClip> {
     let handle = allocate_anonymous_handle().unwrap();
     world
         .resource_mut::<Assets<AudioClip>>()
@@ -1947,7 +1947,7 @@ fn tone(millis: u32) -> AudioClip {
     clip
 }
 
-fn tone_wav(millis: u32) -> Vec<u8> {
+pub(super) fn tone_wav(millis: u32) -> Vec<u8> {
     let frames = millis * 48;
     let data_bytes = frames * 2;
     let mut wav = b"RIFF".to_vec();

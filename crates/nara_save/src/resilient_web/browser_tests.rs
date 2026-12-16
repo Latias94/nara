@@ -130,6 +130,37 @@ pub async fn run_indexed_db_browser_tests() {
         assert_eq!(read_only.kind(), WebSaveBackendKind::IndexedDb);
         assert!(read_only.fallback_reason().is_none());
         assert!(!read_only.capabilities().writable);
+        let manager = crate::SaveManager::<Progress>::open_named_with_store(
+            crate::SaveStore::with_backend(read_only.clone()),
+            key.as_str(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let slot = manager.get(key.as_str()).unwrap();
+        assert_eq!(slot.namespace(), project.to_string());
+        assert_eq!(slot.role(), ROLE);
+        assert_eq!(
+            slot.status(),
+            &crate::prelude::SaveSlotStatus::ReadOnly(
+                read_only.write_unavailable_reason().unwrap().to_string()
+            )
+        );
+        assert_eq!(slot.snapshot().unwrap().checkpoint, CHECKPOINT);
+        let config = crate::manager::SaveManagerConfig::<Progress>::new(project, key.clone());
+        let mut standard =
+            crate::manager::WebSaveSlot::with_backend(config, read_only.clone()).unwrap();
+        for _ in 0..32 {
+            // Yield to another IndexedDB transaction so the background load can settle.
+            read_only.load_slot(&key).await.unwrap();
+            standard.poll(std::time::Duration::ZERO);
+            if standard.snapshot().is_some() {
+                break;
+            }
+        }
+        assert_eq!(slot.storage_identity(), standard.storage_identity());
+        assert_eq!(slot.status(), standard.status());
+        assert_eq!(slot.snapshot(), standard.snapshot());
         let loaded = read_only.load_slot(&key).await.unwrap().unwrap();
         assert!(!loaded.capabilities.writable);
         assert_progress(&loaded, receipt);

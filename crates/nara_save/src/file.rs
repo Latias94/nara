@@ -177,6 +177,15 @@ impl FileSaveBackend {
         self.directory.join(format!("{hash}{suffix}"))
     }
 
+    pub(super) fn ensure_directory(&self) -> Result<(), SaveError> {
+        let directory = self.prepare_directory(true)?;
+        // Unpublished SafeDir staging entries are removed on drop.
+        let _probe = directory
+            .stage_file(false)
+            .map_err(|error| path_error(&self.directory, error))?;
+        Ok(())
+    }
+
     fn prepare_directory(&self, create: bool) -> Result<SafeDir, SaveError> {
         let open = |path: &Path| {
             let path = if path.as_os_str().is_empty() {
@@ -303,6 +312,14 @@ impl FileSaveBackend {
 }
 
 impl SaveBackend for FileSaveBackend {
+    fn storage_coordinates(&self) -> Option<(&str, &str)> {
+        Some((self.app_directory.as_ref()?.file_name()?.to_str()?, "game"))
+    }
+
+    fn verify_access(&self) -> Result<(), SaveError> {
+        self.ensure_directory()
+    }
+
     fn set_limits(&mut self, limits: crate::SaveLimits) {
         self.limits = limits.bounded();
     }

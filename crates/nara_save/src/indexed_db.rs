@@ -39,6 +39,7 @@ const PROBE_TIMEOUT_MS: i32 = 5_000;
 pub struct IndexedDbSaveBackend {
     limits: crate::SaveLimits,
     database: String,
+    namespace: String,
     role: SaveSlotKey,
     persistence: SavePersistence,
     write_unavailable: Option<SaveError>,
@@ -53,6 +54,7 @@ impl IndexedDbSaveBackend {
         Ok(Self {
             limits: crate::SaveLimits::default(),
             database: format!("nara.save.{namespace}"),
+            namespace: namespace.to_owned(),
             role: SaveSlotKey::new(role)?,
             persistence: SavePersistence::Unknown,
             write_unavailable: None,
@@ -125,6 +127,10 @@ impl IndexedDbSaveBackend {
             }
             Err(error) => Err(error),
         }
+    }
+
+    pub(super) fn coordinates(&self) -> (&str, &str) {
+        (&self.namespace, self.role.as_str())
     }
 
     pub(super) fn write_unavailable_reason(&self) -> Option<&SaveError> {

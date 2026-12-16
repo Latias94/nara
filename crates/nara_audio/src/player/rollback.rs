@@ -1,0 +1,402 @@
+//! Only gameplay transports participate in fixed replay. Kira handles, callback
+//! positions and realtime players stay out of the checkpoint and digest.
+use super::*;
+use crate::AudioOcclusionProbe3d;
+use nara_app::{FixedBytes, FixedCheckpoint, FixedComponentRestore, FixedRestorePhase};
+use nara_ecs::{EntityHashMap, bevy_ecs::world::EntityWorldMut};
+use nara_scene::spatial::Transform3d;
+
+impl AudioPlayback {
+    fn checkpoint_eq(&self, saved: &Self) -> bool {
+        self.clip == saved.clip
+            && self.command == saved.command
+            && self.seek == saved.seek
+            && self.state == saved.state
+            && self.fade_in == saved.fade_in
+            && self.clock_paused == saved.clock_paused
+            && self.finish_pending == saved.finish_pending
+            && self.failed_while_paused == saved.failed_while_paused
+            && match (&self.transport, &saved.transport) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.clip.same_content(&b.clip)
+                        && a.duration == b.duration
+                        && a.bus == b.bus
+                        && a.settings == b.settings
+                        && a.position == b.position
+                        && a.fraction == b.fraction
+                        && a.stop_remaining == b.stop_remaining
+                        && a.virtualizes == b.virtualizes
+                }
+                _ => false,
+            }
+    }
+
+    fn snapshot(&self) -> Self {
+        Self {
+            clip: self.clip,
+            clock_paused: self.clock_paused,
+            finish_pending: self.finish_pending,
+            transport: self.transport.clone(),
+            command: self.command,
+            seek: self.seek,
+            fade_in: self.fade_in,
+            state: self.state,
+            error: self.error.clone(),
+            failed_while_paused: self.failed_while_paused,
+            ..Default::default()
+        }
+    }
+}
+
+impl FixedCheckpoint for AudioPlayer {
+    const KEY: &'static str = "nara.audio.clip";
+
+    fn fixed_in_world(&self, world: &World, owner: Entity) -> bool {
+        self.clock_mode == AudioClockMode::Gameplay
+            && self.virtualizes(
+                world.get::<SpatialAudio2d>(owner).is_some()
+                    || world.get::<SpatialAudio3d>(owner).is_some(),
+            )
+    }
+
+    fn encode(&self, world: &World, owner: Entity, out: &mut FixedBytes<'_>) {
+        encode_inputs(world, owner, out);
+        out.option(
+            world
+                .get_resource::<nara_asset::AssetServer>()
+                .and_then(|server| server.product(self.clip.id())),
+            |out, id| out.bytes(&id.to_bytes()),
+        );
+        out.option(
+            world.resource::<Assets<AudioClip>>().get(self.clip),
+            |out, clip| out.u64(clip.1),
+        );
+        out.text(self.bus.as_str());
+        out.floats([self.volume, self.pitch]);
+        out.flag(self.looping);
+        out.flag(self.autoplay);
+        out.flag(self.despawn_on_finish);
+        out.tag(self.priority);
+        out.option(self.virtualization, |out, p| out.tag(p as u8));
+        out.option(world.get::<AudioPlayback>(owner), |out, p| {
+            out.flag(p.clip == Some(self.clip));
+            out.tag(p.state as u8);
+            out.flag(p.failed_while_paused);
+            out.flag(p.clock_paused);
+            out.duration(p.fade_in);
+            out.option(p.seek, FixedBytes::duration);
+            out.option(p.command, |out, c| match c {
+                PlaybackCommand::Play(fade) => {
+                    out.tag(0);
+                    out.duration(fade);
+                }
+                PlaybackCommand::Stop(fade) => {
+                    out.tag(1);
+                    out.duration(fade);
+                }
+                PlaybackCommand::Pause => out.tag(2),
+                PlaybackCommand::Resume => out.tag(3),
+            });
+            out.option(p.transport.as_ref(), |out, t| {
+                out.text(t.bus.as_str());
+                out.duration(t.duration);
+                out.duration(t.position);
+                out.u64(t.clip.1);
+                out.u64(t.fraction as u64);
+                out.flag(t.virtualizes);
+                out.option(t.stop_remaining, FixedBytes::duration);
+                out.flag(t.settings.looping);
+                out.floats([t.settings.pitch, t.settings.gain, t.settings.pan]);
+            });
+        });
+    }
+
+    fn related(&self, world: &World, _: Entity, entities: &mut Vec<Entity>) {
+        entities.extend(listeners(world));
+    }
+
+    fn encode_shared(world: &World, out: &mut FixedBytes<'_>) {
+        let settings = world.resource::<RuntimeTimeSettings>();
+        out.flag(settings.paused());
+        out.f32(settings.time_scale());
+        let d = world.resource::<AudioDopplerSettings>();
+        out.floats([d.speed_of_sound, d.min_pitch_ratio, d.max_pitch_ratio]);
+        let mut rows = listeners(world);
+        rows.sort_by_key(|&e| EntityOrderKey::new(e, world.get(e)));
+        out.len_prefix(rows.len());
+        for e in rows {
+            out.entity(e);
+            out.flag(world.get::<AudioListener2d>(e).is_some());
+            out.flag(world.get::<AudioListener3d>(e).is_some());
+            encode_pose(world, e, out);
+        }
+        world
+            .resource::<DopplerHistory>()
+            .gameplay
+            .encode(world, out);
+    }
+
+    fn capture_components(world: &World, owners: &[Entity]) -> FixedComponentRestore {
+        // Keep host components as potential prior values. Only saved and newly fixed
+        // owners are restored, so unrelated realtime players stay on their host clock.
+        let ids = [
+            world.component_id::<AudioPlayer>(),
+            world.component_id::<AudioPlayback>(),
+            world.component_id::<AudioListener2d>(),
+            world.component_id::<AudioListener3d>(),
+            world.component_id::<SpatialAudio2d>(),
+            world.component_id::<SpatialAudio3d>(),
+            world.component_id::<AudioVelocity3d>(),
+            world.component_id::<AudioAttenuation>(),
+            world.component_id::<AudioOcclusionProbe3d>(),
+            world.component_id::<AudioOcclusion3d>(),
+            world.component_id::<AudioCone3d>(),
+            world.component_id::<AudioOcclusion>(),
+        ];
+        let saved: EntityHashMap<_> = world
+            .archetypes()
+            .iter()
+            .filter(|a| ids.iter().flatten().any(|id| a.contains(*id)))
+            .flat_map(|a| a.entities())
+            .map(|row| (row.id(), Inputs::capture(world, row.id())))
+            .collect();
+        let fixed = owners.to_vec();
+        let active_listeners = listeners(world);
+        let history = world.resource::<DopplerHistory>().gameplay.clone();
+        let doppler = *world.resource::<AudioDopplerSettings>();
+        let time = *world.resource::<RuntimeTimeSettings>();
+        Box::new(move |world, phase, extra| {
+            if phase == FixedRestorePhase::Finalize {
+                if world.resource::<DopplerHistory>().gameplay != history {
+                    world
+                        .resource_mut::<DopplerHistory>()
+                        .gameplay
+                        .clone_from(&history);
+                }
+                if *world.resource::<AudioDopplerSettings>() != doppler {
+                    world.insert_resource(doppler);
+                }
+                // The frame clamp belongs to the host. Only restore clock controls
+                // included in the fixed encoding.
+                let mut current = *world.resource::<RuntimeTimeSettings>();
+                if current.paused() != time.paused() || current.time_scale() != time.time_scale() {
+                    current.set_paused(time.paused());
+                    current
+                        .set_time_scale(time.time_scale())
+                        .expect("captured valid clock scale");
+                    world.insert_resource(current);
+                }
+                return Ok(());
+            }
+            let mut touched = listeners(world);
+            touched.extend_from_slice(&active_listeners);
+            touched.extend_from_slice(&fixed);
+            touched.extend_from_slice(extra);
+            touched.sort_unstable();
+            touched.dedup();
+            let absent = Inputs::default();
+            for e in touched {
+                if let Ok(mut row) = world.get_entity_mut(e) {
+                    let input = saved.get(&e).unwrap_or(&absent);
+                    input.restore(
+                        &mut row,
+                        phase,
+                        fixed.binary_search(&e).is_ok() || extra.binary_search(&e).is_ok(),
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+fn listeners(world: &World) -> Vec<Entity> {
+    let ids = [
+        world.component_id::<AudioListener2d>(),
+        world.component_id::<AudioListener3d>(),
+    ];
+    world
+        .archetypes()
+        .iter()
+        .filter(|a| ids.iter().flatten().any(|id| a.contains(*id)))
+        .flat_map(|a| a.entities())
+        .map(|row| row.id())
+        .collect()
+}
+
+fn restore<T: Component + Clone + PartialEq>(
+    row: &mut EntityWorldMut<'_>,
+    phase: FixedRestorePhase,
+    saved: &Option<T>,
+) {
+    match (phase, saved) {
+        (FixedRestorePhase::Write, Some(value)) if row.get::<T>() != Some(value) => {
+            row.insert(value.clone());
+        }
+        (FixedRestorePhase::Prune, None) if row.contains::<T>() => {
+            row.remove::<T>();
+        }
+        _ => (),
+    }
+}
+
+fn marker<T: Component + Default>(
+    row: &mut EntityWorldMut<'_>,
+    phase: FixedRestorePhase,
+    saved: bool,
+) {
+    if saved && !row.contains::<T>() && phase == FixedRestorePhase::Write {
+        row.insert(T::default());
+    }
+    if !saved && row.contains::<T>() && phase == FixedRestorePhase::Prune {
+        row.remove::<T>();
+    }
+}
+
+macro_rules! inputs {
+    ($($field:ident: $ty:ty),*) => {
+        #[derive(Default)]
+        struct Inputs {
+            playback: Option<AudioPlayback>, listener2: bool, listener3: bool,
+            disabled: bool, identity: Option<EntityIdentity>,
+            $( $field: Option<$ty>, )*
+        }
+        impl Inputs {
+            fn capture(world: &World, e: Entity) -> Self {
+                Self {
+                    playback: world.get::<AudioPlayback>(e).map(AudioPlayback::snapshot),
+                    disabled: world.get::<nara_ecs::Disabled>(e).is_some(),
+                    identity: world.get::<EntityIdentity>(e).copied(),
+                    listener2: world.get::<AudioListener2d>(e).is_some(),
+                    listener3: world.get::<AudioListener3d>(e).is_some(),
+                    $( $field: world.get::<$ty>(e).cloned(), )*
+                }
+            }
+            fn present(&self) -> bool { self.playback.is_some() || self.listener2 || self.listener3 $( || self.$field.is_some() )* }
+        }
+    };
+}
+inputs!(player: AudioPlayer, spatial2: SpatialAudio2d, spatial3: SpatialAudio3d,
+    transform2: Transform2d, global2: GlobalTransform2d, transform3: Transform3d, global3: GlobalTransform3d,
+    velocity: AudioVelocity3d, cone: AudioCone3d, attenuation: AudioAttenuation, probe: AudioOcclusionProbe3d,
+    manual: AudioOcclusion, occlusion: AudioOcclusion3d);
+
+impl Inputs {
+    fn restore(&self, row: &mut EntityWorldMut<'_>, phase: FixedRestorePhase, player: bool) {
+        marker::<AudioListener2d>(row, phase, self.listener2);
+        marker::<AudioListener3d>(row, phase, self.listener3);
+        if player {
+            restore(row, phase, &self.player);
+            restore(row, phase, &self.spatial2);
+            restore(row, phase, &self.spatial3);
+            restore(row, phase, &self.cone);
+            restore(row, phase, &self.attenuation);
+            restore(row, phase, &self.probe);
+            restore(row, phase, &self.manual);
+            restore(row, phase, &self.occlusion);
+            match (&self.playback, phase) {
+                (Some(saved), FixedRestorePhase::Write)
+                    if row
+                        .get::<AudioPlayback>()
+                        .is_none_or(|p| !p.checkpoint_eq(saved)) =>
+                {
+                    let mut value = saved.snapshot();
+                    value.resync = true;
+                    row.insert(value);
+                }
+                (None, FixedRestorePhase::Prune) => {
+                    row.remove::<AudioPlayback>();
+                }
+                _ => (),
+            }
+        }
+        restore(row, phase, &self.velocity);
+        // Claiming a previously unrelated host entity must not remove its poses.
+        if !self.present() {
+            return;
+        }
+        marker::<nara_ecs::Disabled>(row, phase, self.disabled);
+        restore(row, phase, &self.identity);
+        restore(row, phase, &self.transform2);
+        restore(row, phase, &self.global2);
+        restore(row, phase, &self.transform3);
+        restore(row, phase, &self.global3);
+    }
+}
+
+fn encode_pose(world: &World, e: Entity, out: &mut FixedBytes<'_>) {
+    out.flag(world.get::<nara_ecs::Disabled>(e).is_some());
+    out.option(world.get::<EntityIdentity>(e), |out, v| {
+        out.bytes(v.0.as_uuid().as_bytes())
+    });
+    out.option(world.get::<Transform2d>(e), |out, v| {
+        out.floats(v.translation.to_array());
+        out.f32(v.rotation);
+        out.floats(v.scale.to_array());
+    });
+    out.option(world.get::<GlobalTransform2d>(e), |out, v| {
+        out.floats(v.affine().to_cols_array())
+    });
+    out.option(world.get::<Transform3d>(e), |out, v| {
+        out.floats(v.translation.to_array());
+        out.floats(v.rotation.to_array());
+        out.floats(v.scale.to_array());
+    });
+    out.option(world.get::<GlobalTransform3d>(e), |out, v| {
+        out.floats(v.affine().to_cols_array())
+    });
+    out.option(world.get::<AudioVelocity3d>(e), |out, v| {
+        out.floats(v.0.to_array())
+    });
+}
+
+fn encode_inputs(world: &World, e: Entity, out: &mut FixedBytes<'_>) {
+    use crate::AttenuationModel::*;
+    encode_pose(world, e, out);
+    out.option(world.get::<SpatialAudio2d>(e), |out, v| {
+        out.floats([v.min_distance, v.max_distance])
+    });
+    out.option(world.get::<SpatialAudio3d>(e), |out, v| {
+        out.floats([v.min_distance, v.max_distance, v.doppler_factor])
+    });
+    out.option(world.get::<AudioCone3d>(e), |out, v| {
+        out.floats([v.inner_angle, v.outer_angle, v.outer_gain])
+    });
+    out.option(world.get::<AudioOcclusion>(e), |out, v| {
+        out.floats([v.factor, v.min_gain])
+    });
+    out.option(world.get::<AudioOcclusion3d>(e), |out, v| {
+        out.floats([
+            v.occlusion_factor,
+            v.occluded_cutoff_hz,
+            v.clear_cutoff_hz,
+            v.max_gain_attenuation_db,
+            v.smoothing_speed,
+        ])
+    });
+    out.option(world.get::<AudioOcclusionProbe3d>(e), |out, v| {
+        out.f32(v.spread_radius);
+        out.u64(v.collision_mask.0.into());
+        out.flag(v.ignore_source_body);
+        out.flag(v.ignore_listener_body);
+    });
+    out.option(world.get::<AudioAttenuation>(e), |out, v| {
+        out.option(v.pan_width, FixedBytes::f32);
+        match v.model {
+            Linear => out.tag(0),
+            InverseDistance { rolloff } => {
+                out.tag(1);
+                out.f32(rolloff);
+            }
+            Logarithmic { rolloff } => {
+                out.tag(2);
+                out.f32(rolloff);
+            }
+            Exponential { exponent } => {
+                out.tag(3);
+                out.f32(exponent);
+            }
+        }
+    });
+}

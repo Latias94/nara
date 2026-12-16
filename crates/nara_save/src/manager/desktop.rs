@@ -39,30 +39,41 @@ pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
     retry_in: Duration,
 }
 
-impl<T: Schema + Clone> DesktopSaveSlot<T> {
+impl<T: Schema> DesktopSaveSlot<T> {
     pub fn new(config: SaveManagerConfig<T>) -> Result<Self, SaveError> {
         let store = SaveStore::for_app(config.namespace())?;
         Ok(Self::with_store(config, store))
     }
 }
 
-impl<T: Schema + Clone, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
+impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
     /// Starts observing the slot on the background I/O pool without blocking the caller.
     /// Load errors and progress are exposed through [`Self::status`] and [`Self::request_state`].
     pub fn with_store(config: SaveManagerConfig<T>, store: SaveStore<B>) -> Self {
+        let mut slot = Self::idle(config, store);
+        slot.start_work(false);
+        slot
+    }
+
+    /// Verifies the initial snapshot on the calling thread, including from an I/O worker.
+    pub fn try_with_store_blocking(
+        config: SaveManagerConfig<T>,
+        store: SaveStore<B>,
+    ) -> Result<Self, SaveError> {
+        let mut slot = Self::idle(config, store);
+        let mut session = slot.idle.take().expect("new slot owns the idle session");
+        block_on(session.advance(|_| SaveOperationId::generate(), false))?;
+        slot.finish_work(session);
+        Ok(slot)
+    }
+
+    fn idle(config: SaveManagerConfig<T>, store: SaveStore<B>) -> Self {
         let writable = store.backend().capabilities().writable;
         let backend_name = store.backend().backend_name();
         let has_migration = config.migration.is_some();
         let namespace = Arc::clone(&config.namespace);
         let role = Arc::clone(&config.role);
         let key = config.slot.clone();
-        let mut session = Session::new_blocking(&config, store);
-        let task = io_pool().spawn(async move {
-            let result = session
-                .advance(|_| SaveOperationId::generate(), false)
-                .await;
-            (session, result)
-        });
         Self {
             namespace,
             role,
@@ -71,11 +82,8 @@ impl<T: Schema + Clone, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<
             has_migration,
             writable,
             view: SaveView::default(),
-            task: Some(DesktopWork {
-                task,
-                may_write: has_migration,
-            }),
-            idle: None,
+            task: None,
+            idle: Some(Session::new_blocking(&config, store)),
             queued: None,
             retry_in: Duration::ZERO,
         }
@@ -244,7 +252,7 @@ impl<T: Schema + Clone, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<
             None => {}
         }
         let may_write = session.has_pending_write() || self.has_migration;
-        if may_write {
+        if may_write && self.view.status != SaveSlotStatus::Loading {
             if self.view.status == SaveSlotStatus::Ready {
                 self.view.status = SaveSlotStatus::Saving;
             }

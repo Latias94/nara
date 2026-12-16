@@ -349,14 +349,21 @@ impl ListenerPose3d {
 
 /// Selects the active 3D listener from entities marked with [`crate::AudioListener3d`].
 /// A valid world pose has a finite position and a normalizable right axis. The smallest
-/// [`Entity::to_bits`] among valid poses wins.
+/// local entity among valid poses wins. ECS systems prefer authored identities.
 #[must_use]
 pub fn select_audio_listener_3d<'a>(
     listeners: impl Iterator<Item = (Entity, &'a GlobalTransform3d)>,
 ) -> Option<(Entity, &'a GlobalTransform3d)> {
+    ordered_listener_3d(listeners, |_| None)
+}
+
+pub(crate) fn ordered_listener_3d<'a, 'i>(
+    listeners: impl Iterator<Item = (Entity, &'a GlobalTransform3d)>,
+    identity: impl Fn(Entity) -> Option<&'i nara_scene::EntityIdentity>,
+) -> Option<(Entity, &'a GlobalTransform3d)> {
     listeners
         .filter(|(_, global)| ListenerPose3d::from_global(global, None).is_some())
-        .min_by_key(|(entity, _)| entity.to_bits())
+        .min_by_key(|(entity, _)| nara_scene::EntityOrderKey::new(*entity, identity(*entity)))
 }
 
 #[derive(Clone, Copy)]

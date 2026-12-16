@@ -14,11 +14,6 @@ use nara_reflect::ComponentCodecError;
 mod file;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 mod indexed_db;
-#[cfg(any(
-    unix,
-    windows,
-    all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
-))]
 pub mod manager;
 mod memory;
 mod record;
@@ -34,6 +29,7 @@ mod wire;
 pub use file::FileSaveBackend;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 pub use indexed_db::IndexedDbSaveBackend;
+pub use manager::SaveManager;
 pub use memory::{MemorySaveBackend, MemorySaveFault};
 pub use record::{PreparedSaveCommit, SaveSlotRecord, VerifiedSavePrimary};
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
@@ -49,11 +45,6 @@ pub use wire::{
 
 /// Snapshot storage and platform save-slot management.
 pub mod prelude {
-    #[cfg(any(
-        unix,
-        windows,
-        all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
-    ))]
     pub use crate::manager::{
         LastWriteWins, ManagedSaveSlot, RegisterSaveSlotError, ReplacedSaveSlot, SaveAppExt,
         SaveManager, SaveManagerConfig, SaveMerge, SavePlugin, SaveRequestState, SaveSlotStatus,
@@ -225,6 +216,19 @@ pub trait SaveBackend {
     fn set_limits(&mut self, _limits: SaveLimits) {}
 
     fn capabilities(&self) -> SaveCapabilities;
+
+    /// Durable namespace and role, if this backend has a platform identity.
+    #[cfg(any(unix, windows))]
+    fn storage_coordinates(&self) -> Option<(&str, &str)> {
+        None
+    }
+
+    /// Verify initial access when opening a managed store. A read-only backend
+    /// can also advertise its capabilities and let the session open read-only.
+    #[cfg(any(unix, windows))]
+    fn verify_access(&self) -> Result<(), SaveError> {
+        Ok(())
+    }
 
     /// Stable backend kind identifier used in [`manager::SaveStorageIdentity`].
     fn backend_name(&self) -> &'static str {

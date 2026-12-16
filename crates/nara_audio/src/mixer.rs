@@ -230,6 +230,7 @@ pub enum AudioError {
 #[derive(Resource)]
 pub struct AudioMixer {
     backend: OutputBackend,
+    pub(crate) manual_delta: Duration,
     master: BusMix,
     master_limiter: LookaheadLimiterHandle,
     buses: BTreeMap<AudioBusId, AudioBus>,
@@ -323,6 +324,7 @@ impl AudioMixer {
             sends,
             paused: Arc::default(),
             clock: Arc::default(),
+            manual_delta: Duration::ZERO,
             random: AudioRandom::default(),
             bgm: None,
             device_error: None,
@@ -353,8 +355,17 @@ impl AudioMixer {
     /// Also maintains DSP state for device-backed mixers.
     pub fn advance_mock(&mut self, elapsed: Duration) {
         let _ = self.sync_dsp();
+        if self.output() == AudioOutput::Mock {
+            self.advance_logical(elapsed);
+        }
         self.backend.advance_mock(elapsed, AudioClockMode::Gameplay);
         self.reap_voices();
+    }
+
+    /// Supplies elapsed time to the next directly scheduled player update on any
+    /// output device. Mock hosts already supply it through advance_mock.
+    pub fn advance_logical(&mut self, delta: Duration) {
+        self.manual_delta = self.manual_delta.saturating_add(delta);
     }
 
     pub(super) fn advance_clock(&mut self, elapsed: Duration, clock: AudioClockMode) {
@@ -662,6 +673,41 @@ impl AudioMixer {
         }
     }
 
+    /// Target path gain, including solo routing and every ancestor up to master.
+    pub(crate) fn voice_route(&self, id: &AudioBusId) -> Result<(usize, f32), AudioError> {
+        if *id == AudioBusId::MASTER {
+            return Err(AudioError::MasterIsOutputOnly);
+        }
+        let bus = self
+            .bus(id)
+            .ok_or_else(|| AudioError::UnknownBus(id.clone()))?;
+        let mut gain = if bus.voices.audible.load(Ordering::Relaxed) {
+            1.0
+        } else {
+            0.0
+        };
+        let mut current = id;
+        loop {
+            let settings = self.mix(current)?.settings;
+            if settings.muted {
+                gain = 0.0;
+                break;
+            }
+            gain *= settings.volume;
+            let Some(parent) = self.bus_parent(current) else {
+                break;
+            };
+            current = parent;
+        }
+        Ok((bus.index, gain))
+    }
+
+    pub(crate) fn voice_capacity(&self, id: &AudioBusId, priority: u8) -> (usize, usize) {
+        self.bus(id).map_or((0, 0), |bus| {
+            bus.voices.capacity(bus.track.sound_capacity(), priority)
+        })
+    }
+
     pub(super) fn start_sound(
         &mut self,
         clip: &AudioClip,
@@ -836,7 +882,7 @@ impl Effect for PeakMeter {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct VoiceSettings {
     pub(super) gain: f32,
     pub(super) pitch: f32,
@@ -932,7 +978,7 @@ mod tests {
         };
         let budget = mixer.master.effects.budget().clone();
         let baseline = budget.used_bytes();
-        let clip = AudioClip(kira::sound::static_sound::StaticSoundData {
+        let clip = AudioClip::from_data(kira::sound::static_sound::StaticSoundData {
             sample_rate: 48_000,
             frames: [Frame::from_mono(0.5); 48].into(),
             settings: Default::default(),

@@ -241,6 +241,19 @@ impl VoiceSlots {
         }
     }
 
+    pub(super) fn capacity(&self, limit: usize, priority: u8) -> (usize, usize) {
+        let mut free = limit.saturating_sub(self.slots.len());
+        let mut stealable = 0;
+        for slot in &self.slots {
+            if !slot.status.active() {
+                free += 1;
+            } else if slot.status.priority.load(Ordering::Relaxed) < priority {
+                stealable += 1;
+            }
+        }
+        (free, stealable)
+    }
+
     pub(super) fn has_realtime(&self) -> bool {
         self.slots
             .iter()

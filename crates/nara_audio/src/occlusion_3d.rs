@@ -2,7 +2,7 @@
 
 use crate::{
     AUDIO_PLUGIN_ID, AudioClockMode, AudioListener3d, AudioOcclusion3d, AudioPlayer,
-    AudioSpatialSet, SpatialAudio3d, select_audio_listener_3d,
+    AudioSpatialSet, SpatialAudio3d, spatial::ordered_listener_3d,
 };
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
@@ -42,7 +42,6 @@ impl Plugin for AudioOcclusion3dPlugin {
         app.add_systems(
             CoreStage::FixedUpdate,
             update_gameplay_occlusion
-                .run_if(|simulation: Option<Res<nara_app::FixedSimulation>>| simulation.is_none())
                 .in_set(FixedUpdateSet::Finalize)
                 .after(SpatialSet::AfterFixed)
                 .before(AudioSpatialSet),
@@ -70,7 +69,9 @@ type Emitters<'w, 's> = Query<
 
 #[derive(SystemParam)]
 struct OcclusionUpdate<'w, 's> {
+    simulation: Option<Res<'w, nara_app::FixedSimulation>>,
     bodies: OcclusionBodies<'w, 's>,
+    identities: Query<'w, 's, &'static nara_scene::EntityIdentity>,
     listeners: Query<'w, 's, (Entity, &'static GlobalTransform3d), With<AudioListener3d>>,
     emitters: Emitters<'w, 's>,
 }
@@ -85,9 +86,12 @@ fn update_realtime_occlusion(time: Res<RealTime>, mut update: OcclusionUpdate) {
 
 impl OcclusionUpdate<'_, '_> {
     fn run(&mut self, clock: AudioClockMode, dt: f32) {
-        let listener = select_audio_listener_3d(self.listeners.iter())
+        let listener = ordered_listener_3d(self.listeners.iter(), |e| self.identities.get(e).ok())
             .map(|(entity, global)| (global.translation(), self.bodies.for_endpoint(entity)));
         for (entity, mut occlusion, global, probe, player) in &mut self.emitters {
+            if self.simulation.is_some() && !player.is_some_and(|p| p.virtualizes(true)) {
+                continue;
+            }
             if player.map_or(AudioClockMode::Gameplay, |player| player.clock_mode) != clock {
                 continue;
             }

@@ -14,6 +14,38 @@ use crate::{IndexedDbSaveBackend, ResilientWebSaveBackend};
     wasm_bindgen_futures = web_sys::js_sys::futures
 )]
 pub async fn run_save_session_wasm_tests() {
+    let backend = MemorySaveBackend::default();
+    let remote = SaveStore::with_backend(backend.clone());
+    let key = SaveSlotKey::new("default").unwrap();
+    remote
+        .commit_async(&key, None, SaveOperationId(1), &Progress::new(1, 0))
+        .await
+        .unwrap();
+    let mut manager = SaveManager::<Progress>::open_with_store(
+        SaveStore::with_backend(backend),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let slot = manager.get_mut("default").unwrap();
+    slot.checkpoint(Progress::new(2, 0)).unwrap();
+    for _ in 0..32 {
+        JsFuture::from(Promise::resolve(&JsValue::UNDEFINED))
+            .await
+            .unwrap();
+        slot.poll(Duration::ZERO);
+        if !slot.has_pending_write() {
+            break;
+        }
+    }
+    assert_ne!(
+        slot.last_receipt().unwrap().operation_id,
+        SaveOperationId(1)
+    );
+    assert_eq!(
+        remote.load_async::<Progress>(&key).await.unwrap().value,
+        Some(Progress::new(2, 0))
+    );
     startup_deadline_uses_real_time_and_can_be_disabled();
     recover_uncertain_and_aborted_writes().await;
     recover_newer_revision_and_skip_redundant_write().await;
@@ -59,6 +91,17 @@ pub async fn run_managed_save_browser_tests() {
         .await
         .unwrap();
 
+    let explicit = SaveManager::<Progress>::open_named_with_store(
+        SaveStore::with_backend(remote.backend().clone()),
+        config.slot.as_str(),
+        config.limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        explicit.snapshot(config.slot.as_str()),
+        Some(&Progress::new(5, 0))
+    );
     let mut managed = ManagedSaveSlot::<Progress>::new(config.clone()).unwrap();
     assert_eq!(managed.status(), &SaveSlotStatus::Loading);
     managed.poll(Duration::ZERO);
