@@ -7,8 +7,8 @@ use std::{
 use nara_reflect::Schema;
 
 use super::{
-    SaveBackend, SaveCapabilities, SaveCommitReceipt, SaveCommitRequest, SaveError, SaveLocation,
-    SaveMutation, SaveOperationId, SaveRecoverySource, SaveRevision, SaveSlotKey,
+    SaveBackend, SaveCapabilities, SaveCommitReceipt, SaveCommitRequest, SaveError, SaveLimits,
+    SaveLocation, SaveMutation, SaveOperationId, SaveRecoverySource, SaveRevision, SaveSlotKey,
     record::MigrationEvidence,
     wire::{self, SaveFile, SaveSchema},
 };
@@ -16,6 +16,7 @@ use super::{
 /// The raw copies and the baseline of a slot, including tombstones.
 #[derive(Debug)]
 pub struct LoadedSaveSlot {
+    limits: SaveLimits,
     pub revision: SaveRevision,
     pub capabilities: SaveCapabilities,
     primary: Option<Vec<u8>>,
@@ -45,12 +46,19 @@ impl LoadedSaveSlot {
         location: SaveLocation,
     ) -> Self {
         Self {
+            limits: SaveLimits::default(),
             revision,
             capabilities,
             primary,
             backup,
             location,
         }
+    }
+
+    #[must_use]
+    pub fn with_limits(mut self, limits: SaveLimits) -> Self {
+        self.limits = limits.bounded();
+        self
     }
 
     pub fn primary(&self) -> Option<&[u8]> {
@@ -98,7 +106,7 @@ impl LoadedSaveSlot {
         schema: SaveSchema,
     ) -> Result<LoadedSave<Option<T>>, SaveError> {
         let selected = self.select_copy(recover, |file| {
-            file.decode(schema, || self.location.clone())
+            file.decode_with_limits(schema, self.limits, || self.location.clone())
         })?;
         Ok(self.loaded(selected))
     }
@@ -140,6 +148,7 @@ impl LoadedSaveSlot {
             operation_id,
             &value,
             schema,
+            self.limits,
             MigrationEvidence {
                 verified_source: bytes,
                 source,
@@ -157,8 +166,10 @@ impl LoadedSaveSlot {
         if self.has_no_copies() {
             return Ok(None);
         }
-        let read =
-            |bytes: &'a [u8]| SaveFile::parse(bytes, || self.location.clone()).and_then(&decode);
+        let read = |bytes: &'a [u8]| {
+            SaveFile::parse_with_limits(bytes, self.limits, || self.location.clone())
+                .and_then(&decode)
+        };
         let primary = self
             .primary()
             .ok_or_else(|| SaveError::NotFound(self.location.clone()))
@@ -186,7 +197,7 @@ impl LoadedSaveSlot {
             if file.schema.version < schema.version {
                 decode_old(file).map(MigrationCandidate::Old)
             } else {
-                file.decode(schema, || self.location.clone())
+                file.decode_with_limits(schema, self.limits, || self.location.clone())
                     .map(MigrationCandidate::Current)
             }
         })
@@ -197,7 +208,9 @@ impl LoadedSaveSlot {
         schema: SaveSchema,
     ) -> Result<SelectedCopy<MigrationCandidate<T, Old>>, SaveError> {
         self.select_migration(schema, |file| {
-            file.decode(SaveSchema::of::<Old>()?, || self.location.clone())
+            file.decode_with_limits(SaveSchema::of::<Old>()?, self.limits, || {
+                self.location.clone()
+            })
         })
     }
 
@@ -269,6 +282,7 @@ impl<T> LoadedSave<Option<T>> {
 /// Owns NSAV encoding, schema validation, migration, and typed recovery over byte storage.
 #[derive(Debug)]
 pub struct SaveStore<B> {
+    limits: SaveLimits,
     backend: B,
     #[cfg(any(unix, windows))]
     blocking_baselines: Mutex<BTreeMap<SaveSlotKey, Arc<Mutex<BlockingBaseline>>>>,
@@ -314,10 +328,31 @@ impl<B: SaveBackend> SaveStore<B> {
     #[must_use]
     pub const fn with_backend(backend: B) -> Self {
         Self {
+            limits: SaveLimits::DEFAULT,
             backend,
             #[cfg(any(unix, windows))]
             blocking_baselines: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Select the same policy for storage, typed snapshots, migrations and backup rotation.
+    #[must_use]
+    pub fn with_limits(mut self, limits: SaveLimits) -> Self {
+        self.limits = limits.bounded();
+        self.backend.set_limits(self.limits);
+        self
+    }
+
+    pub const fn limits(&self) -> SaveLimits {
+        self.limits
+    }
+
+    async fn load_raw(&self, key: &SaveSlotKey) -> Result<Option<LoadedSaveSlot>, SaveError> {
+        Ok(self
+            .backend
+            .load_slot(key)
+            .await?
+            .map(|slot| slot.with_limits(self.limits)))
     }
 
     pub const fn backend(&self) -> &B {
@@ -328,7 +363,7 @@ impl<B: SaveBackend> SaveStore<B> {
         &self,
         key: &SaveSlotKey,
     ) -> Result<LoadedSave<Option<T>>, SaveError> {
-        match self.backend.load_slot(key).await? {
+        match self.load_raw(key).await? {
             Some(slot) => slot.decode(),
             None => Ok(self.missing()),
         }
@@ -342,7 +377,7 @@ impl<B: SaveBackend> SaveStore<B> {
         key: &SaveSlotKey,
         migrate: impl FnOnce(u16, &[u8]) -> Result<T, SaveError>,
     ) -> Result<LoadedSave<Option<T>>, SaveError> {
-        let Some(slot) = self.backend.load_slot(key).await? else {
+        let Some(slot) = self.load_raw(key).await? else {
             return Ok(self.missing());
         };
         slot.finish_migration(slot.select_migration(SaveSchema::of::<T>()?, Ok)?, |file| {
@@ -357,7 +392,7 @@ impl<B: SaveBackend> SaveStore<B> {
         key: &SaveSlotKey,
         migrate: impl FnOnce(Old) -> Result<T, SaveError>,
     ) -> Result<LoadedSave<Option<T>>, SaveError> {
-        let Some(slot) = self.backend.load_slot(key).await? else {
+        let Some(slot) = self.load_raw(key).await? else {
             return Ok(self.missing());
         };
         slot.finish_migration(
@@ -376,7 +411,7 @@ impl<B: SaveBackend> SaveStore<B> {
         operation_id: SaveOperationId,
         migrate: impl FnOnce(Old) -> Result<T, SaveError>,
     ) -> Result<Option<SaveCommitReceipt>, SaveError> {
-        let Some(slot) = self.backend.load_slot(key).await? else {
+        let Some(slot) = self.load_raw(key).await? else {
             return Ok(None);
         };
         let Some(request) = slot.migration_request(key.clone(), operation_id, migrate)? else {
@@ -393,11 +428,12 @@ impl<B: SaveBackend> SaveStore<B> {
         value: &T,
     ) -> Result<SaveCommitReceipt, SaveError> {
         self.backend
-            .commit(SaveCommitRequest::put(
+            .commit(SaveCommitRequest::put_with_limits(
                 key.clone(),
                 expected_revision,
                 operation_id,
                 value,
+                self.limits,
             )?)
             .await
     }
@@ -507,7 +543,7 @@ impl<B: SaveBackend> SaveStore<B> {
 
     /// Exports a standalone NSAV v1 envelope, with no storage-specific metadata.
     pub async fn export_async(&self, key: &SaveSlotKey) -> Result<Option<Vec<u8>>, SaveError> {
-        match self.backend.load_slot(key).await? {
+        match self.load_raw(key).await? {
             Some(slot) => slot.into_verified_bytes(),
             None => Ok(None),
         }
@@ -522,12 +558,15 @@ impl<B: SaveBackend> SaveStore<B> {
         bytes: Vec<u8>,
     ) -> Result<SaveCommitReceipt, SaveError> {
         self.backend
-            .commit(SaveCommitRequest::new(
-                key.clone(),
-                expected_revision,
-                operation_id,
-                SaveMutation::Put(bytes),
-            ))
+            .commit(
+                SaveCommitRequest::new(
+                    key.clone(),
+                    expected_revision,
+                    operation_id,
+                    SaveMutation::Put(bytes),
+                )
+                .with_limits(self.limits),
+            )
             .await
     }
 
@@ -540,18 +579,30 @@ impl<B: SaveBackend> SaveStore<B> {
         bytes: Vec<u8>,
     ) -> Result<SaveCommitReceipt, SaveError> {
         self.backend
-            .commit(SaveCommitRequest::import_typed::<T>(
+            .commit(SaveCommitRequest::import_typed_with_limits::<T>(
                 key.clone(),
                 expected_revision,
                 operation_id,
                 bytes,
+                self.limits,
             )?)
             .await
     }
 
     /// Encodes a snapshot for export even when a storage backend is unavailable.
     pub fn encode_snapshot<T: Schema>(value: &T) -> Result<Vec<u8>, SaveError> {
-        wire::encode(SaveSchema::of::<T>()?, &value.encode_postcard()?)
+        Self::encode_snapshot_with_limits(value, SaveLimits::default())
+    }
+
+    pub fn encode_snapshot_with_limits<T: Schema>(
+        value: &T,
+        limits: SaveLimits,
+    ) -> Result<Vec<u8>, SaveError> {
+        wire::encode(
+            SaveSchema::of::<T>()?,
+            &value.encode_postcard_with_limits(limits.postcard())?,
+            limits,
+        )
     }
 
     fn missing<T>(&self) -> LoadedSave<Option<T>> {
@@ -591,7 +642,13 @@ impl<B: SaveBackend> SaveStore<B> {
         observe_if_unknown: bool,
     ) -> Result<SaveCommitReceipt, SaveError> {
         self.blocking_write(key, observe_if_unknown, |key, revision| {
-            SaveCommitRequest::put(key, revision, SaveOperationId::generate()?, value)
+            SaveCommitRequest::put_with_limits(
+                key,
+                revision,
+                SaveOperationId::generate()?,
+                value,
+                self.limits,
+            )
         })
     }
 
@@ -603,7 +660,13 @@ impl<B: SaveBackend> SaveStore<B> {
         operation_id: SaveOperationId,
         value: &T,
     ) -> Result<SaveCommitReceipt, SaveError> {
-        let request = SaveCommitRequest::put(key.clone(), expected_revision, operation_id, value)?;
+        let request = SaveCommitRequest::put_with_limits(
+            key.clone(),
+            expected_revision,
+            operation_id,
+            value,
+            self.limits,
+        )?;
         self.backend.commit_blocking(request)
     }
 
@@ -639,7 +702,7 @@ impl<B: SaveBackend> SaveStore<B> {
         let baseline = self.slot_baseline(&key)?;
         let mut baseline = baseline.lock().map_err(|_| SaveError::Aborted)?;
         let loaded = match self.backend.load_slot_blocking(&key)? {
-            Some(raw) => raw.decode_snapshot(recover)?,
+            Some(raw) => raw.with_limits(self.limits).decode_snapshot(recover)?,
             None => self.missing(),
         };
         baseline.revision = loaded.revision;

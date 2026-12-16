@@ -78,10 +78,15 @@ fn heightfield_append_rejects_invalid_transforms_and_oversized_grids_atomically(
             Err(NavBakeError::InvalidGeometry)
         ));
     }
-    let large = Heightfield3dAsset::flat(1025, 1025, Vec2::ONE, 0.0).unwrap();
+    let large = Heightfield3dAsset::flat(3073, 3073, Vec2::ONE, 0.0).unwrap();
     assert!(matches!(
         geometry.extend_heightfield(&large, Transform3d::IDENTITY),
         Err(NavBakeError::TooLarge)
     ));
     assert_eq!(geometry.bake(settings).unwrap().encode_cooked(), expected);
+
+    let terrain = Heightfield3dAsset::flat(1025, 1025, Vec2::ONE, 0.0).unwrap();
+    NavBake3dGeometry::default()
+        .extend_heightfield(&terrain, Transform3d::IDENTITY)
+        .unwrap();
 }

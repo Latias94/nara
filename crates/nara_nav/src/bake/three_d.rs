@@ -28,8 +28,8 @@ use crate::{
     query::LinkDeclaration,
 };
 
-const MAX_SOURCE_ROWS: usize = 1 << 19;
-const MAX_COLUMNS: u32 = 1 << 20;
+const MAX_SOURCE_ROWS: usize = 1 << 24;
+const MAX_COLUMNS: u32 = 1 << 23;
 
 /// Agent envelope used to select, erode, and connect the walkable surface.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -192,13 +192,10 @@ impl NavBake3dGeometry {
         }
         let rows = field.rows();
         let columns = field.columns();
-        let triangles = 2 * (rows - 1) * (columns - 1);
-        if self.vertices.len().saturating_add(field.heights().len()) > MAX_SOURCE_ROWS
-            || self.indices.len().saturating_add(triangles) > MAX_SOURCE_ROWS
-        {
-            return Err(NavBakeError::TooLarge);
-        }
-        let vertices: Vec<_> = field.vertices().collect();
+        let count = (rows - 1)
+            .checked_mul(columns - 1)
+            .and_then(|cells| cells.checked_mul(2))
+            .ok_or(NavBakeError::TooLarge)?;
         let columns = columns as u32;
         let triangles = (0..rows as u32 - 1).flat_map(|row| {
             (0..columns - 1).flat_map(move |column| {
@@ -208,7 +205,7 @@ impl NavBake3dGeometry {
                 [[a, c, b], [b, c, c + 1]]
             })
         });
-        self.append(&vertices, triangles, transform.affine())
+        self.append(field.vertices(), triangles, count, transform.affine())
     }
 
     /// Appends the vertices and triangle list of a static render mesh, applying its world affine.
@@ -223,7 +220,12 @@ impl NavBake3dGeometry {
         let mut indices = mesh.indices().iter();
         let triangles =
             std::iter::from_fn(|| Some([indices.next()?, indices.next()?, indices.next()?]));
-        self.append(mesh.positions(), triangles, transform)
+        self.append(
+            mesh.positions().iter().copied(),
+            triangles,
+            mesh.indices().len() / 3,
+            transform,
+        )
     }
 
     /// Appends the solid static geometry of the last physics step in entity and part order.
@@ -258,13 +260,19 @@ impl NavBake3dGeometry {
         triangles: &[[u32; 3]],
         transform: Affine3A,
     ) -> Result<(), NavBakeError> {
-        self.append(vertices, triangles.iter().copied(), transform)
+        self.append(
+            vertices.iter().copied(),
+            triangles.iter().copied(),
+            triangles.len(),
+            transform,
+        )
     }
 
     fn append(
         &mut self,
-        vertices: &[Vec3],
+        vertices: impl ExactSizeIterator<Item = Vec3>,
         triangles: impl IntoIterator<Item = [u32; 3]>,
+        triangle_count: usize,
         transform: Affine3A,
     ) -> Result<(), NavBakeError> {
         use NavBakeError::{InvalidGeometry, TooLarge};
@@ -272,43 +280,56 @@ impl NavBake3dGeometry {
         if !transform.is_finite() || !determinant.is_finite() || determinant == 0.0 {
             return Err(InvalidGeometry);
         }
-        if self.vertices.len().saturating_add(vertices.len()) > MAX_SOURCE_ROWS {
+        let offset = self.vertices.len();
+        let start = self.indices.len();
+        if offset.saturating_add(vertices.len()) > MAX_SOURCE_ROWS
+            || start.saturating_add(triangle_count) > MAX_SOURCE_ROWS
+        {
             return Err(TooLarge);
         }
-        let offset = self.vertices.len() as u32;
-        let world = vertices
-            .iter()
-            .map(|&vertex| {
+        // Stream directly into the destination. Roll back both tails together on invalid input.
+        self.vertices
+            .try_reserve(vertices.len())
+            .map_err(|_| TooLarge)?;
+        self.indices
+            .try_reserve(triangle_count)
+            .map_err(|_| TooLarge)?;
+        let result = (|| {
+            for vertex in vertices {
                 let vertex = transform.transform_point3a(vertex.into());
-                vertex.is_finite().then_some(vertex).ok_or(InvalidGeometry)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut staged = Vec::new();
-        for mut triangle in triangles {
-            let [Some(&a), Some(&b), Some(&c)] = triangle.map(|index| world.get(index as usize))
-            else {
-                return Err(InvalidGeometry);
-            };
-            let normal = (b - a).cross(c - a);
-            if !normal.is_finite() || !normal.length_squared().is_finite() {
-                return Err(InvalidGeometry);
+                if !vertex.is_finite() {
+                    return Err(InvalidGeometry);
+                }
+                self.vertices.push(vertex);
             }
-            if normal.length_squared() == 0.0 {
-                continue;
+            let world = &self.vertices[offset..];
+            for mut triangle in triangles {
+                let [Some(&a), Some(&b), Some(&c)] =
+                    triangle.map(|index| world.get(index as usize))
+                else {
+                    return Err(InvalidGeometry);
+                };
+                let normal = (b - a).cross(c - a);
+                if !normal.is_finite() || !normal.length_squared().is_finite() {
+                    return Err(InvalidGeometry);
+                }
+                if normal.length_squared() == 0.0 {
+                    continue;
+                }
+                if determinant < 0.0 {
+                    triangle.swap(1, 2);
+                }
+                // Each local index was checked against world, whose end is below 2^24.
+                self.indices
+                    .push(UVec3::from_array(triangle) + UVec3::splat(offset as u32));
             }
-            if self.indices.len() + staged.len() == MAX_SOURCE_ROWS {
-                return Err(TooLarge);
-            }
-            if determinant < 0.0 {
-                triangle.swap(1, 2);
-            }
-            staged.push(UVec3::from_array(triangle) + UVec3::splat(offset));
+            Ok(())
+        })();
+        if result.is_err() || self.indices.len() == start {
+            self.vertices.truncate(offset);
+            self.indices.truncate(start);
         }
-        if !staged.is_empty() {
-            self.vertices.extend(world);
-            self.indices.extend(staged);
-        }
-        Ok(())
+        result
     }
 
     /// Generates an NNAV-ready walkable surface. Run this on a worker for large dynamic bakes.
@@ -332,19 +353,6 @@ impl NavBake3dGeometry {
                 (Vec3A::splat(f32::INFINITY), Vec3A::splat(f32::NEG_INFINITY)),
                 |(lower, upper), vertex| (lower.min(vertex), upper.max(vertex)),
             );
-        let mut mesh = TriMesh {
-            area_types: vec![AreaType::NOT_WALKABLE; self.indices.len()],
-            vertices: self
-                .vertices
-                .into_iter()
-                .map(|vertex| vertex.to_array().into())
-                .collect(),
-            indices: self
-                .indices
-                .into_iter()
-                .map(|triangle| triangle.to_array().into())
-                .collect(),
-        };
         let config = settings.config(
             Aabb3d {
                 min: lower.to_array().into(),
@@ -352,6 +360,25 @@ impl NavBake3dGeometry {
             },
             false,
         )?;
+        // Validate voxel bounds before allocating the Recast copy of a large source.
+        let mut mesh = TriMesh::default();
+        mesh.vertices
+            .try_reserve_exact(self.vertices.len())
+            .map_err(|_| NavBakeError::TooLarge)?;
+        for vertex in self.vertices {
+            mesh.vertices.push(vertex.to_array().into());
+        }
+        mesh.indices
+            .try_reserve_exact(self.indices.len())
+            .map_err(|_| NavBakeError::TooLarge)?;
+        for triangle in self.indices {
+            mesh.indices.push(triangle.to_array().into());
+        }
+        mesh.area_types
+            .try_reserve_exact(mesh.indices.len())
+            .map_err(|_| NavBakeError::TooLarge)?;
+        mesh.area_types
+            .resize(mesh.indices.len(), AreaType::NOT_WALKABLE);
         mesh.mark_walkable_triangles(config.walkable_slope_angle);
         let volumes = self
             .areas
@@ -539,7 +566,9 @@ impl NavBake3dSettings {
         let height = (config.aabb.max.y - config.aabb.min.y) / config.cell_height;
         // Recast squares contour diagonals in i32 and stores span elevations in u16.
         let diagonal_squared = u64::from(width).pow(2) + u64::from(depth).pow(2);
-        if width * depth > MAX_COLUMNS
+        if width
+            .checked_mul(depth)
+            .is_none_or(|columns| columns > MAX_COLUMNS)
             || diagonal_squared > i32::MAX as u64
             || !(0.0..=65_000.0).contains(&height)
         {

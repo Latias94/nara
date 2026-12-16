@@ -91,6 +91,7 @@ pub struct SaveManagerConfig<T> {
     namespace: Arc<str>,
     role: Arc<str>,
     pub slot: SaveSlotKey,
+    pub limits: crate::SaveLimits,
     /// How long Web startup may block on the initial snapshot. `None` waits for the load.
     pub startup_timeout: Option<Duration>,
     merge: Arc<dyn SaveMerge<T>>,
@@ -117,6 +118,7 @@ impl<T: Clone> SaveManagerConfig<T> {
             namespace,
             role: Arc::from("game"),
             slot,
+            limits: crate::SaveLimits::default(),
             startup_timeout: Some(Duration::from_secs(5)),
             merge: Arc::new(LastWriteWins),
             migration: None,
@@ -386,6 +388,13 @@ impl Plugin for SavePlugin {
 }
 
 impl<T> SaveManagerConfig<T> {
+    /// Select per-slot payload and collection limits for the entire session.
+    #[must_use]
+    pub fn with_limits(mut self, limits: crate::SaveLimits) -> Self {
+        self.limits = limits.bounded();
+        self
+    }
+
     pub fn namespace(&self) -> &str {
         &self.namespace
     }

@@ -12,6 +12,7 @@ mod tests;
 mod web;
 
 pub use crate::project::{GAME_ARCHIVE, project_archive};
+pub use assets::{CookPackLimits, DEFAULT_COOK_TOTAL_BYTES, DEFAULT_MAX_PACK_BYTES};
 #[cfg(feature = "baozi-importer")]
 pub use freshness::import_bake_model;
 pub use inspection::{PackInspectionError, inspect_manifest_metadata, inspect_pack_metadata};
@@ -184,6 +185,7 @@ fn open_receipted_archive(
 
 #[derive(Clone, Copy)]
 struct CookPolicy {
+    limits: CookPackLimits,
     trust: ProjectTrust,
     lockfile: LockfilePolicy,
     use_import_cache: bool,
@@ -201,6 +203,7 @@ impl From<ProjectTrust> for CookPolicy {
     fn from(trust: ProjectTrust) -> Self {
         Self {
             trust,
+            limits: CookPackLimits::default(),
             lockfile: LockfilePolicy::Unlocked,
             use_import_cache: true,
             schema_publication: SchemaPublication::DeliveryAndAuthoring,
@@ -622,6 +625,26 @@ pub fn cook_project(
     cook_project_with_importers(project, trust, default_importers()?, stop, emit)
 }
 
+/// Bakes the project with explicit aggregate and per-segment payload budgets.
+pub fn cook_project_with_limits(
+    project: &Path,
+    trust: ProjectTrust,
+    limits: CookPackLimits,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    cook_with_policy(
+        project,
+        CookPolicy {
+            limits,
+            ..trust.into()
+        },
+        default_importers()?,
+        stop,
+        emit,
+    )
+}
+
 /// Bakes a project with the supplied stock and project-specific source importers.
 pub fn cook_project_with_importers(
     project: &Path,
@@ -654,6 +677,7 @@ pub fn cook_capture_archive(
         ExportTarget::Host,
         CookPolicy {
             trust,
+            limits: CookPackLimits::default(),
             lockfile: LockfilePolicy::Unlocked,
             use_import_cache: false,
             schema_publication: SchemaPublication::None,
@@ -677,6 +701,7 @@ pub fn cook_capture_archive(
         Some(AssetProductRef::primary(scene)),
         &[],
         archive.as_file(),
+        assets::ArchiveKind::Standalone,
     )?;
     Ok((archive.into_temp_path(), cooker.scene_diagnostics()))
 }
@@ -753,9 +778,54 @@ pub fn export_project_for_target_with_importers(
     options: ExportOptions,
     trust: ProjectTrust,
     importers: ImporterRegistry,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    export_with_policy(
+        project,
+        output,
+        options,
+        trust.into(),
+        importers,
+        stop,
+        emit,
+    )
+}
+
+/// Exports with explicit project and delivery pack limits.
+pub fn export_project_for_target_with_limits(
+    project: &Path,
+    output: &Path,
+    options: ExportOptions,
+    trust: ProjectTrust,
+    limits: CookPackLimits,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    export_with_policy(
+        project,
+        output,
+        options,
+        CookPolicy {
+            limits,
+            ..trust.into()
+        },
+        default_importers()?,
+        stop,
+        emit,
+    )
+}
+
+fn export_with_policy(
+    project: &Path,
+    output: &Path,
+    options: ExportOptions,
+    policy: CookPolicy,
+    importers: ImporterRegistry,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
+    let trust = policy.trust;
     let ExportOptions {
         target,
         force,
@@ -833,7 +903,7 @@ pub fn export_project_for_target_with_importers(
             lockfile,
             use_import_cache: !force,
             schema_publication: SchemaPublication::Delivery,
-            ..trust.into()
+            ..policy
         },
         &mut stop,
         &mut emit,
@@ -914,7 +984,13 @@ pub fn export_project_for_target_with_importers(
             }
             let boot = segments::boot_products(&pack, &roots.boot_assets);
             let entry = segments::entry_scene(&roots.scenes);
-            let bytes = write_archive(&pack, entry, &boot, &archive)?;
+            let bytes = write_archive(
+                &pack,
+                entry,
+                &boot,
+                &archive,
+                assets::ArchiveKind::Standalone,
+            )?;
             nara_asset::source::SourceDirectory::open_root(temporary.path())?.sync_entries()?;
             (GAME_ARCHIVE, bytes, None)
         }
@@ -1097,8 +1173,9 @@ fn write_archive(
     entry_scene: Option<AssetProductRef>,
     boot: &[AssetProductRef],
     mut file: &fs::File,
+    kind: assets::ArchiveKind,
 ) -> Result<u64, DeliveryError> {
-    pack.write(&mut file, entry_scene, boot)?;
+    pack.write(&mut file, entry_scene, boot, kind)?;
     file.flush()?;
     file.sync_all()?;
     Ok(file.metadata()?.len())

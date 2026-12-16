@@ -5,7 +5,7 @@ use nara_ecs::Entity;
 use nara_nav::{
     MotionMode, Nav2dPlugin, Nav3dPlugin, NavAgent2d, NavAgent3d, NavAreaId, NavAreaMask,
     NavMesh2dAsset, NavMesh2dQuery, NavMesh3dAsset, NavMesh3dQuery, NavPathStatus, NavQueryFilter,
-    TiledNavMesh3d,
+    NavRepathConfig, TiledNavMesh3d,
 };
 use nara_scene::spatial::{Transform2d, Transform3d};
 use std::sync::Arc;
@@ -70,6 +70,32 @@ fn assert_path(app: &App, id: Entity, expected: bool) {
         app.world().get::<NavAgent3d>(id).unwrap().has_path(),
         expected
     );
+}
+
+#[test]
+fn configured_repath_throughput_matches_both_fixed_tick_queues() {
+    for (limit, ticks) in [(32, 32), (256, 4)] {
+        let (mut app, ids) = fixture(1024, false);
+        if limit != 32 {
+            app.world_mut()
+                .unwrap()
+                .insert_resource(NavRepathConfig::new(limit));
+        }
+        for tick in 1..=ticks {
+            step(&mut app);
+            for (index, &id) in ids.iter().enumerate() {
+                assert_path(&app, id, index < tick * limit);
+            }
+        }
+    }
+    let (mut app, ids) = fixture(2, false);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NavRepathConfig>()
+        .searches_per_tick = 0;
+    step(&mut app);
+    assert_path(&app, ids[0], true);
+    assert_path(&app, ids[1], false);
 }
 
 #[test]
@@ -434,7 +460,10 @@ fn track(app: &mut App, entities: &[Entity], tick: usize) -> Vec<bool> {
             flat.has_path()
         })
         .collect();
-    assert_eq!(served.iter().filter(|&&s| s).count(), 32);
+    assert_eq!(
+        served.iter().filter(|&&s| s).count(),
+        app.world().resource::<NavRepathConfig>().searches_per_tick
+    );
     served
 }
 
@@ -514,8 +543,11 @@ mod rollback {
     #[test]
     fn restore_under_pressure_replays_identical_service_and_digest_bytes() {
         for tiled in [false, true] {
-            for count in [33, 64] {
+            for (count, limit) in [(33, 32), (64, 32), (64, 17)] {
                 let (mut app, ids) = fixture(count, tiled);
+                app.world_mut()
+                    .unwrap()
+                    .insert_resource(NavRepathConfig::new(limit));
                 track(&mut app, &ids, 0);
                 let clock = app.capture_fixed_clock().unwrap();
                 let xy = NavCheckpoint2d::capture(app.world(), |_| true);
@@ -546,6 +578,7 @@ mod rollback {
                         .entity_mut(id)
                         .insert((xy_pose, xyz_pose, flat, spatial));
                 }
+                world.insert_resource(NavRepathConfig::new(1));
                 xy.restore(world);
                 xyz.restore(world);
                 assert_eq!(digest(&app, &ids), saved);

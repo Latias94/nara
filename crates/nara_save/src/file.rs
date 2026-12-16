@@ -32,6 +32,7 @@ pub(super) const READ_ATTEMPTS: usize = 3;
 /// The directory and its ancestors must stay under the caller's control during access.
 #[derive(Debug, Clone)]
 pub struct FileSaveBackend {
+    limits: crate::SaveLimits,
     directory: PathBuf,
     pub(super) app_directory: Option<PathBuf>,
     #[cfg(unix)]
@@ -134,6 +135,7 @@ impl SaveStore<FileSaveBackend> {
             directory: app_directory.join("saves"),
             #[cfg(unix)]
             storage_root: storage_root(parent_directory(&app_directory)),
+            limits: crate::SaveLimits::default(),
             app_directory: Some(app_directory),
             #[cfg(all(test, unix))]
             sync_fault: None,
@@ -159,6 +161,7 @@ impl FileSaveBackend {
             #[cfg(unix)]
             storage_root: storage_root(&directory),
             directory,
+            limits: crate::SaveLimits::default(),
             app_directory: None,
             #[cfg(all(test, unix))]
             sync_fault: None,
@@ -300,6 +303,9 @@ impl FileSaveBackend {
 }
 
 impl SaveBackend for FileSaveBackend {
+    fn set_limits(&mut self, limits: crate::SaveLimits) {
+        self.limits = limits.bounded();
+    }
     fn backend_name(&self) -> &'static str {
         "desktop-file"
     }
@@ -379,14 +385,18 @@ impl FileSaveBackend {
     ) -> Result<Option<LoadedSaveSlot>, SaveError> {
         let path = self.path(key, SLOT_SUFFIX);
         let record = self.read_existing(&path)?;
-        Ok(record.map(|record| record.into_loaded(self.capabilities(), SaveLocation::File(path))))
+        Ok(record.map(|record| {
+            record
+                .into_loaded(self.capabilities(), SaveLocation::File(path))
+                .with_limits(self.limits)
+        }))
     }
 
     pub(super) fn commit_sync(
         &self,
         request: SaveCommitRequest,
     ) -> Result<SaveCommitReceipt, SaveError> {
-        let request = request.prepare()?;
+        let request = request.prepare_for(self.limits)?;
         let directory = self.prepare_directory(true)?;
         let _lock = self.lock(&directory, request.key())?;
         let path = self.path(request.key(), SLOT_SUFFIX);
@@ -441,9 +451,13 @@ impl FileSaveBackend {
                 pause.pause_at(path);
             }
             if is_current(directory, path, &file)? {
-                let bytes = read_regular_file(path, file)?;
-                return SaveSlotRecord::decode(&bytes, SaveLocation::File(path.to_owned()))
-                    .map(Some);
+                let bytes = read_regular_file(path, file, self.limits)?;
+                return SaveSlotRecord::decode_with_limits(
+                    &bytes,
+                    SaveLocation::File(path.to_owned()),
+                    self.limits,
+                )
+                .map(Some);
             }
         }
         Err(path_error(
@@ -474,7 +488,11 @@ fn parent_directory(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn read_regular_file(path: &Path, mut file: File) -> Result<Vec<u8>, SaveError> {
+fn read_regular_file(
+    path: &Path,
+    mut file: File,
+    limits: crate::SaveLimits,
+) -> Result<Vec<u8>, SaveError> {
     let corrupt = |reason| SaveError::Corrupt {
         path: SaveLocation::File(path.to_owned()),
         reason,
@@ -483,7 +501,11 @@ fn read_regular_file(path: &Path, mut file: File) -> Result<Vec<u8>, SaveError> 
         .metadata()
         .map_err(|error| path_error(path, error))?
         .len();
-    let bytes = read_bounded(&mut file, SaveSlotRecord::MAX_ENCODED_BYTES).map_err(|error| {
+    let max = SaveSlotRecord::max_encoded_bytes(limits);
+    if size > max as u64 {
+        return Err(corrupt("file size exceeds the save limit"));
+    }
+    let bytes = read_bounded(&mut file, max).map_err(|error| {
         if error.kind() == io::ErrorKind::FileTooLarge {
             corrupt("file size exceeds the save limit")
         } else {

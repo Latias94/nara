@@ -30,6 +30,7 @@ use crate::process::wait_for_lock;
 
 use super::{
     DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, SegmentedDeliveryReport,
+    assets::ArchiveKind,
     assets::Pack,
     check_stop,
     freshness::{ARCHIVE_RECEIPT, CookReceipt},
@@ -259,6 +260,7 @@ pub(super) fn cook(
         entry_scene(scenes),
         &boot_products(pack, boot_assets),
         archive.file(),
+        ArchiveKind::Project,
     )?;
     archive.file().rewind()?;
     let archive_hash = hash(archive.file())?;
@@ -403,6 +405,14 @@ fn publish_packs(
     let boot_index = (!groups[0].is_empty() || entry_scene.is_some())
         .then(|| encode_boot_index(entry_scene, &groups[0]))
         .transpose()?;
+    // Check all groups before publishing any content-addressed files.
+    for (position, members) in groups.iter().enumerate() {
+        check_stop(stop)?;
+        pack.check_segment(
+            members.iter(),
+            boot_index.as_deref().filter(|_| position == 0),
+        )?;
+    }
     let mut descriptors = Vec::new();
     let mut bytes = 0;
     for (position, members) in groups.iter().enumerate() {
@@ -428,6 +438,7 @@ fn publish_packs(
         {
             entries.push(boot_index_entry(index));
         }
+
         let mut file = directory.stage_file(public)?;
         let paths = members
             .iter()

@@ -134,7 +134,12 @@ fn a_checksum_valid_but_undecodable_snapshot_does_not_rotate() {
     let key = SaveSlotKey::new("slot").unwrap();
     let first = Progress { checkpoint: 1 };
     let receipt = store.save("slot", &first).unwrap();
-    let malformed = wire::encode(SaveSchema::of::<Progress>().unwrap(), &[]).unwrap();
+    let malformed = wire::encode(
+        SaveSchema::of::<Progress>().unwrap(),
+        &[],
+        Default::default(),
+    )
+    .unwrap();
     let corrupt =
         block_on(store.import_async(&key, Some(receipt.revision), SaveOperationId(2), malformed))
             .unwrap();
@@ -493,6 +498,89 @@ fn unknown_wire_version_blocks_backup_load_migration_and_export() {
     assert!(matches!(
         block_on(store.export_async(&key)),
         Err(SaveError::UnsupportedFormatVersion(9))
+    ));
+}
+
+#[test]
+fn commercial_snapshot_round_trips_through_file_and_async_store() {
+    #[derive(Schema, PartialEq)]
+    #[schema(crate = "nara_reflect", id = "test.City", version = 1)]
+    struct City {
+        residents: Vec<u32>,
+        tiles: Bytes,
+    }
+    let city = City {
+        residents: (0..120_000).collect(),
+        tiles: vec![0x5a; 19 * 1024 * 1024].into(),
+    };
+    assert!(city.encode_postcard().is_err());
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(directory.path());
+    let key = SaveSlotKey::new("city").unwrap();
+    let start = Instant::now();
+    store.save("city", &city).unwrap();
+    let saved = start.elapsed();
+    let loaded: City = block_on(store.load_async(&key)).unwrap().value.unwrap();
+    let elapsed = start.elapsed();
+    assert!(loaded == city);
+    let bytes = block_on(store.export_async(&key)).unwrap().unwrap();
+    let payload = &bytes[wire::HEADER_BYTES..];
+    eprintln!(
+        "NSAV {} bytes, payload {} bytes, {} residents, save {:?}, load {:?}, round trip {:?}",
+        bytes.len(),
+        payload.len(),
+        city.residents.len(),
+        saved,
+        elapsed - saved,
+        elapsed
+    );
+    assert!(payload.len() > 18 * 1024 * 1024);
+    assert!(City::decode_postcard(payload).is_err());
+    let small = Store::in_dir(directory.path())
+        .with_limits(SaveLimits::new(payload.len() - 1, 120_000).unwrap());
+    assert!(matches!(
+        small.load::<City>("city"),
+        Err(SaveError::Corrupt { .. })
+    ));
+    let few = Store::in_dir(directory.path())
+        .with_limits(SaveLimits::new(payload.len(), 119_999).unwrap());
+    assert!(matches!(
+        few.load::<City>("city"),
+        Err(SaveError::Decode { .. })
+    ));
+    assert!(matches!(few.save("other", &city), Err(SaveError::Codec(_))));
+}
+
+#[test]
+fn custom_limits_cover_import_storage_and_hard_ceilings() {
+    assert!(SaveLimits::new(HARD_MAX_PAYLOAD_BYTES + 1, 1).is_err());
+    assert!(SaveLimits::new(1, usize::MAX).is_err());
+    let huge = SaveLimits {
+        max_payload_bytes: usize::MAX,
+        max_collection_elements: usize::MAX,
+    };
+    assert_eq!(
+        huge.max_save_bytes(),
+        HARD_MAX_PAYLOAD_BYTES + wire::HEADER_BYTES
+    );
+    assert_eq!(huge.postcard().max_elements, HARD_MAX_COLLECTION_ELEMENTS);
+    let backend = MemorySaveBackend::default();
+    let key = SaveSlotKey::new("test").unwrap();
+    let value = Blob {
+        data: vec![1; 12].into(),
+    };
+    let bytes = Store::encode_snapshot(&value).unwrap();
+    let store =
+        SaveStore::with_backend(backend.clone()).with_limits(SaveLimits::new(12, 20).unwrap());
+    assert!(matches!(
+        block_on(store.import_async(&key, None, SaveOperationId(1), bytes.clone())),
+        Err(SaveError::PayloadTooLarge(_))
+    ));
+    let writer = SaveStore::with_backend(backend);
+    block_on(writer.import_typed_async::<Blob>(&key, None, SaveOperationId(2), bytes)).unwrap();
+    assert!(matches!(
+        block_on(store.load_async::<Blob>(&key)),
+        Err(SaveError::Corrupt { .. })
     ));
 }
 

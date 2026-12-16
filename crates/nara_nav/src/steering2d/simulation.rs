@@ -128,7 +128,7 @@ pub(crate) struct Scratch {
 }
 
 pub(crate) fn update(
-    time: Res<FixedTime>,
+    (time, repath): (Res<FixedTime>, Res<crate::NavRepathConfig>),
     nav: Res<NavMesh2dQuery>,
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent2d), With<Transform2d>>,
@@ -147,7 +147,7 @@ pub(crate) fn update(
         entities,
         orca,
     } = &mut *scratch;
-    budget.begin_tick(time.tick());
+    budget.begin_tick(time.tick(), *repath);
     current.clear();
     cache.entries.clear();
     // Keep measuring idle poses for next tick's avoidance and rollback history.

@@ -155,6 +155,25 @@ pub trait Schema: Send + Sync + Sized + 'static {
         Err(ComponentCodecError::PostcardUnavailable)
     }
 
+    /// Encodes with one shared collection budget. Handwritten codecs with collections
+    /// must implement this method to support a caller-selected budget.
+    #[cfg(feature = "postcard")]
+    fn encode_postcard_with_limits(
+        &self,
+        _limits: crate::PostcardLimits,
+    ) -> Result<Vec<u8>, ComponentCodecError> {
+        self.encode_postcard()
+    }
+
+    /// Decodes exactly one payload under an explicit collection budget.
+    #[cfg(feature = "postcard")]
+    fn decode_postcard_with_limits(
+        bytes: &[u8],
+        _limits: crate::PostcardLimits,
+    ) -> Result<Self, ComponentCodecError> {
+        Self::decode_postcard(bytes)
+    }
+
     /// Visits the stable references in a decoded component without building an authored value.
     /// A handwritten Postcard codec with reference fields must implement this method.
     #[cfg(feature = "postcard")]

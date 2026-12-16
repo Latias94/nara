@@ -24,9 +24,10 @@ use crate::{
 };
 
 pub(super) use nara_asset::cook::host_import_target as host_platform;
-pub(super) use pack::Pack;
 #[cfg(any(test, feature = "3d"))]
 pub(super) use pack::Payload;
+pub(super) use pack::{ArchiveKind, Pack};
+pub use pack::{CookPackLimits, DEFAULT_COOK_TOTAL_BYTES, DEFAULT_MAX_PACK_BYTES};
 
 pub(super) mod importers;
 mod links;
@@ -38,6 +39,7 @@ mod scene;
 mod source;
 
 pub(super) struct Cooker {
+    limits: CookPackLimits,
     tools: crate::external_importer::ToolRun,
     source: DirAssetSource,
     database: ProjectAssetDatabase,
@@ -84,6 +86,7 @@ impl Cooker {
             .map(ImportCache::best_effort);
         Ok(Self {
             source,
+            limits: policy.limits,
             tools: session.tools.clone(),
             database: scan.database,
             scope: AssetPathScope::under(root),
@@ -109,6 +112,7 @@ impl Cooker {
         pinned_baked_scenes: &[AssetId],
     ) -> Self {
         Self {
+            limits: CookPackLimits::default(),
             tools: Default::default(),
             source: index.directory().clone(),
             database: index.scan_report().database.clone(),

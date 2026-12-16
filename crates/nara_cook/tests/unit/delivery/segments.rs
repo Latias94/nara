@@ -56,11 +56,50 @@ fn payload(kind: NpakEntryKind, dependencies: Vec<AssetProductRef>, bytes: &[u8]
 
 fn pack(products: impl IntoIterator<Item = (AssetProductRef, Payload)>) -> Pack {
     Pack {
+        limits: Default::default(),
         products: products.into_iter().collect(),
         paths: BTreeMap::new(),
         pso_manifest: None,
         pso_manifest_cooked: None,
     }
+}
+
+#[test]
+fn segmented_cook_applies_limits_to_each_group_and_standalone_export() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut project = pack([
+        (key(1), payload(NpakEntryKind::Raw, vec![], b"abc")),
+        (key(2), payload(NpakEntryKind::Raw, vec![], b"def")),
+    ]);
+    project.limits = crate::delivery::CookPackLimits {
+        max_total_bytes: 6,
+        max_pack_bytes: 3,
+        max_entries: 1,
+    };
+    let (published, _) = cook(&project, &[], &[], temp.path(), &mut || false).unwrap();
+    assert_eq!(published.manifest.segments().len(), 2);
+    let mut standalone = std::io::Cursor::new(Vec::new());
+    assert!(
+        project
+            .write(&mut standalone, None, &[], ArchiveKind::Standalone)
+            .is_err()
+    );
+    project.limits.max_pack_bytes = 2;
+    let error = cook(&project, &[], &[], temp.path(), &mut || false)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("payload byte budget"));
+    project.limits.max_pack_bytes = 6;
+    project
+        .products
+        .get_mut(&key(1))
+        .unwrap()
+        .dependencies
+        .push(key(2));
+    let error = cook(&project, &[], &[], temp.path(), &mut || false)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("entry budget"));
 }
 
 #[test]
@@ -593,7 +632,14 @@ fn publish_replacement(state: &SourceDirectory, publish_receipt: bool) {
     .unwrap();
     let manifest = packs.stage_manifest(state, false).unwrap();
     let mut archive = state.stage_file(false).unwrap();
-    let archive_len = write_archive(&replacement, None, &[], archive.file()).unwrap();
+    let archive_len = write_archive(
+        &replacement,
+        None,
+        &[],
+        archive.file(),
+        ArchiveKind::Project,
+    )
+    .unwrap();
     archive.file().rewind().unwrap();
     let archive_hash = hash(archive.file()).unwrap();
     let receipt = CookReceipt::new("assets", None, Default::default())

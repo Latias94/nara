@@ -19,17 +19,39 @@ use super::{
 use crate::delivery::{check_stop, freshness::CookInputs};
 use crate::{diagnostics::Diagnostic, source::InspectionMode};
 
-pub(in crate::delivery) const COOK_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
+pub const DEFAULT_COOK_TOTAL_BYTES: usize = 4usize.saturating_mul(1024 * 1024 * 1024);
+pub const DEFAULT_MAX_PACK_BYTES: usize = 512 * 1024 * 1024;
+
+/// Uncompressed product budgets. Each delivery segment (or standalone export)
+/// includes its generated boot index. The local aggregate archive used by Cook
+/// and the editor follows the project budget and the NPAK format's entry limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CookPackLimits {
+    pub max_total_bytes: usize,
+    pub max_pack_bytes: usize,
+    pub max_entries: usize,
+}
+
+impl Default for CookPackLimits {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: DEFAULT_COOK_TOTAL_BYTES,
+            max_pack_bytes: DEFAULT_MAX_PACK_BYTES,
+            max_entries: MAX_NPAK_ENTRIES,
+        }
+    }
+}
 
 pub(super) struct PackBudget {
     bytes: usize,
     entries: usize,
 }
 
-impl Default for PackBudget {
-    fn default() -> Self {
+impl PackBudget {
+    fn project(limits: CookPackLimits) -> Self {
+        // The manifest itself bounds the total number of products.
         Self {
-            bytes: COOK_PAYLOAD_BYTES,
+            bytes: limits.max_total_bytes,
             entries: MAX_NPAK_ENTRIES,
         }
     }
@@ -152,7 +174,13 @@ impl Cooker {
         inputs: Option<&mut CookInputs>,
         stop: &mut impl FnMut() -> bool,
     ) -> Result<Pack, DeliveryError> {
-        self.build_pack_with_budget(scenes, assets, inputs, stop, PackBudget::default())
+        self.build_pack_with_budget(
+            scenes,
+            assets,
+            inputs,
+            stop,
+            PackBudget::project(self.limits),
+        )
     }
 
     fn build_pack_with_budget(
@@ -191,7 +219,7 @@ impl Cooker {
             assets,
             None,
             stop,
-            PackBudget::default(),
+            PackBudget::project(self.limits),
             Some((mode, diagnostics)),
         ) {
             if matches!(error, DeliveryError::Interrupted) {
@@ -374,10 +402,16 @@ impl Payload {
 }
 
 pub(in crate::delivery) struct Pack {
+    pub(in crate::delivery) limits: CookPackLimits,
     pub(in crate::delivery) products: BTreeMap<AssetProductRef, Payload>,
     pub(in crate::delivery) paths: BTreeMap<AssetId, AssetSourcePath>,
     pub(in crate::delivery) pso_manifest: Option<Vec<u8>>,
     pub(in crate::delivery) pso_manifest_cooked: Option<Vec<u8>>,
+}
+
+pub(in crate::delivery) enum ArchiveKind {
+    Standalone,
+    Project,
 }
 
 impl Pack {
@@ -394,11 +428,38 @@ impl Pack {
         .filter_map(|(name, bytes)| Some((name, bytes?)))
     }
 
+    pub(in crate::delivery) fn check_segment<'a>(
+        &self,
+        products: impl ExactSizeIterator<Item = &'a AssetProductRef>,
+        index: Option<&[u8]>,
+    ) -> Result<(), NpakError> {
+        if products.len().saturating_add(usize::from(index.is_some()))
+            > self.limits.max_entries.min(MAX_NPAK_ENTRIES)
+        {
+            return Err(NpakError::InvalidHeader(
+                "cooked pack entry budget exceeded",
+            ));
+        }
+        let mut remaining = self.limits.max_pack_bytes;
+        for bytes in products
+            .map(|key| self.products[key].bytes.len())
+            .chain(index.map(<[u8]>::len))
+        {
+            remaining = remaining
+                .checked_sub(bytes)
+                .ok_or(NpakError::InvalidHeader(
+                    "cooked pack payload byte budget exceeded",
+                ))?;
+        }
+        Ok(())
+    }
+
     pub(in crate::delivery) fn write(
         &self,
         output: &mut (impl Seek + Write),
         entry_scene: Option<AssetProductRef>,
         boot: &[AssetProductRef],
+        kind: ArchiveKind,
     ) -> Result<(), NpakError> {
         use nara_scene::cooked::boot::{
             MAX_BOOT_PRODUCT_BYTES, boot_index_entry, encode_boot_index, uses_boot_index_id,
@@ -419,6 +480,12 @@ impl Pack {
             ));
         }
         let index = encode_boot_index(entry_scene, boot)?;
+        if matches!(kind, ArchiveKind::Standalone) {
+            self.check_segment(
+                self.products.keys(),
+                (entry_scene.is_some() || !boot.is_empty()).then_some(index.as_slice()),
+            )?;
+        }
         let mut entries = self
             .products
             .iter()
@@ -476,20 +543,13 @@ mod tests {
             ComponentSchemaCatalog::default(),
         )
         .unwrap();
+        cooker.limits = CookPackLimits {
+            max_total_bytes: 6,
+            max_pack_bytes: 3,
+            max_entries: 1,
+        };
         assert_eq!(
-            cooker
-                .build_pack_with_budget(
-                    &[],
-                    &ids,
-                    None,
-                    &mut || false,
-                    PackBudget {
-                        bytes: 6,
-                        entries: 2
-                    }
-                )
-                .unwrap()
-                .len(),
+            cooker.build_pack(&[], &ids, &mut || false).unwrap().len(),
             2
         );
         let mut diagnostics = Vec::new();

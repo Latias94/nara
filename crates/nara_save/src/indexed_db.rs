@@ -37,6 +37,7 @@ const PROBE_TIMEOUT_MS: i32 = 5_000;
 /// embedded game transient or partitioned storage, so the default capability is `Unknown`.
 #[derive(Debug, Clone)]
 pub struct IndexedDbSaveBackend {
+    limits: crate::SaveLimits,
     database: String,
     role: SaveSlotKey,
     persistence: SavePersistence,
@@ -50,6 +51,7 @@ impl IndexedDbSaveBackend {
 
     pub(super) fn for_namespace(namespace: &str, role: &str) -> Result<Self, SaveError> {
         Ok(Self {
+            limits: crate::SaveLimits::default(),
             database: format!("nara.save.{namespace}"),
             role: SaveSlotKey::new(role)?,
             persistence: SavePersistence::Unknown,
@@ -192,6 +194,7 @@ impl IndexedDbSaveBackend {
         let completion = Rc::new(Completion::default());
         let outcome = Rc::new(RefCell::new(None));
         let version_changed = Rc::new(Cell::new(false));
+        let limits = self.limits;
         let slot_location = SaveLocation::Slot(format!("{}/{slot_name}", self.database));
 
         let handlers = [
@@ -204,7 +207,7 @@ impl IndexedDbSaveBackend {
                     let Some(visit) = visit.take() else {
                         return;
                     };
-                    let result = read_record(&incarnation, &slot, &slot_location).and_then(
+                    let result = read_record(&incarnation, &slot, &slot_location, limits).and_then(
                         |(incarnation, record)| visit(&store, record, incarnation, durability),
                     );
                     let failed = result.is_err();
@@ -290,7 +293,7 @@ impl IndexedDbSaveBackend {
                 return Err(reason.clone());
             }
             let operation = request.operation_id;
-            let prepared = request.prepare()?;
+            let prepared = request.prepare_for(self.limits)?;
             let slot_name = self.slot_name(prepared.key());
             let slot = JsValue::from_str(&slot_name);
             let location = prepared.key().location();
@@ -372,6 +375,9 @@ impl Drop for ProbeDeadline {
 }
 
 impl SaveBackend for IndexedDbSaveBackend {
+    fn set_limits(&mut self, limits: crate::SaveLimits) {
+        self.limits = limits.bounded();
+    }
     fn backend_name(&self) -> &'static str {
         "indexeddb"
     }
@@ -391,12 +397,15 @@ impl SaveBackend for IndexedDbSaveBackend {
         Box::pin(async move {
             let location = key.location();
             let capabilities = self.capabilities();
+            let limits = self.limits;
             self.transact(
                 &self.slot_name(key),
                 Transaction::Read,
                 move |_, record, incarnation, _| {
                     Ok(Some(match record {
-                        Some(record) => record.into_loaded(capabilities, location),
+                        Some(record) => record
+                            .into_loaded(capabilities, location)
+                            .with_limits(limits),
                         None => LoadedSaveSlot::empty(incarnation, capabilities, location),
                     }))
                 },
@@ -434,6 +443,7 @@ fn read_record(
     incarnation: &IdbRequest,
     slot: &IdbRequest,
     location: &SaveLocation,
+    limits: crate::SaveLimits,
 ) -> Result<(u64, Option<SaveSlotRecord>), SaveError> {
     let incarnation = incarnation
         .result()
@@ -454,9 +464,9 @@ fn read_record(
     let bytes = value
         .dyn_into::<Uint8Array>()
         .ok()
-        .filter(|bytes| bytes.length() as usize <= SaveSlotRecord::MAX_ENCODED_BYTES)
+        .filter(|bytes| bytes.length() as usize <= SaveSlotRecord::max_encoded_bytes(limits))
         .ok_or_else(|| corrupt(location, "invalid or oversized IndexedDB slot record"))?;
-    let record = SaveSlotRecord::decode(&bytes.to_vec(), location.clone())?;
+    let record = SaveSlotRecord::decode_with_limits(&bytes.to_vec(), location.clone(), limits)?;
     if record.revision().incarnation != incarnation {
         return Err(corrupt(
             location,

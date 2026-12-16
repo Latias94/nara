@@ -8,10 +8,67 @@ const FORMAT_VERSION: u16 = 1;
 const VERSION_PREFIX_BYTES: usize = 6;
 const PREFIX_BYTES: usize = 32;
 pub(super) const HEADER_BYTES: usize = 64;
-const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_COLLECTION_ELEMENTS: usize = 2_097_152;
+pub const HARD_MAX_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
+pub const HARD_MAX_COLLECTION_ELEMENTS: usize = 1 << 24;
 
-/// Maximum encoded size of a single NSAV copy, including its header.
-pub const MAX_SAVE_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES;
+/// Maximum encoded size of one NSAV copy under the default policy.
+pub const MAX_SAVE_BYTES: usize = HEADER_BYTES + DEFAULT_MAX_PAYLOAD_BYTES;
+
+/// Limits apply independently to each NSAV copy. All entry points cap public
+/// field values at the hard ceilings, including values built via struct literals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveLimits {
+    pub max_payload_bytes: usize,
+    pub max_collection_elements: usize,
+}
+
+impl SaveLimits {
+    pub(crate) const DEFAULT: Self = Self {
+        max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+        max_collection_elements: DEFAULT_MAX_COLLECTION_ELEMENTS,
+    };
+
+    /// Validates both requested limits. Zero permits only empty payloads or collections.
+    pub fn new(
+        max_payload_bytes: usize,
+        max_collection_elements: usize,
+    ) -> Result<Self, SaveError> {
+        let limits = Self {
+            max_payload_bytes,
+            max_collection_elements,
+        };
+        if limits != limits.bounded() {
+            return Err(SaveError::InvalidLimits);
+        }
+        Ok(limits)
+    }
+
+    pub(crate) fn bounded(self) -> Self {
+        Self {
+            max_payload_bytes: self.max_payload_bytes.min(HARD_MAX_PAYLOAD_BYTES),
+            max_collection_elements: self
+                .max_collection_elements
+                .min(HARD_MAX_COLLECTION_ELEMENTS),
+        }
+    }
+
+    #[must_use]
+    pub fn max_save_bytes(self) -> usize {
+        HEADER_BYTES + self.bounded().max_payload_bytes
+    }
+
+    pub(crate) fn postcard(self) -> nara_reflect::PostcardLimits {
+        nara_reflect::PostcardLimits::new(self.bounded().max_collection_elements)
+    }
+}
+
+impl Default for SaveLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SaveSchema {
@@ -42,8 +99,9 @@ pub(super) struct SaveFile<'a> {
 }
 
 impl<'a> SaveFile<'a> {
-    pub(super) fn parse(
+    pub(super) fn parse_with_limits(
         bytes: &'a [u8],
+        limits: SaveLimits,
         location: impl FnOnce() -> SaveLocation,
     ) -> Result<Self, SaveError> {
         let corrupt = |reason| SaveError::Corrupt {
@@ -62,7 +120,7 @@ impl<'a> SaveFile<'a> {
                 _ => corrupt("truncated NSAV prefix"),
             });
         }
-        if !valid_size(bytes.len()) {
+        if !valid_size(bytes.len(), limits) {
             return Err(corrupt("file size is outside the NSAV limits"));
         }
         let (Ok(version), Ok(flags), Ok(len), Ok(hash), Ok(checksum)) = (
@@ -97,9 +155,10 @@ impl<'a> SaveFile<'a> {
         &self.bytes[HEADER_BYTES..]
     }
 
-    pub(super) fn decode<T: Schema>(
+    pub(super) fn decode_with_limits<T: Schema>(
         &self,
         expected: SaveSchema,
+        limits: SaveLimits,
         location: impl FnOnce() -> SaveLocation,
     ) -> Result<T, SaveError> {
         if self.schema.version != expected.version {
@@ -111,19 +170,25 @@ impl<'a> SaveFile<'a> {
         if self.schema.hash != expected.hash {
             return Err(SaveError::SchemaHashMismatch);
         }
-        T::decode_postcard(self.payload()).map_err(|source| SaveError::Decode {
-            path: location(),
-            source,
+        T::decode_postcard_with_limits(self.payload(), limits.postcard()).map_err(|source| {
+            SaveError::Decode {
+                path: location(),
+                source,
+            }
         })
     }
 }
 
-pub(super) const fn valid_size(size: usize) -> bool {
-    size >= HEADER_BYTES && size <= MAX_SAVE_BYTES
+pub(super) fn valid_size(size: usize, limits: SaveLimits) -> bool {
+    size >= HEADER_BYTES && size <= limits.max_save_bytes()
 }
 
-pub(super) fn encode(schema: SaveSchema, payload: &[u8]) -> Result<Vec<u8>, SaveError> {
-    if payload.len() > MAX_PAYLOAD_BYTES {
+pub(super) fn encode(
+    schema: SaveSchema,
+    payload: &[u8],
+    limits: SaveLimits,
+) -> Result<Vec<u8>, SaveError> {
+    if payload.len() > limits.bounded().max_payload_bytes {
         return Err(SaveError::PayloadTooLarge(payload.len()));
     }
     let mut bytes = Vec::with_capacity(HEADER_BYTES + payload.len());

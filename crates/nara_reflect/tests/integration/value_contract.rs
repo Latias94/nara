@@ -804,6 +804,20 @@ fn postcard_value_visitors_resolve_self_in_struct_and_enum_field_types() {
 
 #[cfg(feature = "postcard")]
 #[test]
+fn transparent_postcard_limits_are_local_to_one_call() {
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(id = "nara.test.TransparentList", version = 1, transparent)]
+    struct Items(Vec<u32>);
+    let items = Items(vec![1, 2]);
+    let strict = nara_reflect::PostcardLimits::new(1);
+    assert!(items.encode_postcard_with_limits(strict).is_err());
+    let bytes = items.encode_postcard().unwrap();
+    assert!(Items::decode_postcard_with_limits(&bytes, strict).is_err());
+    assert_eq!(Items::decode_postcard(&bytes).unwrap(), items);
+}
+
+#[cfg(feature = "postcard")]
+#[test]
 fn zero_byte_collection_elements_consume_a_shared_budget() {
     use std::sync::atomic::{AtomicU32, Ordering};
     static DECODED: AtomicU32 = AtomicU32::new(0);
@@ -843,6 +857,14 @@ fn zero_byte_collection_elements_consume_a_shared_budget() {
             .contains("collection element budget exceeded")
     );
     assert_eq!(DECODED.load(Ordering::Relaxed), 40_000);
+    let limits = nara_reflect::PostcardLimits::new(80_000);
+    let decoded = EmptyCollection::decode_postcard_with_limits(&combined, limits).unwrap();
+    assert_eq!(
+        decoded.encode_postcard_with_limits(limits).unwrap(),
+        combined
+    );
+    assert!(decoded.encode_postcard().is_err());
+    assert!(EmptyCollection::decode_postcard(&combined).is_err());
 }
 
 #[cfg(feature = "postcard")]

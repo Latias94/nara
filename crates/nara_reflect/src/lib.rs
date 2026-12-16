@@ -70,7 +70,10 @@ mod value_ref;
 pub use asset_reference::{decode_asset_reference_value, encode_asset_reference_value};
 pub use authoring::{Schema, SchemaValue};
 #[cfg(feature = "postcard")]
-pub use binary::{PostcardElementBudget, PostcardField, PostcardReference};
+pub use binary::{
+    DEFAULT_MAX_POSTCARD_ELEMENTS, PostcardElementBudget, PostcardField, PostcardLimits,
+    PostcardReference,
+};
 pub use codec::ComponentCodecError;
 #[cfg(feature = "serde")]
 pub use format::{ComponentCatalogFileError, ComponentCatalogFileLimits};
@@ -150,6 +153,72 @@ pub mod __macro_support {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __schema_postcard_methods {
+    // Bind the budgets in the derive's field codec locally. Validation and nested
+    // calls to other schemas must never inherit the caller's collection limit.
+    (
+        fn encode_postcard(&$this:ident) -> $encoded:ty { $($write:tt)* }
+        fn decode_postcard(mut $bytes:ident: &[u8]) -> $decoded:ty {
+            let mut $budget:ident = $default:expr;
+            $($read:tt)*
+        }
+        $($rest:item)*
+    ) => {
+        $crate::__schema_postcard_methods!(@defaults);
+        fn encode_postcard_with_limits(&$this, limits: $crate::PostcardLimits) -> $encoded {
+            $crate::__schema_postcard_methods!(@write limits [] $($write)*)
+        }
+        fn decode_postcard_with_limits(mut $bytes: &[u8], limits: $crate::PostcardLimits) -> $decoded {
+            let mut $budget = $crate::PostcardElementBudget::with_limit(limits.max_elements);
+            $($read)*
+        }
+        $($rest)*
+    };
+    // Keep the derive's range, choice and component checks before the field writes.
+    (@write $limits:ident [$($checks:tt)*] $($field:block)* let mut $bytes:ident = $init:expr;
+        let mut $budget:ident = $default:expr; $($fields:tt)*) => {{
+        $($checks)*
+        $($field)*
+        let mut $bytes = $init;
+        let mut $budget = $crate::PostcardElementBudget::with_limit($limits.max_elements);
+        $($fields)*
+    }};
+    (@write $limits:ident [$($checks:tt)*] $check:tt $($tail:tt)*) => {
+        $crate::__schema_postcard_methods!(@write $limits [$($checks)* $check] $($tail)*)
+    };
+    // Transparent and value schemas have one root field.
+    (
+        fn encode_postcard(&$this:ident) -> $encoded:ty {
+            <$codec:ty as $schema:path>::encode_value_postcard($receiver:expr)
+        }
+        fn decode_postcard($bytes:ident: &[u8]) -> $decoded:ty {
+            let $value:ident = <$ty:ty as $trait:path>::decode_value_postcard($input:ident)?;
+            $($wrap:tt)*
+        }
+        $($rest:item)*
+    ) => {
+        $crate::__schema_postcard_methods!(@defaults);
+        fn encode_postcard_with_limits(&$this, limits: $crate::PostcardLimits) -> $encoded {
+            let mut bytes = ::std::vec::Vec::new();
+            let mut budget = $crate::PostcardElementBudget::with_limit(limits.max_elements);
+            $crate::__macro_support::write_postcard_field_with_budget(&mut bytes, $receiver, "<root>", &mut budget)?;
+            ::core::result::Result::Ok(bytes)
+        }
+        fn decode_postcard_with_limits(mut $bytes: &[u8], limits: $crate::PostcardLimits) -> $decoded {
+            let mut budget = $crate::PostcardElementBudget::with_limit(limits.max_elements);
+            let $value: $ty = $crate::__macro_support::read_postcard_field_with_budget(&mut $bytes, "<root>", &mut budget)?;
+            $crate::__macro_support::finish_postcard($bytes)?;
+            $($wrap)*
+        }
+        $($rest)*
+    };
+    (@defaults) => {
+        fn encode_postcard(&self) -> ::core::result::Result<::std::vec::Vec<u8>, $crate::ComponentCodecError> {
+            <Self as $crate::Schema>::encode_postcard_with_limits(self, $crate::PostcardLimits::default())
+        }
+        fn decode_postcard(bytes: &[u8]) -> ::core::result::Result<Self, $crate::ComponentCodecError> {
+            <Self as $crate::Schema>::decode_postcard_with_limits(bytes, $crate::PostcardLimits::default())
+        }
+    };
     ($($items:item)*) => { $($items)* };
 }
 
@@ -161,6 +230,8 @@ macro_rules! __schema_postcard_methods {
 }
 
 pub mod prelude {
+    #[cfg(feature = "postcard")]
+    pub use crate::PostcardLimits;
     pub use crate::{
         ComponentCapability, ComponentFieldEditorHint, ComponentFieldSchema, ComponentSchema,
         ComponentSchemaCatalog, ComponentValue, ComponentValueRef, ComponentValueShape, FieldPath,

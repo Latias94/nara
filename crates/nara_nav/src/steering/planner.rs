@@ -480,15 +480,15 @@ mod tests {
                 &mut budget.request(Entity::PLACEHOLDER),
             );
         };
-        budget.begin_tick(1);
+        budget.begin_tick(1, Default::default());
         plan(&mut agent, &nav, &mut budget);
         assert_eq!(agent.path_status(), NavPathStatus::WaitingForSurface);
         insert_flat_tile(&mut nav, NavTileCoord::new(0, 0));
-        budget.begin_tick(2);
+        budget.begin_tick(2, Default::default());
         while budget.request(Entity::PLACEHOLDER).take() {}
         plan(&mut agent, &nav, &mut budget);
         assert_eq!(agent.path_status(), NavPathStatus::Pending);
-        budget.begin_tick(3);
+        budget.begin_tick(3, Default::default());
         plan(&mut agent, &nav, &mut budget);
         assert_eq!(agent.path_status(), NavPathStatus::Following);
     }
@@ -531,7 +531,7 @@ mod tests {
                     &mut budget.request(Entity::PLACEHOLDER),
                 )
             };
-        budget.begin_tick(1);
+        budget.begin_tick(1, Default::default());
         let start = bridge(1.).start;
         assert_eq!(
             prepare(&mut agent, &nav, start, &mut budget)
@@ -546,7 +546,7 @@ mod tests {
         assert!(nav.remove_off_mesh_link(direct));
         let anchor = start.as_dvec3() + delta.as_dvec3();
         assert!(!nav.can_project_start(anchor.as_vec3().as_dvec3(), 0.01, nav.filter()));
-        budget.begin_tick(2);
+        budget.begin_tick(2, Default::default());
         let retreat = prepare(&mut agent, &nav, mid + delta, &mut budget).unwrap();
         assert_eq!(agent.path_status(), NavPathStatus::Following);
         assert_eq!(retreat.target, anchor);
@@ -609,14 +609,14 @@ mod tests {
                 }
             };
             agent.max_snap_distance = 0.0;
-            budget.begin_tick(1);
+            budget.begin_tick(1, Default::default());
             plan(&mut agent, &mut budget);
             assert!(agent.has_path());
             #[cfg(feature = "rollback")]
             let saved = agent.clone();
 
             agent.max_snap_distance = -0.0;
-            budget.begin_tick(2);
+            budget.begin_tick(2, Default::default());
             let before = budget.attempts;
             plan(&mut agent, &mut budget);
             assert_eq!(budget.attempts, before);
@@ -645,7 +645,7 @@ mod tests {
         let mut agent = NavAgent3d::autonomous(goal);
         let filter = NavQueryFilter::default();
         let mut budget = RepathBudget::default();
-        budget.begin_tick(1);
+        budget.begin_tick(1, Default::default());
         let before = budget.attempts;
         agent.update_tiled_plan(
             &nav,
@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(budget.attempts, before + 1);
 
         for tick in 2..=5 {
-            budget.begin_tick(tick);
+            budget.begin_tick(tick, Default::default());
             insert_flat_tile(&mut nav, NavTileCoord::new(200, tick as i32));
             agent.update_tiled_plan(
                 &nav,

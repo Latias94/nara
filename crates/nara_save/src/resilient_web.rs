@@ -18,6 +18,7 @@ pub enum WebSaveBackendKind {
 
 /// A selection owns exactly one store. Later I/O errors leave the selection intact.
 #[derive(Debug)]
+#[cfg_attr(target_arch = "wasm32", derive(Clone))]
 enum LockedBackend<B> {
     IndexedDb(B),
     MemoryFallback {

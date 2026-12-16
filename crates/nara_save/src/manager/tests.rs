@@ -94,7 +94,12 @@ async fn recover_newer_revision_and_skip_redundant_write() {
     let config = config();
     let backend = MemorySaveBackend::default();
     let external = SaveStore::with_backend(backend.clone());
-    let malformed = wire::encode(wire::SaveSchema::of::<Progress>().unwrap(), &[]).unwrap();
+    let malformed = wire::encode(
+        wire::SaveSchema::of::<Progress>().unwrap(),
+        &[],
+        Default::default(),
+    )
+    .unwrap();
     let bad = external
         .import_async(&config.slot, None, SaveOperationId(1), malformed)
         .await
@@ -155,6 +160,25 @@ mod native {
         level: u16,
         discoveries: u16,
         intro_complete: bool,
+    }
+
+    #[test]
+    fn managed_session_applies_slot_limits_before_publication() {
+        let config = config().with_limits(crate::SaveLimits::new(1, 10).unwrap());
+        let backend = MemorySaveBackend::default();
+        let mut session = Session::new(&config, SaveStore::with_backend(backend.clone()));
+        block_on(session.advance(|_| unreachable!(), false)).unwrap();
+        session.queue(Progress::new(1, 1), false);
+        assert!(matches!(
+            block_on(session.advance(|_| Ok(SaveOperationId(1)), false)),
+            Err(SaveError::PayloadTooLarge(2))
+        ));
+        assert!(
+            block_on(SaveStore::with_backend(backend).load_async::<Progress>(&config.slot))
+                .unwrap()
+                .value
+                .is_none()
+        );
     }
 
     #[test]
