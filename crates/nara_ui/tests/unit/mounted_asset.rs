@@ -190,6 +190,10 @@ fn one_bundle_revision_remains_pending_until_all_image_strips_are_ready() {
             .unwrap();
         renderer.check_errors().unwrap();
     };
+    world.insert_resource(nara_render_core::gpu::RenderMemoryBudget {
+        staging_bytes_per_frame: Some(4 * 1024 * 1024),
+        ..Default::default()
+    });
     render(&world, 1);
     let pixels = ImageAsset::new(
         ImageExtent::new(4096, 3072),

@@ -2,12 +2,13 @@
 use nara::ui::UiId;
 use nara::{
     app::RuntimeTimeSettings,
-    audio::AudioBusId,
+    audio::{AudioBusId, reconcile_audio_voices},
     ecs::{
         Local, Mut,
         bevy_ecs::{
             error::Result as SystemResult,
             message::{MessageCursor, Messages},
+            system::RunSystemOnce,
         },
     },
     input::{InputSeatId, InputWindowId},
@@ -115,6 +116,7 @@ impl MenuFlow {
         if screen == Screen::Title && matches!(self.screen, Screen::Paused | Screen::Result { .. })
         {
             let instance = world.resource::<ArenaInstance>().0;
+            let mut stopped = false;
             for (member, mut playback) in world
                 .query::<(&SceneMember, &mut AudioPlayback)>()
                 .iter_mut(world)
@@ -123,7 +125,11 @@ impl MenuFlow {
                     // Drop the voice now, since the fixed step is suspended on the title screen.
                     *playback = AudioPlayback::default();
                     playback.stop();
+                    stopped = true;
                 }
+            }
+            if stopped && world.contains_resource::<AudioMixer>() {
+                let _ = world.run_system_once(reconcile_audio_voices);
             }
         }
         let pause_audio = screen.pauses_flight_audio();

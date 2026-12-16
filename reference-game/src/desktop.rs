@@ -487,7 +487,7 @@ fn gallery_ready(world: &World, sector: Sector) -> bool {
 fn install_gallery_sector(app: &mut App, sector: Sector) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "source")]
     {
-        return install_source(app, None, sector);
+        install_source(app, None, sector)
     }
     #[cfg(not(feature = "source"))]
     {
