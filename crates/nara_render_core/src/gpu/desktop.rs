@@ -558,7 +558,17 @@ impl DesktopPresentationDriver {
                     };
                     let mode = acquired.present_mode();
                     match acquired.present(&context, index) {
-                        Ok(Some(stamp)) => presented.push((id, extent, mode, stamp)),
+                        Ok(Some(stamp)) => {
+                            #[cfg(not(target_family = "wasm"))]
+                            if let Some(stats) = &mut self.stats
+                                && world
+                                    .get_resource::<PrimaryWindowId>()
+                                    .is_some_and(|primary| primary.0 == id)
+                            {
+                                stats.pacing.present(id, mode, Instant::now());
+                            }
+                            presented.push((id, extent, mode, stamp));
+                        }
                         outcome => {
                             renderer.passes_mut().discard_window_submission(id, stamp);
                             match outcome {
@@ -765,6 +775,7 @@ impl DesktopPresentationDriver {
             self.stats = Some(PresentationStats {
                 start: Instant::now(),
                 presents: 0,
+                pacing: PresentPacing::default(),
             });
         }
         let mut renderer = Renderer::new(context);
@@ -1190,7 +1201,45 @@ mod tests;
 struct PresentationStats {
     start: Instant,
     presents: usize,
+    pacing: PresentPacing,
 }
+
+// Wall time between successful primary-window Present calls. This includes
+// swapchain backpressure and CPU work, without claiming display scanout times.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct PresentPacing {
+    last: Option<(WindowId, wgpu::PresentMode, Instant)>,
+    intervals: Vec<Duration>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl PresentPacing {
+    fn present(&mut self, window: WindowId, mode: wgpu::PresentMode, now: Instant) {
+        if let Some((id, previous_mode, previous)) = self.last.replace((window, mode, now)) {
+            if (id, previous_mode) == (window, mode) {
+                self.intervals.push(now.duration_since(previous));
+            } else {
+                self.intervals.clear();
+            }
+        }
+    }
+
+    fn report(&mut self) -> String {
+        let summary = super::OffscreenDurationSummary::from_samples(&self.intervals);
+        self.intervals.clear();
+        let (Some(samples), Some((_, mode, _))) = (summary, self.last) else {
+            return "windowed_present_p50_ms=n/a windowed_present_p95_ms=n/a".into();
+        };
+        format!(
+            "windowed_present_p50_ms={:.3} windowed_present_p95_ms={:.3} (primary swapchain {mode:?}, n={})",
+            samples.median.as_secs_f64() * 1000.0,
+            samples.p95.as_secs_f64() * 1000.0,
+            samples.samples,
+        )
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 impl PresentationStats {
     fn record(&mut self, renderer: &Renderer, presents: usize) {
@@ -1202,8 +1251,11 @@ impl PresentationStats {
         let rate = self.presents as f64 / elapsed.as_secs_f64();
         self.start = Instant::now();
         self.presents = 0;
+        let pacing = self.pacing.report();
         let Some(timing) = renderer.latest_gpu_pass_timings() else {
-            eprintln!("[nara] {rate:.1} presents/s | GPU timing unavailable");
+            eprintln!(
+                "[nara] {rate:.1} presents/s (all windows) | {pacing} | GPU timing unavailable"
+            );
             return;
         };
         let mut passes: Vec<_> = timing
@@ -1219,7 +1271,7 @@ impl PresentationStats {
             .collect::<Vec<_>>()
             .join(", ");
         eprintln!(
-            "[nara] {rate:.1} presents/s | GPU {:.2} ms | {top}",
+            "[nara] {rate:.1} presents/s (all windows) | {pacing} | latest GPU timestamp {:.2} ms | {top}",
             timing.frame.duration.as_secs_f64() * 1000.
         );
     }

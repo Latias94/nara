@@ -16,6 +16,9 @@ use crate::{StandardMaterial, material::MaterialParameters};
 
 use super::*;
 
+#[path = "caster_summary.rs"]
+mod caster_summary;
+
 impl InstanceTable {
     fn authored_slot(&self, entity: Entity) -> Option<usize> {
         self.slots

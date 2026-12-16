@@ -39,6 +39,7 @@ type Query = (
 pub(super) struct MultiExtractor {
     query: CachedQuery<Query>,
     hosts: HashMap<Entity, CachedHost>,
+    pub(super) work: SpatialWork,
 }
 
 struct CachedHost {
@@ -48,8 +49,7 @@ struct CachedHost {
     // it in place. A shifted prefix or a rejected transform forces a full rebuild.
     start: Option<usize>,
     count: usize,
-    caster_buckets: Vec<Aabb3d>,
-    proxy_padding: f32,
+    spatial: CasterSummary,
     seen: bool,
 }
 
@@ -89,7 +89,7 @@ impl InstanceTable {
     }
 
     pub(in crate::gpu) fn proxy_padding(&self, entity: Entity) -> f32 {
-        self.multi.hosts[&entity].proxy_padding
+        self.multi.hosts[&entity].spatial.proxy_padding
     }
 
     pub(in crate::gpu) fn shadow_proxy(&self, entity: Entity) -> Option<&MeshKey> {
@@ -109,7 +109,7 @@ impl InstanceTable {
         self.multi
             .hosts
             .get(&entity)
-            .map(|cached| cached.caster_buckets.as_slice())
+            .map(|cached| cached.spatial.caster_buckets.as_slice())
     }
 }
 
@@ -119,6 +119,7 @@ impl MultiExtractor {
         world: &World,
         table: &mut InstanceTable,
     ) -> Result<(), &'static str> {
+        self.work = SpatialWork::default();
         for host in self.hosts.values_mut() {
             host.seen = false;
         }
@@ -224,22 +225,17 @@ impl MultiExtractor {
                 origin,
             };
             let start = table.live;
-            let dirty_spans = self
-                .hosts
-                .get(&entity.id())
-                .filter(|cached| {
-                    deformation.is_none()
-                        && cached.start == Some(start)
-                        && cached.fingerprint == fingerprint
-                })
-                .map_or_else(
-                    || std::iter::once(0..records.len()).collect(),
-                    |cached| multi.instances.dirty_spans_since(cached.revision),
-                );
-            let any_dirty = dirty_spans
-                .iter()
-                .any(|span| span.start < records.len() && span.start < span.end);
-            table.caster_changed |= !fingerprint.host.no_shadow_caster && any_dirty;
+            let mut compatible = self.hosts.remove(&entity.id()).filter(|cached| {
+                deformation.is_none()
+                    && cached.start == Some(start)
+                    && cached.count == records.len()
+                    && cached.fingerprint == fingerprint
+            });
+            let dirty_spans = compatible.as_ref().map_or_else(
+                || std::iter::once(0..records.len()).collect(),
+                |cached| multi.instances.dirty_spans_since(cached.revision),
+            );
+            let mut dirty_chunks = Vec::new();
             let host = Mat4::from(world_from_host).as_dmat4();
             let host_origin = host.w_axis.truncate();
             let mut cursor = 0usize;
@@ -264,6 +260,11 @@ impl MultiExtractor {
                         matrix3: world_from_host.matrix3 * record.transform.matrix3,
                         translation: high.into(),
                     };
+                    let order = table.live;
+                    let prior = compatible.as_ref().map(|_| {
+                        table.caster_changed |= coverage_changed(table, order, record);
+                        caster_geometry(table, order)
+                    });
                     table.extract_draw(
                         world,
                         DrawSource {
@@ -309,6 +310,16 @@ impl MultiExtractor {
                             }),
                         },
                     )?;
+                    if table.live != order + 1 {
+                        // A rejected transform shifts the whole suffix, even across clean spans.
+                        compatible = None;
+                    } else if prior.is_some_and(|old| old != caster_geometry(table, order)) {
+                        // Sorted, disjoint dirty spans can only repeat the last chunk.
+                        let chunk = ordinal / CASTER_CHUNK_SIZE;
+                        if dirty_chunks.last() != Some(&chunk) {
+                            dirty_chunks.push(chunk);
+                        }
+                    }
                     ordinal += 1;
                 }
                 cursor = ordinal;
@@ -319,37 +330,30 @@ impl MultiExtractor {
             if cursor < records.len() && table.live == start + cursor {
                 table.live = start + records.len();
             }
-            let (caster_buckets, proxy_padding) = self
-                .hosts
-                .remove(&entity.id())
-                .filter(|cached| {
-                    !any_dirty
-                        && deformation.is_none()
-                        && cached.start == Some(start)
-                        && cached.fingerprint == fingerprint
-                })
-                .map(|cached| (cached.caster_buckets, cached.proxy_padding))
-                .unwrap_or_else(|| {
-                    let range = start..table.live;
-                    let margin = fingerprint.proxy.as_ref().map_or(0.0, |proxy| {
-                        proxy_expansion(
-                            table,
-                            &table.order[range.clone()],
-                            proxy.0.bounds(),
-                            padding,
-                        )
-                    });
-                    (build_caster_buckets(table, range), margin)
-                });
+            let stable = table.live == start + records.len();
+            let cached = compatible.filter(|_| stable);
+            // Material and per-instance coverage changes are handled separately.
+            // An incompatible fingerprint may also have replaced a proxy or LOD.
+            let changed = cached.is_none() || !dirty_chunks.is_empty();
+            table.caster_changed |= changed && !fingerprint.host.no_shadow_caster;
+            let mut spatial = cached.map(|host| host.spatial).unwrap_or_default();
+            if changed {
+                spatial.update(
+                    table,
+                    &table.order[start..table.live],
+                    &fingerprint,
+                    &dirty_chunks,
+                    &mut self.work,
+                );
+            }
             self.hosts.insert(
                 entity.id(),
                 CachedHost {
                     fingerprint,
                     revision: multi.instances.revision(),
-                    start: (table.live == start + records.len()).then_some(start),
+                    start: stable.then_some(start),
                     count: table.live - start,
-                    caster_buckets,
-                    proxy_padding,
+                    spatial,
                     seen: true,
                 },
             );
@@ -359,71 +363,273 @@ impl MultiExtractor {
     }
 }
 
-// One conservative world-space expansion fits in the shadow group's spare word.
-// Compute it only on host edits. Main-view LOD and near shadows retain their bounds.
-fn proxy_expansion(table: &InstanceTable, slots: &[usize], proxy: Aabb3d, padding: f32) -> f32 {
-    let Some(local) = super::pad_vertex_bounds(proxy, padding) else {
-        return f32::INFINITY;
-    };
-    let mut expansion = 0.0f32;
-    for &slot in slots {
-        let draw = &table.draws[slot];
-        let Some(base) = draw.bounds else { continue };
-        let low = table.data[slot].translation_low();
-        let Some(world) = local
-            .transformed(draw.transform)
-            .and_then(|b| b.transformed(Affine3A::from_translation(low)))
-            .and_then(|b| super::pad_vertex_bounds(b, draw.route.padding))
-        else {
-            return f32::INFINITY;
-        };
-        expansion = expansion
-            .max((base.min() - world.min()).max_element())
-            .max((world.max() - base.max()).max_element());
+// A compatible host retains its material. Stock masks (including transmission)
+// read alpha, while custom hooks can also displace vertices or override coverage.
+fn coverage_changed(table: &InstanceTable, order: usize, record: &MultiMesh3dInstance) -> bool {
+    use crate::gpu::shadows;
+    let slot = table.order[order];
+    let draw = &table.draws[slot];
+    let material = table.materials.get(draw.material);
+    if !shadows::caster_geometry(draw) || material.alpha.blend().is_some() {
+        return false;
     }
-    if expansion > 0.0 {
-        expansion.next_up()
-    } else {
-        0.0
+    let data = &table.data[slot];
+    if material.custom.is_some() {
+        return data.custom != record.custom.to_array().map(f32::to_bits)
+            || data.instance_color != record.color.to_array();
     }
+    shadows::coverage_alpha(material.alpha, draw.route.stock_transmission)
+        == nara_pbr_shader::PsoAlphaMode::Mask
+        && data.instance_color[3] != record.color.w
+}
+
+// All per-slot inputs to the spatial summary. Mesh, proxy and margin are in the fingerprint.
+fn caster_geometry(table: &InstanceTable, order: usize) -> (Affine3A, Option<Aabb3d>, Vec3, f32) {
+    let slot = table.order[order];
+    let draw = &table.draws[slot];
+    (
+        draw.transform,
+        draw.bounds,
+        table.data[slot].translation_low(),
+        draw.route.padding,
+    )
 }
 
 fn union_bounds(a: Aabb3d, b: Aabb3d) -> Aabb3d {
-    Aabb3d::new(a.min().min(b.min()), a.max().max(b.max())).expect("finite AABB union")
+    a.union(b)
 }
 
-fn build_caster_buckets(table: &InstanceTable, order_range: std::ops::Range<usize>) -> Vec<Aabb3d> {
-    const GRID: usize = 8;
-    let count = order_range.len();
-    if count <= GRID * GRID {
-        return table.order[order_range]
+const CASTER_CHUNK_SIZE: usize = 256;
+const GRID: usize = 8;
+type Cells = [Option<Aabb3d>; GRID * GRID];
+
+#[derive(Default)]
+pub(super) struct SpatialWork {
+    #[cfg(test)]
+    pub(super) visited_bounds_count: usize,
+    #[cfg(test)]
+    pub(super) rebuilt_chunks: usize,
+}
+
+impl SpatialWork {
+    fn bounds<'a>(
+        &mut self,
+        table: &'a InstanceTable,
+        slots: &'a [usize],
+    ) -> impl Iterator<Item = (usize, Aabb3d)> + 'a {
+        #[cfg(test)]
+        {
+            self.visited_bounds_count += slots.len();
+        }
+        slots
             .iter()
-            .filter_map(|&slot| table.draws[slot].bounds)
-            .collect();
+            .filter_map(|&slot| Some((slot, table.draws[slot].bounds?)))
     }
-    let mut overall: Option<Aabb3d> = None;
-    for &slot in &table.order[order_range.clone()] {
-        if let Some(b) = table.draws[slot].bounds {
-            overall = Some(overall.map_or(b, |acc| union_bounds(acc, b)));
+}
+
+#[derive(Default)]
+struct CasterSummary {
+    caster_buckets: Vec<Aabb3d>,
+    proxy_padding: f32,
+    grid_domain: Option<GridDomain>,
+    chunks: Vec<CasterChunk>,
+}
+
+#[derive(Default)]
+struct CasterChunk {
+    overall: Option<Aabb3d>,
+    proxy_expansion: f32,
+    cells: Vec<(u8, Aabb3d)>,
+}
+
+#[derive(Clone, Copy)]
+struct GridDomain {
+    min: [f32; 2],
+    span: [f32; 2],
+}
+
+impl GridDomain {
+    fn new(bounds: Aabb3d) -> Self {
+        let size = bounds.size();
+        Self {
+            min: [bounds.min().x, bounds.min().z],
+            span: [size.x.max(1e-3), size.z.max(1e-3)],
         }
     }
-    let Some(overall) = overall else {
-        return Vec::new();
-    };
-    let span_x = (overall.max().x - overall.min().x).max(1e-3);
-    let span_z = (overall.max().z - overall.min().z).max(1e-3);
-    let mut cells: [Option<Aabb3d>; GRID * GRID] = [None; GRID * GRID];
-    for &slot in &table.order[order_range] {
-        let Some(b) = table.draws[slot].bounds else {
-            continue;
-        };
-        let c = b.center();
-        let gx = (((c.x - overall.min().x) / span_x) * GRID as f32).clamp(0.0, (GRID - 1) as f32)
-            as usize;
-        let gz = (((c.z - overall.min().z) / span_z) * GRID as f32).clamp(0.0, (GRID - 1) as f32)
-            as usize;
-        let cell = &mut cells[gz * GRID + gx];
-        *cell = Some(cell.map_or(b, |acc| union_bounds(acc, b)));
+
+    // Compare against the last actual grid, never the previous frame. Clamping changes
+    // cell membership only. The stored world bounds are never clipped to a cell edge.
+    fn fits(self, next: Self) -> bool {
+        (0..2).all(|axis| {
+            let span = self.span[axis];
+            let offset = next.min[axis] - self.min[axis];
+            (0.5 * span..=2.0 * span).contains(&next.span[axis])
+                && offset >= -0.5 * span
+                && offset + next.span[axis] <= 1.5 * span
+        })
     }
-    cells.into_iter().flatten().collect()
+
+    fn insert(self, cells: &mut Cells, bounds: Aabb3d) {
+        let center = bounds.center();
+        let cell = |value: f32, axis: usize| {
+            (((value - self.min[axis]) / self.span[axis]) * GRID as f32)
+                .clamp(0.0, (GRID - 1) as f32) as usize
+        };
+        include(
+            &mut cells[cell(center.z, 1) * GRID + cell(center.x, 0)],
+            bounds,
+        );
+    }
+}
+
+fn include(target: &mut Option<Aabb3d>, bounds: Aabb3d) {
+    *target = Some(target.map_or(bounds, |old| union_bounds(old, bounds)));
+}
+
+impl CasterChunk {
+    // Populate cells against the pinned domain during the same visit as the maxima.
+    // A cold build needs a separate cell pass once all chunks establish the domain.
+    fn rebuild(
+        &mut self,
+        table: &InstanceTable,
+        slots: &[usize],
+        proxy: Option<Aabb3d>,
+        domain: Option<GridDomain>,
+        work: &mut SpatialWork,
+    ) {
+        #[cfg(test)]
+        {
+            work.rebuilt_chunks += 1;
+        }
+        self.overall = None;
+        self.proxy_expansion = 0.0;
+        let mut cells = [None; GRID * GRID];
+        for (slot, b) in work.bounds(table, slots) {
+            include(&mut self.overall, b);
+            if let Some(local) = proxy {
+                self.proxy_expansion = self
+                    .proxy_expansion
+                    .max(proxy_expansion(table, slot, b, local));
+            }
+            if let Some(grid) = domain {
+                grid.insert(&mut cells, b);
+            }
+        }
+        if domain.is_some() {
+            self.store_cells(cells);
+        }
+    }
+
+    fn store_cells(&mut self, cells: Cells) {
+        self.cells.clear();
+        self.cells.extend(
+            cells
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some((i as u8, b?))),
+        );
+    }
+}
+
+// Keep chunk maxima unrounded so removing the former maximum can shrink the margin.
+fn proxy_expansion(table: &InstanceTable, slot: usize, base: Aabb3d, local: Aabb3d) -> f32 {
+    let draw = &table.draws[slot];
+    let low = table.data[slot].translation_low();
+    let Some(world) = local
+        .transformed(draw.transform)
+        .and_then(|b| b.transformed(Affine3A::from_translation(low)))
+        .and_then(|b| super::pad_vertex_bounds(b, draw.route.padding))
+    else {
+        return f32::INFINITY;
+    };
+    (base.min() - world.min())
+        .max_element()
+        .max((world.max() - base.max()).max_element())
+}
+
+impl CasterSummary {
+    fn update(
+        &mut self,
+        table: &InstanceTable,
+        slots: &[usize],
+        fingerprint: &Fingerprint,
+        dirty: &[usize],
+        work: &mut SpatialWork,
+    ) {
+        let proxy = fingerprint
+            .proxy
+            .as_ref()
+            .and_then(|key| super::pad_vertex_bounds(key.0.bounds(), fingerprint.padding));
+        let mut raw = if fingerprint.proxy.is_some() && proxy.is_none() {
+            f32::INFINITY
+        } else {
+            0.0
+        };
+        self.caster_buckets.clear();
+        if slots.len() <= GRID * GRID {
+            for (slot, b) in work.bounds(table, slots) {
+                self.caster_buckets.push(b);
+                if let Some(local) = proxy {
+                    raw = raw.max(proxy_expansion(table, slot, b, local));
+                }
+            }
+        } else {
+            raw = raw.max(self.update_chunks(table, slots, proxy, dirty, work));
+        }
+        self.proxy_padding = if raw > 0.0 { raw.next_up() } else { 0.0 };
+    }
+
+    fn update_chunks(
+        &mut self,
+        table: &InstanceTable,
+        slots: &[usize],
+        proxy: Option<Aabb3d>,
+        dirty: &[usize],
+        work: &mut SpatialWork,
+    ) -> f32 {
+        let full = self.chunks.is_empty();
+        self.chunks.resize_with(
+            slots.len().div_ceil(CASTER_CHUNK_SIZE),
+            CasterChunk::default,
+        );
+        let mut dirty = dirty.iter().copied().peekable();
+        let mut overall = None;
+        let mut raw = 0.0f32;
+        for (i, (chunk, slice)) in self
+            .chunks
+            .iter_mut()
+            .zip(slots.chunks(CASTER_CHUNK_SIZE))
+            .enumerate()
+        {
+            if full || dirty.next_if_eq(&i).is_some() {
+                chunk.rebuild(table, slice, proxy, self.grid_domain, work);
+            }
+            if let Some(bounds) = chunk.overall {
+                include(&mut overall, bounds);
+            }
+            raw = raw.max(chunk.proxy_expansion);
+        }
+        let Some(target) = overall.map(GridDomain::new) else {
+            self.grid_domain = None;
+            return raw;
+        };
+        if !self.grid_domain.is_some_and(|domain| domain.fits(target)) {
+            self.grid_domain = Some(target);
+            for (chunk, slice) in self.chunks.iter_mut().zip(slots.chunks(CASTER_CHUNK_SIZE)) {
+                let mut cells = [None; GRID * GRID];
+                for (_, b) in work.bounds(table, slice) {
+                    target.insert(&mut cells, b);
+                }
+                chunk.store_cells(cells);
+            }
+        }
+        let mut merged = [None; GRID * GRID];
+        for chunk in &self.chunks {
+            for &(index, bounds) in &chunk.cells {
+                include(&mut merged[index as usize], bounds);
+            }
+        }
+        self.caster_buckets.extend(merged.into_iter().flatten());
+        raw
+    }
 }

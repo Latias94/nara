@@ -11,6 +11,29 @@ use crate::{
 use super::*;
 
 #[test]
+fn present_pacing_reports_successive_primary_intervals_across_reporting_windows() {
+    let mut pacing = PresentPacing::default();
+    let mut now = Instant::now();
+    let mode = wgpu::PresentMode::Fifo;
+    pacing.present(WindowId::PRIMARY, mode, now);
+    assert!(pacing.report().contains("windowed_present_p50_ms=n/a"));
+    for ms in 1..=20 {
+        now += Duration::from_millis(ms);
+        pacing.present(WindowId::PRIMARY, mode, now);
+    }
+    let report = pacing.report();
+    assert!(report.contains("windowed_present_p50_ms=10.500 windowed_present_p95_ms=19.000"));
+    assert!(report.contains("Fifo, n=20"));
+    now += Duration::from_millis(7);
+    pacing.present(WindowId::PRIMARY, mode, now);
+    assert!(pacing.report().contains("windowed_present_p95_ms=7.000"));
+    pacing.present(WindowId::new(2), mode, now);
+    assert!(pacing.intervals.is_empty());
+    pacing.present(WindowId::new(2), wgpu::PresentMode::Immediate, now);
+    assert!(pacing.intervals.is_empty());
+}
+
+#[test]
 fn a1_fake_windows_skip_non_ready_surfaces_and_reject_stale_geometry() {
     use crate::{
         WorldPointer,

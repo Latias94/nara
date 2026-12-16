@@ -608,10 +608,13 @@ impl InstanceTable {
                 != local_bounds;
         let material_changed =
             previous.is_none_or(|draw| host.material != self.materials.get(draw.material).key);
+        // MultiMesh compares the final world bounds after extraction. A different
+        // local bound can round to the same world box.
         self.caster_changed |= previous.is_none_or(|old| {
             old.no_shadow_caster != no_shadow_caster
                 || (!no_shadow_caster
-                    && (geometry_changed
+                    && (transform_changed
+                        || mesh_changed
                         || material_changed
                         || old.layers != layers
                         || old.route != route
