@@ -27,6 +27,10 @@ mod physics;
 #[path = "net/ragdoll.rs"]
 mod ragdoll;
 
+#[cfg(all(feature = "net-rollback", feature = "audio"))]
+#[path = "net/audio.rs"]
+mod audio;
+
 const SESSION: NetSessionId = NetSessionId(1);
 const CLIENT: NetClientId = NetClientId(1);
 const KEY: NetEntityKey = NetEntityKey {
