@@ -338,6 +338,11 @@ name = "platformer_demo"
 required-features = ["scene-cooked", "physics-2d", "presentation-2d", "desktop-winit", "render-wgpu"]
 
 [[example]]
+name = "neon_swarm_2d"
+path = "examples/neon_swarm_2d/main.rs"
+required-features = ["render-2d", "physics-2d", "nav-2d", "desktop-winit", "debug-hud"]
+
+[[example]]
 name = "windowed_clear"
 required-features = ["desktop-winit", "render-wgpu"]
 
