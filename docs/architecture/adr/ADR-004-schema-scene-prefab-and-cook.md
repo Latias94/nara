@@ -19,7 +19,9 @@ lifecycle across desktop and browser targets.
   discriminants), `Set` (`SetPatch`), and `Bitmask` (`BitmaskPatch`). `postcard_schema_hash()`
   (`nara.postcard-schema.v1`) hashes wire layout, defaults, and validation constraints. Read aliases,
   presentation metadata, and edit permissions are excluded. Native and dynamic Postcard encoders
-  and typed decoders reserve collection elements against one 65,536-element budget per payload.
+  and typed decoders reserve collection elements against a default 65,536-element budget per
+  untrusted payload, with explicit `PostcardLimits` (`*_with_limits`) opt-in for trusted large
+  local saves.
   `ComponentSchema` and `ComponentFieldSchema` carry optional
   `attributes: BTreeMap<String, ComponentValue>` through `#[schema(attr(...))]`. Empty attributes
   are elided. Use `PackedU16`, `PackedU32`, `PackedI32`, `PackedF32`, and byte payloads for bulk
@@ -97,9 +99,11 @@ store the codec actually used.
 
 `nara_save` owns `NSAV` v1 independently of scene and asset codecs. The facade exposes its API as
 `nara::save`. `SaveStore` validates a 64-byte header with the schema version and hash, zero format
-flags, payload length, and BLAKE3 digest (Postcard payloads capped at 16 MiB). The game defines
-its save Schema and an optional `migrate` hook for older versions. It commits explicitly at
-gameplay checkpoints rather than browser exit events (`unload` / `pagehide`).
+flags, payload length, and BLAKE3 digest under `SaveLimits` (default 64 MiB payload excluding the
+64-byte header and 2,097,152 collection elements, configurable up to 512 MiB / 16,777,216 hard
+caps; tightening limits never silently overwrites a newer valid revision). The game defines its
+save Schema and an optional `migrate` hook for older versions. It commits explicitly at gameplay
+checkpoints rather than browser exit events (`unload` / `pagehide`).
 
 `SaveBackend` exposes explicit-commit async `load_slot` and `commit(key, expected_revision,
 operation_id, mutation)` returning typed receipts (`Conflict`, `Aborted`, quota, permission,
@@ -122,9 +126,9 @@ WebKit iframes).
 ## Considered Options
 
 - **Purpose-built Schema, cooked products, and async explicit-commit saves**. Accepted for typed
-  runtime loading, one authoring model, and reliable 16 MiB saves across desktop and browsers.
+  runtime loading, one authoring model, and reliable multi-megabyte saves across desktop and browsers.
 - **`bevy_reflect` in the runtime**. Rejected because Nara needs a narrower stable metadata and codec
   contract and can avoid a second reflection dependency.
-- **Synchronous `localStorage` or OPFS as the browser save API**. Rejected because 16 MiB hex
+- **Synchronous `localStorage` or OPFS as the browser save API**. Rejected because multi-megabyte hex
   overflows `localStorage` quotas, sync traits cannot honestly wrap IndexedDB, and OPFS introduces
   exclusive-lock and iframe compatibility hazards without solving transactional primary/backup CAS.

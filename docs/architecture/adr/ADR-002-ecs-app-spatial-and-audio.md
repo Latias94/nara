@@ -66,9 +66,11 @@ replaceable without changing game systems.
   Equal-priority areas, equal-distance hits, and floating-origin anchors order by authored UUID
   and fall back to ECS entity order for entities without an identity.
 - `nara_nav` loads `NavMesh2d` and `NavMesh3d` products under independent `2d` and `3d` features.
-  Each queries triangle portals and steers agents in its dimension. A fixed tick allows up to
-  32 path searches per dimension, served in entity order. `bake-2d` adds Spade and
-  `bake-3d` adds Recast for Cook and explicit baker users.
+  Each queries triangle portals and steers agents in its dimension. Fixed ticks latch the shared
+  `NavRepathConfig` resource (default 32 searches per tick per dimension, clamped `>= 1`, falling
+  back to 32 if absent, captured and restored deterministically in rollback checkpoints) and serve
+  agents in deterministic priority/entity order. `bake-2d` adds Spade and `bake-3d` adds Recast for
+  Cook and explicit baker users.
 - `nara_audio` owns ECS playback, streams, mixer buses, spatial audio, and meters. Kira remains
   behind that API and supplies a headless mock backend. Native output uses CPAL, with ALSA via
   `audio-device` on Linux. The full profiles keep `audio-device` portable without PipeWire headers,
