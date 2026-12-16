@@ -7,7 +7,7 @@ mod classification;
 pub mod convex_hull;
 #[cfg(any(feature = "cook", feature = "heightfield-import"))]
 pub mod cook;
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 pub mod cooked;
 mod database;
 pub mod dependency;
@@ -38,10 +38,14 @@ mod server;
 pub mod source;
 mod texture_ref;
 pub mod tilemap;
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 mod zstd_frame;
 /// Browser binding tools used by segmented game entry points.
-#[cfg(all(feature = "cooked", target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(
+    feature = "cooked-portable",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
 pub mod web {
     pub use js_sys::futures as wasm_bindgen_futures;
     pub use wasm_bindgen;
@@ -69,7 +73,7 @@ pub use heightfield::{
 pub use identity::AssetHandleId;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use importer::ImportDependencyIo;
-#[cfg(all(feature = "authoring", feature = "cooked", any(unix, windows)))]
+#[cfg(all(feature = "authoring", feature = "cooked-portable", any(unix, windows)))]
 pub use importer::register_raw_importer;
 #[cfg(feature = "authoring")]
 pub use importer::{
@@ -115,7 +119,7 @@ pub use source::{
     AssetResidency, GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
     RuntimeAssetSource,
 };
-#[cfg(all(feature = "runtime", feature = "cooked"))]
+#[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 pub use source::{
     RuntimeAssetRequest, SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation,
     SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport,
@@ -125,7 +129,7 @@ pub use texture_ref::{RenderImage2d, TextureRef};
 
 /// Common asset types and the loading and authoring APIs enabled by the selected features.
 pub mod prelude {
-    #[cfg(feature = "cooked")]
+    #[cfg(feature = "cooked-portable")]
     pub use crate::cooked::NpakArchive;
     #[cfg(feature = "runtime")]
     pub use crate::{

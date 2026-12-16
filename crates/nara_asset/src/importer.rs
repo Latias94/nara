@@ -28,7 +28,7 @@ use project_dependencies::{DependencyManifest, DependencyRecorder};
 pub(crate) const DEFAULT_SOURCE_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Registers the built-in importer for source bytes stored directly as raw products.
-#[cfg(all(feature = "cooked", any(unix, windows)))]
+#[cfg(all(feature = "cooked-portable", any(unix, windows)))]
 pub fn register_raw_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
     importers.register_limited_path_independent_adapter_with_extensions(
         crate::RAW_IMPORTER,

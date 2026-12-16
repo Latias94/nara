@@ -689,7 +689,7 @@ mod runtime {
     }
 }
 
-#[cfg(all(feature = "runtime", feature = "cooked"))]
+#[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 mod cooked {
     use std::{
         future::Future,

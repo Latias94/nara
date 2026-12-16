@@ -71,7 +71,7 @@ pub enum AssetLoadError {
     #[cfg(all(feature = "authoring", any(unix, windows)))]
     #[error(transparent)]
     Scan(#[from] crate::AssetScanError),
-    #[cfg(feature = "cooked")]
+    #[cfg(feature = "cooked-portable")]
     #[error(transparent)]
     Archive(#[from] crate::cooked::NpakError),
     #[error("could not read asset '{id}': {source}")]
@@ -91,7 +91,7 @@ pub enum AssetLoadError {
     ResidencyProbe(Arc<AssetLoadError>),
     #[error("active GPU staging leases leave fewer than {requested} of {limit} bytes available")]
     GpuStagingBusy { requested: usize, limit: usize },
-    #[cfg(feature = "cooked")]
+    #[cfg(feature = "cooked-portable")]
     #[error(transparent)]
     Segment(#[from] crate::SegmentError),
     #[cfg(feature = "authoring")]

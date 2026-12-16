@@ -27,6 +27,7 @@ use nara_editor_core::{
 };
 use nara_editor_gizmo::{OverlayFrame, OverlayGrid, OverlayPrimitive, OverlayStroke};
 use nara_render_2d::{material::SpriteMaterialAssetError, sprite_render::SpriteRenderStats};
+use nara_render_3d::CameraShading3d;
 use nara_render_core::{
     Extent2d, RenderFramePacketError,
     gpu::{TextureCacheStats, WgpuNativeWorkStats, WgpuRenderError},
@@ -39,6 +40,14 @@ use self::scene::PreviewScene;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ViewportError {
+    #[error("Could not preview model {model:?}: {source:#}")]
+    Model {
+        model: nara_asset::AssetProductRef,
+        #[source]
+        source: anyhow::Error,
+    },
+    #[error(transparent)]
+    Geometry(#[from] nara_render_data::geometry::MeshBuilderError),
     #[error("Unsupported image preview for {0}. KTX2 placement is unavailable. Use PNG.")]
     UnsupportedImage(String),
     #[error(transparent)]
@@ -221,6 +230,7 @@ pub struct EditorViewport {
     gpu: Option<ViewportGpu>,
     pub camera_2d: ViewportCamera2D,
     pub camera_3d: ViewportCamera3D,
+    pub shading_3d: CameraShading3d,
     pub mode: ViewportMode,
     manual_mode: bool,
     manual_space: Option<nara_editor_core::viewport3d::GizmoSpace>,
@@ -260,6 +270,7 @@ impl EditorViewport {
             gpu: None,
             camera_2d,
             camera_3d,
+            shading_3d: CameraShading3d::Lit,
             mode: ViewportMode::TwoD,
             manual_mode: false,
             manual_space: None,
@@ -476,7 +487,12 @@ impl EditorViewport {
 
         let spatial = self.mode == ViewportMode::ThreeD;
         let input = if spatial {
-            self.scene.render_input_3d(self.camera_3d, extent)
+            self.scene.render_input_3d(
+                self.camera_3d,
+                extent,
+                self.shading_3d,
+                session.selection().entities(),
+            )
         } else {
             self.scene.render_input(self.camera_2d, extent)
         };
@@ -498,7 +514,6 @@ impl EditorViewport {
             self.scene.collect_picks(&mut self.picks);
             self.build_overlay(session)
         };
-        let sprites = self.scene.sprite_batches();
         let extraction = self.scene.extraction();
 
         let Some(gpu) = self.gpu.as_mut() else {
@@ -507,7 +522,13 @@ impl EditorViewport {
         if let Some(frame) = spatial_frame {
             gpu.overlay_3d.update(frame);
         }
-        match gpu.render_and_publish(&input, sprites, overlay, extraction, &mut shared.renderer) {
+        match gpu.render_and_publish(
+            self.scene.world(),
+            &input,
+            overlay,
+            extraction,
+            &mut shared.renderer,
+        ) {
             Ok((rendered, imported)) => {
                 self.stats.rendered_frames += 1;
                 self.stats.last_work = rendered.report.work;
@@ -568,11 +589,12 @@ impl EditorViewport {
     }
 
     pub fn camera_summary(&self) -> String {
+        let mode = self.mode.label();
         match self.mode {
             ViewportMode::TwoD => {
                 let c = self.camera_2d.center();
                 format!(
-                    "2D ({:.1}, {:.1}) {:.0}% · {} sprites",
+                    "{mode} ({:.1}, {:.1}) {:.0}% · {} sprites",
                     c.0.x,
                     c.0.y,
                     self.camera_2d.zoom() * 100.0,
@@ -582,8 +604,12 @@ impl EditorViewport {
             ViewportMode::ThreeD => {
                 let p = self.camera_3d.position();
                 format!(
-                    "3D ({:.1}, {:.1}, {:.1}) · {} visible",
-                    p.x, p.y, p.z, self.visible_spatial_count
+                    "{mode} · {} · ({:.1}, {:.1}, {:.1}) · {} visible",
+                    self.shading_label(),
+                    p.x,
+                    p.y,
+                    p.z,
+                    self.visible_spatial_count
                 )
             }
         }

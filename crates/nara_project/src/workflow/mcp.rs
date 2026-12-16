@@ -158,7 +158,9 @@ pub fn serve_io(
         .map_err(|_| io::Error::other("MCP input reader panicked"))?
 }
 
-const REQUEST_QUEUE_CAPACITY: usize = 16;
+// Keep ordinary pipelined bursts in executor order even if the reader runs first.
+// Both queues stay bounded, with overload and cancellation handled by the reader.
+const REQUEST_QUEUE_CAPACITY: usize = 64;
 const REPLY_QUEUE_CAPACITY: usize = 64;
 
 struct ShutdownOnDrop(Arc<AtomicBool>);

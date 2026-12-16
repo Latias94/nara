@@ -14,10 +14,7 @@ use nara_ecs::World;
 use nara_editor_gizmo::{
     EditorOverlay3dPass, EditorOverlayPass, OverlayFrame, OverlayState, OverlayState3d,
 };
-use nara_render_2d::{
-    gpu::SpriteTilePass,
-    sprite_render::{SpriteRenderStats, batching::SpriteBatches},
-};
+use nara_render_2d::{gpu::SpriteTilePass, sprite_render::SpriteRenderStats};
 use nara_render_core::gpu::{
     GpuContext, GpuDeviceErrors, RenderInput, RenderReport, Renderer, SharedGpuErrorObserver,
     TextureCacheStats, WgpuImageOutput, WgpuRenderError, encode_rgba8_png, readback_rgba8,
@@ -154,6 +151,7 @@ pub fn create_shared_gpu() -> Result<(SharedGpuConfig, wgpu::Instance)> {
         required_limits.max_non_sampler_bindings =
             required_limits.max_non_sampler_bindings.min(65_536);
     }
+    // Both passes target WebGPU core. Wireframe is shader-based, including on software adapters.
     let required_features = wgpu::Features::empty();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("Nara Editor Shared Device"),
@@ -195,7 +193,6 @@ pub struct ViewportGpu {
     renderer: Renderer,
     overlay: OverlayState,
     pub(super) overlay_3d: OverlayState3d,
-    world: World,
     registered_texture: bool,
     last_output: Option<Arc<WgpuImageOutput>>,
 }
@@ -215,6 +212,7 @@ impl ViewportGpu {
         let (pass, overlay) = EditorOverlayPass::new();
         pass.register(renderer.passes_mut())
             .map_err(WgpuRenderError::from)?;
+        nara_render_3d::Gpu3dPass::default().register(renderer.passes_mut())?;
         let (pass, overlay_3d) = EditorOverlay3dPass::new();
         pass.register(renderer.passes_mut())
             .map_err(WgpuRenderError::from)?;
@@ -223,7 +221,6 @@ impl ViewportGpu {
             gpu,
             renderer,
             overlay,
-            world: World::new(),
             registered_texture: false,
             last_output: None,
         })
@@ -231,21 +228,20 @@ impl ViewportGpu {
 
     pub fn render_and_publish(
         &mut self,
+        world: &World,
         input: &RenderInput,
-        sprites: SpriteBatches,
         overlay: OverlayFrame,
         extraction: SpriteRenderStats,
         ui_renderer: &mut WgpuUiRenderer,
     ) -> Result<(RenderedFrame, bool), ViewportError> {
-        self.world.insert_resource(sprites);
         self.overlay.update(overlay);
-        let (output, report) =
-            self.renderer
-                .render_to_image(&self.world, input)
-                .map_err(|error| match error {
-                    WgpuRenderError::TargetsBusy => ViewportError::TargetsBusy,
-                    other => other.into(),
-                })?;
+        let (output, report) = self
+            .renderer
+            .render_to_image(world, input)
+            .map_err(|error| match error {
+                WgpuRenderError::TargetsBusy => ViewportError::TargetsBusy,
+                other => other.into(),
+            })?;
 
         let owner = Arc::new(output.clone());
         let texture = owner.native_texture().ok_or(ViewportError::InvalidOutput)?;
@@ -312,5 +308,15 @@ impl ViewportGpu {
 
     pub fn gpu_context(&self) -> &GpuContext {
         &self.gpu
+    }
+}
+
+#[cfg(test)]
+impl ViewportGpu {
+    pub(super) fn read_pixels(&mut self) -> Vec<u8> {
+        let texture = self.last_output.as_ref().unwrap().native_texture().unwrap();
+        let bytes = readback_rgba8(&self.gpu, texture).unwrap();
+        self.renderer.check_errors().unwrap();
+        bytes
     }
 }

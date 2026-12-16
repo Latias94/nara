@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
 dockspace.workspace = true
 fret-base.workspace = true
 fret-core.workspace = true
@@ -24,9 +25,12 @@ nara_core = { workspace = true, features = ["native-fs"] }
 nara_ecs.workspace = true
 nara_editor_core.workspace = true
 nara_editor_gizmo.workspace = true
+nara_import_baozi.workspace = true
 nara_project = { workspace = true, features = ["workflow"] }
 nara_reflect.workspace = true
 nara_render_2d = { workspace = true, features = ["wgpu", "sprite-render", "material-authoring"] }
+nara_render_3d = { workspace = true, features = ["wgpu"] }
+nara_render_data = { workspace = true, features = ["runtime", "model-scene"] }
 nara_render_core = { workspace = true, features = ["wgpu", "runtime", "debug-draw"] }
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }
 pollster.workspace = true

@@ -3528,6 +3528,7 @@ name = "nara_editor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "dockspace",
  "fret-base",
  "fret-core",
@@ -3543,10 +3544,13 @@ dependencies = [
  "nara_ecs",
  "nara_editor_core",
  "nara_editor_gizmo",
+ "nara_import_baozi",
  "nara_project",
  "nara_reflect",
  "nara_render_2d",
+ "nara_render_3d",
  "nara_render_core",
+ "nara_render_data",
  "nara_scene",
  "pollster",
  "tempfile",

@@ -4,11 +4,11 @@ mod asset_server;
 #[cfg(feature = "image-import")]
 mod code_first_images;
 mod convex_hull;
-#[cfg(all(feature = "cooked", not(target_family = "wasm")))]
+#[cfg(all(feature = "cooked-portable", not(target_family = "wasm")))]
 mod cooked_assets;
 mod dependency_lease;
 mod heightfield;
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 mod image_cooked;
 #[cfg(all(feature = "cook", any(unix, windows)))]
 mod import_cache;
@@ -32,7 +32,11 @@ mod runtime_loading;
 mod runtime_project_imports;
 #[cfg(feature = "serde")]
 mod sampler_postcard;
-#[cfg(all(feature = "runtime", feature = "cooked", not(target_family = "wasm")))]
+#[cfg(all(
+    feature = "runtime",
+    feature = "cooked-portable",
+    not(target_family = "wasm")
+))]
 mod segmented_assets;
 mod source_addressing;
 mod tileset;

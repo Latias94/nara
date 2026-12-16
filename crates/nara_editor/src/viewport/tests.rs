@@ -149,7 +149,7 @@ fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
     let extent = Extent2d::new(800, 520).unwrap();
     viewport
         .scene
-        .render_input_3d(viewport.camera_3d, extent)
+        .render_input_3d(viewport.camera_3d, extent, viewport.shading_3d, &[target])
         .unwrap();
     viewport.camera_3d = ViewportCamera3D::new(
         PanelSize::new(800., 520.).unwrap(),
@@ -836,5 +836,288 @@ fn spatial_placement_rejects_images_and_batches_model_and_prefab() {
         assert_eq!(ws.session().document().scene(), &before);
         assert!(ws.redo());
         assert_eq!(ws.session().document().scene(), &after);
+    }
+}
+
+#[test]
+fn spatial_viewport_renders_shaded_models_and_occludes_gizmos() {
+    crate::blueprints::with_workbench_stack(render_shaded_fixture).unwrap();
+}
+
+fn render_shaded_fixture() {
+    use CameraShading3d::*;
+    use nara_asset::{
+        AssetProductRef,
+        model::{GlbExportMaterial, GlbExportTexture, export_mesh_to_glb},
+    };
+    use nara_core::{Quat, vfs::VfsPath};
+    use nara_editor_core::EditorCommand;
+    use nara_scene::{
+        authoring::SceneEntity,
+        components::ModelScene3dSource,
+        spatial::{Transform3d, Visibility},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("assets");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        root.path().join("nara.toml"),
+        "[project]\nname = 'Shaded'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    let size = Vec3::new(2.0, 1.65, 0.8);
+    let mesh = nara_render_data::geometry::cuboid(size).unwrap();
+    let bytes = export_mesh_to_glb(
+        &mesh,
+        &GlbExportMaterial {
+            base_color_texture: Some(GlbExportTexture::Rgba8 {
+                width: 1,
+                height: 1,
+                pixels: &[42, 168, 152, 255],
+            }),
+            roughness: 0.68,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    std::fs::write(dir.join("Panel.glb"), &bytes).unwrap();
+    let mut ws = Workspace::open(
+        root.path(),
+        nara_project::workflow::ProjectTrust::Untrusted,
+        None,
+    )
+    .unwrap();
+    ws.project.rescan_assets().unwrap();
+    let asset = ws
+        .project
+        .asset_reference(&VfsPath::new("Panel.glb").unwrap())
+        .unwrap();
+    let model = AssetProductRef::primary(asset.id);
+    let front = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+    let back = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+    let mut panel = SceneEntity::new(front, "Imported panel");
+    panel
+        .set(&Transform3d::from_xyz(-0.65, 1.62, 1.6).with_rotation(Quat::from_rotation_y(-0.52)))
+        .unwrap();
+    panel
+        .set(&ModelScene3dSource {
+            model,
+            material: None,
+            enable_cameras: false,
+            enable_shadows: false,
+            animation_root: None,
+            collider: "none".into(),
+        })
+        .unwrap();
+    let mut rear = SceneEntity::new(back, "Selected clay block");
+    rear.set(&Transform3d::from_xyz(0.0, 1.0, 0.0).with_scale(Vec3::new(0.56, 1.9, 0.56)))
+        .unwrap();
+    assert!(ws.apply(EditorCommand::Batch(vec![
+        EditorCommand::DeclareAsset(asset),
+        EditorCommand::Create(panel),
+        EditorCommand::Create(rear)
+    ])));
+    ws.select([front, back]);
+    assert_eq!(ws.session().selection().active(), Some(back));
+    let doc = ws.session().preview_scene();
+    let directory = DirAssetSource::new(root.path()).unwrap();
+    let load = |previous: &PreviewAssets| {
+        PreviewAssets::load(doc, &directory, ws.project.asset_database(), previous).unwrap()
+    };
+    let assets = load(&PreviewAssets::default());
+    assert!(assets.diagnostics().next().is_none(), "{:?}", assets.errors);
+    assert!(assets.same_content(&load(&assets)));
+    assert!(!assets.models[&model].images.is_empty());
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_scene(doc, &assets, ws.preview_revision(), &[front, back]);
+    assert_eq!(
+        viewport.mode,
+        ViewportMode::ThreeD,
+        "{:?}",
+        viewport.last_error
+    );
+    assert!(
+        viewport
+            .scene
+            .marker(front)
+            .unwrap()
+            .bounds
+            .size()
+            .abs_diff_eq(size, 1e-4)
+    );
+    let (mut ui, _mount, node) = scene_pane();
+    let layout = Layout::read(&ui.tree, node, 1.0).unwrap();
+    viewport.apply_layout(layout);
+    let focus = Vec3::new(-0.60, 1.08, 0.0);
+    viewport.camera_3d = ViewportCamera3D::new(
+        layout.size,
+        focus + Vec3::new(0., 2., 8.),
+        focus,
+        ViewportProjection3D::Orthographic {
+            vertical_size: layout.size.as_vec2().y / 100.,
+            near: 0.1,
+            far: 100.,
+        },
+    )
+    .unwrap();
+    let pivot = viewport
+        .camera_3d
+        .world_to_panel(Vec3::Y)
+        .unwrap()
+        .0
+        .0
+        .round()
+        .as_ivec2();
+    let (config, instance) = create_shared_gpu().unwrap();
+    let mut shared = SharedGpuContext::from_shared(&config).unwrap().unwrap();
+    eprintln!("{:?}", shared.adapter.get_info());
+    let mut render = |viewport: &mut EditorViewport| {
+        let count = viewport.stats().rendered_frames;
+        viewport.request_frames(1);
+        viewport.render_if_needed(&instance, &mut shared, &mut ui.tree, node, 1., ws.session());
+        assert_eq!(
+            viewport.stats().rendered_frames,
+            count + 1,
+            "{:?}",
+            viewport.last_error
+        );
+        viewport.presented();
+        viewport.gpu.as_mut().unwrap().read_pixels()
+    };
+    let lit = render(&mut viewport);
+    if let Some(path) = std::env::var_os("NARA_EDITOR_SAVE_3D_SHOT") {
+        viewport.save_viewport_png(Path::new(&path)).unwrap();
+    }
+    for _ in 0..5 {
+        render(&mut viewport);
+    }
+    for _ in 0..3 {
+        render(&mut viewport);
+        let work = viewport.stats().last_work;
+        assert_eq!(work.created_buffer_calls, 0);
+        assert_eq!(work.created_texture_calls, 0);
+    }
+    // An inspector or gizmo edit changes only the root pose. Check the actual
+    // model pixels move, and keep the warmed geometry and target allocations.
+    let mut moved = doc.clone();
+    let row = moved
+        .entities
+        .iter_mut()
+        .find(|row| row.id == front)
+        .unwrap();
+    let mut transform = row.typed::<Transform3d>().unwrap().unwrap();
+    transform.translation.y += 0.15;
+    row.set(&transform).unwrap();
+    let changes = nara_editor_core::SceneChangeSet {
+        updated: vec![front],
+        ..Default::default()
+    };
+    for (variant, displaced) in [(&moved, true), (doc, false)] {
+        viewport
+            .scene
+            .install_changes(variant, &assets, &changes)
+            .unwrap();
+        let pixels = render(&mut viewport);
+        let changed = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(lit.as_chunks::<4>().0)
+            .filter(|(a, b)| a[0].abs_diff(b[0]) > 30)
+            .count();
+        if displaced {
+            assert!(changed > 1000);
+        } else {
+            assert!(changed < 100);
+        }
+        let work = viewport.stats().last_work;
+        assert_eq!(work.created_buffer_calls, 0);
+        assert_eq!(work.created_texture_calls, 0);
+    }
+    let mut modes = vec![lit];
+    for expected in [Unlit, Wireframe, Normals, AmbientOcclusion] {
+        assert!(viewport.cycle_shading_3d());
+        assert_eq!(viewport.shading_3d, expected);
+        let frame = render(&mut viewport);
+        for previous in &modes {
+            let changed = previous
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(frame.as_chunks::<4>().0)
+                .filter(|(a, b)| (0..3).any(|c| a[c].abs_diff(b[c]) > 20))
+                .count();
+            assert!(
+                changed > 3000,
+                "{expected:?}: only {changed} changed pixels"
+            );
+        }
+        modes.push(frame);
+    }
+    assert!(viewport.cycle_shading_3d());
+    assert_eq!(viewport.shading_3d, Lit);
+    viewport.tool = ToolMode::Select;
+    let plain = render(&mut viewport);
+    let hide = |viewport: &mut EditorViewport, id| {
+        let mut variant = doc.clone();
+        variant
+            .entities
+            .iter_mut()
+            .find(|row| row.id == id)
+            .unwrap()
+            .set(&Visibility::Hidden)
+            .unwrap();
+        viewport
+            .scene
+            .install_document(&variant, Some(&assets))
+            .unwrap();
+    };
+    hide(&mut viewport, back);
+    let front_only = render(&mut viewport);
+    hide(&mut viewport, front);
+    let back_only = render(&mut viewport);
+    viewport.tool = ToolMode::Move;
+    let exposed = render(&mut viewport);
+    let width = viewport.last_extent.unwrap().width as i32;
+    let pixel = |image: &[u8], x: i32, y: i32| -> [u8; 3] {
+        let index = ((width * (pivot.y + y) + pivot.x + x) * 4) as usize;
+        image[index..index + 3].try_into().unwrap()
+    };
+    let orange = plain
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|rgb| rgb[0] > 230 && rgb[1] > 145 && rgb[2] < 130)
+        .count();
+    assert!(
+        orange > 500,
+        "missing selection outline: {orange} orange pixels"
+    );
+    let mut teal = Vec::new();
+    for rgb in plain.as_chunks::<4>().0 {
+        if rgb[1] > rgb[0].saturating_add(35) && rgb[2] > rgb[0].saturating_add(25) {
+            teal.push(rgb[1]);
+        }
+    }
+    assert!(teal.len() > 12000, "shaded pixels: {}", teal.len());
+    teal.sort_unstable();
+    assert!(teal[teal.len() * 9 / 10] - teal[teal.len() / 10] > 15);
+    let center = pixel(&plain, 0, 0);
+    assert_eq!(center, pixel(&front_only, 0, 0));
+    assert!(center[0].abs_diff(pixel(&back_only, 0, 0)[0]) > 35);
+    // Compare the same translate shaft with and without the imported occluder.
+    // The rear block ends at x=28 and the front panel ends near x=42.
+    let peak = |image: &[u8], x| (-2..=2).map(|y| pixel(image, x, y)[0]).max().unwrap();
+    for x in 32..38 {
+        let hidden = peak(&modes[0], x);
+        let visible = peak(&exposed, x);
+        assert!(
+            visible > 190
+                && visible.abs_diff(peak(&modes[0], 51)) < 6
+                && visible.saturating_sub(hidden) > 30
+                && hidden.saturating_sub(peak(&plain, x)) > 20,
+            "x={x} visible={visible} dimmed={hidden} background={}",
+            peak(&plain, x)
+        );
     }
 }

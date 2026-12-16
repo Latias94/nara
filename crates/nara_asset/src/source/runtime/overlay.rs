@@ -193,7 +193,7 @@ impl RuntimeAssetBackend for ProductOverlay {
         )
     }
 
-    #[cfg(feature = "cooked")]
+    #[cfg(feature = "cooked-portable")]
     fn request<'a>(
         &'a self,
         reference: AssetProductRef,

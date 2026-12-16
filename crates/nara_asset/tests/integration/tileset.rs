@@ -10,7 +10,7 @@ use nara_asset::{
 use nara_core::{AssetId, Vec2};
 
 const IMAGE_ID: &str = "0193a100-1111-7000-8000-000000000001";
-#[cfg(any(feature = "cooked", feature = "runtime"))]
+#[cfg(any(feature = "cooked-portable", feature = "runtime"))]
 const TILESET_ID: &str = "0193a100-1111-7000-8000-000000000002";
 
 #[cfg(feature = "authoring")]
@@ -218,7 +218,7 @@ fn source_rejects_bad_layout_image_and_excess_definitions() {
     ));
 }
 
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 #[test]
 fn npak_v1_carries_tileset_tag_eight_alongside_existing_kinds() {
     use nara_asset::cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak};

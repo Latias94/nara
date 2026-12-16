@@ -24,9 +24,9 @@ impl AssetLoader for ImageAssetLoader {
         context: &mut AssetLoadContext<'_>,
     ) -> Result<ImageAsset, Self::Error> {
         match (context.mode(), bytes) {
-            #[cfg(feature = "cooked")]
+            #[cfg(feature = "cooked-portable")]
             (RuntimeAssetMode::Cooked, bytes) => Ok(ImageAsset::from_cooked(bytes)?),
-            #[cfg(not(feature = "cooked"))]
+            #[cfg(not(feature = "cooked-portable"))]
             (RuntimeAssetMode::Cooked, _) => Err(ImageAssetLoaderError::CookedDisabled),
             #[cfg(feature = "image-import")]
             (RuntimeAssetMode::Source, bytes) => {
@@ -45,13 +45,13 @@ impl AssetLoader for ImageAssetLoader {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ImageAssetLoaderError {
-    #[cfg(not(feature = "cooked"))]
-    #[error("loading NIMG images requires the 'cooked' feature")]
+    #[cfg(not(feature = "cooked-portable"))]
+    #[error("loading NIMG images requires the 'cooked-portable' or 'cooked' feature")]
     CookedDisabled,
     #[cfg(not(feature = "image-import"))]
     #[error("loading source PNG images requires the 'image-import' feature")]
     SourceDisabled,
-    #[cfg(feature = "cooked")]
+    #[cfg(feature = "cooked-portable")]
     #[error(transparent)]
     Cooked(#[from] super::CookedImageError),
     #[cfg(feature = "image-import")]

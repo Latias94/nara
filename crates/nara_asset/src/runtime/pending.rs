@@ -25,7 +25,7 @@ use super::{DecodedAsset, loader::LoadOutcome};
 impl AssetServer {
     /// Returns an owned prefetch future without retaining a borrow of the ECS resource.
     /// After it resolves, a normal typed load can decode and publish the resident product.
-    #[cfg(feature = "cooked")]
+    #[cfg(feature = "cooked-portable")]
     pub fn prefetch_product(
         &self,
         reference: AssetProductRef,

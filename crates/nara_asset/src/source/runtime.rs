@@ -12,7 +12,7 @@ use crate::{
     AssetProductRef, NpakEntryKind,
 };
 
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 mod archive;
 mod memory;
 mod overlay;
@@ -31,15 +31,15 @@ pub(crate) use project::ProjectCatalogueUpdate;
 pub(crate) use project::ProjectImport;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) use project::{ProjectImportInputs, ProjectInput};
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 pub(crate) mod segments;
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 pub use segments::{
     SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation, SegmentError, SegmentGet,
     SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport, SegmentedAssetBackend,
 };
 
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 pub type RuntimeAssetRequest<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AssetLoadError>> + Send + 'a>>;
 
@@ -200,7 +200,7 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
     fn attach_lease_registry(&self, _leases: &Arc<AssetLeaseRegistry>) {}
 
     /// Ensures a product is locally readable before invoking a synchronous loader.
-    #[cfg(feature = "cooked")]
+    #[cfg(feature = "cooked-portable")]
     fn request<'a>(
         &'a self,
         reference: AssetProductRef,
@@ -279,7 +279,11 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
     }
 }
 
-#[cfg(all(feature = "cooked", target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(
+    feature = "cooked-portable",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
 thread_local! {
     static WEB_PRELOAD: std::cell::RefCell<Option<RuntimeAssetSource>> = const { std::cell::RefCell::new(None) };
 }
@@ -393,7 +397,7 @@ impl RuntimeAssetSource {
         self.backend.reserve_gpu_staging(bytes)
     }
 
-    #[cfg(feature = "cooked")]
+    #[cfg(feature = "cooked-portable")]
     pub async fn request_product(
         &self,
         reference: AssetProductRef,
@@ -403,7 +407,11 @@ impl RuntimeAssetSource {
     }
 
     /// Fetches only the boot pack and stages the verified backend for synchronous app construction.
-    #[cfg(all(feature = "cooked", target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(
+        feature = "cooked-portable",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    ))]
     pub async fn preload_web(config: SegmentBudgetConfig) -> Result<(), AssetLoadError> {
         let backend = SegmentedAssetBackend::from_web_boot(config).await?;
         WEB_PRELOAD.with(|source| source.replace(Some(Self::new(backend))));
@@ -411,7 +419,11 @@ impl RuntimeAssetSource {
     }
 
     /// Takes the backend after `preload_web`. Later products still require an async request.
-    #[cfg(all(feature = "cooked", target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(all(
+        feature = "cooked-portable",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    ))]
     pub fn from_web_preload() -> Result<Option<Self>, AssetLoadError> {
         Ok(WEB_PRELOAD.with(|source| source.take()))
     }
@@ -491,7 +503,7 @@ fn check_read_kind(
     Ok(())
 }
 
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 fn check_resident_kind(
     reference: AssetProductRef,
     expected: Option<NpakEntryKind>,

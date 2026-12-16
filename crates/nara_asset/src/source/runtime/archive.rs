@@ -4,19 +4,19 @@ use super::{
 };
 
 impl RuntimeAssetSource {
-    #[cfg(all(feature = "cooked", any(unix, windows)))]
+    #[cfg(all(feature = "cooked-portable", any(unix, windows)))]
     pub fn from_npak(path: impl AsRef<std::path::Path>) -> Result<Self, AssetLoadError> {
         let archive = crate::cooked::NpakArchive::open(path)?;
         Ok(Self::from_npak_archive(Arc::new(archive)))
     }
 
     /// Mounts an immutable cooked archive already loaded into memory.
-    #[cfg(feature = "cooked")]
+    #[cfg(feature = "cooked-portable")]
     pub fn from_npak_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, AssetLoadError> {
         let archive = crate::cooked::NpakArchive::from_bytes(bytes)?;
         Ok(Self::from_npak_archive(Arc::new(archive)))
     }
-    #[cfg(feature = "cooked")]
+    #[cfg(feature = "cooked-portable")]
     pub fn from_npak_archive(archive: Arc<crate::cooked::NpakArchive>) -> Self {
         Self::new(ArchiveBackend(archive))
     }

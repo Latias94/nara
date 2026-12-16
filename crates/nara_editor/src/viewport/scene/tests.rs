@@ -551,7 +551,7 @@ fn authored_complex_collider_bounds_include_offsets_and_scaled_heights() {
     let bounds = |source: Collider3dSource| {
         let mut row = SceneEntity::new(entity_id(1), "geometry");
         row.set(&source).unwrap();
-        SpatialMarker::read(&row).unwrap().bounds
+        SceneRow::read(&row).unwrap().bounds.unwrap().bounds
     };
     for shape in ["trimesh", "convex_hull"] {
         let mut c = Collider3dSource {
@@ -608,4 +608,193 @@ fn spatial_only_components_select_3d_mode() {
             !matches!(component, "nara.PointLight2d" | "nara.SpriteSource")
         );
     }
+}
+
+#[test]
+fn incremental_lights_replace_studio_and_proxy_geometry_survives_transform_edits() {
+    use nara_render_3d::{Mesh3d, ProceduralSky, StandardMaterial};
+    let [shape, lamp] = [1, 2].map(entity_id);
+    let mut object = SceneEntity::new(shape, "Capsule");
+    object
+        .set(&Collider3dSource {
+            shape: "capsule_y".into(),
+            half_height: 0.8,
+            radius: 0.4,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut doc = document(vec![object]);
+    let assets = PreviewAssets::default();
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    let camera = scene.shaded.camera;
+    let entity = scene.entities[&shape];
+    let mesh = scene.world().get::<Mesh3d>(entity).unwrap().clone();
+    assert!(scene.world().get::<StandardMaterial>(entity).is_some());
+    assert!(scene.world().get::<ProceduralSky>(camera).is_some());
+    let mut light = SceneEntity::new(lamp, "Lamp");
+    light.set(&PointLight::default()).unwrap();
+    doc.entities.push(light);
+    doc.entities[0]
+        .set(&Transform3d::from_translation(Vec3::X))
+        .unwrap();
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                added: vec![lamp],
+                updated: vec![shape],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let lamp_entity = scene.entities[&lamp];
+    assert_eq!(scene.world().get::<Mesh3d>(entity), Some(&mesh));
+    assert!(scene.world().get::<Mesh3d>(lamp_entity).is_none());
+    assert!(scene.world().get::<ProceduralSky>(camera).is_none());
+    let edited = PointLight {
+        intensity: 5.,
+        ..Default::default()
+    };
+    doc.entities[1].set(&edited).unwrap();
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                updated: vec![lamp],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.world().get::<PointLight>(lamp_entity), Some(&edited));
+    doc.entities.pop();
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                removed: vec![lamp],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(scene.world().get::<ProceduralSky>(camera).is_some());
+}
+
+#[test]
+fn model_reload_preserves_instances_and_reports_invalid_sources_without_losing_the_scene() {
+    use nara_asset::model::export_mesh_to_glb;
+    use nara_render_3d::{Mesh3d, Outline3d};
+    use nara_scene::spatial::Children;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    let path = "assets/fixture.glb";
+    let model = AssetProductRef::primary(asset_id(1));
+    let write = |size| {
+        let mesh = nara_render_data::geometry::cuboid(size).unwrap();
+        fs::write(
+            root.join(path),
+            export_mesh_to_glb(&mesh, &Default::default()).unwrap(),
+        )
+        .unwrap();
+    };
+    write(Vec3::splat(2.));
+    write_sidecar(root, path, model.source_id(), nara_asset::MODEL_IMPORTER);
+    let source = DirAssetSource::new(root).unwrap();
+    let database = scan(root);
+    let id = entity_id(1);
+    let mut row = SceneEntity::new(id, "Model");
+    row.set(&ModelScene3dSource {
+        model,
+        material: None,
+        enable_cameras: false,
+        enable_shadows: false,
+        animation_root: None,
+        collider: "none".into(),
+    })
+    .unwrap();
+    let mut doc = document(vec![row, sprite_entity(entity_id(2), 0, None)]);
+    let mut scene = PreviewScene::new().unwrap();
+    let assets = PreviewAssets::load(&doc, &source, &database, &PreviewAssets::default()).unwrap();
+    assert!(assets.errors.is_empty(), "{:?}", assets.errors);
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    let root_entity = scene.entities[&id];
+    let mut children = vec![root_entity];
+    let primitive = loop {
+        let child = children.pop().unwrap();
+        if scene.world().get::<Mesh3d>(child).is_some() {
+            break child;
+        }
+        children.extend(
+            scene
+                .world()
+                .get::<Children>(child)
+                .unwrap()
+                .iter()
+                .copied(),
+        );
+    };
+    let camera = ViewportCamera3D::new(
+        PanelSize::new(800., 520.).unwrap(),
+        Vec3::Z * 8.,
+        Vec3::ZERO,
+        Default::default(),
+    )
+    .unwrap();
+    let extent = Extent2d::new(800, 520).unwrap();
+    scene
+        .render_input_3d(camera, extent, CameraShading3d::Lit, &[id])
+        .unwrap();
+    doc.entities[0]
+        .set(&Transform3d::from_translation(Vec3::X))
+        .unwrap();
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                updated: vec![id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(scene.world().get::<Outline3d>(primitive).is_some());
+    assert_eq!(
+        scene
+            .world()
+            .get::<GlobalTransform3d>(primitive)
+            .unwrap()
+            .affine()
+            .translation
+            .x,
+        1.
+    );
+    scene
+        .render_input_3d(camera, extent, CameraShading3d::Lit, &[])
+        .unwrap();
+    assert!(scene.world().get::<Outline3d>(primitive).is_none());
+    fs::write(root.join(path), b"invalid").unwrap();
+    let invalid = PreviewAssets::load(&doc, &source, &database, &assets).unwrap();
+    assert!(matches!(
+        invalid.diagnostics().next(),
+        Some(ViewportError::Model { .. })
+    ));
+    scene.install_document(&doc, Some(&invalid)).unwrap();
+    assert!(scene.world().get::<Mesh3d>(primitive).is_some());
+    assert!(scene.selection_quad(entity_id(2)).is_some());
+    write(Vec3::splat(3.));
+    let replacement = PreviewAssets::load(&doc, &source, &database, &invalid).unwrap();
+    scene.install_document(&doc, Some(&replacement)).unwrap();
+    assert!(scene.world().get_entity(primitive).is_err());
+    assert!(
+        scene
+            .marker(id)
+            .unwrap()
+            .bounds
+            .size()
+            .abs_diff_eq(Vec3::splat(3.), 1e-4)
+    );
 }

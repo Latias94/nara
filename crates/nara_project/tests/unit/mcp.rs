@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn pipelined_requests_keep_executor_order() {
+    const BURST: usize = 24;
+    const { assert!(REQUEST_QUEUE_CAPACITY >= BURST) };
+    let input: String = (0..BURST)
+        .map(|id| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":"ping"})))
+        .collect();
+    let mut output = Vec::new();
+    serve_io(
+        Path::new("."),
+        &McpOptions::default(),
+        None,
+        io::Cursor::new(input),
+        &mut output,
+    )
+    .unwrap();
+    let mut replies = std::str::from_utf8(&output).unwrap().lines();
+    for id in 0..BURST {
+        let reply: Value = serde_json::from_str(replies.next().unwrap()).unwrap();
+        assert_eq!(reply, json!({"jsonrpc":"2.0","id":id,"result":{}}));
+    }
+    assert_eq!(replies.next(), None);
+}
+
+#[test]
 fn cancellation_notification_targets_the_matching_request() {
     let (send, receive) = mpsc::sync_channel(4);
     let input = std::io::Cursor::new(b"\

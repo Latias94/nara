@@ -2,10 +2,11 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     io::{self, Read as _},
     path::PathBuf,
+    sync::Arc,
 };
 
 use nara_asset::{
-    AssetRecord, AssetSourceKind, AssetSourcePath, ProjectAssetDatabase,
+    AssetProductRef, AssetRecord, AssetSourceKind, AssetSourcePath, ProjectAssetDatabase,
     image::{ImageAsset, ImageColorSpace, ImageContentHash, MAX_PNG_BYTES, decode_png_source},
 };
 use nara_core::{
@@ -14,8 +15,12 @@ use nara_core::{
 };
 use nara_render_2d::material::{Material2dBinding, SpriteMaterialAsset};
 use nara_scene::authoring::{SceneDocument, SpriteSource};
+use nara_scene::components::{ModelScene3dSource, SkyboxSource};
 
 use super::{ViewportError, ViewportImageDecodeError, ViewportMaterialError, scene::typed};
+
+mod model;
+pub(super) use model::PreparedModel;
 
 pub(crate) fn supports_image(path: &str) -> bool {
     use nara_asset::{IMAGE_IMPORTER, SuffixClassification, classify_authoring_filename};
@@ -34,6 +39,8 @@ const MAX_SHADER_BYTES: u64 = 1024 * 1024;
 /// Immutable preview inputs resolved against one project index and prepared without a GPU.
 #[derive(Clone, Default)]
 pub struct PreviewAssets {
+    pub(super) models: HashMap<AssetProductRef, Arc<PreparedModel>>,
+    pub(super) errors: std::collections::BTreeMap<AssetProductRef, Arc<ViewportError>>,
     pub(crate) root: Option<PathBuf>,
     pub(crate) images: HashMap<AssetId, ImageAsset>,
     pub(crate) materials: HashMap<AssetId, PreparedMaterial>,
@@ -60,6 +67,40 @@ impl PreviewAssets {
         };
         let same_root = previous.root == assets.root;
         for row in &document.entities {
+            if let Some(model) = typed::<ModelScene3dSource>(row)? {
+                let key = model.model;
+                if !assets.models.contains_key(&key) && !assets.errors.contains_key(&key) {
+                    let cached = previous.models.get(&key).filter(|_| same_root);
+                    match PreparedModel::load(key, source, database, cached) {
+                        Ok(prepared) => {
+                            assets.models.insert(key, prepared);
+                        }
+                        Err(source) => {
+                            assets
+                                .errors
+                                .insert(key, Arc::new(ViewportError::Model { model: key, source }));
+                            if let Some(previous) = cached {
+                                assets.models.insert(key, previous.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(key) = typed::<SkyboxSource>(row)?.and_then(|sky| sky.image)
+                && key.is_primary()
+                && let Entry::Vacant(entry) = assets.images.entry(key.source_id())
+            {
+                match image_record(database, key.source_id())
+                    .and_then(|record| read_png(source, record))
+                {
+                    Ok(image) => {
+                        entry.insert(image);
+                    }
+                    Err(error) => {
+                        assets.errors.insert(key, Arc::new(error));
+                    }
+                }
+            }
             let Some(sprite) = typed::<SpriteSource>(row)? else {
                 continue;
             };
@@ -112,6 +153,10 @@ impl PreviewAssets {
         Ok(assets)
     }
 
+    pub fn diagnostics(&self) -> impl Iterator<Item = &ViewportError> {
+        self.errors.values().map(Arc::as_ref)
+    }
+
     pub fn image_hash(&self, id: AssetId) -> Option<ImageContentHash> {
         Some(self.images.get(&id)?.content_hash())
     }
@@ -123,6 +168,21 @@ impl PreviewAssets {
     /// Compares rendered inputs. A source move with identical content does not require a draw.
     pub fn same_content(&self, other: &Self) -> bool {
         self.root == other.root
+            && self.models.len() == other.models.len()
+            && self.models.iter().all(|(key, model)| {
+                other
+                    .models
+                    .get(key)
+                    .is_some_and(|other| Arc::ptr_eq(model, other))
+            })
+            && self
+                .errors
+                .iter()
+                .map(|(key, error)| (key, error.to_string()))
+                .eq(other
+                    .errors
+                    .iter()
+                    .map(|(key, error)| (key, error.to_string())))
             && self.images.len() == other.images.len()
             && self.materials.len() == other.materials.len()
             && self

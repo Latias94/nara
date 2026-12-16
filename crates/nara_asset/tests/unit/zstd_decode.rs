@@ -4,6 +4,7 @@ fn product() -> AssetProductRef {
     AssetProductRef::primary("01a2291b-30cc-7290-9751-9ef99a58743f".parse().unwrap())
 }
 
+#[cfg(feature = "cooked")]
 #[test]
 fn portable_decoder_reads_native_frames_and_rejects_invalid_sizes() {
     let reference = product();
@@ -58,4 +59,19 @@ fn portable_decoder_rejects_a_window_larger_than_the_entry() {
         Err(NpakError::DecompressZstd { source, .. })
             if source.to_string().contains("Zstd dictionaries are unsupported")
     ));
+}
+
+#[test]
+fn portable_writer_declares_entry_sizes_across_window_and_block_boundaries() {
+    let mut frame = Vec::new();
+    for len in [1, 255, 256, 4096, 131071, 131072, 131073, 524288] {
+        let data: Vec<_> = (0..len).map(|index| (index % 251) as u8).collect();
+        crate::cooked::write::encode_portable_zstd(&data, &mut frame).unwrap();
+        let header = crate::zstd_frame::header(&frame).unwrap();
+        assert_eq!(header.content_size, Some(len as u64));
+        assert!(header.window <= len as u64);
+        assert_eq!(portable::decode(&frame, len, product()).unwrap(), data);
+        #[cfg(feature = "cooked")]
+        assert_eq!(super::decode(&frame, len, product()).unwrap(), data);
+    }
 }

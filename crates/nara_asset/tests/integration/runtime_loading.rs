@@ -677,7 +677,7 @@ fn no_task_pool_publishes_in_the_next_task_update() {
     assert!(app.world().resource::<Assets<Text>>().get(handle).is_some());
 }
 
-#[cfg(all(feature = "authoring", feature = "cooked", any(unix, windows)))]
+#[cfg(all(feature = "authoring", feature = "cooked-portable", any(unix, windows)))]
 #[test]
 fn project_paths_and_archive_entries_produce_the_same_asset() {
     use std::fs;

@@ -104,6 +104,42 @@ impl EditorViewport {
         }
     }
 
+    pub fn can_cycle_shading_3d(&self) -> bool {
+        self.mode == ViewportMode::ThreeD && !self.dragging()
+    }
+
+    pub fn set_shading_3d(&mut self, shading: CameraShading3d) -> bool {
+        if self.dragging() || self.shading_3d == shading {
+            return false;
+        }
+        self.shading_3d = shading;
+        self.dirty = true;
+        true
+    }
+
+    pub fn cycle_shading_3d(&mut self) -> bool {
+        use CameraShading3d::*;
+        self.can_cycle_shading_3d()
+            && self.set_shading_3d(match self.shading_3d {
+                Lit => Unlit,
+                Unlit => Wireframe,
+                Wireframe => Normals,
+                Normals => AmbientOcclusion,
+                AmbientOcclusion => Lit,
+            })
+    }
+
+    pub fn shading_label(&self) -> &'static str {
+        use CameraShading3d::*;
+        match self.shading_3d {
+            Lit => "Lit",
+            Unlit => "Unlit",
+            Wireframe => "Wireframe",
+            Normals => "Normals",
+            AmbientOcclusion => "AO",
+        }
+    }
+
     pub fn toggle_projection(&mut self) -> bool {
         if self.mode != ViewportMode::ThreeD || self.drag.is_some() {
             return false;
@@ -313,24 +349,17 @@ impl EditorViewport {
             self.visible_spatial_count += 1;
             let bounds = marker.bounds;
             let is_selected = selected.contains(&id);
-            let stroke = if is_selected {
-                OverlayStroke::new(Color::rgb(1.0, 0.65, 0.12), 2.5)
-            } else {
-                OverlayStroke::new(Color::rgb(0.37, 0.66, 0.89), 1.5)
-            };
+            let selected_stroke = OverlayStroke::new(Color::rgb(1.0, 0.58, 0.12), 1.25);
             if let Some(light) = marker.light(world, is_selected) {
                 frame
                     .primitives
                     .extend(light_3d_primitives(light, DepthMode3d::DepthTested));
-                if !is_selected {
-                    continue;
-                }
             }
             if self.show_colliders
                 && let Some(collider) = marker.collider
             {
                 let stroke = if is_selected {
-                    stroke
+                    selected_stroke
                 } else {
                     OverlayStroke::new(Color::rgb(0.22, 0.84, 0.53), 1.75)
                 };
@@ -342,11 +371,14 @@ impl EditorViewport {
                 ));
                 continue;
             }
+            if !is_selected || !marker.empty {
+                continue;
+            }
             frame.primitives.push(OverlayPrimitive3d::BoxWire {
                 min: bounds.min(),
                 max: bounds.max(),
                 transform: Mat4::from(world),
-                stroke,
+                stroke: selected_stroke,
                 depth: DepthMode3d::DepthTested,
             });
         }
@@ -357,7 +389,7 @@ impl EditorViewport {
                     .iter()
                     .copied()
                     .map(GizmoVisual3d::axis_colored),
-                0.25,
+                0.30,
             ));
         }
         frame

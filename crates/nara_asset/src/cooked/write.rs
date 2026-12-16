@@ -1,5 +1,6 @@
-use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
 
+#[cfg(feature = "cooked")]
 use zstd::zstd_safe;
 
 use super::{
@@ -10,6 +11,7 @@ use super::{
     resize_bytes,
 };
 
+#[cfg(feature = "cooked")]
 const ZSTD_LEVEL: i32 = 3;
 
 /// One borrowed cooked payload and its requested storage encoding.
@@ -229,6 +231,13 @@ fn encode_payload<'a>(
             lz4_flex::block::compress_into(input.bytes, scratch)
                 .map_err(|source| NpakError::Compress { reference, source })?
         }
+        #[cfg(not(feature = "cooked"))]
+        NpakCompression::Zstd => {
+            encode_portable_zstd(input.bytes, scratch)
+                .map_err(|source| NpakError::CompressZstd { reference, source })?;
+            scratch.len()
+        }
+        #[cfg(feature = "cooked")]
         NpakCompression::Zstd => {
             let capacity = zstd_safe::compress_bound(input.bytes.len());
             if scratch.len() < capacity {
@@ -237,7 +246,7 @@ fn encode_payload<'a>(
             zstd_safe::compress(scratch.as_mut_slice(), input.bytes, ZSTD_LEVEL).map_err(
                 |code| NpakError::CompressZstd {
                     reference,
-                    source: io::Error::other(zstd_safe::get_error_name(code)),
+                    source: std::io::Error::other(zstd_safe::get_error_name(code)),
                 },
             )?
         }
@@ -250,6 +259,33 @@ fn encode_payload<'a>(
     } else {
         Ok((input.bytes, NpakCompression::None))
     }
+}
+
+/// Add the required NPAK content size to ruzstd's streaming frame. A single segment
+/// caps the window at the entry length for short payloads. Larger entries retain the
+/// encoder's small history window. Blocks and the optional checksum are unchanged.
+#[cfg(any(not(feature = "cooked"), test))]
+pub(super) fn encode_portable_zstd(input: &[u8], scratch: &mut Vec<u8>) -> std::io::Result<()> {
+    use crate::zstd_frame::{header, invalid};
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+    let frame = compress_to_vec(input, CompressionLevel::Fastest);
+    let window = header(&frame)?.window;
+    let descriptor = frame[4];
+    if descriptor & !0x04 != 0 {
+        return Err(invalid("unexpected streaming Zstd header"));
+    }
+    let single = window > input.len() as u64;
+    scratch.clear();
+    scratch.extend_from_slice(&frame[..4]);
+    // RFC 8878, section 3.1.1.1. A four-byte size covers all admitted NPAK entries.
+    scratch.push(descriptor | 0x80 | if single { 0x20 } else { 0 });
+    if !single {
+        scratch.push(frame[5]);
+    }
+    scratch.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    scratch.extend_from_slice(&frame[6..]);
+    Ok(())
 }
 
 fn encode_row(entry: &NpakEntry) -> [u8; TOC_ROW_BYTES] {

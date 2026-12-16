@@ -478,7 +478,7 @@ fn validate_extent(extent: ImageExtent) -> Result<(), CookedImageError> {
     Ok(())
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "cooked"))]
 fn encode_zstd(input: &[u8]) -> io::Result<Vec<u8>> {
     let mut compressor = zstd::bulk::Compressor::new(3)?;
     compressor.window_log(MAX_NIMG_ZSTD_WINDOW_BYTES.ilog2())?;
@@ -486,27 +486,27 @@ fn encode_zstd(input: &[u8]) -> io::Result<Vec<u8>> {
     compressor.compress(input)
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", not(feature = "cooked")))]
 fn encode_zstd(input: &[u8]) -> io::Result<Vec<u8>> {
     Ok(encode_portable_zstd(input))
 }
 
-#[cfg(any(target_family = "wasm", test))]
+#[cfg(any(target_family = "wasm", not(feature = "cooked"), test))]
 fn encode_portable_zstd(input: &[u8]) -> Vec<u8> {
     use ruzstd::encoding::{CompressionLevel, compress_to_vec};
     compress_to_vec(input, CompressionLevel::Fastest)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "cooked"))]
 fn decode_zstd(encoded: &[u8], output: &mut [u8]) -> io::Result<usize> {
     zstd_frame_window(encoded, output.len())?;
     zstd_frame::decode_native(encoded, output)
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", not(feature = "cooked")))]
 use decode_portable_zstd as decode_zstd;
 
-#[cfg(any(target_family = "wasm", test))]
+#[cfg(any(target_family = "wasm", not(feature = "cooked"), test))]
 fn decode_portable_zstd(encoded: &[u8], output: &mut [u8]) -> io::Result<usize> {
     let window = zstd_frame_window(encoded, output.len())?;
     zstd_frame::decode_portable(encoded, output, window)
