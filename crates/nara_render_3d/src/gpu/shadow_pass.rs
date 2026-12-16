@@ -364,19 +364,15 @@ impl DeviceData {
                     && limits.standalone(mesh.aux().is_some(), material.custom.is_some())
             });
 
-            let proxy = draw.multi.filter(|_| csm).map_or(0, |m| m.proxy_arguments);
-            let lod_count = 1 + draw.multi.map_or(0, |m| m.lod_count) + u32::from(proxy != 0);
-            let padding = if far && proxy != 0 {
-                record.scene.instances.proxy_padding(draw.entity)
-            } else {
-                0.0
-            };
+            let proxy = draw
+                .multi
+                .filter(|_| csm)
+                .and_then(|_| record.scene.instances.shadow_proxy(draw.entity));
+            let lod_count = 1 + draw.multi.map_or(0, |m| m.lod_count) + u32::from(proxy.is_some());
+            let padding = proxy.filter(|_| far).map_or(0.0, |proxy| proxy.padding);
             for &index in slots {
                 let draw = &record.scene.instances.draws[index];
-                if eligible_indirect
-                    && padding.is_finite()
-                    && let Some(bounds) = draw.bounds
-                {
+                if eligible_indirect && let Some(bounds) = draw.bounds {
                     let key = IndirectShadowKey {
                         entity: (draw.multi.is_some() || material.custom.is_some())
                             .then_some(draw.entity),
@@ -399,7 +395,7 @@ impl DeviceData {
                     let template_cost = if existing.is_none() {
                         index_ranges(mesh).count() as u32
                             + draw.multi.map_or(0, |m| m.lod_arguments as u32)
-                            + proxy
+                            + proxy.map_or(0, |proxy| proxy.arguments)
                     } else {
                         0
                     };
@@ -525,9 +521,11 @@ impl DeviceData {
                     (None, None),
                     true,
                 )?;
-                if far {
-                    prepared.prepare_proxy(context, record.scene)?;
-                }
+                let proxy_padding = if far {
+                    prepared.prepare_proxy(context, record.scene)?
+                } else {
+                    0.0
+                };
                 let lod_count = prepared.lod_count();
                 let mut lod_commands = [0u32; 4];
                 let mut lod_submeshes = [0u32; 4];
@@ -569,11 +567,7 @@ impl DeviceData {
                     lod_slot_bases,
                     lod_thresholds: thresholds,
                     proxy_command: lod_commands[3],
-                    proxy_padding: if prepared.has_proxy() {
-                        record.scene.instances.proxy_padding(draw.entity)
-                    } else {
-                        0.0
-                    },
+                    proxy_padding,
                 });
                 self.commands.push(prepared);
                 self.indirect_shadow_groups.push(IndirectShadowGroup {

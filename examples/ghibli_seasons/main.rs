@@ -66,6 +66,10 @@ Usage:
                  [--quality TIER] [--lite] [--skip LIST] [--raw-pbr]
   ghibli_seasons --help
 
+--bench reports offscreen GPU-equivalent throughput from median GPU timestamps.
+Run interactively with NARA_RENDER_STATS=1 for primary-window Present interval
+P50/P95 in ms, including CPU work and swapchain pacing.
+
 Pass --skip once with a comma-separated list of targets
   grass,forest,tree-shadows,clouds,shadows,gi,fog,reflection,
   cloud-deck,hero-clouds,godrays,froxel-fog,particles

@@ -216,14 +216,15 @@ impl DrawCommand {
         &mut self,
         context: &mut RenderPassContext<'_>,
         scene: &Scene,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<f32, WgpuRenderError> {
         let draw = &scene.instances.draws[self.index];
-        if draw.multi.is_some_and(|m| m.proxy_arguments != 0)
+        if draw.multi.is_some()
             && let Some(proxy) = scene.instances.shadow_proxy(draw.entity)
         {
-            self.lods[2] = Some((context.mesh_buffers(&proxy.0)?, proxy.clone()));
+            self.lods[2] = Some((context.mesh_buffers(&proxy.mesh.0)?, proxy.mesh.clone()));
+            return Ok(proxy.padding);
         }
-        Ok(())
+        Ok(0.0)
     }
     pub(super) fn has_proxy(&self) -> bool {
         self.lods[2].is_some()

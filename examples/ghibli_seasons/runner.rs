@@ -267,7 +267,20 @@ pub fn run_bench(
             *peak = (*peak).max(count);
         }
     }
-    println!("{}", runner.timing_summary());
+    let timing = runner.timing_summary();
+    println!("Offscreen | {timing}");
+    if let Some(gpu) = timing.gpu.filter(|gpu| !gpu.median.is_zero()) {
+        let gpu_ms = gpu.median.as_secs_f64() * 1000.0;
+        println!(
+            "gpu_equivalent_fps={:.2} (1000 / GPU timestamp P50 ms, offscreen throughput)",
+            1000.0 / gpu_ms
+        );
+    } else {
+        println!("gpu_equivalent_fps=unavailable (no positive GPU timestamp P50)");
+    }
+    println!(
+        "windowed_present_p50_ms=n/a windowed_present_p95_ms=n/a (no swapchain). Run interactively with NARA_RENDER_STATS=1 for Present pacing."
+    );
     for ((label, total), peak) in [
         "buffers",
         "textures",

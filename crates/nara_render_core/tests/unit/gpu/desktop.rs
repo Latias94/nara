@@ -11,6 +11,100 @@ use crate::{
 use super::*;
 
 #[test]
+fn present_pacing_reports_successive_primary_intervals_across_reporting_windows() {
+    let mut world = World::new();
+    world.insert_resource(PrimaryWindowId::default());
+    let mut pacing = PresentPacing::default();
+    let mut now = Instant::now();
+    let mode = wgpu::PresentMode::Fifo;
+    pacing.present(&world, WindowId::PRIMARY, 1, mode, now);
+    assert!(pacing.report().contains("windowed_present_p50_ms=n/a"));
+    for ms in 1..=20 {
+        now += Duration::from_millis(ms);
+        pacing.present(&world, WindowId::PRIMARY, 1, mode, now);
+    }
+    let report = pacing.report();
+    assert!(report.contains("windowed_present_p50_ms=10.500 windowed_present_p95_ms=19.000"));
+    assert!(report.contains("Fifo, n=20"));
+    now += Duration::from_millis(7);
+    pacing.present(&world, WindowId::PRIMARY, 1, mode, now);
+    assert!(pacing.report().contains("windowed_present_p95_ms=7.000"));
+    world.insert_resource(PrimaryWindowId(WindowId::new(2)));
+    pacing.present(&world, WindowId::new(2), 1, mode, now);
+    assert!(pacing.intervals.is_empty());
+    pacing.present(
+        &world,
+        WindowId::new(2),
+        1,
+        wgpu::PresentMode::Immediate,
+        now,
+    );
+    assert!(pacing.intervals.is_empty());
+}
+
+#[test]
+fn present_pacing_excludes_primary_downtime_while_secondary_keeps_presenting() {
+    let mut world = World::new();
+    world.insert_resource(PrimaryWindowId::default());
+    let handles = BackendWindowHandles::default();
+    let start = Instant::now();
+    let mut driver = DesktopPresentationDriver {
+        stats: Some(PresentationStats {
+            start,
+            presents: 0,
+            pacing: PresentPacing::default(),
+        }),
+        ..Default::default()
+    };
+    let primary = WindowId::PRIMARY;
+    let secondary = WindowId::new(2);
+    let present = |driver: &mut DesktopPresentationDriver, world: &World, id, generation, ms| {
+        driver.stats.as_mut().unwrap().pacing.present(
+            world,
+            id,
+            generation,
+            wgpu::PresentMode::Fifo,
+            start + Duration::from_millis(ms),
+        );
+    };
+    present(&mut driver, &world, primary, 1, 0);
+    driver.clear_display(&mut world, &handles, secondary);
+    present(&mut driver, &world, primary, 1, 16);
+    assert_eq!(
+        driver.stats.as_ref().unwrap().pacing.intervals,
+        [Duration::from_millis(16)]
+    );
+    driver.clear_display(&mut world, &handles, primary);
+    present(&mut driver, &world, secondary, 1, 2000);
+    assert!(driver.stats.as_ref().unwrap().pacing.last.is_none());
+    present(&mut driver, &world, primary, 1, 3000);
+    present(&mut driver, &world, secondary, 1, 3005);
+    present(&mut driver, &world, primary, 1, 3012);
+    assert_eq!(
+        driver.stats.as_ref().unwrap().pacing.intervals,
+        [Duration::from_millis(12)]
+    );
+    // A complete detach and rebind can also happen between maintenance calls.
+    present(&mut driver, &world, primary, 2, 8000);
+    present(&mut driver, &world, primary, 2, 8018);
+    assert_eq!(
+        driver.stats.as_ref().unwrap().pacing.intervals,
+        [Duration::from_millis(18)]
+    );
+    driver.detach_display(&mut world, &handles);
+    present(&mut driver, &world, primary, 2, 13000);
+    assert!(
+        driver
+            .stats
+            .as_mut()
+            .unwrap()
+            .pacing
+            .report()
+            .contains("windowed_present_p95_ms=n/a")
+    );
+}
+
+#[test]
 fn a1_fake_windows_skip_non_ready_surfaces_and_reject_stale_geometry() {
     use crate::{
         WorldPointer,
