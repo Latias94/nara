@@ -594,13 +594,7 @@ pub(super) fn plan(
         .is_some();
     let opaque_snapshot = scene_color_copy.filter(|_| scene_color_opaque);
     let mut capture = |pass, cloud| {
-        materials.capture_opaque_replay(
-            &renderer.scene,
-            batches,
-            pass,
-            cloud,
-            &renderer.draws.instances,
-        );
+        materials.capture_opaque_replay(&renderer.scene, batches, pass, cloud);
     };
     let replay_reads = |depth, step| {
         std::iter::once(depth)
@@ -861,7 +855,6 @@ pub(super) fn plan(
             graph.has_shared_transient_consumer(Outline3d::MASK_LABEL),
             cloud,
         ),
-        &renderer.draws.instances,
     );
     renderer
         .shared_plans

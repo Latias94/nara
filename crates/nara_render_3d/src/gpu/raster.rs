@@ -564,23 +564,22 @@ impl DeviceData {
             }
         }
         pass.set_bind_group(1, &record.data.geometry, &[]);
+        let mut state = crate::gpu::draw::DrawState::default();
         let mut bound_view = None;
         for (command, batch) in self.commands.iter().zip(batches) {
             let draw = &record.scene.instances.draws[batch.draw];
             if let ColorLayer::Transparent { vfx: Some(vfx), .. } = &mut layer {
-                let effect_draws =
-                    vfx.draw_before(&mut pass, record.batches.camera.distance(draw.center));
-                if effect_draws != 0 {
-                    draws += effect_draws;
-                    pass.set_bind_group(1, &record.data.geometry, &[]);
-                    bound_view = None;
-                }
+                draws += vfx.draw_before(&mut pass, record.batches.camera.distance(draw.center));
+                // External encoders may change bindings even when they emit no draws.
+                pass.set_bind_group(1, &record.data.geometry, &[]);
+                bound_view = None;
+                state = Default::default();
             }
             if bound_view != Some(command.view) {
                 pass.set_bind_group(0, bindings.groups.get(command.view)?, &[]);
                 bound_view = Some(command.view);
             }
-            draws += command.draw_batch(&mut pass, record, batch, false);
+            draws += command.draw_batch(&mut state, &mut pass, record, batch, false);
         }
         if let ColorLayer::Transparent {
             vfx: Some(vfx),

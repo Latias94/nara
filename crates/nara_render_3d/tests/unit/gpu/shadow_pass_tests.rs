@@ -62,3 +62,20 @@ fn shadow_distance_and_cascade_bias() {
         1.
     );
 }
+
+#[test]
+fn shadow_cull_compacts_only_dirty_cascades_and_preserves_atlas_indices() {
+    assert_eq!(dirty_mask([1, 1, 0]), 0b011);
+    assert_eq!(dirty_mask([1, 1, 1]), 0b111);
+    for mask in 0..8 {
+        let flags = std::array::from_fn(|i| u8::from(mask & (1 << i) != 0));
+        let dirty = dirty_mask(flags);
+        assert_eq!(dirty, mask);
+        let layers: Vec<_> = (0..3)
+            .filter(|i| dirty & (1 << i) != 0)
+            .map(|i| compact_layer(dirty, i))
+            .collect();
+        assert_eq!(layers, (0..mask.count_ones()).collect::<Vec<_>>());
+    }
+    assert_eq!(compact_layer(u64::MAX, 63), 63);
+}

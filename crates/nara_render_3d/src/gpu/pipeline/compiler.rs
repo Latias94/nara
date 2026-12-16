@@ -211,18 +211,7 @@ impl PipelineCompiler {
             | PassPipeline::Shadow(key) => key.has_aux,
             PassPipeline::Sky(..) => false,
         };
-        let vertex = match (vertex, indirect, has_aux) {
-            ("vs_mesh", true, true) => "vs_mesh_indirect_aux",
-            ("vs_mesh", true, false) => "vs_mesh_indirect",
-            ("vs_mesh", false, true) => "vs_mesh_aux",
-            ("vs_shadow", true, true) => "vs_shadow_indirect_aux",
-            ("vs_shadow", true, false) => "vs_shadow_indirect",
-            ("vs_shadow", false, true) => "vs_shadow_aux",
-            ("vs", true, true) => "vs_indirect_aux",
-            ("vs", true, false) => "vs_indirect",
-            ("vs", false, true) => "vs_aux",
-            _ => vertex,
-        };
+        let vertex = nara_pbr_shader::replay::vertex_entry(vertex, indirect, has_aux);
         let replay_vertex = replay
             .filter(|_| matches!(kind, PassPipeline::Motion(..)))
             .map(|shader| format!("{}{}", shader.prefix, vertex));
@@ -356,8 +345,11 @@ impl ReplayShaders {
         let per_sample = samples == MsaaSamples::X4;
         let replay = &mut self.motion[usize::from(per_sample)];
         if replay.is_none() {
-            let (prefix, source) =
-                ReplayShader::append_source(source, "nara_motion_", motion_extension(per_sample));
+            let (prefix, source) = nara_pbr_shader::replay::append_source(
+                source,
+                "nara_motion_",
+                motion_extension(per_sample),
+            );
             let source = shader
                 .motion_parameter_source(&source, &prefix)
                 .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
@@ -430,21 +422,9 @@ impl ReplayShader {
     }
 
     fn append(device: &wgpu::Device, material: &str, base_prefix: &str, extension: &str) -> Self {
-        let (prefix, source) = Self::append_source(material, base_prefix, extension);
+        let (prefix, source) =
+            nara_pbr_shader::replay::append_source(material, base_prefix, extension);
         Self::new(device, prefix, Cow::Owned(source))
-    }
-
-    pub(super) fn append_source(
-        material: &str,
-        base_prefix: &str,
-        extension: &str,
-    ) -> (String, String) {
-        let mut prefix = base_prefix.to_owned();
-        while material.contains(&prefix) {
-            prefix.push('_');
-        }
-        let extension = extension.replace(base_prefix, &prefix);
-        (prefix, format!("{material}\n\n{extension}"))
     }
 
     fn new(device: &wgpu::Device, prefix: String, source: Cow<'_, str>) -> Self {

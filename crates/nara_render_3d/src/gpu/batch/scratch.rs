@@ -1,11 +1,12 @@
 use crate::gpu::{gpu_driven::standalone_indirect, shadows::casts_shadow};
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use super::*;
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct BatchKey {
     pub(super) mesh: usize,
+    pub(super) host: Option<Entity>,
     pub(super) surface: Option<usize>,
     pub(super) material: FrameMaterial,
     pub(super) layer: DrawLayer,
@@ -17,13 +18,33 @@ pub(super) struct BatchKey {
 
 #[derive(Default)]
 pub(in crate::gpu) struct BatchScratch {
+    #[cfg(test)]
+    pub(super) projected_checks: usize,
+    #[cfg(test)]
+    pub(super) host_admissions: usize,
     pub(super) visible: Vec<(usize, DrawLayer, f32, bool, bool)>,
     pub(super) groups: HashMap<BatchKey, usize>,
     pub(super) members: Vec<(usize, u32)>,
-    admitted_multis: HashSet<(Entity, bool, bool)>,
 }
 
 impl BatchScratch {
+    fn too_small(
+        &mut self,
+        draw: &Draw,
+        clip: nara_core::Mat4,
+        viewport: [f32; 2],
+        minimum: f32,
+    ) -> bool {
+        minimum > 0.0
+            && draw.bounds.is_some_and(|bounds| {
+                #[cfg(test)]
+                {
+                    self.projected_checks += 1;
+                }
+                too_small_projected(bounds, clip, viewport, minimum)
+            })
+    }
+
     pub(in crate::gpu) fn append_probe(
         &mut self,
         scene: &Scene,
@@ -51,23 +72,31 @@ impl BatchScratch {
     pub(super) fn append_view(
         &mut self,
         scene: &Scene,
-        (target, view, camera, frustum, viewport, min_screen_pixels, visibility, culling): (
-            RenderTarget,
-            RenderViewId,
-            Camera,
-            Frustum,
-            nara_render_core::ViewportRect,
-            f32,
-            &ViewVisibility,
-            Option<&mut CullAdmission<'_>>,
-        ),
+        ViewInput {
+            target,
+            view,
+            camera,
+            frustum,
+            min_screen_pixels,
+            visibility,
+            culling,
+            samples,
+            shadow_samples,
+        }: ViewInput<'_, '_>,
         shading: CameraShading3d,
         accepts: impl Fn(&Draw, &super::super::instances::Material) -> bool,
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(bool, bool), &'static str> {
         self.visible.clear();
-        self.admitted_multis.clear();
+        let viewport = view.viewport;
+        samples.clear();
+        shadow_samples.clear();
+        #[cfg(test)]
+        {
+            self.projected_checks = 0;
+            self.host_admissions = 0;
+        }
         let mut shadow_casters = false;
         let mut decal_exclusions = false;
         let mut has_visible_pbr = false;
@@ -75,116 +104,172 @@ impl BatchScratch {
         let (mut arguments, mut instances) = culling.as_ref().map_or((0, 0), |admission| {
             (admission.limits.arguments, admission.limits.instances)
         });
+        let mut remaining_slots = culling.as_ref().map_or(0, |admission| {
+            // Main and recovery each need one slot per potential LOD.
+            let bytes = 2 * crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE;
+            (admission.limits.max_storage_bytes / bytes).min(u64::from(u32::MAX / 2)) as usize
+        });
         let clip = camera.mapping.world_to_clip_matrix();
         let viewport_size = [
             viewport.physical_width as f32,
             viewport.physical_height as f32,
         ];
-        for (index, draw) in scene.instances.draws.iter().enumerate() {
+        for (draw, slots) in scene.instances.host_spans() {
+            let mut shadow_sampled = 0u8;
+            let mut admitted = 0u8;
+            let mut rejected = 0u8;
+            let mut sampled = 0u8;
+            let slot_cost = 1 + draw.multi.map_or(0, |m| m.lod_count as usize);
             if !visibility.includes(draw) {
                 continue;
             }
-            shadow_casters |= !shadow_casters && casts_shadow(scene, draw);
-            if !scene.instances.shows(target, view, draw) {
-                continue;
-            }
-            if min_screen_pixels > 0.0
-                && draw.bounds.is_some_and(|bounds| {
-                    too_small_projected(bounds, clip, viewport_size, min_screen_pixels)
-                })
-            {
-                continue;
-            }
+            // Off-camera casters still need shadow pipelines. Sample each variant
+            // before camera rejection so request capture never scans the instance list.
             let material = scene.instances.materials.get(draw.material);
-            // Camera-only rejection must leave the shadow caster set intact.
-            if !accepts(draw, material) {
-                continue;
-            }
             let layer = DrawLayer::for_view(material.alpha, draw, shading);
             let mesh = &draw.mesh.0;
-            let multi = draw
-                .multi
-                .map(|_| (draw.entity, draw.double_sided, draw.reflected));
-            let already_admitted = multi.is_some_and(|key| self.admitted_multis.contains(&key));
-            let lods = scene.instances.multi_lods(draw.entity);
-            let lod_args: usize = lods.map(|lod| index_ranges(&lod.mesh.0).count()).sum();
-            let slot_cost = 1;
-            let argument_cost = index_ranges(mesh).count() + lod_args;
-            let standalone = standalone_indirect(scene, draw);
-            let indirect = shading != CameraShading3d::Wireframe
-                && layer == DrawLayer::Opaque
-                && !draw.route.stock_transmission
-                && instances >= slot_cost
-                && material.images.targets().next().is_none()
-                && draw.bounds.is_some()
-                && (already_admitted || argument_cost <= arguments);
-            let indirect = if indirect && let Some(admission) = &mut culling {
-                if standalone {
-                    multi.is_some()
-                        && !draw.no_decal_receiver
-                        && mesh.attributes().skin.is_none()
-                        && mesh.morph_targets().is_empty()
-                        && !mesh.indices().is_empty()
-                        && admission
-                            .limits
-                            .standalone(mesh.aux().is_some(), material.custom.is_some())
-                        && material.custom.as_ref().is_none_or(|material| {
-                            material.textures().all(|image| image.target().is_none())
-                        })
-                } else {
-                    already_admitted
-                        || admission.pool.admit(
-                            &draw.mesh,
-                            admission.limits.pool,
-                            admission.frame,
-                        )?
-                }
-            } else {
-                false
-            };
-            let needs_cpu_frustum =
-                !indirect || draw.no_decal_receiver || (!has_visible_pbr && draw.route.pbr);
-            let in_frustum = if needs_cpu_frustum {
-                draw.bounds
-                    .is_none_or(|bounds| frustum.intersects_aabb(bounds))
-            } else {
-                false
-            };
-            if indirect {
-                instances -= slot_cost;
-                if !already_admitted {
-                    arguments -= argument_cost;
-                    if let Some(multi) = multi {
-                        self.admitted_multis
-                            .try_reserve(1)
-                            .map_err(|_| "3D indirect multi-mesh batches")?;
-                        self.admitted_multis.insert(multi);
+            let cpu_size = draw.multi.is_none()
+                || !scene.cpu_visibility.is_empty()
+                || scene.has_outlines
+                || draw.no_decal_receiver
+                || draw.has_lightmap_request();
+            for &index in slots {
+                let draw = &scene.instances.draws[index];
+                let variant = 1u8 << draw.winding_variant();
+                if shadow_sampled & variant == 0 {
+                    shadow_sampled |= variant;
+                    if (!shadow_casters || material.custom.is_some()) && casts_shadow(scene, draw) {
+                        shadow_casters = true;
+                        if material.custom.is_some() {
+                            shadow_samples
+                                .try_reserve(1)
+                                .map_err(|_| "3D shadow materials")?;
+                            shadow_samples.push(index);
+                        }
                     }
                 }
-            } else if !in_frustum {
-                continue;
-            }
-            self.visible
-                .try_reserve(1)
-                .map_err(|_| "3D visible draws")?;
-            has_visible_pbr |= draw.route.pbr && in_frustum;
-            decal_exclusions |= in_frustum && layer == DrawLayer::Opaque && draw.no_decal_receiver;
-            self.visible.push((
-                index,
-                layer,
-                if indirect {
-                    0.0
+                if !scene.instances.shows(target, view.id, draw) {
+                    continue;
+                }
+                // Camera-only rejection must leave the shadow caster set intact.
+                if !accepts(draw, material) {
+                    continue;
+                }
+                // Reject CPU consumers before reserving any mesh pool capacity.
+                if cpu_size && self.too_small(draw, clip, viewport_size, min_screen_pixels) {
+                    continue;
+                }
+                let already_admitted = admitted & variant != 0;
+                let mut argument_cost = 0;
+                let indirect = if instances == 0
+                    || slot_cost > remaining_slots
+                    || rejected & variant != 0
+                    || draw.bounds.is_none()
+                {
+                    false
+                } else if already_admitted {
+                    true
+                } else if let Some(admission) = &mut culling
+                    && shading != CameraShading3d::Wireframe
+                    && layer == DrawLayer::Opaque
+                    && !draw.route.stock_transmission
+                    && material.images.targets().next().is_none()
+                {
+                    #[cfg(test)]
+                    {
+                        self.host_admissions += 1;
+                    }
+                    argument_cost =
+                        index_ranges(mesh).count() + draw.multi.map_or(0, |m| m.lod_arguments);
+                    let fits = argument_cost <= arguments
+                        && if standalone_indirect(scene, draw) {
+                            draw.multi.is_some()
+                                && !draw.no_decal_receiver
+                                && mesh.attributes().skin.is_none()
+                                && mesh.morph_targets().is_empty()
+                                && !mesh.indices().is_empty()
+                                && admission
+                                    .limits
+                                    .standalone(mesh.aux().is_some(), material.custom.is_some())
+                                && material.custom.as_ref().is_none_or(|m| {
+                                    m.textures().all(|image| image.target().is_none())
+                                })
+                        } else {
+                            admission.pool.admit(
+                                &draw.mesh,
+                                admission.limits.pool,
+                                admission.frame,
+                            )?
+                        };
+                    if !fits {
+                        rejected |= variant;
+                    }
+                    fits
                 } else {
-                    camera.distance(draw.center)
-                },
-                indirect,
-                in_frustum,
-            ));
+                    false
+                };
+                if !cpu_size
+                    && !indirect
+                    && self.too_small(draw, clip, viewport_size, min_screen_pixels)
+                {
+                    continue;
+                }
+                let needs_cpu_frustum =
+                    !indirect || draw.no_decal_receiver || (!has_visible_pbr && draw.route.pbr);
+                let in_frustum = if needs_cpu_frustum {
+                    draw.bounds
+                        .is_none_or(|bounds| frustum.intersects_aabb(bounds))
+                } else {
+                    false
+                };
+                if indirect {
+                    instances -= 1;
+                    remaining_slots -= slot_cost;
+                    arguments -= argument_cost;
+                    admitted |= variant;
+                } else if !in_frustum {
+                    continue;
+                }
+                let sample_bit = if indirect { variant << 4 } else { variant };
+                if sampled & sample_bit == 0
+                    && let Some(custom) = &material.custom
+                {
+                    samples.try_reserve(1).map_err(|_| "3D material samples")?;
+                    samples.push(MaterialSample {
+                        index,
+                        layer,
+                        route: draw.route,
+                        selected: FrameMaterial::requested(draw.entity, custom),
+                        mesh: super::super::pipeline::MeshPipeline {
+                            indirect,
+                            ..super::super::pipeline::MeshPipeline::for_draw(draw, material.alpha)
+                        },
+                    });
+                    sampled |= sample_bit;
+                }
+                self.visible
+                    .try_reserve(1)
+                    .map_err(|_| "3D visible draws")?;
+                has_visible_pbr |= draw.route.pbr && in_frustum;
+                decal_exclusions |=
+                    in_frustum && layer == DrawLayer::Opaque && draw.no_decal_receiver;
+                self.visible.push((
+                    index,
+                    layer,
+                    if indirect {
+                        0.0
+                    } else {
+                        camera.distance(draw.center)
+                    },
+                    indirect,
+                    in_frustum,
+                ));
+            }
         }
         let start = u32::try_from(draw_indices.len()).map_err(|_| "3D draw instances")?;
         self.append_visible(
             scene,
-            |_, material| FrameMaterial::Custom(material.material_gen()),
+            FrameMaterial::requested,
             start,
             draw_indices,
             batches,
@@ -236,14 +321,11 @@ impl BatchScratch {
                 .then(|| BatchKey {
                     mesh: Arc::as_ptr(&draw.mesh.0) as usize,
                     surface: material.surface_binding(),
-                    material: if indirect && standalone_indirect(scene, draw) {
-                        FrameMaterial::Parameters(draw.entity)
-                    } else {
-                        material
-                            .custom
-                            .as_ref()
-                            .map_or(FrameMaterial::Stock, |custom| select(draw.entity, custom))
-                    },
+                    host: (indirect && standalone_indirect(scene, draw)).then_some(draw.entity),
+                    material: material
+                        .custom
+                        .as_ref()
+                        .map_or(FrameMaterial::Stock, |custom| select(draw.entity, custom)),
                     layer,
                     double_sided: draw.double_sided,
                     reflected: draw.reflected,
@@ -282,12 +364,21 @@ pub(super) fn append_batches(
             .map_err(|_| CAPACITY)?;
         draw_indices.resize(end as usize, 0);
     }
+    let mut previous = None;
     for (draw, layer, key) in visible {
         let indirect = key.as_ref().is_some_and(|key| key.indirect);
         let next = batches.len();
         let index = if let Some(key) = key {
-            groups.try_reserve(1).map_err(|_| CAPACITY)?;
-            *groups.entry(key).or_insert(next)
+            if let Some((prev, index)) = &previous
+                && *prev == key
+            {
+                *index
+            } else {
+                groups.try_reserve(1).map_err(|_| CAPACITY)?;
+                let index = *groups.entry(key).or_insert(next);
+                previous = Some((key, index));
+                index
+            }
         } else {
             next
         };

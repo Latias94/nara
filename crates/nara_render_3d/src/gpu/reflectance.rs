@@ -125,9 +125,14 @@ impl DeviceData {
         set_viewport(&mut raster, record.view.viewport);
         raster.set_bind_group(1, &record.data.geometry, &[]);
         let mut draws = 0;
+        let mut state = crate::gpu::draw::DrawState::default();
+        let mut bound_view = None;
         for (command, batch) in self.commands.iter().zip(batches) {
-            raster.set_bind_group(0, bindings.groups.get(command.view)?, &[]);
-            draws += command.draw_batch(&mut raster, record, batch, false);
+            if bound_view != Some(command.view) {
+                raster.set_bind_group(0, bindings.groups.get(command.view)?, &[]);
+                bound_view = Some(command.view);
+            }
+            draws += command.draw_batch(&mut state, &mut raster, record, batch, false);
         }
         drop(raster);
         self.commands.clear();

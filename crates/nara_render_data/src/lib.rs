@@ -19,6 +19,9 @@ pub mod animation;
 pub mod atmosphere3d;
 mod auto_exposure3d;
 mod canvas_group_2d;
+#[cfg(feature = "runtime")]
+pub mod cascade_fit;
+pub mod clusters;
 mod components2d;
 mod components3d;
 mod dirty_revision;
@@ -27,6 +30,16 @@ mod gi3d;
 mod gpu_particle_playback;
 mod gpu_particles2d;
 pub mod gpu_particles3d;
+#[cfg(feature = "runtime")]
+pub mod light_extraction;
+#[cfg(feature = "runtime")]
+pub mod local_shadows;
+pub mod lod_selection;
+pub mod morph_packing;
+pub mod skinning;
+#[cfg(feature = "runtime")]
+pub mod surface_packing;
+pub mod view_geometry;
 
 /// Suppresses decal projection onto the visible opaque or alpha-masked fragments of a mesh.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, nara_ecs::Component, nara_reflect::Schema)]

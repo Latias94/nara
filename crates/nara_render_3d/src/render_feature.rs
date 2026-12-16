@@ -156,7 +156,8 @@ pub struct FeatureTextureRead {
     pub optional: bool,
 }
 
-/// A shared texture's first write. Compute and preparation hooks can encode writes.
+/// A shared texture's first write, at Compute, DepthPrepare or Prepare.
+/// ShadowPrepare can be skipped for every cascade and only supports reads.
 #[derive(Clone, Copy, Debug)]
 pub struct FeatureTextureWrite {
     pub key: GraphResourceKey,
@@ -680,26 +681,7 @@ impl RenderFeature3dLocalShadowView<'_> {
     }
 }
 
-/// A shadow projection anchored before its translation can lose precision in f32.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ShadowProjection {
-    pub(crate) origin: Vec3,
-    pub(crate) relative: Mat4,
-}
-
-impl ShadowProjection {
-    pub(crate) fn relative_to(self, origin: Vec3) -> Mat4 {
-        let delta = origin.as_dvec3() - self.origin.as_dvec3();
-        let translation = self.relative.as_dmat4() * delta.extend(1.0);
-        Mat4::from_cols(
-            self.relative.x_axis,
-            self.relative.y_axis,
-            self.relative.z_axis,
-            translation.as_vec4(),
-        )
-    }
-}
-
+pub(crate) use nara_render_data::local_shadows::ShadowProjection;
 /// Camera and attachment information shared by a feature's preparation and recording.
 #[derive(Clone, Debug)]
 pub struct RenderFeature3dView<'a> {
@@ -802,6 +784,20 @@ fn missing_feature_pipeline(pipeline: ViewPipelineId) -> PluginError {
         plugin: crate::RENDER_3D_CORE_PLUGIN_ID,
         message: format!("register a Gpu3dPass for {pipeline:?} before adding its feature"),
     }
+}
+
+/// Depth contribution of a feature to one directional shadow cascade.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ShadowStability {
+    /// Redraw on every submission, including time-dependent displacement.
+    #[default]
+    Dynamic,
+    /// Increment the revision whenever depth or coverage can change. Bounds are
+    /// conservative world-space caster bounds and participate in invalidation.
+    /// Also report off-camera casters through `shadow_caster_bounds` for fitting.
+    Stable { revision: u64, bounds: Aabb3d },
+    /// Neither prepare nor draw this feature for the specified cascade.
+    Inactive,
 }
 
 /// Injects draws into a 3D view through [`crate::Gpu3dPass::register_feature`].
@@ -947,6 +943,12 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     /// Supplies conservative world bounds to include off-camera casters in the cascades.
     fn shadow_caster_bounds(&self, _view: &ExtractedView, _visit: &mut dyn FnMut(Aabb3d)) {}
+
+    /// Queried before command preparation. Stable features must account for all
+    /// inputs to their shadow pass, including shader animation and streamed assets.
+    fn shadow_stability(&self, _cascade: &RenderFeature3dShadowCasterView<'_>) -> ShadowStability {
+        ShadowStability::Dynamic
+    }
 
     fn prepare_shadow_cascade(
         &mut self,

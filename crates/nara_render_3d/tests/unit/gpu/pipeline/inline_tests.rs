@@ -1,7 +1,6 @@
 use naga::{AddressSpace, Binding, BuiltIn, ImageClass, ShaderStage, TypeInner};
 use nara_render_core::material::shader::{has_exact_entry_points, parse_wgsl, validate_wgsl};
 
-use super::compiler::ReplayShader;
 use super::*;
 use crate::Material3d;
 use crate::gpu::{
@@ -11,6 +10,7 @@ use crate::gpu::{
     local_shadows::TileData,
     reflections::{ProbeHeader, ReflectionProbeData},
 };
+use nara_pbr_shader::replay;
 
 #[test]
 fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
@@ -123,7 +123,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
             .into_iter()
             .chain(stock)
         {
-            let (prefix, source) = ReplayShader::append_source(
+            let (prefix, source) = replay::append_source(
                 base,
                 "nara_surface_",
                 crate::gpu::reflectance::reflectance_replay(tier),

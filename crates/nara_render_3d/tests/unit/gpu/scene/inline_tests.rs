@@ -1,4 +1,5 @@
 use nara_asset::model::VertexSkin;
+use nara_core::ViewMapping3d;
 use nara_scene::spatial::InheritedVisibility;
 
 use super::*;
@@ -39,8 +40,7 @@ fn orthographic_post_projection_measures_depth_from_the_camera_origin() {
     };
     let point = Vec3::new(0.0, 0.0, -7.0);
     let clip = world_to_clip.project_point3(origin + point);
-    let reconstructed = camera
-        .post_projection(Some(&settings))
+    let reconstructed = post_projection(camera, Some(&settings))
         .inverse()
         .project_point3(clip);
     assert!(reconstructed.abs_diff_eq(point, 1.0e-4));

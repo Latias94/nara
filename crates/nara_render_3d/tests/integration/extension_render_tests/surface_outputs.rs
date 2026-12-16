@@ -233,11 +233,13 @@ fn feature_surface_outputs_are_analytical_and_reactive_mask_is_on_demand() {
         assert!(!scheduled(&report));
         reactive.set(true);
         for frame in 0..8 {
-            let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+            let (output, report) = renderer.render_to_image(&world, &input).unwrap();
             assert!(scheduled(&report));
             if frame >= 4 {
                 assert_allocation_free(&report);
             }
+            drop(output);
+            wait_for_submission(&gpu, report.submission);
         }
         let slice = buffer.slice(..);
         let (sender, receiver) = std::sync::mpsc::channel();

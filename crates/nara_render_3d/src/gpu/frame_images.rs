@@ -59,14 +59,22 @@ pub(super) fn declare(
             continue;
         }
         let frusta: Vec<_> = plan.frusta(false).collect();
-        for draw in &scene.instances.draws {
+        for (draw, slots) in scene.instances.host_spans() {
             let material = scene.instances.materials.get(draw.material);
             let masked = shadows::coverage_alpha(material.alpha, draw.route.stock_transmission)
                 == PsoAlphaMode::Mask;
+            let padding =
+                if plan.cascades.is_some() && draw.multi.is_some_and(|m| m.proxy_arguments != 0) {
+                    scene.instances.proxy_padding(draw.entity)
+                } else {
+                    0.0
+                };
             if (masked || material.custom.is_some())
                 && view.visibility.includes(draw)
                 && shadows::casts_shadow(scene, draw)
-                && plan.intersects(draw, &frusta)
+                && slots
+                    .iter()
+                    .any(|&slot| plan.intersects(&scene.instances.draws[slot], &frusta, padding))
             {
                 if masked {
                     material.images.targets().for_each(&mut *read);

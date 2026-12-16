@@ -40,6 +40,16 @@ pub(in crate::gpu) enum FrameMaterial {
     Parameters(Entity),
 }
 
+impl FrameMaterial {
+    pub(in crate::gpu) fn requested(entity: Entity, material: &Material3d) -> Self {
+        // Parameter bindings include the entity's current and previous motion values.
+        if material.resource_layout().uniform_size().is_some() {
+            Self::Parameters(entity)
+        } else {
+            Self::Custom(material.material_gen())
+        }
+    }
+}
 #[derive(Clone)]
 pub(super) struct ValidatedMaterial {
     material: Material3d,
@@ -183,7 +193,7 @@ impl Pipelines {
         frame: u64,
     ) {
         let mut resources = ResourceResults::new();
-        for (entity, request) in requests.0 {
+        for (entity, request) in requests.by_entity {
             self.material_selection.remove(&entity);
             let mut state = self.promotions.remove(&entity).unwrap_or_default();
             let mut prepared = |material: &Material3d| {
@@ -375,15 +385,7 @@ impl Pipelines {
     ) -> FrameMaterial {
         self.material_selection.get(&entity).map_or(
             FrameMaterial::Fallback(requested.options().tier),
-            |active| {
-                if active.material.resource_layout().uniform_size().is_some() {
-                    // A draw binds one entity's current values and motion replay values.
-                    // Instances within a MultiMesh3d still share that entity's slot.
-                    FrameMaterial::Parameters(entity)
-                } else {
-                    FrameMaterial::Custom(active.material.material_gen())
-                }
-            },
+            |active| FrameMaterial::requested(entity, &active.material),
         )
     }
 

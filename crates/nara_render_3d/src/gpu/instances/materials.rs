@@ -112,6 +112,11 @@ pub(in crate::gpu) struct MaterialTable {
 }
 
 impl Material {
+    // Capturing resident textures can advance the generation of the stored copy.
+    pub(super) fn authored_generation(&self) -> Option<u64> {
+        self.key.shader.as_ref().map(|shader| shader.generation)
+    }
+
     pub(in crate::gpu) fn surface_binding(&self) -> Option<usize> {
         self.key.base
     }

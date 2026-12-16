@@ -1,12 +1,8 @@
 use nara_core::Mat4;
-use nara_render_core::ViewMapping3d;
+use nara_core::ViewMapping3d;
 
 use super::*;
 use crate::Projection3d;
-
-#[cfg(not(target_family = "wasm"))]
-#[path = "tests/render.rs"]
-mod render;
 
 fn grid(projection: Projection3d) -> ClusterGrid {
     grid_with_pose(projection, Mat4::IDENTITY)
@@ -164,10 +160,7 @@ fn cluster_lists_preserve_order_and_reject_oversized_bindings() {
     };
     let mut lists = ClusterLists::default();
     let limit = size_of::<u32>() as u64 * HEADER_WORDS as u64;
-    assert!(matches!(
-        lists.pack(entries(), limit),
-        Err(WgpuRenderError::Capacity(_))
-    ));
+    assert!(matches!(lists.pack(entries(), limit), Err(ClusterCapacity)));
     let words = lists.pack(entries(), 1 << 20).unwrap();
     let cells = &words[..HEADER_WORDS];
     let occupied = cells.windows(2).filter(|range| range[0] < range[1]);
@@ -211,7 +204,7 @@ fn combined_view_tables_preserve_relative_offsets_and_share_the_binding_limit() 
     let bytes = size_of_val(words) as u64;
     assert!(matches!(
         lists.pack_view(Some(entries([7, 3])), Some(entries([1, 0])), bytes - 1),
-        Err(WgpuRenderError::Capacity("3D cluster lists")),
+        Err(ClusterCapacity),
     ));
 
     let (words, offset) = lists

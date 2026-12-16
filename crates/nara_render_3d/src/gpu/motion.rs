@@ -286,7 +286,8 @@ impl MotionFrame {
                 continue;
             };
             let batches = draws.view(view.id)?;
-            let temporal = batches.camera.prepare_temporal(
+            let temporal = super::scene::prepare_temporal(
+                batches.camera,
                 context,
                 view,
                 context.target.extent,
@@ -882,13 +883,14 @@ impl DeviceData {
         let mut draws = 1;
         if upload.joints.is_some() {
             pass.set_bind_group(1, &record.data.geometry, &[]);
+            let mut state = crate::gpu::draw::DrawState::default();
             let mut bound_view = None;
             for (command, batch) in self.commands.iter().zip(batches) {
                 if bound_view != Some(command.view) {
                     pass.set_bind_group(0, views.get(command.view)?, &[]);
                     bound_view = Some(command.view);
                 }
-                draws += command.draw_batch(&mut pass, record, batch, false);
+                draws += command.draw_batch(&mut state, &mut pass, record, batch, false);
             }
         }
         drop(pass);

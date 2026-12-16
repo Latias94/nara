@@ -22,7 +22,7 @@ use super::{
     gpu_driven::CullLimits,
     instances::Draw,
     local_shadows::LocalShadows,
-    pipeline::FrameMaterial,
+    pipeline::{FrameMaterial, MeshPipeline},
     scene::{Camera, Scene, ViewVisibility},
     shadows::Cascades,
 };
@@ -69,6 +69,18 @@ pub(super) struct CullAdmission<'a> {
     pub(super) frame: u64,
 }
 
+struct ViewInput<'a, 'pool> {
+    target: RenderTarget,
+    view: &'a ExtractedView,
+    camera: Camera,
+    frustum: Frustum,
+    min_screen_pixels: f32,
+    visibility: &'a ViewVisibility,
+    culling: Option<&'a mut CullAdmission<'pool>>,
+    samples: &'a mut Vec<MaterialSample>,
+    shadow_samples: &'a mut Vec<usize>,
+}
+
 pub(super) use nara_render_data::meshlet::too_small_projected;
 
 fn visibility_clip(
@@ -92,6 +104,8 @@ fn visibility_clip(
 
 #[derive(Default)]
 pub(super) struct ViewDraws {
+    #[cfg(test)]
+    pub(super) rebatch_views: usize,
     views: HashMap<RenderViewId, usize>,
     batches: Vec<ViewBatches>,
     scratch: BatchScratch,
@@ -111,6 +125,10 @@ impl ViewDraws {
         culling: Option<CullAdmission<'_>>,
         min_screen_pixels: f32,
     ) {
+        #[cfg(test)]
+        {
+            self.rebatch_views = 0;
+        }
         self.views.clear();
         self.shared_atlas.take();
         self.instances.clear();
@@ -152,6 +170,11 @@ impl ViewDraws {
                     shading,
                     visibility: ViewVisibility::default(),
                     batches: Vec::new(),
+                    materials: Vec::new(),
+                    shadow_materials: Vec::new(),
+                    outline_materials: HashMap::new(),
+                    viewport: view.viewport,
+                    min_screen_pixels,
                     outlines: Vec::new(),
                     scene_color_opaque: 0,
                     transmission_opaque: 0,
@@ -169,22 +192,25 @@ impl ViewDraws {
             }
             let batches = &mut self.batches[slot];
             batches.camera = camera;
+            batches.viewport = view.viewport;
+            batches.min_screen_pixels = min_screen_pixels;
             batches.frustum = frustum;
             batches.shading = shading;
             batches.visibility = settings
                 .map(|view| view.visibility.clone())
                 .unwrap_or_default();
             batches.shadows = ShadowPlan::default();
-            let inputs = (
-                frame.target().logical_id(),
-                view.id,
+            let inputs = ViewInput {
+                target: frame.target().logical_id(),
+                view,
                 camera,
                 frustum,
-                view.viewport,
                 min_screen_pixels,
-                &batches.visibility,
-                culling.as_mut(),
-            );
+                visibility: &batches.visibility,
+                culling: culling.as_mut(),
+                samples: &mut batches.materials,
+                shadow_samples: &mut batches.shadow_materials,
+            };
             // Select a monomorphized filter once per view. The stock draw loop has
             // no additional per-instance branch or component lookup.
             (batches.shadow_casters, batches.has_decal_exclusions) =
@@ -245,6 +271,7 @@ impl ViewDraws {
                     )?
                 };
             batches.outlines.clear();
+            batches.outline_materials.clear();
             if scene.has_outlines
                 && index >= scene.first_outline_view
                 && settings.is_none_or(|view| view.outline.is_active())
@@ -255,6 +282,7 @@ impl ViewDraws {
                     &batches.batches,
                     &self.instances,
                     &mut batches.outlines,
+                    &mut batches.outline_materials,
                 )?;
             }
             batches.partition_layers(scene);
@@ -395,20 +423,27 @@ impl ViewDraws {
             };
             let start = first.instances.start;
             let indices = &self.instances[start as usize..last.instances.end as usize];
-            if !indices.iter().any(|&index| {
-                let draw = &scene.instances.draws[index as usize];
-                scene
-                    .instances
-                    .materials
-                    .get(draw.material)
+            if !view.materials.iter().any(|sample| {
+                let draw = &scene.instances.draws[sample.index];
+                let material = scene.instances.materials.get(draw.material);
+                let selected = material
                     .custom
                     .as_ref()
-                    .is_some_and(|material| {
-                        select(draw.entity, material)
-                            != FrameMaterial::Custom(material.material_gen())
-                    })
+                    .map_or(FrameMaterial::Stock, |m| select(draw.entity, m));
+                let mesh = MeshPipeline {
+                    indirect: sample.mesh.indirect,
+                    ..MeshPipeline::for_draw(draw, material.alpha)
+                };
+                selected != sample.selected
+                    || draw.route != sample.route
+                    || mesh != sample.mesh
+                    || DrawLayer::for_view(material.alpha, draw, view.shading) != sample.layer
             }) {
                 continue;
+            }
+            #[cfg(test)]
+            {
+                self.rebatch_views += 1;
             }
             self.scratch.visible.clear();
             self.scratch
@@ -442,12 +477,14 @@ impl ViewDraws {
             )?;
             if !view.outlines.is_empty() {
                 view.outlines.clear();
+                view.outline_materials.clear();
                 outline_batches(
                     scene,
                     &view.frustum,
                     &view.batches,
                     &self.instances,
                     &mut view.outlines,
+                    &mut view.outline_materials,
                 )?;
             }
             view.partition_layers(scene);
@@ -500,7 +537,21 @@ impl ViewDraws {
     }
 }
 
+/// One representative per visible host and pipeline variant, before admission.
+pub(super) struct MaterialSample {
+    pub(super) index: usize,
+    pub(super) layer: DrawLayer,
+    pub(super) mesh: MeshPipeline,
+    route: super::instances::MaterialRoute,
+    selected: FrameMaterial,
+}
+
 pub(super) struct ViewBatches {
+    pub(super) materials: Vec<MaterialSample>,
+    pub(super) shadow_materials: Vec<usize>,
+    pub(super) outline_materials: HashMap<(Entity, MeshPipeline), usize>,
+    pub(super) viewport: nara_render_core::ViewportRect,
+    pub(super) min_screen_pixels: f32,
     pub(super) camera: Camera,
     pub(super) frustum: Frustum,
     pub(super) shading: CameraShading3d,
@@ -564,12 +615,21 @@ impl ShadowPlan {
             .chain(self.local.iter().flat_map(|l| &l.matrices))
             .filter_map(|p| Frustum::from_clip_matrix(p.relative_to(self.eye)))
     }
-    pub(super) fn intersects(&self, draw: &Draw, frusta: &[Frustum]) -> bool {
+    pub(super) fn intersects(&self, draw: &Draw, frusta: &[Frustum], proxy_padding: f32) -> bool {
         !frusta.is_empty()
             && draw
                 .bounds
                 .and_then(|b| b.transformed(nara_core::Affine3A::from_translation(-self.eye)))
-                .is_none_or(|b| frusta.iter().any(|f| f.intersects_aabb(b)))
+                .is_none_or(|b| {
+                    frusta.iter().enumerate().any(|(i, f)| {
+                        if i == 2 && proxy_padding > 0.0 {
+                            super::instances::pad_vertex_bounds(b, proxy_padding)
+                                .is_none_or(|b| f.intersects_aabb(b))
+                        } else {
+                            f.intersects_aabb(b)
+                        }
+                    })
+                })
     }
 }
 impl ViewBatches {
@@ -586,7 +646,7 @@ impl ViewBatches {
                 draw.multi.is_some()
                     && self.visibility.includes(draw)
                     && super::shadows::casts_shadow(scene, draw)
-                    && self.shadows.intersects(draw, &frusta)
+                    && self.shadows.intersects(draw, &frusta, 0.0)
             })
             .all(|draw| self.shadows.lod(scene, draw) == other.shadows.lod(scene, draw))
     }
@@ -707,6 +767,7 @@ fn outline_batches(
     batches: &[DrawBatch],
     instances: &[u32],
     outlines: &mut Vec<DrawBatch>,
+    materials: &mut HashMap<(Entity, MeshPipeline), usize>,
 ) -> Result<(), &'static str> {
     for batch in batches {
         let mut start = batch.instances.start;
@@ -721,6 +782,21 @@ fn outline_batches(
         for run in indices.chunk_by(|&first, &second| outlined(first) == outlined(second)) {
             let end = start + run.len() as u32;
             if outlined(run[0]).is_some() {
+                // A batch has one mesh variant but may contain several hosts.
+                let entity = |index: u32| scene.instances.draws[index as usize].entity;
+                for host in run.chunk_by(|&a, &b| entity(a) == entity(b)) {
+                    let index = host[0] as usize;
+                    let draw = &scene.instances.draws[index];
+                    let material = scene.instances.materials.get(draw.material);
+                    if material.custom.is_some() {
+                        materials
+                            .try_reserve(1)
+                            .map_err(|_| "3D outline materials")?;
+                        materials
+                            .entry((draw.entity, MeshPipeline::for_draw(draw, material.alpha)))
+                            .or_insert(index);
+                    }
+                }
                 outlines.try_reserve(1).map_err(|_| "3D outline batches")?;
                 outlines.push(DrawBatch {
                     draw: run[0] as usize,

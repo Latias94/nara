@@ -1,4 +1,5 @@
 use super::*;
+use nara_asset::image::{ImageColorSpace, ImageFormat};
 
 fn scalar_images(extent: u32, value: u8, mips: u32) -> MaterialImages {
     let pixels = (0..mips)

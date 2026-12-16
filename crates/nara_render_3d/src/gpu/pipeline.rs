@@ -252,92 +252,10 @@ type PreparedPipeline = (wgpu::RenderPipeline, Option<wgpu::BindGroupLayout>);
 type PipelineCache = RenderPipelineCache<PipelineKey, Option<wgpu::BindGroupLayout>>;
 
 mod compiler;
-#[path = "pipeline/requests.rs"]
-mod direct_requests;
 mod groups;
 mod prewarm;
 mod promotion;
-mod requests {
-    pub(super) use super::direct_requests::MaterialRequest;
-    use super::{
-        super::{batch::ViewBatches, scene::Scene},
-        MsaaSamples,
-    };
-
-    use super::direct_requests::MaterialRequests as DirectRequests;
-
-    #[derive(Default)]
-    pub(super) struct Captured {
-        direct: DirectRequests,
-    }
-
-    #[derive(Default)]
-    pub(in crate::gpu) struct MaterialRequests(pub(super) Captured);
-
-    impl MaterialRequests {
-        pub(in crate::gpu) fn capture(
-            &mut self,
-            scene: &Scene,
-            view: &ViewBatches,
-            (format, samples): (wgpu::TextureFormat, MsaaSamples),
-            flags: (bool, bool),
-            instances: &[u32],
-        ) {
-            self.0
-                .direct
-                .capture(scene, view, (format, samples), flags, instances);
-            for batch in view
-                .opaque()
-                .iter()
-                .filter(|batch| batch.indirect.is_some())
-            {
-                let draw = &scene.instances.draws[batch.draw];
-                if let Some(request) = self.0.direct.0.get_mut(&draw.entity) {
-                    for passes in [&mut request.recorded, &mut request.candidate] {
-                        let variants: Vec<_> = passes
-                            .iter()
-                            .filter_map(|pass| pass.indirect_variant())
-                            .collect();
-                        passes.extend(variants);
-                    }
-                }
-            }
-            if view.shadows.cascades.is_some() || view.shadows.local.is_some() {
-                for request in self.0.direct.0.values_mut() {
-                    for passes in [&mut request.recorded, &mut request.candidate] {
-                        let variants: Vec<_> = passes
-                            .iter()
-                            .filter(|pass| matches!(pass, super::PassPipeline::Shadow(..)))
-                            .filter_map(|pass| pass.indirect_variant())
-                            .collect();
-                        passes.extend(variants);
-                    }
-                }
-            }
-        }
-    }
-
-    impl IntoIterator for Captured {
-        type Item = (nara_ecs::Entity, MaterialRequest);
-        type IntoIter = std::collections::hash_map::IntoIter<nara_ecs::Entity, MaterialRequest>;
-        fn into_iter(self) -> Self::IntoIter {
-            self.direct.0.into_iter()
-        }
-    }
-
-    impl std::ops::Deref for MaterialRequests {
-        type Target = DirectRequests;
-        fn deref(&self) -> &Self::Target {
-            &self.0.direct
-        }
-    }
-
-    impl std::ops::DerefMut for MaterialRequests {
-        fn deref_mut(&mut self) -> &mut Self::Target {
-            &mut self.0.direct
-        }
-    }
-}
+mod requests;
 mod view;
 
 use compiler::ReplayShaders;

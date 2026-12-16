@@ -28,11 +28,12 @@ use crate::{
     gpu::{
         lod::LodViews,
         readback::{capture_pixels, read_image},
-        scene::{Camera, Scene, ViewVisibility, rebase_projection},
+        scene::{Camera, Scene, ViewVisibility},
     },
 };
 
 use super::{CASCADE_COUNT, Cascades};
+use nara_render_data::view_geometry::rebase_projection;
 
 const CASCADE_RESOLUTION: u32 = 128;
 const CASCADE_PROJECTION: Projection3d = Projection3d::Orthographic {
@@ -980,5 +981,174 @@ fn csm_pending_write_blocks_reuse_and_abort_releases_staged_depth() {
             assert!(pass.csm.take_recycled(view.id).is_none());
         }
     }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn csm_feature_stability_compacts_dirty_layers_and_renders_far_shadow_proxy() {
+    use crate::{CascadeRedraw, GpuDrivenConfig, GpuDrivenMode, MultiMeshLod3d, ShadowStability};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct Caster {
+        revision: Arc<AtomicU64>,
+        calls: Arc<Mutex<[usize; 3]>>,
+    }
+    impl RenderFeature3d for Caster {
+        fn descriptor(&self) -> crate::FeatureDescriptor {
+            crate::FeatureDescriptor {
+                flags: crate::FeatureFlags::CAST_SHADOWS,
+                ..crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterOpaque)
+            }
+        }
+        fn shadow_stability(&self, layer: &RenderFeature3dShadowCasterView<'_>) -> ShadowStability {
+            match layer.cascade_index {
+                0 => ShadowStability::Dynamic,
+                1 => ShadowStability::Inactive,
+                _ => ShadowStability::Stable {
+                    revision: self.revision.load(Ordering::Relaxed),
+                    bounds: nara_core::Aabb3d::new(Vec3::splat(-16.), Vec3::ONE).unwrap(),
+                },
+            }
+        }
+        fn prepare_shadow_cascade(
+            &mut self,
+            layer: &RenderFeature3dShadowCasterView<'_>,
+            _: &mut RenderFeature3dPrepare<'_, '_>,
+            _: &mut crate::ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.calls.lock().unwrap()[layer.cascade_index] += 1;
+            Ok(())
+        }
+        fn draw(
+            &mut self,
+            _: &mut wgpu::RenderPass<'_>,
+            _: &mut crate::ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+    let (mut world, _, mut view) = oblique_cascade_scene();
+    let extent = Extent2d::new(256, 256).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    view.viewport = ViewportRect::from_extent(extent).unwrap();
+    view.target = RenderTarget::Image(image.image());
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(4., 4., 0.1)).unwrap()),
+        Transform3d::from_translation(Vec3::NEG_Z * 14.),
+    ));
+    let pose = |x| MultiMesh3dInstance {
+        transform: Affine3A::from_translation(Vec3::new(x, 0.65, -12.8)),
+        ..Default::default()
+    };
+    let mesh = geometry::cuboid(Vec3::splat(0.18)).unwrap();
+    let levels = [1., 2.].map(|min_distance| MultiMeshLod3d {
+        mesh: mesh.clone().into(),
+        min_distance,
+        max_screen_fraction: None,
+    });
+    let group = world
+        .spawn(
+            MultiMesh3d::from_mesh(mesh, MultiMesh3dInstances::new(vec![pose(0.3)]).unwrap())
+                .with_lods(levels),
+        )
+        .id();
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    eprintln!("CSM adapter {:?}", gpu.adapter().get_info());
+    let mut renderer = Renderer::new(gpu.clone());
+    let pipeline = nara_render_core::ViewPipelineId::RENDER_3D;
+    let mut pass = Gpu3dPass::default();
+    let revision = Arc::new(AtomicU64::new(1));
+    let calls = Arc::new(Mutex::new([0; 3]));
+    pass.register_feature(Caster {
+        revision: revision.clone(),
+        calls: calls.clone(),
+    });
+    renderer
+        .passes_mut()
+        .register_view_pass(pipeline, pass)
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut frame = 0;
+    let mut render = |world: &mut World, reason, commands: u32| {
+        spatial.run(world);
+        frame += 1;
+        let packet = cascade_frame(image, view, generation, frame, Vec3::ZERO);
+        let input = RenderInput::capture(world, packet);
+        let (output, report) = renderer.render_to_image(world, &input).unwrap();
+        let pixels = read_image(&gpu, &output);
+        let stats = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(pipeline)
+            .unwrap()
+            .cascade_stats(view.id)
+            .unwrap();
+        eprintln!(
+            "CSM feature frame {frame}: {stats:?} buffers={} textures={}",
+            report.work.created_buffer_calls, report.work.created_texture_calls
+        );
+        assert_eq!(stats.reasons[2], reason);
+        let redraw = u8::from(reason.is_some());
+        assert_eq!(stats.reused_cascades, [0, 0, 1 - redraw]);
+        assert_eq!(
+            std::mem::take(&mut *calls.lock().unwrap()),
+            [1, 0, redraw as usize]
+        );
+        if commands > 0 {
+            assert_eq!(stats.prepared_layers, [1, 1, redraw]);
+            let work = [commands, 2, commands];
+            assert_eq!(
+                stats.cull_work,
+                [work, work, if redraw == 1 { work } else { [0; 3] }]
+            );
+        } else {
+            assert_eq!(stats.cull_work, [[0; 3]; 3]);
+        }
+        if reason.is_none() {
+            assert_eq!(
+                (
+                    report.work.created_buffer_calls,
+                    report.work.created_texture_calls
+                ),
+                (0, 0)
+            );
+        }
+        pixels
+    };
+    let original = render(&mut world, Some(CascadeRedraw::Cold), 4);
+    assert!(original == render(&mut world, None, 4));
+    revision.store(2, Ordering::Relaxed);
+    assert!(original == render(&mut world, Some(CascadeRedraw::Casters), 4));
+    let proxy = geometry::cuboid(Vec3::new(0.85, 0.8, 0.2)).unwrap();
+    world.get_mut::<MultiMesh3d>(group).unwrap().shadow_proxy = Some(proxy.into());
+    let shadow = render(&mut world, Some(CascadeRedraw::Casters), 5);
+    assert!(
+        original
+            .iter()
+            .zip(&shadow)
+            .filter(|(a, b)| a[0].saturating_sub(b[0]) > 20)
+            .count()
+            > 100
+    );
+    capture_pixels("csm-base", MsaaSamples::Off, extent, &original);
+    capture_pixels("csm-proxy", MsaaSamples::Off, extent, &shadow);
+    assert!(shadow == render(&mut world, None, 4));
+    world
+        .get_mut::<MultiMesh3d>(group)
+        .unwrap()
+        .instances
+        .set_range(0, &[pose(0.85)])
+        .unwrap();
+    let moved = render(&mut world, Some(CascadeRedraw::Casters), 5);
+    assert!(moved != shadow && moved == render(&mut world, None, 4));
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
+    assert!(moved == render(&mut world, Some(CascadeRedraw::Settings), 0));
+    assert!(moved == render(&mut world, None, 0));
     renderer.check_errors().unwrap();
 }

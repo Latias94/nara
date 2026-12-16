@@ -4,7 +4,7 @@ use nara_asset::image::{ImageColorSpace, ImageExtent};
 use nara_scene::spatial::Transform3d;
 
 use super::*;
-use crate::gpu::local_shadows::{LocalShadows, MAX_TILES, POINT_FACE_COUNT};
+use crate::local_shadows::{LocalShadows, MAX_TILES, POINT_FACE_COUNT};
 
 #[test]
 fn incompatible_cookie_records_one_warning_per_live_entity_in_each_world() {
@@ -28,7 +28,7 @@ fn incompatible_cookie_records_one_warning_per_live_entity_in_each_world() {
     });
     let mut lights = SceneLights::default();
     for world in [&a, &b, &a, &b] {
-        lights.capture(world, ShadowConfig3d::default());
+        lights.capture(world, ShadowConfig3d::default(), |_| {}, |_, _| [0; 4]);
         assert_eq!(lights.directional.len(), 1);
         assert!(lights.directional[0].cookie.is_none());
     }
@@ -36,11 +36,11 @@ fn incompatible_cookie_records_one_warning_per_live_entity_in_each_world() {
     assert!(warned(&a).contains(&light_a));
     assert!(warned(&b).contains(&light_b));
     a.despawn(light_a);
-    lights.capture(&a, ShadowConfig3d::default());
+    lights.capture(&a, ShadowConfig3d::default(), |_| {}, |_, _| [0; 4]);
     assert!(warned(&a).is_empty());
     assert!(warned(&b).contains(&light_b));
     b.despawn(light_b);
-    lights.capture(&b, ShadowConfig3d::default());
+    lights.capture(&b, ShadowConfig3d::default(), |_| {}, |_, _| [0; 4]);
     assert!(warned(&b).is_empty());
 }
 
@@ -77,7 +77,7 @@ fn layer_masks_select_ambient_directional_and_local_lights_with_per_light_bias()
         ..Default::default()
     };
     let mut lights = SceneLights::default();
-    lights.capture(&world, config);
+    lights.capture(&world, config, |_| {}, |_, _| [0; 4]);
     let default = lights.for_layers(RenderLayers::DEFAULT);
     assert_eq!((default.directional_count, default.sun_shadow), (0, None));
     assert_eq!(
@@ -119,7 +119,7 @@ fn local_lights_with_unrepresentable_shadows_keep_their_radiance() {
     }
     let config = ShadowConfig3d::default();
     let mut lights = SceneLights::default();
-    lights.capture(&world, config);
+    lights.capture(&world, config, |_| {}, |_, _| [0; 4]);
     let lights = lights.for_layers(RenderLayers::DEFAULT);
     assert_eq!(lights.data.len(), 4);
     assert!(lights.data.iter().all(|light| light.radiance == [1.0; 3]));
@@ -154,7 +154,7 @@ fn shadow_atlas_admits_the_most_important_lights_within_the_tile_budget() {
     }
     let default = ShadowConfig3d::default();
     let mut lights = SceneLights::default();
-    lights.capture(&world, default);
+    lights.capture(&world, default, |_| {}, |_, _| [0; 4]);
     let lights = lights.for_layers(RenderLayers::DEFAULT);
     let plan = LocalShadows::new(
         &lights,
@@ -264,7 +264,7 @@ fn offscreen_lights_cannot_displace_visible_shadow_tiles() {
         ..Default::default()
     };
     let mut lights = SceneLights::default();
-    lights.capture(&world, config);
+    lights.capture(&world, config, |_| {}, |_, _| [0; 4]);
     let lights = lights.for_layers(RenderLayers::DEFAULT);
     let frustum =
         nara_scene::spatial::Frustum::from_clip_matrix(nara_core::Mat4::IDENTITY).unwrap();
@@ -290,7 +290,7 @@ fn local_atlas_keeps_point_faces_across_quality_tiers_and_device_limits() {
             });
         }
         let mut lights = SceneLights::default();
-        lights.capture(&world, ShadowConfig3d::default());
+        lights.capture(&world, ShadowConfig3d::default(), |_| {}, |_, _| [0; 4]);
         let lights = lights.for_layers(RenderLayers::DEFAULT);
         let plan = |config, limit| LocalShadows::new(&lights, Vec3::ZERO, &frustum, config, limit);
         for limit in [4096, 8192] {
@@ -325,4 +325,47 @@ fn local_atlas_keeps_point_faces_across_quality_tiers_and_device_limits() {
             6
         );
     }
+}
+
+#[test]
+fn cookie_callbacks_can_reenter_capture_without_holding_warning_lock() {
+    use std::cell::Cell;
+    let mut world = World::new();
+    world.init_resource::<CookieWarnings>();
+    let image = ImageAsset::new(
+        ImageExtent::new(4, 4),
+        ImageFormat::Bc7,
+        ImageColorSpace::Linear,
+        vec![0; 16],
+    )
+    .unwrap();
+    world.spawn((
+        DirectionalLight::default(),
+        EntityIdentity("0193a100-1111-7000-8000-000000000001".parse().unwrap()),
+        LightCookie3d::from_image(image),
+    ));
+    let warnings = &world.resource::<CookieWarnings>().0;
+    let reports = Cell::new(0);
+    let keys = Cell::new(0);
+    let config = ShadowConfig3d::default();
+    SceneLights::default().capture(
+        &world,
+        config,
+        |_| {
+            assert!(warnings.try_lock().is_ok());
+            reports.set(reports.get() + 1);
+            SceneLights::default().capture(
+                &world,
+                config,
+                |_| panic!("duplicate cookie warning"),
+                |_, _| [0; 4],
+            );
+        },
+        |_, _| {
+            assert!(warnings.try_lock().is_ok());
+            keys.set(keys.get() + 1);
+            [0; 4]
+        },
+    );
+    assert_eq!((keys.get(), reports.get()), (1, 1));
 }

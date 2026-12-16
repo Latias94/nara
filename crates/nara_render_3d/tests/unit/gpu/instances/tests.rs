@@ -1252,3 +1252,197 @@ fn multi_mesh_3d_sparse_and_consecutive_edits_extract_only_dirty_slots() {
     assert_eq!(table.extracted, 16);
     assert_eq!(dispersed_dirty.len(), 16);
 }
+
+#[test]
+fn static_mesh_custom_parameter_and_instance_changes_refresh_only_dirty_rows() {
+    let mut world = World::new();
+    let mesh = Mesh3d::from_mesh(triangle(MeshAttributes::default()));
+    let source = "fn lighting_custom(input: LightingCustomInput) -> vec3f {
+        return vec3f(material_parameters.value);
+    }";
+    let shader = Material3d::from_parameters(source, &Tint { value: 0.25 }).unwrap();
+    let ids: Vec<_> = world
+        .spawn_batch((0..64).map(|_| {
+            (
+                mesh.clone(),
+                shader.clone(),
+                MaterialInstanceData3d(Vec4::ONE),
+            )
+        }))
+        .collect();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    assert_eq!(table.mesh_calls, 64);
+    world.increment_change_tick();
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(table.mesh_calls, 0);
+    world
+        .get_mut::<Material3d>(ids[3])
+        .unwrap()
+        .set_parameters(&Tint { value: 0.8 })
+        .unwrap();
+    world.get_mut::<MaterialInstanceData3d>(ids[4]).unwrap().0 = Vec4::ZERO;
+    world.increment_change_tick();
+    refresh(&mut table, &world);
+    assert_eq!(table.mesh_calls, 2);
+    assert_eq!(table.data[4].custom, [0; 4]);
+    assert_eq!(
+        table
+            .materials
+            .get(table.draws[3].material)
+            .custom
+            .as_ref()
+            .unwrap()
+            .uniform_data(),
+        world.get::<Material3d>(ids[3]).unwrap().uniform_data()
+    );
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(table.mesh_calls, 0);
+}
+
+#[test]
+fn shadow_proxy_resolves_publications_and_invalidates_cached_hosts() {
+    let mut world = World::new();
+    let handle = allocate_anonymous_handle().unwrap();
+    let host = world.spawn(grove(3).with_shadow_proxy(handle)).id();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    assert!(table.shadow_proxy(host).is_none());
+    for _ in 0..2 {
+        let before = table.caster_revision;
+        world
+            .get_resource_or_init::<Assets<MeshAsset>>()
+            .insert(handle, triangle(MeshAttributes::default()));
+        refresh(&mut table, &world);
+        assert!(table.shadow_proxy(host).is_some());
+        assert_ne!(before, table.caster_revision);
+        refresh(&mut table, &world);
+        assert_eq!(table.extracted, 0);
+    }
+    world.resource_mut::<Assets<MeshAsset>>().remove(handle);
+    refresh(&mut table, &world);
+    assert!(table.shadow_proxy(host).is_none());
+}
+
+#[test]
+fn shadow_proxy_padding_covers_large_mesh_without_changing_camera_bounds() {
+    let mut world = World::new();
+    let proxy = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X * 3.0, Vec3::Y],
+        vec![0, 1, 2],
+        MeshAttributes::default(),
+    )
+    .unwrap();
+    let owner = world.spawn(grove(2).with_shadow_proxy(proxy)).id();
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .instances
+        .set_range(
+            1,
+            &[MultiMesh3dInstance {
+                transform: Affine3A::from_scale(Vec3::new(-2.0, 1.0, 1.0)),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let margin = table.proxy_padding(owner);
+    assert!((4.0..4.01).contains(&margin));
+    let bounds = table.draws[table.order[1]].bounds.unwrap();
+    assert_eq!(bounds.min().x, -2.0);
+    assert!(pad_vertex_bounds(bounds, margin).unwrap().min().x <= -6.0);
+    assert_eq!(table.host_spans().count(), 1);
+    assert_eq!(table.host_variants(table.order.iter().copied()).count(), 2);
+}
+
+#[test]
+fn static_mesh_detects_bypassed_instance_bits_once() {
+    let mut world = World::new();
+    let mesh = Mesh3d::from_mesh(triangle(MeshAttributes::default()));
+    let ids: Vec<_> = world
+        .spawn_batch((0..3).map(|_| (mesh.clone(), MaterialInstanceData3d(Vec4::ZERO))))
+        .collect();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    world.increment_change_tick();
+    refresh(&mut table, &world);
+    assert_eq!(table.mesh_calls, 0);
+    let value = Vec4::new(-0.0, 0.0, 0.0, 0.0);
+    world
+        .get_mut::<MaterialInstanceData3d>(ids[1])
+        .unwrap()
+        .bypass_change_detection()
+        .0 = value;
+    let slot = table.authored_slot(ids[1]).unwrap();
+    assert_eq!(refresh(&mut table, &world), [slot]);
+    assert_eq!(table.mesh_calls, 1);
+    assert_eq!(table.data[slot].custom, value.to_array().map(f32::to_bits));
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(table.mesh_calls, 0);
+}
+
+#[test]
+fn static_mesh_textured_custom_material_keeps_authored_generation() {
+    use nara_asset::{
+        TextureRef,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    };
+    let mut world = World::new();
+    let handle = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    let image = |byte| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![byte; 4],
+        )
+        .unwrap()
+    };
+    world
+        .get_resource_or_init::<Assets<ImageAsset>>()
+        .insert(handle, image(255));
+    let shader = Material3d::from_wgsl(
+        "@group(3) @binding(4) var image: texture_2d<f32>;
+        fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            return textureLoad(image, vec2i(0), 0).rgb;
+        }",
+    )
+    .unwrap()
+    .with_texture(4, TextureRef::handle(handle))
+    .unwrap();
+    let authored = shader.material_gen();
+    world.spawn((
+        Mesh3d::from_mesh(triangle(MeshAttributes::default())),
+        shader,
+    ));
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let generation = |t: &InstanceTable| {
+        t.materials
+            .get(t.draws[0].material)
+            .custom
+            .as_ref()
+            .unwrap()
+            .material_gen()
+    };
+    let resident = generation(&table);
+    assert_ne!(authored, resident);
+    world.increment_change_tick();
+    for _ in 0..2 {
+        assert!(refresh(&mut table, &world).is_empty());
+        assert_eq!(table.mesh_calls, 0);
+        assert_eq!(generation(&table), resident);
+    }
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(handle, image(64));
+    refresh(&mut table, &world);
+    assert_ne!(generation(&table), resident);
+    assert_eq!(table.mesh_calls, 0);
+}

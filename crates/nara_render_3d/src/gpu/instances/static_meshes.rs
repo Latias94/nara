@@ -113,11 +113,50 @@ pub(super) struct StaticMeshes {
     origin: Option<WorldOriginOffset3d>,
     lightmaps: bool,
     material: Column<StandardMaterial>,
+    shader: Column<Material3d>,
+    instance: Column<MaterialInstanceData3d>,
     layers: Column<RenderLayers>,
     teleport: Column<nara_app::SpatialDiscontinuity>,
 }
 
 impl StaticMeshes {
+    fn collect_values<T: Component>(
+        column: &mut Column<T>,
+        cache: &mut HashMap<u32, CachedTable>,
+        world: &World,
+        mut differs: impl FnMut(Entity, &T, usize) -> bool,
+        since: Tick,
+        now: Tick,
+    ) -> bool {
+        if column.is_none() {
+            *column = QueryState::try_new(world);
+        }
+        let Some(query) = column else { return true };
+        let Ok(tables) = query.contiguous_iter(world) else {
+            return false;
+        };
+        for (entities, values) in tables {
+            let id = world.entity(entities[0]).location().table_id.as_u32();
+            let Some(rows) = cache.get_mut(&id) else {
+                continue;
+            };
+            if rows.dynamic || rows.entities != entities {
+                continue;
+            }
+            let (values, ticks) = ContiguousRef::split(values);
+            rows.collect(ticks.changed(), since, now);
+            for (row, (&entity, authored)) in entities.iter().zip(values).enumerate() {
+                if rows.offsets[row] == rows.offsets[row + 1] {
+                    continue;
+                }
+                if differs(entity, authored, rows.offsets[row]) {
+                    rows.dirty.push(row);
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn extract(
         &mut self,
         world: &World,
@@ -128,12 +167,18 @@ impl StaticMeshes {
         if self.query.is_none() {
             self.query = QueryState::try_new(world);
         }
-        let Some(query) = &mut self.query else {
+        let StaticMeshes {
+            query,
+            shader,
+            tables: cache,
+            ..
+        } = self;
+        let Some(query) = query else {
             return Ok(());
         };
         let Ok(tables) = query.contiguous_iter(world) else {
             // A sparse disabling filter requires archetype iteration.
-            self.tables.clear();
+            cache.clear();
             for (id, mesh, transform, visibility) in query.iter(world) {
                 if visibility.get() {
                     table.extract_mesh(world, id, &mesh, &transform)?;
@@ -146,7 +191,7 @@ impl StaticMeshes {
             | self.materials.changed::<Material3dAsset>(world, inspect);
         let origin = world.get_resource::<WorldOriginOffset3d>().copied();
         let lightmaps = has_lightmaps(world);
-        for cached in self.tables.values_mut() {
+        for cached in cache.values_mut() {
             cached.seen = false;
             cached.dirty.clear();
         }
@@ -154,10 +199,22 @@ impl StaticMeshes {
             !edited
                 && self.lightmaps == lightmaps
                 && self.origin == origin
-                && collect_changes(&mut self.material, world, since, now, &mut self.tables)
-                && collect_changes(&mut self.outline, world, since, now, &mut self.tables)
-                && collect_changes(&mut self.layers, world, since, now, &mut self.tables)
-                && collect_changes(&mut self.teleport, world, since, now, &mut self.tables)
+                && collect_changes(&mut self.material, world, since, now, cache)
+                && Self::collect_values(&mut self.instance, cache, world, |_, value, order| {
+                    value.0.to_array().map(f32::to_bits) != table.data[table.order[order]].custom
+                }, since, now)
+                // Resolve live slots and last-good routing before any table edits.
+                && Self::collect_values(shader, cache, world, |entity, authored, order| {
+                    let draw = &table.draws[table.order[order]];
+                    let old = table.materials.get(draw.material);
+                    let shader = table.live_materials.resolve(world, Some(authored));
+                    let inputs = MaterialInputs::new(old.source.as_ref(), shader);
+                    old.authored_generation() != shader.map(Material3d::material_gen)
+                        || MaterialRoute::new(&inputs, table.last_good.get(&entity).copied()) != draw.route
+                }, since, now)
+                && collect_changes(&mut self.outline, world, since, now, cache)
+                && collect_changes(&mut self.layers, world, since, now, cache)
+                && collect_changes(&mut self.teleport, world, since, now, cache)
         });
         self.origin = origin;
         self.lightmaps = lightmaps;
@@ -167,7 +224,7 @@ impl StaticMeshes {
         for (entities, meshes, transforms, visibility) in tables {
             let first = world.entity(entities[0]);
             let id = first.location().table_id;
-            let cached = self.tables.entry(id.as_u32()).or_default();
+            let cached = cache.entry(id.as_u32()).or_default();
             cached.seen = true;
             let (meshes, mesh_ticks) = ContiguousRef::split(meshes);
             let (visibility, visibility_ticks) = ContiguousRef::split(visibility);
@@ -221,10 +278,8 @@ impl StaticMeshes {
             } else {
                 cached.entities.clear();
                 cached.entities.extend_from_slice(entities);
-                // These inputs may depend on other entities, shader admission or per-frame palettes.
-                cached.dynamic = first.contains::<Material3d>()
-                    || first.contains::<MaterialInstanceData3d>()
-                    || first.contains::<SkinnedMesh>()
+                // These inputs may depend on other entities or per-frame palettes.
+                cached.dynamic = first.contains::<SkinnedMesh>()
                     || first.contains::<MeshSkin3d>()
                     || first.contains::<MorphWeights3d>()
                     || first.contains::<ModelMorphWeights>()
@@ -242,7 +297,7 @@ impl StaticMeshes {
                 }
             }
         }
-        self.tables.retain(|_, cached| cached.seen);
+        cache.retain(|_, cached| cached.seen);
         Ok(())
     }
 }

@@ -270,6 +270,10 @@ pub struct MultiMesh3d {
     /// Optional LOD transitions for indirect main draws and shadow passes.
     #[schema(default)]
     pub lods: Vec<MultiMeshLod3d>,
+    /// Optional rigid indexed replacement for the far directional shadow cascade.
+    /// Missing or incompatible publications fall back to the ordinary shadow LOD.
+    #[schema(default)]
+    pub shadow_proxy: Option<AssetSlot<MeshAsset>>,
     /// Nonnegative mesh-local padding applied to all bounds before instance placement.
     #[schema(default)]
     pub displacement_margin: f32,
@@ -313,7 +317,33 @@ impl MultiMesh3d {
         self
     }
 
+    #[must_use]
+    pub fn with_shadow_proxy(mut self, mesh: impl Into<AssetSlot<MeshAsset>>) -> Self {
+        self.shadow_proxy = Some(mesh.into());
+        self
+    }
+
+    /// Check inline and resolved products against the same shadow vertex contract.
+    pub fn valid_shadow_proxy(base: Option<&MeshAsset>, proxy: &MeshAsset) -> bool {
+        let rigid = |mesh: &MeshAsset| {
+            mesh.attributes().skin.is_none()
+                && mesh.morph_targets().is_empty()
+                && mesh.topology() == nara_asset::model::MeshTopology::TriangleList
+        };
+        rigid(proxy)
+            && !proxy.indices().is_empty()
+            && base.is_none_or(|mesh| rigid(mesh) && proxy.aux().is_some() == mesh.aux().is_some())
+    }
+
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        if let Some(proxy) = self.shadow_proxy.as_ref().and_then(AssetSlot::inline_asset)
+            && !Self::valid_shadow_proxy(self.mesh.inline_asset().map(Arc::as_ref), proxy)
+        {
+            return Err(ComponentCodecError::invalid_field(
+                "shadow_proxy",
+                "a compatible rigid indexed triangle mesh",
+            ));
+        }
         if !MultiMeshLod3d::valid_levels(&self.lods) {
             return Err(ComponentCodecError::invalid_field(
                 "lods",
@@ -344,6 +374,7 @@ impl MultiMesh3d {
             mesh: mesh.into(),
             instances,
             lods: Vec::new(),
+            shadow_proxy: None,
             displacement_margin: 0.0,
             material: None,
             visible_count: None,
@@ -424,6 +455,34 @@ mod tests {
         };
         data.set_range(0, &[base, moved, tinted]).unwrap();
         assert_eq!(TRANSFORM_CHECKS.get(), 1);
+    }
+
+    #[test]
+    fn shadow_proxy_round_trips_products_and_rejects_incompatible_streams() {
+        use nara_asset::model::{Indices, MeshTopology};
+        use nara_core::Vec3;
+        let product = |id: &str| nara_asset::AssetProductRef::primary(id.parse().unwrap());
+        let batch = MultiMesh3d::new(
+            product("7eccb479-9efa-4285-a831-b0e980e6bac8"),
+            Default::default(),
+        );
+        assert!(batch.shadow_proxy.is_none());
+        let batch = batch.with_shadow_proxy(product("14cdaaaf-d711-46ba-802b-8ecfa97c72ff"));
+        let encoded = batch.encode_component().unwrap();
+        assert_eq!(
+            MultiMesh3d::decode_component((&encoded).into()).unwrap(),
+            batch
+        );
+        let line = MeshAsset::from_streams(
+            vec![Vec3::ZERO, Vec3::X],
+            Indices::U32(vec![0, 1]),
+            Default::default(),
+            MeshTopology::LineList,
+            vec![],
+        )
+        .unwrap();
+        let invalid = batch.with_shadow_proxy(Arc::new(line));
+        assert!(invalid.validate().is_err());
     }
 
     #[test]

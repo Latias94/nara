@@ -193,6 +193,11 @@ fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
     let mut lod_row = row();
     lod_row.set(&multi).unwrap();
     check(lod_row, true);
+    multi.lods.clear();
+    multi.shadow_proxy = Some(without_uv.into());
+    let mut proxy_row = row();
+    proxy_row.set(&multi).unwrap();
+    check(proxy_row, true);
     for (base, level, needs_uv1) in [
         (textured, None, true),
         (plain, Some(textured), true),
@@ -605,4 +610,58 @@ fn write_asset(root: &Path, name: &str, id: AssetId, importer: &str, source: &st
 
 fn cook(root: &Path, importers: ImporterRegistry) -> Result<DeliveryReport, DeliveryError> {
     cook_project_with_importers(root, ProjectTrust::Untrusted, importers, || false, |_| {})
+}
+
+#[test]
+fn cook_includes_proxy_only_mesh_and_rejects_non_mesh_proxy() {
+    let project = project();
+    let root = project.path();
+    let mut importers = default_importers().unwrap();
+    let base = primary(GEOMETRY);
+    let proxy = named(base, "shadow-only");
+    let wrong = named(base, "raw");
+    add_bundle(
+        root,
+        &mut importers,
+        "proxy",
+        "1",
+        ImportedBundle::new(
+            mesh_product(base, false),
+            vec![
+                mesh_product(proxy, false),
+                ImportedProduct::new(wrong, NpakEntryKind::Raw, vec![0], vec![]),
+            ],
+        )
+        .unwrap(),
+    );
+    let write = |reference: AssetProductRef| {
+        let mut entity = row();
+        entity
+            .set(&MultiMesh3d::new(base, Default::default()).with_shadow_proxy(reference))
+            .unwrap();
+        write_scene(root, entity);
+    };
+    write(proxy);
+    let report = cook(root, importers.clone()).unwrap();
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let bytes = archive
+        .read_product_kind(primary(SCENE), NpakEntryKind::Scene)
+        .unwrap();
+    assert!(
+        CookedScene::parse(&bytes)
+            .unwrap()
+            .asset_dependencies()
+            .contains(&proxy)
+    );
+    archive
+        .read_product_kind(proxy, NpakEntryKind::Mesh)
+        .unwrap();
+    write(wrong);
+    let error = cook(root, importers).unwrap_err();
+    assert!(
+        matches!(error, DeliveryError::WrongProductKind {
+        owner, reference, expected: NpakEntryKind::Mesh, actual: NpakEntryKind::Raw,
+    } if owner == primary(SCENE) && reference == wrong),
+        "{error}"
+    );
 }

@@ -13,7 +13,8 @@ struct ShadowLayerCamera {
     min_texels: f32,
     resolution: vec2f,
     lod_bias: u32,
-    _pad: u32,
+    // Only dirty layers are uploaded. Their compact index addresses args and slots.
+    source_layer: u32,
 }
 
 struct ShadowInstanceBounds {
@@ -27,7 +28,9 @@ struct ShadowHostGroup {
     lod_commands: vec4u,
     lod_slot_bases: vec4u,
     lod_thresholds: vec2f,
-    _pad: vec2u,
+    // Zero means absent. The base command always precedes the proxy.
+    proxy_command: u32,
+    proxy_padding: f32,
 }
 
 struct ShadowDrawTemplate {
@@ -140,15 +143,17 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
 
     for (var layer_index = 0u; layer_index < params.layer_count; layer_index++) {
         let layer = layers[layer_index];
-        let rel_min = aabb.minimum - layer.origin;
-        let rel_max = aabb.maximum - layer.origin;
+        let proxy = layer.source_layer == 2u && group.proxy_command != 0u;
+        let padding = vec3f(select(0.0, group.proxy_padding, proxy));
+        let rel_min = (aabb.minimum - padding) - layer.origin;
+        let rel_max = (aabb.maximum + padding) - layer.origin;
         if outside_frustum(rel_min, rel_max, layer.clip)
             || too_small_in_shadow(rel_min, rel_max, layer.clip, layer.resolution, layer.min_texels)
         {
             continue;
         }
-        let effective_lod = min(max(base_lod, layer.lod_bias), max_lod);
-        let cmd = group.lod_commands[effective_lod];
+        let effective_lod = select(min(max(base_lod, layer.lod_bias), max_lod), 3u, proxy);
+        let cmd = select(group.lod_commands[effective_lod], group.proxy_command, proxy);
         let flat_cmd = layer_index * params.command_count + cmd;
         let local_idx = atomicAdd(&indirect[flat_cmd * 5u + 1u], 1u);
         let out_slot = layer_index * params.slots_per_layer + group.lod_slot_bases[effective_lod] + local_idx;

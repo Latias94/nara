@@ -99,6 +99,7 @@ impl DeviceData {
         let recorded = batches
             .iter()
             .filter(|batch| !recovery || batch.indirect.is_some());
+        let mut state = crate::gpu::draw::DrawState::default();
         let mut bound_view = None;
         for (command, batch) in self.commands.iter().zip(recorded) {
             if bound_view != Some(command.view) {
@@ -114,12 +115,12 @@ impl DeviceData {
                 for run in slots.chunk_by(|&a, &b| excludes(a) == excludes(b)) {
                     let end = start + run.len() as u32;
                     if excludes(run[0]) {
-                        draws += command.draw(&mut pass, record.scene, start..end);
+                        draws += command.draw(&mut state, &mut pass, record.scene, start..end);
                     }
                     start = end;
                 }
             } else {
-                draws += command.draw_batch(&mut pass, record, batch, recovery);
+                draws += command.draw_batch(&mut state, &mut pass, record, batch, recovery);
             }
         }
         if let Some((has_csm, view, features, metadata)) = features {
@@ -180,13 +181,14 @@ impl DeviceData {
         set_viewport(&mut pass, record.view.viewport);
         pass.set_bind_group(1, &record.data.geometry, &[]);
         let mut draws = 0;
+        let mut state = crate::gpu::draw::DrawState::default();
         let mut bound_view = None;
         for (command, batch) in self.commands.iter().zip(batches) {
             if bound_view != Some(command.view) {
                 pass.set_bind_group(0, views.get(command.view)?, &[]);
                 bound_view = Some(command.view);
             }
-            draws += command.draw(&mut pass, record.scene, batch.instances.clone());
+            draws += command.draw(&mut state, &mut pass, record.scene, batch.instances.clone());
         }
         drop(pass);
         context.record_draw_calls(draws);
