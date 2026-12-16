@@ -118,9 +118,33 @@ pub struct AuthoredDocumentError {
     pub source: SceneDocumentError,
 }
 
+/// Product link queries supplied by the host's model importer. The editor core
+/// owns the component semantics and needs no renderer or importer dependency.
+pub trait ModelProducts: Send + Sync {
+    fn select(
+        &self,
+        project: &EditorProject,
+        source: AssetId,
+        kind: crate::ColliderProduct,
+    ) -> Result<nara_asset::AssetProductRef, String>;
+    fn check(
+        &self,
+        project: &EditorProject,
+        product: nara_asset::AssetProductRef,
+        requirement: ModelRequirement,
+    ) -> Result<(), String>;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ModelRequirement {
+    Collider(crate::ColliderProduct),
+    Model { convex_hulls: bool, triangles: bool },
+}
+
 /// An opened project's tooling manifest, asset root, and saved editor entry scene.
 #[derive(Clone)]
 pub struct EditorProject {
+    products: Option<std::sync::Arc<dyn ModelProducts>>,
     directory: PathBuf,
     assets: PathBuf,
     asset_prefix: AssetSourcePath,
@@ -177,6 +201,7 @@ impl EditorProject {
             &(&manifest.paths).into(),
         )?;
         let mut project = Self {
+            products: None,
             directory,
             assets,
             asset_prefix,
@@ -193,6 +218,79 @@ impl EditorProject {
             return Err(ProjectError::InvalidEntryScene(id));
         }
         Ok(project)
+    }
+
+    pub fn set_model_products(&mut self, products: impl ModelProducts + 'static) {
+        self.products = Some(std::sync::Arc::new(products));
+    }
+
+    pub fn collider_product(
+        &self,
+        source: AssetId,
+        kind: crate::ColliderProduct,
+    ) -> Result<nara_asset::AssetProductRef, String> {
+        self.products
+            .as_ref()
+            .ok_or("No model importer is installed")?
+            .select(self, source, kind)
+    }
+
+    pub fn product_diagnostics(
+        &self,
+        row: &nara_scene::authoring::SceneEntity,
+    ) -> Vec<crate::CookDiagnostic> {
+        use nara_reflect::Schema;
+        use nara_scene::components::{Collider3dSource, ModelScene3dSource};
+        let mut diagnostics = Vec::new();
+        let mut check = |component: &str,
+                         field: &str,
+                         key: nara_asset::AssetProductRef,
+                         requirement: ModelRequirement| {
+            let error = match self.asset_importer(key.source_id()) {
+                None => Some("missing product source or sidecar".to_owned()),
+                Some(importer) if importer != nara_asset::MODEL_IMPORTER => {
+                    Some(format!("wrong product kind ({importer})"))
+                }
+                _ if key.is_primary() != matches!(requirement, ModelRequirement::Model { .. }) => {
+                    Some("wrong product kind (model vs collision subproduct)".to_owned())
+                }
+                _ => self
+                    .products
+                    .as_ref()
+                    .and_then(|p| p.check(self, key, requirement).err()),
+            };
+            if let Some(error) = error {
+                diagnostics.push(crate::CookDiagnostic {
+                    entity: row.id,
+                    name: row.name.clone(),
+                    component: nara_reflect::ComponentTypeId::new(component),
+                    message: format!("{field} · {error} ({key})"),
+                });
+            }
+        };
+        if let Ok(Some(c)) = row.typed::<Collider3dSource>()
+            && let (Some(product), Some(kind)) =
+                (c.mesh, crate::ColliderProduct::for_shape(&c.shape))
+        {
+            check(
+                Collider3dSource::COMPONENT_ID,
+                "mesh",
+                product,
+                ModelRequirement::Collider(kind),
+            );
+        }
+        if let Ok(Some(m)) = row.typed::<ModelScene3dSource>() {
+            check(
+                ModelScene3dSource::COMPONENT_ID,
+                "model",
+                m.model,
+                ModelRequirement::Model {
+                    convex_hulls: m.uses_convex_hull_set(),
+                    triangles: m.collider == "trimesh",
+                },
+            );
+        }
+        diagnostics
     }
 
     pub fn directory(&self) -> &Path {

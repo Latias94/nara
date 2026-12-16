@@ -161,10 +161,14 @@ impl EditorApp {
             set_str(
                 store,
                 "nara.prefab.detail",
-                format!(
-                    "Apply {} to the shared prefab and clear this override? Undo restores both documents.",
-                    edit.address
-                ),
+                if edit.includes_geometry() {
+                    "Apply the shape and its geometry to the shared prefab? Undo restores both documents.".to_owned()
+                } else {
+                    format!(
+                        "Apply {} to the shared prefab and clear this override? Undo restores both documents.",
+                        edit.address
+                    )
+                },
             );
         }
     }

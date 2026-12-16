@@ -62,6 +62,7 @@ impl InspectorPanel {
         if let Some(text) = text.filter(|text| *text != original) {
             let draft = self.pending_drafts.entry(key).or_insert_with(|| Draft {
                 stamp,
+                binding: bound.map(|field| (field.target.clone(), field.color_seed)),
                 original_name: bound.is_none().then(|| original.clone()),
                 expected: bound.map_or_else(Vec::new, |field| field.expected.clone()),
                 text: String::new(),
@@ -163,23 +164,15 @@ impl InspectorPanel {
                 )
                 .map_err(str::to_owned);
         };
-        let bound = self
-            .fields
-            .values()
-            .find(|bound| {
-                bound.target.key == *field
-                    && bound.target.selection == key.0
-                    && bound.expected == draft.expected
-            })
-            .ok_or(target::CHANGED)?;
-        let value = match bound.kind {
-            FieldWidgetKind::Color => bound
-                .color_seed
-                .ok_or("Color field unavailable")?
-                .parse_hex_or_rgba(&draft.text)?,
-            _ => parse_field_text(&bound.target.shape, &draft.text)?,
+        let (target, color) = draft.binding.as_ref().ok_or(target::CHANGED)?;
+        if target.key != *field || target.selection != key.0 {
+            return Err(target::CHANGED.into());
+        }
+        let value = match color {
+            Some(seed) => seed.parse_hex_or_rgba(&draft.text)?,
+            None => parse_field_text(&target.shape, &draft.text)?,
         };
-        bound.target.command(session, &draft.expected, value)
+        target.command(session, &draft.expected, value)
     }
 }
 
@@ -308,5 +301,134 @@ mod tests {
         type_value(&mut panel, &mut store, "5");
         assert!(!panel.submit_field(&mut store, &mut ws, row));
         assert_eq!(panel.draft_count(), 1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn collapsed_section_retains_its_draft_binding() {
+    let (_root, mut ws) = crate::workspace::fixture();
+    let entity = ws.create(nara_core::Vec2::ZERO, None, None).unwrap();
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed(&mut store);
+    panel.sync(&mut store, &ws, false, true);
+    let key = "nara.Transform2d::rotation";
+    let bound = panel.fields[key].clone();
+    panel.record_text(&mut store, Some(&bound), Some("1.25"));
+    panel.toggle_section("nara.Transform2d");
+    panel.sync(&mut store, &ws, false, true);
+    assert!(!panel.fields.contains_key(key));
+    assert!(panel.apply_pending_drafts(&mut store, &mut ws));
+    assert_eq!(panel.draft_count(), 0);
+    assert_eq!(
+        ws.session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|e| e.id == entity)
+            .unwrap()
+            .typed::<nara_scene::spatial::Transform2d>()
+            .unwrap()
+            .unwrap()
+            .rotation,
+        1.25
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn inline_collider_text_drafts_save_cook_and_undo_as_a_batch() {
+    use nara_reflect::Schema;
+    let root = crate::workspace::copy_vault_project();
+    let mut ws = Workspace::open(
+        root.path(),
+        nara_project::workflow::ProjectTrust::Untrusted,
+        None,
+    )
+    .unwrap();
+    let id = ws
+        .session()
+        .preview_scene()
+        .entities
+        .iter()
+        .find(|e| e.name == "Maintenance station")
+        .unwrap()
+        .id;
+    ws.select([id]);
+    let file = ws.session().document().path().unwrap().to_owned();
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed(&mut store);
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        ("convex_hull", &[("vertices", "0 0 0; 1 0 0; 0 1 0; 0 0 1")]),
+        (
+            "trimesh",
+            &[("vertices", "0 0 0; 1 0 0; 0 1 0"), ("indices", "0,1 2")],
+        ),
+        (
+            "heightfield",
+            &[
+                ("heightfield_rows", "2"),
+                ("heightfield_columns", "2"),
+                ("heights", "0 1, 2 3"),
+            ],
+        ),
+    ];
+    for &(shape, values) in cases {
+        assert!(ws.apply(EditorCommand::SetField {
+            entities: vec![id],
+            component: ComponentTypeId::new(Collider3dSource::COMPONENT_ID),
+            path: ComponentFieldPath::from_fields(["shape"]),
+            value: ComponentValue::String(shape.into())
+        }));
+        panel.sync(&mut store, &ws, false, true);
+        let before = ws.session().preview_scene().clone();
+        for &(field, text) in values {
+            let bound = panel.fields[&format!("nara.Collider3dSource::{field}")].clone();
+            let bad = match field {
+                "vertices" => Some("1 2 3; 0 1"),
+                "heights" => Some("1 inf"),
+                "indices" => Some("0 1 -1"),
+                _ => None,
+            };
+            if let Some(bad) = bad {
+                panel.record_text(&mut store, Some(&bound), Some(bad));
+                assert!(!panel.apply_pending_drafts(&mut store, &mut ws));
+                assert_eq!(ws.session().preview_scene(), &before);
+            }
+            panel.record_text(&mut store, Some(&bound), Some(text));
+        }
+        assert!(
+            panel.apply_pending_drafts(&mut store, &mut ws),
+            "{shape} {:?}",
+            crate::panels::get_str(&store, "nara.inspector.notice")
+        );
+        let saved = ws.save(0);
+        assert!(
+            saved.failures.is_empty() && saved.cook_diagnostics.is_empty(),
+            "{saved:?}"
+        );
+        let opened = nara_editor_core::EditorDocument::open(&file).unwrap();
+        nara_scene::cook::cook_scene(opened.scene(), &Default::default(), |_| {
+            nara_editor_core::EditorDocument::open(file.with_file_name("work-light.prefab.ron"))
+                .map(|d| d.scene().clone())
+        })
+        .unwrap();
+        let complete = ws.session().preview_scene().clone();
+        panel.sync(&mut store, &ws, false, true);
+        for &(field, _) in values {
+            let b = &panel.fields[&format!("nara.Collider3dSource::{field}")];
+            assert_eq!(
+                parse_field_text(&b.target.shape, &b.initial_text).unwrap(),
+                b.expected[0].clone().unwrap()
+            );
+        }
+        assert!(ws.undo());
+        assert_eq!(ws.session().preview_scene(), &before);
+        assert!(ws.redo());
+        assert_eq!(ws.session().preview_scene(), &complete);
+        assert!(ws.undo());
+        assert!(ws.undo());
     }
 }

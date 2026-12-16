@@ -120,7 +120,7 @@ impl ApplyTarget {
             }) {
                 return Err(EditorError::StalePrefabOverride);
             }
-            if expanded.resolve_override(self.instance, &self.path)? != *self.expected {
+            if prefabs::applied_value(expanded, self.instance, &self.path)? != *self.expected {
                 return Err(EditorError::PrefabApplyChangedValue);
             }
             Ok(())

@@ -89,6 +89,7 @@ impl Workspace {
                 summary.dirty_untitled
             ));
         }
+        messages.extend(summary.warnings.iter().cloned());
         for failure in &summary.failures {
             messages.push(format!("Save failed · {failure}"));
         }

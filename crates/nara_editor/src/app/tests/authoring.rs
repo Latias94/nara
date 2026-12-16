@@ -236,3 +236,67 @@ fn save_reports_drafts_with_and_without_committed_changes() {
     })
     .unwrap();
 }
+
+#[test]
+fn inherited_circle_actions_survive_the_hidden_radius() {
+    with_workbench_stack(|| {
+        let (project, ws) = fixture();
+        drop(ws);
+        let mut ui = Workbench::new(project.path());
+        let entity = ui.inspect("Power cell A");
+        ui.tap("collider-box");
+        assert!(!ui.has_row("nara.ColliderSource::radius"));
+        ui.tap("collider-reset");
+        assert!(ui.has_row("nara.ColliderSource::radius"));
+        ui.tap("collider-box");
+        ui.tap("collider-apply");
+        let (_, edit) = ui.app.inspector_panel.pending_prefab_apply.clone().unwrap();
+        assert_eq!(edit.instance, entity);
+        assert_eq!(edit.path().field().top_level_field(), Some("radius"));
+        assert!(ui.workspace().apply_to_prefab(&edit));
+        assert!(
+            !ui.workspace()
+                .session()
+                .prefab_overrides(entity)
+                .iter()
+                .any(|e| e.path() == edit.path())
+        );
+        assert!(ui.workspace().undo());
+    })
+    .unwrap();
+}
+
+#[test]
+fn mounted_alpha_scrub_applies_the_pending_hex_in_one_edit() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        let light = ui.inspect("Skylight");
+        ui.tap("inspector-swatch");
+        let before = ui.document().clone();
+        ui.replace_text("picker-hex", "#FF000080");
+        ui.scrub(
+            ui.control("nara.DirectionalLight::color", "alpha"),
+            -10.,
+            None,
+        );
+        let color = ui
+            .document()
+            .entities
+            .iter()
+            .find(|e| e.id == light)
+            .unwrap()
+            .components[&nara_reflect::ComponentTypeId::new("nara.DirectionalLight")]
+            .value()
+            .unwrap()
+            .get("color")
+            .unwrap();
+        for (k, v) in [("r", 1.), ("g", 0.), ("b", 0.)] {
+            assert!((color.get(k).unwrap().as_f64().unwrap() - v).abs() < 1e-6);
+        }
+        assert!(color.get("a").unwrap().as_f64().unwrap() < 128. / 255.);
+        assert_eq!(ui.app.inspector_panel.draft_count(), 0);
+        ui.round_trip(&before);
+    })
+    .unwrap();
+}

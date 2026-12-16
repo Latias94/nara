@@ -1264,3 +1264,56 @@ fn same_gpu_3d_2d_3d_switch_and_device_recovery() {
     })
     .unwrap();
 }
+
+#[test]
+fn incomplete_geometry_keeps_full_and_incremental_spatial_sync_live() {
+    use nara_editor_core::{EditorCommand, InspectorModel};
+    use nara_reflect::{ComponentFieldPath, ComponentTypeId, ComponentValue};
+    use nara_scene::{authoring::SceneEntity, components::Collider3dSource, spatial::Transform3d};
+    let (_copy, mut ws) = crate::workspace::fixture();
+    open_spatial_tab(&mut ws);
+    let [target, other] = [0, 1].map(|_| EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap());
+    for id in [target, other] {
+        let mut row = SceneEntity::new(id, "Target");
+        row.set(&Transform3d::IDENTITY).unwrap();
+        if id == target {
+            row.set(&Collider3dSource::default()).unwrap();
+        }
+        assert!(ws.apply(EditorCommand::Create(row)));
+    }
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_workspace(&ws);
+    for (i, shape) in ["convex_hull", "trimesh", "heightfield"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(ws.apply(EditorCommand::SetField {
+            entities: vec![target],
+            component: ComponentTypeId::new("nara.Collider3dSource"),
+            path: ComponentFieldPath::from_fields(["shape"]),
+            value: ComponentValue::String(shape.into())
+        }));
+        assert_eq!(
+            InspectorModel::for_session_targets(ws.session(), &[target])
+                .cook_diagnostics
+                .len(),
+            1
+        );
+        viewport.sync_workspace(&ws);
+        let x = (i + 1) as f32;
+        assert!(ws.apply(EditorCommand::SetField {
+            entities: vec![other],
+            component: ComponentTypeId::new("nara.Transform3d"),
+            path: ComponentFieldPath::from_fields(["translation", "x"]),
+            value: ComponentValue::f64(x.into()).unwrap()
+        }));
+        for view in [&mut viewport, &mut EditorViewport::new().unwrap()] {
+            view.sync_workspace(&ws);
+            assert!(view.last_error.is_none(), "{:?}", view.last_error);
+            let marker = view.scene.marker(target).unwrap();
+            assert_eq!(marker.bounds.half_extents(), Vec3::splat(0.5));
+            assert!(marker.collider.is_none());
+            assert_eq!(view.scene.world_3d(other).unwrap().translation.x, x);
+        }
+    }
+}

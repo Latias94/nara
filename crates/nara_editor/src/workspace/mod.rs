@@ -166,8 +166,9 @@ impl Workspace {
         trust: ProjectTrust,
         wake: Option<WakeCallback>,
     ) -> Result<Self> {
-        let project = EditorProject::open(project_dir)
+        let mut project = EditorProject::open(project_dir)
             .with_context(|| format!("Could not open project at {}", project_dir.display()))?;
+        project.set_model_products(crate::viewport::assets::CollisionModels::default());
         let mut console = ConsoleModel::default();
         let cached = match nara_project::workflow::read_schema_cache(project.directory()) {
             Ok(Some(catalog)) => catalog,

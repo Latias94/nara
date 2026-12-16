@@ -635,7 +635,7 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
         let (relay, ws) = fixture();
         drop(ws);
         let vault = copy_vault_project();
-        for (project, mode) in [(relay, ViewportMode::TwoD), (vault, ViewportMode::ThreeD)] {
+        for (project, mode) in [(&relay, ViewportMode::TwoD), (&vault, ViewportMode::ThreeD)] {
             let mut text = editor_text_cache(false);
             let (mut app, mut panes) = EditorApp::build(
                 compile_editor_blueprint().unwrap(),
@@ -660,6 +660,14 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
             let pending = Arc::new(AtomicUsize::new(0));
             let mut render = |app: &mut EditorApp| {
                 let deadline = Instant::now() + Duration::from_secs(30);
+                // Sample pressure at allocation time. A later submit can retire
+                // older callbacks before the new frame is published.
+                let depth = if submission == SubmissionMode::Continuous {
+                    device.poll(wgpu::PollType::Poll).unwrap();
+                    pending.fetch_add(1, Ordering::Relaxed) + 1
+                } else {
+                    0
+                };
                 app.viewport.request_frames(1);
                 let before = app.viewport.stats().rendered_frames;
                 while before == app.viewport.stats().rendered_frames {
@@ -672,7 +680,6 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
                     drain();
                     return 0;
                 }
-                let depth = pending.fetch_add(1, Ordering::Relaxed) + 1;
                 let completed = Arc::clone(&pending);
                 gpu.queue.on_submitted_work_done(move || {
                     completed.fetch_sub(1, Ordering::Relaxed);
@@ -734,28 +741,39 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
                     assert_eq!(after.created_texture_calls, baseline.created_texture_calls);
                 }
                 SubmissionMode::Continuous => {
-                    let growth = after.created_buffer_calls - halfway.created_buffer_calls;
+                    let buffers = after.created_buffer_calls - halfway.created_buffer_calls;
+                    let textures = after.created_texture_calls - halfway.created_texture_calls;
                     eprintln!(
-                        "{mode:?} in-flight peaks {first}/{second}, new buffers {} (+{growth} in second half), new textures {}",
+                        "{mode:?} in-flight peaks {first}/{second}, new buffers {} (+{buffers} in second half), new textures {} (+{textures} in second half)",
                         after.created_buffer_calls - baseline.created_buffer_calls,
                         after.created_texture_calls - baseline.created_texture_calls,
                     );
-                    // A slow queue can still be filling at frame 60. Only a higher
-                    // peak can justify further expansion. Repeat the full 60-frame
-                    // burst after one drain to prove the acquired slots are reused.
-                    if growth != 0 {
-                        assert!(second > first, "{mode:?} buffers grew at stable queue depth");
-                        drain();
-                        assert_eq!(pending.load(Ordering::Relaxed), 0);
-                        let (_, midpoint) = burst(&mut app);
-                        let (_, replay) = burst(&mut app);
-                        assert_eq!(midpoint.created_buffer_calls, after.created_buffer_calls,
-                            "{mode:?} pool failed to reuse the first burst");
-                        assert_eq!(replay.created_buffer_calls, midpoint.created_buffer_calls,
-                            "{mode:?} pool did not converge in the second half");
-                        eprintln!("{mode:?} repeated 60-frame burst reused all buffers");
-                    }
                     drain();
+                    assert_eq!(pending.load(Ordering::Relaxed), 0);
+                    // A second-half expansion is allowed only under higher pressure.
+                    // Replay the 60 frames after one drain and check both pools.
+                    if buffers != 0 || textures != 0 {
+                        assert!(
+                            second > first,
+                            "{mode:?} allocation at stable depth, {buffers} buffers and {textures} textures"
+                        );
+                        let (early, midpoint) = burst(&mut app);
+                        let (late, replay) = burst(&mut app);
+                        let peak = early.max(late);
+                        eprintln!(
+                            "{mode:?} replay in-flight peaks {early}/{late}, new buffers {}, new textures {}",
+                            replay.created_buffer_calls - after.created_buffer_calls,
+                            replay.created_texture_calls - after.created_texture_calls,
+                        );
+                        assert!(peak >= first, "replay did not reach first-half pressure");
+                        for (before, end) in [(after, midpoint), (midpoint, replay)] {
+                            assert_eq!(end.created_buffer_calls, before.created_buffer_calls,
+                                "{mode:?} buffer pool did not converge");
+                            assert_eq!(end.created_texture_calls, before.created_texture_calls,
+                                "{mode:?} texture pool did not converge");
+                        }
+                        drain();
+                    }
                 }
             }
             assert_eq!(after.image_imports, 1);
@@ -782,6 +800,28 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
                     &dir.join("workbench_composite.png"),
                 )
                 .unwrap();
+                if mode == ViewportMode::TwoD {
+                    let ws = app.workspace.as_mut().unwrap();
+                    let id = ws.session().preview_scene().entities.iter()
+                        .find(|r| r.name == "Power cell A").unwrap().id;
+                    ws.select([id]);
+                    assert!(ws.apply(nara_editor_core::Collider2dShape::Box.switch(vec![id])));
+                    let store = &mut panes.inspector.store;
+                    app.inspector_panel.sync(store, ws, false, true);
+                    let name = store.path("nara.inspector.entity_name");
+                    app.inspector_panel.edit_draft(store, name, Some("Pending"));
+                    app.capture_workbench_composite_png(
+                        &mut panes, &mut gpu, &mut text, ASSETS, &dir.join("shape_override.png"),
+                    ).unwrap();
+                    assert!(app.open_project_dir(vault.path()));
+                    assert!(app.pending_close.is_some());
+                    app.capture_workbench_composite_png(
+                        &mut panes, &mut gpu, &mut text, ASSETS, &dir.join("close_review.png"),
+                    ).unwrap();
+                    app.pending_close = None;
+                    app.inspector_panel.cancel_drafts(&mut panes.inspector.store, true);
+                    assert!(app.workspace.as_mut().unwrap().undo());
+                }
                 if mode == ViewportMode::ThreeD {
                     let ws = app.workspace.as_mut().unwrap();
                     let entities = ws.session().selection().entities().to_vec();

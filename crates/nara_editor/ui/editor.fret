@@ -778,9 +778,9 @@ export component ScenePane() {
                                     text(close_save_label, selectable: false)
                                 }
                             }
-                            button(key: "close-discard", skin: ActionButtonSkin(danger: true), a11y_label: "Discard unsaved edits") {
+                            button(key: "close-discard", skin: ActionButtonSkin(danger: true), a11y_label: "Discard All Changes") {
                                 on click => emit editor_close_action("discard")
-                                text("Discard", selectable: false)
+                                text("Discard All Changes", selectable: false)
                             }
                         }
                     }
@@ -1178,6 +1178,21 @@ export component InspectorPane() {
                                 button(skin: ActionButtonSkin(), a11y_label: f"Remove {item.label}") {
                                     on click => emit inspector_remove_component(item.id)
                                     Icon(glyph: $Icons.trash, size: 11dp, color: null, a11y: .decorative)
+                                }
+                            }
+                        }
+                        if item.kind == "collider2d" && item.overridden {
+                            row(w: .fill, gap: $Studio.space.xs) {
+                                spacer(1fr)
+                                button(key: "collider-reset", skin: ActionButtonSkin(), a11y_label: "Reset collider shape") {
+                                    on click => emit inspector_revert_field(item.id)
+                                    text("Reset", selectable: false)
+                                }
+                                if item.can_apply_prefab {
+                                    button(key: "collider-apply", skin: ActionButtonSkin(), a11y_label: "Apply collider shape to Prefab") {
+                                        on click => emit inspector_apply_prefab(item.id)
+                                        text("Apply to Prefab", selectable: false)
+                                    }
                                 }
                             }
                         }

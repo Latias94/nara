@@ -584,7 +584,10 @@ impl SpatialMarker {
             };
             if let Some(bounds) = measured {
                 return Ok(Self {
-                    bounds: bounds.ok_or(ViewportError::InvalidExtent)?,
+                    bounds: bounds.filter(|_| c.validate().is_ok()).unwrap_or_else(|| {
+                        Aabb3d::from_center_half_extents(Vec3::ZERO, Vec3::splat(0.5))
+                            .expect("unit bounds")
+                    }),
                     collider: None,
                     empty: false,
                     light,

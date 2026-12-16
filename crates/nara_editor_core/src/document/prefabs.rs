@@ -17,7 +17,7 @@ use nara_scene::authoring::{
 };
 
 use super::{EditorError, EditorSession, row_index, row_mut};
-use crate::EditorRegistry;
+use crate::{EditorRegistry, collider};
 
 type Library = BTreeMap<AssetId, SceneDocument>;
 
@@ -35,6 +35,10 @@ pub struct PrefabFieldOverride {
 impl PrefabFieldOverride {
     pub fn path(&self) -> &PrefabOverridePath {
         &self.path
+    }
+
+    pub fn includes_geometry(&self) -> bool {
+        collider::discriminator(self.path.component(), self.path.field())
     }
 
     pub fn prefab_id(&self) -> AssetId {
@@ -181,7 +185,67 @@ impl EditorSession {
             &value,
             shape.as_deref(),
         );
-        if use_nested_override {
+        if collider::is_collider(schema.id()) {
+            let projection = expand(&upstream, &self.prefabs, &self.registry)?;
+            let target = if use_nested_override {
+                projection
+                    .as_ref()
+                    .and_then(|p| p.resolve_target(upstream_entity, nested_path))
+                    .ok_or(EditorError::StalePrefabOverride)?
+            } else if nested_path.is_empty() {
+                target_row(&upstream, projection.as_deref(), upstream_entity)?
+            } else {
+                return Err(EditorError::InheritedPrefabChild);
+            };
+            let entity = target.id;
+            let source = target
+                .components
+                .get(schema.id())
+                .ok_or(EditorError::StalePrefabOverride)?;
+            let mut next = known(schema.id(), source, schema)?.clone();
+            let instance_value = expanded
+                .resolve_target(edit.instance, children)
+                .and_then(|row| row.components.get(schema.id()))
+                .and_then(SceneComponent::value)
+                .ok_or(EditorError::StalePrefabOverride)?;
+            if collider::mesh_slot(schema.id(), path.field())
+                && !crate::ColliderProduct::for_value(&next)
+                    .zip(crate::ColliderProduct::for_value(instance_value))
+                    .is_some_and(|(required, provided)| required.accepts(provided))
+            {
+                return Err(nara_reflect::ComponentCodecError::invalid_field("mesh", "a product compatible with the prefab shape. Apply the shape and geometry together").into());
+            }
+            for (name, v) in collider::companions(&next, schema.id(), path.field(), &value)? {
+                next.set_path(&ComponentFieldPath::from_fields([name]), v)?;
+            }
+            next.set_path(path.field(), value.clone())?;
+            if collider::discriminator(schema.id(), path.field()) {
+                let geometry = collider::geometry(schema.id(), instance_value);
+                for (name, v) in geometry.as_map().expect("collider record") {
+                    let field = ComponentFieldPath::from_fields([name.as_str()]);
+                    check_editable_field(schema, &field)?;
+                    let shape = schema
+                        .fields()
+                        .iter()
+                        .find(|f| f.path() == &field)
+                        .map(|f| f.shape());
+                    copy_asset_aliases(&mut upstream, &self.document.scene, v, shape);
+                    next.set_path(&field, v.clone())?;
+                }
+            }
+            validate_component_value(schema, &next)?;
+            super::edits::validate_compact_assets(schema, &next)?;
+            collider::validate(schema.id(), &next)?;
+            set_component(
+                &mut upstream,
+                &self.prefabs,
+                &self.registry,
+                projection.as_ref(),
+                entity,
+                schema.id(),
+                &SceneComponent::known(schema.version(), next),
+            )?;
+        } else if use_nested_override {
             let projected = expand(&upstream, &self.prefabs, &self.registry)?
                 .ok_or(EditorError::NotPrefabInstance(upstream_entity))?;
             let nested = PrefabOverridePath::new(
@@ -212,18 +276,16 @@ impl EditorSession {
         }
 
         let mut after = self.document.scene.clone();
-        instance_mut(&mut after, edit.instance)?
-            .overrides
-            .remove(&edit.address);
+        clear_applied_overrides(&mut after, edit, &self.registry, expanded)?;
         let mut library = self.prefabs.clone();
         library.insert(id, upstream.clone());
         upstream.validate()?;
         let preview = expand(&after, &library, &self.registry)?;
-        if preview
-            .as_ref()
-            .ok_or(EditorError::StalePrefabOverride)?
-            .resolve_override(edit.instance, &path)?
-            != effective
+        if applied_value(
+            preview.as_deref().ok_or(EditorError::StalePrefabOverride)?,
+            edit.instance,
+            &path,
+        )? != applied_value(expanded, edit.instance, &path)?
         {
             return Err(EditorError::PrefabApplyChangedValue);
         }
@@ -233,6 +295,31 @@ impl EditorSession {
             path,
         })
     }
+}
+
+fn target_row<'a>(
+    scene: &'a SceneDocument,
+    projection: Option<&'a ExpandedScene>,
+    entity: EntityUuid,
+) -> Result<&'a SceneEntity, EditorError> {
+    row(projection.map_or(scene, |p| &p.document), entity).ok_or(EditorError::MissingEntity(entity))
+}
+
+/// History replay and save ordering must compare the same values as Apply.
+pub(super) fn applied_value(
+    expanded: &ExpandedScene,
+    instance: EntityUuid,
+    path: &PrefabOverridePath,
+) -> Result<ComponentValue, EditorError> {
+    if collider::discriminator(path.component(), path.field()) {
+        let record = expanded
+            .resolve_target(instance, path.child_path())
+            .and_then(|r| r.components.get(path.component()))
+            .and_then(SceneComponent::value)
+            .ok_or(EditorError::StalePrefabOverride)?;
+        return Ok(collider::geometry(path.component(), record));
+    }
+    Ok(expanded.resolve_override(instance, path)?)
 }
 
 pub(super) struct PreparedOverride {
@@ -588,11 +675,43 @@ pub(super) fn remove_component(
 pub(super) fn revert(
     scene: &mut SceneDocument,
     edit: &PrefabFieldOverride,
+    registry: &EditorRegistry,
+    library: &Library,
 ) -> Result<(), EditorError> {
     matching_override(scene, edit)?;
-    instance_mut(scene, edit.instance)?
-        .overrides
-        .remove(&edit.address);
+    if !edit.includes_geometry() {
+        instance_mut(scene, edit.instance)?
+            .overrides
+            .remove(&edit.address);
+        return Ok(());
+    }
+    let expanded = expand(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
+    clear_applied_overrides(scene, edit, registry, &expanded)
+}
+
+fn clear_applied_overrides(
+    scene: &mut SceneDocument,
+    edit: &PrefabFieldOverride,
+    registry: &EditorRegistry,
+    expanded: &ExpandedScene,
+) -> Result<(), EditorError> {
+    let overrides = &mut instance_mut(scene, edit.instance)?.overrides;
+    overrides.remove(&edit.address);
+    let path = edit.path();
+    if edit.includes_geometry() {
+        let geometry = applied_value(expanded, edit.instance, path)?;
+        // Only this occurrence's active shape and companion fields are part of
+        // the transaction. Keep dormant dimensions and unrelated overrides.
+        overrides.retain(|address, _| {
+            !expanded
+                .parse_override(edit.instance, address, registry.catalog())
+                .is_ok_and(|other| {
+                    other.child_path() == path.child_path()
+                        && other.component() == path.component()
+                        && matches!(other.field().segments().first(),Some(nara_reflect::ComponentFieldPathSegment::Field(field)) if field=="mesh" || geometry.get(field).is_some())
+                })
+        });
+    }
     Ok(())
 }
 
@@ -632,7 +751,7 @@ pub(super) fn projection(
         .ok_or(EditorError::MissingEntity(entity))
 }
 
-fn row(scene: &SceneDocument, id: EntityUuid) -> Option<&SceneEntity> {
+pub(super) fn row(scene: &SceneDocument, id: EntityUuid) -> Option<&SceneEntity> {
     row_index(scene, id)
         .map(|index| &scene.entities[index])
         .or_else(|| scene.entities.iter().find(|row| row.id == id))

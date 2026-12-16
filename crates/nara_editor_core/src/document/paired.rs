@@ -468,7 +468,7 @@ impl DocumentWorkspace {
             asset,
             &prepared.path,
         )?;
-        let expected = expanded.resolve_override(edit.instance, &prepared.path)?;
+        let expected = super::prefabs::applied_value(expanded, edit.instance, &prepared.path)?;
         let plan = PrefabApplyPlan {
             workspace: self.identity,
             target: ApplyTarget {

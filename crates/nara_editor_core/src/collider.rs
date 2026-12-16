@@ -8,14 +8,45 @@ use nara_scene::components::{Collider3dSource, ColliderSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ColliderProduct {
-    Mesh,
+    MeshBounds,
+    MeshTrimesh,
     ConvexHullSet,
 }
 
 impl ColliderProduct {
+    /// The stricter triangle requirement also satisfies bounds queries.
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (a, b) if a == b => Some(a),
+            (Self::MeshTrimesh, Self::MeshBounds) | (Self::MeshBounds, Self::MeshTrimesh) => {
+                Some(Self::MeshTrimesh)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn common<'a>(
+        values: impl IntoIterator<Item = Option<&'a ComponentValue>>,
+    ) -> Option<Self> {
+        values
+            .into_iter()
+            .map(|v| Self::for_value(v?))
+            .reduce(|a, b| a?.intersection(b?))
+            .flatten()
+    }
+
+    pub(crate) fn accepts(self, source: Self) -> bool {
+        self.intersection(source) == Some(source)
+    }
+
+    pub fn for_value(value: &ComponentValue) -> Option<Self> {
+        Self::for_shape(shape(value))
+    }
+
     pub fn for_shape(shape: &str) -> Option<Self> {
         match shape {
-            "mesh_bounds" | "mesh_trimesh" => Some(Self::Mesh),
+            "mesh_bounds" => Some(Self::MeshBounds),
+            "mesh_trimesh" => Some(Self::MeshTrimesh),
             "convex_hull_set" => Some(Self::ConvexHullSet),
             _ => None,
         }
@@ -97,7 +128,9 @@ pub(crate) fn companions(
             let new = next.as_str().unwrap_or_default();
             let kind = ColliderProduct::for_shape(new);
             if !matches!(current.get("mesh"), None | Some(ComponentValue::Null))
-                && (kind.is_none() || kind != ColliderProduct::for_shape(shape(current)))
+                && !kind
+                    .zip(ColliderProduct::for_value(current))
+                    .is_some_and(|(new, old)| new.accepts(old))
             {
                 writes.push(("mesh", ComponentValue::Null));
             }
@@ -167,7 +200,9 @@ pub(crate) fn describe_error(
         let shape = shape(value);
         let missing = matches!(value.get("mesh"), None | Some(ComponentValue::Null));
         return match (ColliderProduct::for_shape(shape), missing) {
-            (Some(ColliderProduct::Mesh), true) => format!("requires a mesh asset for {shape}"),
+            (Some(ColliderProduct::MeshBounds | ColliderProduct::MeshTrimesh), true) => {
+                format!("requires a mesh asset for {shape}")
+            }
             (Some(ColliderProduct::ConvexHullSet), true) => {
                 format!("requires a convex hull set in mesh for {shape}")
             }
@@ -177,11 +212,103 @@ pub(crate) fn describe_error(
                 "heightfield" => {
                     "requires positive scale and a matching grid of heights (at least 2 × 2)".into()
                 }
-                "convex_hull" => "requires at least four vertices for convex_hull".into(),
-                "trimesh" => "requires vertices and valid triangle indices for trimesh".into(),
+                "convex_hull" => {
+                    "requires at least four non-coplanar vertices for convex_hull".into()
+                }
+                "trimesh" => {
+                    "requires vertices and valid non-degenerate triangle indices for trimesh".into()
+                }
                 _ => format!("{shape} geometry is invalid ({error})"),
             },
         };
     }
     error.to_string()
+}
+
+pub(crate) fn discriminator(id: &ComponentTypeId, path: &ComponentFieldPath) -> bool {
+    matches!(
+        (id.as_str(), path.top_level_field()),
+        (ColliderSource::COMPONENT_ID, Some("radius"))
+            | (Collider3dSource::COMPONENT_ID, Some("shape"))
+    )
+}
+
+pub(crate) fn mesh_slot(id: &ComponentTypeId, path: &ComponentFieldPath) -> bool {
+    id.as_str() == Collider3dSource::COMPONENT_ID && path.top_level_field() == Some("mesh")
+}
+
+/// Include null mesh overrides masking a product inherited from another shape.
+pub(crate) fn geometry(id: &ComponentTypeId, value: &ComponentValue) -> ComponentValue {
+    let mut fields = value.as_map().cloned().unwrap_or_default();
+    fields.retain(|key, _| {
+        key == "mesh"
+            || key == "radius" && id.as_str() == ColliderSource::COMPONENT_ID
+            || applicable(id, value, &ComponentFieldPath::from_fields([key.as_str()]))
+    });
+    ComponentValue::Map(fields)
+}
+
+pub(crate) fn validate(
+    id: &ComponentTypeId,
+    value: &ComponentValue,
+) -> Result<(), ComponentCodecError> {
+    match id.as_str() {
+        ColliderSource::COMPONENT_ID => {
+            let c = ColliderSource::decode_component(value.into())?;
+            if let Some(r) = c.radius {
+                if !r.is_finite() || r <= 0. {
+                    return Err(ComponentCodecError::invalid_field(
+                        "radius",
+                        "a positive finite radius",
+                    ));
+                }
+            } else if !c.half_extents.is_finite() || c.half_extents.min_element() <= 0. {
+                return Err(ComponentCodecError::invalid_field(
+                    "half_extents",
+                    "positive finite box dimensions",
+                ));
+            }
+        }
+        Collider3dSource::COMPONENT_ID => {
+            let c = Collider3dSource::decode_component(value.into())?;
+            c.validate()?;
+            let vertices = &c.vertices;
+            if c.shape == "trimesh" {
+                for tri in c.indices.0.as_chunks::<3>().0 {
+                    let [a, b, d] = tri.map(|i| vertices[i as usize]);
+                    let area = (b - a).cross(d - a).length_squared();
+                    if !area.is_finite() || area <= 0. {
+                        return Err(ComponentCodecError::invalid_field(
+                            "indices",
+                            "non-degenerate triangles",
+                        ));
+                    }
+                }
+            } else if c.shape == "convex_hull" {
+                // Find a line, plane and a point outside it in linear time.
+                let origin = vertices[0].as_dvec3();
+                let offsets = || vertices.iter().map(|v| v.as_dvec3() - origin);
+                let full = offsets()
+                    .find(|v| v.length_squared() > 0.)
+                    .and_then(|axis| {
+                        offsets()
+                            .map(|v| axis.cross(v))
+                            .find(|v| v.length_squared() > 0.)
+                    })
+                    .is_some_and(|normal| {
+                        offsets().any(|v| {
+                            normal.dot(v).abs() > f64::EPSILON * 8. * normal.length() * v.length()
+                        })
+                    });
+                if !full {
+                    return Err(ComponentCodecError::invalid_field(
+                        "vertices",
+                        "non-coplanar convex hull vertices",
+                    ));
+                }
+            }
+        }
+        _ => return nara_scene::components::validate_builtin_component(id.as_str(), value.into()),
+    }
+    Ok(())
 }

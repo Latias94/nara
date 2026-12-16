@@ -16,22 +16,25 @@ use crate::{EditorCommand, EditorError, EditorSession, value_draft};
 pub enum InspectorPatch {
     Bitmask(BitmaskPatch),
     Set(SetPatch),
+    ReplaceArray(ComponentValue),
 }
 
 impl InspectorPatch {
     fn supported(shape: &ComponentValueShape) -> bool {
-        matches!(
-            shape,
-            ComponentValueShape::Bitmask { .. } | ComponentValueShape::Set { .. }
-        )
+        value_draft::array_text(shape)
+            || matches!(
+                shape,
+                ComponentValueShape::Bitmask { .. } | ComponentValueShape::Set { .. }
+            )
     }
 
     fn accepts(&self, shape: &ComponentValueShape) -> bool {
-        matches!(
-            (self, shape),
-            (Self::Bitmask(_), ComponentValueShape::Bitmask { .. })
-                | (Self::Set(_), ComponentValueShape::Set { .. })
-        )
+        matches!(self, Self::ReplaceArray(v) if value_draft::array_text(shape) && shape.validate_value(v).is_ok())
+            || matches!(
+                (self, shape),
+                (Self::Bitmask(_), ComponentValueShape::Bitmask { .. })
+                    | (Self::Set(_), ComponentValueShape::Set { .. })
+            )
     }
 
     pub(crate) fn apply(
@@ -40,6 +43,10 @@ impl InspectorPatch {
         field: &ComponentFieldSchema,
     ) -> Result<ComponentValue, ComponentCodecError> {
         match (self, field.shape(), current) {
+            (Self::ReplaceArray(v), shape, _) if value_draft::array_text(shape) => {
+                shape.validate_value(v)?;
+                Ok(v.clone())
+            }
             (
                 Self::Bitmask(patch),
                 ComponentValueShape::Bitmask { bits, .. },
@@ -321,19 +328,44 @@ pub struct CookDiagnostic {
 }
 
 impl CookDiagnostic {
-    pub(crate) fn for_entity(row: &SceneEntity) -> impl Iterator<Item = Self> + '_ {
-        row.components.iter().filter_map(|(id, record)| {
-            let value = record.value()?;
-            let error =
-                nara_scene::components::validate_builtin_component(id.as_str(), value.into())
-                    .err()?;
-            Some(Self {
-                entity: row.id,
-                name: row.name.clone(),
-                component: id.clone(),
-                message: crate::collider::describe_error(id, value, error),
+    pub(crate) fn for_entity(
+        row: &SceneEntity,
+        registry: &EditorRegistry,
+        exists: impl Fn(&EntityUuid) -> bool,
+    ) -> Vec<Self> {
+        fn missing(
+            value: &ComponentValue,
+            exists: &impl Fn(&EntityUuid) -> bool,
+        ) -> Option<EntityUuid> {
+            match value {
+                ComponentValue::EntityReference(id) if !exists(id) => Some(*id),
+                ComponentValue::List(values) => values.iter().find_map(|v| missing(v, exists)),
+                ComponentValue::Map(values) => values.values().find_map(|v| missing(v, exists)),
+                _ => None,
+            }
+        }
+        row.components
+            .iter()
+            .filter_map(|(id, record)| {
+                let message = match (registry.schema(id), record.value()) {
+                    (Some(schema), Some(value)) if schema.version() == record.version() => {
+                        if let Some(target) = missing(value, &exists) {
+                            format!("has a dangling entity reference to {target}")
+                        } else {
+                            let error = crate::collider::validate(id, value).err()?;
+                            crate::collider::describe_error(id, value, error)
+                        }
+                    }
+                    _ => String::from("has no matching schema. Register it before cooking."),
+                };
+                Some(Self {
+                    entity: row.id,
+                    name: row.name.clone(),
+                    component: id.clone(),
+                    message,
+                })
             })
-        })
+            .collect()
     }
 }
 
@@ -361,6 +393,25 @@ impl InspectorModel {
     /// Uses the session's sorted preview for pinned or otherwise independent targets.
     pub fn for_session_targets(session: &EditorSession, targets: &[EntityUuid]) -> Self {
         Self::session_targets(session, targets, &BTreeMap::new())
+    }
+
+    /// Includes imported product links when a project index is available.
+    #[cfg(any(unix, windows))]
+    pub fn for_project_targets(
+        session: &EditorSession,
+        targets: &[EntityUuid],
+        project: &crate::EditorProject,
+    ) -> Self {
+        let mut model = Self::for_session_targets(session, targets);
+        let rows = &session.preview_scene().entities;
+        for id in &model.targets {
+            if let Ok(index) = rows.binary_search_by_key(id, |row| row.id) {
+                model
+                    .cook_diagnostics
+                    .extend(project.product_diagnostics(&rows[index]));
+            }
+        }
+        model
     }
 
     fn session_targets(
@@ -440,7 +491,7 @@ impl InspectorModel {
         sorted: bool,
     ) -> Self {
         // Sessions guarantee UUID order. Standalone documents can arrive in author order.
-        let index = (!sorted).then(|| {
+        let entity_index = (!sorted).then(|| {
             scene
                 .entities
                 .iter()
@@ -449,7 +500,7 @@ impl InspectorModel {
         });
         let rows: Vec<_> = requested
             .iter()
-            .filter_map(|id| match &index {
+            .filter_map(|id| match &entity_index {
                 Some(rows) => rows.get(id).copied(),
                 None => authored_row(scene, *id),
             })
@@ -492,7 +543,17 @@ impl InspectorModel {
         for (index, target) in selected.iter().enumerate() {
             model
                 .cook_diagnostics
-                .extend(CookDiagnostic::for_entity(target.row));
+                .extend(CookDiagnostic::for_entity(
+                    target.row,
+                    registry,
+                    |id| match &entity_index {
+                        Some(rows) => rows.contains_key(id),
+                        None => scene
+                            .entities
+                            .binary_search_by_key(id, |row| row.id)
+                            .is_ok(),
+                    },
+                ));
             for (id, record) in &target.row.components {
                 by_component
                     .entry(id)
@@ -654,11 +715,16 @@ fn inspect_component(
             .filter(|field| {
                 opaque
                     || !crate::collider::is_collider(id)
-                    || records
-                        .iter()
-                        .flatten()
-                        .filter_map(|r| r.value())
-                        .all(|value| crate::collider::applicable(id, value, field.path()))
+                    || if crate::collider::mesh_slot(id, field.path()) {
+                        crate::ColliderProduct::common(records.iter().flatten().map(|r| r.value()))
+                            .is_some()
+                    } else {
+                        records
+                            .iter()
+                            .flatten()
+                            .filter_map(|r| r.value())
+                            .all(|value| crate::collider::applicable(id, value, field.path()))
+                    }
             })
             .map(|field| inspect_field(schema, field, selected, records, samples))
             .collect()

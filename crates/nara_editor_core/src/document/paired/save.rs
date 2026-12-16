@@ -21,6 +21,7 @@ pub struct WorkspaceSaveSummary {
     pub dirty_untitled: usize,
     pub pending_drafts: usize,
     pub cook_diagnostics: Vec<(DocumentId, crate::CookDiagnostic)>,
+    pub warnings: Vec<String>,
     pub failures: Vec<WorkspaceSaveError>,
 }
 
@@ -83,7 +84,7 @@ impl DocumentWorkspace {
             }
             Ok(())
         })();
-        let mut summary = self.save_summary(saved, pending_drafts);
+        let mut summary = self.save_summary(project, saved, pending_drafts);
         summary.asset_paths_changed = moved;
         summary.failures.extend(result.err());
         summary
@@ -92,6 +93,7 @@ impl DocumentWorkspace {
     /// Inspect the final saved prefab graph, even if a later write in the plan failed.
     fn save_summary(
         &self,
+        project: &crate::EditorProject,
         saved_documents: Vec<DocumentId>,
         pending_drafts: usize,
     ) -> WorkspaceSaveSummary {
@@ -105,29 +107,69 @@ impl DocumentWorkspace {
                 .count(),
             ..Default::default()
         };
-        for &id in &summary.saved_documents {
-            let result = self.session(id).and_then(|session| {
-                let saved = session
-                    .document
-                    .saved_scene
-                    .as_deref()
-                    .ok_or(EditorError::NoPath)?;
-                let expanded = prefabs::expand_resolving(saved, &session.registry, |asset| {
-                    match self.sources.get(&asset) {
-                        Some(source) => self.sessions[source].document.saved_scene.as_deref(),
-                        None => session.prefabs.get(&asset),
-                    }
-                })?;
-                let document = expanded.as_ref().map_or(saved, |scene| &scene.document);
+        let changed: BTreeSet<_> = self
+            .sources
+            .iter()
+            .filter_map(|(asset, id)| summary.saved_documents.contains(id).then_some(*asset))
+            .collect();
+        let open: BTreeMap<_, _> = self
+            .sources
+            .iter()
+            .filter_map(|(&asset, id)| {
+                Some((asset, self.sessions[id].document.saved_scene.as_deref()?))
+            })
+            .collect();
+        for (&id, session) in &self.sessions {
+            let saved = session.document.saved_scene.as_deref();
+            let source = saved.unwrap_or(&session.document.scene);
+            let written = summary.saved_documents.contains(&id);
+            if !written && changed.is_empty() && pending_drafts == 0 {
+                continue;
+            }
+            let mut library = session.prefabs.clone();
+            for (&asset, &doc) in &open {
+                library.insert(asset, doc.clone());
+            }
+            let deps = dependencies(source, [&library, &library]);
+            if pending_drafts > 0 && deps.iter().any(|a| !open.contains_key(a)) {
+                let disk = project.reload_workspace_prefabs(
+                    [source],
+                    session.registry.catalog().components(),
+                    &open,
+                );
+                if !disk.is_ok_and(|fresh| {
+                    fresh
+                        .iter()
+                        .all(|(asset, doc)| library.get(asset) == Some(doc))
+                }) {
+                    summary.warnings.push(format!(
+                        "{id} · Unopened prefab dependencies changed on disk or could not be read. \
+                         Drafts deferred reload. Cook diagnostics may be stale."
+                    ));
+                }
+            }
+            if !written && deps.is_disjoint(&changed) {
+                continue;
+            }
+            let result = (|| -> Result<(), EditorError> {
+                let expanded = prefabs::expand(source, &library, &session.registry)?;
+                let document = expanded.as_ref().map_or(source, |scene| &scene.document);
+                let ids: BTreeSet<_> = document.entities.iter().map(|r| r.id).collect();
                 summary.cook_diagnostics.extend(
                     document
                         .entities
                         .iter()
-                        .flat_map(crate::CookDiagnostic::for_entity)
+                        .flat_map(|row| {
+                            crate::CookDiagnostic::for_entity(row, &session.registry, |target| {
+                                ids.contains(target)
+                            })
+                            .into_iter()
+                            .chain(project.product_diagnostics(row))
+                        })
                         .map(|d| (id, d)),
                 );
                 Ok(())
-            });
+            })();
             if let Err(error) = result {
                 summary
                     .failures
@@ -365,7 +407,10 @@ impl DocumentWorkspace {
         let asset = project.write_new_scene(&mut staged, &destination)?;
         self.publish([(document, staged)], projections);
         self.prune_obligations();
-        Ok((asset, self.save_summary(vec![document], pending_drafts)))
+        Ok((
+            asset,
+            self.save_summary(project, vec![document], pending_drafts),
+        ))
     }
 
     /// Establishes a new path or saves an existing document in place.
@@ -713,10 +758,7 @@ fn value(
     if mount.asset != target.asset {
         return None;
     }
-    projected
-        .as_ref()?
-        .resolve_override(target.instance, &target.path)
-        .ok()
+    prefabs::applied_value(projected.as_deref()?, target.instance, &target.path).ok()
 }
 
 fn field_value(

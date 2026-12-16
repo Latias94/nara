@@ -59,6 +59,8 @@ enum FieldWidgetKind {
 type DraftKey = (Rc<Selection>, Option<FieldKey>);
 
 struct Draft {
+    // A draft remains bound even when its section has no mounted controls.
+    binding: Option<(FieldTarget, Option<ColorSeed>)>,
     original_name: Option<String>,
     stamp: DocumentStamp,
     expected: Vec<Option<ComponentValue>>,
@@ -73,6 +75,8 @@ impl BoundField {
 
 #[derive(Default)]
 pub struct InspectorPanel {
+    shape_override: Option<PrefabFieldOverride>,
+    last_assets: Option<(crate::workspace::AssetRevision, u64)>,
     collapsed_sections: BTreeSet<ComponentTypeId>,
     fields: HashMap<String, BoundField>,
     removals: HashMap<String, ComponentRemoval>,
@@ -175,12 +179,17 @@ impl InspectorPanel {
             session.selection().entities()
         };
         let live_count = workspace.live_deltas.len();
+        let assets = (
+            workspace.preview_revision().assets,
+            workspace.asset_scan_revision,
+        );
 
         if !force
             && self.last_revision == Some(revision)
             && self.last_selection == active_selection
             && self.last_floating == floating
             && self.last_live_count == live_count
+            && self.last_assets == Some(assets)
         {
             return;
         }
@@ -188,6 +197,7 @@ impl InspectorPanel {
         self.last_selection = active_selection.to_vec();
         self.last_floating = floating;
         self.last_live_count = live_count;
+        self.last_assets = Some(assets);
 
         set_bool(store, "nara.inspector.pinned", self.pinned);
         set_str(
@@ -205,7 +215,9 @@ impl InspectorPanel {
             set_str(store, "nara.inspector.notice", "");
         }
         self.selection_snapshot = Some(Rc::clone(&selection));
-        let model = InspectorModel::for_session_targets(session, active_selection);
+        let model =
+            InspectorModel::for_project_targets(session, active_selection, &workspace.project);
+        let rows_ref = selection.rows(session).unwrap_or_default();
         let cook_notice = model
             .cook_diagnostics
             .first()
@@ -219,7 +231,6 @@ impl InspectorPanel {
                 )
             });
         set_str(store, "nara.inspector.cook_notice", cook_notice);
-        let rows_ref = selection.rows(session).unwrap_or_default();
         let single_overrides: Vec<PrefabFieldOverride> = match rows_ref.as_slice() {
             [single] => session.prefab_overrides(single.id),
             _ => Vec::new(),
@@ -265,6 +276,13 @@ impl InspectorPanel {
         }
 
         self.fields.clear();
+        self.shape_override = single_overrides
+            .iter()
+            .find(|edit| {
+                edit.path().component().as_str() == ColliderSource::COMPONENT_ID
+                    && edit.path().field().top_level_field() == Some("radius")
+            })
+            .cloned();
         self.removals.clear();
         self.add_options.clear();
 
@@ -331,12 +349,24 @@ impl InspectorPanel {
                 ("value_text", "".into()),
                 ("bool_value", UiValue::Bool(false)),
                 ("mixed", UiValue::Bool(false)),
-                ("overridden", UiValue::Bool(false)),
+                (
+                    "overridden",
+                    UiValue::Bool(shape_2d && self.shape_override.is_some()),
+                ),
                 ("read_only", UiValue::Bool(false)),
                 ("reason", "".into()),
                 ("expanded", UiValue::Bool(expanded)),
                 ("can_remove", UiValue::Bool(can_remove)),
-                ("can_apply_prefab", UiValue::Bool(false)),
+                (
+                    "can_apply_prefab",
+                    UiValue::Bool(
+                        shape_2d
+                            && self
+                                .shape_override
+                                .as_ref()
+                                .is_some_and(|e| session.can_apply_to_prefab(e)),
+                    ),
+                ),
                 ("has_live_diff", UiValue::Bool(false)),
                 ("live_diff_text", "".into()),
                 ("swatch_color", UiValue::Color(Color::TRANSPARENT)),
@@ -442,7 +472,10 @@ impl InspectorPanel {
                     };
                     let override_edit = single_overrides
                         .iter()
-                        .find(|edit| key.matches_override(edit))
+                        .find(|edit| {
+                            (!shape_2d || key.path.top_level_field() != Some("radius"))
+                                && key.matches_override(edit)
+                        })
                         .cloned();
                     let overridden = override_edit.is_some();
                     let can_apply_prefab = override_edit
@@ -682,26 +715,17 @@ impl InspectorPanel {
             return false;
         };
         let value = if bound.target.key.component.as_str() == Collider3dSource::COMPONENT_ID {
-            let kinds = rows
-                .iter()
-                .map(|row| {
-                    let value = row.components.get(&bound.target.key.component)?.value()?;
-                    ColliderProduct::for_shape(value.get("shape")?.as_str()?)
-                })
-                .collect::<BTreeSet<_>>();
-            let Some(kind) = kinds
-                .first()
-                .copied()
-                .flatten()
-                .filter(|_| kinds.len() == 1)
-            else {
+            let Some(kind) = ColliderProduct::common(
+                rows.iter()
+                    .map(|row| row.components.get(&bound.target.key.component)?.value()),
+            ) else {
                 workspace.warn("Select colliders that use the same kind of mesh product");
                 return false;
             };
             match workspace
-                .preview_assets()
-                .collider_product(&workspace.project, asset.id, kind)
-                .and_then(|product| Ok(product.encode()?))
+                .project
+                .collider_product(asset.id, kind)
+                .and_then(|product| product.encode().map_err(|error| error.to_string()))
             {
                 Ok(value) => value,
                 Err(error) => {
@@ -728,19 +752,22 @@ impl InspectorPanel {
         }
     }
 
+    fn override_for(&self, row_id: &str) -> Option<PrefabFieldOverride> {
+        if row_id == ColliderSource::COMPONENT_ID {
+            return self.shape_override.clone();
+        }
+        self.fields.get(row_id)?.override_edit.clone()
+    }
+
     pub fn revert_field(&mut self, row_id: &str, workspace: &mut Workspace) -> bool {
-        let Some(bound) = self.fields.get(row_id).cloned() else {
-            return false;
-        };
-        let Some(override_edit) = bound.override_edit else {
+        let Some(override_edit) = self.override_for(row_id) else {
             return false;
         };
         workspace.apply(EditorCommand::RevertPrefabOverride(override_edit))
     }
 
     pub fn request_apply_prefab(&mut self, row_id: &str) -> Option<PrefabFieldOverride> {
-        let bound = self.fields.get(row_id)?;
-        let edit = bound.override_edit.clone()?;
+        let edit = self.override_for(row_id)?;
         self.pending_prefab_apply = Some((self.last_revision?, edit.clone()));
         Some(edit)
     }
