@@ -111,7 +111,7 @@ pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> De
         let (center, radii) = TOWERS[i];
         world
             .spawn((
-                tower(climate, i, radii),
+                tower(climate, i, radii, quality),
                 Transform3d::from_translation(center),
             ))
             .id()
@@ -231,10 +231,85 @@ pub fn sync_atmosphere_and_gi(
     climate: &SeasonClimate,
     dt: f32,
     snap: bool,
+    weather_changed: bool,
+    shot_changed: bool,
 ) {
     let quality = *world.resource::<ShowcaseQuality>();
     let camera = world.resource::<ShowcaseCameraRig>().camera_entity;
     world.resource_scope(|world, mut rig: Mut<AtmosphereRig>| {
+        let state = light_state(climate);
+        if state.distance(rig.light_state) > 0.0002 {
+            rig.dirty_seconds = 0.25;
+        } else {
+            rig.dirty_seconds = (rig.dirty_seconds - dt).max(0.0);
+        }
+        rig.light_state = state;
+        for entity in rig.dirty {
+            if let Some(mut region) = world.get_mut::<GiDirtyRegion3d>(entity)
+                && (region.enabled != (rig.dirty_seconds > 0.0)
+                    || region.urgency != (rig.dirty_seconds * 4.0).min(1.0))
+            {
+                region.enabled = rig.dirty_seconds > 0.0;
+                region.urgency = (rig.dirty_seconds * 4.0).min(1.0);
+            }
+        }
+
+        let target = Vec2::new(
+            u8::from(ctrl.painterly_enabled) as f32,
+            u8::from(ctrl.ink_enabled) as f32,
+        );
+        let previous_style = rig.style;
+        rig.style = if snap || dt == 0.0 {
+            target
+        } else {
+            rig.style.lerp(target, 1.0 - (-dt * 18.0).exp())
+        };
+        if rig.style.distance_squared(target) < 1e-10 {
+            rig.style = target;
+        }
+        if shot_changed || weather_changed {
+            let ev = if ctrl.active_shot == CameraShotKind::SeasonWitness {
+                0.0
+            } else {
+                match climate.time_of_day {
+                    TimeOfDay::Noon => -0.12,
+                    TimeOfDay::GoldenHour => 0.10,
+                    TimeOfDay::BlueHour => 0.38,
+                    TimeOfDay::Moonlight => 0.6,
+                }
+            };
+            world
+                .get_mut::<Camera3d>(camera)
+                .expect("showcase camera")
+                .exposure = ev;
+        }
+        if shot_changed || previous_style != rig.style {
+            world.entity_mut(camera).insert((
+                PainterlySettings3d {
+                    enabled: rig.style.x > 0.002,
+                    strength: 0.61 * rig.style.x,
+                    brush_radius: 4.0,
+                    anisotropy: 0.74,
+                    sharpness: 1.35,
+                    highlight_protection: 0.88,
+                    highlight_threshold: 1.6,
+                    distance_fade_start: 320.0,
+                    distance_fade_end: 1_500.0,
+                },
+                InkCreaseSettings3d {
+                    enabled: rig.style.y > 0.002,
+                    ink_color: Color::rgb(0.095, 0.078, 0.092),
+                    opacity: 0.26 * rig.style.y,
+                    thickness: 1.0,
+                    distance_fade_start: 15.0,
+                    distance_fade_end: 110.0,
+                    ..Default::default()
+                },
+            ));
+        }
+        if !weather_changed {
+            return;
+        }
         let [spring, summer, autumn, winter] = climate.weights;
         // The climate describes the direction of incoming light; the sky points toward its source.
         let to_light = -climate.sun_direction;
@@ -267,12 +342,12 @@ pub fn sync_atmosphere_and_gi(
             ..CloudIblSummary3d::from_clouds(clouds)
         };
         for (i, ((center, radii), entity)) in TOWERS.into_iter().zip(rig.towers).enumerate() {
-            let volume = tower(climate, i, radii);
+            let volume = tower(climate, i, radii, quality);
             world.entity_mut(entity).insert(volume);
             // Four broad lobes cover the paired silhouettes while retaining their actual directions.
-            if i % 2 == 0 {
+            if volume.enabled && i % 2 == 0 {
                 let (next_center, next_radii) = TOWERS[i + 1];
-                let next = tower(climate, i + 1, next_radii);
+                let next = tower(climate, i + 1, next_radii, quality);
                 let pair = HeroCloudVolume3d {
                     radii: volume.radii.max(next.radii) + (next_center - center).abs() * 0.5,
                     density: (volume.density + next.density) * 0.5,
@@ -321,39 +396,6 @@ pub fn sync_atmosphere_and_gi(
             cloud_ibl: ibl,
             ..AtmosphericSky3d::CLEAR
         };
-        let state = light_state(climate);
-        if state.distance(rig.light_state) > 0.0002 {
-            rig.dirty_seconds = 0.25;
-        } else {
-            rig.dirty_seconds = (rig.dirty_seconds - dt).max(0.0);
-        }
-        rig.light_state = state;
-        for entity in rig.dirty {
-            if let Some(mut region) = world.get_mut::<GiDirtyRegion3d>(entity) {
-                region.enabled = rig.dirty_seconds > 0.0;
-                region.urgency = (rig.dirty_seconds * 4.0).min(1.0);
-            }
-        }
-
-        let target = Vec2::new(
-            u8::from(ctrl.painterly_enabled) as f32,
-            u8::from(ctrl.ink_enabled) as f32,
-        );
-        rig.style = if snap {
-            target
-        } else {
-            rig.style.lerp(target, 1.0 - (-dt * 18.0).exp())
-        };
-        let ev = if ctrl.active_shot == CameraShotKind::SeasonWitness {
-            0.0
-        } else {
-            match climate.time_of_day {
-                TimeOfDay::Noon => -0.12,
-                TimeOfDay::GoldenHour => 0.10,
-                TimeOfDay::BlueHour => 0.38,
-                TimeOfDay::Moonlight => 0.6,
-            }
-        };
         world.entity_mut(camera).insert((
             sky,
             EnvironmentSettings3d {
@@ -369,26 +411,6 @@ pub fn sync_atmosphere_and_gi(
                 height_falloff: 0.021,
                 sun_scattering: rgb(as_vec3(climate.sun_color) * (climate.sun_intensity * 0.023)),
             },
-            PainterlySettings3d {
-                enabled: rig.style.x > 0.002,
-                strength: 0.61 * rig.style.x,
-                brush_radius: 4.0,
-                anisotropy: 0.74,
-                sharpness: 1.35,
-                highlight_protection: 0.88,
-                highlight_threshold: 1.6,
-                distance_fade_start: 320.0,
-                distance_fade_end: 1_500.0,
-            },
-            InkCreaseSettings3d {
-                enabled: rig.style.y > 0.002,
-                ink_color: Color::rgb(0.095, 0.078, 0.092),
-                opacity: 0.26 * rig.style.y,
-                thickness: 1.0,
-                distance_fade_start: 15.0,
-                distance_fade_end: 110.0,
-                ..Default::default()
-            },
             ColorGradingSettings {
                 enabled: true,
                 saturation: 1.045,
@@ -398,10 +420,6 @@ pub fn sync_atmosphere_and_gi(
                 ..Default::default()
             },
         ));
-        world
-            .get_mut::<Camera3d>(camera)
-            .expect("showcase camera")
-            .exposure = ev;
     });
 }
 
@@ -421,9 +439,15 @@ fn as_vec3(color: Color) -> Vec3 {
     LinearRgb::from(color).to_vec3()
 }
 
-fn tower(climate: &SeasonClimate, index: usize, radii: Vec3) -> HeroCloudVolume3d {
+fn tower(
+    climate: &SeasonClimate,
+    index: usize,
+    radii: Vec3,
+    quality: ShowcaseQuality,
+) -> HeroCloudVolume3d {
     let [spring, summer, autumn, winter] = climate.weights;
     HeroCloudVolume3d {
+        enabled: !quality.skip_clouds && !quality.skip_hero_clouds,
         radii: radii * Vec3::new(1.0 + 0.10 * summer, climate.hero_cloud_scale, 1.0),
         density: 1.00 * spring + 1.60 * summer + 0.67 * autumn + 1.26 * winter,
         billow_strength: 0.69 + 0.16 * summer - 0.18 * autumn,
@@ -447,14 +471,14 @@ fn cloud_deck(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricCl
         base_altitude: 148.0,
         layer_thickness: 84.0,
         coverage: climate.cloud_coverage * 0.42,
-        density: 0.022,
+        density: if quality.skip_cloud_deck { 0.0 } else { 0.022 },
         cloud_scale: 0.0085,
         weather_contrast: 1.48,
         anvil_bias: 0.32 + 0.28 * climate.weights[1],
         detail_erosion: 0.38,
         temporal_blend: 0.72,
         ray_steps: (36.0 * step_scale).round().clamp(16.0, 56.0) as u32,
-        light_steps: (5.0 * step_scale).round().clamp(3.0, 8.0) as u32,
+        light_steps: (4.0 * step_scale).round().clamp(2.0, 8.0) as u32,
         shadow_extent: 1_200.0,
         shadow_strength: 0.34,
         ambient_tint: rgb(twilight_lift.lerp(climate.sky_shadow_tint * 2.3, 0.22)),
@@ -464,13 +488,14 @@ fn cloud_deck(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricCl
 }
 
 fn godrays(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricGodrays3d {
+    let preset = VolumetricGodrays3d::default().with_quality_tier(quality.tier);
     VolumetricGodrays3d {
-        enabled: !quality.skip_fog,
+        enabled: preset.enabled && !quality.skip_fog && !quality.skip_godrays,
         intensity: 0.22,
         density: climate.fog_density * 3.6,
         dust_strength: 0.24,
         tint: climate.fog_color,
-        ..Default::default()
+        ..preset
     }
 }
 
@@ -483,7 +508,7 @@ fn volume_fog(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricFo
         ((48.0 * fog_scale).round() as u32).clamp(16, 80),
     ];
     VolumetricFog3d {
-        enabled: !quality.skip_fog,
+        enabled: !quality.skip_fog && !quality.skip_froxel_fog,
         base_density: 0.65 * climate.fog_density,
         base_height: 5.0,
         height_falloff: 0.064,

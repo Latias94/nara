@@ -68,7 +68,7 @@ fn splat(x: f32, z: f32) -> TerrainSplatTexel3d {
     }
 }
 
-fn valley() -> DemoResult<Terrain3d> {
+fn valley(tier: RenderQualityTier) -> DemoResult<Terrain3d> {
     // 1.5 m cells keep the wheel pool and far ridges on the same continuous clipmap.
     const N: usize = 801;
     let coord = |i: usize| VALLEY_SIZE_M * (i as f32 / (N - 1) as f32 - 0.5);
@@ -96,7 +96,7 @@ fn valley() -> DemoResult<Terrain3d> {
     terrain.settings.slope_start = 0.32;
     terrain.settings.slope_end = 0.61;
     terrain.settings.lod_rings = 5;
-    terrain.settings.ring_grid_resolution = 128;
+    terrain.settings.ring_grid_resolution = tier.terrain_ring_resolution();
     terrain.settings.skirt_depth = 0.0;
     Ok(terrain)
 }
@@ -149,7 +149,7 @@ pub fn spawn_terrain_and_river(
     reflection_rig: Option<&mut WaterPlanarReflectionRig3d>,
     climate: &SeasonClimate,
 ) -> DemoResult<()> {
-    let land = valley()?;
+    let land = valley(world.resource::<crate::ShowcaseQuality>().tier)?;
     let terrain = world.spawn(land).id();
     let ribbon = river();
     // Seed queries before the first fixed tick. World3dSimulationPlugin subsequently owns

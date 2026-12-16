@@ -160,8 +160,9 @@ fn trample(blade: Blade, up: vec3f) -> vec4f {
         let vertical = screen_direction(center_clip, tangent);
         let lateral = unit(vec3f(vertical.y, -vertical.x, 0.0), vec3f(1.0, 0.0, 0.0)).xy;
         let half_width = dot(screen_direction(center_clip, edge), lateral) / max(center_clip.w * center_clip.w, 1.0e-8);
-        let minimum = 0.50 * taper * min(blade.width / grass.blade.x, 1.0);
-        let widening = max(0.0, minimum - abs(half_width));
+        let distance_fade = smoothstep(grass.limits.w, grass.limits.z, length(blade.position_from_eye));
+        let minimum = mix(0.50, 0.18, distance_fade) * taper * min(blade.width / grass.blade.x, 1.0);
+        let widening = clamp(minimum - abs(half_width), 0.0, mix(0.50, 0.10, distance_fade));
         let delta = lateral * grass.phases.zw * (select(-side, side, half_width >= 0.0) * widening * clip.w);
         clip = vec4f(clip.xy + delta, clip.zw);
     }

@@ -80,16 +80,41 @@ impl RenderQualityTier {
         [0.5, 0.75, 1., 1.5][self as usize]
     }
 
-    /// Multiplier for each dimension of the cloud and godray render targets.
+    /// Multiplier for each dimension of the cloud render targets.
     #[must_use]
     pub const fn cloud_resolution_scale(self) -> f32 {
         [0.5, 0.75, 1., 1.5][self as usize]
     }
 
-    /// Multiplier for the cloud and godray marching step counts.
+    /// Multiplier for the cloud marching step counts.
     #[must_use]
     pub const fn cloud_step_scale(self) -> f32 {
         [0.5, 0.75, 1., 1.5][self as usize]
+    }
+
+    #[must_use]
+    pub const fn godrays_enabled(self) -> bool {
+        !matches!(self, Self::Low)
+    }
+    #[must_use]
+    pub const fn godrays_resolution_scale(self) -> f32 {
+        [0.25, 0.25, 0.25, 0.5][self as usize]
+    }
+    #[must_use]
+    pub const fn godrays_ray_steps(self) -> u32 {
+        [8, 8, 12, 20][self as usize]
+    }
+    #[must_use]
+    pub const fn terrain_ring_resolution(self) -> u32 {
+        [64, 96, 128, 128][self as usize]
+    }
+    #[must_use]
+    pub const fn forest_lod_distances(self) -> [f32; 2] {
+        [[18., 42.], [28., 65.], [38., 85.], [47., 108.]][self as usize]
+    }
+    #[must_use]
+    pub const fn planar_reflection_enabled(self) -> bool {
+        !matches!(self, Self::Low)
     }
 
     /// Multiplier for foliage visibility and LOD distances.
@@ -198,4 +223,31 @@ nara_reflect::__schema_postcard_methods! {
             assert_eq!(RenderQualityTier::decode_value_postcard(&bytes).unwrap(), tier);
         }
     }
+}
+
+#[test]
+fn landscape_budgets_at_900p() {
+    use RenderQualityTier as Tier;
+    assert_eq!(
+        Tier::ALL.map(Tier::terrain_ring_resolution),
+        [64, 96, 128, 128]
+    );
+    assert_eq!(
+        Tier::ALL.map(Tier::planar_reflection_enabled),
+        [false, true, true, true]
+    );
+    assert_eq!(
+        Tier::ALL.map(Tier::forest_lod_distances),
+        [[18., 42.], [28., 65.], [38., 85.], [47., 108.]]
+    );
+    assert_eq!(
+        Tier::ALL.map(|tier| {
+            let scale = tier.godrays_resolution_scale();
+            u32::from(tier.godrays_enabled())
+                * (1600. * scale) as u32
+                * (900. * scale) as u32
+                * tier.godrays_ray_steps()
+        }),
+        [0, 720_000, 1_080_000, 7_200_000]
+    );
 }

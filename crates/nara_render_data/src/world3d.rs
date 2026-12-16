@@ -214,14 +214,12 @@ impl VolumetricGodrays3d {
         with_resolution_scale(resolution_scale: f32),
     );
 
-    /// Scales the current High-quality baseline once, within the renderer's sampling limits.
+    /// Applies the tier's Godray preset. Apply explicit overrides after this call.
     #[must_use]
     pub fn with_quality_tier(mut self, tier: crate::RenderQualityTier) -> Self {
-        let scale = tier.cloud_step_scale();
-        self.ray_steps = ((self.ray_steps as f32 * scale).round() as u32).clamp(8, 48);
-        self.resolution_scale = (finite(self.resolution_scale, Self::default().resolution_scale)
-            * tier.cloud_resolution_scale())
-        .clamp(0.25, 1.0);
+        self.enabled = tier.godrays_enabled();
+        self.ray_steps = tier.godrays_ray_steps();
+        self.resolution_scale = tier.godrays_resolution_scale();
         self
     }
 

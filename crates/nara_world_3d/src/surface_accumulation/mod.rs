@@ -55,6 +55,21 @@ struct HeightFrame {
     extent: Extent2d,
 }
 
+// Collision and accumulation share the terrain's immutable height samples. Material
+// palettes and packed splat grids are only needed by the rendering feature.
+struct HeightSource {
+    heightfield: std::sync::Arc<crate::Heightfield3dAsset>,
+    render_layers: nara_render_data::RenderLayers,
+}
+impl From<&Terrain3d> for HeightSource {
+    fn from(source: &Terrain3d) -> Self {
+        Self {
+            heightfield: source.heightfield.clone(),
+            render_layers: source.settings.render_layers,
+        }
+    }
+}
+
 /// Produces persistent surface coverage and a neutral terrain collision field once per submission.
 /// The height field covers the full footprint of the visible terrain nearest the anchor, even
 /// when the footprint extends beyond the camera frustum.
@@ -62,7 +77,7 @@ struct HeightFrame {
 pub struct SurfaceAccumulationFeature3d {
     config: ComponentQuery<SurfaceAccumulation3d>,
     history: CoverageHistory,
-    surfaces: SurfaceExtraction<Terrain3d>,
+    surfaces: SurfaceExtraction<Terrain3d, HeightSource>,
     scopes: BTreeMap<WorldFieldScope, SurfaceScope>,
 }
 
@@ -119,7 +134,8 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
             self.scopes.clear();
         }
         self.history.prune(world.id());
-        self.surfaces.capture(world, frames);
+        self.surfaces
+            .capture_with(world, frames, |_, terrain| HeightSource::from(&*terrain));
         let mut previous = std::mem::take(&mut self.scopes);
         let mut views: Vec<_> = frames
             .iter()
@@ -130,8 +146,8 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
         let config = self.config.first_enabled(world, valid_accumulation);
         for (frame, view) in views {
             let visibility = &self.surfaces.view_layers[&view.id];
-            let visible = |surface: &&Surface<Terrain3d>| {
-                visibility.sees(surface.entity, surface.component.settings.render_layers)
+            let visible = |surface: &&Surface<HeightSource>| {
+                visibility.sees(surface.entity, surface.component.render_layers)
             };
             let sources = self
                 .surfaces
@@ -432,7 +448,7 @@ impl HeightFrame {
         }
     }
 
-    fn new(surface: &Surface<Terrain3d>, origin: WorldOriginOffset3d) -> Option<Self> {
+    fn new(surface: &Surface<HeightSource>, origin: WorldOriginOffset3d) -> Option<Self> {
         let field = &surface.component.heightfield;
         let half = field.size() * 0.5;
         let (low, high) = field.height_range();
@@ -456,7 +472,7 @@ impl HeightFrame {
                 extent_xz: [span.x, span.z],
                 height_origin_y: translation[1] + center.y,
             },
-            render_layers: surface.component.settings.render_layers,
+            render_layers: surface.component.render_layers,
         };
         transform.translation = (-center).as_vec3().into();
         let padding = (span.y * 1e-5).max(0.001);
@@ -663,8 +679,12 @@ mod tests {
 
     #[test]
     fn static_height_export_reuses_only_the_same_live_content() {
-        let surface =
-            Surface::new(Entity::PLACEHOLDER, flat_terrain(), Affine3A::IDENTITY).unwrap();
+        let surface = Surface::new(
+            Entity::PLACEHOLDER,
+            HeightSource::from(&flat_terrain()),
+            Affine3A::IDENTITY,
+        )
+        .unwrap();
         let build = || HeightFrame::new(&surface, WorldOriginOffset3d::default()).unwrap();
         let confirmed = build().key();
         let lease = GpuAllocation::default();
@@ -692,7 +712,7 @@ mod tests {
     fn height_ray_and_metadata_share_submeter_center_at_large_translation() {
         let surface = Surface::new(
             Entity::PLACEHOLDER,
-            flat_terrain(),
+            HeightSource::from(&flat_terrain()),
             Affine3A::from_translation(Vec3::Y * 8_388_608.0),
         )
         .unwrap();

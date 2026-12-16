@@ -31,8 +31,8 @@ mod tests {
     fn webgpu_core_cloud_and_godray_layouts() {
         use crate::{clouds, godrays, gpu::check_volume_layouts};
 
-        check_volume_layouts("Clouds", &clouds::raymarch_inputs());
-        check_volume_layouts("Godrays", &godrays::raymarch_inputs());
+        check_volume_layouts("Clouds", true, &clouds::raymarch_inputs());
+        check_volume_layouts("Godrays", false, &godrays::raymarch_inputs());
     }
 
     #[test]

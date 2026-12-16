@@ -19,7 +19,7 @@ use std::{
 
 #[derive(Resource)]
 pub struct ValleyEcosystemRig {
-    emitters: [Entity; 5],
+    emitters: Option<[Entity; 5]>,
     meadows: [Entity; 3],
 }
 
@@ -92,19 +92,52 @@ fn cherry(world: &mut World) -> DemoResult<()> {
         vertex
     });
     let hook = tree.lods().wind_sway_material()?;
-    world.spawn((
-        ChildOf(hero.root),
-        Mesh3d::from(Arc::new(shoots.build()?)),
-        tree.lods().bark_material(),
-        hook,
-        tree.lods().wind_sway_instance(1.3, 0.23, 0.092),
-    ));
+    let branches = world
+        .spawn((
+            ChildOf(hero.root),
+            Mesh3d::from(Arc::new(shoots.build()?)),
+            tree.lods().bark_material(),
+            hook,
+            tree.lods().wind_sway_instance(1.3, 0.23, 0.092),
+        ))
+        .id();
+    if world.resource::<ShowcaseQuality>().skip_tree_shadows {
+        for draw in [hero.bark, hero.canopy, branches] {
+            world.entity_mut(draw).insert(NotShadowCaster);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn tree_shadow_switch_covers_all_three_cherry_draws() -> DemoResult<()> {
+    for skip in [false, true] {
+        let mut world = World::new();
+        world.init_resource::<AssetServer>();
+        world.insert_resource(ShowcaseQuality {
+            skip_tree_shadows: skip,
+            ..Default::default()
+        });
+        cherry(&mut world)?;
+        let mut draws = world.query::<(&Mesh3d, Option<&NotShadowCaster>)>();
+        assert_eq!(draws.iter(&world).count(), 3);
+        assert!(
+            draws
+                .iter(&world)
+                .all(|(_, marker)| marker.is_some() == skip)
+        );
+    }
     Ok(())
 }
 
 fn forest(world: &mut World) -> DemoResult<()> {
     use TreeSpecies3d::*;
     let mut rng = DeterministicRng::from_seed(0x45a821);
+    let distances = world
+        .resource::<ShowcaseQuality>()
+        .tier
+        .forest_lod_distances();
     let mut stands: [Vec<MultiMesh3dInstance>; 8] = std::array::from_fn(|_| Vec::new());
     // Jittered terraces leave breathing space around the workshop and the elevated flume.
     for row in 0..46 {
@@ -180,7 +213,7 @@ fn forest(world: &mut World) -> DemoResult<()> {
         let canopy_instances = MultiMesh3dInstances::new(trees)?;
         let grove = tree
             .prepare(world)?
-            .spawn_grove(world, bark_instances, [47.0, 108.0])?;
+            .spawn_grove(world, bark_instances, distances)?;
         let mut canopy = world
             .get_mut::<MultiMesh3d>(grove.canopy)
             .ok_or("missing grove canopy")?;
@@ -504,7 +537,7 @@ fn particles(world: &mut World, climate: &SeasonClimate) -> DemoResult<[Entity; 
 
 pub fn bind_particle_collision_camera(world: &mut World, camera: Entity) {
     let emitters = world.resource::<ValleyEcosystemRig>().emitters;
-    for id in emitters {
+    for id in emitters.into_iter().flatten() {
         if let Some(mut emitter) = world.get_mut::<GpuParticleEmitter3d>(id) {
             emitter.collision_camera = Some(camera);
         }
@@ -513,7 +546,7 @@ pub fn bind_particle_collision_camera(world: &mut World, camera: Entity) {
 
 pub fn reset_particles_for_climate(world: &mut World, climate: &SeasonClimate) {
     let emitters = world.resource::<ValleyEcosystemRig>().emitters;
-    for (id, rate) in emitters.into_iter().zip(rates(climate)) {
+    for (id, rate) in emitters.into_iter().flatten().zip(rates(climate)) {
         if let Some(mut emitter) = world.get_mut::<GpuParticleEmitter3d>(id) {
             emitter.spawn_rate = rate;
             emitter.initial_burst = (rate * 0.6) as u32;
@@ -532,14 +565,16 @@ pub fn spawn_ecosystem(world: &mut World, climate: &SeasonClimate) -> DemoResult
     }
     let meadows = meadows(world)?;
     meadow_climate(world, meadows, climate);
-    let emitters = particles(world, climate)?;
+    let emitters = (!quality.skip_particles)
+        .then(|| particles(world, climate))
+        .transpose()?;
     world.insert_resource(ValleyEcosystemRig { emitters, meadows });
     Ok(())
 }
 pub fn sync_ecosystem(world: &mut World, _ctrl: &SeasonController, climate: &SeasonClimate) {
     let &ValleyEcosystemRig { emitters, meadows } = world.resource::<ValleyEcosystemRig>();
     meadow_climate(world, meadows, climate);
-    for (id, rate) in emitters.into_iter().zip(rates(climate)) {
+    for (id, rate) in emitters.into_iter().flatten().zip(rates(climate)) {
         if let Some(mut emitter) = world.get_mut::<GpuParticleEmitter3d>(id)
             && emitter.spawn_rate != rate
         {

@@ -1,3 +1,5 @@
+use nara_ecs::{DetectChanges, bevy_ecs::change_detection::Tick};
+use std::sync::Arc;
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroU64,
@@ -94,7 +96,7 @@ impl TerrainUniform {
     fn build(
         view: &RenderFeature3dView<'_>,
         view_uniform: ViewUniform,
-        surface: &crate::gpu::Surface<Terrain3d>,
+        surface: &crate::gpu::Surface<Arc<Terrain3d>>,
         tiles: &VisibleTiles,
         texture_masks: [u32; MAX_LAYERS],
         origin: [f64; 3],
@@ -269,7 +271,7 @@ struct TerrainGpu {
     textures: TerrainTextureCache,
     uniforms: Option<wgpu::Buffer>,
     local_shadow_uniforms: Option<wgpu::Buffer>,
-    material_splats: HashMap<Entity, (TerrainMaterialSplat3d, wgpu::Buffer)>,
+    material_splats: HashMap<Entity, (Arc<Terrain3d>, wgpu::Buffer)>,
     bindings: HashMap<TerrainBindingKey, TerrainBinding>,
     submission: Option<NonZeroU64>,
     frame: u64,
@@ -480,12 +482,18 @@ impl TerrainGpu {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         entity: Entity,
+        snapshot: &Arc<Terrain3d>,
         source: &TerrainMaterialSplat3d,
     ) -> Result<wgpu::Buffer, WgpuRenderError> {
-        if let Some((cached, buffer)) = self.material_splats.get(&entity)
-            && cached == source
-        {
-            return Ok(buffer.clone());
+        if let Some((cached, buffer)) = self.material_splats.get_mut(&entity) {
+            if Arc::ptr_eq(cached, snapshot) {
+                return Ok(buffer.clone());
+            }
+            // Compare only once per changed snapshot, even across multiple cascades.
+            if cached.settings.material_splat.as_ref() == Some(source) {
+                *cached = Arc::clone(snapshot);
+                return Ok(buffer.clone());
+            }
         }
         let buffer = immutable_buffer(
             gpu,
@@ -494,7 +502,7 @@ impl TerrainGpu {
             bytemuck::cast_slice(&source.texels.0),
         )?;
         self.material_splats
-            .insert(entity, (source.clone(), buffer.clone()));
+            .insert(entity, (Arc::clone(snapshot), buffer.clone()));
         Ok(buffer)
     }
 
@@ -545,8 +553,9 @@ struct PendingDraw {
 /// Draws terrain into the opaque color and reverse-Z depth before translucency.
 #[derive(Default)]
 pub struct TerrainFeature3d {
-    extraction: SurfaceExtraction<Terrain3d>,
-    splat_warning_world: Option<WorldId>,
+    extraction: SurfaceExtraction<Terrain3d, Arc<Terrain3d>>,
+    snapshots: HashMap<Entity, (Option<Tick>, Arc<Terrain3d>)>,
+    snapshot_world: Option<WorldId>,
     warned_splats: HashSet<Entity>,
     textures: Vec<TerrainTextures>,
     overrides: Vec<SurfaceAccumulationOverrides3d>,
@@ -588,15 +597,33 @@ impl TerrainFeature3d {
         self.local_shadow_keys.clear();
     }
 
-    fn validate_extracted_splats(&mut self, world: &World) {
-        if self.splat_warning_world != Some(world.id()) {
-            self.splat_warning_world = Some(world.id());
+    fn retain_snapshots(&mut self, world: &World) {
+        if self.snapshot_world != Some(world.id()) {
+            self.snapshot_world = Some(world.id());
             self.warned_splats.clear();
+            self.snapshots.clear();
         }
         self.warned_splats
             .retain(|&entity| world.get::<Terrain3d>(entity).is_some());
-        for surface in &mut self.extraction.surfaces {
-            let terrain = &mut surface.component;
+        self.snapshots
+            .retain(|&entity, _| world.get::<Terrain3d>(entity).is_some());
+    }
+
+    fn capture_terrain(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.retain_snapshots(world);
+        self.extraction.capture_with(world, frames, |entity, source| {
+            // Direct World edits can share an open tick. Only compare settings while
+            // sealing that snapshot. Scheduled frames reuse it by revision alone.
+            let changed = source.last_changed();
+            let revision = (changed != world.read_change_tick()).then_some(changed);
+            if let Some((tick, terrain)) = self.snapshots.get_mut(&entity)
+                && Arc::ptr_eq(&terrain.heightfield, &source.heightfield)
+                && (*tick == Some(changed) || (tick.is_none() && terrain.settings == source.settings))
+            {
+                *tick = revision;
+                return Arc::clone(terrain);
+            }
+            let mut terrain = (*source).clone();
             let layer_count = terrain.material_layers().len();
             let validation = terrain
                 .settings
@@ -605,24 +632,27 @@ impl TerrainFeature3d {
                 .map_or(Ok(()), |splat| splat.validate(layer_count));
             match validation {
                 Ok(()) => {
-                    self.warned_splats.remove(&surface.entity);
+                    self.warned_splats.remove(&entity);
                 }
                 Err(error) => {
                     terrain.settings.material_splat = None;
-                    if self.warned_splats.insert(surface.entity) {
+                    if self.warned_splats.insert(entity) {
                         emit_diagnostic_to_tracing(&Diagnostic {
                             severity: DiagnosticSeverity::Warning,
                             code: Some("terrain_material_splat".into()),
                             message: format!(
                                 "Ignoring TerrainMaterialSplat3d on {:?} and using heightfield weights. {error}",
-                                surface.entity
+                                entity
                             ),
                             location: None,
                         });
                     }
                 }
             }
-        }
+            let terrain = Arc::new(terrain);
+            self.snapshots.insert(entity, (revision, Arc::clone(&terrain)));
+            terrain
+        });
     }
 }
 
@@ -676,7 +706,7 @@ impl RenderFeature3d for TerrainFeature3d {
     }
 
     fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-        self.extraction.capture(world, frames);
+        self.capture_terrain(world, frames);
     }
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.inspect_demand(world, frames);
@@ -689,7 +719,6 @@ impl RenderFeature3d for TerrainFeature3d {
             .first()
             .and_then(|frame| frame.presentation_stamp().submission_id);
 
-        self.validate_extracted_splats(world);
         self.textures.clear();
         self.textures.extend(
             self.extraction.surfaces.iter().map(|surface| {
@@ -979,7 +1008,7 @@ impl TerrainFeature3d {
             let center_indices = grid.center_indices;
             let (heights, mut splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
             if let Some(source) = &terrain.settings.material_splat {
-                splats = state.material_splat(gpu, surface.entity, source)?;
+                splats = state.material_splat(gpu, surface.entity, terrain, source)?;
             }
             let bindings = state.bind(
                 gpu.device(),
@@ -1114,7 +1143,7 @@ impl TerrainFeature3d {
             let center_indices = grid.center_indices;
             let (heights, mut splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
             if let Some(source) = &terrain.settings.material_splat {
-                splats = state.material_splat(gpu, surface.entity, source)?;
+                splats = state.material_splat(gpu, surface.entity, terrain, source)?;
             }
             let binding_key = TerrainBindingKey {
                 uniforms: uniforms.clone(),
@@ -1151,7 +1180,7 @@ impl TerrainFeature3d {
 #[path = "../../tests/unit/surface_terrain_seam.rs"]
 mod surface_terrain_seam;
 
-fn terrain_bounds(surface: &crate::gpu::Surface<Terrain3d>) -> Option<Aabb3d> {
+fn terrain_bounds(surface: &crate::gpu::Surface<Arc<Terrain3d>>) -> Option<Aabb3d> {
     let terrain = &surface.component;
     let field = &terrain.heightfield;
     let half = field.size() * 0.5;
@@ -1171,7 +1200,7 @@ struct VisibleTiles {
 }
 
 fn visible_tiles(
-    surface: &crate::gpu::Surface<Terrain3d>,
+    surface: &crate::gpu::Surface<Arc<Terrain3d>>,
     eye: [f64; 3],
     frustum: Option<&SurfaceFrustum>,
 ) -> Option<VisibleTiles> {
@@ -1275,7 +1304,7 @@ fn terrain_tiles_use_the_pass_frustum_and_include_skirts() {
     let origin = Vec3::new(50000.0, 0.0, 0.0);
     let surface = crate::gpu::Surface::new(
         Entity::PLACEHOLDER,
-        terrain,
+        Arc::new(terrain),
         Affine3A::from_translation(origin),
     )
     .unwrap();

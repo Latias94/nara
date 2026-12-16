@@ -143,6 +143,11 @@ impl VolumeView {
         self
     }
 
+    pub(crate) fn with_extent(mut self, extent: Extent2d) -> Self {
+        self.image_size = [extent.width, extent.height, 0, 0];
+        self
+    }
+
     /// Phase at a camera origin, or the wind-only phase when no camera is supplied.
     pub(crate) fn advected_phase(
         view: Option<&RenderFeature3dView<'_>>,
@@ -225,7 +230,64 @@ pub(crate) fn volume_texture(view: &ExtractedView, scale: f32) -> PooledTextureD
     volume_descriptor(volume_extent(view, scale))
 }
 
-fn volume_descriptor(extent: Extent2d) -> PooledTextureDescriptor {
+pub(crate) fn compact_extent(extent: Extent2d) -> Extent2d {
+    Extent2d {
+        width: extent.width.div_ceil(2),
+        height: extent.height.div_ceil(2),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum VolumeMode {
+    DenseResolve,
+    SparseResolve,
+    Refresh,
+    SingleFrame,
+}
+
+impl VolumeMode {
+    fn select(checkerboard: bool, active: bool, valid: bool) -> Self {
+        match (checkerboard, active, valid) {
+            (_, false, _) => Self::SingleFrame,
+            (false, true, _) => Self::DenseResolve,
+            (true, true, false) => Self::Refresh,
+            (true, true, true) => Self::SparseResolve,
+        }
+    }
+
+    fn grids(self, extent: Extent2d, checkerboard: bool) -> (Extent2d, Extent2d) {
+        match self {
+            Self::SparseResolve => (compact_extent(extent), extent),
+            Self::SingleFrame if checkerboard => (compact_extent(extent), compact_extent(extent)),
+            _ => (extent, extent),
+        }
+    }
+}
+
+#[test]
+fn cloud_and_godray_dispatch_on_history_reset_and_targets_busy() {
+    use VolumeMode::*;
+    let full = Extent2d {
+        width: 400,
+        height: 225,
+    };
+    let compact = Extent2d {
+        width: 200,
+        height: 113,
+    };
+    for (sparse, active, valid, mode, grids) in [
+        (true, true, true, SparseResolve, (compact, full)),
+        (true, true, false, Refresh, (full, full)),
+        (true, false, false, SingleFrame, (compact, compact)),
+        (false, true, true, DenseResolve, (full, full)),
+        (false, false, false, SingleFrame, (full, full)),
+    ] {
+        assert_eq!(VolumeMode::select(sparse, active, valid), mode);
+        assert_eq!(mode.grids(full, sparse), grids);
+    }
+}
+
+pub(crate) fn volume_descriptor(extent: Extent2d) -> PooledTextureDescriptor {
     PooledTextureDescriptor {
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
         ..PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float)
@@ -248,17 +310,19 @@ type VolumeKey = (
     Option<[wgpu::TextureView; 2]>,
     wgpu::Sampler,
     Option<wgpu::Sampler>,
-    bool,
+    VolumeMode,
 );
 #[derive(Clone)]
 struct VolumeBindings {
     raymarch: wgpu::BindGroup,
     resolve: Option<wgpu::BindGroup>,
+    writes_history: bool,
     composite: wgpu::BindGroup,
 }
 
 pub(crate) struct VolumePass {
     label: &'static str,
+    checkerboard: bool,
     history_slot: &'static str,
     geometry_slot: &'static str,
     raymarch_layout: wgpu::BindGroupLayout,
@@ -280,7 +344,10 @@ struct VolumeLayoutEntries {
     composite: [wgpu::BindGroupLayoutEntry; 3],
 }
 
-fn layout_entries(raymarch_inputs: &[wgpu::BindGroupLayoutEntry]) -> VolumeLayoutEntries {
+fn layout_entries(
+    checkerboard: bool,
+    raymarch_inputs: &[wgpu::BindGroupLayoutEntry],
+) -> VolumeLayoutEntries {
     let compute = wgpu::ShaderStages::COMPUTE;
     let fragment = wgpu::ShaderStages::FRAGMENT;
     let depth = |stage| {
@@ -323,7 +390,11 @@ fn layout_entries(raymarch_inputs: &[wgpu::BindGroupLayoutEntry]) -> VolumeLayou
             depth(compute),
             sampled(2, compute),
             storage_image_layout(3),
-            sampled(7, compute),
+            if checkerboard {
+                storage_image_layout(6)
+            } else {
+                sampled(7, compute)
+            },
             sampled(8, compute),
             sampled(9, compute),
         ],
@@ -332,9 +403,13 @@ fn layout_entries(raymarch_inputs: &[wgpu::BindGroupLayoutEntry]) -> VolumeLayou
 }
 
 #[cfg(test)]
-pub(crate) fn check_volume_layouts(name: &str, inputs: &[wgpu::BindGroupLayoutEntry]) {
+pub(crate) fn check_volume_layouts(
+    name: &str,
+    checkerboard: bool,
+    inputs: &[wgpu::BindGroupLayoutEntry],
+) {
     use nara_render_3d::assert_webgpu_core_layout as check;
-    let entries = layout_entries(inputs);
+    let entries = layout_entries(checkerboard, inputs);
     check(&format!("{name} raymarch"), &[&entries.raymarch]);
     check(&format!("{name} resolve"), &[&entries.resolve]);
     check(&format!("{name} composite"), &[&entries.composite]);
@@ -346,6 +421,7 @@ impl VolumePass {
         label: &'static str,
         shader: wgpu::ShaderModule,
         blend: wgpu::BlendState,
+        checkerboard: bool,
         (slots, workgroups): ([&'static str; 2], [[u32; 3]; 2]),
         raymarch_inputs: &[wgpu::BindGroupLayoutEntry],
     ) -> Self {
@@ -365,7 +441,7 @@ impl VolumePass {
                 bindings,
             )
         };
-        let entries = layout_entries(raymarch_inputs);
+        let entries = layout_entries(checkerboard, raymarch_inputs);
         let (raymarch, raymarch_layout) = pipeline("raymarch", &entries.raymarch);
         let (resolve, resolve_layout) = pipeline("resolve_history", &entries.resolve);
         let dummy_geometry = gpu
@@ -386,6 +462,7 @@ impl VolumePass {
             .create_view(&Default::default());
         Self {
             label,
+            checkerboard,
             history_slot: slots[0],
             geometry_slot: slots[1],
             raymarch_layout,
@@ -423,7 +500,7 @@ impl VolumePass {
             && self
                 .active
                 .as_ref()
-                .is_some_and(|bindings| bindings.resolve.is_some())
+                .is_some_and(|bindings| bindings.writes_history)
     }
 
     pub(crate) fn prune_bindings(&mut self, enabled: bool) {
@@ -440,7 +517,8 @@ impl VolumePass {
         view: &RenderFeature3dView<'_>,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         input: VolumeInputs<'_>,
-        uniform: impl FnOnce(bool) -> T,
+        reuse_history: bool,
+        uniform: impl FnOnce(bool, Extent2d) -> T,
     ) -> Result<(), WgpuRenderError> {
         let device = gpu.device();
         let raw = gpu.scratch_texture().ok_or(WgpuRenderError::InvalidTarget(
@@ -495,6 +573,11 @@ impl VolumePass {
                 false,
             ),
         };
+        let history_valid = history_valid && reuse_history && !view.temporal.reset_geometry;
+        // A reset writes both histories directly. A busy group has no history to publish:
+        // march a complete smaller image into the color half and composite that grid.
+        let mode = VolumeMode::select(self.checkerboard, temporal_active, history_valid);
+        let (march, grid) = mode.grids(input.extent, self.checkerboard);
         let textures = [
             input.depth,
             input.source,
@@ -526,7 +609,7 @@ impl VolumePass {
             weather,
             input.sampler.clone(),
             input.wind_sampler.cloned(),
-            temporal_active,
+            mode,
         );
         let bindings = self.bindings.optional(key, residency, || {
             let group = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
@@ -542,7 +625,14 @@ impl VolumePass {
             let mut raymarch = vec![
                 uniform_entry::<T>(&self.uniform, 0),
                 texture_entry(1, input.depth),
-                texture_entry(3, raw),
+                texture_entry(
+                    3,
+                    if mode == VolumeMode::Refresh {
+                        &current
+                    } else {
+                        raw
+                    },
+                ),
                 texture_entry(4, input.source),
                 sampler_entry(5, input.sampler),
                 texture_entry(6, &geometry),
@@ -556,7 +646,8 @@ impl VolumePass {
             }
             VolumeBindings {
                 raymarch: group(&self.raymarch_layout, &raymarch),
-                resolve: if temporal_active {
+                writes_history: temporal_active,
+                resolve: if matches!(mode, VolumeMode::DenseResolve | VolumeMode::SparseResolve) {
                     Some(group(
                         &self.resolve_layout,
                         &[
@@ -564,7 +655,7 @@ impl VolumePass {
                             texture_entry(1, input.depth),
                             texture_entry(2, raw),
                             texture_entry(3, &current),
-                            texture_entry(7, &geometry),
+                            texture_entry(if self.checkerboard { 6 } else { 7 }, &geometry),
                             texture_entry(8, textures[4]),
                             texture_entry(9, textures[6]),
                         ],
@@ -582,11 +673,17 @@ impl VolumePass {
                 ),
             }
         });
-        copy_uniform(gpu, self.label, &self.uniform, &uniform(history_valid))?;
+        copy_uniform(
+            gpu,
+            self.label,
+            &self.uniform,
+            &uniform(history_valid, grid),
+        )?;
         let dispatch = |gpu: &mut RenderFeature3dPrepare<'_, '_>,
                         pipeline: &wgpu::ComputePipeline,
                         group: &wgpu::BindGroup,
-                        workgroup| {
+                        workgroup,
+                        extent: Extent2d| {
             let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(self.label),
                 timestamp_writes: None,
@@ -594,14 +691,22 @@ impl VolumePass {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
             let [x, y, z] = crate::shader::builtin::dispatch::dispatch_workgroups_2d(
-                [input.extent.width, input.extent.height],
+                [extent.width, extent.height],
                 workgroup,
             );
             pass.dispatch_workgroups(x, y, z);
         };
-        dispatch(gpu, &self.raymarch, &bindings.raymarch, self.workgroups[0]);
+        dispatch(
+            gpu,
+            &self.raymarch,
+            &bindings.raymarch,
+            self.workgroups[0],
+            march,
+        );
         if let Some(resolve_group) = &bindings.resolve {
-            dispatch(gpu, &self.resolve, resolve_group, self.workgroups[1]);
+            dispatch(gpu, &self.resolve, resolve_group, self.workgroups[1], grid);
+        }
+        if temporal_active {
             gpu.mark_history_written(id, self.history_slot);
             gpu.mark_history_written(id, self.geometry_slot);
         }

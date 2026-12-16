@@ -54,6 +54,9 @@ struct CloudUniform {
     authored_weather: [f32; 4],
     hero_noise_phase: [f32; 4],
     heroes: [HeroUniform; MAX_HEROES],
+    tiles: [[u32; 4]; 32],
+    hero_min: [f32; 4],
+    hero_max: [f32; 4],
 }
 
 const CLOUD_LABEL: &str = "nara_volumetric_clouds";
@@ -69,6 +72,49 @@ const SHADOW_EXTENT: Extent2d = Extent2d {
     width: SHADOW_SIZE,
     height: SHADOW_SIZE,
 };
+
+// Conservative projected AABBs on a 16 x 8 grid. A box crossing the eye plane
+// covers every tile. Pad for rounding to the scene-depth pixel used by volume_ray.
+fn hero_tiles(
+    heroes: &[HeroUniform],
+    altitude: f32,
+    clip: nara_core::Mat4,
+    width: u32,
+    height: u32,
+) -> [[u32; 4]; 32] {
+    let mut tiles = [[0; 4]; 32];
+    let padding = Vec2::new(1.0 / width as f32, 1.0 / height as f32);
+    for (index, hero) in heroes.iter().enumerate() {
+        let center = Vec3::from_slice(&hero.center_density) - Vec3::Y * altitude;
+        let radii = Vec3::from_slice(&hero.radii_billow);
+        let mut lo = Vec2::splat(f32::INFINITY);
+        let mut hi = -lo;
+        for corner in 0..8 {
+            let sign = |bit| if corner & bit == 0 { -1. } else { 1. };
+            let point = center + radii * Vec3::new(sign(1), sign(2), sign(4));
+            let projected = clip * point.extend(1.);
+            if projected.w <= 1e-5 {
+                lo = Vec2::ZERO;
+                hi = Vec2::ONE;
+                break;
+            }
+            let uv = projected.truncate().truncate() / projected.w * Vec2::new(0.5, -0.5) + 0.5;
+            lo = lo.min(uv);
+            hi = hi.max(uv);
+        }
+        let grid = Vec2::new(16., 8.);
+        let first = ((lo - padding).clamp(Vec2::ZERO, Vec2::ONE) * grid).as_uvec2();
+        let end = ((hi + padding).clamp(Vec2::ZERO, Vec2::ONE) * grid)
+            .ceil()
+            .as_uvec2();
+        for y in first.y..end.y {
+            for x in first.x..end.x {
+                tiles[(y * 4 + x / 4) as usize][(x % 4) as usize] |= 1 << index;
+            }
+        }
+    }
+    tiles
+}
 
 impl CloudUniform {
     fn new(
@@ -125,6 +171,15 @@ impl CloudUniform {
             shadow = [corner.x, corner.y, projection.inv_extent.recip(), 0.0];
         }
         let (heroes, count) = authored.uniforms(view.view.id, origin, altitude);
+        let active = &heroes[..count as usize];
+        let mut hero_min = Vec3::splat(f32::MAX);
+        let mut hero_max = Vec3::splat(f32::MIN);
+        for hero in active {
+            let center = Vec3::from_slice(&hero.center_density);
+            let radii = Vec3::from_slice(&hero.radii_billow);
+            hero_min = hero_min.min(center - radii);
+            hero_max = hero_max.max(center + radii);
+        }
         let authored_weather = authored.weather.as_ref().map_or([0.0; 4], |weather| {
             shadow[3] = weather.blend();
             weather.uniform(view)
@@ -175,6 +230,15 @@ impl CloudUniform {
             authored_weather,
             hero_noise_phase: [hero_phase.x, hero_phase.y, 0.0, 0.0],
             heroes,
+            hero_min: hero_min.extend(0.).to_array(),
+            hero_max: hero_max.extend(0.).to_array(),
+            tiles: hero_tiles(
+                active,
+                altitude,
+                view.raster_relative_world_to_clip,
+                view.viewport.physical_width,
+                view.viewport.physical_height,
+            ),
         }
     }
 }
@@ -278,6 +342,7 @@ impl CloudGpu {
             CLOUD_LABEL,
             shader,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            true,
             (
                 CLOUD_HISTORY,
                 [
@@ -435,6 +500,12 @@ impl CloudShadowProjections {
             slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
         }
         for view in frames.iter().flat_map(|frame| frame.views()) {
+            if world
+                .get::<crate::PlanarReflectionGuard>(view.camera_entity)
+                .is_some()
+            {
+                continue;
+            }
             let Some(eye) = camera_position(world, view) else {
                 continue;
             };
@@ -496,6 +567,21 @@ impl CloudShadowProjections {
     }
 }
 
+struct CloudSample {
+    identity: CloudIdentity,
+    advection: [f64; 2],
+}
+
+impl CloudSample {
+    fn displacement_since(&self, previous: &Self) -> Option<Vec2> {
+        let offset = Vec2::new(
+            (self.advection[0] - previous.advection[0]) as f32,
+            (self.advection[1] - previous.advection[1]) as f32,
+        );
+        (self.identity == previous.identity && offset.is_finite()).then_some(offset)
+    }
+}
+
 /// Raymarches and composites [`VolumetricClouds3d`] after transparent draws.
 #[derive(Default)]
 pub struct VolumetricCloudsFeature3d {
@@ -504,7 +590,8 @@ pub struct VolumetricCloudsFeature3d {
     authored: AuthoredClouds,
     atmospheres: VolumeAtmospheres,
     shadows: CloudShadowProjections,
-    history: ViewHistory<CloudIdentity>,
+    history: ViewHistory<CloudSample>,
+    reflections: std::collections::HashSet<RenderViewId>,
     world: Option<WorldId>,
     origin: WorldOriginOffset3d,
     elapsed: f64,
@@ -567,16 +654,26 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
-        self.config
-            .is_some_and(|clouds| clouds.density > 0.0 || self.authored.has_view_heroes(view.id))
+        !self.reflections.contains(&view.id)
+            && self.config.is_some_and(|clouds| {
+                clouds.density > 0.0 || self.authored.has_view_heroes(view.id)
+            })
     }
 
     fn scratch_texture(
         &self,
         view: &ExtractedView,
     ) -> Option<nara_render_core::gpu::PooledTextureDescriptor> {
-        self.config
-            .map(|config| volume_texture(view, config.resolution_scale))
+        if !self.is_active_for_view(view) {
+            return None;
+        }
+        let compact =
+            crate::gpu::compact_extent(volume_extent(view, self.config?.resolution_scale));
+        // Stack fresh color and geometry in a single graph-owned scratch lease.
+        Some(crate::gpu::volume_descriptor(Extent2d {
+            height: compact.height * 2,
+            ..compact
+        }))
     }
 
     fn declare_history(
@@ -584,19 +681,21 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         view: &ExtractedView,
         graph: &mut nara_render_core::gpu::ViewGraph<'_>,
     ) {
-        if let Some(descriptor) = self.scratch_texture(view) {
+        if let Some(config) = self.config.filter(|_| self.is_active_for_view(view)) {
+            let descriptor = volume_texture(view, config.resolution_scale);
             graph.history_textures(CLOUD_HISTORY.map(|slot| (slot, descriptor)), true);
         }
     }
 
     fn texture_descriptor(
         &self,
-        _: &ExtractedView,
+        view: &ExtractedView,
         _: nara_render_core::gpu::GraphResourceKey,
     ) -> Option<PooledTextureDescriptor> {
-        if self
-            .config
-            .is_some_and(|clouds| clouds.shadow_strength > 0.0)
+        if self.is_active_for_view(view)
+            && self
+                .config
+                .is_some_and(|clouds| clouds.shadow_strength > 0.0)
         {
             Some(PooledTextureDescriptor {
                 usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -612,7 +711,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         view: &ExtractedView,
         metadata: &mut nara_render_3d::ViewMetadata,
     ) {
-        if self.config.is_some()
+        if self.is_active_for_view(view)
             && let Some(&projection) = self.shadows.views.get(&view.id)
         {
             metadata.insert(projection);
@@ -649,6 +748,17 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.reflections.clear();
+        self.reflections.extend(
+            frames
+                .iter()
+                .flat_map(|frame| frame.views())
+                .filter_map(|view| {
+                    world
+                        .get::<crate::PlanarReflectionGuard>(view.camera_entity)
+                        .map(|_| view.id)
+                }),
+        );
         self.authored.extract(world);
         self.origin = world
             .get_resource::<WorldOriginOffset3d>()
@@ -712,9 +822,18 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             return Ok(());
         };
         let frame = gpu.frame_packet();
-        let identity = self.authored.identity(view.view.id, self.origin);
-        let matches_history =
-            self.history.previous(frame, view.view, view.temporal) == Some(&identity);
+        let mut advection = clouds.wind_velocity.as_dvec2() * self.elapsed;
+        if clouds.use_world_wind {
+            advection += volume_wind(wind_field).1.advection();
+        }
+        let sample = CloudSample {
+            identity: self.authored.identity(view.view.id, self.origin),
+            advection: advection.to_array(),
+        };
+        let offset = self
+            .history
+            .previous(frame, view.view, view.temporal)
+            .and_then(|previous| sample.displacement_since(previous));
         let extent = volume_extent(view.view, clouds.resolution_scale);
         let mut uniform = CloudUniform::new(
             clouds,
@@ -742,14 +861,16 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 wind_sampler: None,
                 wind_field,
             },
-            |valid| {
-                uniform.view = uniform.view.with_history(valid && matches_history);
+            offset.is_some() && clouds.temporal_blend > 0.0,
+            |valid, grid| {
+                uniform.view = uniform.view.with_history(valid).with_extent(grid);
+                uniform.hero_noise_phase[2..]
+                    .copy_from_slice(&offset.unwrap_or_default().to_array());
                 uniform
             },
         )?;
         if state.pass.history_written() {
-            self.history
-                .stage(frame, view.view, view.temporal, identity);
+            self.history.stage(frame, view.view, view.temporal, sample);
         }
         Ok(())
     }

@@ -79,6 +79,7 @@ impl GodrayGpu {
                 color: additive,
                 alpha: additive,
             },
+            false,
             (
                 HISTORY,
                 [
@@ -259,7 +260,8 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 wind_field,
                 wind_sampler: Some(&state.wind_sampler),
             },
-            |valid| {
+            true,
+            |valid, _| {
                 uniform.view = uniform.view.with_history(valid);
                 uniform
             },

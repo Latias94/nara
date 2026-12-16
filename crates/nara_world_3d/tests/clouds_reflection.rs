@@ -30,6 +30,89 @@ use support::*;
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn sparse_cloud_phases_keep_a_one_pixel_hero_stationary_in_deck_wind() {
+    use nara_app::VirtualTime;
+    let mut scene = Scene::new(true);
+    scene.destination = image(Extent2d::new(65, 33).unwrap())
+        .with_hdr()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let mut world = World::new();
+    world.insert_resource(VirtualTime::default());
+    world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 1.0,
+    });
+    world.spawn(VolumetricClouds3d {
+        density: 0.0,
+        wind_velocity: Vec2::new(20.0, 0.0),
+        use_world_wind: false,
+        resolution_scale: 1.0,
+        temporal_blend: 0.8,
+        shadow_strength: 0.0,
+        ..Default::default()
+    });
+    // One metre per pixel. Neither adjacent column can hit these envelopes.
+    for x in [0., 31.] {
+        world.spawn((
+            HeroCloudVolume3d {
+                radii: Vec3::new(0.45, 0.45, 18.0),
+                density: 4.0,
+                billow_strength: 0.0,
+                ..Default::default()
+            },
+            GlobalTransform3d::from_transform(Transform3d::from_xyz(x, 96., -80.)),
+        ));
+    }
+    let eye = Vec3::Y * 96.;
+    let mut main = view(
+        world.spawn(Camera3d::default()).id(),
+        scene.destination,
+        pose(eye, eye - Vec3::Z),
+        Projection3d::Orthographic {
+            viewport_height: 33.,
+            near: 0.1,
+            far: 200.,
+        },
+    );
+    main.load = ViewLoadOp::Clear(Color::TRANSPARENT);
+    let mut interpolated = false;
+    for frame in 0..=8 {
+        world.resource_mut::<VirtualTime>().elapsed = std::time::Duration::from_millis(frame * 100);
+        let (output, report) = scene.render(&world, main);
+        let pixels = scene.hdr_pixels(&output);
+        let alpha = |x: usize| pixels[16 * 65 + x][3];
+        assert!(alpha(32) >= 0x3800, "hero dropped out on frame {frame}");
+        assert!(pixels[16 * 65 + 32][0] > 0x2400);
+        interpolated |= alpha(33) > 0x3000;
+        // The odd last column is sampled in both horizontal phases. Its exact
+        // miss must not inherit the bright penultimate column on odd phases.
+        // Allow only FP16 subnormals from the final bilinear composite.
+        assert!(alpha(64) < 0x0400, "contaminated odd edge on frame {frame}");
+        if frame >= 4 {
+            assert_no_allocations(&report);
+        }
+    }
+    assert!(
+        interpolated,
+        "expected sparse reconstruction between fresh samples"
+    );
+    shape(
+        &mut world,
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(2.0)).unwrap()),
+        Vec3::new(0., 96., -10.),
+        Material3dDescriptor {
+            base_color: Color::BLACK,
+            shading_model: ShadingModel3d::Unlit,
+            ..Default::default()
+        },
+    );
+    let (output, _) = scene.render(&world, main);
+    let center = scene.hdr_pixels(&output)[16 * 65 + 32];
+    assert_eq!(center, [0, 0, 0, 0x3c00], "cloud leaked onto foreground");
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn planar_reflection_and_clouds_share_sixteen_consecutive_submissions() {
     temporal::run("planar_reflection_hdr_clouds.png", |_| {});
 }

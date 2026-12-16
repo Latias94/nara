@@ -710,3 +710,45 @@ fn terrain_multilayer_height_blend_and_eight_allocation_free_frames() {
     );
     save("terrain_multilayer.png", &captured);
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn terrain_settings_reuse_the_gpu_splat_until_texels_change() {
+    let mut scene = Scene::new(vulkan(), None);
+    let mut surface = terrain();
+    let texel = TerrainSplatTexel3d {
+        indices: [0; 4],
+        weights: [255, 0, 0, 0],
+    };
+    surface.settings.material_splat = Some(
+        TerrainMaterialSplat3d::try_new(255, 128, std::iter::repeat_n(texel, 255 * 128)).unwrap(),
+    );
+    let entity = scene
+        .world
+        .spawn((surface, GlobalTransform3d::default()))
+        .id();
+    for frame in 1..=6 {
+        scene.render(frame).unwrap();
+    }
+    for frame in 7..15 {
+        let settings = &mut scene.world.get_mut::<Terrain3d>(entity).unwrap().settings;
+        settings.slope_start += 0.001;
+        settings.skirt_depth += 0.1;
+        settings.layers[0].base_color = Color::rgb(frame as f32 / 16., 0.5, 0.25);
+        let (_, work) = scene.render(frame).unwrap();
+        assert_eq!(work.created_buffer_calls, 0, "{work:?}");
+    }
+    // A real payload change must still replace the immutable storage buffer once.
+    scene
+        .world
+        .get_mut::<Terrain3d>(entity)
+        .unwrap()
+        .settings
+        .material_splat
+        .as_mut()
+        .unwrap()
+        .texels
+        .0[1] = 254;
+    assert_eq!(scene.render(15).unwrap().1.created_buffer_calls, 1);
+    assert_eq!(scene.render(16).unwrap().1.created_buffer_calls, 0);
+}

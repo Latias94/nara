@@ -317,6 +317,8 @@ pub enum TreeGenerationError {
 #[derive(Debug, Clone)]
 pub struct GeneratedTreeLods {
     pub skeleton: BranchSkeleton,
+    /// Combined trunk and seasonal cards for distant shadow casters.
+    pub shadow_proxy: Option<Arc<MeshAsset>>,
     phenology: PhenologyCurve,
     #[cfg(feature = "render")]
     seasonal_material: OnceLock<Material3d>,
@@ -725,9 +727,17 @@ impl ProceduralTree3d {
         params.validate()?;
         let [near, middle, far] = geometry::Detail::LEVELS;
         let skeleton = geometry::grow(params);
-        let (bark0, canopy0) = geometry::build(params, &skeleton, near)?;
-        let (bark1, canopy1) = geometry::build(params, &skeleton, middle)?;
-        let (bark2, canopy2) = geometry::build(params, &skeleton, far)?;
+        let build_lod = |detail| -> Result<_, TreeGenerationError> {
+            let (bark, canopy) = geometry::build(params, &skeleton, detail)?;
+            Ok((bark, canopy.build()?))
+        };
+        let (bark0, canopy0) = build_lod(near)?;
+        let (bark1, canopy1) = build_lod(middle)?;
+        let (bark2, canopy2) = build_lod(far)?;
+        let (trunk, crown) = geometry::build(params, &skeleton, geometry::Detail::SHADOW)?;
+        let mut proxy = nara_render_data::geometry::MeshBuilder3d::new();
+        proxy.add_mesh(&trunk, nara_core::Affine3A::IDENTITY, PART_BARK)?;
+        proxy.merge(crown, nara_core::Affine3A::IDENTITY)?;
         let radius = (bark0.bounds().max().max(canopy0.bounds().max())
             - bark0.bounds().min().min(canopy0.bounds().min()))
         .length()
@@ -753,6 +763,7 @@ impl ProceduralTree3d {
         })?;
         Ok(GeneratedTreeLods {
             skeleton,
+            shadow_proxy: Some(Arc::new(proxy.build()?)),
             phenology: params.phenology.unwrap_or_default(),
             #[cfg(feature = "render")]
             seasonal_material: OnceLock::new(),

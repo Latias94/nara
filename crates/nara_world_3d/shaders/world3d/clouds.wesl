@@ -116,10 +116,31 @@ public fn reproject_volume(
     if encoded.x < 0.0 {
         return current;
     }
+    let depths = exp2(encoded.xy) - 1.0;
+    let size = view.image_size.xy;
+    var low = current;
+    var high = current;
+    for (var row = -1; row <= 1; row++) {
+        for (var column = -1; column <= 1; column++) {
+            let tap = clamp(pixel + vec2i(column, row), vec2i(0), vec2i(size) - 1);
+            let tap_depth = exp2(textureLoad(geometry, tap, 0).xy) - 1.0;
+            if similar_volume_surface(tap_depth.y, depths.y) && similar_volume_surface(tap_depth.x, depths.x) {
+                let sample_color = textureLoad(raw_color, tap, 0);
+                low = min(low, sample_color);
+                high = max(high, sample_color);
+            }
+        }
+    }
+    return blend_history(view, ray, encoded, current, low, high, vec2f(0.0), view.reprojection.y, prev_color, prev_geometry);
+}
+
+fn blend_history(view: VolumeView, ray: VolumeRay, encoded: vec4f, current: vec4f,
+    low: vec4f, high: vec4f, wind: vec2f, blend: f32,
+    prev_color: texture_2d<f32>, prev_geometry: texture_2d<f32>) -> vec4f {
     let axial = max(dot(ray.direction, view.depth_axis.xyz), 1e-5);
     let depths = exp2(encoded.xy) - 1.0;
     let point = ray.origin + ray.direction * (depths.x / axial);
-    let clip = view.relative_to_prev_clip * vec4f(point, 1.0);
+    let clip = view.relative_to_prev_clip * vec4f(point - vec3f(wind.x, 0.0, wind.y), 1.0);
     if clip.w <= 1e-5 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) >= vec2f(clip.w)) {
         return current;
     }
@@ -165,20 +186,7 @@ public fn reproject_volume(
         return current;
     }
 
-    var low = current;
-    var high = current;
-    for (var row = -1; row <= 1; row++) {
-        for (var column = -1; column <= 1; column++) {
-            let tap = clamp(pixel + vec2i(column, row), vec2i(0), vec2i(size) - 1);
-            let tap_depth = exp2(textureLoad(geometry, tap, 0).xy) - 1.0;
-            if similar_volume_surface(tap_depth.y, depths.y) && similar_volume_surface(tap_depth.x, depths.x) {
-                let sample_color = textureLoad(raw_color, tap, 0);
-                low = min(low, sample_color);
-                high = max(high, sample_color);
-            }
-        }
-    }
-    return mix(current, clamp(history / total, low, high), view.reprojection.y * total);
+    return mix(current, clamp(history / total, low, high), blend * total);
 }
 
 public fn upsample_volume(
@@ -249,6 +257,9 @@ struct CloudUniform {
     authored_weather: vec4f, // Camera-relative UV origin and inverse repeat period.
     hero_noise_phase: vec4f, // Wind-only phase in the hero's local detail field.
     heroes: array<HeroCloud, 8>,
+    tiles: array<vec4u, 32>,
+    hero_min: vec4f,
+    hero_max: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> clouds: CloudUniform;
@@ -415,7 +426,15 @@ fn hero_density(hero: HeroCloud, point: vec3f, footprint: f32) -> f32 {
     return hero.center_density.w * 0.018 * shape * base * (1.0 - smoothstep(0.91, 1.0, envelope));
 }
 
+const OPTICAL_DEPTH_LIMIT: f32 = 14.0;
+
 fn hero_optical_depth(origin: vec3f, direction: vec3f, limit: f32, steps: u32, footprint: f32) -> f32 {
+    // Light rays can reach off-screen casters. Reject the entire tower field only
+    // when the ray starts outside one of its slabs and travels away from it.
+    let below = origin < clouds.hero_min.xyz;
+    let above = origin > clouds.hero_max.xyz;
+    let outside = select(below, above, direction >= vec3f(0.0));
+    if clouds.steps.w == 0u || any(outside) { return 0.0; }
     var depth = 0.0;
     for (var i = 0u; i < clouds.steps.w; i += 1u) {
         let hero = clouds.heroes[i];
@@ -425,7 +444,7 @@ fn hero_optical_depth(origin: vec3f, direction: vec3f, limit: f32, steps: u32, f
         for (var step = 0u; step < steps; step += 1u) {
             let point = origin + direction * (range.x + (f32(step) + 0.5) * stride);
             depth += hero_density(hero, point, max(stride, footprint)) * stride;
-            if depth > 10.0 { return depth; }
+            if depth >= OPTICAL_DEPTH_LIMIT { return OPTICAL_DEPTH_LIMIT; }
         }
     }
     return depth;
@@ -440,9 +459,7 @@ fn optical_depth(point: vec3f, direction: vec3f, segment: vec4f, count: u32, foo
     for (var i = 0u; i < count; i += 1u) {
         let distance = shell_distance(segment, (f32(i) + 0.5) * stride);
         depth += cloud_density(point + direction * distance, max(stride, footprint)).x * stride;
-        if depth > 10.0 {
-            break;
-        }
+        if depth >= OPTICAL_DEPTH_LIMIT { return OPTICAL_DEPTH_LIMIT; }
     }
     return depth;
 }
@@ -452,8 +469,13 @@ fn light_transmission(point: vec3f, direction: vec3f, footprint: f32) -> f32 {
         return 0.0;
     }
     let segment = cloud_range(point, direction, 1e20);
-    let depth = optical_depth(point, direction, segment, clouds.steps.y, footprint)
-        + hero_optical_depth(point, direction, 1e20, max(6u, clouds.steps.y), footprint);
+    var depth = optical_depth(point, direction, segment, clouds.steps.y, footprint);
+    // The powder tail decays more slowly than direct light. Fade the tower
+    // contribution to zero before skipping it, at <0.34% residual transmission.
+    if depth < OPTICAL_DEPTH_LIMIT {
+        let weight = 1.0 - smoothstep(10.0, OPTICAL_DEPTH_LIMIT, depth);
+        depth += weight * hero_optical_depth(point, direction, 1e20, clouds.steps.y, footprint);
+    }
     let beer = exp(-depth);
     let powder = 1.0 - exp(-2.0 * depth);
     return beer + 0.45 * exp(-0.35 * depth) * powder;
@@ -501,10 +523,12 @@ fn project_shadow(@builtin(global_invocation_id) id: vec3u) {
 @compute @workgroup_size(8, 8)
 fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     let size = clouds.view.image_size.xy;
-    if any(id.xy >= size) {
-        return;
-    }
-    let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
+    let sparse = clouds.view.temporal.y != 0u;
+    let compact = (size + 1u) / 2u;
+    if any(id.xy >= select(size, compact, sparse)) { return; }
+    // Duplicate the final row/column for odd extents. Every compact texel is initialized.
+    let pixel = select(id.xy, min(2u * id.xy + cloud_phase_xy(), size - 1u), sparse);
+    let uv = (vec2f(pixel) + 0.5) / vec2f(size);
     let texel = volume_texel(clouds.view, textureDimensions(opaque_depth), uv);
     let ray = volume_ray(clouds.view, texel);
     let depth = textureLoad(opaque_depth, texel, 0);
@@ -519,14 +543,20 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     spans[1] = vec3f(segment.zw, step_length);
     let ground = ground_hit(sea_origin, ray.direction);
     let hero_limit = select(limit, min(limit, ground), ground >= 0.0);
-    var has_hero = false;
-    for (var i = 0u; i < clouds.steps.w; i += 1u) {
+    let tile = vec2u(uv * vec2f(16.0, 8.0));
+    var candidates = clouds.tiles[tile.y * 4u + tile.x / 4u][tile.x % 4u];
+    var span_mask = 3u; // Two deck spans, then only towers actually intersected.
+    while candidates != 0u {
+        let i = firstTrailingBit(candidates);
+        candidates &= candidates - 1u;
         let range = hero_range(clouds.heroes[i], sea_origin, ray.direction, hero_limit);
         let stride = (range.y - range.x) / f32(clamp(clouds.steps.x, 16u, 40u));
         spans[i + 2u] = vec3f(range, stride);
-        has_hero = has_hero || stride > 0.0;
+        if stride > 0.0 { span_mask |= 1u << (i + 2u); }
     }
+    let has_hero = span_mask != 3u;
     var hit = -1.0;
+    var deck_weight = 0.0;
     var result = vec4f(0.0);
     if step_length > 0.0 || has_hero {
         let jitter = volume_jitter(clouds.view, texel);
@@ -553,7 +583,10 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
                 var boundary = hero_limit;
                 stride = hero_limit;
                 deck = false;
-                for (var j = 0u; j < clouds.steps.w + 2u; j += 1u) {
+                var remaining = span_mask;
+                while remaining != 0u {
+                    let j = firstTrailingBit(remaining);
+                    remaining &= remaining - 1u;
                     let span = spans[j];
                     if span.z <= 0.0 || span.y <= cursor { continue; }
                     if cursor < span.x {
@@ -584,10 +617,9 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
             if deck { deck_sample = cloud_density(point, footprint); }
             var density = deck_sample.x;
             var hero_rim = 0.0;
-            for (var j = 0u; active_heroes != 0u && j < clouds.steps.w; j += 1u) {
-                let bit = 1u << j;
-                if (active_heroes & bit) == 0u { continue; }
-                active_heroes &= ~bit;
+            while active_heroes != 0u {
+                let j = firstTrailingBit(active_heroes);
+                active_heroes &= active_heroes - 1u;
                 let hero = clouds.heroes[j];
                 let sample_density = hero_density(hero, point, footprint);
                 density += sample_density;
@@ -612,6 +644,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
                 color += (fog_t * clouds.view.fog.near_center.w) * light * weight;
                 visible_opacity += fog_t * weight;
                 weighted_distance += distance * weight;
+                deck_weight += weight * (deck_sample.x / density);
                 transmittance *= step_transmittance;
                 if transmittance < 0.005 {
                     break;
@@ -621,27 +654,139 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
         let opacity = 1.0 - transmittance;
         if opacity > 1e-5 {
             hit = weighted_distance / opacity;
+            deck_weight = clamp(deck_weight / opacity, 0.0, 1.0);
             let fade_start = select(shell_distance(segment, 0.0), start, has_hero);
             let fade = 1.0 - smoothstep(0.78, 1.0, fade_start / clouds.view.reprojection.x);
             result = vec4f(min(color, vec3f(65504.0)), min(visible_opacity, opacity)) * fade;
         }
     }
-    if all(id.xy < textureDimensions(geometry_output)) {
-        textureStore(geometry_output, id.xy, volume_geometry(clouds.view, ray, hit, limit, depth));
+    var encoded = volume_geometry(clouds.view, ray, hit, limit, depth);
+    // The deck moves with mean wind. Authored tower envelopes stay in world space.
+    encoded.w = deck_weight;
+    if sparse {
+        textureStore(cloud_output, id.xy + vec2u(0u, compact.y), encoded);
+    } else if all(id.xy < textureDimensions(geometry_output)) {
+        textureStore(geometry_output, id.xy, encoded);
     }
     textureStore(cloud_output, id.xy, result);
 }
 
+fn cloud_phase_xy() -> vec2u {
+    let phase = clouds.view.temporal.x & 3u;
+    return vec2u(phase & 1u, phase >> 1u);
+}
+
+struct CloudHistoryTap {
+    hit: f32,
+    deck_weight: f32,
+    pixel: vec2u,
+}
+
+// A skipped lane without a fresh hit has no depth anchor. Use the last hit at
+// this pixel to predict the previous texel, then validate the actual sample.
+fn skipped_cloud_history(pixel: vec2u, ray: VolumeRay, surface: f32, axial_limit: f32) -> CloudHistoryTap {
+    let empty = CloudHistoryTap(-1.0, 0.0, vec2u(0u));
+    let view = clouds.view;
+    let last = f32((view.temporal.x - 1u) & 1023u);
+    let seed = textureLoad(history_geometry, pixel, 0);
+    if seed.z != last || seed.x < 0.0 { return empty; }
+    let axial = max(dot(ray.direction, view.depth_axis.xyz), 1e-5);
+    let wind = clouds.hero_noise_phase.zw * seed.w;
+    let point = ray.origin + ray.direction * ((exp2(seed.x) - 1.0) / axial);
+    let clip = view.relative_to_prev_clip * vec4f(point - vec3f(wind.x, 0.0, wind.y), 1.0);
+    if clip.w <= 1e-5 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) >= vec2f(clip.w)) {
+        return empty;
+    }
+    let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+    let tap = min(vec2u(uv * vec2f(view.image_size.xy)), view.image_size.xy - 1u);
+    let previous = textureLoad(history_geometry, tap, 0);
+    let depths = exp2(previous.xy) - 1.0;
+    let expected = (clip.w - clip.z) * view.reprojection.z;
+    if previous.z != last || previous.x < 0.0 || depths.x > axial_limit * 1.01
+        || !similar_volume_surface(depths.y, surface) || !similar_volume_surface(depths.x, expected) {
+        return empty;
+    }
+    return CloudHistoryTap(previous.x, previous.w, tap);
+}
+
 @compute @workgroup_size(8, 8)
 fn resolve_history(@builtin(global_invocation_id) id: vec3u) {
-    let size = clouds.view.image_size.xy;
-    if any(id.xy >= size) {
-        return;
-    }
+    let view = clouds.view;
+    let size = view.image_size.xy;
+    if any(id.xy >= size) { return; }
     let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
-    let texel = volume_texel(clouds.view, textureDimensions(opaque_depth), uv);
-    let ray = volume_ray(clouds.view, texel);
-    let result = reproject_volume(clouds.view, vec2i(id.xy), ray, cloud_color, geometry, history_color, history_geometry);
+    let texel = volume_texel(view, textureDimensions(opaque_depth), uv);
+    let ray = volume_ray(view, texel);
+    let depth = textureLoad(opaque_depth, texel, 0);
+    let limit = volume_end(ray, depth, view.reprojection.x);
+    var encoded = volume_geometry(view, ray, -1.0, limit, depth);
+    let axial_limit = limit * dot(ray.direction, view.depth_axis.xyz);
+    let surface = exp2(encoded.y) - 1.0;
+    let compact = (size + 1u) / 2u;
+    let phase = cloud_phase_xy();
+    let center = id.xy / 2u;
+    var low = vec4f(65504.0);
+    var high = vec4f(0.0);
+    var color = vec4f(0.0);
+    var weight = 0.0;
+    var hit = 0.0;
+    var hit_weight = 0.0;
+    var deck_weight = 0.0;
+    var fresh = false;
+    var result = vec4f(0.0);
+    // Fresh taps only. Reject foreground/background crossings before deriving a
+    // reprojection anchor, so newly revealed surfaces cannot inherit a stale cloud.
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let tap = vec2i(center) + vec2i(x, y);
+            if any(tap < vec2i(0)) || any(tap >= vec2i(compact)) { continue; }
+            let geom = textureLoad(cloud_color, tap + vec2i(0, i32(compact.y)), 0);
+            let depths = exp2(geom.xy) - 1.0;
+            if !similar_volume_surface(depths.y, surface) || depths.x > axial_limit * 1.01 { continue; }
+            let sample_color = textureLoad(cloud_color, tap, 0);
+            low = min(low, sample_color);
+            high = max(high, sample_color);
+            let coord = min(2u * vec2u(tap) + phase, size - 1u);
+            if all(coord == id.xy) {
+                fresh = true;
+                if sample_color.a > 1e-5 {
+                    result = sample_color;
+                    encoded.x = geom.x;
+                    encoded.w = geom.w;
+                }
+                continue;
+            }
+            let delta = abs(vec2i(coord) - vec2i(id.xy));
+            let k = max(vec2i(0), vec2i(2) - delta);
+            let w = f32(k.x * k.y);
+            color += sample_color * w;
+            weight += w;
+            let opacity = w * sample_color.a;
+            hit += depths.x * opacity;
+            deck_weight += geom.w * opacity;
+            hit_weight += opacity;
+        }
+    }
+    if !fresh && hit_weight <= 1e-5 {
+        let previous = skipped_cloud_history(id.xy, ray, surface, axial_limit);
+        if previous.hit >= 0.0 {
+            encoded.x = previous.hit;
+            encoded.w = previous.deck_weight;
+            result = textureLoad(history_color, previous.pixel, 0);
+        }
+    } else {
+        if !fresh {
+            result = color / max(weight, 1.0);
+            encoded.x = log2(1.0 + max(0.0, hit / hit_weight));
+            encoded.w = deck_weight / hit_weight;
+        }
+        if encoded.x >= 0.0 {
+            let blend = select(mix(view.reprojection.y, 1.0, 0.75), view.reprojection.y, fresh);
+            result = blend_history(view, ray, encoded, result, low, high, clouds.hero_noise_phase.zw * encoded.w,
+                blend, history_color, history_geometry);
+        }
+    }
+    textureStore(geometry_output, id.xy, encoded);
     textureStore(cloud_output, id.xy, result);
 }
 

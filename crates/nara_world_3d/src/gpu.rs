@@ -23,8 +23,8 @@ pub(crate) use resources::{
 #[cfg(test)]
 pub(crate) use volume::check_volume_layouts;
 pub(crate) use volume::{
-    VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView, VolumeWind,
-    rebase_previous_raster_clip, volume_extent, volume_texture, volume_wind,
+    VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView, VolumeWind, compact_extent,
+    rebase_previous_raster_clip, volume_descriptor, volume_extent, volume_texture, volume_wind,
 };
 
 pub(crate) fn finite(value: f32, fallback: f32) -> f32 {
