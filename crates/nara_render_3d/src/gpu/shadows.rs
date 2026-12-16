@@ -240,14 +240,12 @@ pub(super) fn coverage_alpha(alpha: PsoAlphaMode, stock_transmission: bool) -> P
 }
 
 pub(super) fn casts_shadow(scene: &Scene, draw: &Draw) -> bool {
-    !draw.no_shadow_caster
-        && coverage_alpha(
-            scene.instances.materials.get(draw.material).alpha,
-            draw.route.stock_transmission,
-        )
-        .blend()
-        .is_none()
-        && draw.mesh.0.topology() == MeshTopology::TriangleList
+    let alpha = scene.instances.materials.get(draw.material).alpha;
+    caster_geometry(draw) && alpha.blend().is_none()
+}
+
+pub(super) fn caster_geometry(draw: &Draw) -> bool {
+    !draw.no_shadow_caster && draw.mesh.0.topology() == MeshTopology::TriangleList
 }
 
 pub(super) fn resolution(config: ShadowConfig3d, device: &wgpu::Device) -> u32 {
@@ -314,6 +312,7 @@ impl Depth {
 pub enum CascadeRedraw {
     Near,
     Cold,
+    Unverified,
     Cut,
     Settings,
     Light,
@@ -336,6 +335,7 @@ impl super::Gpu3dPass {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Cache {
     pub(super) depth: Arc<Depth>,
     pub(super) stats: CascadeStats,
@@ -349,6 +349,7 @@ pub(super) struct Cache {
     casters: (u64, ViewVisibility, Vec3),
     projections: [(Mat4, Vec3); CASCADE_COUNT],
     animated: u64,
+    pending: std::sync::Weak<()>,
 }
 
 impl Cache {
@@ -382,7 +383,6 @@ impl Cache {
         let id = record.view.id;
         // Only encoded depth passes write this array. Queue order preserves earlier
         // readers. Submitted but discarded targets explicitly retire their history.
-        history.take_recycled(id);
         let old = history.previous(context.frame, record.view, temporal);
         let storage = history
             .submitted(id)
@@ -393,6 +393,7 @@ impl Cache {
                 _ if storage.is_none() => Cold,
                 _ if temporal.reset_lighting => Cut,
                 None => Cold,
+                Some(s) if s.pending.upgrade().is_some() => Unverified,
                 Some(s) if settings != s.settings => Settings,
                 Some(s) if light != s.light => Light,
                 Some(s) if (animated | s.animated) & (1 << i) != 0 => Animated,
@@ -408,7 +409,16 @@ impl Cache {
         };
         let depth =
             storage.map_or_else(|| Arc::new(Depth::new(context, side)), |s| s.depth.clone());
+        // WebGPU retains this token until VerifyWeb settles the write. Failed tickets
+        // also reset core temporal history, so previous() rejects them after release.
+        let mut pending = std::sync::Weak::new();
+        if cfg!(target_family = "wasm") && reasons[2].is_some() {
+            let token = Arc::new(());
+            pending = Arc::downgrade(&token);
+            context.retain_for_submission(token);
+        }
         Self {
+            pending,
             depth,
             stats,
             settings,
@@ -514,26 +524,11 @@ pub(super) struct ShadowFallback {
 
 impl ShadowFallback {
     pub(super) fn new(context: &mut RenderPassContext<'_>) -> Self {
-        let depth = context.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nara_3d_shadow_fallback"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let depth = Depth::new(context, 1);
+        let [atlas, ..] = depth.layers;
         Self {
-            cascades: depth.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            }),
-            atlas: depth.create_view(&wgpu::TextureViewDescriptor::default()),
+            cascades: depth.view,
+            atlas,
         }
     }
 }

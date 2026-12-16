@@ -953,3 +953,164 @@ fn static_mesh_optional_columns_refresh_only_their_union() {
         0
     );
 }
+
+#[test]
+fn static_mesh_tracks_catalogue_remaps_publication_and_store_edits_without_ecs_ticks() {
+    use nara_asset::{AssetEvents, AssetProductRef};
+    let mut world = World::new();
+    let product = AssetProductRef::primary("0193f601-2100-7000-8000-000000000010".parse().unwrap());
+    let mut first = AssetServer::new();
+    let mut second = AssetServer::new();
+    let a = first.reserve_product::<MeshAsset>(product).unwrap();
+    let b = second.reserve_product::<MeshAsset>(product).unwrap();
+    let mut store = Assets::<MeshAsset>::default();
+    for handle in [a, b] {
+        store.insert(handle, triangle(MeshAttributes::default()));
+    }
+    world.insert_resource(store);
+    world.insert_resource(first);
+    world.insert_resource(AssetStates::new());
+    let actor = world.spawn(Mesh3d(product.into())).id();
+    world.spawn(Mesh3d::from_mesh(triangle(MeshAttributes::default())));
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let mesh = |table: &InstanceTable| {
+        table.draws[table.authored_slot(actor).unwrap()]
+            .mesh
+            .clone()
+    };
+    let before = mesh(&table);
+    world.increment_change_tick();
+    world.resource_mut::<AssetServer>().dependency_graph_mut();
+    world.resource_mut::<AssetStates>().set_changed();
+    refresh(&mut table, &world);
+    assert_eq!(table.mesh_calls, 0);
+    world.insert_resource(second);
+    refresh(&mut table, &world);
+    assert!(mesh(&table) != before);
+    let mapped = mesh(&table);
+    world
+        .resource_mut::<Assets<MeshAsset>>()
+        .bypass_change_detection()
+        .insert(b, triangle(MeshAttributes::default()));
+    refresh(&mut table, &world);
+    assert!(mesh(&table) != mapped);
+    // Remove just the publication while leaving the resident mesh untouched.
+    let mut removed = AssetStates::new();
+    Assets::<MeshAsset>::default()
+        .remove_with_state(b, &mut removed, &mut AssetEvents::default())
+        .unwrap();
+    world.insert_resource(removed);
+    refresh(&mut table, &world);
+    assert!(table.authored_slot(actor).is_none());
+    world.remove_resource::<AssetStates>();
+    refresh(&mut table, &world);
+    assert!(table.authored_slot(actor).is_some());
+}
+
+#[test]
+fn static_mesh_image_refresh_only_invalidates_shadow_coverage_and_survives_tick_wrap() {
+    use nara_asset::{
+        AssetProductRef, TextureRef,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    };
+    let mut world = World::new();
+    let product = AssetProductRef::primary("0193f601-2100-7000-8000-000000000011".parse().unwrap());
+    let mut first = AssetServer::new();
+    let mut second = AssetServer::new();
+    let a = first.reserve_product::<ImageAsset>(product).unwrap();
+    let b = second.reserve_product::<ImageAsset>(product).unwrap();
+    let opaque = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    let pixel = |v| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![v; 4],
+        )
+        .unwrap()
+    };
+    for h in [a, b, opaque] {
+        world
+            .get_resource_or_init::<Assets<ImageAsset>>()
+            .insert(h, pixel(255));
+    }
+    world.insert_resource(first);
+    let mesh = Mesh3d::from_mesh(triangle(MeshAttributes::default()));
+    world.spawn((
+        mesh.clone(),
+        StandardMaterial::default().base_color_texture(TextureRef::handle(opaque)),
+    ));
+    let actor = world
+        .spawn((
+            mesh,
+            StandardMaterial::default()
+                .alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
+                .base_color_texture(TextureRef::product(product)),
+        ))
+        .id();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let old = table.caster_revision;
+    world.increment_change_tick();
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .bypass_change_detection()
+        .insert(opaque, pixel(90));
+    refresh(&mut table, &world);
+    assert_eq!(old, table.caster_revision);
+    assert_eq!(table.mesh_calls, 0);
+    // A remap to identical pixels must still update the captured handle after tick wrap.
+    *world
+        .resource_mut::<AssetServer>()
+        .bypass_change_detection() = second;
+    table.stamp = Some((world.id(), Tick::new(u32::MAX - 1)));
+    refresh(&mut table, &world);
+    assert_ne!(old, table.caster_revision);
+    let old = table.caster_revision;
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .bypass_change_detection()
+        .remove(b);
+    refresh(&mut table, &world);
+    assert_ne!(old, table.caster_revision);
+    assert_eq!(table.mesh_calls, 0);
+    world.entity_mut(actor).insert(NotShadowCaster);
+    refresh(&mut table, &world);
+    let old = table.caster_revision;
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(b, pixel(50));
+    refresh(&mut table, &world);
+    assert_eq!(old, table.caster_revision);
+
+    world.entity_mut(actor).remove::<NotShadowCaster>();
+    for alpha_mode in [
+        AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+        AlphaMode::Opaque,
+    ] {
+        let asset = Material3dAsset::new(Material3dDescriptor {
+            alpha_mode,
+            transmission_factor: 1.0,
+            transmission_texture: Some(TextureRef::handle(b).into()),
+            ..Default::default()
+        })
+        .unwrap();
+        world
+            .entity_mut(actor)
+            .insert(StandardMaterial::from_asset(Arc::new(asset)));
+        refresh(&mut table, &world);
+        let casts = alpha_mode == AlphaMode::Opaque;
+        world.increment_change_tick();
+        refresh(&mut table, &world);
+        let revision = table.caster_revision;
+        world
+            .resource_mut::<Assets<ImageAsset>>()
+            .insert(b, pixel(if casts { 70 } else { 60 }));
+        refresh(&mut table, &world);
+        assert_eq!(table.mesh_calls, 0);
+        assert_eq!(table.caster_revision != revision, casts);
+    }
+}

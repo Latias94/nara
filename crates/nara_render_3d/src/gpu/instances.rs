@@ -7,14 +7,14 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
-    AssetSnapshots,
+    Asset, AssetServer, AssetSlotRevision, AssetSnapshots, AssetStates, Assets,
     model::{Material3dAsset, MeshAsset, MeshTopology},
 };
 use nara_core::{Aabb3d, Affine3A, Color, Mat4, Vec3, Vec4};
 use nara_ecs::{
-    DetectChanges, Entity, Ref, World,
+    Entity, Ref, World,
     bevy_ecs::{
-        change_detection::Tick,
+        change_detection::{MAX_CHANGE_AGE, Tick},
         world::{EntityRef, WorldId},
     },
 };
@@ -219,8 +219,10 @@ struct Deformation {
     bounds: Option<Aabb3d>,
 }
 
-fn resource_tick<T: nara_ecs::Resource>(world: &World) -> Option<Tick> {
-    world.get_resource_ref::<T>().map(|r| r.last_changed())
+fn store_revision<T: Asset>(world: &World) -> Option<AssetSlotRevision> {
+    world
+        .get_resource::<Assets<T>>()
+        .map(Assets::store_revision)
 }
 
 fn has_deformation(mesh: &MeshAsset) -> bool {
@@ -237,7 +239,8 @@ pub(super) struct InstanceTable {
     #[cfg(test)]
     extracted: usize,
     #[cfg(test)]
-    mesh_calls: usize,
+    pub(super) mesh_calls: usize,
+    catalog: [bool; 2],
     multi: MultiExtractor,
     lod_groups: CachedQuery<LodQuery>,
     slots: HashMap<InstanceKey, usize>,
@@ -370,9 +373,25 @@ impl InstanceTable {
         self.morph.clear();
         self.deformed_meshes.clear();
         self.live_materials.begin();
-        self.caster_changed = self.materials.refresh_images(world, since);
-
-        meshes.extract(world, since, self)?;
+        let now = world.read_change_tick();
+        let since = since.filter(|t| {
+            now.get()
+                .checked_sub(t.get())
+                .is_some_and(|age| age < MAX_CHANGE_AGE)
+        });
+        // Catalogue ticks only prompt a resolution check. Idle load systems borrow the server mutably.
+        let ticks = [
+            world.get_resource_change_ticks::<AssetServer>(),
+            world.get_resource_change_ticks::<AssetStates>(),
+        ];
+        let present = ticks.each_ref().map(Option::is_some);
+        let touched = |t: Tick| since.is_none_or(|s| s == t || t.is_newer_than(s, now));
+        let inspect = since.is_none()
+            || present != self.catalog
+            || ticks.into_iter().flatten().any(|t| touched(t.changed));
+        self.catalog = present;
+        self.caster_changed = self.materials.refresh_images(world, inspect, &self.draws);
+        meshes.extract(world, since, inspect, self)?;
         let mut lods = std::mem::take(&mut self.lods);
         lods.begin();
         let lod_result: Result<(), &'static str> = (|| {

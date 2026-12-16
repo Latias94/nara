@@ -62,19 +62,8 @@ impl Gpu3dPass {
                 .record(context.frame, view, temporal, jitter_settings);
         }
         let jitter = self.view_jitters.get(view.id).unwrap_or_default();
-        let inv = nara_core::Vec2::new(
-            attachment_extent.width as f32,
-            attachment_extent.height as f32,
-        )
-        .recip();
         let viewport = view.viewport;
-        let origin = nara_core::Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
-        let size = nara_core::Vec2::new(
-            viewport.physical_width as f32,
-            viewport.physical_height as f32,
-        );
-        let min = (origin + 0.5) * inv;
-        let max = (origin + size - 0.5) * inv;
+        let (bounds, _) = super::scene::scene_viewport(viewport, attachment_extent);
         let lighting = self.scene.feature_lighting(view.id);
         let (fog_color, fog_params, fog_mode) =
             self.scene.view_fog(view.id, camera).metadata_fields();
@@ -95,7 +84,7 @@ impl Gpu3dPass {
             camera_position: origin,
             viewport,
             attachment_extent,
-            scene_color_bounds: nara_core::Vec4::new(min.x, min.y, max.x, max.y),
+            scene_color_bounds: bounds.into(),
             sun_direction: lighting.sun_direction,
             sun_radiance: lighting.sun_radiance,
             ambient_color: lighting.ambient_color,
@@ -321,13 +310,8 @@ impl Gpu3dPass {
         let feature_base = FeatureViewBase {
             view,
             frame_context: &metadata,
-            raster_relative_world_to_clip: jitter.raster_clip(
-                batches.camera.relative_clip(
-                    batches
-                        .camera
-                        .relative_origin(settings.and_then(|settings| settings.camera_position)),
-                ),
-            ),
+            raster_relative_world_to_clip: jitter
+                .raster_clip(batches.camera.relative_clip(metadata.camera_position)),
             prev_raster_relative_world_to_clip: nara_core::Mat4::from_translation(
                 jitter.previous_ndc.extend(0.0),
             ) * temporal.prev_relative_world_to_clip,

@@ -4,8 +4,8 @@ use std::{
     sync::Arc,
 };
 
-use nara_asset::{AssetServer, Assets, image::ImageAsset, model::Material3dAsset};
-use nara_ecs::{World, bevy_ecs::change_detection::Tick};
+use nara_asset::{AssetSlotRevision, image::ImageAsset, model::Material3dAsset};
+use nara_ecs::World;
 
 use crate::{
     Material3d, Material3dOptions, MaterialLayoutTier,
@@ -97,6 +97,7 @@ pub(in crate::gpu) struct Material {
     pub(super) double_sided: bool,
     pub(super) source: Option<Arc<Material3dAsset>>,
     pub(super) key: MaterialKey,
+    image_delta: u16,
     references: usize,
 }
 
@@ -107,7 +108,7 @@ pub(in crate::gpu) struct MaterialTable {
     pub(super) keys: HashMap<MaterialKey, usize>,
     pub(super) free: BTreeSet<usize>,
     default: Material3dAsset,
-    image_ticks: [Option<Tick>; 3],
+    images: Option<AssetSlotRevision>,
 }
 
 impl Material {
@@ -166,6 +167,7 @@ impl MaterialTable {
             custom,
             source,
             key: key.clone(),
+            image_delta: 0,
             references: 1,
         });
         self.keys.try_reserve(1).map_err(|_| CAPACITY)?;
@@ -225,36 +227,46 @@ impl MaterialTable {
         remapped
     }
 
-    pub(super) fn refresh_images(&mut self, world: &World, since: Option<Tick>) -> bool {
-        use super::resource_tick;
-        let ticks = [
-            resource_tick::<nara_asset::AssetStates>(world),
-            resource_tick::<AssetServer>(world),
-            resource_tick::<Assets<ImageAsset>>(world),
-        ];
-        if self.image_ticks == ticks && !ticks.iter().flatten().any(|&tick| since == Some(tick)) {
+    pub(super) fn refresh_images(
+        &mut self,
+        world: &World,
+        inspect: bool,
+        draws: &[super::Draw],
+    ) -> bool {
+        let revision = super::store_revision::<ImageAsset>(world);
+        if !inspect && self.images == revision {
             return false;
         }
-        let mut refreshed = false;
-        self.image_ticks = ticks;
-        for (entry, surface) in self.entries.iter_mut().zip(&mut self.surfaces) {
+        self.images = revision;
+        let mut changed = false;
+        for (slot, entry) in self.entries.iter_mut().enumerate() {
             let Some(material) = entry else { continue };
-            let asset = material.source.as_deref().unwrap_or(&self.default);
-            if asset
-                .descriptor()
-                .texture_slots()
-                .iter()
-                .any(|(_, texture)| texture.is_some())
-            {
-                refreshed = true;
-                material.images =
-                    MaterialImages::capture(world, asset.descriptor(), material.custom.is_some());
-                *surface = material.images.surface_data(asset.descriptor());
-            }
             if let Some(custom) = &mut material.custom {
                 custom.capture_textures(world);
             }
+            let Some(asset) = material.source.as_ref() else {
+                continue;
+            };
+            let desc = asset.descriptor();
+            material.image_delta = material
+                .images
+                .refresh(world, desc, material.custom.is_some());
+            if material.image_delta != 0 {
+                self.surfaces[slot] = material.images.surface_data(desc);
+                changed = true;
+            }
         }
-        refreshed
+        use crate::gpu::shadows::{caster_geometry, coverage_alpha};
+        const BASE_COLOR: u16 = 1;
+        const TRANSMISSION: u16 = 1 << 10;
+        changed
+            && draws.iter().any(|d| {
+                let material = self.get(d.material);
+                let delta = material.image_delta;
+                let transmission = d.route.stock_transmission;
+                (delta & BASE_COLOR != 0 || transmission && delta & TRANSMISSION != 0)
+                    && caster_geometry(d)
+                    && coverage_alpha(material.alpha, transmission) == PsoAlphaMode::Mask
+            })
     }
 }

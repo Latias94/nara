@@ -92,18 +92,23 @@ impl ViewData {
     }
 
     pub(super) fn set_scene_color_viewport(&mut self, viewport: ViewportRect, extent: Extent2d) {
-        let inverse = Vec2::new(extent.width as f32, extent.height as f32).recip();
-        let origin = Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
-        let size = Vec2::new(
-            viewport.physical_width as f32,
-            viewport.physical_height as f32,
-        );
-        // Bound bilinear filtering to the centers of the outermost viewport pixels.
-        let min = (origin + 0.5) * inverse;
-        let max = (origin + size - 0.5) * inverse;
-        self.scene_color_bounds = [min.x, min.y, max.x, max.y];
+        let (bounds, inverse) = scene_viewport(viewport, extent);
+        self.scene_color_bounds = bounds;
         self.attachment_inverse_size = [inverse.x, inverse.y, 0.0, 0.0];
     }
+}
+
+pub(super) fn scene_viewport(viewport: ViewportRect, extent: Extent2d) -> ([f32; 4], Vec2) {
+    let inverse = Vec2::new(extent.width as f32, extent.height as f32).recip();
+    let origin = Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
+    let size = Vec2::new(
+        viewport.physical_width as f32,
+        viewport.physical_height as f32,
+    );
+    // Bound bilinear filtering to the centers of the outermost viewport pixels.
+    let min = (origin + 0.5) * inverse;
+    let max = (origin + size - 0.5) * inverse;
+    ([min.x, min.y, max.x, max.y], inverse)
 }
 
 #[derive(Default)]
@@ -546,19 +551,12 @@ impl Scene {
         let settings = self.views.get(&id);
         let layers = settings.map_or(RenderLayers::DEFAULT, |view| view.visibility.layers);
         let lights = self.lighting(layers);
-        let (sun_direction, sun_radiance) = if lights.directional_count > 0 {
-            let sun = &lights.data[0];
-            (
-                Vec3::new(
-                    sun.direction_outer[0],
-                    sun.direction_outer[1],
-                    sun.direction_outer[2],
-                )
-                .normalize_or(Vec3::new(0.35, -0.85, -0.40).normalize()),
-                Vec3::from_array(sun.radiance),
-            )
+        let fallback = Vec3::new(0.35, -0.85, -0.40).normalize();
+        let sun_direction = (-lights.sun_direction()).normalize_or(fallback);
+        let sun_radiance = if lights.directional_count > 0 {
+            Vec3::from_array(lights.data[0].radiance)
         } else {
-            (Vec3::new(0.35, -0.85, -0.40).normalize(), Vec3::ZERO)
+            Vec3::ZERO
         };
         let (sky_horizon, sky_zenith) = match settings.and_then(|view| view.background.as_ref()) {
             Some(Background::Atmosphere(sky)) => {

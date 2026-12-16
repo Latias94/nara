@@ -195,6 +195,7 @@ pub(super) fn plan(
     }
     renderer.plan_probe_capture(graph, view.id, PROBE_CAPTURE)?;
     if batches.is_empty()
+        && !(has_csm && publish_csm)
         && background.is_none()
         && !transparency_effects
         && !after_opaque

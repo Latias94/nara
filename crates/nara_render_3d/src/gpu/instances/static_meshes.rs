@@ -1,9 +1,6 @@
 use super::*;
-use nara_asset::{AssetServer, AssetStates, Assets, image::ImageAsset};
-use nara_ecs::{
-    Component, QueryState, With,
-    bevy_ecs::change_detection::{ContiguousRef, MAX_CHANGE_AGE},
-};
+use nara_asset::{AssetProductRef, AssetVersion};
+use nara_ecs::{Component, QueryState, With, bevy_ecs::change_detection::ContiguousRef};
 use nara_scene::spatial::{ChildOf, WorldOriginOffset3d};
 
 type MeshQuery = (
@@ -66,12 +63,53 @@ impl CachedTable {
     }
 }
 
+// The store revision fixes iteration order. Only resident handles can change a draw
+// through a catalogue remap or a publication becoming unusable without a store edit.
+#[derive(Default)]
+struct Store {
+    revision: Option<AssetSlotRevision>,
+    bindings: Vec<(Option<AssetProductRef>, Option<AssetVersion>)>,
+}
+
+impl Store {
+    fn changed<T: Asset>(&mut self, world: &World, inspect: bool) -> bool {
+        let revision = store_revision::<T>(world);
+        let edited = self.revision != revision;
+        if !edited && !inspect {
+            return false;
+        }
+        let server = world.get_resource::<AssetServer>();
+        let states = world.get_resource::<AssetStates>();
+        let assets = world.get_resource::<Assets<T>>();
+        let entries = || {
+            assets.into_iter().flat_map(Assets::iter).map(|(h, _)| {
+                let product = server
+                    .filter(|s| s.get_handle::<T>(h.id()).is_some())
+                    .and_then(|s| s.product(h.id()));
+                let state = states.and_then(|s| s.state(h.id()));
+                (
+                    product,
+                    state.map_or(Some(AssetVersion::ZERO), |s| s.usable_version()),
+                )
+            })
+        };
+        if !edited && self.bindings.iter().copied().eq(entries()) {
+            return false;
+        }
+        self.revision = revision;
+        self.bindings.clear();
+        self.bindings.extend(entries());
+        true
+    }
+}
+
 #[derive(Default)]
 pub(super) struct StaticMeshes {
     query: Option<QueryState<MeshQuery>>,
     tables: HashMap<u32, CachedTable>,
     outline: Column<Outline3d>,
-    assets: [Option<Tick>; 5],
+    meshes: Store,
+    materials: Store,
     origin: Option<WorldOriginOffset3d>,
     lightmaps: bool,
     material: Column<StandardMaterial>,
@@ -84,6 +122,7 @@ impl StaticMeshes {
         &mut self,
         world: &World,
         since: Option<Tick>,
+        inspect: bool,
         table: &mut InstanceTable,
     ) -> Result<(), &'static str> {
         if self.query.is_none() {
@@ -103,13 +142,8 @@ impl StaticMeshes {
             return Ok(());
         };
         let now = world.read_change_tick();
-        let assets = [
-            resource_tick::<AssetServer>(world),
-            resource_tick::<AssetStates>(world),
-            resource_tick::<Assets<MeshAsset>>(world),
-            resource_tick::<Assets<Material3dAsset>>(world),
-            resource_tick::<Assets<ImageAsset>>(world),
-        ];
+        let edited = self.meshes.changed::<MeshAsset>(world, inspect)
+            | self.materials.changed::<Material3dAsset>(world, inspect);
         let origin = world.get_resource::<WorldOriginOffset3d>().copied();
         let lightmaps = has_lightmaps(world);
         for cached in self.tables.values_mut() {
@@ -117,19 +151,14 @@ impl StaticMeshes {
             cached.dirty.clear();
         }
         let since = since.filter(|&since| {
-            now.get()
-                .checked_sub(since.get())
-                .is_some_and(|age| age < MAX_CHANGE_AGE)
+            !edited
                 && self.lightmaps == lightmaps
-                && self.assets == assets
                 && self.origin == origin
-                && !assets.iter().flatten().any(|&t| t == since)
                 && collect_changes(&mut self.material, world, since, now, &mut self.tables)
                 && collect_changes(&mut self.outline, world, since, now, &mut self.tables)
                 && collect_changes(&mut self.layers, world, since, now, &mut self.tables)
                 && collect_changes(&mut self.teleport, world, since, now, &mut self.tables)
         });
-        self.assets = assets;
         self.origin = origin;
         self.lightmaps = lightmaps;
         let global = world

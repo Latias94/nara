@@ -763,3 +763,222 @@ fn persistent_csm_reuses_far_depth_and_invalidates_on_cuts_sun_and_casters() {
     render(&mut world, None);
     renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn csm_idle_asset_plugin_preserves_textured_rows_and_retires_removed_camera() {
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetServer, Assets, RuntimeAssetSource, TextureRef,
+        cooked::{NpakArchive, encode_npak},
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+        model::AlphaMode,
+    };
+    use nara_render_core::{ViewPipelineId, gpu::RenderViewPass};
+    use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin};
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Spatial3dPlugin))
+        .unwrap();
+    let archive = NpakArchive::from_bytes(encode_npak(&[]).unwrap()).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(Arc::new(archive)))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_anonymous::<ImageAsset>()
+        .unwrap();
+    let texel = |alpha| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255, 255, 255, alpha],
+        )
+        .unwrap()
+    };
+    world.init_resource::<Assets<ImageAsset>>();
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(handle, texel(255));
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: CASCADE_RESOLUTION,
+        ..Default::default()
+    });
+    world.spawn((
+        DirectionalLight {
+            shadows_enabled: true,
+            ..Default::default()
+        },
+        Transform3d::default(),
+    ));
+    let (_, image, mut view) = oblique_cascade_scene();
+    view.camera_entity = world
+        .spawn((crate::Camera3d::default(), HdrSettings::linear()))
+        .id();
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+        Transform3d::from_translation(Vec3::NEG_Z * 13.),
+        StandardMaterial::default()
+            .alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
+            .base_color_texture(TextureRef::handle(handle)),
+    ));
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(gpu.clone());
+    let pipeline = ViewPipelineId::RENDER_3D;
+    renderer
+        .passes_mut()
+        .register_view_pass(pipeline, Gpu3dPass::default())
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut previous = std::sync::Weak::new();
+    for frame in 1..=8 {
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+        let world = app.world_mut().unwrap();
+        // Exercise the idle mutable borrow even if the loader later elides it.
+        world.resource_mut::<AssetServer>().dependency_graph_mut();
+        match frame {
+            4 => {
+                world
+                    .resource_mut::<Assets<ImageAsset>>()
+                    .insert(handle, texel(255));
+            }
+            5 => {
+                world
+                    .resource_mut::<Assets<ImageAsset>>()
+                    .insert(handle, texel(0));
+            }
+            7 => world.resource_mut::<ShadowConfig3d>().cascade_resolution *= 2,
+            _ => {}
+        }
+        let input = RenderInput::capture(
+            world,
+            cascade_frame(image, view, generation, frame, Vec3::ZERO),
+        );
+        let (output, _) = renderer.render_to_image(world, &input).unwrap();
+        let pixels = read_image(&gpu, &output);
+        let pass = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(pipeline)
+            .unwrap();
+        let cache = pass.csm.submitted(view.id).unwrap();
+        let reason = match frame {
+            1 | 7 => Some(super::CascadeRedraw::Cold),
+            5 => Some(super::CascadeRedraw::Casters),
+            _ => None,
+        };
+        eprintln!(
+            "idle asset frame {frame}, mesh calls {}, {:?}",
+            pass.scene.instances.mesh_calls, cache.stats
+        );
+        assert_eq!(pass.scene.instances.mesh_calls, usize::from(frame == 1));
+        assert_eq!(cache.stats.reasons[2], reason);
+        assert_eq!(cache.stats.reused_cascades[2], u8::from(reason.is_none()));
+        assert_eq!(pixels.iter().any(|p| p[0] > 0), frame < 5);
+        if frame == 7 {
+            assert!(previous.upgrade().is_none());
+        }
+        previous = Arc::downgrade(&cache.depth);
+        assert!(pass.csm.take_recycled(view.id).is_none());
+    }
+    let world = app.world_mut().unwrap();
+    world
+        .entity_mut(view.camera_entity)
+        .remove::<crate::Camera3d>();
+    assert!(world.get_entity(view.camera_entity).is_ok());
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(pipeline)
+        .unwrap();
+    for submitted in [false, true] {
+        pass.begin_frame_extraction(world, &[], false);
+        pass.finish_frame_extraction(submitted);
+        assert_eq!(pass.cascade_stats(view.id).is_none(), submitted);
+        assert_eq!(previous.upgrade().is_none(), submitted);
+    }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn csm_pending_write_blocks_reuse_and_abort_releases_staged_depth() {
+    use nara_render_core::{ViewPipelineId, gpu::RenderViewPass};
+    let (mut world, image, view) = oblique_cascade_scene();
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+        Transform3d::from_translation(Vec3::NEG_Z * 13.),
+    ));
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(&mut world);
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(gpu.clone());
+    let pipeline = ViewPipelineId::RENDER_3D;
+    renderer
+        .passes_mut()
+        .register_view_pass(pipeline, Gpu3dPass::default())
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut held = None;
+    for frame in 1..=4 {
+        let packet = cascade_frame(image, view, generation, frame, Vec3::ZERO);
+        let input = RenderInput::capture(&world, packet.clone());
+        let (_output, _) = renderer.render_to_image(&world, &input).unwrap();
+        let pass = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(pipeline)
+            .unwrap();
+        let mut sample = pass.csm.submitted(view.id).unwrap().clone();
+        let reason = match frame {
+            1 => Some(super::CascadeRedraw::Cold),
+            2 => Some(super::CascadeRedraw::Unverified),
+            _ => None,
+        };
+        assert_eq!(sample.stats.reasons[2], reason);
+        let temporal = crate::ViewTemporalContext {
+            prev_world_to_clip: Mat4::IDENTITY,
+            prev_relative_world_to_clip: Mat4::IDENTITY,
+            prev_origin: Vec3::ZERO,
+            prev_forward: Vec3::NEG_Z,
+            world_origin_offset: [0.; 3],
+            time_seconds: 0.,
+            delta_seconds: 0.,
+            frame_index: frame as u32 - 1,
+            reset_geometry: false,
+            reset_lighting: false,
+            target: packet.temporal_target(),
+            target_sequence: frame,
+        };
+        if frame <= 2 {
+            // Reproduce the WebGPU verification window on native by holding the write token.
+            let token = Arc::new(());
+            sample.pending = Arc::downgrade(&token);
+            pass.csm.stage(&packet, &view, temporal, sample);
+            pass.csm.finish(&packet, true);
+            pass.csm.take_recycled(view.id);
+            held = (frame == 1).then_some(token);
+        } else if frame == 3 {
+            assert!(held.is_none());
+            let old = Arc::downgrade(&sample.depth);
+            sample.depth = Arc::new(super::Depth {
+                view: sample.depth.view.clone(),
+                layers: sample.depth.layers.clone(),
+                id: Default::default(),
+            });
+            let temporary = Arc::downgrade(&sample.depth);
+            pass.csm.stage(&packet, &view, temporal, sample);
+            pass.abort_frame();
+            assert!(temporary.upgrade().is_none());
+            assert!(old.upgrade().is_some());
+            assert!(pass.csm.take_recycled(view.id).is_none());
+        }
+    }
+    renderer.check_errors().unwrap();
+}

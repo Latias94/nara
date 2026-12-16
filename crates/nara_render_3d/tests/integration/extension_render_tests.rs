@@ -517,3 +517,130 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
     assert_eq!(draw(&mut renderer, &world), producer);
     renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn shared_csm_publishes_offscreen_caster_with_no_visible_batches() {
+    use nara_render_3d::{DirectionalLight, GpuDrivenConfig, GpuDrivenMode, ShadowConfig3d};
+    struct CascadeProbe;
+    impl PostProcessPass for CascadeProbe {
+        fn required_view_transients(&self) -> &[&'static str] {
+            &[Render3dShared::CSM_LABEL]
+        }
+        fn plan(
+            &self,
+            _: &World,
+            _: &RenderFramePacket,
+            _: Extent2d,
+            _: &wgpu::Device,
+        ) -> Result<Option<Vec<nara_render_core::gpu::PooledTextureDescriptor>>, WgpuRenderError>
+        {
+            Ok(Some(vec![]))
+        }
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            graph: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            let depth = graph.read(1)?.target;
+            assert_eq!(depth.view.texture().size().depth_or_array_layers, 3);
+            let probe = pipeline(
+                context.device,
+                r"
+                @group(0) @binding(0) var depth: texture_depth_2d_array;
+                @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+                }
+                @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                    let d = textureLoad(depth,vec2i(p.xy),2,0);
+                    return vec4f(select(0.0, 1.0, d > 0.0), 0.0, 0.0, 1.0);
+                }",
+                context.target.format,
+                1,
+                None,
+                &[],
+            );
+            let group = context
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &probe.get_bind_group_layout(0),
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(depth.view),
+                    }],
+                });
+            let mut pass = begin_color_pass(
+                context.encoder,
+                graph.write(0)?.target.view,
+                "test.csm",
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            );
+            pass.set_pipeline(&probe);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+            Ok(())
+        }
+    }
+    let gpu = request_gpu();
+    let image = image_target(128, 128);
+    let mut world = scene_world();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 128,
+        ..Default::default()
+    });
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
+    let view = full_view(image, camera, Mat4::IDENTITY);
+    world.spawn((
+        DirectionalLight {
+            shadows_enabled: true,
+            ..Default::default()
+        },
+        Transform3d {
+            rotation: Quat::from_rotation_y(-0.7),
+            ..Default::default()
+        },
+    ));
+    // Orthographic X spans [-1,1]. The light projects this cube onto the far split.
+    world.spawn((
+        Mesh3d::from_mesh(nara_render_3d::geometry::cuboid(Vec3::splat(0.25)).unwrap()),
+        Transform3d::from_translation(Vec3::new(-1.4, 0., -5.0)),
+    ));
+    propagate_scene(&mut world);
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    renderer
+        .passes_mut()
+        .register_post_process(
+            PassId("test.csm"),
+            PostProcessStage::BeforeToneMapping,
+            CascadeProbe,
+        )
+        .unwrap();
+    let frame = single_target(image, [view]);
+    let input = RenderInput::capture(&world, frame.clone());
+    let readback = ImageReadback::new(&gpu, image.extent());
+    for index in 0..2 {
+        let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+        assert!(
+            report
+                .shared_outputs(frame.target())
+                .contains(&Render3dShared::CSM_LABEL)
+        );
+        let pixels = readback.read(&gpu, &output);
+        common::capture_pixels("shared-csm", MsaaSamples::Off, image.extent(), &pixels);
+        let count = pixels.iter().filter(|p| p[0] > 100).count();
+        assert!(count > 10 && count < 1000, "far depth coverage {count}");
+        let pass = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap();
+        assert_eq!(
+            pass.cascade_stats(view.id).unwrap().reused_cascades[2],
+            index
+        );
+    }
+    renderer.check_errors().unwrap();
+}
