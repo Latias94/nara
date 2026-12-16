@@ -7,11 +7,11 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::ImageAsset;
-use nara_core::{Color, Mat3, Mat4, Vec2, Vec3, Vec4};
+use nara_core::{Color, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
     Extent2d, ExtractedView, MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId, ViewLoadOp,
-    ViewMapping3d, ViewportRect,
+    ViewportRect,
 };
 use nara_render_data::{GlobalShaderParams, RenderLayers};
 use nara_scene::{
@@ -42,16 +42,11 @@ use super::{
     shadows::CASCADE_COUNT,
 };
 
-mod skinning;
-pub(super) use skinning::{SkinWinding, skin_joint_range, skinned_bounds};
+pub(super) use nara_render_data::skinning::{SkinWinding, skin_joint_range, skinned_bounds};
 
 pub(super) type Matrix = [[f32; 4]; 4];
 
-/// Expresses an absolute projection in coordinates measured from `origin`.
-pub(super) fn rebase_projection(clip: Mat4, origin: Vec3) -> Mat4 {
-    let translation = clip.as_dmat4() * origin.as_dvec3().extend(1.0);
-    Mat4::from_cols(clip.x_axis, clip.y_axis, clip.z_axis, translation.as_vec4())
-}
+pub use nara_render_data::view_geometry::CameraGeometry3d;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -453,7 +448,12 @@ impl Scene {
             .copied()
             .unwrap_or_default()
             .resolved();
-        self.light_scene.capture(world, self.target.shadow_config);
+        self.light_scene.capture(
+            world,
+            self.target.shadow_config,
+            nara_app::diagnostics::emit_diagnostic_to_tracing,
+            super::lightmap::shadowmask_key,
+        );
         for view in self.target.views.values() {
             self.target
                 .lights
@@ -708,128 +708,44 @@ fn sky_color(color: Color) -> [f32; 4] {
     [r, g, b, a.min(1.0)]
 }
 
-/// Geometry of a reverse-Z view for depth sorting, projection, and clustered culling.
-#[derive(Clone, Copy)]
-pub struct CameraGeometry3d {
-    pub mapping: ViewMapping3d,
-    pub eye: Vec4,
-    pub forward: Vec3,
-    pub near_center: Vec3,
-    pub depth_axis: Vec3,
+pub(super) fn post_projection(camera: Camera, settings: Option<&ViewSettings>) -> Mat4 {
+    camera.mapping.view_to_clip_matrix().unwrap_or_else(|| {
+        let origin = camera.relative_origin(settings.and_then(|settings| settings.camera_position));
+        camera.relative_clip(origin) * Mat4::from_mat3(camera.world_to_view_normal().transpose())
+    })
 }
 
-impl CameraGeometry3d {
-    /// Derives the camera axes and near-plane center from the extracted mapping.
-    pub fn new(mapping: ViewMapping3d) -> Option<Self> {
-        let clip_to_world = mapping.clip_to_world_matrix();
-        // At eye depth a perspective camera has clip W=0, whereas an orthographic
-        // camera has constant clip W and maps this homogeneous point to a direction.
-        let origin = clip_to_world.z_axis;
-        let direction = mapping.ray(Vec2::ZERO)?;
-        let clip = mapping.world_to_clip_matrix();
-        let depth_axis = (clip.row(3) - clip.row(2)).truncate().try_normalize()?;
-        let eye = if origin.w == 0.0 {
-            Vec4::ZERO
-        } else {
-            origin / origin.w
-        };
-        eye.is_finite().then_some(Self {
-            mapping,
-            eye,
-            forward: direction.direction(),
-            near_center: direction.origin(),
-            depth_axis,
-        })
-    }
-
-    /// Projects coordinates measured from a supplied world-space origin.
-    pub fn relative_clip(self, origin: Vec3) -> Mat4 {
-        if self.mapping.camera_world_position() == Some(origin)
-            && let Some(relative) = self.mapping.relative_world_to_clip_matrix()
-        {
-            return relative;
-        }
-        let mut clip = rebase_projection(self.mapping.world_to_clip_matrix(), origin);
-        if self.eye.w != 0.0 {
-            // The eye of a perspective camera is at homogeneous clip (0, 0, z, 0).
-            // Recover that relationship after cancellation in the extracted f32 matrix.
-            clip.w_axis = Vec4::new(0.0, 0.0, clip.w_axis.z, 0.0);
-        }
-        clip
-    }
-
-    pub(super) fn world_to_view_normal(self) -> Mat3 {
-        self.mapping
-            .world_to_view_normal_matrix()
-            .unwrap_or_else(|| {
-                let inverse = self.mapping.clip_to_world_matrix();
-                Mat3::from_cols(
-                    inverse.x_axis.truncate().normalize_or_zero(),
-                    inverse.y_axis.truncate().normalize_or_zero(),
-                    -self.forward,
-                )
-                .transpose()
-            })
-    }
-
-    pub(super) fn post_projection(self, settings: Option<&ViewSettings>) -> Mat4 {
-        self.mapping.view_to_clip_matrix().unwrap_or_else(|| {
-            let origin =
-                self.relative_origin(settings.and_then(|settings| settings.camera_position));
-            self.relative_clip(origin) * Mat4::from_mat3(self.world_to_view_normal().transpose())
-        })
-    }
-
-    pub(super) fn prepare_temporal(
-        self,
-        context: &mut nara_render_core::gpu::RenderPassContext<'_>,
-        view: &ExtractedView,
-        extent: Extent2d,
-        settings: Option<&ViewSettings>,
-    ) -> nara_render_core::gpu::ViewTemporalContext {
-        // The temporal discontinuity check needs the stable camera projection.
-        let world_to_clip = self.mapping.world_to_clip_matrix();
-        let origin = self.relative_origin(settings.and_then(|settings| settings.camera_position));
-        let relative_world_to_clip = self.relative_clip(origin);
-        context.prepare_view_temporal(
-            view,
-            settings
-                .map_or(RenderLayers::DEFAULT, |settings| settings.visibility.layers)
-                .0,
-            nara_render_core::gpu::ViewTemporalCamera {
-                world_to_clip,
-                relative_world_to_clip,
-                projection: self.mapping.view_to_clip_matrix(),
-                position: origin,
-                forward: self.forward,
-                right: relative_world_to_clip.row(0).truncate().normalize_or_zero(),
-                extent,
-                viewport: view.viewport,
-            },
-            nara_render_core::gpu::ViewTemporalCuts {
-                geometry: settings.and_then(|settings| settings.cut),
-                lighting: settings.and_then(|settings| settings.lighting_cut),
-            },
-        )
-    }
-
-    /// Signed depth from the near plane, in world units.
-    pub fn distance(self, world: Vec3) -> f32 {
-        (world - self.near_center).dot(self.depth_axis)
-    }
-
-    /// World-space origin used as the camera-relative coordinate basis for this view.
-    /// Always prefers the exact captured `ViewMapping3d::camera_world_position` (including shot
-    /// overrides and local offsets) so `relative_clip` matches the origin-free projection.
-    pub fn relative_origin(self, orthographic_origin: Option<Vec3>) -> Vec3 {
-        self.mapping.camera_world_position().unwrap_or_else(|| {
-            if self.eye.w != 0.0 {
-                self.eye.truncate()
-            } else {
-                orthographic_origin.unwrap_or(self.near_center)
-            }
-        })
-    }
+pub(super) fn prepare_temporal(
+    camera: Camera,
+    context: &mut nara_render_core::gpu::RenderPassContext<'_>,
+    view: &ExtractedView,
+    extent: Extent2d,
+    settings: Option<&ViewSettings>,
+) -> nara_render_core::gpu::ViewTemporalContext {
+    // The temporal discontinuity check needs the stable camera projection.
+    let world_to_clip = camera.mapping.world_to_clip_matrix();
+    let origin = camera.relative_origin(settings.and_then(|settings| settings.camera_position));
+    let relative_world_to_clip = camera.relative_clip(origin);
+    context.prepare_view_temporal(
+        view,
+        settings
+            .map_or(RenderLayers::DEFAULT, |settings| settings.visibility.layers)
+            .0,
+        nara_render_core::gpu::ViewTemporalCamera {
+            world_to_clip,
+            relative_world_to_clip,
+            projection: camera.mapping.view_to_clip_matrix(),
+            position: origin,
+            forward: camera.forward,
+            right: relative_world_to_clip.row(0).truncate().normalize_or_zero(),
+            extent,
+            viewport: view.viewport,
+        },
+        nara_render_core::gpu::ViewTemporalCuts {
+            geometry: settings.and_then(|settings| settings.cut),
+            lighting: settings.and_then(|settings| settings.lighting_cut),
+        },
+    )
 }
 
 pub(super) use CameraGeometry3d as Camera;

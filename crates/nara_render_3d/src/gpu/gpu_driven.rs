@@ -66,7 +66,13 @@ mod cull {
                 let mut lod_meshes = [None, None];
                 let mut transitions = [[f32::INFINITY, 0.0]; 2];
                 let mut lod_count = 1u32;
-                for (i, level) in scene.instances.multi_lods(draw.entity).take(2).enumerate() {
+                for (i, level) in draw
+                    .multi
+                    .into_iter()
+                    .flat_map(|_| scene.instances.multi_lods(draw.entity))
+                    .take(2)
+                    .enumerate()
+                {
                     lod_meshes[i] = Some(&level.mesh);
                     transitions[i] = level.transition;
                     lod_count = (i + 2) as u32;
@@ -213,7 +219,7 @@ impl CullLimits {
             && self.combined >= buffers + groups
     }
 
-    fn new(
+    pub(super) fn new(
         limits: &wgpu::Limits,
         flags: wgpu::DownlevelFlags,
         format: wgpu::TextureUsages,
@@ -286,7 +292,7 @@ pub(super) fn standalone_indirect(scene: &Scene, draw: &Draw) -> bool {
             .get(draw.material)
             .custom
             .is_some()
-        || scene.instances.multi_lods(draw.entity).next().is_some()
+        || draw.multi.is_some_and(|m| m.lod_arguments != 0)
 }
 
 type ViewKey = (RenderTarget, RenderViewId);
@@ -513,13 +519,10 @@ impl GpuDriven {
                         .opaque()
                         .iter()
                         .filter(|batch| batch.indirect.is_some())
-                        .flat_map(|batch| {
-                            scene
-                                .instances
-                                .multi_lods(scene.instances.draws[batch.draw].entity)
-                        })
-                        .map(|lod| {
-                            nara_render_core::gpu::mesh_asset::index_ranges(&lod.mesh.0).count()
+                        .filter_map(|batch| {
+                            scene.instances.draws[batch.draw]
+                                .multi
+                                .map(|m| m.lod_arguments)
                         })
                         .sum::<usize>();
                 stats.cpu_fallback_draws = batches.direct_draws(scene);
@@ -777,7 +780,8 @@ impl GpuDriven {
         pipeline.dispatch(context, buffers, params)?;
         Ok(ShadowIndirectView::new(
             buffers,
-            (command_count, layer_count, slots_per_layer),
+            params,
+            &self.shadow_scratch.layers,
             context.device.limits().max_bind_groups > 3,
             self.multi_draw,
         ))

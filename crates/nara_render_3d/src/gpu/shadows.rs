@@ -7,13 +7,13 @@ use nara_render_core::{
     Extent2d, ViewMapping3d,
     gpu::{GpuAllocation, PooledTextureDescriptor, RenderPassContext, ViewHistory},
 };
-use nara_scene::spatial::Frustum;
+use nara_render_data::{cascade_fit::fit_cascade, local_shadows::projection_margin};
 use std::sync::Arc;
 
 use crate::{RenderFeature3dCascades, ShadowConfig3d, render_feature::ShadowProjection};
 
 use super::{
-    instances::Draw,
+    instances::{Draw, pad_vertex_bounds},
     pipeline::DEPTH_FORMAT,
     scene::{Camera, Scene, ViewData, ViewVisibility},
 };
@@ -70,16 +70,23 @@ impl Cascades {
                 .transformed(light_transform)
         };
         let mut caster_bounds = Vec::new();
-        let mut seen_multi = std::collections::HashSet::new();
-        for draw in &scene.instances.draws {
+        let mut proxy_bounds = Vec::new();
+        for (draw, _) in scene.instances.host_spans() {
             if !visibility.includes(draw) || !casts_shadow(scene, draw) {
                 continue;
             }
             if draw.multi.is_some() {
-                if seen_multi.insert(draw.entity)
-                    && let Some(buckets) = scene.instances.multi_caster_buckets(draw.entity)
-                {
+                if let Some(buckets) = scene.instances.multi_caster_buckets(draw.entity) {
                     caster_bounds.extend(buckets.iter().copied().filter_map(relative_to_light));
+                    let padding = scene.instances.proxy_padding(draw.entity);
+                    if padding > 0.0 {
+                        proxy_bounds.extend(
+                            buckets
+                                .iter()
+                                .filter_map(|&b| pad_vertex_bounds(b, padding))
+                                .filter_map(relative_to_light),
+                        );
+                    }
                 }
             } else if let Some(bounds) = draw.bounds.and_then(relative_to_light) {
                 caster_bounds.push(bounds);
@@ -152,6 +159,9 @@ impl Cascades {
                 let distance = distance(ray.origin());
                 corners[corner] = ray.point_at((start - distance) / rate);
                 corners[corner + 4] = ray.point_at((end - distance) / rate);
+            }
+            if index == 2 {
+                caster_bounds.append(&mut proxy_bounds);
             }
             let fit = fit_cascade(
                 corners,
@@ -254,14 +264,6 @@ pub(super) fn resolution(config: ShadowConfig3d, device: &wgpu::Device) -> u32 {
         .min(device.limits().max_texture_dimension_2d)
 }
 
-pub(super) fn projection_margin(normal_offset: f32, filter_radius: f32, resolution: u32) -> f32 {
-    // Leave room for the normal offset, bilinear footprint, and cascade texel snapping.
-    (normal_offset + filter_radius + 1.0)
-        .ceil()
-        .max(3.0)
-        .min(resolution as f32 * 0.25)
-}
-
 pub(super) fn descriptor(resolution: u32) -> PooledTextureDescriptor {
     let size = Extent2d {
         width: resolution,
@@ -326,6 +328,10 @@ pub enum CascadeRedraw {
 pub struct CascadeStats {
     pub redrawn_cascades: [u8; CASCADE_COUNT],
     pub reused_cascades: [u8; CASCADE_COUNT],
+    /// Layer cameras emitted into the indirect culling stream.
+    pub prepared_layers: [u8; CASCADE_COUNT],
+    /// Logical clear, instance test and finalize counts in the dispatched workload.
+    pub cull_work: [[u32; 3]; CASCADE_COUNT],
     pub reasons: [Option<CascadeRedraw>; CASCADE_COUNT],
 }
 
@@ -348,6 +354,7 @@ pub(super) struct Cache {
     light: (Option<nara_ecs::Entity>, Vec3, Vec3),
     casters: (u64, ViewVisibility, Vec3),
     projections: [(Mat4, Vec3); CASCADE_COUNT],
+    pub(super) features: [Vec<crate::ShadowStability>; CASCADE_COUNT],
     animated: u64,
     pending: std::sync::Weak<()>,
 }
@@ -359,7 +366,7 @@ impl Cache {
         record: super::ViewRecord<'_>,
         temporal: crate::ViewTemporalContext,
         driven: super::GpuDrivenConfig,
-        animated: u64,
+        features: [Vec<crate::ShadowStability>; CASCADE_COUNT],
     ) -> Self {
         use CascadeRedraw::*;
         let scene = record.scene;
@@ -367,6 +374,40 @@ impl Cache {
         let visibility = &record.batches.visibility;
         let cascades = plan.cascades.as_ref().expect("planned CSM");
         let cameras = record.data.cascades(record.view.id);
+        let mut animated = 0;
+        // Near cascades are redrawn unconditionally. Only test animated geometry
+        // against a layer that could actually be retained.
+        for (i, camera) in cameras.iter().enumerate().skip(2) {
+            if features[i].contains(&crate::ShadowStability::Dynamic)
+                || scene.instances.host_spans().any(|(draw, slots)| {
+                    if !visibility.includes(draw) || !casts_shadow(scene, draw) {
+                        return false;
+                    }
+                    let material = scene.instances.materials.get(draw.material);
+                    let alpha = coverage_alpha(material.alpha, draw.route.stock_transmission);
+                    let dynamic = material.custom.is_some()
+                        || (alpha == PsoAlphaMode::Mask
+                            && material.images.targets().next().is_some())
+                        || draw.dithered
+                        || draw.mesh.0.attributes().skin.is_some()
+                        || !draw.mesh.0.morph_targets().is_empty();
+                    if !dynamic {
+                        return false;
+                    }
+                    let padding = draw
+                        .multi
+                        .map_or(0.0, |_| scene.instances.proxy_padding(draw.entity));
+                    slots.iter().any(|&index| {
+                        scene.instances.draws[index]
+                            .bounds
+                            .and_then(|b| pad_vertex_bounds(b, padding))
+                            .is_none_or(|bounds| camera.intersects(bounds))
+                    })
+                })
+            {
+                animated |= 1 << i;
+            }
+        }
         let projections = std::array::from_fn(|i| (cameras[i].relative_clip, cameras[i].origin));
         let settings = (scene.shadow_config, scene.quality, driven, cameras.len());
         let light = (
@@ -397,7 +438,7 @@ impl Cache {
                 Some(s) if settings != s.settings => Settings,
                 Some(s) if light != s.light => Light,
                 Some(s) if (animated | s.animated) & (1 << i) != 0 => Animated,
-                Some(s) if casters != s.casters => Casters,
+                Some(s) if casters != s.casters || features[i] != s.features[i] => Casters,
                 Some(s) if projections[i] != s.projections[i] => Projection,
                 _ => return None,
             })
@@ -405,6 +446,8 @@ impl Cache {
         let stats = CascadeStats {
             redrawn_cascades: reasons.map(|r| r.is_some() as u8),
             reused_cascades: reasons.map(|r| r.is_none() as u8),
+            prepared_layers: [0; CASCADE_COUNT],
+            cull_work: [[0; 3]; CASCADE_COUNT],
             reasons,
         };
         let depth =
@@ -425,92 +468,10 @@ impl Cache {
             light,
             casters,
             projections,
+            features,
             animated,
         }
     }
-}
-
-struct CascadeFit {
-    matrix: Mat4,
-    texel_size: f32,
-    inverse_depth_span: f32,
-}
-
-fn fit_cascade(
-    corners: [Vec3; 8],
-    light_from_world: Mat4,
-    caster_bounds: &[Aabb3d],
-    resolution: u32,
-    margin: f32,
-    absolute_origin: [f64; 3],
-) -> Option<CascadeFit> {
-    let center: Vec3 = corners.iter().map(|&corner| corner * 0.125).sum();
-    let radius = corners
-        .iter()
-        .map(|corner| corner.distance(center))
-        .fold(0.0, f32::max);
-    if !radius.is_finite() || radius <= 0.0 || resolution < ShadowConfig3d::MIN_CASCADE_RESOLUTION {
-        return None;
-    }
-    // Quantize the footprint and snap its center to shadow texels to reduce camera-motion shimmer.
-    let radius = (radius * 16.0).ceil() / 16.0;
-    let radius = radius / (1.0 - 2.0 * margin / resolution as f32);
-    let texel = 2.0 * radius / resolution as f32;
-    let center = light_from_world.transform_point3(center);
-    // Keep the grid anchored in world space even as the camera-relative origin moves.
-    let [x, y, z] = absolute_origin;
-    let absolute_origin = Vec3::ZERO.as_dvec3().with_x(x).with_y(y).with_z(z);
-    let grid_origin = light_from_world
-        .as_dmat4()
-        .transform_vector3(absolute_origin)
-        .truncate();
-    let texel64 = f64::from(texel);
-    let center_xy = center.truncate();
-    let phase =
-        (center_xy.as_dvec2() + grid_origin.rem_euclid(Vec2::splat(texel).as_dvec2())) / texel64;
-    let center_xy = center_xy + ((phase.round() - phase) * texel64).as_vec2();
-    let min_xy = center_xy - Vec2::splat(radius);
-    let max_xy = center_xy + Vec2::splat(radius);
-
-    let light_depth = |point| light_from_world.transform_point3(point).z;
-    let mut min_z = f32::INFINITY;
-    let mut max_z = f32::NEG_INFINITY;
-    for point in corners {
-        let depth = light_depth(point);
-        min_z = min_z.min(depth);
-        max_z = max_z.max(depth);
-    }
-    for bounds in caster_bounds {
-        if bounds.max().truncate().cmpge(min_xy).all()
-            && bounds.min().truncate().cmple(max_xy).all()
-        {
-            // Include casters outside the camera frustum when they are between the light and a receiver.
-            max_z = max_z.max(bounds.max().z);
-        }
-    }
-    let margin = (radius * 0.02).max(0.05);
-    min_z -= margin;
-    max_z += margin;
-    let inverse_depth = (max_z - min_z).recip();
-    let xy_scale = radius.recip();
-    let clip_from_light = Mat4::from_cols(
-        Vec4::new(xy_scale, 0.0, 0.0, 0.0),
-        Vec4::new(0.0, xy_scale, 0.0, 0.0),
-        Vec4::new(0.0, 0.0, inverse_depth, 0.0),
-        Vec4::new(
-            -center_xy.x * xy_scale,
-            -center_xy.y * xy_scale,
-            -min_z * inverse_depth,
-            1.0,
-        ),
-    );
-    let matrix = clip_from_light * light_from_world;
-    Frustum::from_clip_matrix(matrix)?;
-    Some(CascadeFit {
-        matrix,
-        texel_size: texel,
-        inverse_depth_span: inverse_depth,
-    })
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ pub mod builtin {
 pub mod binding_budget;
 mod material3d;
 pub mod pso_manifest;
+pub mod replay;
 pub mod shader_graph;
 
 #[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]

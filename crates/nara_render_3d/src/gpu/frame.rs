@@ -307,7 +307,7 @@ impl FrameData {
                 ],
             };
             let clip = camera.relative_clip(origin);
-            let temporal = camera.prepare_temporal(context, view, extent, settings);
+            let temporal = super::scene::prepare_temporal(camera, context, view, extent, settings);
             let jitter = crate::ViewJitter3d::sample(
                 settings.and_then(|settings| settings.jitter),
                 temporal.frame_index,
@@ -689,7 +689,7 @@ fn append_lighting(
     data.try_reserve_exact(lights.data.len())
         .map_err(|_| WgpuRenderError::Capacity("3D light data"))?;
     data.extend(lights.data.iter().map(|light| light.relative_to(origin)));
-    lights.apply_cookies(&mut data, lightmaps);
+    lights.apply_cookies(&mut data, |hash| lightmaps.cookie_region(hash));
     let Some(plan) = plan else {
         return Ok(LightBindings {
             data: append_storage(bytes, nonempty(&data, &LightData::zeroed()), limits)?,

@@ -11,6 +11,9 @@ use super::{
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct MultiDraw {
+    pub(in crate::gpu) lod_count: u32,
+    pub(in crate::gpu) proxy_arguments: u32,
+    pub(in crate::gpu) lod_arguments: usize,
     pub(super) ordinal: usize,
     pub(super) local_bounds: Option<Aabb3d>,
     pub(in crate::gpu) history: (usize, usize, u64),
@@ -44,7 +47,9 @@ struct CachedHost {
     // The order slice is the stable ordinal -> dense slot mapping. Compaction repairs
     // it in place. A shifted prefix or a rejected transform forces a full rebuild.
     start: Option<usize>,
+    count: usize,
     caster_buckets: Vec<Aabb3d>,
+    proxy_padding: f32,
     seen: bool,
 }
 
@@ -53,6 +58,7 @@ struct Fingerprint {
     host: super::Host,
     mesh: MeshKey,
     levels: [Option<ResolvedLod>; 2],
+    proxy: Option<MeshKey>,
     transform: Affine3A,
     layers: RenderLayers,
     padding: f32,
@@ -67,6 +73,29 @@ pub(in crate::gpu) struct ResolvedLod {
 }
 
 impl InstanceTable {
+    /// Ordinary draws are singletons. Each multi host occupies one continuous
+    /// range of extraction order, even when its dense slots are scattered.
+    pub(in crate::gpu) fn host_spans(&self) -> impl Iterator<Item = (&super::Draw, &[usize])> {
+        let mut remaining = self.order.as_slice();
+        std::iter::from_fn(move || {
+            let draw = &self.draws[*remaining.first()?];
+            let len = draw
+                .multi
+                .map_or(1, |_| self.multi.hosts[&draw.entity].count);
+            let (span, tail) = remaining.split_at(len);
+            remaining = tail;
+            Some((draw, span))
+        })
+    }
+
+    pub(in crate::gpu) fn proxy_padding(&self, entity: Entity) -> f32 {
+        self.multi.hosts[&entity].proxy_padding
+    }
+
+    pub(in crate::gpu) fn shadow_proxy(&self, entity: Entity) -> Option<&MeshKey> {
+        self.multi.hosts.get(&entity)?.fingerprint.proxy.as_ref()
+    }
+
     pub(in crate::gpu) fn multi_lods(&self, entity: Entity) -> impl Iterator<Item = &ResolvedLod> {
         self.multi
             .hosts
@@ -129,6 +158,21 @@ impl MultiExtractor {
                     });
                 }
             }
+            let lod_arguments = levels
+                .iter()
+                .flatten()
+                .map(|lod| nara_render_core::gpu::mesh_asset::index_ranges(&lod.mesh.0).count())
+                .sum();
+            let lod_count = levels.iter().flatten().count() as u32;
+            let proxy = multi
+                .shadow_proxy
+                .as_ref()
+                .and_then(|slot| table.mesh_snapshots.resolve(world, slot))
+                .filter(|p| MultiMesh3d::valid_shadow_proxy(Some(&mesh), p))
+                .map(MeshKey);
+            let proxy_arguments = proxy.as_ref().map_or(0, |key| {
+                nara_render_core::gpu::mesh_asset::index_ranges(&key.0).count() as u32
+            });
             let has_lods = levels[0].is_some();
             let padding = multi.displacement_margin;
             let padding = if padding.is_finite() {
@@ -172,6 +216,7 @@ impl MultiExtractor {
                 host: resolved,
                 mesh: MeshKey(mesh.clone()),
                 levels,
+                proxy,
                 transform: world_from_host,
                 layers,
                 padding,
@@ -236,6 +281,9 @@ impl MultiExtractor {
                                 host: &fingerprint.host,
                                 draw: MultiDraw {
                                     ordinal,
+                                    lod_arguments,
+                                    lod_count,
+                                    proxy_arguments,
                                     local_bounds: if let Some(pose) = &deformation {
                                         pose.bounds.and_then(|deformed| {
                                             let combined = union_bounds(bounds, deformed);
@@ -271,7 +319,7 @@ impl MultiExtractor {
             if cursor < records.len() && table.live == start + cursor {
                 table.live = start + records.len();
             }
-            let mut caster_buckets = self
+            let (caster_buckets, proxy_padding) = self
                 .hosts
                 .remove(&entity.id())
                 .filter(|cached| {
@@ -280,24 +328,63 @@ impl MultiExtractor {
                         && cached.start == Some(start)
                         && cached.fingerprint == fingerprint
                 })
-                .map(|cached| cached.caster_buckets)
-                .unwrap_or_default();
-            if caster_buckets.is_empty() && start < table.live {
-                caster_buckets = build_caster_buckets(table, start..table.live);
-            }
+                .map(|cached| (cached.caster_buckets, cached.proxy_padding))
+                .unwrap_or_else(|| {
+                    let range = start..table.live;
+                    let margin = fingerprint.proxy.as_ref().map_or(0.0, |proxy| {
+                        proxy_expansion(
+                            table,
+                            &table.order[range.clone()],
+                            proxy.0.bounds(),
+                            padding,
+                        )
+                    });
+                    (build_caster_buckets(table, range), margin)
+                });
             self.hosts.insert(
                 entity.id(),
                 CachedHost {
                     fingerprint,
                     revision: multi.instances.revision(),
                     start: (table.live == start + records.len()).then_some(start),
+                    count: table.live - start,
                     caster_buckets,
+                    proxy_padding,
                     seen: true,
                 },
             );
         }
         self.hosts.retain(|_, host| host.seen);
         Ok(())
+    }
+}
+
+// One conservative world-space expansion fits in the shadow group's spare word.
+// Compute it only on host edits. Main-view LOD and near shadows retain their bounds.
+fn proxy_expansion(table: &InstanceTable, slots: &[usize], proxy: Aabb3d, padding: f32) -> f32 {
+    let Some(local) = super::pad_vertex_bounds(proxy, padding) else {
+        return f32::INFINITY;
+    };
+    let mut expansion = 0.0f32;
+    for &slot in slots {
+        let draw = &table.draws[slot];
+        let Some(base) = draw.bounds else { continue };
+        let low = table.data[slot].translation_low();
+        let Some(world) = local
+            .transformed(draw.transform)
+            .and_then(|b| b.transformed(Affine3A::from_translation(low)))
+            .and_then(|b| super::pad_vertex_bounds(b, draw.route.padding))
+        else {
+            return f32::INFINITY;
+        };
+        expansion = expansion
+            .max((base.min() - world.min()).max_element())
+            .max((world.max() - base.max()).max_element());
+    }
+    if expansion > 0.0 {
+        expansion.next_up()
+    } else {
+        0.0
     }
 }
 

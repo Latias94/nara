@@ -91,11 +91,11 @@ pub struct ProceduralSky {
 
 impl Default for ProceduralSky {
     fn default() -> Self {
-        let source = nara_scene::components::SkyboxSource::default();
+        // The schema-only profile has no scene source components.
         Self {
-            zenith: source.zenith,
-            horizon: source.horizon,
-            ground: source.ground,
+            zenith: Color::rgb(0.2, 0.4, 0.8),
+            horizon: Color::rgb(0.6, 0.7, 0.9),
+            ground: Color::rgb(0.15, 0.12, 0.1),
         }
     }
 }
@@ -321,6 +321,16 @@ mod lod_tests {
                 authored
             );
         }
+    }
+
+    #[test]
+    fn procedural_sky_defaults_match_authored_skybox() {
+        let sky = ProceduralSky::default();
+        let source = nara_scene::components::SkyboxSource::default();
+        assert_eq!(
+            (sky.zenith, sky.horizon, sky.ground),
+            (source.zenith, source.horizon, source.ground)
+        );
     }
 
     #[test]

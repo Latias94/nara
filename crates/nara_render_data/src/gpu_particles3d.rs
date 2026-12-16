@@ -294,6 +294,12 @@ impl GpuParticleEmitter3d {
     }
 }
 
+#[cfg(any(
+    feature = "authoring",
+    feature = "cooked",
+    feature = "runtime",
+    feature = "serde"
+))]
 impl nara_scene::components::SceneAssetLinks for GpuParticleEmitter3d {
     fn visit_asset_links(&self, visit: &mut nara_scene::components::SceneAssetLinkVisitor<'_>) {
         if let Some(mesh) = self.mesh {

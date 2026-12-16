@@ -160,8 +160,8 @@ pub use render_feature::{
     FeatureTextureErrorKind, FeatureTextureRead, FeatureTextureWrite, ProjectedLightMask,
     Render3dShared, RenderFeature3d, RenderFeature3dAppExt, RenderFeature3dCascades,
     RenderFeature3dLightCookies, RenderFeature3dLighting, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView, ViewBlackboard,
-    ViewMetadata,
+    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView, ShadowStability,
+    ViewBlackboard, ViewMetadata,
 };
 #[cfg(feature = "wgpu")]
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
@@ -193,9 +193,9 @@ pub mod prelude {
         RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
         RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
         RenderQualityTier, SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d,
-        ShadowLodPolicy, SkinnedMesh, Skybox, SpotLight, TemporalJitter3d, TextureRef,
-        ViewBlackboard, ViewFrameContext3d, ViewMetadata, ViewTemporalContext, WindField3d,
-        geometry, set_weight_by_name,
+        ShadowLodPolicy, ShadowStability, SkinnedMesh, Skybox, SpotLight, TemporalJitter3d,
+        TextureRef, ViewBlackboard, ViewFrameContext3d, ViewMetadata, ViewTemporalContext,
+        WindField3d, geometry, set_weight_by_name,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{

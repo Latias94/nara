@@ -2,84 +2,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use nara_core::{Mat4, Vec2};
+use nara_core::Vec2;
 use nara_ecs::prelude::Resource;
-use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderViewId, ViewportRect, gpu::ViewHistory,
-};
+use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, gpu::ViewHistory};
 
 use crate::{TemporalJitter3d, ViewTemporalContext};
 
-/// Zero-based Halton(2, 3) sample in `[-0.5, 0.5]` pixels, with +Y pointing down.
-/// Each cycle starts at Halton index one and repeats after `sample_count.clamp(1, 16)` samples.
-#[must_use]
-pub fn halton_2_3(frame_index: u32, sample_count: u32) -> Vec2 {
-    fn radical_inverse(mut index: u32, base: u32) -> f32 {
-        let mut fraction = 1.0;
-        let mut value = 0.0;
-        while index != 0 {
-            fraction /= base as f32;
-            value += (index % base) as f32 * fraction;
-            index /= base;
-        }
-        value
-    }
-
-    let index = frame_index % sample_count.clamp(1, 16) + 1;
-    Vec2::new(radical_inverse(index, 2), radical_inverse(index, 3)) - 0.5
-}
-
-/// The jitter applied to a view's raster projection and its last submitted projection.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ViewJitter3d {
-    pub current_ndc: Vec2,
-    pub previous_ndc: Vec2,
-    pub current_pixels: Vec2,
-    pub previous_pixels: Vec2,
-    /// Zero-based index within the current Halton cycle.
-    pub sample_index: u32,
-}
-
-impl ViewJitter3d {
-    pub(crate) fn sample(
-        settings: Option<TemporalJitter3d>,
-        frame_index: u32,
-        viewport: ViewportRect,
-    ) -> Self {
-        let Some(settings) = settings.filter(|settings| settings.enabled) else {
-            return Self::default();
-        };
-        let count = settings.sample_count.clamp(1, 16);
-        let scale = settings.finite_scale();
-        let current_pixels = halton_2_3(frame_index, count) * scale;
-        let current_ndc = current_pixels
-            * Vec2::new(
-                2.0 / viewport.physical_width as f32,
-                -2.0 / viewport.physical_height as f32,
-            );
-        Self {
-            current_ndc,
-            current_pixels,
-            sample_index: frame_index % count,
-            ..Self::default()
-        }
-    }
-
-    pub fn raster_clip(self, unjittered: Mat4) -> Mat4 {
-        if self.current_ndc == Vec2::ZERO {
-            return unjittered;
-        }
-        Mat4::from_translation(self.current_ndc.extend(0.0)) * unjittered
-    }
-
-    pub fn raster_clip_inverse(self, unjittered_inverse: Mat4) -> Mat4 {
-        if self.current_ndc == Vec2::ZERO {
-            return unjittered_inverse;
-        }
-        unjittered_inverse * Mat4::from_translation((-self.current_ndc).extend(0.0))
-    }
-}
-
+pub use nara_render_data::view_geometry::{ViewJitter3d, halton_2_3};
 /// Per-view jitter lookup shared with post-process passes. [`crate::Render3dCorePlugin`] installs
 /// this resource. A custom render host can clone the handle from [`crate::Gpu3dPass::view_jitters`].
 ///

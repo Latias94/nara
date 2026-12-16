@@ -69,7 +69,7 @@ impl DeviceData {
             }
             CommandMesh::Standalone(mesh)
         };
-        let mut lods = [None, None];
+        let mut lods = [None, None, None];
         if draw.multi.is_some() && (indirect || matches!(pass, DrawPass::Shadow)) {
             for (slot, lod) in lods.iter_mut().zip(scene.instances.multi_lods(draw.entity)) {
                 *slot = Some((context.mesh_buffers(&lod.mesh.0)?, lod.mesh.clone()));
@@ -155,17 +155,35 @@ pub(super) struct DrawCommand {
     custom_group: Option<wgpu::BindGroup>,
     pub(super) view: PbrViewLayoutKey,
     wireframe_edges: bool,
-    lods: [Option<(GpuMesh, nara_render_core::gpu::mesh_asset::MeshKey)>; 2],
+    lods: [Option<(GpuMesh, nara_render_core::gpu::mesh_asset::MeshKey)>; 3],
+}
+
+/// Scope this state to one contiguous run of mesh commands in a render pass.
+#[derive(Default)]
+pub(super) struct DrawState<'a> {
+    pipeline: Option<&'a wgpu::RenderPipeline>,
+    textures: Option<&'a wgpu::BindGroup>,
+    // A cleared slot is distinct from an unknown binding at pass entry.
+    custom: Option<Option<&'a wgpu::BindGroup>>,
+}
+
+fn binding_changed<T: Copy + PartialEq>(bound: &mut Option<T>, next: T) -> bool {
+    if *bound == Some(next) {
+        return false;
+    }
+    *bound = Some(next);
+    true
 }
 
 impl DrawCommand {
-    pub(super) fn draw(
-        &self,
+    pub(super) fn draw<'a>(
+        &'a self,
+        state: &mut DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
         scene: &Scene,
         instances: Range<u32>,
     ) -> usize {
-        self.bind_pipeline(pass);
+        self.bind_pipeline(state, pass, false);
         match &self.mesh {
             CommandMesh::Pooled(mesh) => mesh.bind(pass, false),
             CommandMesh::Standalone(mesh) => {
@@ -196,12 +214,32 @@ impl DrawCommand {
         draws
     }
 
-    pub(super) fn effective_lod(&self, level: usize) -> usize {
-        level.min(self.lods.iter().flatten().count())
+    // The third extra mesh is reserved for C2 and never participates in distance LOD.
+    pub(super) fn prepare_proxy(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        scene: &Scene,
+    ) -> Result<(), WgpuRenderError> {
+        let draw = &scene.instances.draws[self.index];
+        if draw.multi.is_some_and(|m| m.proxy_arguments != 0)
+            && let Some(proxy) = scene.instances.shadow_proxy(draw.entity)
+        {
+            self.lods[2] = Some((context.mesh_buffers(&proxy.0)?, proxy.clone()));
+        }
+        Ok(())
+    }
+    pub(super) fn has_proxy(&self) -> bool {
+        self.lods[2].is_some()
+    }
+    pub(super) fn effective_lod(&self, level: usize, layer: usize) -> usize {
+        if layer == 2 && self.has_proxy() {
+            return 3;
+        }
+        level.min(self.lods[..2].iter().flatten().count())
     }
 
     pub(super) fn lod_count(&self) -> usize {
-        1 + self.lods.iter().flatten().count()
+        1 + self.lods[..2].iter().flatten().count()
     }
 
     pub(super) fn lod_mesh_offsets<'a>(
@@ -224,21 +262,19 @@ impl DrawCommand {
         }
     }
 
-    pub(super) fn bind_shadow_indirect(
-        &self,
+    pub(super) fn bind_shadow_mesh<'a>(
+        &'a self,
+        state: &mut DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
         level: usize,
-        clear_custom_group: bool,
+        indirect: Option<bool>,
     ) -> bool {
-        self.bind_pipeline(pass);
-        if self.custom_group.is_none() && clear_custom_group {
-            pass.set_bind_group(MATERIAL_BIND_GROUP, None, &[]);
-        }
+        self.bind_pipeline(state, pass, indirect.unwrap_or(false));
         if level != 0 {
             bind_indirect_mesh(pass, &self.lods[level - 1].as_ref().unwrap().0);
         } else {
             match &self.mesh {
-                CommandMesh::Pooled(mesh) => mesh.bind(pass, true),
+                CommandMesh::Pooled(mesh) => mesh.bind(pass, indirect.is_some()),
                 CommandMesh::Standalone(mesh) => {
                     if mesh
                         .indices
@@ -258,29 +294,6 @@ impl DrawCommand {
         if matches!(&self.mesh, CommandMesh::Standalone(mesh) if mesh.aux_buffer.is_some()) {
             pass.set_vertex_buffer(AuxVertex::BUFFER_SLOT, None);
         }
-    }
-
-    /// Shadow draws can reuse all bindings across gaps in the instance stream.
-    pub(super) fn bind_shadow_lod(&self, pass: &mut wgpu::RenderPass<'_>, level: usize) -> bool {
-        self.bind_pipeline(pass);
-        if level != 0 {
-            bind_indirect_mesh(pass, &self.lods[level - 1].as_ref().unwrap().0);
-        } else {
-            match &self.mesh {
-                CommandMesh::Pooled(mesh) => mesh.bind(pass, false),
-                CommandMesh::Standalone(mesh) => {
-                    if mesh
-                        .indices
-                        .as_ref()
-                        .is_none_or(|indices| indices.count == 0)
-                    {
-                        return false;
-                    }
-                    bind_indirect_mesh(pass, mesh);
-                }
-            }
-        }
-        true
     }
 
     pub(super) fn draw_bound_lod(
@@ -303,20 +316,18 @@ impl DrawCommand {
         draws
     }
 
-    pub(super) fn draw_batch(
-        &self,
+    pub(super) fn draw_batch<'a>(
+        &'a self,
+        state: &mut DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
         record: ViewRecord<'_>,
         batch: &DrawBatch,
         recovery: bool,
     ) -> usize {
         let Some((indirect, first)) = record.indirect.zip(batch.indirect) else {
-            return self.draw(pass, record.scene, batch.instances.clone());
+            return self.draw(state, pass, record.scene, batch.instances.clone());
         };
-        self.bind_pipeline(pass);
-        if self.custom_group.is_none() && indirect.clear_custom_group {
-            pass.set_bind_group(MATERIAL_BIND_GROUP, None, &[]);
-        }
+        self.bind_pipeline(state, pass, indirect.clear_custom_group);
         let instances = batch.instances.len() as u32;
         match &self.mesh {
             CommandMesh::Pooled(mesh) => mesh.bind(pass, true),
@@ -344,12 +355,22 @@ impl DrawCommand {
         draws
     }
 
-    fn bind_pipeline(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_pipeline(&self.pipeline);
-        if let Some(textures) = &self.textures {
+    fn bind_pipeline<'a>(
+        &'a self,
+        state: &mut DrawState<'a>,
+        pass: &mut wgpu::RenderPass<'_>,
+        clear: bool,
+    ) {
+        if binding_changed(&mut state.pipeline, &self.pipeline) {
+            pass.set_pipeline(&self.pipeline);
+        }
+        if let Some(textures) = &self.textures
+            && binding_changed(&mut state.textures, textures)
+        {
             pass.set_bind_group(2, textures, &[]);
         }
-        if let Some(custom) = &self.custom_group {
+        let custom = self.custom_group.as_ref();
+        if (custom.is_some() || clear) && binding_changed(&mut state.custom, custom) {
             pass.set_bind_group(MATERIAL_BIND_GROUP, custom, &[]);
         }
     }
@@ -363,3 +384,7 @@ fn bind_indirect_mesh(pass: &mut wgpu::RenderPass<'_>, mesh: &GpuMesh) {
         pass.set_vertex_buffer(AuxVertex::BUFFER_SLOT, aux.slice(..));
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/gpu/draw_tests.rs"]
+mod tests;

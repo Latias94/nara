@@ -1,20 +1,18 @@
+//! Conservative skinning bounds and affine winding classification.
 use std::ops::Range;
 
 use nara_asset::model::VertexSkin;
 use nara_core::{Aabb3d, Affine3A, Mat3, Mat4};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::gpu) enum SkinWinding {
+pub enum SkinWinding {
     Positive,
     UniformReflection(usize),
     Uncertain,
 }
 
 impl SkinWinding {
-    pub(in crate::gpu) fn from_palette(
-        palette: &[Mat4],
-        joint_range: impl FnOnce() -> Range<usize>,
-    ) -> Self {
+    pub fn from_palette(palette: &[Mat4], joint_range: impl FnOnce() -> Range<usize>) -> Self {
         let determinant = |pose: Mat4| Mat3::from_mat4(pose).as_dmat3().determinant();
         if palette.iter().all(|&pose| determinant(pose) > 0.0) {
             return Self::Positive;
@@ -36,7 +34,7 @@ impl SkinWinding {
     }
 }
 
-pub(in crate::gpu) fn skin_joint_range(skin: &[VertexSkin]) -> Range<usize> {
+pub fn skin_joint_range(skin: &[VertexSkin]) -> Range<usize> {
     let mut first = usize::MAX;
     let mut end = 0;
     for vertex in skin {
@@ -51,11 +49,7 @@ pub(in crate::gpu) fn skin_joint_range(skin: &[VertexSkin]) -> Range<usize> {
     first.min(end)..end
 }
 
-pub(in crate::gpu) fn skinned_bounds(
-    bounds: Aabb3d,
-    model: Affine3A,
-    palette: &[Mat4],
-) -> Option<Aabb3d> {
+pub fn skinned_bounds(bounds: Aabb3d, model: Affine3A, palette: &[Mat4]) -> Option<Aabb3d> {
     // Normalized nonnegative skin weights keep each vertex inside the union of the joint
     // bounds. Include the bind pose for vertices whose palette entries are unavailable.
     let bind_pose = bounds.transformed(model)?;

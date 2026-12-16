@@ -48,7 +48,8 @@ impl Gpu3dPass {
         let camera = self.draws.view(view.id)?.camera;
         let settings = self.scene.target.views.get(&view.id);
         let attachment_extent = context.target.extent;
-        let temporal = camera.prepare_temporal(context, view, attachment_extent, settings);
+        let temporal =
+            super::scene::prepare_temporal(camera, context, view, attachment_extent, settings);
         let jitter_settings = settings.and_then(|settings| {
             settings
                 .jitter
@@ -68,7 +69,7 @@ impl Gpu3dPass {
         let (fog_color, fog_params, fog_mode) =
             self.scene.view_fog(view.id, camera).metadata_fields();
         let origin = camera.relative_origin(settings.and_then(|settings| settings.camera_position));
-        let projection = jitter.raster_clip(camera.post_projection(settings));
+        let projection = jitter.raster_clip(super::scene::post_projection(camera, settings));
         let current = jitter.raster_clip(camera.relative_clip(origin));
         let delta = (origin.as_dvec3() - temporal.prev_origin.as_dvec3()).as_vec3();
         let previous = nara_core::Mat4::from_translation(jitter.previous_ndc.extend(0.0))

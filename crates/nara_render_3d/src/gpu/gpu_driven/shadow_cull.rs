@@ -46,11 +46,12 @@ pub(in crate::gpu) struct ShadowLayerCamera {
     pub(in crate::gpu) min_texels: f32,
     pub(in crate::gpu) resolution: [f32; 2],
     pub(in crate::gpu) lod_bias: u32,
-    pub(in crate::gpu) _pad: u32,
+    pub(in crate::gpu) source_layer: u32,
 }
 
 impl ShadowLayerCamera {
     pub(in crate::gpu) fn new(
+        source_layer: u32,
         clip: Mat4,
         origin: Vec3,
         resolution: [f32; 2],
@@ -63,7 +64,7 @@ impl ShadowLayerCamera {
             min_texels,
             resolution,
             lod_bias,
-            _pad: 0,
+            source_layer,
         }
     }
 }
@@ -94,7 +95,8 @@ pub(in crate::gpu) struct ShadowHostGroup {
     pub(in crate::gpu) lod_commands: [u32; 4],
     pub(in crate::gpu) lod_slot_bases: [u32; 4],
     pub(in crate::gpu) lod_thresholds: [f32; 2],
-    pub(in crate::gpu) _pad: [u32; 2],
+    pub(in crate::gpu) proxy_command: u32,
+    pub(in crate::gpu) proxy_padding: f32,
 }
 
 #[repr(C)]
@@ -505,6 +507,7 @@ impl ShadowCullPipeline {
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct ShadowIndirectView<'a> {
+    pub(in crate::gpu) cascade_work: [[u32; 3]; 3],
     args: &'a wgpu::Buffer,
     slots: &'a wgpu::Buffer,
     command_count: u32,
@@ -517,11 +520,26 @@ pub(in crate::gpu) struct ShadowIndirectView<'a> {
 impl<'a> ShadowIndirectView<'a> {
     pub(super) fn new(
         buffers: &'a ShadowCullBuffers,
-        (command_count, layer_count, slots_per_layer): (u32, u32, u32),
+        params: ShadowCullParams,
+        layers: &[ShadowLayerCamera],
         clear_custom_group: bool,
         multi_draw: bool,
     ) -> Self {
+        let ShadowCullParams {
+            command_count,
+            layer_count,
+            slots_per_layer,
+            instance_count,
+            ..
+        } = params;
+        let mut cascade_work = [[0; 3]; 3];
+        for layer in layers {
+            if let Some(work) = cascade_work.get_mut(layer.source_layer as usize) {
+                *work = [command_count, instance_count, command_count];
+            }
+        }
         Self {
+            cascade_work,
             args: &buffers.arguments,
             slots: &buffers.slots,
             command_count,

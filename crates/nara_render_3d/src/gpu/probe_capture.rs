@@ -155,17 +155,25 @@ impl Gpu3dPass {
                 }),
                 false,
             );
-            for &index in &self.scene.instances.order {
-                if captures_draw(&self.scene, index, request)
-                    && faces
-                        .iter()
-                        .any(|(_, frustum)| face_sees(&self.scene, index, origin, frustum))
-                {
+            let visible = self
+                .scene
+                .instances
+                .order
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    captures_draw(&self.scene, index, request)
+                        && faces
+                            .iter()
+                            .any(|(_, frustum)| face_sees(&self.scene, index, origin, frustum))
+                })
+                .inspect(|&index| {
                     if self.scene.instances.draws[index].has_lightmap_request() {
                         lightmaps.add_draw(index, false);
                     }
-                    materials.add(&self.scene, index, DrawPass::Probe, (false, false));
-                }
+                });
+            for index in self.scene.instances.host_variants(visible) {
+                materials.add(&self.scene, index, DrawPass::Probe, (false, false), false);
             }
         }
         if scheduled {
@@ -439,9 +447,14 @@ impl DeviceData {
             );
             pass.set_bind_group(1, &data.geometry, &[]);
             let mut calls = 0;
+            let mut state = crate::gpu::draw::DrawState::default();
+            let mut bound_view = None;
             for (command, batch) in self.commands.iter().zip(face.batches) {
-                pass.set_bind_group(0, views.get(command.view)?, &[]);
-                calls += command.draw(&mut pass, scene, batch.instances);
+                if bound_view != Some(command.view) {
+                    pass.set_bind_group(0, views.get(command.view)?, &[]);
+                    bound_view = Some(command.view);
+                }
+                calls += command.draw(&mut state, &mut pass, scene, batch.instances);
             }
             drop(pass);
             context.record_draw_calls(calls);

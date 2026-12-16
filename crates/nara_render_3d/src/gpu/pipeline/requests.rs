@@ -10,7 +10,11 @@ use crate::{
 use super::{DrawLayer, DrawPass, MeshPipeline, PassPipeline};
 
 #[derive(Default)]
-pub(in crate::gpu) struct MaterialRequests(pub(super) HashMap<Entity, MaterialRequest>);
+pub(in crate::gpu) struct MaterialRequests {
+    pub(super) by_entity: HashMap<Entity, MaterialRequest>,
+    #[cfg(test)]
+    pub(in crate::gpu) insertions: usize,
+}
 
 pub(super) struct MaterialRequest {
     pub(super) material: Material3d,
@@ -29,12 +33,17 @@ impl MaterialRequests {
         view: &ViewBatches,
         pass: DrawPass,
         cloud: bool,
-        instances: &[u32],
     ) {
         let wireframe = view.shading == CameraShading3d::Wireframe;
-        for batch in view.all_opaque() {
-            for &index in &instances[batch.instances.start as usize..batch.instances.end as usize] {
-                self.add(scene, index as usize, pass, (wireframe, cloud));
+        for sample in &view.materials {
+            if sample.layer < DrawLayer::Transparent {
+                self.add(
+                    scene,
+                    sample.index,
+                    pass,
+                    (wireframe, cloud),
+                    sample.mesh.indirect,
+                );
             }
         }
     }
@@ -45,7 +54,6 @@ impl MaterialRequests {
         view: &ViewBatches,
         (format, samples): (wgpu::TextureFormat, crate::MsaaSamples),
         (outlines, cloud): (bool, bool),
-        instances: &[u32],
     ) {
         let wireframe = view.shading == CameraShading3d::Wireframe;
         let color = if wireframe {
@@ -53,36 +61,35 @@ impl MaterialRequests {
         } else {
             DrawPass::Scene(format, samples)
         };
-        // Planning may provisionally batch entities that ultimately select different materials.
-        let members = |range: std::ops::Range<u32>| {
-            instances[range.start as usize..range.end as usize]
-                .iter()
-                .map(|&index| index as usize)
-        };
-        for batch in view.all() {
-            for index in members(batch.instances.clone()) {
+        for sample in &view.materials {
+            let index = sample.index;
+            self.add(
+                scene,
+                index,
+                DrawPass::Depth(samples, wireframe),
+                (wireframe, false),
+                sample.mesh.indirect,
+            );
+            self.add(
+                scene,
+                index,
+                color,
+                (wireframe, cloud),
+                sample.mesh.indirect,
+            );
+            if outlines && !view.outlines.is_empty() && scene.outline(index).is_some() {
                 self.add(
                     scene,
                     index,
-                    DrawPass::Depth(samples, wireframe),
+                    DrawPass::Outline(samples),
                     (wireframe, false),
+                    false,
                 );
-                self.add(scene, index, color, (wireframe, cloud));
-            }
-        }
-        if outlines {
-            for batch in &view.outlines {
-                for index in members(batch.instances.clone()) {
-                    self.add(scene, index, DrawPass::Outline(samples), (wireframe, false));
-                }
             }
         }
         if view.shadows.cascades.is_some() || view.shadows.local.is_some() {
-            for &index in &scene.instances.order {
-                let draw = &scene.instances.draws[index];
-                if view.visibility.includes(draw) && shadows::casts_shadow(scene, draw) {
-                    self.add(scene, index, DrawPass::Shadow, (wireframe, false));
-                }
+            for &index in &view.shadow_materials {
+                self.add(scene, index, DrawPass::Shadow, (wireframe, false), true);
             }
         }
     }
@@ -93,12 +100,17 @@ impl MaterialRequests {
         index: usize,
         pass: DrawPass,
         (wireframe, cloud): (bool, bool),
+        indirect: bool,
     ) {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
         if let Some(custom) = &material.custom {
+            #[cfg(test)]
+            {
+                self.insertions += 1;
+            }
             let request = self
-                .0
+                .by_entity
                 .entry(draw.entity)
                 .or_insert_with(|| MaterialRequest {
                     material: custom.clone(),
@@ -119,7 +131,11 @@ impl MaterialRequests {
                 }
                 let layer = DrawLayer::new(material.alpha, scene_color, wireframe);
                 if !matches!(pass, DrawPass::Depth(..)) || layer == DrawLayer::Opaque {
-                    passes.insert(PassPipeline::new(pass, mesh, occluded, layer).with_cloud(cloud));
+                    let pass = PassPipeline::new(pass, mesh, occluded, layer).with_cloud(cloud);
+                    passes.insert(pass);
+                    if indirect && let Some(variant) = pass.indirect_variant() {
+                        passes.insert(variant);
+                    }
                 }
             };
             add(&mut request.recorded, draw.route.scene_color);

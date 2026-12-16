@@ -46,7 +46,8 @@ mod static_meshes;
 use lightmap::draw_lightmap;
 pub(super) use lightmap::{DrawLightmap, has_lightmaps};
 pub(super) use materials::Material;
-use materials::{MaterialInputs, MaterialRoute, MaterialTable};
+pub(super) use materials::MaterialRoute;
+use materials::{MaterialInputs, MaterialTable};
 use multi::{MultiDraw, MultiExtractor, MultiSource};
 
 #[cfg(test)]
@@ -149,6 +150,9 @@ pub(super) struct Draw {
 }
 
 impl Draw {
+    pub(super) fn winding_variant(&self) -> u8 {
+        u8::from(self.reflected) + 2 * u8::from(self.double_sided)
+    }
     fn key(&self) -> InstanceKey {
         InstanceKey(self.entity, self.variant, self.instance_ordinal())
     }
@@ -162,7 +166,7 @@ impl Draw {
     }
 }
 
-fn pad_vertex_bounds(bounds: Aabb3d, padding: f32) -> Option<Aabb3d> {
+pub(super) fn pad_vertex_bounds(bounds: Aabb3d, padding: f32) -> Option<Aabb3d> {
     if padding == 0.0 {
         return Some(bounds);
     }
@@ -277,6 +281,29 @@ pub(super) fn pack_outline_color(color: Color) -> u32 {
 }
 
 impl InstanceTable {
+    /// Filter an extraction-ordered stream without hashing individual instances.
+    pub(super) fn host_variants(
+        &self,
+        indices: impl Iterator<Item = usize>,
+    ) -> impl Iterator<Item = usize> {
+        let mut host = None;
+        let mut seen = 0u8;
+        indices.filter(move |&index| {
+            let draw = &self.draws[index];
+            if draw.multi.is_none() {
+                return true;
+            }
+            if host != Some(draw.entity) {
+                host = Some(draw.entity);
+                seen = 0;
+            }
+            let mask = 1 << draw.winding_variant();
+            let new = seen & mask == 0;
+            seen |= mask;
+            new
+        })
+    }
+
     pub(super) fn set_outline_colors(&mut self, outlines: &HashMap<Entity, Outline3d>) {
         for (slot, (draw, data)) in self.draws.iter().zip(&mut self.data).enumerate() {
             let Some(outline) = outlines.get(&draw.entity) else {

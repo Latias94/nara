@@ -1,4 +1,4 @@
-use nara_core::{Color, Vec3};
+use nara_core::{Color, Mat4, Vec3, ViewportRect};
 use nara_render_core::{
     ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, ViewMapping3d, gpu::RenderPassRegistry,
