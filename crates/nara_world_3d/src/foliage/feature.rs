@@ -299,6 +299,30 @@ impl RenderFeature3d for FoliageFeature3d {
         self.draw(pass, board)
     }
 
+    fn shadow_stability(
+        &self,
+        cascade: &RenderFeature3dShadowCasterView<'_>,
+    ) -> nara_render_3d::ShadowStability {
+        let Some(mask) = self.views.get(&cascade.camera.view.id) else {
+            return nara_render_3d::ShadowStability::Inactive;
+        };
+        let reflection = self.reflections.contains(&cascade.camera.view.id);
+        let active = self.fields.iter().any(|field| {
+            mask.sees(field.surface.entity, field.layers)
+                && effective_distance(
+                    &field.surface.component.settings,
+                    reflection,
+                    Some(cascade.cascade_index as u32),
+                )
+                .is_some()
+        });
+        if active {
+            nara_render_3d::ShadowStability::Dynamic
+        } else {
+            nara_render_3d::ShadowStability::Inactive
+        }
+    }
+
     fn prepare_shadow_cascade(
         &mut self,
         cascade: &RenderFeature3dShadowCasterView<'_>,

@@ -319,6 +319,8 @@ pub struct GeneratedTreeLods {
     pub skeleton: BranchSkeleton,
     /// Combined trunk and seasonal cards for distant shadow casters.
     pub shadow_proxy: Option<Arc<MeshAsset>>,
+    bark_shadow_proxy: Arc<MeshAsset>,
+    canopy_shadow_proxy: Arc<MeshAsset>,
     phenology: PhenologyCurve,
     #[cfg(feature = "render")]
     seasonal_material: OnceLock<Material3d>,
@@ -351,6 +353,16 @@ impl GeneratedTreeLods {
     /// Returns the canopy meshes from highest to lowest detail.
     pub fn canopy(&self) -> &[Arc<MeshAsset>; 3] {
         &self.canopy
+    }
+
+    /// Returns the opaque trunk proxy mesh used for distant directional shadows.
+    pub fn bark_shadow_proxy(&self) -> &Arc<MeshAsset> {
+        &self.bark_shadow_proxy
+    }
+
+    /// Returns the masked crown proxy mesh used for distant directional shadows.
+    pub fn canopy_shadow_proxy(&self) -> &Arc<MeshAsset> {
+        &self.canopy_shadow_proxy
     }
 
     pub fn bark_material_asset(&self) -> &Material3dAsset {
@@ -735,9 +747,14 @@ impl ProceduralTree3d {
         let (bark1, canopy1) = build_lod(middle)?;
         let (bark2, canopy2) = build_lod(far)?;
         let (trunk, crown) = geometry::build(params, &skeleton, geometry::Detail::SHADOW)?;
+        let crown_built = crown.build_with_material_groups()?;
         let mut proxy = nara_render_data::geometry::MeshBuilder3d::new();
         proxy.add_mesh(&trunk, nara_core::Affine3A::IDENTITY, PART_BARK)?;
-        proxy.merge(crown, nara_core::Affine3A::IDENTITY)?;
+        proxy.add_mesh_groups(&crown_built.mesh, nara_core::Affine3A::IDENTITY, |slot| {
+            crown_built.material_groups[slot]
+        })?;
+        let bark_shadow_proxy = Arc::new(trunk);
+        let canopy_shadow_proxy = Arc::new(crown_built.mesh);
         let radius = (bark0.bounds().max().max(canopy0.bounds().max())
             - bark0.bounds().min().min(canopy0.bounds().min()))
         .length()
@@ -764,6 +781,8 @@ impl ProceduralTree3d {
         Ok(GeneratedTreeLods {
             skeleton,
             shadow_proxy: Some(Arc::new(proxy.build()?)),
+            bark_shadow_proxy,
+            canopy_shadow_proxy,
             phenology: params.phenology.unwrap_or_default(),
             #[cfg(feature = "render")]
             seasonal_material: OnceLock::new(),
@@ -860,7 +879,7 @@ impl PreparedTreeAssets<'_> {
         if !(middle > 0.0 && far > middle && far.is_finite()) {
             return Err(TreeSpawnError::InvalidGroveLodDistances);
         }
-        let batch = |meshes: &[Arc<MeshAsset>; 3], instances| {
+        let batch = |meshes: &[Arc<MeshAsset>; 3], shadow_proxy: &Arc<MeshAsset>, instances| {
             let [near, middle, far] = meshes;
             let mut batch = MultiMesh3d::from_mesh(Arc::clone(near), instances);
             batch.lods = [middle, far]
@@ -872,6 +891,7 @@ impl PreparedTreeAssets<'_> {
                     max_screen_fraction: None,
                 })
                 .collect();
+            batch.shadow_proxy = Some(Arc::clone(shadow_proxy).into());
             batch.displacement_margin = WIND_BOUNDS_PADDING;
             batch
         };
@@ -879,7 +899,11 @@ impl PreparedTreeAssets<'_> {
         let bark = world
             .spawn((
                 ChildOf(root),
-                batch(self.lods.bark(), instances.clone()),
+                batch(
+                    self.lods.bark(),
+                    self.lods.bark_shadow_proxy(),
+                    instances.clone(),
+                ),
                 self.lods.bark_material(),
                 self.wind_hook.clone(),
             ))
@@ -887,7 +911,11 @@ impl PreparedTreeAssets<'_> {
         let canopy = world
             .spawn((
                 ChildOf(root),
-                batch(self.lods.canopy(), instances),
+                batch(
+                    self.lods.canopy(),
+                    self.lods.canopy_shadow_proxy(),
+                    instances,
+                ),
                 self.lods.canopy_material(),
                 self.wind_hook.clone(),
             ))

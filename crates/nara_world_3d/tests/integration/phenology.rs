@@ -520,3 +520,54 @@ fn tree_lod2_keeps_primary_limbs_across_the_full_height_of_a_tall_oak() {
         "{heights:?}"
     );
 }
+
+#[test]
+fn spawn_grove_attaches_valid_bark_and_canopy_shadow_proxies() {
+    use nara_asset::AssetServer;
+    use nara_ecs::World;
+    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use std::sync::Arc;
+
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    let params = TreeParams::from_species(TreeSpecies3d::Yamazakura, 1717);
+    let tree = ProceduralTree3d::new(&params).unwrap();
+    let lods = tree.lods();
+    assert!(MultiMesh3d::valid_shadow_proxy(
+        Some(&lods.bark()[0]),
+        lods.bark_shadow_proxy()
+    ));
+    assert!(MultiMesh3d::valid_shadow_proxy(
+        Some(&lods.canopy()[0]),
+        lods.canopy_shadow_proxy()
+    ));
+    let combined_tris = lods.shadow_proxy.as_ref().unwrap().indices().len() / 3;
+    let bark_tris = lods.bark_shadow_proxy().indices().len() / 3;
+    let canopy_tris = lods.canopy_shadow_proxy().indices().len() / 3;
+    assert_eq!(bark_tris + canopy_tris, combined_tris);
+    assert!(combined_tris <= 256);
+
+    let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap();
+    let grove = tree
+        .prepare(&mut world)
+        .unwrap()
+        .spawn_grove(&mut world, instances, [28.0, 65.0])
+        .unwrap();
+    let bark = world.get::<MultiMesh3d>(grove.bark).unwrap();
+    let canopy = world.get::<MultiMesh3d>(grove.canopy).unwrap();
+    assert!(Arc::ptr_eq(
+        bark.shadow_proxy
+            .as_ref()
+            .and_then(|slot| slot.inline_asset())
+            .expect("bark shadow proxy"),
+        lods.bark_shadow_proxy()
+    ));
+    assert!(Arc::ptr_eq(
+        canopy
+            .shadow_proxy
+            .as_ref()
+            .and_then(|slot| slot.inline_asset())
+            .expect("canopy shadow proxy"),
+        lods.canopy_shadow_proxy()
+    ));
+}

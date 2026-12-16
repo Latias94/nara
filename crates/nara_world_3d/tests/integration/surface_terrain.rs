@@ -752,3 +752,137 @@ fn terrain_settings_reuse_the_gpu_splat_until_texels_change() {
     assert_eq!(scene.render(15).unwrap().1.created_buffer_calls, 1);
     assert_eq!(scene.render(16).unwrap().1.created_buffer_calls, 0);
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
+    use nara_render_data::{
+        FoliageSettings3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
+    };
+    use nara_world_3d::{FoliageField3d, ProceduralTree3d, TreeParams, TreeSpecies3d};
+
+    let mut scene = Scene::new(vulkan(), None);
+    for mut light in scene
+        .world
+        .query::<&mut DirectionalLight>()
+        .iter_mut(&mut scene.world)
+    {
+        light.shadows_enabled = true;
+    }
+    let pose = Transform3d::from_translation(Vec3::new(0.0, 23.0, 26.0))
+        .with_looking_to(Vec3::new(0.0, -23.0, -26.0), Vec3::Y);
+    let projection = Projection3d::Perspective {
+        fov_y: 0.9,
+        near: 0.1,
+        far: Some(120.0),
+    };
+    scene
+        .world
+        .get_mut::<Camera3d>(scene.camera)
+        .unwrap()
+        .projection = projection;
+    *scene
+        .world
+        .get_mut::<GlobalTransform3d>(scene.camera)
+        .unwrap() = GlobalTransform3d::from_transform(pose);
+    scene.mapping = projection
+        .view_mapping(
+            pose.affine().into(),
+            ViewportRect::from_extent(scene.image.extent()).unwrap(),
+        )
+        .unwrap();
+    let surface = terrain();
+    let field = surface.heightfield.clone();
+    let terrain_entity = scene
+        .world
+        .spawn((surface, GlobalTransform3d::default()))
+        .id();
+    let mut grass = FoliageField3d::new(field).with_terrain(terrain_entity);
+    grass.settings = FoliageSettings3d {
+        max_blades: 1024,
+        shadow_max_cascade: 0,
+        cast_shadows: true,
+        ..Default::default()
+    };
+    scene.world.spawn((grass, GlobalTransform3d::default()));
+
+    let tree =
+        ProceduralTree3d::generate(&TreeParams::from_species(TreeSpecies3d::Sugi, 8959)).unwrap();
+    let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap();
+    let multi = MultiMesh3d::from_mesh(Arc::clone(&tree.bark()[0]), instances)
+        .with_shadow_proxy(Arc::clone(tree.bark_shadow_proxy()));
+    scene
+        .world
+        .spawn((multi, tree.bark_material(), GlobalTransform3d::default()));
+
+    let stats = |scene: &mut Scene| {
+        scene
+            .renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .cascade_stats(scene.view)
+            .expect("directional cascade stats")
+    };
+
+    scene.render(1).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 0]);
+
+    for frame in 2..=6 {
+        let (_, work) = scene.render(frame).unwrap();
+        let current = stats(&mut scene);
+        assert_eq!(
+            current.reused_cascades,
+            [0, 0, 1],
+            "frame {frame}: {current:?}"
+        );
+        assert_eq!(
+            current.redrawn_cascades,
+            [1, 1, 0],
+            "frame {frame}: {current:?}"
+        );
+        assert_eq!(
+            current.cull_work[2],
+            [0, 0, 0],
+            "frame {frame}: {current:?}"
+        );
+        if frame >= 5 {
+            assert_eq!(work.created_buffer_calls + work.created_texture_calls, 0);
+        }
+    }
+
+    // Mutating terrain shadow geometry invalidates C2 once, then resumes reuse.
+    scene
+        .world
+        .get_mut::<Terrain3d>(terrain_entity)
+        .unwrap()
+        .settings
+        .skirt_depth += 0.5;
+    scene.render(7).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 0]);
+    scene.render(8).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 1]);
+
+    // Active GPU snow accumulation conservatively forces Dynamic terrain shadows until disabled.
+    let accumulation = scene
+        .world
+        .spawn((
+            SurfaceAccumulation3d::default(),
+            GlobalTransform3d::default(),
+        ))
+        .id();
+    scene.render(9).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 0]);
+    scene.render(10).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 0]);
+
+    scene
+        .world
+        .get_mut::<SurfaceAccumulation3d>(accumulation)
+        .unwrap()
+        .enabled = false;
+    scene.render(11).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 0]);
+    scene.render(12).unwrap();
+    assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 1]);
+}

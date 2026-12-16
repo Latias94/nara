@@ -25,9 +25,9 @@ use nara_render_data::{RenderLayers, TerrainMaterialSet3d, TerrainMaterialSplat3
 use crate::{
     clipmap::{MAX_RINGS, RingIndices, effective_ring_count, ring_resolution, ring_transforms},
     gpu::{
-        PipelineKey, SurfaceExtraction, SurfaceFrustum, SurfacePipeline, ViewUniform,
-        WorldLighting, buffer_layout, finite, immutable_buffer, padded_mat3, rgb, sampler_entry,
-        shadow_view, texture_entry, texture_layout, uniform_entry,
+        ComponentQuery, PipelineKey, SurfaceExtraction, SurfaceFrustum, SurfacePipeline,
+        ViewUniform, WorldLighting, buffer_layout, finite, immutable_buffer, padded_mat3, rgb,
+        sampler_entry, shadow_view, texture_entry, texture_layout, uniform_entry,
     },
     heightfield::SharedHeightfieldBuffers,
 };
@@ -554,6 +554,8 @@ struct PendingDraw {
 #[derive(Default)]
 pub struct TerrainFeature3d {
     extraction: SurfaceExtraction<Terrain3d, Arc<Terrain3d>>,
+    accumulation_query: ComponentQuery<SurfaceAccumulation3d>,
+    accumulation_active: bool,
     snapshots: HashMap<Entity, (Option<Tick>, Arc<Terrain3d>)>,
     snapshot_world: Option<WorldId>,
     warned_splats: HashSet<Entity>,
@@ -715,6 +717,12 @@ impl RenderFeature3d for TerrainFeature3d {
     fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.clear_draws();
         self.clear_local_shadows();
+        self.accumulation_active = self
+            .accumulation_query
+            .first_enabled(world, |settings| {
+                settings.enabled && settings.cascade_extents_m[0] > 0.0
+            })
+            .is_some();
         self.submission = frames
             .first()
             .and_then(|frame| frame.presentation_stamp().submission_id);
@@ -792,6 +800,96 @@ impl RenderFeature3d for TerrainFeature3d {
         _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         self.draw_surface(pass)
+    }
+
+    fn shadow_stability(
+        &self,
+        cascade: &RenderFeature3dShadowCasterView<'_>,
+    ) -> nara_render_3d::ShadowStability {
+        let Some(mask) = self.extraction.view_layers.get(&cascade.camera.view.id) else {
+            return nara_render_3d::ShadowStability::Inactive;
+        };
+        let view = shadow_view(cascade);
+        let frustum =
+            SurfaceFrustum::relative(view.raster_relative_world_to_clip, view.raster_origin());
+        let mut union: Option<Aabb3d> = None;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |hash: &mut u64, bytes: &[u8]| {
+            for &byte in bytes {
+                *hash ^= u64::from(byte);
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let mut any = false;
+        for surface in &self.extraction.surfaces {
+            if !mask.sees(surface.entity, surface.component.settings.render_layers) {
+                continue;
+            }
+            let local_eye = surface.local_eye(view.raster_origin());
+            if !local_eye.into_iter().all(f64::is_finite) {
+                continue;
+            }
+            let Some(tiles) = visible_tiles(surface, local_eye, frustum.as_ref()) else {
+                continue;
+            };
+            any = true;
+            if self.accumulation_active {
+                return nara_render_3d::ShadowStability::Dynamic;
+            }
+            let Some(bounds) = terrain_bounds(surface)
+                .and_then(|bounds| bounds.transformed(surface.world_from_local))
+            else {
+                return nara_render_3d::ShadowStability::Dynamic;
+            };
+            union = Some(match union {
+                Some(current) => Aabb3d::new(
+                    current.min().min(bounds.min()),
+                    current.max().max(bounds.max()),
+                )
+                .unwrap_or(current),
+                None => bounds,
+            });
+            let terrain = &surface.component;
+            let field = &terrain.heightfield;
+            mix(&mut hash, &surface.entity.to_bits().to_le_bytes());
+            for value in Mat4::from(surface.world_from_local).to_cols_array() {
+                mix(&mut hash, &value.to_bits().to_le_bytes());
+            }
+            mix(&mut hash, &(Arc::as_ptr(field) as usize).to_le_bytes());
+            mix(&mut hash, &(field.columns() as u64).to_le_bytes());
+            mix(&mut hash, &(field.rows() as u64).to_le_bytes());
+            mix(&mut hash, &field.size().x.to_bits().to_le_bytes());
+            mix(&mut hash, &field.size().y.to_bits().to_le_bytes());
+            mix(&mut hash, &field.height_scale().to_bits().to_le_bytes());
+            mix(
+                &mut hash,
+                &ring_resolution(terrain.settings.ring_grid_resolution).to_le_bytes(),
+            );
+            mix(
+                &mut hash,
+                &finite(terrain.settings.skirt_depth, 1.0)
+                    .max(0.0)
+                    .to_bits()
+                    .to_le_bytes(),
+            );
+            mix(&mut hash, &(tiles.count as u64).to_le_bytes());
+            for ring in &tiles.transforms[..tiles.count] {
+                for value in ring {
+                    mix(&mut hash, &value.to_bits().to_le_bytes());
+                }
+            }
+            mix(&mut hash, &tiles.quadrants[..tiles.count]);
+        }
+        if !any {
+            return nara_render_3d::ShadowStability::Inactive;
+        }
+        match union {
+            Some(bounds) => nara_render_3d::ShadowStability::Stable {
+                revision: hash,
+                bounds,
+            },
+            None => nara_render_3d::ShadowStability::Dynamic,
+        }
     }
 
     fn prepare_shadow_cascade(
