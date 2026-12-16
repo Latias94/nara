@@ -286,7 +286,29 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
     assert_eq!(pixel(&pixels, WIDTH / 2, HEIGHT / 2), [0, 0, 255, 255]);
     assert_eq!(pixel(&pixels, 4, HEIGHT / 2), [0, 255, 0, 255]);
     capture(&runner, &steady, "50k-instances.png");
+    let steady_writes = steady.report.work.issued_buffer_write_calls;
     drop(steady);
+
+    for (indices, writes) in [
+        (vec![10, 11], 1),
+        (vec![0, 49_999], 2),
+        ((0..16).map(|i| 100 + i * 100).collect(), 16),
+    ] {
+        edit(&mut runner, |world| {
+            let mut mesh = world.get_mut::<MultiMesh2d>(entity).unwrap();
+            for &index in &indices {
+                instances[index].custom_data.x += 1.0;
+                mesh.instances
+                    .set_range(index, &instances[index..=index])
+                    .unwrap();
+            }
+        });
+        let frame = runner.step(STEP).unwrap();
+        let work = &frame.report.work;
+        assert_eq!(work.dirty_draw_slots, indices.len());
+        assert_eq!(work.draw_data_uploaded_bytes, indices.len() as u64 * 72);
+        assert_eq!(work.issued_buffer_write_calls, steady_writes + writes);
+    }
 
     // The initial 50,000 instances reserve the next power of two. A small growth reuses it.
     instances.push(MultiMesh2dInstance {
@@ -397,6 +419,90 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
         [0, 0, 255, 255]
     );
     drop(limited);
+    // Edits past the draw prefix must already be resident when the prefix grows.
+    edit(&mut runner, |world| {
+        let mut mesh = world.get_mut::<MultiMesh2d>(entity).unwrap();
+        let mut last = mesh.instances.as_slice()[50_000];
+        last.color = RED;
+        mesh.instances.set_range(50_000, &[last]).unwrap();
+    });
+    let hidden = runner.step(STEP).unwrap();
+    assert_eq!(hidden.report.work.draw_data_uploaded_bytes, 72);
+    drop(hidden);
+    edit(&mut runner, |world| {
+        world.get_mut::<MultiMesh2d>(entity).unwrap().visible_count = None;
+    });
+    let restored = runner.step(STEP).unwrap();
+    assert_eq!(restored.report.work.draw_data_uploaded_bytes, 0);
+    assert_eq!(
+        pixel(
+            &runner.readback_primary(&restored).unwrap(),
+            WIDTH / 2,
+            HEIGHT / 2
+        ),
+        [255, 0, 0, 255]
+    );
+    drop(restored);
+    runner.renderer_mut().check_errors().unwrap();
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn multimesh_disjoint_color_writes_update_both_quads_and_preserve_the_middle() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let mut instances: Vec<_> = (0..33)
+        .map(|index| MultiMesh2dInstance {
+            translation: Vec2::new((index as f32 - 16.0) * 0.45, 0.0),
+            color: if index == 16 { GREEN } else { Color::WHITE },
+            ..Default::default()
+        })
+        .collect();
+    let entity = world
+        .spawn(MultiMesh2d {
+            instances: MultiMesh2dInstances::new(instances.clone()).unwrap(),
+            size: Vec2::new(0.375, 2.0),
+            alpha_mode: AlphaMode::Opaque,
+            lit: false,
+            ..Default::default()
+        })
+        .id();
+    let centers = [4, 16, 28].map(|i| instances[i].translation.x);
+    let sample = |pixels: &[u8]| centers.map(|x| at(pixels, x, 0.0));
+    let mut runner = start(app, packet);
+    let steady = runner.step_frames(8, STEP).unwrap();
+    assert_eq!(steady.report.work.dirty_draw_slots, 0);
+    let steady_writes = steady.report.work.issued_buffer_write_calls;
+    let green = [0, 255, 0, 255];
+    assert_eq!(
+        sample(&runner.readback_primary(&steady).unwrap()),
+        [[255; 4], green, [255; 4]]
+    );
+    drop(steady);
+
+    instances[4].color = RED;
+    instances[28].color = BLUE;
+    edit(&mut runner, |world| {
+        world
+            .get_mut::<MultiMesh2d>(entity)
+            .unwrap()
+            .instances
+            .set_ranges(&[(28, &instances[28..29]), (4, &instances[4..5])])
+            .unwrap();
+    });
+    let frame = runner.step(STEP).unwrap();
+    let work = &frame.report.work;
+    assert_eq!(work.dirty_draw_slots, 2);
+    assert_eq!(work.draw_data_uploaded_bytes, 144);
+    assert_eq!(work.issued_buffer_write_calls, steady_writes + 2);
+    assert_eq!(
+        sample(&runner.readback_primary(&frame).unwrap()),
+        [[255, 0, 0, 255], green, [0, 0, 255, 255]]
+    );
+    capture(&runner, &frame, "disjoint-colors.png");
+    drop(frame);
     runner.renderer_mut().check_errors().unwrap();
     runner.finish().unwrap();
 }

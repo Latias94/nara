@@ -30,7 +30,7 @@ use crate::sprite_render::{
 
 #[derive(Debug, Default, Resource)]
 pub(crate) struct ExtractedSpriteScratch {
-    sprites: ExtractedSprites,
+    sprites: super::types::SpriteSnapshot,
     stats: SpriteRenderStats,
     branches: EntityHashSet,
     pending: Vec<Entity>,
@@ -52,17 +52,12 @@ pub(crate) struct SpriteSource {
     pickable: Has<Pickable2d>,
 }
 
-type SpriteSources<'w, 's> = Query<
-    'w,
-    's,
-    SpriteSource,
-    Or<(
-        With<Sprite>,
-        With<Tilemap>,
-        With<ParticleEmitter2d>,
-        With<Trail2d>,
-    )>,
->;
+type SpriteFilter = Or<(
+    With<Sprite>,
+    With<Tilemap>,
+    With<ParticleEmitter2d>,
+    With<Trail2d>,
+)>;
 
 #[derive(Clone, Copy)]
 struct SourceStyle {
@@ -70,16 +65,8 @@ struct SourceStyle {
     unlit: bool,
 }
 
-type SourceHierarchy<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Option<&'static ChildOf>,
-        Option<&'static Children>,
-        Has<Tilemap>,
-    ),
-    Allow<Disabled>,
->;
+type SourceHierarchy<'w, 's> =
+    Query<'w, 's, (Option<&'static ChildOf>, Option<&'static Children>), Allow<Disabled>>;
 
 /// Insert this resource before extraction to refresh the world-space sprite snapshot even
 /// when no 2D camera is active. Headless consumers and editors that retain packets should
@@ -157,7 +144,8 @@ pub(crate) fn extract_sprites(
     mut extracted: ResMut<ExtractedSprites>,
     mut stats: ResMut<SpriteRenderStats>,
     mut scratch: ResMut<ExtractedSpriteScratch>,
-    sources: SpriteSources,
+    sources: Query<SpriteSource, SpriteFilter>,
+    parented: Query<(), (With<ChildOf>, SpriteFilter)>,
     hierarchy: SourceHierarchy,
     assets: SpriteAssets,
 ) -> Result<(), BevyError> {
@@ -171,11 +159,14 @@ pub(crate) fn extract_sprites(
     scratch.pending.clear();
 
     if !needs_sprites(assets.views.as_deref(), assets.headless.is_some()) {
-        extracted.clear();
+        extracted.publish(&mut scratch.sprites);
         *stats = SpriteRenderStats::default();
         scratch.tile_chunks = TileChunkCache::default();
         return Ok(());
     }
+    // With only roots, entity index alone defines extraction order. Avoid building
+    // a branch set and looking up parents and children for every independent quad.
+    let roots_only = parented.is_empty();
     for source in &sources {
         if source
             .visibility
@@ -187,11 +178,15 @@ pub(crate) fn extract_sprites(
         if source.global.is_none() {
             return Err(BevyError::error(MissingGlobalTransform(entity)));
         }
+        if roots_only {
+            scratch.pending.push(entity);
+            continue;
+        }
         while scratch.branches.insert(entity) {
             let parent = hierarchy
                 .get(entity)
                 .ok()
-                .and_then(|(parent, _, _)| parent)
+                .and_then(|(parent, _)| parent)
                 .map(ChildOf::parent)
                 .filter(|parent| hierarchy.contains(*parent));
             let Some(parent) = parent else {
@@ -205,7 +200,7 @@ pub(crate) fn extract_sprites(
         .pending
         .sort_unstable_by_key(|entity| Reverse(entity.index_u32()));
 
-    while !scratch.branches.is_empty() {
+    while !scratch.pending.is_empty() || !scratch.branches.is_empty() {
         if scratch.pending.is_empty() {
             scratch.pending.extend(scratch.branches.iter().copied());
             scratch
@@ -215,10 +210,10 @@ pub(crate) fn extract_sprites(
         let Some(entity) = scratch.pending.pop() else {
             break;
         };
-        if !scratch.branches.remove(&entity) {
+        if !roots_only && !scratch.branches.remove(&entity) {
             continue;
         }
-        if let Ok((_, Some(children), _)) = hierarchy.get(entity) {
+        if !roots_only && let Ok((_, Some(children))) = hierarchy.get(entity) {
             scratch.pending.extend(
                 children
                     .iter()
@@ -243,7 +238,7 @@ pub(crate) fn extract_sprites(
         else {
             continue;
         };
-        if visibility.is_some_and(|visibility| !visibility.get()) {
+        if !roots_only && visibility.is_some_and(|visibility| !visibility.get()) {
             continue;
         }
         let style = SourceStyle {
@@ -281,15 +276,18 @@ pub(crate) fn extract_sprites(
             let source_order = scratch.sprites.len() as u64;
             let mut extracted = extract_sprite(entity, sprite, global, style, source_order);
             extracted.pickable = pickable;
-            extracted.material_extension = material.clone();
+            extracted.material_extension = if tilemap.is_some() {
+                material.clone()
+            } else {
+                material.take()
+            };
             if let Some(handle) = extracted.normal_map {
                 scratch.sprites.pin_image(handle, capture_image);
             }
             let extent = sprite.material.texture.as_ref().and_then(|texture| {
                 scratch
                     .sprites
-                    .pin_texture(texture, assets.server.as_deref(), capture_image)?
-                    .extent()
+                    .pin_texture_extent(texture, assets.server.as_deref(), capture_image)
             });
             if let SpriteScaleMode::Sliced(borders) = sprite.scale_mode
                 && let Some(extent) = extent
@@ -335,7 +333,7 @@ pub(crate) fn extract_sprites(
         {
             scratch
                 .sprites
-                .pin_texture(texture, assets.server.as_deref(), capture_image);
+                .pin_texture_extent(texture, assets.server.as_deref(), capture_image);
         }
         let first_sprite = scratch.sprites.len() as u64;
         scratch.stats.invalid_tile_regions = scratch
@@ -367,8 +365,7 @@ pub(crate) fn extract_sprites(
             })
         })
     });
-    std::mem::swap(&mut *extracted, &mut scratch.sprites);
-    scratch.sprites.clear();
+    extracted.publish(&mut scratch.sprites);
     *stats = scratch.stats;
     Ok(())
 }
@@ -508,7 +505,7 @@ fn extract_sprite(
     source_order: u64,
 ) -> ExtractedSprite {
     let affine = global.affine();
-    let local_center = sprite.local_center();
+    let center_offset = affine.transform_vector2(sprite.local_center());
     let local_x_axis = Vec2::new(sprite.size.x * 0.5, 0.0);
     let local_y_axis = Vec2::new(0.0, sprite.size.y * 0.5);
     let world_x_axis = affine.transform_vector2(local_x_axis);
@@ -543,7 +540,7 @@ fn extract_sprite(
             .texture_region
             .map_or(TextureUvRect::FULL, TextureUvRect::from_texture_region)
             .flipped(sprite.flip_x, sprite.flip_y),
-        world_center: affine.transform_point2(local_center),
+        world_center: center_offset + affine.translation,
         world_x_axis,
         world_y_axis,
         color: sprite.material.tint,
@@ -552,7 +549,7 @@ fn extract_sprite(
         sort_key: sprite.sort_key,
         world_sort_y: sprite.world_sort_y(global),
         tracks_world_sort_y: sprite.y_sort_anchor.is_some(),
-        center_from_entity: Some(affine.transform_vector2(local_center)),
+        center_from_entity: Some(center_offset),
         parallax_anchor: None,
         sort_y_from_entity: sprite
             .y_sort_anchor
@@ -565,7 +562,7 @@ fn extract_sprite(
 }
 
 fn extract_slices(
-    extracted: &mut ExtractedSprites,
+    extracted: &mut super::types::SpriteSnapshot,
     sprite: ExtractedSprite,
     size: Vec2,
     extent: ImageExtent,

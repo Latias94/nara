@@ -225,7 +225,7 @@ fn queued_image_snapshots_survive_successor_publication_and_cache_removal() {
         let snapshot = PreparedImageSnapshot::capture(handle, &images, &states).unwrap();
         assert_eq!(snapshot.identity().asset_version(), version);
         let mut extracted = ExtractedSprites::default();
-        extracted.pin_image(handle, |_| Some(snapshot.clone()));
+        Arc::make_mut(&mut extracted.snapshot).pin_image(handle, |_| Some(snapshot.clone()));
         extracted.push(sprite.clone());
         world.insert_resource(extracted);
         world

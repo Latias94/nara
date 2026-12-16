@@ -97,7 +97,7 @@ pub(super) fn queue_sprites(
     queue_for_views(
         &mut queued,
         &mut stats,
-        &extracted,
+        &extracted.snapshot,
         visible,
         |view, entity, mapping| {
             if has_parallax {
@@ -118,7 +118,7 @@ pub(super) fn queue_sprites(
 fn queue_for_views(
     queued: &mut QueuedSpriteItems,
     stats: &mut SpriteRenderStats,
-    extracted: &ExtractedSprites,
+    extracted: &super::types::SpriteSnapshot,
     views: &[SpriteView],
     mut placement: impl FnMut(RenderViewId, Entity, ViewMapping2d) -> Option<ParallaxPlacement>,
 ) {
@@ -126,9 +126,19 @@ fn queue_for_views(
     #[cfg(feature = "wgpu")]
     queued.canvas_order.first.clear();
     stats.invalid_texture_regions = 0;
-    for sprite in extracted.sprites() {
+    for sprite in extracted.sprites_for_queue(!views.is_empty()) {
         if !sprite.texture_region.is_valid() {
             stats.invalid_texture_regions = stats.invalid_texture_regions.saturating_add(1);
+            continue;
+        }
+        // Explicit headless snapshots still report invalid UVs and missing textures.
+        // No projected item needs a material key, normal map or extension in this case.
+        if views.is_empty() {
+            if let Some(texture) = &sprite.material.texture
+                && !extracted.texture_ready(texture)
+            {
+                stats.unprepared_textures = stats.unprepared_textures.saturating_add(1);
+            }
             continue;
         }
         let Some(material) = resolve_sprite_material(
@@ -146,6 +156,7 @@ fn queue_for_views(
             .filter(|view| view.layers.intersects(sprite.layers))
         {
             let pose = placement(view.view.id, sprite.entity, view.mapping);
+            let world_sort_y = sprite_sort_y(sprite, pose);
             #[cfg(feature = "wgpu")]
             queued.canvas_order.record(
                 view.index,
@@ -154,10 +165,10 @@ fn queue_for_views(
                     layer: sprite.layer,
                     z: sprite.world_z,
                     sort_key: sprite.sort_key,
-                    sort_y: sprite_sort_y(sprite, pose),
+                    sort_y: world_sort_y,
                 },
             );
-            if let Some(item) = queue_item(view, sprite, &material, pose) {
+            if let Some(item) = queue_item(view, sprite, &material, pose, world_sort_y) {
                 queued.push(item);
             }
         }
@@ -226,6 +237,7 @@ fn queue_item(
     sprite: &ExtractedSprite,
     material: &ResolvedMaterial<'_>,
     placement: Option<ParallaxPlacement>,
+    world_sort_y: f32,
 ) -> Option<QueuedSpriteItem> {
     let mapping = view.mapping;
     let instance = project_sprite(mapping, sprite, placement);
@@ -243,7 +255,7 @@ fn queue_item(
         layer: sprite.layer,
         world_z: sprite.world_z,
         sort_key: sprite.sort_key,
-        world_sort_y: sprite_sort_y(sprite, placement),
+        world_sort_y,
         material: material.key,
         image: material.image.clone(),
         normal_map: material.normal_map.clone(),
@@ -389,7 +401,22 @@ fn finish_batches(queued: &mut QueuedSpriteItems, batches: &mut SpriteBatches) {
         batches.views = queued.views.clone();
         batches.painter_orders = Arc::default();
         batches.canvas_orders = Arc::default();
-        batches.owners = Some(queued.as_slice().iter().map(|item| item.entity).collect());
+        // A retained packet owns its old entity stream. Reuse only an unshared,
+        // exactly sized stream and check pickability during the same traversal.
+        let mut has_picks = false;
+        let owners = items.iter().map(|item| {
+            has_picks |= item.pickable;
+            item.entity
+        });
+        if let Some(previous) = batches.owners.as_mut().and_then(Arc::get_mut)
+            && previous.len() == items.len()
+        {
+            for (slot, owner) in previous.iter_mut().zip(owners) {
+                *slot = owner;
+            }
+        } else {
+            batches.owners = Some(owners.collect());
+        }
         if queued.canvas_order.enabled {
             batches.painter_orders = queued.as_slice().iter().map(painter_order).collect();
             batches.canvas_orders = queued
@@ -398,6 +425,10 @@ fn finish_batches(queued: &mut QueuedSpriteItems, batches: &mut SpriteBatches) {
                 .iter()
                 .map(|(&(view, entity), &order)| (view, entity, order))
                 .collect();
+        }
+        if !has_picks {
+            batches.picks = Arc::default();
+            return;
         }
         use crate::sprite_render::presentation::{DrawPosition, PickQuad2d};
         let mut items = queued.as_slice();
@@ -469,7 +500,7 @@ impl SpriteBatches {
         queue_for_views(
             &mut queued,
             &mut SpriteRenderStats::default(),
-            extracted,
+            &extracted.snapshot,
             &views,
             |view, entity, mapping| {
                 *placements.entry((view, entity)).or_insert_with(|| {
@@ -488,8 +519,8 @@ pub(super) fn project_sprite(
     sprite: &ExtractedSprite,
     placement: Option<ParallaxPlacement>,
 ) -> SpriteInstance {
-    let camera = mapping.clip_to_world(Vec2::ZERO);
     if let Some([start, end]) = sprite.trail {
+        let camera = mapping.clip_to_world(Vec2::ZERO);
         let (start_center, start_offset) = start.place(camera);
         let (end_center, end_offset) = end.place(camera);
         let mut instance = world_to_clip_instance_with_uv(
@@ -508,7 +539,7 @@ pub(super) fn project_sprite(
         return instance;
     }
     let center = if let Some(anchor) = sprite.parallax_anchor {
-        anchor.place(sprite.world_center, camera)
+        anchor.place(sprite.world_center, mapping.clip_to_world(Vec2::ZERO))
     } else {
         placement.map_or(sprite.world_center, |pose| {
             sprite.center_from_entity.map_or_else(
@@ -723,7 +754,7 @@ struct ResolvedMaterial<'a> {
 }
 
 fn resolve_sprite_material<'a>(
-    extracted: &'a ExtractedSprites,
+    extracted: &'a super::types::SpriteSnapshot,
     value: &SpriteMaterial,
     normal_map: Option<Handle<ImageAsset>>,
     extension: Option<&'a Arc<PreparedMaterial2d>>,

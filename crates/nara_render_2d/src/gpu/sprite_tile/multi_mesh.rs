@@ -1,4 +1,4 @@
-use std::{collections::HashMap, mem::size_of, sync::Weak};
+use std::{collections::HashMap, mem::size_of, ops::Range, sync::Weak};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine2, Vec2};
@@ -118,6 +118,28 @@ pub(super) const MULTI_MESH_VERTEX_BUFFERS: [Option<wgpu::VertexBufferLayout<'st
 const UNUSED_REVISION_FRAMES: u64 = 16;
 const INSTANCE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
+// Keep small gaps in the staging copy to trade a few vertices for fewer queue writes.
+fn upload_spans(instances: &MultiMesh2dInstances, previous: u64) -> Vec<Range<usize>> {
+    const MAX_GAP: usize = 16;
+    const MAX_WRITES: usize = 16;
+    let mut spans = instances.dirty_spans_since(previous);
+    spans.dedup_by(|next, prior| {
+        if next.start - prior.end > MAX_GAP {
+            return false;
+        }
+        prior.end = next.end;
+        true
+    });
+    if spans.len() > 1
+        && (spans.len() > MAX_WRITES
+            || spans.iter().map(Range::len).sum::<usize>() > instances.as_slice().len() / 2)
+    {
+        spans[0].end = spans.last().unwrap().end;
+        spans.truncate(1);
+    }
+    spans
+}
+
 struct ResidentInstances {
     buffer: wgpu::Buffer,
     revision: Weak<u64>,
@@ -211,10 +233,10 @@ impl MultiMeshBuffers {
                     .remove(&previous)
                     .map(|resident| (previous, resident))
             });
-        let (buffer, range) = if let Some((previous, resident)) = previous
+        let (buffer, spans) = if let Some((previous, resident)) = previous
             && resident.buffer.size() >= count * stride
         {
-            (resident.buffer, instances.dirty_range_since(previous))
+            (resident.buffer, upload_spans(instances, previous))
         } else {
             (
                 ctx.create_buffer(&wgpu::BufferDescriptor {
@@ -223,20 +245,21 @@ impl MultiMeshBuffers {
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
-                0..count as usize,
+                std::iter::once(0..count as usize).collect(),
             )
         };
         self.staging.clear();
         self.staging
-            .try_reserve(range.len())
+            .try_reserve(spans.iter().map(Range::len).max().unwrap_or_default())
             .map_err(|_| WgpuRenderError::Capacity("2D mesh instance staging"))?;
-        self.staging.extend(
-            instances.as_slice()[range.clone()]
-                .iter()
-                .map(Instance::from),
-        );
-        let bytes = bytemuck::cast_slice(&self.staging);
-        if !range.is_empty() {
+        for range in spans {
+            self.staging.clear();
+            self.staging.extend(
+                instances.as_slice()[range.clone()]
+                    .iter()
+                    .map(Instance::from),
+            );
+            let bytes = bytemuck::cast_slice(&self.staging);
             ctx.write_buffer(&buffer, range.start as u64 * stride, bytes);
             ctx.record_draw_data_upload(bytes.len(), range.len());
         }

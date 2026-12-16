@@ -18,6 +18,8 @@ use nara_reflect::{
 };
 use nara_scene::spatial::Transform3d;
 
+use crate::dirty_revision::{DirtyRevisionHistory, apply_edits, plan_edits};
+
 /// One dense instance in the local space of a [`MultiMesh3d`] entity.
 #[derive(Clone, Copy, Debug, SchemaValue)]
 pub struct MultiMesh3dInstance {
@@ -65,12 +67,12 @@ pub enum MultiMesh3dInstancesError {
     RevisionExhausted,
 }
 
-/// Cloneable, validated instance storage. Contiguous edits retain their range for the renderer.
+/// Cloneable, validated instance storage. Clones share the records and edit history.
 #[derive(Clone, Debug, Default)]
 pub struct MultiMesh3dInstances {
     records: Arc<[MultiMesh3dInstance]>,
     revision: u64,
-    edit: Option<(u64, Range<usize>)>,
+    history: DirtyRevisionHistory,
 }
 
 impl PartialEq for MultiMesh3dInstances {
@@ -84,11 +86,13 @@ impl MultiMesh3dInstances {
         records: impl Into<Arc<[MultiMesh3dInstance]>>,
     ) -> Result<Self, MultiMesh3dInstancesError> {
         let records = records.into();
-        validate(&records, 0)?;
+        for (index, record) in records.iter().enumerate() {
+            validate(index, None, record)?;
+        }
         Ok(Self {
             records,
             revision: next_revision()?,
-            edit: None,
+            history: DirtyRevisionHistory::default(),
         })
     }
 
@@ -108,54 +112,72 @@ impl MultiMesh3dInstances {
         first: usize,
         records: &[MultiMesh3dInstance],
     ) -> Result<(), MultiMesh3dInstancesError> {
-        let end = first
-            .checked_add(records.len())
-            .ok_or(MultiMesh3dInstancesError::OutOfRange)?;
-        let range = first..end;
-        let old = self
-            .records
-            .get(range.clone())
-            .ok_or(MultiMesh3dInstancesError::OutOfRange)?;
-        if old != records {
-            validate(records, first)?;
-            let revision = next_revision()?;
-            Arc::make_mut(&mut self.records)[range.clone()].copy_from_slice(records);
-            self.edit = Some((self.revision, range));
-            self.revision = revision;
+        self.set_ranges(&[(first, records)])
+    }
+
+    /// Atomically replaces ranges in input order. Later entries win overlaps.
+    /// Every entry must be valid. Only a net change publishes a new revision.
+    pub fn set_ranges(
+        &mut self,
+        edits: &[(usize, &[MultiMesh3dInstance])],
+    ) -> Result<(), MultiMesh3dInstancesError> {
+        let spans = plan_edits(
+            &self.records,
+            edits,
+            MultiMesh3dInstancesError::OutOfRange,
+            |index, old, record| validate(index, Some(old), record),
+            |_, _, _| {},
+        )?;
+        if spans.is_empty() {
+            return Ok(());
         }
+        let revision = next_revision()?;
+        apply_edits(&mut self.records, edits, &spans);
+        self.history.record(self.revision, spans);
+        self.revision = revision;
         Ok(())
     }
 
-    /// Returns the changed range, conservatively including all records after multiple edits.
+    /// The smallest range covering [`Self::dirty_spans_since`], or `0..0` if unchanged.
     #[must_use]
     pub fn dirty_range_since(&self, revision: u64) -> Range<usize> {
-        if self.revision == revision {
-            return 0..0;
-        }
-        match &self.edit {
-            Some((previous, range)) if *previous == revision => range.clone(),
-            _ => 0..self.records.len(),
-        }
+        self.history
+            .range(revision, self.revision, self.records.len())
+    }
+
+    /// Sorted disjoint changes across the last 32 edits, including hidden instances.
+    /// An edit with more than 64 disjoint spans is retained as one enclosing range.
+    /// Unknown or expired revisions require the entire current slice.
+    #[must_use]
+    pub fn dirty_spans_since(&self, revision: u64) -> Vec<Range<usize>> {
+        self.history
+            .spans(revision, self.revision, self.records.len())
     }
 }
 
 fn validate(
-    records: &[MultiMesh3dInstance],
-    first: usize,
+    index: usize,
+    old: Option<&MultiMesh3dInstance>,
+    record: &MultiMesh3dInstance,
 ) -> Result<(), MultiMesh3dInstancesError> {
-    for (index, record) in records.iter().enumerate() {
-        let determinant = record.transform.matrix3.determinant();
-        if !record.transform.is_finite()
-            || !determinant.is_finite()
-            || determinant == 0.0
-            || !record.transform.inverse().is_finite()
-            || !record.color.is_finite()
-            || !record.custom.is_finite()
-        {
-            return Err(MultiMesh3dInstancesError::InvalidInstance(first + index));
-        }
+    if !record.color.is_finite()
+        || !record.custom.is_finite()
+        || (old.is_none_or(|old| old.transform != record.transform)
+            && !valid_transform(&record.transform))
+    {
+        return Err(MultiMesh3dInstancesError::InvalidInstance(index));
     }
     Ok(())
+}
+
+fn valid_transform(transform: &Affine3A) -> bool {
+    #[cfg(test)]
+    tests::TRANSFORM_CHECKS.set(tests::TRANSFORM_CHECKS.get() + 1);
+    let determinant = transform.matrix3.determinant();
+    transform.is_finite()
+        && determinant.is_finite()
+        && determinant != 0.0
+        && transform.inverse().is_finite()
 }
 
 fn next_revision() -> Result<u64, MultiMesh3dInstancesError> {
@@ -355,6 +377,54 @@ impl MultiMesh3d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static TRANSFORM_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn multimesh_revalidates_only_changed_transforms_but_checks_every_input() {
+        let base = MultiMesh3dInstance::default();
+        let tinted = MultiMesh3dInstance {
+            color: Vec4::X,
+            ..base
+        };
+        let mut data = MultiMesh3dInstances::new(vec![base; 3]).unwrap();
+        assert_eq!(TRANSFORM_CHECKS.replace(0), 3);
+        data.set_range(0, &[base; 3]).unwrap();
+        data.set_ranges(&[(0, &[tinted]), (2, &[tinted])]).unwrap();
+        assert_eq!(TRANSFORM_CHECKS.get(), 0);
+
+        let saved = data.clone();
+        for invalid in [
+            MultiMesh3dInstance {
+                color: Vec4::splat(f32::INFINITY),
+                ..base
+            },
+            MultiMesh3dInstance {
+                custom: Vec4::NAN,
+                ..base
+            },
+            MultiMesh3dInstance {
+                transform: Affine3A::from_scale(nara_core::Vec3::ZERO),
+                ..base
+            },
+        ] {
+            assert_eq!(
+                data.set_ranges(&[(0, &[base, invalid]), (1, &[tinted])]),
+                Err(MultiMesh3dInstancesError::InvalidInstance(1))
+            );
+            assert_eq!(data.revision(), saved.revision());
+            assert!(std::ptr::eq(data.as_slice(), saved.as_slice()));
+        }
+        assert_eq!(TRANSFORM_CHECKS.replace(0), 1);
+        let moved = MultiMesh3dInstance {
+            transform: Affine3A::from_translation(nara_core::Vec3::X),
+            ..base
+        };
+        data.set_range(0, &[base, moved, tinted]).unwrap();
+        assert_eq!(TRANSFORM_CHECKS.get(), 1);
+    }
 
     #[test]
     fn multimesh_schema_rejects_invalid_lods_and_displacement_margin() {
