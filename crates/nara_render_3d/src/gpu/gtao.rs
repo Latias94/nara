@@ -25,6 +25,7 @@ use super::{
     schedule, set_viewport, validate_viewport,
 };
 
+mod feature_surfaces;
 mod history;
 pub(super) use history::history_descriptors;
 pub(super) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -299,6 +300,7 @@ impl GtaoPipelines {
 pub(super) struct NormalPipelines {
     pipeline: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     groups: MotionBindings,
+    feature: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>; 3],
 }
 
 impl NormalPipelines {

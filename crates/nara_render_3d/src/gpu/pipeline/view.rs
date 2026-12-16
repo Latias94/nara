@@ -24,6 +24,9 @@ pub(in crate::gpu) enum PbrViewPass {
     Unlit,
     Transmission,
     Depth,
+    TransmissionMotion,
+    LitMotion,
+    UnlitMotion,
     Motion,
     Shadow,
 }
@@ -52,7 +55,31 @@ impl PbrViewLayoutKey {
     }
 
     pub(in crate::gpu) fn lit(self) -> bool {
-        matches!(self.pass, PbrViewPass::Lit | PbrViewPass::Transmission)
+        matches!(
+            self.pass,
+            PbrViewPass::Lit
+                | PbrViewPass::LitMotion
+                | PbrViewPass::Transmission
+                | PbrViewPass::TransmissionMotion
+        )
+    }
+
+    pub(in crate::gpu) fn screen_ao(self) -> bool {
+        !matches!(
+            self.pass,
+            PbrViewPass::Transmission | PbrViewPass::TransmissionMotion
+        )
+    }
+
+    pub(in crate::gpu) fn shading(self) -> bool {
+        self.lit() || matches!(self.pass, PbrViewPass::Unlit | PbrViewPass::UnlitMotion)
+    }
+
+    pub(in crate::gpu) fn mrt_velocity(self) -> bool {
+        matches!(
+            self.pass,
+            PbrViewPass::LitMotion | PbrViewPass::UnlitMotion | PbrViewPass::TransmissionMotion
+        )
     }
 
     fn entries(self) -> Vec<wgpu::BindGroupLayoutEntry> {
@@ -86,18 +113,21 @@ impl PbrViewLayoutKey {
                 storage_entry::<ProbeBufferLayout>(16, FRAGMENT),
                 crate::contact_shadow_layout(25),
             ]);
-            if self.pass != PbrViewPass::Transmission {
+            if self.screen_ao() {
                 entries.push(texture_layout_entry(14));
             }
         }
-        if self.lit() || self.pass == PbrViewPass::Unlit {
+        if self.shading() {
             entries.extend([
                 froxel_lut_layout(21),
                 buffer_entry::<SurfaceView>(SURFACE_VIEW_BINDING, FRAGMENT, UNIFORM),
             ]);
         }
         match self.pass {
-            PbrViewPass::Motion => entries.extend([
+            PbrViewPass::Motion
+            | PbrViewPass::LitMotion
+            | PbrViewPass::UnlitMotion
+            | PbrViewPass::TransmissionMotion => entries.extend([
                 buffer_entry::<MotionUniform>(motion::VIEW_BINDING, BOTH, UNIFORM),
                 storage_entry::<DrawData>(motion::POSE_BINDING, VERTEX),
                 storage_entry::<[[f32; 4]; 4]>(motion::JOINT_BINDING, VERTEX),
@@ -161,6 +191,13 @@ impl PassPipeline {
         transmission: bool,
     ) -> PbrViewLayoutKey {
         let shape = match self {
+            Self::Mesh(..) if transmission && self.mrt().velocity => {
+                PbrViewPass::TransmissionMotion
+            }
+            Self::Mesh(..) if self.mrt().velocity => match tier {
+                MaterialLayoutTier::UnlitCustom => PbrViewPass::UnlitMotion,
+                _ => PbrViewPass::LitMotion,
+            },
             Self::Mesh(..) if transmission => PbrViewPass::Transmission,
             Self::Mesh(..) | Self::SurfaceReplay(..) => match tier {
                 MaterialLayoutTier::FullPbr | MaterialLayoutTier::LeanPbr => PbrViewPass::Lit,
@@ -170,10 +207,11 @@ impl PassPipeline {
             Self::Shadow(..) => PbrViewPass::Shadow,
             _ => PbrViewPass::Depth,
         };
-        let cloud = tier == MaterialLayoutTier::FullPbr
-            && matches!(shape, PbrViewPass::Lit | PbrViewPass::Transmission)
+        let mut key = PbrViewLayoutKey::new(shape, false, resources.wind_field);
+        key.cloud_shadow = tier == MaterialLayoutTier::FullPbr
+            && key.lit()
             && (self.has_cloud() || resources.cloud_shadow);
-        PbrViewLayoutKey::new(shape, cloud, resources.wind_field)
+        key
     }
 }
 

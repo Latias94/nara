@@ -428,7 +428,7 @@ impl DeviceData {
                     view,
                     key,
                     (&self.empty_froxel_lut, None),
-                    Some(&lighting),
+                    (Some(&lighting), None),
                 )
             })?;
             let mut pass = begin_raster_pass(

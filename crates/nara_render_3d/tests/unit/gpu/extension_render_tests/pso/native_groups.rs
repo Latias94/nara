@@ -49,6 +49,7 @@ fn mesh_variant(format: wgpu::TextureFormat, reflected: bool) -> PassPipeline {
         format,
         MsaaSamples::Off,
         DrawLayer::Opaque,
+        crate::gpu::pipeline::OpaqueMrt::COLOR,
         false,
     )
 }

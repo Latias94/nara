@@ -214,7 +214,11 @@ fn expand(
                 }
                 for &format in &target.color_formats {
                     if entry.passes.contains(PsoPassMask::MESH) {
-                        add(DrawPass::Scene(format, samples), mesh, false);
+                        add(
+                            DrawPass::Scene(format, samples, super::OpaqueMrt::COLOR),
+                            mesh,
+                            false,
+                        );
                     }
                     if wireframe {
                         add(DrawPass::Wireframe(format, samples), mesh, false);

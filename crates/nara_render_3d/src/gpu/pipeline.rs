@@ -113,12 +113,29 @@ struct MaterialPipelineKey {
 struct PipelineKey(PassPipeline, MaterialPipelineKey);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct OpaqueMrt {
+    pub(super) normal: bool,
+    pub(super) velocity: bool,
+}
+
+impl OpaqueMrt {
+    pub(super) const COLOR: Self = Self {
+        normal: false,
+        velocity: false,
+    };
+    pub(super) fn count(self) -> usize {
+        1 + usize::from(self.normal) + usize::from(self.velocity)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PassPipeline {
     Mesh(
         MeshPipeline,
         wgpu::TextureFormat,
         MsaaSamples,
         DrawLayer,
+        OpaqueMrt,
         bool,
     ),
     Wireframe(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
@@ -138,7 +155,9 @@ pub(super) enum PassPipeline {
 impl PassPipeline {
     pub(super) fn new(pass: DrawPass, key: MeshPipeline, occluded: bool, layer: DrawLayer) -> Self {
         match pass {
-            DrawPass::Scene(format, samples) => Self::Mesh(key, format, samples, layer, false),
+            DrawPass::Scene(format, samples, mrt) => {
+                Self::Mesh(key, format, samples, layer, mrt, false)
+            }
             DrawPass::Probe => Self::Mesh(
                 MeshPipeline {
                     dithered: false,
@@ -151,6 +170,7 @@ impl PassPipeline {
                 } else {
                     DrawLayer::SceneColorOpaque
                 },
+                OpaqueMrt::COLOR,
                 false,
             ),
             DrawPass::Wireframe(format, samples) => {
@@ -182,7 +202,7 @@ impl PassPipeline {
 
     fn indirect_variant(self) -> Option<Self> {
         match self {
-            Self::Mesh(key, format, samples, DrawLayer::Opaque, cloud) => Some(Self::Mesh(
+            Self::Mesh(key, format, samples, DrawLayer::Opaque, mrt, cloud) => Some(Self::Mesh(
                 MeshPipeline {
                     indirect: true,
                     ..key
@@ -190,6 +210,7 @@ impl PassPipeline {
                 format,
                 samples,
                 DrawLayer::Opaque,
+                mrt,
                 cloud,
             )),
             Self::Depth(key, samples, false) => Some(Self::Depth(
@@ -223,6 +244,17 @@ impl PassPipeline {
             })),
             _ => None,
         }
+    }
+
+    fn mrt(self) -> OpaqueMrt {
+        match self {
+            Self::Mesh(.., mrt, _) => mrt,
+            _ => OpaqueMrt::COLOR,
+        }
+    }
+
+    fn uses_motion(self) -> bool {
+        matches!(self, Self::Motion(..)) || self.mrt().velocity
     }
 
     fn has_cloud(self) -> bool {
@@ -486,7 +518,9 @@ impl Pipelines {
                         })
                 })
                 .clone();
-            (shader, Some(layout), None)
+            let replay = (kind.mrt() != OpaqueMrt::COLOR)
+                .then(|| replays.mrt_shader(&self.device, kind, source, true));
+            (shader, Some(layout), replay)
         } else if matches!(kind, PassPipeline::Sky(_, _, true)) {
             let shader =
                 tier_shader(&self.device, &mut self.atmospheric_shader, ATMOSPHERIC_SKY).clone();

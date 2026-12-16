@@ -7,8 +7,8 @@ use nara_render_core::gpu::{
 use std::borrow::Cow;
 
 use super::{
-    DEPTH_FORMAT, DrawLayer, MaterialLayoutTier, MsaaSamples, OUTLINE_FORMAT, PassPipeline,
-    Pipelines, RasterPipeline, depth_state,
+    DEPTH_FORMAT, DrawLayer, MaterialLayoutTier, MsaaSamples, OUTLINE_FORMAT, OpaqueMrt,
+    PassPipeline, Pipelines, RasterPipeline, depth_state,
 };
 use crate::gpu::{
     motion,
@@ -49,7 +49,7 @@ impl PipelineCompiler {
         let device = &self.device;
         let (view, uses_material, vertex, fragment, primitive, write, compare, target) = match kind
         {
-            PassPipeline::Mesh(key, format, _, layer, _) => (
+            PassPipeline::Mesh(key, format, _, layer, ..) => (
                 view_layout,
                 true,
                 "vs_mesh",
@@ -211,13 +211,16 @@ impl PipelineCompiler {
             | PassPipeline::Shadow(key) => key.has_aux,
             PassPipeline::Sky(..) => false,
         };
+        let mrt = kind.mrt();
+        let vertex = if mrt.velocity { "vs" } else { vertex };
         let vertex = nara_pbr_shader::replay::vertex_entry(vertex, indirect, has_aux);
         let replay_vertex = replay
-            .filter(|_| matches!(kind, PassPipeline::Motion(..)))
+            .filter(|_| kind.uses_motion())
             .map(|shader| format!("{}{}", shader.prefix, vertex));
-        let replay_fragment = replay
-            .zip(fragment)
-            .map(|(shader, entry)| format!("{}{}", shader.prefix, entry));
+        let replay_fragment = replay.zip(fragment).map(|(shader, entry)| {
+            let suffix = if mrt == OpaqueMrt::COLOR { "" } else { "mrt_" };
+            format!("{}{suffix}{entry}", shader.prefix)
+        });
         let shader = replay.map_or(shader, |replay| &replay.module);
         let vertex = replay_vertex.as_deref().unwrap_or(vertex);
         let fragment = replay_fragment.as_deref().or(fragment);
@@ -226,7 +229,7 @@ impl PipelineCompiler {
             indirect.then_some(wgpu::VertexBufferLayout {
                 array_stride: crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE,
                 step_mode: wgpu::VertexStepMode::Instance,
-                attributes: if matches!(kind, PassPipeline::Motion(..)) {
+                attributes: if kind.uses_motion() {
                     &wgpu::vertex_attr_array![8 => Uint32x2]
                 } else {
                     &wgpu::vertex_attr_array![8 => Uint32]
@@ -240,10 +243,16 @@ impl PipelineCompiler {
             usize::from(!matches!(kind, PassPipeline::Sky(..))) + usize::from(indirect)
         };
         let has_color = target.is_some();
-        let targets = [target.clone(), target.clone(), target];
+        let mut targets = [target.clone(), target.clone(), target];
+        if mrt.normal {
+            targets[1] = Some(reflectance::FORMAT.into());
+        }
+        if mrt.velocity {
+            targets[mrt.count() - 1] = Some(motion::FORMAT.into());
+        }
         let target_count = match kind {
             PassPipeline::SurfaceReplay(_, _, output, _) => output.target_count(),
-            _ => 1,
+            _ => mrt.count(),
         };
         let samples = match kind {
             PassPipeline::Mesh(_, _, samples, ..)
@@ -329,27 +338,32 @@ pub(super) struct ReplayShader {
 
 #[derive(Default)]
 pub(super) struct ReplayShaders {
+    has_surface_view: bool,
     motion: [Option<ReplayShader>; 2],
+    mrt: [Option<ReplayShader>; 5],
     surface: [Option<ReplayShader>; 2],
     transparent: Option<ReplayShader>,
 }
 
 impl ReplayShaders {
+    pub(super) fn for_material(shader: &CompiledMaterial3d) -> Self {
+        Self {
+            has_surface_view: shader.options().supports_transmission(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn parameter_motion(
         &mut self,
         device: &wgpu::Device,
         shader: &CompiledMaterial3d,
         source: &str,
-        samples: MsaaSamples,
+        pass: PassPipeline,
     ) -> Result<&ReplayShader, WgpuRenderError> {
-        let per_sample = samples == MsaaSamples::X4;
-        let replay = &mut self.motion[usize::from(per_sample)];
+        let (replay, extension) = self.motion_variant(pass, self.has_surface_view);
         if replay.is_none() {
-            let (prefix, source) = nara_pbr_shader::replay::append_source(
-                source,
-                "nara_motion_",
-                motion_extension(per_sample),
-            );
+            let (prefix, source) =
+                nara_pbr_shader::replay::append_source(source, "nara_motion_", extension);
             let source = shader
                 .motion_parameter_source(&source, &prefix)
                 .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
@@ -358,6 +372,50 @@ impl ReplayShaders {
         Ok(replay
             .as_ref()
             .expect("material motion replay was compiled"))
+    }
+
+    fn motion_variant(
+        &mut self,
+        pass: PassPipeline,
+        glass: bool,
+    ) -> (&mut Option<ReplayShader>, &'static str) {
+        if let PassPipeline::Motion(_, samples, _) = pass {
+            let msaa = samples == MsaaSamples::X4;
+            return (&mut self.motion[usize::from(msaa)], motion_extension(msaa));
+        }
+        let mrt = pass.mrt();
+        let (index, source) = match (mrt.normal, mrt.velocity) {
+            (true, false) if glass => (
+                3,
+                include_str!(concat!(env!("OUT_DIR"), "/mrt_glass_normal.wgsl")),
+            ),
+            (true, true) if glass => (
+                4,
+                include_str!(concat!(env!("OUT_DIR"), "/mrt_glass_both.wgsl")),
+            ),
+            (true, false) => (
+                0,
+                include_str!(concat!(env!("OUT_DIR"), "/mrt_normal.wgsl")),
+            ),
+            (false, true) => (
+                1,
+                include_str!(concat!(env!("OUT_DIR"), "/mrt_velocity.wgsl")),
+            ),
+            (true, true) => (2, include_str!(concat!(env!("OUT_DIR"), "/mrt_both.wgsl"))),
+            _ => unreachable!("color-only mesh has no MRT extension"),
+        };
+        (&mut self.mrt[index], source)
+    }
+
+    pub(super) fn mrt_shader(
+        &mut self,
+        device: &wgpu::Device,
+        pass: PassPipeline,
+        source: &str,
+        glass: bool,
+    ) -> &ReplayShader {
+        let (slot, extension) = self.motion_variant(pass, glass);
+        slot.get_or_insert_with(|| ReplayShader::append(device, source, "nara_motion_", extension))
     }
 
     pub(super) fn for_pass(
@@ -385,6 +443,9 @@ impl ReplayShaders {
                 Some(self.surface[output as usize].get_or_insert_with(|| {
                     ReplayShader::append(device, source, "nara_surface_", extension)
                 }))
+            }
+            PassPipeline::Mesh(..) if pass.mrt() != OpaqueMrt::COLOR => {
+                Some(self.mrt_shader(device, pass, source, self.has_surface_view))
             }
             PassPipeline::Mesh(key, ..) if key.alpha.blend().is_some() => {
                 Some(self.transparent.get_or_insert_with(|| {

@@ -38,6 +38,8 @@ mod material_parameters;
 mod multi_skin;
 #[path = "multimesh_lod.rs"]
 mod multimesh_lod;
+#[path = "opaque_mrt.rs"]
+mod opaque_mrt;
 
 const EXTENT: Extent2d = Extent2d {
     width: 128,
@@ -831,6 +833,12 @@ fn camera_translation_reprojects_depth_written_by_a_render_feature() {
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut fixture = Fixture::new();
         let camera = fixture.camera(samples, PERSPECTIVE, Transform3d::default());
+        // A moving mesh behind the depth-only patch must not leak its MRT velocity.
+        let mesh = spawn_mesh(
+            fixture.world(),
+            geometry::quad(Vec2::splat(2.5)).unwrap(),
+            Vec3::NEG_Z * 4.0,
+        );
         fixture
             .world()
             .non_send_mut::<RenderPassRegistry>()
@@ -842,6 +850,7 @@ fn camera_translation_reprojects_depth_written_by_a_render_feature() {
         let previous = harness.observe(camera).view.mapping_3d().unwrap();
         harness.change(|world| {
             world.get_mut::<Transform3d>(camera).unwrap().translation.x = 0.25;
+            world.get_mut::<Transform3d>(mesh).unwrap().translation.x = -0.5;
         });
         harness.frame();
         let current = harness.observe(camera).view;
@@ -912,6 +921,10 @@ fn camera_translation_rotation_and_sky_match_unjittered_reprojection() {
                 |clip: ViewMapping3d| uv(clip.world_to_clip_matrix() * ray.direction().extend(0.0));
             let expected = to_uv(mapping) - to_uv(previous);
             assert!(expected.length() > 0.03);
+            if samples == MsaaSamples::Off {
+                opaque_mrt::assert_half(velocity.x, expected.x);
+                opaque_mrt::assert_half(velocity.y, expected.y);
+            }
             assert_velocity(velocity, expected, current.view.viewport);
         }
         readback.capture("camera-reprojection", samples);

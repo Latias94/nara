@@ -260,11 +260,48 @@ impl MotionUniform {
     }
 }
 
+#[derive(Clone)]
 struct MotionUpload {
     buffer: wgpu::Buffer,
     residency: GpuAllocationId,
     uniform: Binding,
     joints: Option<Binding>,
+}
+
+#[derive(Clone)]
+pub(super) struct MotionGeometry {
+    upload: MotionUpload,
+    poses: Option<(wgpu::Buffer, u64)>,
+}
+
+impl MotionGeometry {
+    pub(super) fn view(&self) -> wgpu::BindGroupEntry<'_> {
+        self.upload.uniform.entry(VIEW_BINDING, &self.upload.buffer)
+    }
+
+    pub(super) fn residency(&self) -> GpuAllocationId {
+        self.upload.residency
+    }
+
+    pub(super) fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 3] {
+        let upload = &self.upload;
+        // On reset the vertex shader skips both history reads. Bind valid read-only ranges
+        // from the same upload so the pipeline and layout stay resident across cuts.
+        let pose = match &self.poses {
+            Some((buffer, size)) => {
+                buffer_binding(POSE_BINDING, buffer, 0, wgpu::BufferSize::new(*size))
+            }
+            None => upload.uniform.entry(POSE_BINDING, &upload.buffer),
+        };
+        [
+            upload.uniform.entry(VIEW_BINDING, &upload.buffer),
+            pose,
+            upload
+                .joints
+                .unwrap_or(upload.uniform)
+                .entry(JOINT_BINDING, &upload.buffer),
+        ]
+    }
 }
 
 impl MotionFrame {
@@ -484,7 +521,7 @@ impl MotionFrame {
             None
         };
         let usage = wgpu::BufferUsages::UNIFORM
-            | if joints.is_some() {
+            | if draws.is_some() {
                 wgpu::BufferUsages::STORAGE
             } else {
                 wgpu::BufferUsages::empty()
@@ -637,6 +674,7 @@ impl PoseMirror {
 
 #[derive(Default)]
 pub(super) struct MotionPipelines {
+    pub(super) prepared: Option<MotionGeometry>,
     poses: HashMap<(nara_render_core::RenderTarget, RenderViewId), PoseBuffer>,
     shader: Option<wgpu::ShaderModule>,
     fullscreen: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>; 4],
@@ -659,12 +697,12 @@ pub(super) struct MotionBindings {
     entries: nara_render_core::gpu::ResidencyBindGroupCache<GroupKey>,
 }
 impl MotionBindings {
-    pub(super) fn group(
+    pub(super) fn group<const N: usize>(
         &mut self,
         context: &mut RenderPassContext<'_>,
         layout: &wgpu::BindGroupLayout,
         (label, entries): (&str, &[wgpu::BindGroupEntry<'_>]),
-        residency: Residency,
+        residency: [Option<GpuAllocationId>; N],
     ) -> wgpu::BindGroup {
         let key = (
             layout.clone(),
@@ -685,6 +723,7 @@ impl MotionBindings {
 }
 impl MotionPipelines {
     pub(super) fn prune(&mut self, frame: u64) {
+        self.prepared = None;
         self.groups.begin_frame();
         self.poses
             .retain(|_, poses| frame.saturating_sub(poses.used) <= 3);
@@ -780,15 +819,13 @@ impl DeviceData {
         Ok(())
     }
 
-    pub(super) fn record_motion(
+    fn prepare_motion(
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
-        graph: ViewPassResources<'_>,
         inputs: MotionInputs,
         motion: &mut MotionFrame,
-        preserve: bool,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<MotionGeometry, WgpuRenderError> {
         let batches = record.batches.all_opaque();
         let instances = instance_range(batches).map(|range| {
             (
@@ -805,14 +842,46 @@ impl DeviceData {
             poses.mirror.revisions.clear();
             poses.mirror.stats = PoseUploadStats::default();
         }
-        let mut views = super::frame::PbrViewGroups::default();
-        if let Some(joints) = upload.joints {
+        let poses = if upload.joints.is_some() {
             self.custom_bindings.prepare_previous(
                 context,
                 record.view.id,
                 &motion.previous_parameters,
                 record.frame,
             );
+            let poses = self.motion.poses.entry(key).or_default().upload(
+                context,
+                record.frame,
+                &motion.previous_poses,
+                &mut motion.revisions,
+            )?;
+            Some((
+                poses.clone(),
+                std::mem::size_of_val(motion.previous_poses.as_slice()) as u64,
+            ))
+        } else {
+            None
+        };
+        Ok(MotionGeometry { upload, poses })
+    }
+
+    pub(super) fn record_motion(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: ViewPassResources<'_>,
+        inputs: MotionInputs,
+        motion: &mut MotionFrame,
+        seed_mrt: bool,
+    ) -> Result<(), WgpuRenderError> {
+        let geometry = self.prepare_motion(context, record, inputs, motion)?;
+        let upload = &geometry.upload;
+        // MRT only needs the fullscreen sky/depth seed. Geometry consumes the same upload
+        // in the color pass, including the reset variant with no previous palette.
+        let replay = !seed_mrt && upload.joints.is_some();
+        let batches = record.batches.all_opaque();
+        let mut views = super::frame::PbrViewGroups::default();
+        if replay {
             let scene_color = super::raster::opaque_scene_color(
                 graph,
                 !record.batches.scene_color_opaque().is_empty(),
@@ -828,22 +897,11 @@ impl DeviceData {
                 (scene_color, None),
                 false,
             )?;
-            let poses = self.motion.poses.entry(key).or_default().upload(
-                context,
-                record.frame,
-                &motion.previous_poses,
-                &mut motion.revisions,
-            )?;
             let view = record.data.view_uniform_entry(record.view.id)?;
-            let pose_bytes = std::mem::size_of_val(motion.previous_poses.as_slice()) as u64;
             let wind = &record.data.wind;
             views.prepare(self.commands.iter().map(|command| command.view), |key| {
-                let mut entries = vec![
-                    view.clone(),
-                    upload.uniform.entry(VIEW_BINDING, &upload.buffer),
-                    buffer_binding(POSE_BINDING, poses, 0, wgpu::BufferSize::new(pose_bytes)),
-                    joints.entry(JOINT_BINDING, &upload.buffer),
-                ];
+                let mut entries = vec![view.clone()];
+                entries.extend(geometry.entries());
                 if key.wind_field {
                     entries.extend(wind.entries());
                 }
@@ -876,12 +934,12 @@ impl DeviceData {
             context,
             graph.write(texture::VELOCITY)?.target.view,
             Some(depth.target.view),
-            preserve,
+            graph.has_read(texture::VELOCITY),
         );
         set_viewport(&mut pass, record.view.viewport);
         draw_fullscreen(&mut pass, &pipeline, &group);
         let mut draws = 1;
-        if upload.joints.is_some() {
+        if replay {
             pass.set_bind_group(1, &record.data.geometry, &[]);
             let mut state = crate::gpu::draw::DrawState::default();
             let mut bound_view = None;
@@ -896,6 +954,9 @@ impl DeviceData {
         drop(pass);
         self.commands.clear();
         context.record_draw_calls(draws);
+        if seed_mrt {
+            self.motion.prepared = Some(geometry);
+        }
         Ok(())
     }
 }

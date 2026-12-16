@@ -473,6 +473,7 @@ pub(in crate::gpu) struct StageNeeds {
     pub scene_lighting: bool,
     pub cascades: bool,
     pub depth_prepass: bool,
+    pub late_depth: bool,
 }
 
 impl StageNeeds {
@@ -482,12 +483,17 @@ impl StageNeeds {
         has_csm: bool,
     ) -> Self {
         let mut active = false;
+        let mut late_depth = false;
         let flags = features
             .iter()
             .filter(|feature| raster_feature_active(feature.as_ref(), view, has_csm))
             .fold(FeatureFlags::empty(), |flags, feature| {
                 active = true;
-                flags | feature.descriptor().flags
+                let descriptor = feature.descriptor();
+                // Analytical outputs are individually optional. Reconstruct uncovered channels
+                // before those hooks run, even when the feature supplies a reactive mask.
+                late_depth |= !descriptor.flags.contains(FeatureFlags::DEPTH_PREPASS);
+                flags | descriptor.flags
             });
         Self {
             active,
@@ -499,6 +505,7 @@ impl StageNeeds {
                     FeatureFlags::SHADOW_CASCADES | FeatureFlags::REQUIRE_SHADOW_CASCADES,
                 ),
             depth_prepass: flags.contains(FeatureFlags::DEPTH_PREPASS),
+            late_depth,
         }
     }
 }

@@ -53,6 +53,7 @@ const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("GTAO", "pbr::gtao"),
     BuiltinShader::stock("SELECTION", "pbr::selection"),
     BuiltinShader::stock("SSR_RESOLVE", "pbr::reflectance_resolve"),
+    BuiltinShader::stock("FEATURE_SURFACES", "pbr::feature_surfaces"),
     BuiltinShader::stock("MOTION_FULLSCREEN", "pbr::motion_fullscreen"),
     BuiltinShader {
         features: &motion_features(false),
@@ -103,10 +104,41 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
             lut.clone(),
             surface.clone(),
             pbr.join("pbr/surface_clip.wesl"),
+            shaders.join("pbr/shading_normal.wesl"),
             shaders.join("pbr/normal_mesh.wesl"),
         ],
         &[],
     )?;
+    for (name, normal, velocity) in [
+        ("mrt_normal", true, false),
+        ("mrt_velocity", false, true),
+        ("mrt_both", true, true),
+        ("mrt_glass_normal", true, false),
+        ("mrt_glass_both", true, true),
+    ] {
+        let mut modules = Vec::new();
+        if velocity {
+            modules.extend(motion.clone());
+        }
+        if normal {
+            // Full PBR scene-color and stock transmission shaders import this view for fog.
+            if !name.starts_with("mrt_glass") {
+                modules.extend([lut.clone(), surface.clone()]);
+            }
+            modules.push(shaders.join("pbr/shading_normal.wesl"));
+        }
+        modules.push(shaders.join("pbr/opaque_mrt.wesl"));
+        write_replay(
+            &out,
+            name,
+            &modules,
+            &[
+                ("MOTION_SAMPLE", false),
+                ("NORMAL", normal),
+                ("VELOCITY", velocity),
+            ],
+        )?;
+    }
     let replay = [
         lut,
         surface,
@@ -148,6 +180,15 @@ fn write_replay(
         // The material base supplies imported declarations. Emit only the replay modules.
         unit.imports.clear();
         wgsl.push_str(&nara_shader_build::lowering::emit(&unit, |_, _, _| {}));
+    }
+    // Keep all extension symbols in the collision-free namespace used by the pose remapper.
+    if name.starts_with("mrt_glass") {
+        wgsl = wgsl.replace(
+            "nara_surface_shading_normal",
+            "nara_motion_surface_shading_normal",
+        );
+    } else if name.starts_with("mrt_") {
+        wgsl = wgsl.replace("nara_surface_", "nara_motion_surface_");
     }
     fs::write(out.join(format!("{name}.wgsl")), wgsl)?;
     Ok(())

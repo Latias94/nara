@@ -19,7 +19,7 @@ use super::{
     custom_bindings::SceneColorViews,
     frame::{PbrLightingBindings, PbrViewGroups},
     ibl::IblBindings,
-    pipeline::{PbrViewLayoutKey, Pipelines},
+    pipeline::{OpaqueMrt, PbrViewLayoutKey, Pipelines},
     reflections::ProbeBinding,
     scene::Background,
     schedule::{self, texture},
@@ -144,6 +144,12 @@ impl DeviceData {
         }
         let mut bindings = ColorBindings {
             groups: PbrViewGroups::default(),
+            motion: self
+                .motion
+                .prepared
+                .as_ref()
+                .filter(|_| attachments.surfaces.velocity.is_some())
+                .cloned(),
             fog: (self.empty_froxel_lut.clone(), None),
             lighting,
         };
@@ -320,6 +326,8 @@ impl DeviceData {
         let writes_depth = record.batches.transmission_writes_depth();
         let mut attachments =
             ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, writes_depth)?;
+        let glass_surfaces = attachments.surfaces;
+        attachments.surfaces = Default::default();
         attachments.depth_write = false;
         let snapshot = opaque_scene_color(graph, record.batches.uses_scene_color)?;
         let mut batches = record.batches.transparent();
@@ -458,6 +466,11 @@ impl DeviceData {
                     record,
                     ColorAttachments {
                         depth_write,
+                        surfaces: if depth_write {
+                            glass_surfaces
+                        } else {
+                            Default::default()
+                        },
                         ..intermediate
                     },
                     &mut bindings,
@@ -497,7 +510,7 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
-        attachments: ColorAttachments<'_>,
+        mut attachments: ColorAttachments<'_>,
         bindings: &mut ColorBindings,
         mut layer: ColorLayer<'_>,
         mut features: Option<(
@@ -526,7 +539,11 @@ impl DeviceData {
         let draw_pass = if wireframe {
             DrawPass::Wireframe(attachments.color.format, record.samples)
         } else {
-            DrawPass::Scene(attachments.color.format, record.samples)
+            DrawPass::Scene(
+                attachments.color.format,
+                record.samples,
+                attachments.surfaces.mrt(),
+            )
         };
         self.prepare_commands(context, record, batches, draw_pass, scene_color, false)?;
         bindings.prepare(
@@ -542,7 +559,16 @@ impl DeviceData {
                 .then(|| self.pipelines.view_layout(PbrViewLayoutKey::LIT));
             prepare_features(context, view, features, *graph, metadata, layout)?;
         }
-        let mut pass = attachments.begin(context.encoder, label);
+        // Sky, viewport clears and third-party features use a single color target.
+        let fused = attachments.surfaces.mrt() != OpaqueMrt::COLOR;
+        let separate_sky = fused
+            && matches!(&layer, ColorLayer::Opaque { viewport_clear, sky } if viewport_clear.is_some() || sky.is_some());
+        let mut pass = if separate_sky {
+            attachments.color_only()
+        } else {
+            attachments
+        }
+        .begin(context.encoder, label);
         set_viewport(&mut pass, record.view.viewport);
         let mut draws = 0;
         if let ColorLayer::Opaque {
@@ -562,6 +588,12 @@ impl DeviceData {
                 pass.draw(0..3, 0..1);
                 draws += 1;
             }
+        }
+        if separate_sky {
+            drop(pass);
+            attachments.load = wgpu::LoadOp::Load;
+            pass = attachments.begin(context.encoder, label);
+            set_viewport(&mut pass, record.view.viewport);
         }
         pass.set_bind_group(1, &record.data.geometry, &[]);
         let mut state = crate::gpu::draw::DrawState::default();
@@ -590,6 +622,13 @@ impl DeviceData {
             draws += vfx.draw_before(&mut pass, *until);
         }
         if let Some((features, view, graph, metadata)) = features {
+            if fused {
+                drop(pass);
+                attachments.load = wgpu::LoadOp::Load;
+                pass = attachments
+                    .color_only()
+                    .begin(context.encoder, "nara_3d_after_opaque");
+            }
             draw_features(&mut pass, &view, features, graph, metadata)?;
         }
         drop(pass);
@@ -759,6 +798,7 @@ enum ColorLayer<'a> {
 pub(super) struct ColorBindings {
     pub(super) groups: PbrViewGroups,
     lighting: Option<PbrLightingBindings>,
+    motion: Option<super::motion::MotionGeometry>,
     fog: (wgpu::TextureView, Option<GpuAllocationId>),
 }
 
@@ -777,7 +817,7 @@ impl ColorBindings {
                 record.view.id,
                 key,
                 (&self.fog.0, self.fog.1),
-                self.lighting.as_ref(),
+                (self.lighting.as_ref(), self.motion.as_ref()),
             )
         })
     }
@@ -785,6 +825,7 @@ impl ColorBindings {
 
 #[derive(Clone, Copy)]
 struct ColorAttachments<'a> {
+    surfaces: SurfaceAttachments<'a>,
     color: RenderTargetView<'a>,
     resolve: Option<&'a wgpu::TextureView>,
     depth: &'a wgpu::TextureView,
@@ -801,6 +842,11 @@ impl<'a> ColorAttachments<'a> {
         depth_write: bool,
     ) -> Result<Self, WgpuRenderError> {
         Ok(Self {
+            surfaces: SurfaceAttachments {
+                normal: graph.write(texture::NORMAL).ok().map(|t| t.target.view),
+                velocity: graph.write(texture::VELOCITY).ok().map(|t| t.target.view),
+                load_normal: graph.has_read(texture::NORMAL),
+            },
             color: graph.write(texture::COLOR)?.target,
             resolve: resolve
                 .then(|| graph.write(texture::RESOLVE_COLOR))
@@ -819,6 +865,11 @@ impl<'a> ColorAttachments<'a> {
         })
     }
 
+    fn color_only(mut self) -> Self {
+        self.surfaces = Default::default();
+        self
+    }
+
     fn begin<'encoder>(
         self,
         encoder: &'encoder mut wgpu::CommandEncoder,
@@ -829,20 +880,51 @@ impl<'a> ColorAttachments<'a> {
         } else {
             wgpu::StoreOp::Discard
         };
+        let color = color_attachment(
+            self.color.view,
+            self.load,
+            self.resolve.map(|view| (view, store)),
+        );
+        let mut targets = [color, None, None];
+        let surfaces = self.surfaces;
+        if let Some(view) = surfaces.normal {
+            let load = if surfaces.load_normal {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            };
+            targets[1] = color_attachment(view, load, None);
+        }
+        let count = surfaces.mrt().count();
+        if let Some(view) = surfaces.velocity {
+            targets[count - 1] = color_attachment(view, wgpu::LoadOp::Load, None);
+        }
         begin_raster_pass(
             encoder,
             label,
-            &[color_attachment(
-                self.color.view,
-                self.load,
-                self.resolve.map(|view| (view, store)),
-            )],
+            &targets[..count],
             Some(depth_attachment(
                 self.depth,
                 self.depth_write.then_some(wgpu::LoadOp::Load),
                 wgpu::StoreOp::Store,
             )),
         )
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SurfaceAttachments<'a> {
+    normal: Option<&'a wgpu::TextureView>,
+    velocity: Option<&'a wgpu::TextureView>,
+    load_normal: bool,
+}
+
+impl SurfaceAttachments<'_> {
+    fn mrt(self) -> OpaqueMrt {
+        OpaqueMrt {
+            normal: self.normal.is_some(),
+            velocity: self.velocity.is_some(),
+        }
     }
 }
 
