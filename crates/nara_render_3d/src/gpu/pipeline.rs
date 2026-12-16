@@ -112,7 +112,7 @@ struct MaterialPipelineKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PipelineKey(PassPipeline, MaterialPipelineKey);
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) struct OpaqueMrt {
     pub(super) normal: bool,
     pub(super) velocity: bool,
@@ -244,6 +244,29 @@ impl PassPipeline {
             })),
             _ => None,
         }
+    }
+
+    // Promote all single-sample output combinations together so a demand change can
+    // keep using the last validated material while its replacement compiles.
+    fn mrt_variants(self) -> impl Iterator<Item = Self> {
+        let count = match self {
+            Self::Mesh(key, _, MsaaSamples::Off, layer, ..)
+                if layer != DrawLayer::Transparent && key.alpha.blend().is_none() =>
+            {
+                4
+            }
+            _ => 1,
+        };
+        (0..count).map(move |i| {
+            let mut pass = self;
+            if let Self::Mesh(.., mrt, _) = &mut pass {
+                *mrt = OpaqueMrt {
+                    normal: i & 1 != 0,
+                    velocity: i & 2 != 0,
+                };
+            }
+            pass
+        })
     }
 
     fn mrt(self) -> OpaqueMrt {

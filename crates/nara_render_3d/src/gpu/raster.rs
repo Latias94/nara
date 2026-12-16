@@ -67,6 +67,7 @@ impl DeviceData {
             graph.has_write(texture::RESOLVE_COLOR),
             load,
             record.after_opaque,
+            record.mrt,
         )?;
         attachments.preserve_color = later_color || record.has_decals;
         let viewport_clear = match record.view.load {
@@ -285,7 +286,8 @@ impl DeviceData {
         let later_after_scene_color_opaque =
             record.before_transparent || record.transparent || record.after_transparent;
         let resolves = graph.has_write(texture::RESOLVE_COLOR);
-        let mut attachments = ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true)?;
+        let mut attachments =
+            ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true, record.mrt)?;
         attachments.preserve_color = later_after_scene_color_opaque;
         let scene_color = (Some(graph.read(texture::OPAQUE_COLOR)?), None);
         self.record_color(
@@ -324,8 +326,17 @@ impl DeviceData {
         let multisampled = record.samples == MsaaSamples::X4;
         let resolves = multisampled && !record.after_transparent;
         let writes_depth = record.batches.transmission_writes_depth();
-        let mut attachments =
-            ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, writes_depth)?;
+        let mut attachments = ColorAttachments::new(
+            graph,
+            resolves,
+            wgpu::LoadOp::Load,
+            writes_depth,
+            if writes_depth {
+                record.mrt
+            } else {
+                OpaqueMrt::COLOR
+            },
+        )?;
         let glass_surfaces = attachments.surfaces;
         attachments.surfaces = Default::default();
         attachments.depth_write = false;
@@ -684,10 +695,11 @@ pub(super) fn record_feature_stage(
         stage.resolves,
         wgpu::LoadOp::Load,
         !stage.read_only_depth,
+        OpaqueMrt::COLOR,
     )?;
-    let snapshot = |key| graph.read(key).ok();
-    let color = snapshot(texture::OPAQUE_COLOR);
-    let depth = snapshot(texture::DEPTH_SNAPSHOT);
+    let snapshot = |key| graph.has_read(key).then(|| graph.read(key)).transpose();
+    let color = snapshot(texture::OPAQUE_COLOR)?;
+    let depth = snapshot(texture::DEPTH_SNAPSHOT)?;
     let shadow = stage.csm;
     let mut view = feature_base.build(
         attachments.color.format,
@@ -733,9 +745,11 @@ fn prepare_features(
         ) {
             continue;
         }
+        let key = texture::FEATURE_SCRATCH.indexed(index);
         let scratch = graph
-            .read(texture::FEATURE_SCRATCH.indexed(index))
-            .ok()
+            .has_read(key)
+            .then(|| graph.read(key))
+            .transpose()?
             .and_then(|texture| Some((texture.target.view, texture.allocation_id?)));
         let mut board = ViewBlackboard::new(
             metadata,
@@ -840,11 +854,23 @@ impl<'a> ColorAttachments<'a> {
         resolve: bool,
         load: wgpu::LoadOp<wgpu::Color>,
         depth_write: bool,
+        mrt: OpaqueMrt,
     ) -> Result<Self, WgpuRenderError> {
+        let attachment = |enabled: bool, key| {
+            if !enabled {
+                return Ok(None);
+            }
+            if !graph.has_write(key) {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "missing planned opaque MRT attachment",
+                ));
+            }
+            Ok(Some(graph.write(key)?.target.view))
+        };
         Ok(Self {
             surfaces: SurfaceAttachments {
-                normal: graph.write(texture::NORMAL).ok().map(|t| t.target.view),
-                velocity: graph.write(texture::VELOCITY).ok().map(|t| t.target.view),
+                normal: attachment(mrt.normal, texture::NORMAL)?,
+                velocity: attachment(mrt.velocity, texture::VELOCITY)?,
                 load_normal: graph.has_read(texture::NORMAL),
             },
             color: graph.write(texture::COLOR)?.target,

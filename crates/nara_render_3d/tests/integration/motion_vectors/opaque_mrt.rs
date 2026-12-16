@@ -160,3 +160,135 @@ fn opaque_mrt_preserves_mesh_and_late_layer_pixels_with_temporal_lighting() {
     }
     harness.runner.renderer_mut().check_errors().unwrap();
 }
+
+fn check_late_detail(stage: PostProcessStage) {
+    let mut fixture = Fixture::with_probe(OffscreenRunnerConfig::default(), stage);
+    fixture.observations.borrow_mut().capture_normals = true;
+    let camera = fixture.camera(MsaaSamples::Off, PERSPECTIVE, Transform3d::IDENTITY);
+    let world = fixture.world();
+    if stage == PostProcessStage::BeforeTransparent {
+        world
+            .entity_mut(camera)
+            .insert(nara_render_3d::SsrSettings::default());
+    }
+    let quad = geometry::quad(Vec2::splat(4.0)).unwrap();
+    let mesh = MeshAsset::from_streams(
+        quad.positions().to_vec(),
+        quad.indices().clone(),
+        MeshAttributes {
+            normals: Some(vec![Vec3::new(0.6, 0.0, 0.8); 4]),
+            ..quad.attributes().clone()
+        },
+        quad.topology(),
+        Vec::new(),
+    )
+    .unwrap();
+    let entity = spawn_mesh(world, Arc::new(mesh), Vec3::NEG_Z * 4.0);
+    world
+        .non_send_mut::<RenderPassRegistry>()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .register_feature(DepthSurface {
+            detail: true,
+            ..Default::default()
+        });
+    let mut harness = fixture.start();
+    harness.frame();
+    harness.change(|world| world.get_mut::<Transform3d>(entity).unwrap().translation.x += 0.25);
+    let frame = harness.frame();
+    let passes = frame.report.pass_ids(harness.target());
+    let at = |name| {
+        passes
+            .iter()
+            .position(|p| *p == PassId(name))
+            .unwrap_or_else(|| panic!("{name} missing: {passes:?}"))
+    };
+    assert!(at("3d.feature_depth_surfaces") < at("test.motion_readback"));
+    let pixels = harness.readback();
+    let normals = pixels.normal.as_ref().unwrap();
+    for y in 36..60 {
+        for x in [63, 64, 65] {
+            let (velocity, depth) = pixels.at(x, y);
+            let normal = normals[(y * EXTENT.width + x) as usize];
+            if x == 64 {
+                assert_eq!(depth, 0.125);
+                assert_eq!(normal, [0.0, 0.0, 1.0, 1.0]);
+                assert_half(velocity.x, 0.0);
+                assert_half(velocity.y, 0.0);
+            } else {
+                assert!(depth > 0.0 && depth < 0.125);
+                assert_half(normal[0], 0.6);
+                assert_half(normal[2], 0.8);
+                assert!(velocity.x > 0.03);
+            }
+        }
+    }
+    pixels.capture("mrt-feature-strip", MsaaSamples::Off);
+    harness.runner.renderer_mut().check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn mrt_prepass_feature_adds_one_pixel_detail_over_moving_mesh() {
+    check_late_detail(PostProcessStage::AfterToneMapping);
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn mrt_before_transparent_reads_merged_feature_detail() {
+    check_late_detail(PostProcessStage::BeforeTransparent);
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn mrt_motion_hook_observes_absent_optional_input() {
+    use nara_render_3d::{
+        FeatureDescriptor, FeatureHook, FeatureTextureRead, RenderFeature3dStage, ViewBlackboard,
+    };
+    use nara_render_core::gpu::GraphResourceKey;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const KEY: GraphResourceKey = GraphResourceKey::new("test", "optional_motion");
+    struct Reader(Arc<AtomicUsize>);
+    impl RenderFeature3d for Reader {
+        fn descriptor(&self) -> FeatureDescriptor {
+            FeatureDescriptor {
+                shared_reads: &[FeatureTextureRead {
+                    key: KEY,
+                    hook: FeatureHook::Motion,
+                    optional: true,
+                }],
+                ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+            }
+        }
+        fn prepare_pass_inputs(
+            &mut self,
+            hook: FeatureHook,
+            _: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            assert_eq!(hook, FeatureHook::Motion);
+            assert!(board.optional_read(KEY)?.is_none());
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    let mut fixture = Fixture::new();
+    fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
+    spawn_mesh(
+        fixture.world(),
+        geometry::quad(Vec2::ONE).unwrap(),
+        Vec3::NEG_Z * 4.0,
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    fixture
+        .world()
+        .non_send_mut::<RenderPassRegistry>()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .register_feature(Reader(calls.clone()));
+    let mut harness = fixture.start();
+    for expected in 1..=2 {
+        harness.frame();
+        assert_eq!(calls.load(Ordering::Relaxed), expected);
+    }
+}

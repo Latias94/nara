@@ -5,7 +5,6 @@ use nara_render_core::gpu::{
 };
 
 use super::schedule::texture;
-use crate::MsaaSamples;
 
 use super::{DeviceData, DrawPass, ViewRecord, pipeline::RasterPipeline, set_viewport};
 
@@ -57,14 +56,6 @@ impl SurfaceReplay {
             Self::Normals => &[texture::NORMAL],
         }
     }
-
-    fn load(self, preserve: bool) -> wgpu::LoadOp<wgpu::Color> {
-        if self == Self::Normals && preserve {
-            wgpu::LoadOp::Load
-        } else {
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-        }
-    }
 }
 
 impl DeviceData {
@@ -107,11 +98,8 @@ impl DeviceData {
             record,
             self.commands.iter().map(|command| command.view),
         )?;
-        let attachments = attachments(
-            graph,
-            output,
-            output.load(record.samples == MsaaSamples::Off),
-        )?;
+        let attachments =
+            attachments(graph, output, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))?;
         let mut raster = begin_raster_pass(
             context.encoder,
             LABEL,
@@ -210,7 +198,12 @@ impl DeviceData {
         } else {
             create()
         };
-        let attachments = attachments(graph, output, output.load(true))?;
+        // The normal resolve discards uncovered samples, preserving reconstructed normals.
+        let load = match output {
+            SurfaceReplay::Normals => wgpu::LoadOp::Load,
+            SurfaceReplay::Reflectance => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        };
+        let attachments = attachments(graph, output, load)?;
         let mut pass = begin_raster_pass(context.encoder, LABEL, &attachments[..count], None);
         set_viewport(&mut pass, view.viewport);
         pass.set_pipeline(pipeline);

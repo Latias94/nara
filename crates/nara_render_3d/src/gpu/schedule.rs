@@ -112,7 +112,7 @@ pub(super) fn plan(
             feature.publish_view_metadata(view, &mut metadata);
         }
     }
-    let shared_plan =
+    let mut shared_plan =
         SharedPlan::with_submission_textures(feature_stages, view, has_csm, metadata, |key| {
             graph.has_submission_texture(key)
         })?;
@@ -433,6 +433,7 @@ pub(super) fn plan(
         normal: fuse && publish_normal,
         velocity: fuse && motion,
     };
+    shared_plan.mrt = mrt;
     let (mut opaque_inputs, mut opaque_writes) = shared_plan.bindings(OPAQUE, &shared);
     let mut surfaces = attachments::SurfaceLayers::default();
     if mrt.normal {
@@ -473,7 +474,7 @@ pub(super) fn plan(
         opaque_inputs.push(seed);
         surfaces.handles.push(graph.next_version(seed));
     }
-    if opaque.late_depth {
+    if after_opaque {
         surfaces.before_feature(graph, depth, None);
     }
     opaque_writes.extend_from_slice(&surfaces.handles);
@@ -666,6 +667,7 @@ pub(super) fn plan(
         } else {
             (mesh_color, raster_depth)
         };
+        surfaces.finish_features(graph, raster_depth);
         let color = graph
             .process_opaque_color(opaque_color, &[(Render3dShared::SSR_DEPTH_LABEL, depth)])?;
         if multisampled && after_ssr {
@@ -743,9 +745,7 @@ pub(super) fn plan(
                     inputs.push(snapshot);
                     prior_depth = Some(snapshot);
                 }
-                if needs.late_depth {
-                    surfaces.before_feature(graph, depth, prior_depth);
-                }
+                surfaces.before_feature(graph, depth, prior_depth);
             }
             let color = graph.next_version(color);
             let resolved = (multisampled && final_color).then(|| graph.next_version(prior_scene));
@@ -886,13 +886,11 @@ pub(super) fn plan(
             );
         }
     }
-    if mrt.velocity {
+    if mrt.velocity && shared_plan.motion_inputs {
         // Motion hooks may consume outputs produced after opaque rasterization.
         let (reads, _) = shared_plan.bindings(MOTION, &shared);
-        if !reads.is_empty() {
-            graph.add_pass(PassId("3d.motion_inputs"), MOTION_INPUTS, &reads, &[]);
-        }
-    } else if motion {
+        graph.add_pass(PassId("3d.motion_inputs"), MOTION_INPUTS, &reads, &[]);
+    } else if motion && !mrt.velocity {
         // Features and scene-color opaque draws can advance the raster depth after the prepass.
         plan_motion(
             graph,

@@ -187,8 +187,29 @@ impl Gpu3dPass {
         }
         self.driven.prepare_device(context);
         let indirect = self.driven.supports_indirect();
+        let warm_opaque = target.sample_counts.contains(&MsaaSamples::Off)
+            && !target.color_formats.is_empty()
+            && manifest.entries().iter().any(|entry| {
+                entry.passes.contains(nara_pbr_shader::PsoPassMask::MESH)
+                    && entry.alpha.blend().is_none()
+            });
+        if warm_opaque {
+            self.driven.prewarm_culling(context.device());
+        }
         let gpu = self.device_data(context);
         gpu.pipelines.poll_groups(frame);
+        if warm_opaque {
+            if manifest
+                .entries()
+                .iter()
+                .any(|entry| entry.tier == nara_pbr_shader::MaterialLayoutTier::FullPbr)
+            {
+                gpu.images.prewarm_scalar_packer(context.device());
+            }
+            gpu.motion.prewarm_surface(context.device());
+            gpu.gtao
+                .get_or_insert_with(|| GtaoPipelines::new(context.device()));
+        }
         Ok(gpu
             .pipelines
             .prewarm(manifest, target, resolve_shader, frame, indirect))
@@ -530,6 +551,7 @@ struct ViewRecord<'a> {
     after_opaque: bool,
     has_decals: bool,
     cloud_shadow: bool,
+    mrt: pipeline::OpaqueMrt,
     surface_replay: bool,
     seed_prior: bool,
     frame: u64,

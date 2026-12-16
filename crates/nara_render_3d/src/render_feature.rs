@@ -176,6 +176,7 @@ pub struct FeatureLocation {
 pub enum FeatureTextureErrorKind {
     MissingProducer,
     DuplicateProducer,
+    ReservedAttachment,
     PrematureRead,
     Cycle,
     InvalidWriteHook,
@@ -223,6 +224,7 @@ bitflags::bitflags! {
         const DIRECTIONAL_COOKIES = 1 << 3;
         const SHADOW_CASCADES = 1 << 4;
         const REQUIRE_SHADOW_CASCADES = 1 << 5;
+        /// Participate in the depth prepass. Color draws may still add nearer surfaces.
         const DEPTH_PREPASS = 1 << 6;
         const CAST_SHADOWS = 1 << 7;
         const EARLY_COMPUTE = 1 << 8;

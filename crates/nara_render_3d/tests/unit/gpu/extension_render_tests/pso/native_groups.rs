@@ -121,7 +121,10 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
         sample_counts: vec![MsaaSamples::Off],
     };
     let report = pipelines.prewarm(&manifest, &target, |_| Some(&shader), 0, false);
-    assert_eq!((report.compiled, report.skipped, report.failed), (8, 8, 0));
+    assert_eq!(
+        (report.compiled, report.skipped, report.failed),
+        (32, 32, 0)
+    );
 
     pipelines.clear_material_groups();
     let first_passes = HashSet::from([first]);
@@ -158,7 +161,7 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
                     report.skipped,
                     report.failed
                 ),
-                (0, 16, 0, 0)
+                (0, 64, 0, 0)
             );
             break;
         }
@@ -240,4 +243,34 @@ fn failed_native_prewarm_yields_one_frame_and_expires_after_reporting() {
     }
     pipelines.poll_groups(8);
     assert!(!pipelines.groups.contains_key(&group_key));
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mrt_native_replacement_promotes_every_demand_together() {
+    let gpu = request_gpu();
+    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let shader = compiled_shader();
+    let color = mesh_variant(wgpu::TextureFormat::Rgba16Float, false);
+    let passes = HashSet::from([color]);
+    let (tx, rx) = channel();
+    pipelines.redraw_waker = Some(Waker::from(Arc::new(CompileFinished(tx))));
+    let replacement = GroupShader::NativeReplacement(&shader);
+    assert!(
+        pipelines
+            .material_group(replacement, &passes, None, 0)
+            .is_pending()
+    );
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    pipelines.poll_groups(1);
+    let Poll::Ready(Ok(active)) = pipelines.material_group(replacement, &passes, None, 1) else {
+        panic!("replacement did not validate");
+    };
+    assert_eq!(active.passes.len(), 4);
+    for pass in color.mrt_variants() {
+        let changed = HashSet::from([pass]);
+        let result =
+            pipelines.material_group(GroupShader::Custom(&shader), &changed, Some(&active), 2);
+        assert!(matches!(result, Poll::Ready(Ok(group)) if Arc::ptr_eq(&group, &active)));
+    }
 }

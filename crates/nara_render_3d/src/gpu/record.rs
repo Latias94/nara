@@ -201,6 +201,7 @@ impl Gpu3dPass {
             .get(&view.id)
             .ok_or(WgpuRenderError::InvalidTarget("missing 3D view plan"))?;
         let [opaque, before, composite, after] = shared_plan.stages;
+        let mrt = shared_plan.mrt;
         let has_decals = batches.has_decal_receivers(opaque.active)
             && self
                 .effects
@@ -738,6 +739,7 @@ impl Gpu3dPass {
             after_opaque: opaque.active,
             has_decals,
             cloud_shadow,
+            mrt,
             surface_replay: ((samples == MsaaSamples::X4
                 && self.normal_views.contains(&view.id)
                 && batches.shading != crate::CameraShading3d::Wireframe)

@@ -459,6 +459,7 @@ impl Pipelines {
                 .copied()
                 .filter(|pass| pass.uses_hooks(shader))
                 .map(|pass| pass.for_tier(shader.options().tier))
+                .flat_map(PassPipeline::mrt_variants)
                 .collect(),
             active,
             (frame, false),

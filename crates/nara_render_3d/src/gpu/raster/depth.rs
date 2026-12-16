@@ -165,8 +165,13 @@ impl DeviceData {
         } else {
             wgpu::LoadOp::Load
         };
-        let attachments =
-            ColorAttachments::new(graph, record.samples == MsaaSamples::X4, load, false)?;
+        let attachments = ColorAttachments::new(
+            graph,
+            record.samples == MsaaSamples::X4,
+            load,
+            false,
+            super::OpaqueMrt::COLOR,
+        )?;
         let scene_color = graph.read(super::texture::OPAQUE_COLOR).ok();
         self.prepare_commands(
             context,

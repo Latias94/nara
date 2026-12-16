@@ -2,6 +2,42 @@ use nara_render_core::gpu::ViewStepId;
 
 pub(in crate::gpu) mod texture {
     use nara_render_core::gpu::GraphResourceKey;
+    // Scratch indices and scope aliases also belong to the renderer.
+    pub(in crate::gpu::schedule) fn reserved(resource: GraphResourceKey) -> bool {
+        resource.domain == "nara.3d"
+            && (matches!(
+                key(resource.name),
+                DEPTH
+                    | DEPTH_SNAPSHOT
+                    | NORMAL
+                    | VELOCITY
+                    | VELOCITY_SAMPLES
+                    | PREVIOUS_VELOCITY
+                    | CSM
+                    | ATLAS
+                    | GTAO_RAW
+                    | GTAO
+                    | ENVIRONMENT_BAKE
+                    | PROBE_RADIANCE
+                    | COLOR
+                    | RESOLVE_COLOR
+                    | COPY_SOURCE
+                    | COPY_DESTINATION
+                    | OPAQUE_COLOR
+                    | DECAL_EXCLUSIONS
+                    | SSR_SURFACE
+                    | SSR_F0
+                    | SSR_ENVIRONMENT
+                    | OUTLINE
+                    | TRANSMISSION_RESOLVE
+                    | SCENE_COLOR_MIPS
+                    | FEATURE_SCRATCH
+            ) || matches!(
+                resource.name,
+                "previous_depth" | "previous_normals" | crate::Render3dShared::REACTIVE_MASK_LABEL
+            ))
+    }
+
     const fn key(name: &'static str) -> GraphResourceKey {
         GraphResourceKey::new("nara.3d", name)
     }

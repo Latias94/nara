@@ -219,6 +219,10 @@ impl Fixture {
     }
 
     fn with_config(config: OffscreenRunnerConfig) -> Self {
+        Self::with_probe(config, PostProcessStage::AfterToneMapping)
+    }
+
+    fn with_probe(config: OffscreenRunnerConfig, stage: PostProcessStage) -> Self {
         let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
         let adapter = gpu.adapter().get_info();
         assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
@@ -254,7 +258,7 @@ impl Fixture {
             .non_send_mut::<RenderPassRegistry>()
             .register_post_process(
                 PassId("test.motion_readback"),
-                PostProcessStage::AfterToneMapping,
+                stage,
                 Probe {
                     buffer: buffer.clone(),
                     row,
@@ -752,20 +756,21 @@ fn multi_mesh_tracks_separate_poses_and_resets_on_count_change_or_teleport() {
 }
 
 #[derive(Default)]
-struct DepthSurface(Option<wgpu::RenderPipeline>);
+struct DepthSurface {
+    color: Option<wgpu::RenderPipeline>,
+    prepass: Option<wgpu::RenderPipeline>,
+    detail: bool,
+}
 
-impl RenderFeature3d for DepthSurface {
-    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
-        nara_render_3d::FeatureDescriptor::new(nara_render_3d::RenderFeature3dStage::AfterOpaque)
-    }
-
-    fn prepare(
-        &mut self,
+impl DepthSurface {
+    fn prepare_pipeline(
+        slot: &mut Option<wgpu::RenderPipeline>,
+        depth_only: bool,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        self.0.get_or_insert_with(|| {
+        slot.get_or_insert_with(|| {
             let device = gpu.device();
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("motion test depth surface"),
@@ -803,7 +808,7 @@ impl RenderFeature3d for DepthSurface {
                     count: view.sample_count,
                     ..Default::default()
                 },
-                fragment: Some(wgpu::FragmentState {
+                fragment: (!depth_only).then_some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
@@ -815,13 +820,58 @@ impl RenderFeature3d for DepthSurface {
         });
         Ok(())
     }
+}
+
+impl RenderFeature3d for DepthSurface {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        let mut descriptor = nara_render_3d::FeatureDescriptor::new(
+            nara_render_3d::RenderFeature3dStage::AfterOpaque,
+        );
+        if self.detail {
+            descriptor.flags |= nara_render_3d::FeatureFlags::DEPTH_PREPASS;
+        }
+        descriptor
+    }
+
+    fn prepare_depth_prepass(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Self::prepare_pipeline(&mut self.prepass, true, gpu, board)
+    }
+
+    fn depth_prepass(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        _: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        // The coarse patch leaves the middle of the moving mesh visible.
+        pass.set_pipeline(self.prepass.as_ref().unwrap());
+        pass.set_scissor_rect(40, 32, 8, 32);
+        pass.draw(0..6, 0..1);
+        Ok(())
+    }
+
+    fn prepare(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Self::prepare_pipeline(&mut self.color, false, gpu, board)
+    }
 
     fn draw(
         &mut self,
         pass: &mut wgpu::RenderPass<'_>,
         _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        pass.set_pipeline(self.0.as_ref().unwrap());
+        pass.set_pipeline(self.color.as_ref().unwrap());
+        if self.detail {
+            pass.set_scissor_rect(40, 32, 8, 32);
+            pass.draw(0..6, 0..1);
+            pass.set_scissor_rect(64, 32, 1, 32);
+        }
         pass.draw(0..6, 0..1);
         Ok(())
     }

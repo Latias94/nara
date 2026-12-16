@@ -59,6 +59,8 @@ pub(in crate::gpu) struct SharedPlan {
     outputs: Vec<(GraphResourceKey, PooledTextureDescriptor)>,
     submission_textures: Vec<GraphResourceKey>,
     reads: Vec<(ViewStepId, GraphResourceKey)>,
+    pub(in crate::gpu) mrt: crate::gpu::pipeline::OpaqueMrt,
+    pub(super) motion_inputs: bool,
     pub(in crate::gpu) metadata: crate::ViewMetadata,
     pub(in crate::gpu) order: Vec<(usize, usize)>,
     pub(in crate::gpu) stages: [StageNeeds; 4],
@@ -108,6 +110,12 @@ impl SharedPlan {
                 let mut runs_compute = declared.flags.contains(FeatureFlags::EARLY_COMPUTE);
                 for output in declared.shared_writes {
                     let producer = location(output.hook);
+                    if texture::reserved(output.key) {
+                        return Err(plan
+                            .metadata
+                            .texture_error(output.key, producer, ErrorKind::ReservedAttachment)
+                            .into());
+                    }
                     // Cascade preparation may never run when all layers are reused or inactive.
                     if !matches!(
                         output.hook,
@@ -139,6 +147,7 @@ impl SharedPlan {
                     .iter()
                     .filter(|input| hook_enabled(input.hook, declared.flags, has_csm))
                 {
+                    plan.motion_inputs |= input.hook == FeatureHook::Motion;
                     inputs.push((
                         *input,
                         location(input.hook),
@@ -473,7 +482,6 @@ pub(in crate::gpu) struct StageNeeds {
     pub scene_lighting: bool,
     pub cascades: bool,
     pub depth_prepass: bool,
-    pub late_depth: bool,
 }
 
 impl StageNeeds {
@@ -483,17 +491,12 @@ impl StageNeeds {
         has_csm: bool,
     ) -> Self {
         let mut active = false;
-        let mut late_depth = false;
         let flags = features
             .iter()
             .filter(|feature| raster_feature_active(feature.as_ref(), view, has_csm))
             .fold(FeatureFlags::empty(), |flags, feature| {
                 active = true;
-                let descriptor = feature.descriptor();
-                // Analytical outputs are individually optional. Reconstruct uncovered channels
-                // before those hooks run, even when the feature supplies a reactive mask.
-                late_depth |= !descriptor.flags.contains(FeatureFlags::DEPTH_PREPASS);
-                flags | descriptor.flags
+                flags | feature.descriptor().flags
             });
         Self {
             active,
@@ -505,7 +508,6 @@ impl StageNeeds {
                     FeatureFlags::SHADOW_CASCADES | FeatureFlags::REQUIRE_SHADOW_CASCADES,
                 ),
             depth_prepass: flags.contains(FeatureFlags::DEPTH_PREPASS),
-            late_depth,
         }
     }
 }

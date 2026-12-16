@@ -729,15 +729,12 @@ impl MotionPipelines {
             .retain(|_, poses| frame.saturating_sub(poses.used) <= 3);
     }
 
-    fn fullscreen(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        mode: Fullscreen,
-        entries: &[wgpu::BindGroupEntry<'_>],
-        residency: Residency,
-    ) -> (wgpu::RenderPipeline, wgpu::BindGroup) {
-        let device = context.device;
-        let (pipeline, layout) = self.fullscreen[mode as usize].get_or_insert_with(|| {
+    pub(super) fn prewarm_surface(&mut self, device: &wgpu::Device) {
+        self.prepare_fullscreen(device, Fullscreen::Surface);
+    }
+
+    fn prepare_fullscreen(&mut self, device: &wgpu::Device, mode: Fullscreen) {
+        self.fullscreen[mode as usize].get_or_insert_with(|| {
             let shader = self.shader.get_or_insert_with(|| {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("nara_3d_motion_fullscreen"),
@@ -750,6 +747,19 @@ impl MotionPipelines {
             let layout = pipeline.get_bind_group_layout(0);
             (pipeline, layout)
         });
+    }
+
+    fn fullscreen(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        mode: Fullscreen,
+        entries: &[wgpu::BindGroupEntry<'_>],
+        residency: Residency,
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroup) {
+        self.prepare_fullscreen(context.device, mode);
+        let (pipeline, layout) = self.fullscreen[mode as usize]
+            .as_ref()
+            .expect("prepared fullscreen pipeline");
         let group = self.groups.group(
             context,
             layout,

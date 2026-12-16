@@ -184,12 +184,10 @@ fn expand(
             let layer = DrawLayer::new(mesh.alpha, entry.uses_scene_color, false);
             let mut add = |pass, key: MeshPipeline, occluded| {
                 for has_aux in [false, true] {
-                    variants.insert(PassPipeline::new(
-                        pass,
-                        MeshPipeline { has_aux, ..key },
-                        occluded,
-                        layer,
-                    ));
+                    variants.extend(
+                        PassPipeline::new(pass, MeshPipeline { has_aux, ..key }, occluded, layer)
+                            .mrt_variants(),
+                    );
                 }
             };
             if entry.passes.contains(PsoPassMask::SHADOW) {
