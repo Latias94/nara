@@ -118,7 +118,7 @@ impl EditorApp {
                 // Release the previous endpoint before reopening the same project.
                 drop(self.workspace.take());
                 ws.bind_control();
-                self.inspector_panel = InspectorPanel::default();
+                self.inspector_panel.reset_project();
                 self.proposal_review = None;
                 self.viewport
                     .detect_scene_mode(ws.session().preview_scene());

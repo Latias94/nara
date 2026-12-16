@@ -173,10 +173,8 @@ impl Workspace {
             Ok(Some(catalog)) => catalog,
             Ok(None) => ComponentSchemaCatalog::default(),
             Err(error) => {
-                console.line(
-                    DiagnosticSeverity::Warning,
-                    format!("Cached Schema skipped: {error}"),
-                );
+                eprintln!("Cached Schema skipped: {error}");
+                console.line(DiagnosticSeverity::Warning, "Cached Schema skipped");
                 ComponentSchemaCatalog::default()
             }
         };
@@ -299,6 +297,18 @@ impl Workspace {
             return true;
         }
         false
+    }
+
+    pub(crate) fn is_night_relay(&self) -> bool {
+        let rules = ComponentTypeId::new("night-relay.RunRules");
+        self.session().registry().schema(&rules).is_some()
+            || self
+                .session()
+                .document()
+                .scene()
+                .entities
+                .iter()
+                .any(|e| e.components.contains_key(&rules))
     }
 
     pub fn project_name(&self) -> String {
@@ -1166,6 +1176,22 @@ impl Drop for Workspace {
         self.shutdown();
     }
 }
+#[cfg(test)]
+pub(crate) fn copy_vault_project() -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference-game-3d");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::copy(root.join("nara.toml"), project.path().join("nara.toml")).unwrap();
+    let assets = project.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    for file in std::fs::read_dir(root.join("assets")).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), assets.join(file.file_name())).unwrap();
+        }
+    }
+    project
+}
+
 #[cfg(test)]
 pub(crate) fn fixture() -> (tempfile::TempDir, Workspace) {
     let copy = crate::verify::copy_relay_project(

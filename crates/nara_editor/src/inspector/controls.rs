@@ -1,5 +1,29 @@
 use super::*;
 use fret_core::EditMode;
+use fret_data::PathId;
+
+pub(crate) fn row_binding(store: &DataStore, path: PathId) -> Option<(usize, &str)> {
+    let (list, index, port) = store.row_field_binding(path)?;
+    (store.resolve_path(list) == Some("nara.inspector.rows")).then_some((index, port))
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum ControlResult {
+    Accepted { canonical: Vec<UiValue> },
+    Rejected(String),
+    Conflict,
+}
+
+fn row(store: &DataStore, index: usize) -> Option<&UiValue> {
+    store
+        .get(store.find_path("nara.inspector.rows")?)?
+        .as_list()?
+        .get(index)
+}
+
+fn row_id(store: &DataStore, index: usize) -> Option<&str> {
+    row(store, index)?.as_object()?.get("id")?.as_str()
+}
 
 const AXES: [&str; 4] = ["x", "y", "z", "w"];
 
@@ -130,10 +154,12 @@ impl BoundField {
                 let EditMode::Absolute(choice) = mode else {
                     return Err("Select a variant".into());
                 };
-                parse_field_text(
-                    &self.target.shape,
-                    choice.as_str().ok_or("Select a variant")?,
-                )
+                let choice = choice.as_str().ok_or("Select a variant")?;
+                let choices = self.target.field.choices();
+                if !choices.is_empty() && !choices.iter().any(|option| option == choice) {
+                    return Err("Select a listed variant".into());
+                }
+                parse_field_text(&self.target.shape, choice)
             }
             (FieldWidgetKind::Color, channel) => {
                 let seed = ColorSeed::admit(std::iter::once(current), Some(current))
@@ -149,12 +175,14 @@ impl BoundField {
     fn commands(
         &self,
         session: &EditorSession,
-        port: &str,
-        mode: &EditMode,
+        edits: &[(&str, &EditMode)],
     ) -> Result<Vec<EditorCommand>, String> {
         let mut commands = Vec::new();
         for (&entity, expected) in self.target.selection.targets.iter().zip(&self.expected) {
-            let value = self.edited_value(expected.as_ref().ok_or(target::CHANGED)?, port, mode)?;
+            let mut value = expected.clone().ok_or(target::CHANGED)?;
+            for &(port, mode) in edits {
+                value = self.edited_value(&value, port, mode)?;
+            }
             let mut target = self.target.clone();
             target.selection = Rc::new(Selection::for_entities(session, &[entity]));
             if let Some(command) = target.command(session, std::slice::from_ref(expected), value)? {
@@ -166,50 +194,68 @@ impl BoundField {
 }
 
 impl InspectorPanel {
-    pub fn commit_control(
-        &self,
+    pub(super) fn field_at(&self, store: &DataStore, index: usize) -> Option<&BoundField> {
+        self.fields.get(row_id(store, index)?)
+    }
+
+    pub(crate) fn commit_control(
+        &mut self,
         store: &mut DataStore,
         workspace: &mut Workspace,
-        path: &str,
-        mode: &EditMode,
-    ) -> bool {
-        let Some((index, port)) = path
-            .strip_prefix("nara.inspector.rows[")
-            .and_then(|p| p.split_once("]."))
-        else {
-            return false;
-        };
-        if port == "value_text" {
-            return false;
+        index: usize,
+        edits: &[(&str, &EditMode)],
+    ) -> ControlResult {
+        let result = self.apply_control(store, workspace, index, edits);
+        match &result {
+            ControlResult::Accepted { .. } => set_str(store, "nara.inspector.notice", ""),
+            ControlResult::Rejected(message) => set_str(store, "nara.inspector.notice", message),
+            ControlResult::Conflict => {
+                self.sync(store, workspace, self.last_floating, true);
+                set_str(store, "nara.inspector.notice", target::CHANGED);
+            }
         }
-        let bound = store
-            .find_path("nara.inspector.rows")
-            .and_then(|p| store.get(p))
-            .and_then(UiValue::as_list)
-            .and_then(|rows| rows.get(index.parse::<usize>().ok()?))
-            .and_then(UiValue::as_object)
-            .and_then(|row| row.get("id"))
-            .and_then(UiValue::as_str)
-            .and_then(|id| self.fields.get(id));
-        let Some(bound) = bound else { return false };
+        result
+    }
+
+    fn apply_control(
+        &mut self,
+        store: &mut DataStore,
+        workspace: &mut Workspace,
+        index: usize,
+        edits: &[(&str, &EditMode)],
+    ) -> ControlResult {
+        let Some(bound) = self.field_at(store, index) else {
+            return ControlResult::Conflict;
+        };
         let session = workspace.session();
         if self.last_revision != Some(session.stamp())
             || (!self.pinned && bound.target.selection.targets != session.selection().entities())
         {
-            set_str(store, "nara.inspector.notice", target::CHANGED);
-            return true;
+            return ControlResult::Conflict;
         }
-        match bound.commands(session, port, mode) {
-            Ok(commands) => {
-                if !commands.is_empty() && !workspace.apply(EditorCommand::Batch(commands)) {
-                    set_str(store, "nara.inspector.notice", "Could not apply this value");
-                } else {
-                    set_str(store, "nara.inspector.notice", "");
-                }
+        let commands = match bound.commands(session, edits) {
+            Ok(commands) => commands,
+            Err(error) if error == target::CHANGED || error == target::SELECTION_CHANGED => {
+                return ControlResult::Conflict;
             }
-            Err(error) => set_str(store, "nara.inspector.notice", error),
+            Err(error) => return ControlResult::Rejected(error),
+        };
+        if !commands.is_empty() && !workspace.apply(EditorCommand::Batch(commands)) {
+            return ControlResult::Rejected("Could not apply this value".into());
         }
-        true
+        self.pending_drafts.remove(&bound.draft_key());
+        self.sync(store, workspace, self.last_floating, true);
+        let canonical = edits
+            .iter()
+            .map(|(port, _)| {
+                row(store, index)
+                    .and_then(UiValue::as_object)
+                    .and_then(|fields| fields.get(*port))
+                    .cloned()
+                    .unwrap_or(UiValue::Null)
+            })
+            .collect();
+        ControlResult::Accepted { canonical }
     }
 }
 
@@ -244,7 +290,6 @@ mod tests {
         assert_eq!(row["kind"].as_str(), Some("vec2"));
         assert_eq!(row["x"], UiValue::Null);
         assert_eq!(row["mixed"], UiValue::Bool(true));
-        let path = format!("nara.inspector.rows[{index}].x");
         let positions = |ws: &Workspace| {
             [a, b].map(|id| {
                 ws.session()
@@ -260,20 +305,59 @@ mod tests {
             })
         };
         let original = positions(&ws);
-        assert!(panel.commit_control(&mut store, &mut ws, &path, &EditMode::RelativeDelta(2.)));
+        for invalid in [
+            UiValue::Null,
+            UiValue::Str("".into()),
+            UiValue::F64(f64::NAN),
+        ] {
+            assert!(matches!(
+                panel.commit_control(
+                    &mut store,
+                    &mut ws,
+                    index,
+                    &[("x", &EditMode::Absolute(invalid))]
+                ),
+                ControlResult::Rejected(_)
+            ));
+        }
+        assert_eq!(
+            panel.commit_control(
+                &mut store,
+                &mut ws,
+                index,
+                &[("x", &EditMode::RelativeDelta(2.))]
+            ),
+            ControlResult::Accepted {
+                canonical: vec![UiValue::Null]
+            }
+        );
         let moved = original.map(|p| p + Vec2::new(2., 0.));
         assert_eq!(positions(&ws), moved);
         assert!(ws.undo());
         assert_eq!(positions(&ws), original);
+        assert_eq!(
+            panel.commit_control(
+                &mut store,
+                &mut ws,
+                index,
+                &[("x", &EditMode::RelativeDelta(2.))]
+            ),
+            ControlResult::Conflict
+        );
         assert!(ws.redo());
         assert_eq!(positions(&ws), moved);
         panel.sync(&mut store, &ws, false, true);
-        assert!(panel.commit_control(
-            &mut store,
-            &mut ws,
-            &path,
-            &EditMode::Absolute(UiValue::F64(7.))
-        ));
+        assert_eq!(
+            panel.commit_control(
+                &mut store,
+                &mut ws,
+                index,
+                &[("x", &EditMode::Absolute(UiValue::F64(7.)))]
+            ),
+            ControlResult::Accepted {
+                canonical: vec![UiValue::F64(7.)]
+            }
+        );
         assert_eq!(positions(&ws), original.map(|p| Vec2::new(7., p.y)));
         assert_eq!(panel.draft_count(), 0);
     }

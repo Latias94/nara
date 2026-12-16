@@ -4,31 +4,42 @@ use nara_reflect::ComponentValue;
 const CHANNELS: [&str; 4] = ["r", "g", "b", "a"];
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ColorSeed(Option<[f64; 4]>);
+pub(crate) struct ColorSeed {
+    original: Option<[f64; 4]>,
+    common: [Option<f64>; 7],
+}
 
 impl ColorSeed {
     pub fn admit<'a>(
         mut values: impl Iterator<Item = &'a ComponentValue>,
         shared: Option<&ComponentValue>,
     ) -> Option<Self> {
-        let first = values.next()?;
-        unit_channels(first)?;
-        values
-            .all(|value| unit_channels(value).is_some())
-            .then(|| Self(shared.and_then(unit_channels)))
+        let mut common = Self::channels(unit_channels(values.next()?)?).map(Some);
+        for value in values {
+            for (current, channel) in common.iter_mut().zip(Self::channels(unit_channels(value)?)) {
+                if *current != Some(channel) {
+                    *current = None;
+                }
+            }
+        }
+        Some(Self {
+            original: shared.and_then(unit_channels),
+            common,
+        })
     }
 
     pub fn display_color(self) -> Color {
-        let [r, g, b, a] = self.0.map_or([0.5, 0.5, 0.5, 1.0], |[r, g, b, a]| {
+        let [r, g, b, a] = self.original.map_or([0.; 4], |[r, g, b, a]| {
             [r as f32, g as f32, b as f32, a as f32]
         });
         Color::from_linear(r, g, b, a)
     }
 
     pub fn format_hex_srgb(self) -> String {
-        let [r, g, b, a] = self.0.map_or([0.5, 0.5, 0.5, 1.0], |[r, g, b, a]| {
-            [encode_srgb(r), encode_srgb(g), encode_srgb(b), a as f32]
-        });
+        let Some([r, g, b, a]) = self.original else {
+            return String::new();
+        };
+        let [r, g, b, a] = [encode_srgb(r), encode_srgb(g), encode_srgb(b), a as f32];
         format!(
             "#{:02X}{:02X}{:02X}{:02X}",
             (r.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -73,14 +84,14 @@ impl ColorSeed {
             return Err("Color channels must be finite values in the 0–1 range.".into());
         }
         let original_display = self
-            .0
+            .original
             .map(|[r, g, b, a]| [encode_srgb(r), encode_srgb(g), encode_srgb(b), a as f32]);
         CHANNELS
             .into_iter()
             .zip(channels)
             .enumerate()
             .map(|(index, (name, channel))| {
-                let linear = match (self.0, original_display) {
+                let linear = match (self.original, original_display) {
                     (Some(original), Some(display)) if channel == display[index] => original[index],
                     _ if name == "a" => f64::from(channel),
                     _ => decode_srgb(f64::from(channel)),
@@ -99,7 +110,7 @@ fn parse_hex_srgb(hex: &str) -> Result<[f32; 4], String> {
             .map(|v| f32::from(v) / 255.0)
             .map_err(|_| "Invalid hex color byte".to_owned())
     };
-    if !hex.is_ascii() {
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("Use hexadecimal digits".into());
     }
     match hex.len() {
@@ -146,8 +157,7 @@ fn decode_srgb(value: f64) -> f64 {
 }
 
 impl ColorSeed {
-    fn channels(self) -> [f64; 7] {
-        let [r, g, b, a] = self.0.unwrap_or([0.5, 0.5, 0.5, 1.]);
+    fn channels([r, g, b, a]: [f64; 4]) -> [f64; 7] {
         let [r, g, b] = [r, g, b].map(|v| f64::from(encode_srgb(v)));
         let v = r.max(g).max(b);
         let delta = v - r.min(g).min(b);
@@ -172,8 +182,12 @@ impl ColorSeed {
     }
 
     pub(super) fn ports(self) -> [(&'static str, fret_core::UiValue); 7] {
-        let channels = self.channels();
-        std::array::from_fn(|i| (PORTS[i], fret_core::UiValue::F64(channels[i])))
+        std::array::from_fn(|i| {
+            (
+                PORTS[i],
+                self.common[i].map_or(fret_core::UiValue::Null, fret_core::UiValue::F64),
+            )
+        })
     }
 
     pub(super) fn change(
@@ -181,7 +195,7 @@ impl ColorSeed {
         channel: &str,
         next: impl FnOnce(f64) -> Result<f64, String>,
     ) -> Result<ComponentValue, String> {
-        let mut values = self.channels();
+        let mut values = Self::channels(self.original.ok_or("A color baseline is required")?);
         let i = PORTS
             .iter()
             .position(|&p| p == channel)
@@ -200,3 +214,28 @@ impl ColorSeed {
     }
 }
 const PORTS: [&str; 7] = ["hue", "saturation", "tone", "red", "green", "blue", "alpha"];
+
+#[cfg(test)]
+#[test]
+fn mixed_channels_keep_common_alpha_and_individual_baselines() {
+    use fret_core::UiValue;
+    let colors = [0.2, 0.6].map(|red| ColorSeed::default().value([red, 0., 1., 0.5]).unwrap());
+    let mixed = ColorSeed::admit(colors.iter(), None).unwrap();
+    assert_eq!(mixed.ports()[3].1, UiValue::Null);
+    assert_eq!(mixed.ports()[6].1, UiValue::F64(0.5));
+    assert!(mixed.format_hex_srgb().is_empty());
+    for (color, expected) in colors.iter().zip([0.3, 0.7]) {
+        let seed = ColorSeed::admit([color].into_iter(), Some(color)).unwrap();
+        let next = seed.change("red", |value| Ok(value + 0.1)).unwrap();
+        assert!((ColorSeed::channels(unit_channels(&next).unwrap())[3] - expected).abs() < 1e-6);
+        assert_eq!(next.get("a"), color.get("a"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hex_rejects_signs_and_non_ascii_digits() {
+    for text in ["#+A0000", "#00+F00FF", "#你你"] {
+        assert!(ColorSeed::default().parse_hex_or_rgba(text).is_err());
+    }
+}

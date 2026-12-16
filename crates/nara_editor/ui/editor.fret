@@ -54,8 +54,6 @@ action hierarchy_lens(String) = "nara.hierarchy.lens"
 // ---- Inspector Actions ----
 action inspector_toggle_section(String) = "nara.inspector.fold"
 action inspector_toggle_bool(String) = "nara.inspector.toggle_bool"
-action inspector_nudge_dec(String) = "nara.inspector.nudge_dec"
-action inspector_nudge_inc(String) = "nara.inspector.nudge_inc"
 action inspector_revert_field(String) = "nara.inspector.revert"
 action inspector_apply_prefab(String) = "nara.inspector.apply_prefab"
 action inspector_remove_component(String) = "nara.inspector.remove_component"
@@ -100,6 +98,7 @@ struct HierarchyRowItem {
 }
 
 struct InspectorRowItem {
+    mount_key: String
     id: String
     role: String
     label: String
@@ -226,6 +225,7 @@ extern readonly inspector_floating_label: String = "nara.inspector.floating_labe
 extern readonly inspector_draft_count: Int = "nara.inspector.draft_count"
 extern readonly inspector_notice: String = "nara.inspector.notice"
 extern inspector_rows: List<InspectorRowItem> = "nara.inspector.rows"
+extern inspector_adding: Bool = "nara.inspector.adding"
 extern inspector_search: String = "nara.inspector.search"
 extern readonly inspector_add_options: List<AddComponentOption> = "nara.inspector.add_options"
 
@@ -404,6 +404,35 @@ skin ModalCardSkin {
 }
 
 // ---- 1. Scene View & Workbench Shell Pane ----
+component ViewportTool(item: studio::ToolItem, active: Bool, ...root: Props<Layout, Paint, A11y>) wraps headless::Button {
+    row(key: "viewport-tool", skin: ToolSkin(active: active), ...root, item_key: item.id, disabled: item.disabled,
+        a11y_label: item.label, a11y_keyshortcuts: item.shortcut) as part trigger {
+        on press => emit editor_toolbar_command(item.id)
+        row(align_y: .center, gap: 4dp, hit: .none) {
+            if item.id == 1u64 {
+                Icon(glyph: $Icons.file, size: 13dp, color: null, a11y: .decorative)
+                text("Save", selectable: false)
+            } else if item.id == 2u64 || item.id == 3u64 {
+                Icon(glyph: item.id == 2u64 ? $Icons.undo : $Icons.redo, size: 14dp, color: null, a11y: .decorative)
+            } else if let key_hint = item.shortcut {
+                Icon(glyph: item.id == 101u64 ? $Icons.keyframe : (item.id == 102u64 ? $Icons.arrow_right : (item.id == 103u64 ? $Icons.refresh : (item.id == 104u64 ? $Icons.external_link : (item.id == 105u64 ? $Icons.edit : $Icons.camera)))), size: 12dp, color: null, a11y: .decorative)
+                text(item.label, font_size: $Studio.font.size_sm, selectable: false)
+                text(key_hint, font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+            }
+        }
+    }
+}
+
+component ViewportToolbar() wraps headless::Toolbar {
+    row(skin: BarSkin, orientation: .horizontal, a11y_label: "Viewport tools") {
+        for item in editor_tools key item.id {
+            if item.id == 1u64 || item.id == 2u64 || item.id == 3u64 || item.shortcut != null {
+                ViewportTool(item: item, active: item.id == editor_active_tool) as part item
+            }
+        }
+    }
+}
+
 export component ScenePane() {
     stack(w: 100vw, h: 100vh)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
@@ -559,32 +588,7 @@ export component ScenePane() {
                     }
                 }
             }
-            row(skin: BarSkin) {
-                for item in editor_tools key item.id {
-                    if item.id == 1u64 || item.id == 2u64 || item.id == 3u64 {
-                        button(skin: ToolSkin(), disabled: item.disabled, a11y_label: item.label) {
-                            on click => emit editor_toolbar_command(item.id)
-                            row(align_y: .center, gap: 4dp, hit: .none) {
-                                if item.id == 1u64 {
-                                    Icon(glyph: $Icons.file, size: 13dp, color: null, a11y: .decorative)
-                                    text("Save", selectable: false)
-                                } else {
-                                    Icon(glyph: item.id == 2u64 ? $Icons.undo : $Icons.redo, size: 14dp, color: null, a11y: .decorative)
-                                }
-                            }
-                        }
-                    } else if let key_hint = item.shortcut {
-                        button(skin: ToolSkin(active: item.id == editor_active_tool), disabled: item.disabled, a11y_label: item.label) {
-                            on click => emit editor_toolbar_command(item.id)
-                            row(align_y: .center, gap: 4dp, hit: .none) {
-                                Icon(glyph: item.id == 101u64 ? $Icons.keyframe : (item.id == 102u64 ? $Icons.arrow_right : (item.id == 103u64 ? $Icons.refresh : (item.id == 104u64 ? $Icons.external_link : (item.id == 105u64 ? $Icons.edit : $Icons.camera)))), size: 12dp, color: null, a11y: .decorative)
-                                text(item.label, font_size: $Studio.font.size_sm, selectable: false)
-                                text(key_hint, font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
-                            }
-                        }
-                    }
-                }
-            }
+            ViewportToolbar()
 
             // Live zero-copy Scene Viewport + corner telemetry pill
             stack(w: .fill, h: 1fr, bg: $Studio.surface.viewport) {
@@ -1005,9 +1009,31 @@ component ColorEditor(
     }
 }
 
+component AddComponentPopover() wraps headless::Popover {
+    col(w: .fill, open <=> inspector_adding) {
+        row(key: "add-component", skin: ActionButtonSkin(), w: .fill, align_y: .center, gap: 4dp, a11y_label: "Add Component") as part trigger {
+            Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
+            text("Add Component", font_weight: 600, selectable: false)
+        }
+        col(w: min(320dp, 100vw), skin: ModalCardSkin, pad: 6dp, gap: 4dp) as part content {
+            text_input(key: "component-search", skin: SmallInputSkin, w: .fill, value <=> inspector_search using .change, placeholder: "Find a component…", a11y_label: "Search components")
+            scroll_view(w: .fill, h: clamp(0dp, .fit, 240dp), axis: .y, overscroll: .contain) {
+                col(w: .fill) {
+                    if len(inspector_add_options) == 0 { text("No matching components", color: $Studio.text.muted, selectable: false) }
+                    for option in inspector_add_options key option.id {
+                        row(key: "component-option", skin: ListRowSkin(), a11y_label: f"Add {option.label}") {
+                            on click => emit inspector_add_component(option.id)
+                            text(option.label, truncate: true, selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- 3. Schema-Driven Inspector Pane ----
 export component InspectorPane() {
-    state adding: Bool = false
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         row(skin: BarSkin) {
@@ -1099,7 +1125,7 @@ export component InspectorPane() {
                 if len(inspector_rows) == 0 {
                     text("Select an entity in Hierarchy or Scene View.", pad: $Studio.space.md, color: $Studio.text.muted, selectable: false)
                 }
-                for item, index in inspector_rows key item.id {
+                for item, index in inspector_rows key item.mount_key {
                     if item.role == "section" {
                         row(
                             w: .fill,
@@ -1255,26 +1281,7 @@ export component InspectorPane() {
                     }
                 }
                 if len(inspector_add_options) > 0 || inspector_search != "" {
-                    button(key: "add-component", skin: ActionButtonSkin(), w: .fill, a11y_label: "Add Component") {
-                        on click => set adding = !adding
-                        row(align_y: .center, gap: 4dp, hit: .none) {
-                            Icon(glyph: adding ? $Icons.chevron_down : $Icons.plus, size: 12dp, color: null, a11y: .decorative)
-                            text("Add Component", font_weight: 600, selectable: false)
-                        }
-                    }
-                    if adding {
-                        text_input(key: "component-search", skin: SmallInputSkin, w: .fill, value <=> inspector_search using .change, placeholder: "Find a component…", a11y_label: "Search components")
-                        if len(inspector_add_options) == 0 { text("No matching components", color: $Studio.text.muted, selectable: false) }
-                        for option in inspector_add_options key option.id {
-                            row(skin: ListRowSkin(), a11y_label: f"Add {option.label}") {
-                                on click => {
-                                    emit inspector_add_component(option.id)
-                                    set adding = false
-                                }
-                                text(option.label, truncate: true, selectable: false)
-                            }
-                        }
-                    }
+                    AddComponentPopover()
                 }
             }
         }

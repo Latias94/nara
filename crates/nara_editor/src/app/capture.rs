@@ -109,26 +109,33 @@ pub(super) fn compose(
         );
         // Settle dynamic rows before sizing the external texture against the final viewport.
         app.dirty_panes |= pane_bit(id);
-        let before = app.viewport.stats().rendered_frames;
-        for pass in 0..2 {
-            if id == SCENE {
-                if pass == 1
-                    && app.viewport.mode == crate::viewport::ViewportMode::TwoD
-                    && bottom == ASSETS
-                {
-                    app.viewport.frame_selection(&[]);
-                }
-                app.viewport.request_frames(1);
-            }
-            app.prepare_frame(id, ui, gpu, input, text);
-            ui.step_with_app(id, input, text, app)?;
-        }
+        app.prepare_frame(id, ui, gpu, input, text);
+        ui.step_with_app(id, input, text, app)?;
         if id == SCENE {
+            if app.viewport.mode == crate::viewport::ViewportMode::TwoD && bottom == ASSETS {
+                app.viewport.frame_selection(&[]);
+            }
+            let before = app.viewport.stats().rendered_frames;
+            app.viewport.request_frames(1);
+            for _ in 0..60 {
+                app.prepare_frame(id, ui, gpu, input, text);
+                ui.step_with_app(id, input, text, app)?;
+                if app.viewport.stats().rendered_frames > before
+                    || app.viewport.last_error.is_some()
+                {
+                    break;
+                }
+                gpu.device.poll(wgpu::PollType::Poll)?;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             anyhow::ensure!(
                 app.viewport.last_error.is_none() && app.viewport.stats().rendered_frames > before,
-                "Scene view unavailable for capture: {:?}",
+                "No fresh scene frame after layout: {:?}",
                 app.viewport.last_error
             );
+        } else {
+            app.prepare_frame(id, ui, gpu, input, text);
+            ui.step_with_app(id, input, text, app)?;
         }
         lists.insert(item, ui.draw_list());
     }

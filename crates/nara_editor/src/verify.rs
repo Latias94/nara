@@ -213,11 +213,7 @@ impl VerifyDriver {
                 let stats = viewport.stats();
                 let doc = workspace.session().document().scene();
                 let ready = if stats.rendered_frames >= 2 {
-                    self.is_night_relay = doc.entities.iter().any(|e| {
-                        e.components
-                            .keys()
-                            .any(|k| k.as_str() == "night-relay.RunRules")
-                    }) || workspace.project_name() == "Night Relay";
+                    self.is_night_relay = workspace.is_night_relay();
                     if self.is_night_relay {
                         stats.extraction.extracted_sprites > 16
                     } else {

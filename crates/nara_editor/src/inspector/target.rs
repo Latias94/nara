@@ -1,7 +1,9 @@
 use std::rc::Rc;
 
 use nara_core::{DocumentId, EntityUuid};
-use nara_editor_core::{EditorCommand, EditorSession, value_draft};
+use nara_editor_core::{
+    AccessState, EditorCommand, EditorSession, InspectorAccessReason, value_draft,
+};
 use nara_reflect::{
     ComponentCapability, ComponentFieldPath, ComponentFieldSchema, ComponentSchemaVersion,
     ComponentTypeId, ComponentValue, ComponentValueShape,
@@ -79,6 +81,44 @@ pub(super) struct FieldKey {
     pub member: ComponentFieldPath,
 }
 
+impl FieldKey {
+    pub fn matches_override(&self, edit: &nara_editor_core::PrefabFieldOverride) -> bool {
+        edit.path().component() == &self.component && edit.path().field() == &self.full_path()
+    }
+
+    pub fn live_key(
+        &self,
+        entity: EntityUuid,
+    ) -> (EntityUuid, ComponentTypeId, ComponentFieldPath) {
+        (entity, self.component.clone(), self.full_path())
+    }
+
+    pub fn full_path(&self) -> ComponentFieldPath {
+        ComponentFieldPath::new(
+            self.path
+                .segments()
+                .iter()
+                .chain(self.member.segments())
+                .cloned(),
+        )
+    }
+}
+
+pub(super) fn editable(
+    root: &ComponentValueShape,
+    leaf: &ComponentValueShape,
+    access: &AccessState,
+) -> bool {
+    let dropdown = matches!(leaf, ComponentValueShape::Enum { .. });
+    match access {
+        AccessState::Editable => value_draft::supported(root) || dropdown,
+        AccessState::ReadOnly {
+            reason: InspectorAccessReason::UnsupportedDraft,
+        } => dropdown,
+        _ => false,
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct FieldTarget {
     pub selection: Rc<Selection>,
@@ -104,8 +144,7 @@ impl FieldTarget {
             *field == self.field.as_ref()
                 && field.has_capability(ComponentCapability::Inspect)
                 && field.has_capability(ComponentCapability::Edit)
-                && (value_draft::supported(field.shape())
-                    || matches!(field.shape(), ComponentValueShape::Enum { .. }))
+                && editable(field.shape(), &self.shape, &AccessState::Editable)
         })
     }
 
@@ -141,18 +180,10 @@ impl FieldTarget {
         {
             return Ok(None);
         }
-        let path = ComponentFieldPath::new(
-            self.key
-                .path
-                .segments()
-                .iter()
-                .chain(self.key.member.segments())
-                .cloned(),
-        );
         Ok(Some(EditorCommand::SetField {
             entities: self.selection.targets.clone(),
             component: self.key.component.clone(),
-            path,
+            path: self.key.full_path(),
             value,
         }))
     }

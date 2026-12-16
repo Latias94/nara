@@ -3,6 +3,7 @@ mod controls;
 mod drafts;
 mod numeric;
 mod target;
+pub(crate) use controls::{ControlResult, row_binding};
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -33,7 +34,6 @@ use crate::{
 #[derive(Clone)]
 struct BoundField {
     target: FieldTarget,
-    shared: Option<ComponentValue>,
     color_seed: Option<ColorSeed>,
     expected: Vec<Option<ComponentValue>>,
     override_edit: Option<PrefabFieldOverride>,
@@ -82,6 +82,7 @@ pub struct InspectorPanel {
     last_selection: Vec<EntityUuid>,
     last_floating: bool,
     last_live_count: usize,
+    target_generation: u64,
     selection_snapshot: Option<Rc<Selection>>,
     expected_name: String,
 }
@@ -97,8 +98,16 @@ impl InspectorPanel {
         set_i64(store, "nara.inspector.draft_count", 0);
         set_str(store, "nara.inspector.notice", "");
         set_value(store, "nara.inspector.rows", list([]));
+        set_bool(store, "nara.inspector.adding", false);
         set_str(store, "nara.inspector.search", "");
         set_value(store, "nara.inspector.add_options", list([]));
+    }
+
+    pub(crate) fn reset_project(&mut self) {
+        *self = Self {
+            target_generation: self.target_generation,
+            ..Self::default()
+        };
     }
 
     pub fn draft_count(&self) -> usize {
@@ -188,6 +197,10 @@ impl InspectorPanel {
 
         let selection = Rc::new(Selection::for_entities(session, active_selection));
         if self.selection_snapshot.as_ref() != Some(&selection) {
+            // Retire mounted row controls (including open overlays) only on target changes.
+            self.target_generation += 1;
+            set_bool(store, "nara.inspector.adding", false);
+            set_str(store, "nara.inspector.search", "");
             set_str(store, "nara.inspector.notice", "");
         }
         self.selection_snapshot = Some(Rc::clone(&selection));
@@ -274,6 +287,10 @@ impl InspectorPanel {
                 .cloned()
                 .unwrap_or_else(|| controls::label(comp_label));
             ui_rows.push(obj([
+                (
+                    "mount_key",
+                    format!("{}:{section_key}", self.target_generation).into(),
+                ),
                 ("id", section_key.as_str().into()),
                 ("role", "section".into()),
                 ("label", title.into()),
@@ -314,22 +331,20 @@ impl InspectorPanel {
 
             for field in &component.fields {
                 for (member, shape) in controls::leaves(field.schema.shape()) {
-                    let path = ComponentFieldPath::new(
-                        field
-                            .schema
-                            .path()
-                            .segments()
-                            .iter()
-                            .chain(member.segments())
-                            .cloned(),
-                    );
+                    let key = FieldKey {
+                        component: component.id.clone(),
+                        path: field.schema.path().clone(),
+                        member,
+                    };
+                    let path = key.full_path();
+                    let member = &key.member;
                     let field_path = path.to_string();
                     let row_id = format!("{}::{field_path}", component.id.as_str());
                     let expected: Vec<Option<ComponentValue>> = rows_ref
                         .iter()
                         .map(|row| {
                             let rec = row.components.get(&component.id)?;
-                            target::project(field_value(rec, &field.schema), &member).cloned()
+                            target::project(field_value(rec, &field.schema), member).cloned()
                         })
                         .collect();
                     let mixed = if member.segments().is_empty() {
@@ -338,7 +353,7 @@ impl InspectorPanel {
                         expected.windows(2).any(|w| w[0] != w[1])
                     };
                     let shared = match &field.value {
-                        InspectorValue::Shared(v) if !mixed => target::project(Some(v), &member),
+                        InspectorValue::Shared(v) if !mixed => target::project(Some(v), member),
                         _ if !mixed => expected.first().and_then(Option::as_ref),
                         _ => None,
                     };
@@ -395,38 +410,22 @@ impl InspectorPanel {
                     };
                     let override_edit = single_overrides
                         .iter()
-                        .find(|edit| {
-                            edit.path().component() == &component.id
-                                && (edit.path().field() == field.schema.path()
-                                    || edit.path().field() == &path)
-                        })
+                        .find(|edit| key.matches_override(edit))
                         .cloned();
-                    let overridden = override_edit.is_some()
-                        || field.state.targets.iter().any(|t| {
-                            matches!(
-                                t.persistent_source,
-                                Some(nara_editor_core::PersistentSource::PrefabOverride { .. })
-                            )
-                        });
+                    let overridden = override_edit.is_some();
                     let can_apply_prefab = override_edit
                         .as_ref()
                         .is_some_and(|ov| session.can_apply_to_prefab(ov));
-                    let enum_editable = widget_kind == FieldWidgetKind::Enum
-                        && field.state.targets.iter().all(|t| {
-                            matches!(
-                                t.access,
-                                nara_editor_core::AccessState::ReadOnly {
-                                    reason:
-                                        nara_editor_core::InspectorAccessReason::UnsupportedDraft
-                                }
-                            )
-                        });
-                    let read_only = !field.editable && !enum_editable;
+                    let read_only = !field
+                        .state
+                        .targets
+                        .iter()
+                        .all(|t| target::editable(field.schema.shape(), shape, &t.access));
                     let reason = "";
 
                     // Check for live Play diff on single-selected entity
                     let (has_live_diff, live_diff_text) = if let [single] = rows_ref.as_slice() {
-                        let key = (single.id, component.id.clone(), field.schema.path().clone());
+                        let key = key.live_key(single.id);
                         if workspace.live_document() == Some(revision.id)
                             && let Some(delta) = workspace.live_deltas.get(&key)
                         {
@@ -448,11 +447,7 @@ impl InspectorPanel {
                     if let Some(version) = schema_version {
                         let target = FieldTarget {
                             selection: Rc::clone(&selection),
-                            key: FieldKey {
-                                component: component.id.clone(),
-                                path: field.schema.path().clone(),
-                                member,
-                            },
+                            key,
                             version,
                             field: Rc::new(field.schema.clone()),
                             shape: shape.clone(),
@@ -461,7 +456,6 @@ impl InspectorPanel {
                             row_id.clone(),
                             BoundField {
                                 target,
-                                shared: shared.cloned(),
                                 color_seed,
                                 expected,
                                 override_edit,
@@ -497,6 +491,10 @@ impl InspectorPanel {
                     };
 
                     ui_rows.push(obj([
+                        (
+                            "mount_key",
+                            format!("{}:{row_id}", self.target_generation).into(),
+                        ),
                         ("id", row_id.as_str().into()),
                         ("role", "field".into()),
                         ("label", label.into()),
@@ -585,41 +583,6 @@ impl InspectorPanel {
         }
     }
 
-    pub fn nudge_number(
-        &mut self,
-        row_id: &str,
-        direction: f64,
-        workspace: &mut Workspace,
-    ) -> bool {
-        let Some(bound) = self.fields.get(row_id).cloned() else {
-            return false;
-        };
-        let current = match &bound.shared {
-            Some(v) => numeric::displayed(v).unwrap_or(0.0),
-            _ => 0.0,
-        };
-        let next_f64 = numeric::range(&bound.target.shape, current)
-            .map_or(current + direction, |r| r.nudge(current, direction));
-        let text = numeric::draft_text(&bound.target.shape, next_f64);
-        match parse_field_text(&bound.target.shape, &text) {
-            Ok(value) => match bound
-                .target
-                .command(workspace.session(), &bound.expected, value)
-            {
-                Ok(Some(cmd)) => workspace.apply(cmd),
-                Ok(None) => false,
-                Err(error) => {
-                    workspace.warn(error);
-                    false
-                }
-            },
-            Err(error) => {
-                workspace.warn(error);
-                false
-            }
-        }
-    }
-
     pub fn assign_selected_asset(&mut self, row_id: &str, workspace: &mut Workspace) -> bool {
         let Some(bound) = self.fields.get(row_id).cloned() else {
             return false;
@@ -696,10 +659,11 @@ impl InspectorPanel {
         let Some(bound) = self.fields.get(row_id).cloned() else {
             return false;
         };
-        let Some(&entity) = bound.target.selection.targets.first() else {
+        let &[entity] = bound.target.selection.targets.as_slice() else {
             return false;
         };
-        workspace.keep_live_field(entity, bound.target.key.component, bound.target.key.path)
+        let (entity, component, path) = bound.target.key.live_key(entity);
+        workspace.keep_live_field(entity, component, path)
     }
 }
 
@@ -989,4 +953,125 @@ fn inspector_preserves_uniform_tag_sets_in_different_orders() {
         tags.get("value_text").and_then(UiValue::as_str),
         Some(r#"["a", "z"]"#)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn leaf_actions_never_match_parent_overrides_or_live_deltas() {
+    let copy = crate::workspace::copy_vault_project();
+    let ws = Workspace::open(
+        copy.path(),
+        nara_project::workflow::ProjectTrust::Untrusted,
+        None,
+    )
+    .unwrap();
+    let entity = ws
+        .session()
+        .preview_scene()
+        .entities
+        .iter()
+        .find(|e| e.name == "Relay work light")
+        .unwrap()
+        .id;
+    let overrides = ws.session().prefab_overrides(entity);
+    let parent = FieldKey {
+        component: ComponentTypeId::new("nara.Transform3d"),
+        path: ComponentFieldPath::from_fields(["translation"]),
+        member: ComponentFieldPath::from_fields([] as [&str; 0]),
+    };
+    assert!(overrides.iter().any(|edit| parent.matches_override(edit)));
+    let child = FieldKey {
+        member: ComponentFieldPath::from_fields(["x"]),
+        ..parent.clone()
+    };
+    assert!(!overrides.iter().any(|edit| child.matches_override(edit)));
+    assert_ne!(parent.live_key(entity), child.live_key(entity));
+    assert_eq!(child.live_key(entity).2.to_string(), "translation.x");
+}
+
+#[cfg(test)]
+#[test]
+fn nested_enum_editability_matches_live_commands_and_respects_access() {
+    use nara_editor_core::{AccessState, EditorRegistry, InspectorAccessReason};
+    use nara_reflect::{
+        ComponentCapability, ComponentEnumVariant, ComponentFieldId, ComponentFieldSchema,
+        ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion,
+    };
+    use nara_scene::authoring::{SceneComponent, builtin_component_schemas};
+    let (_copy, mut ws) = crate::workspace::fixture();
+    let entity = ws.create(nara_core::Vec2::ZERO, None, None).unwrap();
+    let component = ComponentTypeId::new("test.Controller");
+    let leaf = ComponentValueShape::enum_variants(["Idle", "Active"].into_iter().enumerate().map(
+        |(i, name)| ComponentEnumVariant {
+            name: name.into(),
+            discriminant: i as u16,
+            payload: None,
+        },
+    ));
+    let root = ComponentValueShape::record([("mode".into(), leaf.clone())]);
+    assert!(target::editable(
+        &root,
+        &leaf,
+        &AccessState::ReadOnly {
+            reason: InspectorAccessReason::UnsupportedDraft
+        }
+    ));
+    assert!(!target::editable(
+        &root,
+        &leaf,
+        &AccessState::ReadOnly {
+            reason: InspectorAccessReason::FieldNotEditable
+        }
+    ));
+    let schema = ComponentSchema::new(component.clone(), "Controller", ComponentSchemaVersion::ONE)
+        .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+        .with_fields([ComponentFieldSchema::required(
+            ComponentFieldId::new("settings"),
+            "Settings",
+            ComponentFieldPath::from_fields(["settings"]),
+            root,
+        )
+        .with_capabilities(ComponentCapability::SCENE_AUTHORING)]);
+    let registry = EditorRegistry::new(
+        builtin_component_schemas().unwrap(),
+        ComponentSchemaCatalog::from_components([schema]).unwrap(),
+    )
+    .unwrap();
+    ws.documents.set_registry_all(registry).unwrap();
+    let settings = ComponentValue::map([("mode", parse_field_text(&leaf, "Idle").unwrap())]);
+    assert!(ws.apply(EditorCommand::SetComponent {
+        entities: vec![entity],
+        component: component.clone(),
+        value: SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([("settings", settings)])
+        )
+    }));
+    ws.select([entity]);
+    let mut store = DataStore::new();
+    let mut panel = InspectorPanel::default();
+    InspectorPanel::seed(&mut store);
+    panel.sync(&mut store, &ws, false, true);
+    let rows = store
+        .get(store.find_path("nara.inspector.rows").unwrap())
+        .unwrap()
+        .as_list()
+        .unwrap();
+    let index = rows
+        .iter()
+        .position(|r| {
+            r.as_object().unwrap()["id"].as_str() == Some("test.Controller::settings.mode")
+        })
+        .unwrap();
+    let row = rows[index].as_object().unwrap();
+    assert_eq!(row["read_only"], UiValue::Bool(false));
+    assert_eq!(row["choice"].as_str(), Some("Idle"));
+    let edit = fret_core::EditMode::Absolute("Active".into());
+    assert_eq!(
+        panel.commit_control(&mut store, &mut ws, index, &[("choice", &edit)]),
+        ControlResult::Accepted {
+            canonical: vec!["Active".into()]
+        }
+    );
+    assert!(ws.undo());
 }

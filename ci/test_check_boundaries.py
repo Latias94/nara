@@ -10,7 +10,7 @@ from unittest.mock import call, patch
 from ci import check_boundaries
 
 
-PIN = "9908b7e77b9bab91c51c13b6e707d6878d4bacb2"
+PIN = "60ca608fe3e3b53b0a5b9c8034bf4532b96d663d"
 GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 

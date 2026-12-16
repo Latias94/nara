@@ -13,12 +13,13 @@ use nara_scene::spatial::Transform2d;
 use super::*;
 use crate::{
     blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack},
-    workspace::{fixture, stage_post_play_review},
+    workspace::{copy_vault_project, fixture, stage_post_play_review},
 };
 
 struct Workbench {
     app: EditorApp,
     scene: HostedSurface,
+    inspector: HostedSurface,
     text: TextLayoutCache,
 }
 
@@ -40,6 +41,7 @@ impl Workbench {
         let mut workbench = Self {
             app,
             scene: surfaces.scene,
+            inspector: surfaces.inspector,
             text,
         };
         workbench.frame();
@@ -577,21 +579,6 @@ fn ipc_calls(workspace: &mut Workspace, runtime_dir: &Path, calls: &[String]) ->
     reply
 }
 
-fn copy_vault_project() -> tempfile::TempDir {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference-game-3d");
-    let project = tempfile::tempdir().unwrap();
-    std::fs::copy(root.join("nara.toml"), project.path().join("nara.toml")).unwrap();
-    let assets = project.path().join("assets");
-    std::fs::create_dir(&assets).unwrap();
-    for file in std::fs::read_dir(root.join("assets")).unwrap() {
-        let file = file.unwrap();
-        if file.file_type().unwrap().is_file() {
-            std::fs::copy(file.path(), assets.join(file.file_name())).unwrap();
-        }
-    }
-    project
-}
-
 #[test]
 fn delivery_scene_without_local_settings_opens_in_spatial_mode() {
     with_workbench_stack(|| {
@@ -745,6 +732,527 @@ fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
                 .unwrap();
             }
         }
+    })
+    .unwrap();
+}
+
+impl Workbench {
+    fn inspect(&mut self, name: &str) -> EntityUuid {
+        let ws = self.workspace();
+        let id = ws
+            .session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .id;
+        ws.select([id]);
+        self.inspector_frame();
+        id
+    }
+
+    fn inspector_input(&self) -> SurfaceFrameInput {
+        SurfaceFrameInput::new(
+            self.inspector.root,
+            ViewportMetrics::new([440., 960.]),
+            1.,
+            0.,
+        )
+    }
+
+    fn inspector_frame(&mut self) {
+        let input = self.inspector_input();
+        self.app.inspector_panel.sync(
+            &mut self.inspector.store,
+            self.app.workspace.as_ref().unwrap(),
+            false,
+            true,
+        );
+        self.inspector
+            .step_with_app(INSPECTOR, input, &mut self.text, &mut self.app)
+            .unwrap();
+    }
+
+    fn send(&mut self, event: InputEvent) {
+        let input = self.inspector_input();
+        dispatch_pane(
+            &mut self.app,
+            &mut self.inspector,
+            &mut self.text,
+            INSPECTOR,
+            input,
+            event,
+        );
+    }
+
+    fn press(&mut self, key: KeyCode, modifiers: Modifiers) {
+        let stroke = KeyStroke::logical(key, modifiers);
+        self.send(InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        });
+        self.send(InputEvent::KeyUp { stroke });
+        self.inspector_frame();
+    }
+
+    fn point(&self, node: NodeId) -> [f32; 2] {
+        let b = self.inspector.tree.visual_bounds(node).unwrap();
+        assert!(b.width > 0. && b.height > 0., "{b:?}");
+        [b.x + b.width * 0.5, b.y + b.height * 0.5]
+    }
+
+    fn tap(&mut self, key: &str) {
+        let point = self.point(find_key(&self.inspector, key).unwrap());
+        self.tap_at(point);
+    }
+
+    fn tap_at(&mut self, point: [f32; 2]) {
+        let id = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        self.send(InputEvent::PointerDown { id, point, button });
+        self.send(InputEvent::PointerUp { id, point, button });
+        self.inspector_frame();
+    }
+
+    fn replace_text(&mut self, key: &str, text: &str) {
+        self.tap(key);
+        self.press(
+            KeyCode::Character("a".into()),
+            self.inspector.tree.shortcut_platform().primary_modifiers(),
+        );
+        self.send(InputEvent::TextCommit(text.into()));
+        self.inspector_frame();
+    }
+
+    fn control(&self, field: &str, column: &str) -> NodeId {
+        let ui = &self.inspector;
+        let mut stack = vec![ui.root];
+        while let Some(node) = stack.pop() {
+            stack.extend_from_slice(ui.tree.children(node));
+            if let Some(control) = ui
+                .controls
+                .control(node)
+                .and_then(|id| ui.controls.state(id))
+                && let Some(path) = control.port().read_path()
+                && let Some((list, row, port)) = ui.store.row_field_binding(path)
+                && port == column
+                && ui.store.get(list).unwrap().as_list().unwrap()[row]
+                    .as_object()
+                    .unwrap()["id"]
+                    .as_str()
+                    == Some(field)
+            {
+                assert_eq!(ui.store.resolve_path(path), None);
+                return node;
+            }
+        }
+        panic!("missing mounted {field}.{column}");
+    }
+
+    fn scrub(&mut self, node: NodeId, dx: f32, sibling: Option<NodeId>) {
+        let id = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        let mut point = self.point(node);
+        self.send(InputEvent::PointerDown { id, point, button });
+        point[0] += dx;
+        self.send(InputEvent::PointerMove {
+            id,
+            point,
+            delta: [dx, 0.],
+        });
+        let state = |ui: &HostedSurface, n| {
+            ui.controls
+                .state(ui.controls.control(n).unwrap())
+                .unwrap()
+                .edit_key()
+        };
+        let key = state(&self.inspector, node).expect("scrub started");
+        if let Some(other) = sibling {
+            let mut next = self.point(other);
+            next[1] += 2.;
+            self.send(InputEvent::PointerMove {
+                id,
+                point: next,
+                delta: [next[0] - point[0], next[1] - point[1]],
+            });
+            point = next;
+            assert_eq!(
+                state(&self.inspector, other).expect("swept axis").tx,
+                key.tx
+            );
+        }
+        self.send(InputEvent::PointerUp { id, point, button });
+        for n in [Some(node), sibling].into_iter().flatten() {
+            let ui = &self.inspector;
+            let control = ui.controls.state(ui.controls.control(n).unwrap()).unwrap();
+            assert_eq!(control.edit_key(), None);
+            assert!(control.issue().is_none(), "{:?}", control.issue());
+        }
+        self.inspector_frame();
+    }
+
+    fn document(&self) -> &nara_scene::authoring::SceneDocument {
+        self.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session()
+            .document()
+            .scene()
+    }
+
+    fn round_trip(&mut self, before: &nara_scene::authoring::SceneDocument) {
+        let after = self.document().clone();
+        assert!(
+            before.entities != after.entities,
+            "no scene edit: {:?}",
+            get_str(&self.inspector.store, "nara.inspector.notice")
+        );
+        assert!(self.workspace().undo());
+        assert_eq!(self.document().entities, before.entities);
+        assert!(self.workspace().redo());
+        assert_eq!(self.document().entities, after.entities);
+        self.inspector_frame();
+    }
+}
+
+#[test]
+fn mounted_number_and_mixed_vec2_scrubs_acknowledge_and_undo() {
+    with_workbench_stack(|| {
+        let (copy, ws) = fixture();
+        drop(ws);
+        let mut ui = Workbench::new(copy.path());
+        let a = ui
+            .workspace()
+            .create(Vec2::new(1., 2.), None, None)
+            .unwrap();
+        let b = ui
+            .workspace()
+            .create(Vec2::new(3., 4.), None, None)
+            .unwrap();
+        ui.inspector_frame();
+        let before = ui.document().clone();
+        ui.scrub(
+            ui.control("nara.Transform2d::rotation", "number"),
+            20.,
+            None,
+        );
+        assert!(rotation(ui.document(), b) > rotation(&before, b));
+        ui.round_trip(&before);
+        ui.workspace().select([a, b]);
+        ui.inspector_frame();
+        let before = ui.document().clone();
+        let x = ui.control("nara.Transform2d::translation", "x");
+        ui.scrub(x, 20., None);
+        let pane = &ui.inspector;
+        assert_eq!(
+            pane.controls
+                .state(pane.controls.control(x).unwrap())
+                .unwrap()
+                .accepted_value(),
+            &UiValue::Null
+        );
+        for (id, expected) in [(a, 1.2), (b, 3.2)] {
+            let row = ui
+                .document()
+                .entities
+                .iter()
+                .find(|row| row.id == id)
+                .unwrap();
+            let position = row.typed::<Transform2d>().unwrap().unwrap().translation;
+            assert!((position.x - expected).abs() < 1e-5, "{position:?}");
+        }
+        ui.round_trip(&before);
+    })
+    .unwrap();
+}
+
+#[test]
+fn mounted_vec3_cross_axis_scrub_is_one_transaction() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        let id = ui.inspect("Maintenance station");
+        let field = "nara.Transform3d::translation";
+        let before = ui.document().clone();
+        ui.scrub(ui.control(field, "x"), 10., Some(ui.control(field, "y")));
+        let translation = |doc: &nara_scene::authoring::SceneDocument| {
+            doc.entities
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap()
+                .typed::<nara_scene::spatial::Transform3d>()
+                .unwrap()
+                .unwrap()
+                .translation
+        };
+        let delta = translation(ui.document()) - translation(&before);
+        assert!(delta.x > 0. && delta.y > 0. && delta.z == 0., "{delta:?}");
+        ui.round_trip(&before);
+    })
+    .unwrap();
+}
+
+#[test]
+fn mounted_select_commits_choice_and_undoes() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        let entity = ui.inspect("Maintenance station");
+        let before = ui.document().clone();
+        ui.control("nara.Collider3dSource::shape", "choice");
+        ui.tap("inspector-enum");
+        let option = nodes(&ui.inspector, "enum-option")
+            .into_iter()
+            .find(|&n| {
+                ui.inspector
+                    .tree
+                    .authored_semantics(n)
+                    .unwrap()
+                    .label
+                    .as_deref()
+                    == Some("sphere")
+            })
+            .unwrap();
+        ui.tap_at(ui.point(option));
+        let collider = &ui
+            .document()
+            .entities
+            .iter()
+            .find(|e| e.id == entity)
+            .unwrap()
+            .components[&nara_reflect::ComponentTypeId::new("nara.Collider3dSource")];
+        assert_eq!(
+            collider.value().unwrap().get("shape").unwrap().as_str(),
+            Some("sphere")
+        );
+        ui.round_trip(&before);
+    })
+    .unwrap();
+}
+
+#[test]
+fn mounted_color_channels_and_hex_commit_and_undo() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        let light = ui.inspect("Skylight");
+        ui.tap("inspector-swatch");
+        for port in ["red", "green", "blue", "alpha"] {
+            let before = ui.document().clone();
+            ui.scrub(ui.control("nara.DirectionalLight::color", port), -10., None);
+            ui.round_trip(&before);
+        }
+        let before = ui.document().clone();
+        ui.replace_text("picker-hex", "#FF000080");
+        assert_eq!(ui.app.inspector_panel.draft_count(), 1);
+        ui.press(KeyCode::Enter, Modifiers::default());
+        assert_eq!(ui.app.inspector_panel.draft_count(), 0);
+        let component = &ui
+            .document()
+            .entities
+            .iter()
+            .find(|e| e.id == light)
+            .unwrap()
+            .components[&nara_reflect::ComponentTypeId::new("nara.DirectionalLight")];
+        let color = component.value().unwrap().get("color").unwrap();
+        for (channel, expected) in [("r", 1.), ("g", 0.), ("b", 0.), ("a", 128. / 255.)] {
+            assert!((color.get(channel).unwrap().as_f64().unwrap() - expected).abs() < 1e-6);
+        }
+        ui.round_trip(&before);
+    })
+    .unwrap();
+}
+
+#[test]
+fn mounted_escape_dismisses_popovers_without_discarding_name() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        for (entity, trigger) in [
+            ("Skylight", "inspector-swatch"),
+            ("Maintenance station", "inspector-enum"),
+        ] {
+            ui.inspect(entity);
+            ui.replace_text("inspector-entity-name", "Pending");
+            let pending = ui.app.inspector_panel.draft_count();
+            assert!(pending > 0);
+            ui.tap(trigger);
+            let content = if trigger == "inspector-swatch" {
+                "picker-hex"
+            } else {
+                "enum-option"
+            };
+            assert!(ui.visible(content));
+            ui.press(KeyCode::Escape, Modifiers::default());
+            assert!(!ui.visible(content));
+            assert_eq!(ui.app.inspector_panel.draft_count(), pending);
+            assert_eq!(
+                get_str(&ui.inspector.store, "nara.inspector.entity_name"),
+                Some("Pending")
+            );
+        }
+    })
+    .unwrap();
+}
+
+fn nodes(ui: &HostedSurface, key: &str) -> Vec<NodeId> {
+    let mut stack = vec![ui.root];
+    let mut matches = Vec::new();
+    while let Some(node) = stack.pop() {
+        stack.extend_from_slice(ui.tree.children(node));
+        if ui.tree.key(node) == Some(key) {
+            matches.push(node);
+        }
+    }
+    matches
+}
+
+impl Workbench {
+    fn visible(&self, key: &str) -> bool {
+        nodes(&self.inspector, key).iter().any(|&n| {
+            self.inspector.tree.layers().paint_order().next().is_some()
+                && self
+                    .inspector
+                    .tree
+                    .visual_bounds(n)
+                    .is_some_and(|b| b.width > 0. && b.height > 0.)
+        })
+    }
+}
+
+#[test]
+fn mounted_add_component_dismisses_and_clears_filter() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        ui.inspect("Skylight");
+        ui.tap("add-component");
+        assert!(ui.visible("component-search"));
+        ui.tap_at([6., 6.]);
+        assert!(!ui.visible("component-search"));
+        ui.tap("add-component");
+        ui.press(KeyCode::Escape, Modifiers::default());
+        assert!(!ui.visible("component-search"));
+        ui.tap("add-component");
+        ui.replace_text("component-search", "Sensor3d");
+        assert_eq!(
+            get_str(&ui.inspector.store, "nara.inspector.search"),
+            Some("Sensor3d")
+        );
+        ui.inspect("Maintenance station");
+        assert!(!ui.visible("component-search"));
+        assert_eq!(
+            get_str(&ui.inspector.store, "nara.inspector.search"),
+            Some("")
+        );
+        ui.tap("add-component");
+        ui.replace_text("component-search", "Sensor3d");
+        let before = ui.document().clone();
+        ui.tap("component-option");
+        assert!(!ui.visible("component-search"));
+        assert_eq!(
+            get_str(&ui.inspector.store, "nara.inspector.search"),
+            Some("")
+        );
+        ui.round_trip(&before);
+    })
+    .unwrap();
+}
+
+#[test]
+fn mounted_toolbar_arrows_move_focus_between_shortcuts() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        let tools = nodes(&ui.scene, "viewport-tool");
+        let shortcut = |key: &str| {
+            tools
+                .iter()
+                .copied()
+                .find(|&n| {
+                    ui.scene.tree.authored_semantics(n).is_some_and(|sem| {
+                        sem.properties
+                            .as_ref()
+                            .and_then(|p| p.keyshortcuts.as_deref())
+                            == Some(key)
+                    })
+                })
+                .unwrap()
+        };
+        let (select, move_tool) = (shortcut("Q"), shortcut("W"));
+        ui.scene.tree.set_focus(Some(select));
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Arrow(fret_core::NavDirection::Right),
+                Modifiers::default(),
+            ),
+            repeat: false,
+        });
+        assert_eq!(ui.scene.tree.focused(), Some(move_tool));
+    })
+    .unwrap();
+}
+
+#[test]
+fn mounted_target_switch_retires_color_and_select_layers() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        for (entity, trigger, next) in [
+            ("Skylight", "inspector-swatch", "Ambient fill"),
+            ("Maintenance station", "inspector-enum", "Amber power cell"),
+        ] {
+            ui.inspect(entity);
+            ui.tap(trigger);
+            assert_eq!(ui.inspector.tree.layers().paint_order().count(), 1);
+            ui.inspect(next);
+            assert_eq!(ui.inspector.tree.layers().paint_order().count(), 0);
+            ui.tap(trigger);
+            assert_eq!(ui.inspector.tree.layers().paint_order().count(), 1);
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn mounted_stale_scrub_reports_conflict_and_preserves_scene() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        let entity = ui.inspect("Skylight");
+        let node = ui.control("nara.DirectionalLight::intensity", "number");
+        let id = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        let mut point = ui.point(node);
+        ui.send(InputEvent::PointerDown { id, point, button });
+        point[0] += 20.;
+        ui.send(InputEvent::PointerMove {
+            id,
+            point,
+            delta: [20., 0.],
+        });
+        assert!(
+            ui.workspace()
+                .apply(nara_editor_core::EditorCommand::Rename {
+                    entity,
+                    name: "Changed".into()
+                })
+        );
+        let stamp = ui.workspace().session().stamp();
+        ui.send(InputEvent::PointerUp { id, point, button });
+        assert_eq!(ui.workspace().session().stamp(), stamp);
+        let pane = &ui.inspector;
+        let state = pane
+            .controls
+            .state(pane.controls.control(node).unwrap())
+            .unwrap();
+        assert!(
+            matches!(state.issue(), Some(fret_base::WriteIssue::Conflict { .. })),
+            "{:?}",
+            state.issue()
+        );
     })
     .unwrap();
 }

@@ -262,7 +262,7 @@ impl EditorApp {
 
     pub fn log_startup_warning(&mut self, message: String) {
         if let Some(ws) = &mut self.workspace {
-            ws.warn(message);
+            ws.warn(crate::panels::console::display_message(&message).into_owned());
         }
     }
 
