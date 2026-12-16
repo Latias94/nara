@@ -472,12 +472,7 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
         scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
         let mut draws = ViewDraws::default();
         let mut pool = MeshPool::default();
-        let mut limits = CullLimits::new(
-            &wgpu::Limits::default(),
-            wgpu::DownlevelFlags::all(),
-            wgpu::TextureUsages::all(),
-        )
-        .unwrap();
+        let mut limits = indirect_limits();
         for _ in 0..2 {
             draws.prepare(
                 &scene,
@@ -549,4 +544,170 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
         assert_eq!(draws.scratch.projected_checks, count);
         assert!(draws.instances.is_empty());
     }
+}
+
+fn indirect_limits() -> CullLimits {
+    CullLimits::new(
+        &wgpu::Limits::default(),
+        wgpu::DownlevelFlags::all(),
+        wgpu::TextureUsages::all(),
+    )
+    .unwrap()
+}
+
+fn multi_quads(transforms: &[nara_core::Affine3A]) -> crate::MultiMesh3d {
+    let records: Vec<_> = transforms
+        .iter()
+        .map(|&transform| crate::MultiMesh3dInstance {
+            transform,
+            ..Default::default()
+        })
+        .collect();
+    crate::MultiMesh3d::from_mesh(
+        geometry::quad(Vec2::ONE).unwrap(),
+        crate::MultiMesh3dInstances::new(records).unwrap(),
+    )
+}
+
+#[test]
+fn indirect_presentation_excludes_subpixel_instances_only_when_enabled() {
+    use crate::{gpu::presentation::MeshPresentation, presented_meshes::MeshSnapshot};
+    use nara_core::Affine3A;
+    use nara_render_core::{PresentedMeshes3d, gpu::TargetPresentations};
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let id = frame.views()[0].id;
+    world.spawn(multi_quads(&[
+        Affine3A::from_scale(Vec3::splat(0.01)),
+        Affine3A::IDENTITY,
+    ]));
+    let mut scene = Scene::default();
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut draws = ViewDraws::default();
+    let mut presentation = MeshPresentation::default();
+    for (enabled, threshold, expected) in [(false, 1., 0), (true, 1., 1), (true, 0., 2)] {
+        if enabled {
+            world.init_resource::<PresentedMeshes3d>();
+        }
+        presentation.set_enabled(&world);
+        draws.prepare(
+            &scene,
+            &frame,
+            Some(CullAdmission {
+                limits: indirect_limits(),
+                pool: &mut MeshPool::default(),
+                frame: 1,
+            }),
+            threshold,
+        );
+        let batches = draws.view(id).unwrap();
+        assert!(batches.opaque()[0].indirect.is_some());
+        assert_eq!(draws.instances.len(), 2);
+        assert_eq!(draws.scratch.projected_checks, 0);
+        presentation.record(
+            &frame,
+            id,
+            &scene.instances,
+            Some((batches, &draws.instances)),
+        );
+        let mut snapshots = TargetPresentations::default();
+        presentation.collect(&frame, &mut snapshots);
+        let views = &snapshots.snapshot::<MeshSnapshot>().0;
+        assert_eq!(views.contains_key(&id), enabled);
+        assert_eq!(views.get(&id).map_or(0, Vec::len), expected);
+        if expected == 1 {
+            assert_eq!(views[&id][0].transform(), Affine3A::IDENTITY);
+        }
+    }
+}
+
+#[test]
+fn subpixel_draws_do_not_reserve_pool_or_lightmap_capacity() {
+    use nara_core::Affine3A;
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    // More distinct tiny meshes than a small pool can hold.
+    for _ in 0..128 {
+        world.spawn(Mesh3d::from_mesh(
+            geometry::quad(Vec2::splat(0.01)).unwrap(),
+        ));
+    }
+    let visible = world
+        .spawn(Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()))
+        .id();
+    world.spawn(multi_quads(&[Affine3A::from_scale(Vec3::splat(0.01))]));
+    let mut scene = Scene::default();
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    for draw in &mut scene.instances.draws {
+        draw.unresolved_lightmap = draw.multi.is_some();
+    }
+    let mut limits = indirect_limits();
+    limits.pool = nara_render_core::gpu::mesh_asset::PageCapacity::new(&wgpu::Limits {
+        max_buffer_size: 512,
+        ..Default::default()
+    });
+    let mut draws = ViewDraws::default();
+    draws.prepare(
+        &scene,
+        &frame,
+        Some(CullAdmission {
+            limits,
+            pool: &mut MeshPool::default(),
+            frame: 1,
+        }),
+        1.,
+    );
+    assert_eq!(draws.scratch.projected_checks, 130);
+    assert_eq!(draws.scratch.host_admissions, 1);
+    assert_eq!(draws.instances.len(), 1);
+    let batch = &draws.view(frame.views()[0].id).unwrap().opaque()[0];
+    assert_eq!(scene.instances.draws[batch.draw].entity, visible);
+    assert!(batch.indirect.is_some());
+}
+
+#[test]
+fn indirect_outline_requests_only_sample_visible_host_variants() {
+    use nara_core::Affine3A;
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let shader = Material3d::from_wgsl(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f {return vec3f(1.0);}",
+    )
+    .unwrap();
+    let offscreen = Affine3A::from_translation(Vec3::X * 10.0);
+    let visible = world
+        .spawn((
+            multi_quads(&[offscreen, Affine3A::IDENTITY, offscreen, Affine3A::IDENTITY]),
+            shader.clone(),
+            crate::Outline3d::VISIBLE,
+        ))
+        .id();
+    world.spawn((multi_quads(&[offscreen]), shader, crate::Outline3d::VISIBLE));
+    let mut scene = Scene::default();
+    scene.capture(&world, &frame, true, &crate::gpu::LodViews::default());
+    let mut draws = ViewDraws::default();
+    draws.prepare(
+        &scene,
+        &frame,
+        Some(CullAdmission {
+            limits: indirect_limits(),
+            pool: &mut MeshPool::default(),
+            frame: 1,
+        }),
+        1.,
+    );
+    let view = draws.view(frame.views()[0].id).unwrap();
+    assert_eq!(view.materials.len(), 2);
+    assert_eq!(view.outline_materials.len(), 1);
+    let sample = &scene.instances.draws[*view.outline_materials.values().next().unwrap()];
+    assert_eq!(sample.entity, visible);
+    assert_eq!(sample.transform, Affine3A::IDENTITY);
+    let mut requests = crate::gpu::MaterialRequests::default();
+    requests.capture(
+        &scene,
+        view,
+        (wgpu::TextureFormat::Rgba16Float, crate::MsaaSamples::Off),
+        (true, false),
+    );
+    assert_eq!(requests.insertions, 5);
 }

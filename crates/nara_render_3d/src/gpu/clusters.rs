@@ -29,3 +29,7 @@ impl ClusterLists {
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/clusters/tests/render.rs"]
 mod render;
+
+#[cfg(test)]
+#[path = "../../tests/unit/gpu/clusters/adapter.rs"]
+mod adapter;

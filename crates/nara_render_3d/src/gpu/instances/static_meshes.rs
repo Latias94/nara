@@ -120,13 +120,11 @@ pub(super) struct StaticMeshes {
 }
 
 impl StaticMeshes {
-    // Live slots and last-good routing can change without a component write. Resolve
-    // them before any table edits release or compact the previous material slots.
-    fn collect_shaders(
-        column: &mut Column<Material3d>,
+    fn collect_values<T: Component>(
+        column: &mut Column<T>,
         cache: &mut HashMap<u32, CachedTable>,
         world: &World,
-        table: &mut InstanceTable,
+        mut differs: impl FnMut(Entity, &T, usize) -> bool,
         since: Tick,
         now: Tick,
     ) -> bool {
@@ -151,15 +149,7 @@ impl StaticMeshes {
                 if rows.offsets[row] == rows.offsets[row + 1] {
                     continue;
                 }
-                let draw = &table.draws[table.order[rows.offsets[row]]];
-                let old = table.materials.get(draw.material);
-                let shader = table.live_materials.resolve(world, Some(authored));
-                let inputs = MaterialInputs::new(old.source.as_ref(), shader);
-                if old.custom.as_ref().map(Material3d::material_gen)
-                    != shader.map(Material3d::material_gen)
-                    || MaterialRoute::new(&inputs, table.last_good.get(&entity).copied())
-                        != draw.route
-                {
+                if differs(entity, authored, rows.offsets[row]) {
                     rows.dirty.push(row);
                 }
             }
@@ -210,8 +200,18 @@ impl StaticMeshes {
                 && self.lightmaps == lightmaps
                 && self.origin == origin
                 && collect_changes(&mut self.material, world, since, now, cache)
-                && collect_changes(&mut self.instance, world, since, now, cache)
-                && Self::collect_shaders(shader, cache, world, table, since, now)
+                && Self::collect_values(&mut self.instance, cache, world, |_, value, order| {
+                    value.0.to_array().map(f32::to_bits) != table.data[table.order[order]].custom
+                }, since, now)
+                // Resolve live slots and last-good routing before any table edits.
+                && Self::collect_values(shader, cache, world, |entity, authored, order| {
+                    let draw = &table.draws[table.order[order]];
+                    let old = table.materials.get(draw.material);
+                    let shader = table.live_materials.resolve(world, Some(authored));
+                    let inputs = MaterialInputs::new(old.source.as_ref(), shader);
+                    old.authored_generation() != shader.map(Material3d::material_gen)
+                        || MaterialRoute::new(&inputs, table.last_good.get(&entity).copied()) != draw.route
+                }, since, now)
                 && collect_changes(&mut self.outline, world, since, now, cache)
                 && collect_changes(&mut self.layers, world, since, now, cache)
                 && collect_changes(&mut self.teleport, world, since, now, cache)

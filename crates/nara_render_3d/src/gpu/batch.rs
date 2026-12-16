@@ -22,7 +22,7 @@ use super::{
     gpu_driven::CullLimits,
     instances::Draw,
     local_shadows::LocalShadows,
-    pipeline::FrameMaterial,
+    pipeline::{FrameMaterial, MeshPipeline},
     scene::{Camera, Scene, ViewVisibility},
     shadows::Cascades,
 };
@@ -172,6 +172,9 @@ impl ViewDraws {
                     batches: Vec::new(),
                     materials: Vec::new(),
                     shadow_materials: Vec::new(),
+                    outline_materials: HashMap::new(),
+                    viewport: view.viewport,
+                    min_screen_pixels,
                     outlines: Vec::new(),
                     scene_color_opaque: 0,
                     transmission_opaque: 0,
@@ -189,6 +192,8 @@ impl ViewDraws {
             }
             let batches = &mut self.batches[slot];
             batches.camera = camera;
+            batches.viewport = view.viewport;
+            batches.min_screen_pixels = min_screen_pixels;
             batches.frustum = frustum;
             batches.shading = shading;
             batches.visibility = settings
@@ -266,6 +271,7 @@ impl ViewDraws {
                     )?
                 };
             batches.outlines.clear();
+            batches.outline_materials.clear();
             if scene.has_outlines
                 && index >= scene.first_outline_view
                 && settings.is_none_or(|view| view.outline.is_active())
@@ -276,6 +282,7 @@ impl ViewDraws {
                     &batches.batches,
                     &self.instances,
                     &mut batches.outlines,
+                    &mut batches.outline_materials,
                 )?;
             }
             batches.partition_layers(scene);
@@ -423,9 +430,9 @@ impl ViewDraws {
                     .custom
                     .as_ref()
                     .map_or(FrameMaterial::Stock, |m| select(draw.entity, m));
-                let mesh = super::pipeline::MeshPipeline {
+                let mesh = MeshPipeline {
                     indirect: sample.mesh.indirect,
-                    ..super::pipeline::MeshPipeline::for_draw(draw, material.alpha)
+                    ..MeshPipeline::for_draw(draw, material.alpha)
                 };
                 selected != sample.selected
                     || draw.route != sample.route
@@ -470,12 +477,14 @@ impl ViewDraws {
             )?;
             if !view.outlines.is_empty() {
                 view.outlines.clear();
+                view.outline_materials.clear();
                 outline_batches(
                     scene,
                     &view.frustum,
                     &view.batches,
                     &self.instances,
                     &mut view.outlines,
+                    &mut view.outline_materials,
                 )?;
             }
             view.partition_layers(scene);
@@ -532,7 +541,7 @@ impl ViewDraws {
 pub(super) struct MaterialSample {
     pub(super) index: usize,
     pub(super) layer: DrawLayer,
-    pub(super) mesh: super::pipeline::MeshPipeline,
+    pub(super) mesh: MeshPipeline,
     route: super::instances::MaterialRoute,
     selected: FrameMaterial,
 }
@@ -540,6 +549,9 @@ pub(super) struct MaterialSample {
 pub(super) struct ViewBatches {
     pub(super) materials: Vec<MaterialSample>,
     pub(super) shadow_materials: Vec<usize>,
+    pub(super) outline_materials: HashMap<(Entity, MeshPipeline), usize>,
+    pub(super) viewport: nara_render_core::ViewportRect,
+    pub(super) min_screen_pixels: f32,
     pub(super) camera: Camera,
     pub(super) frustum: Frustum,
     pub(super) shading: CameraShading3d,
@@ -755,6 +767,7 @@ fn outline_batches(
     batches: &[DrawBatch],
     instances: &[u32],
     outlines: &mut Vec<DrawBatch>,
+    materials: &mut HashMap<(Entity, MeshPipeline), usize>,
 ) -> Result<(), &'static str> {
     for batch in batches {
         let mut start = batch.instances.start;
@@ -769,6 +782,21 @@ fn outline_batches(
         for run in indices.chunk_by(|&first, &second| outlined(first) == outlined(second)) {
             let end = start + run.len() as u32;
             if outlined(run[0]).is_some() {
+                // A batch has one mesh variant but may contain several hosts.
+                let entity = |index: u32| scene.instances.draws[index as usize].entity;
+                for host in run.chunk_by(|&a, &b| entity(a) == entity(b)) {
+                    let index = host[0] as usize;
+                    let draw = &scene.instances.draws[index];
+                    let material = scene.instances.materials.get(draw.material);
+                    if material.custom.is_some() {
+                        materials
+                            .try_reserve(1)
+                            .map_err(|_| "3D outline materials")?;
+                        materials
+                            .entry((draw.entity, MeshPipeline::for_draw(draw, material.alpha)))
+                            .or_insert(index);
+                    }
+                }
                 outlines.try_reserve(1).map_err(|_| "3D outline batches")?;
                 outlines.push(DrawBatch {
                     draw: run[0] as usize,

@@ -70,20 +70,20 @@ impl LocalShadows {
         let budget = config.local_shadow_budget.min(capacity);
         if config.local_shadow_resolution == 0
             || budget == 0
-            || lights.local_shadow_candidates.is_empty()
+            || lights.local_shadow_candidates().is_empty()
         {
             return None;
         }
         let mut candidates: Vec<_> = lights
-            .local_shadow_candidates
+            .local_shadow_candidates()
             .iter()
             .filter(|&&(index, _)| {
-                let (center, radius) = lights.data[index].sphere();
+                let (center, radius) = lights.data()[index].sphere();
                 nara_core::BoundingSphere::new(center, radius)
                     .is_some_and(|sphere| frustum.intersects_sphere(sphere))
             })
             .map(|&(index, entity)| {
-                let light = &lights.data[index];
+                let light = &lights.data()[index];
                 (
                     index,
                     entity,
@@ -109,7 +109,7 @@ impl LocalShadows {
             if light.tile_count() > budget - tiles {
                 continue;
             }
-            let [_, normal_bias, softness, _] = lights.data[index].shadow_filter;
+            let [_, normal_bias, softness, _] = lights.data()[index].shadow_filter;
             let margin = projection_margin(NORMAL_OFFSET_TEXELS * normal_bias, softness, tile_side);
             if let Ok(projections) = light.projections(tile_side, margin) {
                 let mut matrices = [ShadowProjection {
@@ -148,7 +148,7 @@ impl LocalShadows {
 
 #[derive(Clone, Copy)]
 pub struct AtlasLayout {
-    pub extent: Extent2d,
+    extent: Extent2d,
     tile_side: u32,
 }
 
@@ -166,18 +166,22 @@ impl AtlasLayout {
     }
 
     pub fn new(tile_count: u32, tile_side: u32) -> Option<Self> {
-        if tile_count == 0 {
+        if tile_side < MIN_SIDE || !(1..=MAX_TILES).contains(&tile_count) {
             return None;
         }
         let columns = Self::columns(tile_count);
         let rows = tile_count.div_ceil(columns);
         Some(Self {
             extent: Extent2d {
-                width: columns * tile_side,
-                height: rows * tile_side,
+                width: columns.checked_mul(tile_side)?,
+                height: rows.checked_mul(tile_side)?,
             },
             tile_side,
         })
+    }
+
+    pub fn extent(self) -> Extent2d {
+        self.extent
     }
 
     pub fn tile(self, index: u32) -> ViewportRect {
@@ -191,12 +195,16 @@ impl AtlasLayout {
     }
 }
 
+/// Five 16-byte shader lanes: column-major world-to-clip matrix followed by
+/// the atlas rectangle (x, y, width, height) in physical pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct TileData {
     world_to_clip: [[f32; 4]; 4],
     atlas_rect: [u32; 4],
 }
+
+const _: () = assert!(size_of::<TileData>() == 5 * 16);
 
 impl TileData {
     pub fn new(matrix: Mat4, viewport: ViewportRect) -> Self {

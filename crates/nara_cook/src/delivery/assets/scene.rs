@@ -209,6 +209,7 @@ pub(super) fn record_component_links(
                 .and_then(nara_asset::AssetSlot::product_ref);
             for mesh in std::iter::once(&multi.mesh)
                 .chain(multi.lods.iter().map(|lod| &lod.mesh))
+                .chain(multi.shadow_proxy.iter())
                 .filter_map(nara_asset::AssetSlot::product_ref)
             {
                 links.record_draw(owner, mesh, multi_material.or(material));

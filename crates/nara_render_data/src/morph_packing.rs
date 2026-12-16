@@ -4,7 +4,6 @@ use nara_core::{Aabb3d, Vec3};
 pub struct MorphMesh {
     pub words: Vec<u32>,
     pub displacement: Vec<Option<Aabb3d>>,
-    pub frame_offset: Option<u32>,
 }
 
 // Every target has three (offset, count) pairs, for position, normal, and tangent deltas.
@@ -31,7 +30,6 @@ impl MorphMesh {
         Some(Self {
             words,
             displacement,
-            frame_offset: None,
         })
     }
 }

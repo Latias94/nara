@@ -1358,3 +1358,91 @@ fn shadow_proxy_padding_covers_large_mesh_without_changing_camera_bounds() {
     assert_eq!(table.host_spans().count(), 1);
     assert_eq!(table.host_variants(table.order.iter().copied()).count(), 2);
 }
+
+#[test]
+fn static_mesh_detects_bypassed_instance_bits_once() {
+    let mut world = World::new();
+    let mesh = Mesh3d::from_mesh(triangle(MeshAttributes::default()));
+    let ids: Vec<_> = world
+        .spawn_batch((0..3).map(|_| (mesh.clone(), MaterialInstanceData3d(Vec4::ZERO))))
+        .collect();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    world.increment_change_tick();
+    refresh(&mut table, &world);
+    assert_eq!(table.mesh_calls, 0);
+    let value = Vec4::new(-0.0, 0.0, 0.0, 0.0);
+    world
+        .get_mut::<MaterialInstanceData3d>(ids[1])
+        .unwrap()
+        .bypass_change_detection()
+        .0 = value;
+    let slot = table.authored_slot(ids[1]).unwrap();
+    assert_eq!(refresh(&mut table, &world), [slot]);
+    assert_eq!(table.mesh_calls, 1);
+    assert_eq!(table.data[slot].custom, value.to_array().map(f32::to_bits));
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(table.mesh_calls, 0);
+}
+
+#[test]
+fn static_mesh_textured_custom_material_keeps_authored_generation() {
+    use nara_asset::{
+        TextureRef,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    };
+    let mut world = World::new();
+    let handle = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    let image = |byte| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![byte; 4],
+        )
+        .unwrap()
+    };
+    world
+        .get_resource_or_init::<Assets<ImageAsset>>()
+        .insert(handle, image(255));
+    let shader = Material3d::from_wgsl(
+        "@group(3) @binding(4) var image: texture_2d<f32>;
+        fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            return textureLoad(image, vec2i(0), 0).rgb;
+        }",
+    )
+    .unwrap()
+    .with_texture(4, TextureRef::handle(handle))
+    .unwrap();
+    let authored = shader.material_gen();
+    world.spawn((
+        Mesh3d::from_mesh(triangle(MeshAttributes::default())),
+        shader,
+    ));
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let generation = |t: &InstanceTable| {
+        t.materials
+            .get(t.draws[0].material)
+            .custom
+            .as_ref()
+            .unwrap()
+            .material_gen()
+    };
+    let resident = generation(&table);
+    assert_ne!(authored, resident);
+    world.increment_change_tick();
+    for _ in 0..2 {
+        assert!(refresh(&mut table, &world).is_empty());
+        assert_eq!(table.mesh_calls, 0);
+        assert_eq!(generation(&table), resident);
+    }
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(handle, image(64));
+    refresh(&mut table, &world);
+    assert_ne!(generation(&table), resident);
+    assert_eq!(table.mesh_calls, 0);
+}

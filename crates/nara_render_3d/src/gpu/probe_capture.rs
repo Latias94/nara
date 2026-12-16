@@ -515,23 +515,23 @@ fn capture_face(
     data.camera_world_origin = origin.extend(0.0).to_array();
     data.eye = origin.extend(1.0).to_array();
     data.forward = direction.extend(0.0).to_array();
-    data.ambient = lights.ambient.extend(0.0).to_array();
+    data.ambient = lights.ambient().extend(0.0).to_array();
     data.fog = super::super::fog::ViewFog::default();
     data.counts = [
-        lights.data.len() as u32,
+        lights.data().len() as u32,
         0,
         0,
-        lights.directional_count as u32,
+        lights.directional_count() as u32,
     ];
     data.set_scene_color_viewport(viewport, extent);
     data.globals = wind.globals(request.absolute_origin());
-    let local = &lights.data[lights.directional_count..];
+    let local = &lights.data()[lights.directional_count()..];
     let grid = ClusterGrid::new(camera, viewport, Default::default());
     data.cluster = grid.view;
     let (words, _) = clusters.pack_view(
         (!local.is_empty()).then(|| {
             grid.assign(
-                lights.directional_count,
+                lights.directional_count(),
                 local.iter().map(LightData::sphere),
             )
         }),

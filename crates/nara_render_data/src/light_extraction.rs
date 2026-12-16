@@ -24,6 +24,9 @@ use nara_scene::components::{AmbientLight, DirectionalLight, PointLight, SpotLig
 use crate::local_shadows::LocalShadowLight;
 use nara_ecs::CachedQuery;
 
+/// Ten 16-byte shader lanes. Local position and range use world units,
+/// cone cutoffs are cosines, the shadow half-angle is in radians, and RGB
+/// radiance is linear. Atlas indices are one-based and cookie rectangles use pixels.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct LightData {
@@ -43,6 +46,8 @@ pub struct LightData {
     cookie_uv: [f32; 4],
     shadowmask_key: [u32; 4],
 }
+
+const _: () = assert!(size_of::<LightData>() == 10 * 16);
 
 impl LightData {
     const DIRECTIONAL: u32 = 0;
@@ -140,7 +145,7 @@ impl CookieWarnings {
         entity: Entity,
         cookie: &'a LightCookie3d,
         world: &'a World,
-        warned: Option<&mut EntityHashSet>,
+        warned: Option<&CookieWarnings>,
         report: &impl Fn(&Diagnostic),
     ) -> Option<&'a ImageAsset> {
         if !(cookie.intensity > 0.0 && cookie.intensity <= 1.0)
@@ -153,7 +158,13 @@ impl CookieWarnings {
         if image.format() == ImageFormat::Rgba8 && !image.flags().contains(ImageFlags::NORMAL_MAP) {
             return Some(image);
         }
-        if warned.is_none_or(|entities| entities.insert(entity)) {
+        if warned.is_none_or(|warnings| {
+            warnings
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(entity)
+        }) {
             report(&Diagnostic {
                 severity: DiagnosticSeverity::Warning,
                 code: Some("render3d.light_cookie.image_format".into()),
@@ -183,7 +194,7 @@ impl CapturedLight {
         entity: &EntityRef<'_>,
         transform: &GlobalTransform3d,
         world: &World,
-        warnings: Option<&mut EntityHashSet>,
+        warnings: Option<&CookieWarnings>,
         report: &impl Fn(&Diagnostic),
     ) -> Self {
         let Some(cookie) = entity.get::<LightCookie3d>() else {
@@ -241,11 +252,11 @@ impl SceneLights {
         report: impl Fn(&Diagnostic),
         shadowmask_key: impl Fn(Option<nara_scene::SceneInstanceId>, nara_core::EntityUuid) -> [u32; 4],
     ) {
-        let mut warned = world.get_resource::<CookieWarnings>().map(|warnings| {
+        let warned = world.get_resource::<CookieWarnings>();
+        if let Some(warnings) = warned {
             let mut entities = warnings.0.lock().unwrap_or_else(PoisonError::into_inner);
             entities.retain(|&entity| world.get::<LightCookie3d>(entity).is_some());
-            entities
-        });
+        }
         let light_shadowmask_key = |entity: &EntityRef<'_>| {
             entity.get::<EntityIdentity>().map_or([0; 4], |identity| {
                 let instance = entity.get::<SceneMember>().map(|member| member.0);
@@ -262,10 +273,10 @@ impl SceneLights {
                 self.ambient.push((layers(&entity), radiance));
             }
         }
-        let mut capture = |entity: &EntityRef<'_>,
-                           transform: &GlobalTransform3d,
-                           shadows,
-                           mut data: LightData| {
+        let capture = |entity: &EntityRef<'_>,
+                       transform: &GlobalTransform3d,
+                       shadows,
+                       mut data: LightData| {
             data.shadowmask_key = light_shadowmask_key(entity);
             data.shadow_filter = shadow_filter(entity, config);
             CapturedLight {
@@ -275,7 +286,7 @@ impl SceneLights {
                 data,
                 cookie: None,
             }
-            .with_cookie(entity, transform, world, warned.as_deref_mut(), &report)
+            .with_cookie(entity, transform, world, warned, &report)
         };
         for (entity, light, transform) in self.directional_query.iter(world) {
             if visible(&entity)
@@ -406,13 +417,14 @@ impl SceneLights {
     }
 }
 
+/// Layer-filtered lights. Directional lights precede local lights in `data()`.
 pub struct ViewLights {
-    pub ambient: Vec3,
-    pub directional_count: usize,
-    pub sun_entity: Option<Entity>,
-    pub sun_shadow: Option<usize>,
-    pub data: Vec<LightData>,
-    pub local_shadow_candidates: Vec<(usize, Entity)>,
+    ambient: Vec3,
+    directional_count: usize,
+    sun_entity: Option<Entity>,
+    sun_shadow: Option<usize>,
+    data: Vec<LightData>,
+    local_shadow_candidates: Vec<(usize, Entity)>,
     cookies: Vec<(usize, Entity, ImageAsset)>,
 }
 
@@ -426,6 +438,31 @@ impl ViewLights {
         local_shadow_candidates: Vec::new(),
         cookies: Vec::new(),
     };
+
+    pub fn ambient(&self) -> Vec3 {
+        self.ambient
+    }
+
+    pub fn directional_count(&self) -> usize {
+        self.directional_count
+    }
+
+    pub fn sun_entity(&self) -> Option<Entity> {
+        self.sun_entity
+    }
+
+    pub fn sun_shadow(&self) -> Option<usize> {
+        self.sun_shadow
+    }
+
+    pub fn data(&self) -> &[LightData] {
+        &self.data
+    }
+
+    /// Pairs of indices into `data()` and their owning entities.
+    pub fn local_shadow_candidates(&self) -> &[(usize, Entity)] {
+        &self.local_shadow_candidates
+    }
 
     fn push(&mut self, light: &CapturedLight) {
         if let Some(image) = &light.cookie {

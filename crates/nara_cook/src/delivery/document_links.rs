@@ -159,6 +159,7 @@ pub(crate) fn visit_component_links(
     if let Some(multi) = row.get::<MultiMesh3d>() {
         for mesh in std::iter::once(&multi.mesh)
             .chain(multi.lods.iter().map(|lod| &lod.mesh))
+            .chain(multi.shadow_proxy.iter())
             .filter_map(AssetSlot::product_ref)
         {
             visit(mesh, NpakEntryKind::Mesh, AssetReferenceDemand::Immediate);

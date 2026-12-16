@@ -553,8 +553,8 @@ impl Scene {
         let lights = self.lighting(layers);
         let fallback = Vec3::new(0.35, -0.85, -0.40).normalize();
         let sun_direction = (-lights.sun_direction()).normalize_or(fallback);
-        let sun_radiance = if lights.directional_count > 0 {
-            Vec3::from_array(lights.data[0].radiance)
+        let sun_radiance = if lights.directional_count() > 0 {
+            Vec3::from_array(lights.data()[0].radiance)
         } else {
             Vec3::ZERO
         };
@@ -584,7 +584,7 @@ impl Scene {
         crate::RenderFeature3dLighting {
             sun_direction,
             sun_radiance: sun_radiance.into(),
-            ambient_color: lights.ambient.into(),
+            ambient_color: lights.ambient().into(),
             sky_horizon: sky_horizon.into(),
             sky_zenith: sky_zenith.into(),
             fog: settings.and_then(|view| view.fog),
@@ -608,12 +608,12 @@ impl Scene {
             clip_to_world: camera.mapping.clip_to_world_matrix().to_cols_array_2d(),
             eye: camera.eye.to_array(),
             forward: camera.forward.extend(0.0).to_array(),
-            ambient: lights.ambient.extend(0.0).to_array(),
+            ambient: lights.ambient().extend(0.0).to_array(),
             counts: [
-                lights.data.len() as u32,
+                lights.data().len() as u32,
                 0,
                 0,
-                lights.directional_count as u32,
+                lights.directional_count() as u32,
             ],
             fog: self.view_fog(view.id, camera),
             environment: [intensity, sin, cos, 0.0],

@@ -47,10 +47,10 @@ impl Cascades {
         feature_bounds: &[Aabb3d],
     ) -> Option<Self> {
         let lighting = scene.lighting(visibility.layers);
-        let light = lighting.sun_shadow?;
+        let light = lighting.sun_shadow()?;
         let config = scene.shadow_config;
-        let [x, y, z, _] = lighting.data[light].direction_outer;
-        let [depth_bias, normal_bias, softness, _] = lighting.data[light].shadow_filter;
+        let [x, y, z, _] = lighting.data()[light].direction_outer;
+        let [depth_bias, normal_bias, softness, _] = lighting.data()[light].shadow_filter;
         let margin = projection_margin(NORMAL_OFFSET_TEXELS * normal_bias, softness, resolution);
         let light_direction = Vec3::new(x, y, z);
         let up = if light_direction.y.abs() < 0.95 {
@@ -183,7 +183,7 @@ impl Cascades {
             inverse_depth_spans,
             light,
             light_direction,
-            light_radiance: lighting.data[light].radiance.into(),
+            light_radiance: lighting.data()[light].radiance.into(),
             filter: Vec3::new(depth_bias, normal_bias, softness),
             overlap: config.cascade_overlap,
         })
@@ -411,7 +411,7 @@ impl Cache {
         let projections = std::array::from_fn(|i| (cameras[i].relative_clip, cameras[i].origin));
         let settings = (scene.shadow_config, scene.quality, driven, cameras.len());
         let light = (
-            scene.lighting(visibility.layers).sun_entity,
+            scene.lighting(visibility.layers).sun_entity(),
             cascades.light_direction,
             cascades.filter,
         );

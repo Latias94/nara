@@ -326,3 +326,46 @@ fn local_atlas_keeps_point_faces_across_quality_tiers_and_device_limits() {
         );
     }
 }
+
+#[test]
+fn cookie_callbacks_can_reenter_capture_without_holding_warning_lock() {
+    use std::cell::Cell;
+    let mut world = World::new();
+    world.init_resource::<CookieWarnings>();
+    let image = ImageAsset::new(
+        ImageExtent::new(4, 4),
+        ImageFormat::Bc7,
+        ImageColorSpace::Linear,
+        vec![0; 16],
+    )
+    .unwrap();
+    world.spawn((
+        DirectionalLight::default(),
+        EntityIdentity("0193a100-1111-7000-8000-000000000001".parse().unwrap()),
+        LightCookie3d::from_image(image),
+    ));
+    let warnings = &world.resource::<CookieWarnings>().0;
+    let reports = Cell::new(0);
+    let keys = Cell::new(0);
+    let config = ShadowConfig3d::default();
+    SceneLights::default().capture(
+        &world,
+        config,
+        |_| {
+            assert!(warnings.try_lock().is_ok());
+            reports.set(reports.get() + 1);
+            SceneLights::default().capture(
+                &world,
+                config,
+                |_| panic!("duplicate cookie warning"),
+                |_, _| [0; 4],
+            );
+        },
+        |_, _| {
+            assert!(warnings.try_lock().is_ok());
+            keys.set(keys.get() + 1);
+            [0; 4]
+        },
+    );
+    assert_eq!((keys.get(), reports.get()), (1, 1));
+}

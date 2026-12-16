@@ -268,7 +268,7 @@ impl FrameData {
             let batches = view_draws.view(view.id)?;
             let camera = batches.camera;
             let lights = scene.lighting(batches.visibility.layers);
-            let local_lights = &lights.data[lights.directional_count..];
+            let local_lights = &lights.data()[lights.directional_count()..];
             let local_shadows = batches.shadows.local.as_ref();
             let settings = scene.views.get(&view.id);
             let origin =
@@ -355,7 +355,7 @@ impl FrameData {
                     let (words, probe_offset) = cluster_lists.pack_view(
                         has_lights.then(|| {
                             grid.assign(
-                                lights.directional_count,
+                                lights.directional_count(),
                                 local_lights.iter().map(LightData::sphere),
                             )
                         }),
@@ -686,9 +686,9 @@ fn append_lighting(
     shadow_views: &mut Vec<ShadowCamera>,
 ) -> Result<LightBindings, WgpuRenderError> {
     let mut data = Vec::new();
-    data.try_reserve_exact(lights.data.len())
+    data.try_reserve_exact(lights.data().len())
         .map_err(|_| WgpuRenderError::Capacity("3D light data"))?;
-    data.extend(lights.data.iter().map(|light| light.relative_to(origin)));
+    data.extend(lights.data().iter().map(|light| light.relative_to(origin)));
     lights.apply_cookies(&mut data, |hash| lightmaps.cookie_region(hash));
     let Some(plan) = plan else {
         return Ok(LightBindings {

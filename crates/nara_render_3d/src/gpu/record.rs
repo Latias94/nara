@@ -127,12 +127,8 @@ impl Gpu3dPass {
             step,
             schedule::VIEW_METADATA | schedule::CLEAR | schedule::CLEAR_VIEWPORT
         ) {
-            self.mesh_presentation.record(
-                context.frame,
-                view.id,
-                &self.scene.instances,
-                std::iter::empty(),
-            );
+            self.mesh_presentation
+                .record(context.frame, view.id, &self.scene.instances, None);
             if step == schedule::VIEW_METADATA {
                 return Ok(());
             }
@@ -821,7 +817,7 @@ impl Gpu3dPass {
                     context.frame,
                     view.id,
                     &self.scene.instances,
-                    batches.mesh_slots(&self.draws.instances),
+                    Some((batches, &self.draws.instances)),
                 );
                 Ok(())
             }

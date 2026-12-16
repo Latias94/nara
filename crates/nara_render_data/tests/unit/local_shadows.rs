@@ -78,3 +78,24 @@ fn wide_spot_cones_reserve_three_texels_at_the_outer_edge() {
         assert!((margin - 3.0).abs() < 1e-4, "{half_angle}: {margin}");
     }
 }
+
+#[test]
+fn atlas_layout_rejects_invalid_tiles_and_overflow() {
+    for (count, side) in [
+        (0, MIN_SIDE),
+        (1, 0),
+        (1, MIN_SIDE - 1),
+        (MAX_TILES + 1, MIN_SIDE),
+        (2, u32::MAX),
+    ] {
+        assert!(AtlasLayout::new(count, side).is_none());
+    }
+    let layout = AtlasLayout::new(MAX_TILES, MIN_SIDE).unwrap();
+    let side = MAX_TILES_PER_AXIS * MIN_SIDE;
+    assert_eq!(layout.extent(), Extent2d::new(side, side).unwrap());
+    let last = layout.tile(MAX_TILES - 1);
+    assert_eq!(
+        (last.physical_x, last.physical_y),
+        (side - MIN_SIDE, side - MIN_SIDE)
+    );
+}

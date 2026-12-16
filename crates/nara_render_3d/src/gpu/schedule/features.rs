@@ -106,26 +106,20 @@ impl SharedPlan {
                     index,
                 };
                 let mut runs_compute = declared.flags.contains(FeatureFlags::EARLY_COMPUTE);
-                for output in declared
-                    .shared_writes
-                    .iter()
-                    .filter(|output| hook_enabled(output.hook, declared.flags, has_csm))
-                {
+                for output in declared.shared_writes {
                     let producer = location(output.hook);
-                    if matches!(
+                    // Cascade preparation may never run when all layers are reused or inactive.
+                    if !matches!(
                         output.hook,
-                        FeatureHook::ShadowDraw
-                            | FeatureHook::DepthDraw
-                            | FeatureHook::Draw
-                            | FeatureHook::LocalShadow
-                            | FeatureHook::Cull
-                            | FeatureHook::Motion
-                            | FeatureHook::Transparent
+                        FeatureHook::Compute | FeatureHook::DepthPrepare | FeatureHook::Prepare
                     ) {
                         return Err(plan
                             .metadata
                             .texture_error(output.key, producer, ErrorKind::InvalidWriteHook)
                             .into());
+                    }
+                    if !hook_enabled(output.hook, declared.flags, has_csm) {
+                        continue;
                     }
                     let Some(descriptor) = feature.texture_descriptor(view, output.key) else {
                         continue;

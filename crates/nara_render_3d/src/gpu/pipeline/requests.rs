@@ -77,7 +77,9 @@ impl MaterialRequests {
                 (wireframe, cloud),
                 sample.mesh.indirect,
             );
-            if outlines && !view.outlines.is_empty() && scene.outline(index).is_some() {
+        }
+        if outlines {
+            for &index in view.outline_materials.values() {
                 self.add(
                     scene,
                     index,

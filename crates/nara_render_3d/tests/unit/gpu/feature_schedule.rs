@@ -310,3 +310,25 @@ fn compute_only_rejects_raster_flags_even_without_shadow_cascades() {
         );
     }
 }
+
+#[test]
+fn shadow_prepare_can_read_but_cannot_produce_transient_textures() {
+    let mut descriptor = FeatureDescriptor {
+        flags: FeatureFlags::CAST_SHADOWS,
+        shared_writes: &[FeatureTextureWrite {
+            key: FIRST,
+            hook: FeatureHook::ShadowPrepare,
+        }],
+        ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+    };
+    let error = assert_error(&[descriptor], ErrorKind::InvalidWriteHook);
+    assert_eq!(error.key, FIRST);
+    assert_eq!(error.consumer.hook, FeatureHook::ShadowPrepare);
+    descriptor.shared_writes = &[];
+    descriptor.shared_reads = &[FeatureTextureRead {
+        key: FIRST,
+        hook: FeatureHook::ShadowPrepare,
+        optional: true,
+    }];
+    assert!(plan(&[descriptor]).is_ok());
+}

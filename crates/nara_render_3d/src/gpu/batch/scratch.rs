@@ -28,6 +28,23 @@ pub(in crate::gpu) struct BatchScratch {
 }
 
 impl BatchScratch {
+    fn too_small(
+        &mut self,
+        draw: &Draw,
+        clip: nara_core::Mat4,
+        viewport: [f32; 2],
+        minimum: f32,
+    ) -> bool {
+        minimum > 0.0
+            && draw.bounds.is_some_and(|bounds| {
+                #[cfg(test)]
+                {
+                    self.projected_checks += 1;
+                }
+                too_small_projected(bounds, clip, viewport, minimum)
+            })
+    }
+
     pub(in crate::gpu) fn append_probe(
         &mut self,
         scene: &Scene,
@@ -111,6 +128,11 @@ impl BatchScratch {
             let material = scene.instances.materials.get(draw.material);
             let layer = DrawLayer::for_view(material.alpha, draw, shading);
             let mesh = &draw.mesh.0;
+            let cpu_size = draw.multi.is_none()
+                || !scene.cpu_visibility.is_empty()
+                || scene.has_outlines
+                || draw.no_decal_receiver
+                || draw.has_lightmap_request();
             for &index in slots {
                 let draw = &scene.instances.draws[index];
                 let variant = 1u8 << draw.winding_variant();
@@ -131,6 +153,10 @@ impl BatchScratch {
                 }
                 // Camera-only rejection must leave the shadow caster set intact.
                 if !accepts(draw, material) {
+                    continue;
+                }
+                // Reject CPU consumers before reserving any mesh pool capacity.
+                if cpu_size && self.too_small(draw, clip, viewport_size, min_screen_pixels) {
                     continue;
                 }
                 let already_admitted = admitted & variant != 0;
@@ -182,20 +208,9 @@ impl BatchScratch {
                 } else {
                     false
                 };
-                // CPU-only consumers (including outlines and PVS) still need the size test.
-                if (!indirect
-                    || draw.multi.is_none()
-                    || !scene.cpu_visibility.is_empty()
-                    || scene.has_outlines
-                    || draw.no_decal_receiver)
-                    && min_screen_pixels > 0.0
-                    && draw.bounds.is_some_and(|b| {
-                        #[cfg(test)]
-                        {
-                            self.projected_checks += 1;
-                        }
-                        too_small_projected(b, clip, viewport_size, min_screen_pixels)
-                    })
+                if !cpu_size
+                    && !indirect
+                    && self.too_small(draw, clip, viewport_size, min_screen_pixels)
                 {
                     continue;
                 }

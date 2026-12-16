@@ -156,7 +156,8 @@ pub struct FeatureTextureRead {
     pub optional: bool,
 }
 
-/// A shared texture's first write. Compute and preparation hooks can encode writes.
+/// A shared texture's first write, at Compute, DepthPrepare or Prepare.
+/// ShadowPrepare can be skipped for every cascade and only supports reads.
 #[derive(Clone, Copy, Debug)]
 pub struct FeatureTextureWrite {
     pub key: GraphResourceKey,

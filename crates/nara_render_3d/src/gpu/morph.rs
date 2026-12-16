@@ -5,11 +5,16 @@ use nara_core::Aabb3d;
 
 use nara_render_core::gpu::mesh_asset::MeshKey;
 
+struct CachedMorph {
+    packed: MorphMesh,
+    frame_offset: Option<u32>,
+}
+
 /// One storage binding with an immutable mesh prefix and compact per-target weights.
 /// The CPU weight list never contains vertex deltas.
 #[derive(Default)]
 pub(super) struct MorphFrame {
-    meshes: HashMap<MeshKey, Option<MorphMesh>>,
+    meshes: HashMap<MeshKey, Option<CachedMorph>>,
     pub(super) words: Vec<u32>,
     current_words: usize,
     static_words: u32,
@@ -71,28 +76,30 @@ impl MorphFrame {
         if mesh_asset.morph_targets().is_empty() {
             return ([0; 4], Some(mesh_asset.bounds()));
         }
-        let packed = self
-            .meshes
-            .entry(mesh.clone())
-            .or_insert_with(|| MorphMesh::pack(mesh_asset));
-        let Some((draw, bounds)) = packed.as_mut().and_then(|packed| {
-            let mesh_offset = match packed.frame_offset {
+        let packed = self.meshes.entry(mesh.clone()).or_insert_with(|| {
+            MorphMesh::pack(mesh_asset).map(|packed| CachedMorph {
+                packed,
+                frame_offset: None,
+            })
+        });
+        let Some((draw, bounds)) = packed.as_mut().and_then(|mesh| {
+            let mesh_offset = match mesh.frame_offset {
                 Some(offset) => offset,
                 None => {
                     let offset = self.static_words;
                     self.static_words =
-                        offset.checked_add(u32::try_from(packed.words.len()).ok()?)?;
-                    packed.frame_offset = Some(offset);
+                        offset.checked_add(u32::try_from(mesh.packed.words.len()).ok()?)?;
+                    mesh.frame_offset = Some(offset);
                     offset
                 }
             };
             if weights.clone().all(|weight| weight == 0.) {
                 return Some(([0; 4], Some(mesh_asset.bounds())));
             }
-            let count = packed.displacement.len();
+            let count = mesh.packed.displacement.len();
             let weight_offset =
                 append_words(&mut self.words, weights.clone().map(f32::to_bits), count)?;
-            let bounds = displaced_bounds(mesh_asset.bounds(), &packed.displacement, weights);
+            let bounds = displaced_bounds(mesh_asset.bounds(), &mesh.packed.displacement, weights);
             Some((
                 [
                     mesh_offset,
@@ -199,11 +206,11 @@ impl MorphArena {
                         u64::from(src) * 4,
                         &buffer,
                         dst,
-                        mesh.words.len() as u64 * 4,
+                        mesh.packed.words.len() as u64 * 4,
                     );
                     self.pending_copy = true;
                 } else {
-                    let data = bytemuck::cast_slice(&mesh.words);
+                    let data = bytemuck::cast_slice(&mesh.packed.words);
                     context.write_buffer(&buffer, dst, data);
                     context.record_static_morph_upload(data.len());
                 }
