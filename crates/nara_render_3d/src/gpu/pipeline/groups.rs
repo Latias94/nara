@@ -674,13 +674,15 @@ impl Pipelines {
             self.compile_group(&mut group, shader, missing, frame)?;
             Ok(Arc::new(group))
         };
-        // Built-in stock pipelines are engine-authored and do not need async WebGPU
-        // error-scope validation; publishing immediately prevents frame-1 draws from
-        // missing the cache and compiling the same stock PSOs a second time on WebGPU.
-        let state = if shader.is_some() {
-            ValidationState::start(&device, create)
-        } else {
+        // On WebGPU (wasm), built-in stock pipelines are engine-authored and do not need
+        // async error-scope validation; publishing immediately prevents frame-1 draws from
+        // missing the cache and compiling the same stock PSOs a second time. On native,
+        // `ValidationState::start` is synchronous and still catches invalid prewarm targets.
+        let bypass_async_scope = cfg!(target_family = "wasm") && shader.is_none();
+        let state = if bypass_async_scope {
             ValidationState::Ready(create())
+        } else {
+            ValidationState::start(&device, create)
         };
         #[cfg(test)]
         let state = match state {
