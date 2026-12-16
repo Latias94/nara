@@ -163,6 +163,33 @@ mod native {
     }
 
     #[test]
+    fn tightened_collection_budget_quarantines_newer_revision() {
+        #[derive(Clone, Debug, PartialEq, Schema)]
+        #[schema(crate = "nara_reflect", id = "test.Queue", version = 1, transparent)]
+        struct Queue(Vec<u8>);
+        let initial = config();
+        let config = SaveManagerConfig::<Queue>::with_namespace(initial.namespace, initial.slot)
+            .with_limits(crate::SaveLimits::new(128, 1).unwrap());
+        let backend = MemorySaveBackend::default();
+        let writer = SaveStore::with_backend(backend.clone());
+        let slot = config.slot.as_str();
+        writer.save(slot, &Queue(vec![1])).unwrap();
+        let newer = Queue(vec![1, 2]);
+        let second = writer.save(slot, &newer).unwrap();
+        let mut session = Session::new(&config, SaveStore::with_backend(backend));
+        assert!(matches!(
+            block_on(session.advance(|_| unreachable!(), false)),
+            Err(SaveError::ElementBudgetExceeded { .. })
+        ));
+        assert!(session.view.snapshot.is_none());
+        session.queue(Queue(vec![3]), false);
+        assert!(
+            matches!(block_on(session.advance(|_| unreachable!(), true)), Err(SaveError::Quarantined { revision }) if revision == second.revision)
+        );
+        assert_eq!(writer.load::<Queue>(slot).unwrap(), newer);
+    }
+
+    #[test]
     fn managed_session_applies_slot_limits_before_publication() {
         let config = config().with_limits(crate::SaveLimits::new(1, 10).unwrap());
         let backend = MemorySaveBackend::default();

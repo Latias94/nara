@@ -174,6 +174,8 @@ impl LoadedSaveSlot {
             .primary()
             .ok_or_else(|| SaveError::NotFound(self.location.clone()))
             .and_then(read);
+        // A tighter policy does not invalidate a newer revision. Only damaged
+        // or missing copies allow recovery from a stale backup.
         match primary {
             Ok(value) => Ok(Some((value, SaveRecoverySource::Primary))),
             Err(

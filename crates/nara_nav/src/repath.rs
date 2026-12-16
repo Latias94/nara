@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use nara_ecs::Entity;
+use nara_ecs::{Entity, Res, ResMut};
 
 use crate::NavAreaMask;
 
@@ -23,6 +23,26 @@ impl NavRepathConfig {
 impl Default for NavRepathConfig {
     fn default() -> Self {
         Self::new(32)
+    }
+}
+
+// The first planner to run snapshots the policy for both dimensions. Each
+// steering state still owns its queue and counts admissions independently.
+#[derive(Default, nara_ecs::Resource)]
+pub(crate) struct RepathLatch(Option<(u64, NavRepathConfig)>);
+
+pub(crate) type RepathInputs<'w> = (Option<Res<'w, NavRepathConfig>>, ResMut<'w, RepathLatch>);
+
+impl RepathLatch {
+    pub(crate) fn at(&mut self, tick: u64, config: Option<&NavRepathConfig>) -> NavRepathConfig {
+        if let Some((latched_tick, policy)) = self.0
+            && latched_tick == tick
+        {
+            return policy;
+        }
+        let policy = config.copied().unwrap_or_default();
+        self.0 = Some((tick, policy));
+        policy
     }
 }
 

@@ -608,6 +608,17 @@ fn field_accessors(
     }
 }
 
+fn postcard_defaults(support: &TokenStream2) -> TokenStream2 {
+    quote! {
+        fn encode_postcard(&self) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
+            <Self as #support::Schema>::encode_postcard_with_limits(self, #support::PostcardLimits::default())
+        }
+        fn decode_postcard(bytes: &[u8]) -> ::core::result::Result<Self, #support::ComponentCodecError> {
+            <Self as #support::Schema>::decode_postcard_with_limits(bytes, #support::PostcardLimits::default())
+        }
+    }
+}
+
 fn postcard_methods(
     fields: &[PersistentField],
     skipped_decoders: &[TokenStream2],
@@ -650,11 +661,13 @@ fn postcard_methods(
     let validate_write = validator.map(|validate| quote!(#validate(self)?;));
     let validate_read = validator.map(|validate| quote!(#validate(&component)?;));
     let mutable = (!fields.is_empty()).then(|| quote!(mut));
+    let defaults = postcard_defaults(support);
     let budget = (!fields.is_empty())
-        .then(|| quote!(let mut budget = #support::PostcardElementBudget::default();));
+        .then(|| quote!(let mut budget = #support::PostcardElementBudget::with_limit(_limits.max_elements);));
     quote! {
         #support::__schema_postcard_methods! {
-            fn encode_postcard(&self) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
+            #defaults
+            fn encode_postcard_with_limits(&self, _limits: #support::PostcardLimits) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
                 #write_checks
                 #validate_write
                 let #mutable bytes = ::std::vec::Vec::new();
@@ -663,7 +676,7 @@ fn postcard_methods(
                 ::core::result::Result::Ok(bytes)
             }
 
-            fn decode_postcard(#mutable bytes: &[u8]) -> ::core::result::Result<Self, #support::ComponentCodecError> {
+            fn decode_postcard_with_limits(#mutable bytes: &[u8], _limits: #support::PostcardLimits) -> ::core::result::Result<Self, #support::ComponentCodecError> {
                 #budget
                 let component = #constructed;
                 #support::finish_postcard(bytes)?;

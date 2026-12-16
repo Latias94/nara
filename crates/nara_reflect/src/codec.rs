@@ -15,6 +15,9 @@ pub enum ComponentCodecError {
     #[error("component field '{field}' is read-only")]
     ReadOnlyField { field: String },
     #[cfg(feature = "postcard")]
+    #[error("Postcard collection element budget exceeded at field '{field}'")]
+    ElementBudgetExceeded { field: String },
+    #[cfg(feature = "postcard")]
     #[error("this component does not have a typed Postcard codec")]
     PostcardUnavailable,
     #[error("{0}")]

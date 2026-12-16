@@ -94,6 +94,34 @@ pub async fn run_indexed_db_browser_tests() {
         .await
         .unwrap();
 
+    #[derive(Schema)]
+    #[schema(
+        crate = "nara_reflect",
+        id = "test.WebChapters",
+        version = 1,
+        transparent
+    )]
+    struct Chapters(Vec<u8>);
+    let mut tight = indexed_db.clone();
+    tight.set_limits(crate::SaveLimits::new(128, 1).unwrap());
+    let request = SaveCommitRequest::put(
+        key.clone(),
+        Some(receipt.revision),
+        tight.new_operation_id().unwrap(),
+        &Chapters(vec![1, 2]),
+    )
+    .unwrap();
+    assert!(matches!(
+        tight
+            .commit_notifying(
+                request,
+                Some(Box::new(|| panic!("unexpected IndexedDB publication")))
+            )
+            .await,
+        Err(SaveError::ElementBudgetExceeded { .. })
+    ));
+    assert_progress(&indexed_db.load_slot(&key).await.unwrap().unwrap(), receipt);
+
     for exception in ["ReadOnlyError", "QuotaExceededError"] {
         let restore = deny_probe_write(&indexed_db.database, exception);
         let opened = ResilientWebSaveBackend::open(project, ROLE).await;

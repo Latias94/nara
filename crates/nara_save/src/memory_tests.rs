@@ -610,7 +610,10 @@ fn preflight_evidence_rejects_changed_primary_even_at_the_same_revision() {
     .unwrap()
     .prepare()
     .unwrap();
-    let evidence = request.verify_previous(record.as_ref().unwrap()).unwrap();
+    let evidence = request
+        .verify_previous(record.as_ref().unwrap())
+        .unwrap()
+        .unwrap();
     let mut changed_bytes = record.unwrap().encode();
     let replacement = Store::encode_snapshot(&Progress { checkpoint: 3 }).unwrap();
     let primary_offset = changed_bytes.len() - replacement.len();

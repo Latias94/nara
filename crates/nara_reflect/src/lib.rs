@@ -127,10 +127,11 @@ pub mod __macro_support {
     pub use crate::__schema_postcard_methods;
     #[cfg(feature = "postcard")]
     pub use crate::binary::{
-        PostcardElementBudget, PostcardField, PostcardReference, WriteField, check_postcard_choice,
-        finish_postcard, read_postcard_field, read_postcard_field_with_budget, read_tuple_field,
-        visit_postcard_field_references, visit_postcard_field_references_with_demand,
-        write_postcard_field, write_postcard_field_with_budget,
+        PostcardElementBudget, PostcardField, PostcardLimits, PostcardReference, WriteField,
+        check_postcard_choice, finish_postcard, read_postcard_field,
+        read_postcard_field_with_budget, read_tuple_field, visit_postcard_field_references,
+        visit_postcard_field_references_with_demand, write_postcard_field,
+        write_postcard_field_with_budget,
     };
     pub use crate::{
         AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentEnumVariant,
@@ -153,71 +154,38 @@ pub mod __macro_support {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __schema_postcard_methods {
-    // Bind the budgets in the derive's field codec locally. Validation and nested
-    // calls to other schemas must never inherit the caller's collection limit.
-    (
-        fn encode_postcard(&$this:ident) -> $encoded:ty { $($write:tt)* }
-        fn decode_postcard(mut $bytes:ident: &[u8]) -> $decoded:ty {
-            let mut $budget:ident = $default:expr;
-            $($read:tt)*
-        }
-        $($rest:item)*
-    ) => {
-        $crate::__schema_postcard_methods!(@defaults);
-        fn encode_postcard_with_limits(&$this, limits: $crate::PostcardLimits) -> $encoded {
-            $crate::__schema_postcard_methods!(@write limits [] $($write)*)
-        }
-        fn decode_postcard_with_limits(mut $bytes: &[u8], limits: $crate::PostcardLimits) -> $decoded {
-            let mut $budget = $crate::PostcardElementBudget::with_limit(limits.max_elements);
-            $($read)*
-        }
-        $($rest)*
-    };
-    // Keep the derive's range, choice and component checks before the field writes.
-    (@write $limits:ident [$($checks:tt)*] $($field:block)* let mut $bytes:ident = $init:expr;
-        let mut $budget:ident = $default:expr; $($fields:tt)*) => {{
-        $($checks)*
-        $($field)*
-        let mut $bytes = $init;
-        let mut $budget = $crate::PostcardElementBudget::with_limit($limits.max_elements);
-        $($fields)*
-    }};
-    (@write $limits:ident [$($checks:tt)*] $check:tt $($tail:tt)*) => {
-        $crate::__schema_postcard_methods!(@write $limits [$($checks)* $check] $($tail)*)
-    };
-    // Transparent and value schemas have one root field.
+    // A handwritten single-field codec can wrap the decoded field in a validated
+    // native type. Keep the conversion intact and budget the field as a whole.
     (
         fn encode_postcard(&$this:ident) -> $encoded:ty {
-            <$codec:ty as $schema:path>::encode_value_postcard($receiver:expr)
+            let mut $out:ident = $init:expr;
+            nara_reflect::__macro_support::write_postcard_field(&mut $dest:ident, $value:expr, $field:literal)?;
+            Ok($result:ident)
         }
-        fn decode_postcard($bytes:ident: &[u8]) -> $decoded:ty {
-            let $value:ident = <$ty:ty as $trait:path>::decode_value_postcard($input:ident)?;
-            $($wrap:tt)*
+        fn decode_postcard(mut $bytes:ident: &[u8]) -> $decoded:ty {
+            let $item:ident $(: $ty:ty)? = nara_reflect::__macro_support::read_postcard_field(&mut $src:ident, $name:literal)?;
+            $($finish:tt)*
         }
         $($rest:item)*
     ) => {
-        $crate::__schema_postcard_methods!(@defaults);
+        fn encode_postcard(&$this) -> $encoded {
+            <Self as $crate::Schema>::encode_postcard_with_limits($this, $crate::PostcardLimits::default())
+        }
+        fn decode_postcard($bytes: &[u8]) -> $decoded {
+            <Self as $crate::Schema>::decode_postcard_with_limits($bytes, $crate::PostcardLimits::default())
+        }
         fn encode_postcard_with_limits(&$this, limits: $crate::PostcardLimits) -> $encoded {
-            let mut bytes = ::std::vec::Vec::new();
+            let mut $out = $init;
             let mut budget = $crate::PostcardElementBudget::with_limit(limits.max_elements);
-            $crate::__macro_support::write_postcard_field_with_budget(&mut bytes, $receiver, "<root>", &mut budget)?;
-            ::core::result::Result::Ok(bytes)
+            $crate::__macro_support::write_postcard_field_with_budget(&mut $dest, $value, $field, &mut budget)?;
+            Ok($result)
         }
         fn decode_postcard_with_limits(mut $bytes: &[u8], limits: $crate::PostcardLimits) -> $decoded {
             let mut budget = $crate::PostcardElementBudget::with_limit(limits.max_elements);
-            let $value: $ty = $crate::__macro_support::read_postcard_field_with_budget(&mut $bytes, "<root>", &mut budget)?;
-            $crate::__macro_support::finish_postcard($bytes)?;
-            $($wrap)*
+            let $item $(: $ty)? = $crate::__macro_support::read_postcard_field_with_budget(&mut $src, $name, &mut budget)?;
+            $($finish)*
         }
         $($rest)*
-    };
-    (@defaults) => {
-        fn encode_postcard(&self) -> ::core::result::Result<::std::vec::Vec<u8>, $crate::ComponentCodecError> {
-            <Self as $crate::Schema>::encode_postcard_with_limits(self, $crate::PostcardLimits::default())
-        }
-        fn decode_postcard(bytes: &[u8]) -> ::core::result::Result<Self, $crate::ComponentCodecError> {
-            <Self as $crate::Schema>::decode_postcard_with_limits(bytes, $crate::PostcardLimits::default())
-        }
     };
     ($($items:item)*) => { $($items)* };
 }

@@ -540,13 +540,13 @@ fn commercial_snapshot_round_trips_through_file_and_async_store() {
         .with_limits(SaveLimits::new(payload.len() - 1, 120_000).unwrap());
     assert!(matches!(
         small.load::<City>("city"),
-        Err(SaveError::Corrupt { .. })
+        Err(SaveError::PayloadTooLarge(_))
     ));
     let few = Store::in_dir(directory.path())
         .with_limits(SaveLimits::new(payload.len(), 119_999).unwrap());
     assert!(matches!(
         few.load::<City>("city"),
-        Err(SaveError::Decode { .. })
+        Err(SaveError::ElementBudgetExceeded { .. })
     ));
     assert!(matches!(few.save("other", &city), Err(SaveError::Codec(_))));
 }
@@ -580,7 +580,7 @@ fn custom_limits_cover_import_storage_and_hard_ceilings() {
     block_on(writer.import_typed_async::<Blob>(&key, None, SaveOperationId(2), bytes)).unwrap();
     assert!(matches!(
         block_on(store.load_async::<Blob>(&key)),
-        Err(SaveError::Corrupt { .. })
+        Err(SaveError::PayloadTooLarge(_))
     ));
 }
 
@@ -610,7 +610,7 @@ fn caps_snapshot_size_before_touching_storage_and_bounds_container_reads() {
         .unwrap();
     assert!(matches!(
         store.load::<Blob>("slot"),
-        Err(SaveError::Corrupt { .. })
+        Err(SaveError::ContainerTooLarge(_))
     ));
 }
 
@@ -1285,4 +1285,112 @@ fn in_dir_constructed_after_concurrent_create_still_syncs_parent_directory() {
     assert!(matches!(failed_res, Err(SaveError::Io { path, .. }) if path == parent));
     assert_eq!(retry_res.unwrap().durability, SaveDurability::Strict);
     assert_eq!(first_res.unwrap().durability, SaveDurability::Strict);
+}
+
+#[derive(Debug, PartialEq, Schema)]
+#[schema(crate = "nara_reflect", id = "game.Progress", version = 3, transparent)]
+struct Chapters(Vec<u8>);
+
+#[test]
+fn tighter_limits_never_recover_or_overwrite_an_intact_newer_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Store::in_dir(dir.path());
+    let key = SaveSlotKey::new("chapters").unwrap();
+    let small = Chapters(vec![1]);
+    let large = Chapters(vec![1, 2, 3]);
+    writer.save(key.as_str(), &small).unwrap();
+    let second = writer.save(key.as_str(), &large).unwrap().revision;
+    assert_eq!(second.revision, 2);
+    let raw = block_on(writer.backend().load_slot(&key)).unwrap().unwrap();
+    assert!(raw.backup().is_some());
+    for limits in [
+        SaveLimits::new(64, 1).unwrap(),
+        SaveLimits::new(2, 8).unwrap(),
+    ] {
+        let reopened = Store::in_dir(dir.path()).with_limits(limits);
+        for error in [
+            block_on(writer.backend().load_slot(&key))
+                .unwrap()
+                .unwrap()
+                .with_limits(limits)
+                .decode::<Chapters>()
+                .unwrap_err(),
+            reopened
+                .load_with_backup::<Chapters>(key.as_str())
+                .unwrap_err(),
+            block_on(reopened.load_async::<Chapters>(&key)).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                SaveError::ElementBudgetExceeded { .. } | SaveError::PayloadTooLarge(_)
+            ));
+        }
+        assert!(reopened.save(key.as_str(), &small).is_err());
+        assert!(reopened.overwrite(key.as_str(), &small).is_err());
+        let current = writer.load_with_backup::<Chapters>(key.as_str()).unwrap();
+        assert_eq!(current.revision, Some(second));
+        assert_eq!(current.value, large);
+    }
+}
+
+#[test]
+fn typed_put_import_and_migration_obey_the_final_backend_budget() {
+    fn check<B: SaveBackend>(store: SaveStore<B>) {
+        let key = SaveSlotKey::new("chapters").unwrap();
+        let tight = SaveLimits::new(128, 1).unwrap();
+        let large = Chapters(vec![1, 2]);
+        let put = SaveCommitRequest::put(key.clone(), None, SaveOperationId(1), &large).unwrap();
+        let import = SaveCommitRequest::import_typed::<Chapters>(
+            key.clone(),
+            None,
+            SaveOperationId(2),
+            Store::encode_snapshot(&large).unwrap(),
+        )
+        .unwrap();
+        let mut changed = SaveCommitRequest::put_with_limits(
+            key.clone(),
+            None,
+            SaveOperationId(3),
+            &Chapters(vec![]),
+            tight,
+        )
+        .unwrap();
+        changed.mutation = put.mutation.clone();
+        let store = store.with_limits(tight);
+        let reject = |request: SaveCommitRequest| {
+            // IndexedDB calls the same preflight before opening its first transaction.
+            assert!(matches!(
+                request.clone().prepare_for(tight),
+                Err(SaveError::ElementBudgetExceeded { .. })
+            ));
+            assert!(matches!(
+                request.clone().with_limits(tight).prepare(),
+                Err(SaveError::ElementBudgetExceeded { .. })
+            ));
+            assert!(matches!(
+                block_on(store.backend().commit(request)),
+                Err(SaveError::ElementBudgetExceeded { .. })
+            ));
+        };
+        for request in [put, import, changed] {
+            reject(request);
+        }
+        let old = Progress { checkpoint: 1 };
+        let first = store.save(key.as_str(), &old).unwrap();
+        let raw = block_on(store.backend().load_slot(&key))
+            .unwrap()
+            .unwrap()
+            .with_limits(SaveLimits::default());
+        let migration = raw
+            .migration_request(key.clone(), SaveOperationId(4), |_: Progress| Ok(large))
+            .unwrap()
+            .unwrap();
+        reject(migration);
+        let current = store.load_with_backup::<Progress>(key.as_str()).unwrap();
+        assert_eq!(current.revision, Some(first.revision));
+        assert_eq!(current.value, old);
+    }
+    check(SaveStore::with_backend(MemorySaveBackend::default()));
+    let dir = tempfile::tempdir().unwrap();
+    check(Store::in_dir(dir.path()));
 }

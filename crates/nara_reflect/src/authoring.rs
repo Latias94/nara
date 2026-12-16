@@ -166,6 +166,8 @@ pub trait Schema: Send + Sync + Sized + 'static {
     }
 
     /// Decodes exactly one payload under an explicit collection budget.
+    /// Handwritten codecs with collections must implement this method and pass
+    /// the budget through to their inner decoder.
     #[cfg(feature = "postcard")]
     fn decode_postcard_with_limits(
         bytes: &[u8],

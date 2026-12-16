@@ -175,6 +175,7 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
     )
         .build_system(steering::update);
     app.init_resource::<NavRepathConfig>()?
+        .init_resource::<repath::RepathLatch>()?
         .init_resource::<NavSteeringState3d>()?
         .insert_resource(Nav3dRollbackGuard)?
         .init_resource::<origin::ObstacleOrigins>()?
@@ -252,6 +253,7 @@ impl Plugin for Nav2dPlugin {
         app.register_asset_loader(NavMesh2dLoader)?
             .init_resource::<NavMesh2dQuery>()?
             .init_resource::<NavRepathConfig>()?
+            .init_resource::<repath::RepathLatch>()?
             .init_resource::<NavSteeringState2d>()?
             .insert_resource(Nav2dRollbackGuard)?
             .configure_sets(

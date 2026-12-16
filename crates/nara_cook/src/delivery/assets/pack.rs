@@ -428,6 +428,20 @@ impl Pack {
         .filter_map(|(name, bytes)| Some((name, bytes?)))
     }
 
+    // Imports reserve product bytes before the boot closure is known. Charge the
+    // generated index once, using the actual contents of this delivery.
+    pub(in crate::delivery) fn check_total(&self, index: Option<&[u8]>) -> Result<(), NpakError> {
+        self.products
+            .values()
+            .map(|product| product.bytes.len())
+            .chain(index.map(<[u8]>::len))
+            .try_fold(self.limits.max_total_bytes, usize::checked_sub)
+            .ok_or(NpakError::InvalidHeader(
+                "cooked project payload byte budget exceeded",
+            ))?;
+        Ok(())
+    }
+
     pub(in crate::delivery) fn check_segment<'a>(
         &self,
         products: impl ExactSizeIterator<Item = &'a AssetProductRef>,
@@ -479,12 +493,12 @@ impl Pack {
                 "scene boot products exceed the residency budget",
             ));
         }
-        let index = encode_boot_index(entry_scene, boot)?;
+        let index = (entry_scene.is_some() || !boot.is_empty())
+            .then(|| encode_boot_index(entry_scene, boot))
+            .transpose()?;
+        self.check_total(index.as_deref())?;
         if matches!(kind, ArchiveKind::Standalone) {
-            self.check_segment(
-                self.products.keys(),
-                (entry_scene.is_some() || !boot.is_empty()).then_some(index.as_slice()),
-            )?;
+            self.check_segment(self.products.keys(), index.as_deref())?;
         }
         let mut entries = self
             .products
@@ -493,8 +507,8 @@ impl Pack {
                 NpakInput::for_product(reference, payload.kind, &payload.bytes, payload.compression)
             })
             .collect::<Vec<_>>();
-        if entry_scene.is_some() || !boot.is_empty() {
-            entries.push(boot_index_entry(&index));
+        if let Some(index) = &index {
+            entries.push(boot_index_entry(index));
         }
         let paths = self
             .paths

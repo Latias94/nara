@@ -1230,3 +1230,68 @@ fn wire_fingerprint_resolves_active_tombstone_variants_by_discriminant() {
         schema("Alpha", 13).postcard_schema_hash()
     );
 }
+
+#[cfg(feature = "postcard")]
+#[test]
+fn many_choice_fields_compile_and_validate_with_default_recursion_limit() {
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(id = "test.ManyChoices", version = 1)]
+    struct ManyChoices {
+        #[schema(choices("fast", "slow"))]
+        mode0: String,
+        #[schema(choices("fast", "slow"))]
+        mode1: String,
+        #[schema(choices("fast", "slow"))]
+        mode2: String,
+        #[schema(choices("fast", "slow"))]
+        mode3: String,
+        #[schema(choices("fast", "slow"))]
+        mode4: String,
+        #[schema(choices("fast", "slow"))]
+        mode5: String,
+        #[schema(choices("fast", "slow"))]
+        mode6: String,
+        #[schema(choices("fast", "slow"))]
+        mode7: String,
+        #[schema(choices("fast", "slow"))]
+        mode8: String,
+        #[schema(choices("fast", "slow"))]
+        mode9: String,
+        #[schema(choices("fast", "slow"))]
+        mode10: String,
+        #[schema(choices("fast", "slow"))]
+        mode11: String,
+        #[schema(choices("fast", "slow"))]
+        mode12: String,
+        #[schema(choices("fast", "slow"))]
+        mode13: String,
+        #[schema(choices("fast", "slow"))]
+        mode14: String,
+        #[schema(choices("fast", "slow"))]
+        mode15: String,
+    }
+    let mut value = ManyChoices {
+        mode0: "fast".into(),
+        mode1: "fast".into(),
+        mode2: "fast".into(),
+        mode3: "fast".into(),
+        mode4: "fast".into(),
+        mode5: "fast".into(),
+        mode6: "fast".into(),
+        mode7: "fast".into(),
+        mode8: "fast".into(),
+        mode9: "fast".into(),
+        mode10: "fast".into(),
+        mode11: "fast".into(),
+        mode12: "fast".into(),
+        mode13: "fast".into(),
+        mode14: "fast".into(),
+        mode15: "fast".into(),
+    };
+    let mut bytes = value.encode_postcard().unwrap();
+    assert_eq!(ManyChoices::decode_postcard(&bytes).unwrap(), value);
+    value.mode15 = "nope".into();
+    assert!(value.encode_postcard().is_err());
+    *bytes.last_mut().unwrap() = b'x';
+    assert!(ManyChoices::decode_postcard(&bytes).is_err());
+}

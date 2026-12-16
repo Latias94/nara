@@ -33,6 +33,10 @@ fn fixture(count: usize, tiled: bool) -> (App, Vec<Entity>) {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Nav2dPlugin, Nav3dPlugin))
         .unwrap();
+    populate(app, count, tiled)
+}
+
+fn populate(mut app: App, count: usize, tiled: bool) -> (App, Vec<Entity>) {
     surfaces(&mut app, tiled);
     let mut entities: Vec<_> = (0..count)
         .map(|_| {
@@ -70,6 +74,51 @@ fn assert_path(app: &App, id: Entity, expected: bool) {
         app.world().get::<NavAgent3d>(id).unwrap().has_path(),
         expected
     );
+}
+
+#[test]
+fn each_standalone_plugin_defaults_to_32_after_config_removal() {
+    for spatial in [false, true] {
+        let mut app = App::new();
+        if spatial {
+            app.add_plugins((AssetPlugin, Nav3dPlugin)).unwrap();
+        } else {
+            app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+        }
+        let (mut app, ids) = populate(app, 33, false);
+        app.world_mut()
+            .unwrap()
+            .remove_resource::<NavRepathConfig>();
+        step(&mut app);
+        for (index, id) in ids.into_iter().enumerate() {
+            let served = if spatial {
+                app.world().get::<NavAgent3d>(id).unwrap().has_path()
+            } else {
+                app.world().get::<NavAgent2d>(id).unwrap().has_path()
+            };
+            assert_eq!(served, index < 32);
+        }
+    }
+}
+
+#[test]
+fn changing_policy_between_planners_affects_both_on_the_next_tick() {
+    use nara_ecs::{IntoScheduleConfigs, ResMut};
+    use nara_nav::{Nav2dUpdateSet, Nav3dUpdateSet};
+    let (mut app, ids) = fixture(36, false);
+    app.add_systems(
+        nara_app::CoreStage::FixedUpdate,
+        (|mut policy: ResMut<NavRepathConfig>| *policy = NavRepathConfig::new(2))
+            .after(Nav2dUpdateSet)
+            .before(Nav3dUpdateSet),
+    )
+    .unwrap();
+    for count in [32, 34, 36] {
+        step(&mut app);
+        for (index, &id) in ids.iter().enumerate() {
+            assert_path(&app, id, index < count);
+        }
+    }
 }
 
 #[test]
@@ -538,6 +587,42 @@ mod rollback {
                 .unwrap();
         }
         digest.finish()
+    }
+
+    #[test]
+    fn restoring_absent_config_discards_the_abandoned_ticks_latched_policy() {
+        let (mut app, ids) = fixture(33, false);
+        app.world_mut()
+            .unwrap()
+            .remove_resource::<NavRepathConfig>();
+        let clock = app.capture_fixed_clock().unwrap();
+        let xy = NavCheckpoint2d::capture(app.world(), |_| true);
+        let xyz = NavCheckpoint3d::capture(app.world(), |_| true);
+        let before = digest(&app, &ids);
+        let first = ids[0];
+        let agents = (
+            app.world().get::<NavAgent2d>(first).unwrap().clone(),
+            app.world().get::<NavAgent3d>(first).unwrap().clone(),
+        );
+        app.world_mut()
+            .unwrap()
+            .insert_resource(NavRepathConfig::new(1));
+        step(&mut app);
+        assert_path(&app, first, true);
+        assert_path(&app, ids[1], false);
+        app.restore_fixed_clock(clock).unwrap();
+        let world = app.world_mut().unwrap();
+        xy.restore(world);
+        xyz.restore(world);
+        for &id in &ids {
+            world.entity_mut(id).insert(agents.clone());
+        }
+        assert!(!world.contains_resource::<NavRepathConfig>());
+        assert_eq!(digest(&app, &ids), before);
+        step(&mut app);
+        for (index, &id) in ids.iter().enumerate() {
+            assert_path(&app, id, index < 32);
+        }
     }
 
     #[test]

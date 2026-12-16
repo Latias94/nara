@@ -170,7 +170,9 @@ pub(crate) struct ElementBudgetExceeded;
 
 impl ElementBudgetExceeded {
     fn at_field(self, field: &str) -> ComponentCodecError {
-        ComponentCodecError::invalid_field(field, self.to_string())
+        ComponentCodecError::ElementBudgetExceeded {
+            field: field.into(),
+        }
     }
 }
 

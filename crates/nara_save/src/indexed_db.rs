@@ -301,7 +301,9 @@ impl IndexedDbSaveBackend {
                 self.transact(&slot_name, Transaction::Read, |_, record, _, _| Ok(record))
                     .await?
                     .as_ref()
-                    .and_then(|record| prepared.verify_previous(record))
+                    .map(|record| prepared.verify_previous(record))
+                    .transpose()?
+                    .flatten()
             } else {
                 None
             };
@@ -463,9 +465,10 @@ fn read_record(
     }
     let bytes = value
         .dyn_into::<Uint8Array>()
-        .ok()
-        .filter(|bytes| bytes.length() as usize <= SaveSlotRecord::max_encoded_bytes(limits))
-        .ok_or_else(|| corrupt(location, "invalid or oversized IndexedDB slot record"))?;
+        .map_err(|_| corrupt(location, "invalid IndexedDB slot record"))?;
+    if bytes.length() as usize > SaveSlotRecord::max_encoded_bytes(limits) {
+        return Err(SaveError::ContainerTooLarge(location.clone()));
+    }
     let record = SaveSlotRecord::decode_with_limits(&bytes.to_vec(), location.clone(), limits)?;
     if record.revision().incarnation != incarnation {
         return Err(corrupt(

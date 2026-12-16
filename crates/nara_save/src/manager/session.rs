@@ -39,6 +39,8 @@ pub(super) fn is_terminal_write_error(error: &SaveError) -> bool {
             | SaveError::InvalidAppId(_)
             | SaveError::WrongNamespace { .. }
             | SaveError::PayloadTooLarge(_)
+            | SaveError::ContainerTooLarge(_)
+            | SaveError::ElementBudgetExceeded { .. }
             | SaveError::InvalidSchemaVersion(_)
             | SaveError::Codec(_)
             | SaveError::UnsupportedFormatVersion(_)

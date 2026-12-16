@@ -205,7 +205,7 @@ pub struct SaveCommitRequest {
     pub mutation: SaveMutation,
     /// The verified source snapshot to keep as the backup after a typed schema migration.
     migration_evidence: Option<Box<record::MigrationEvidence>>,
-    validate_previous: Option<record::PreviousSchema>,
+    typed: Option<Box<record::TypedPayload>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +368,14 @@ pub enum SaveError {
     InvalidLimits,
     #[error("save payload of {0} bytes exceeds the configured limit")]
     PayloadTooLarge(usize),
+    #[error("save container at {0} exceeds the configured size limit")]
+    ContainerTooLarge(SaveLocation),
+    #[error("save collection budget exceeded at {path}: {source}")]
+    ElementBudgetExceeded {
+        path: SaveLocation,
+        #[source]
+        source: ComponentCodecError,
+    },
     #[error("schema version {0} is outside the NSAV range of 1..=65535")]
     InvalidSchemaVersion(u32),
     #[error("save schema version {found} does not match expected version {expected}")]

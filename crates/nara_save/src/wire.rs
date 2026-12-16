@@ -120,8 +120,8 @@ impl<'a> SaveFile<'a> {
                 _ => corrupt("truncated NSAV prefix"),
             });
         }
-        if !valid_size(bytes.len(), limits) {
-            return Err(corrupt("file size is outside the NSAV limits"));
+        if bytes.len() > limits.max_save_bytes() {
+            return Err(SaveError::PayloadTooLarge(bytes.len() - HEADER_BYTES));
         }
         let (Ok(version), Ok(flags), Ok(len), Ok(hash), Ok(checksum)) = (
             reader.u16(),
@@ -171,16 +171,22 @@ impl<'a> SaveFile<'a> {
             return Err(SaveError::SchemaHashMismatch);
         }
         T::decode_postcard_with_limits(self.payload(), limits.postcard()).map_err(|source| {
-            SaveError::Decode {
-                path: location(),
-                source,
+            let path = location();
+            match source {
+                ComponentCodecError::ElementBudgetExceeded { .. } => {
+                    SaveError::ElementBudgetExceeded { path, source }
+                }
+                _ => SaveError::Decode { path, source },
             }
         })
     }
 }
 
-pub(super) fn valid_size(size: usize, limits: SaveLimits) -> bool {
-    size >= HEADER_BYTES && size <= limits.max_save_bytes()
+// The NSAV digest binds the schema and payload. Only compare it after parsing.
+pub(super) fn stored_digest(bytes: &[u8]) -> [u8; 32] {
+    bytes[PREFIX_BYTES..HEADER_BYTES]
+        .try_into()
+        .expect("NSAV header")
 }
 
 pub(super) fn encode(

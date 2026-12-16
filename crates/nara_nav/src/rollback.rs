@@ -78,7 +78,7 @@ impl NavCheckpoint2d {
     }
 
     pub fn restore(&self, world: &mut World) {
-        restore(world, self.config.as_ref(), PartialEq::eq);
+        restore_repath(world, self.config.as_ref());
         restore(world, self.query.as_ref(), NavMesh2dQuery::checkpoint_eq);
         restore(world, self.steering.as_ref(), PartialEq::eq);
     }
@@ -177,7 +177,7 @@ impl NavCheckpoint3d {
     }
 
     pub fn restore(&self, world: &mut World) {
-        restore(world, self.config.as_ref(), PartialEq::eq);
+        restore_repath(world, self.config.as_ref());
         restore(world, self.query.as_ref(), NavMesh3dQuery::checkpoint_eq);
         restore(world, self.steering.as_ref(), PartialEq::eq);
         restore(world, self.origins.as_ref(), PartialEq::eq);
@@ -254,6 +254,14 @@ impl NavCheckpoint3d {
 
 #[cfg(feature = "3d")]
 pub use crate::tiled::rollback::tiled_bakes_are_checkpointable;
+
+fn restore_repath(world: &mut World, config: Option<&NavRepathConfig>) {
+    restore(world, config, PartialEq::eq);
+    // A replay can immediately reuse the tick number from the abandoned timeline.
+    if let Some(mut latch) = world.get_resource_mut::<crate::repath::RepathLatch>() {
+        *latch = Default::default();
+    }
+}
 
 fn restore<R: Resource<Mutability = Mutable> + Clone>(
     world: &mut World,

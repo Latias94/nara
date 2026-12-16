@@ -35,18 +35,25 @@ impl MigrationEvidence {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PreviousSchema(SaveSchema, fn(&[u8], SaveLimits) -> bool);
+#[derive(Debug, Clone)]
+pub(super) struct TypedPayload {
+    schema: SaveSchema,
+    digest: [u8; 32],
+    limits: SaveLimits,
+    validate: fn(&SaveFile<'_>, SaveSchema, SaveLimits, &SaveSlotKey) -> Result<(), SaveError>,
+}
 
-impl PreviousSchema {
-    fn of<T: Schema>(schema: SaveSchema) -> Self {
-        Self(schema, |bytes, limits| {
-            T::decode_postcard_with_limits(bytes, limits.postcard()).is_ok()
+impl TypedPayload {
+    fn of<T: Schema>(schema: SaveSchema, bytes: &[u8], limits: SaveLimits) -> Box<Self> {
+        Box::new(Self {
+            schema,
+            digest: wire::stored_digest(bytes),
+            limits: limits.bounded(),
+            validate: |file, schema, limits, key| {
+                file.decode_with_limits::<T>(schema, limits, || key.location())
+                    .map(drop)
+            },
         })
-    }
-
-    fn accepts(self, file: &SaveFile<'_>, limits: SaveLimits) -> bool {
-        file.schema == self.0 && (self.1)(file.payload(), limits)
     }
 }
 
@@ -64,7 +71,7 @@ impl SaveCommitRequest {
             mutation,
             limits: SaveLimits::default(),
             migration_evidence: None,
-            validate_previous: None,
+            typed: None,
         }
     }
 
@@ -120,6 +127,7 @@ impl SaveCommitRequest {
             &value.encode_postcard_with_limits(limits.postcard())?,
             limits,
         )?;
+        let typed = TypedPayload::of::<T>(schema, &bytes, limits);
         let mut request = Self::new(
             key,
             expected_revision,
@@ -127,7 +135,7 @@ impl SaveCommitRequest {
             SaveMutation::Put(bytes),
         )
         .with_limits(limits);
-        request.validate_previous = Some(PreviousSchema::of::<T>(schema));
+        request.typed = Some(typed);
         Ok(request)
     }
 
@@ -156,6 +164,7 @@ impl SaveCommitRequest {
         let file = SaveFile::parse_with_limits(&bytes, limits, || key.location())?;
         let schema = SaveSchema::of::<T>()?;
         file.decode_with_limits::<T>(schema, limits, || key.location())?;
+        let typed = TypedPayload::of::<T>(schema, &bytes, limits);
         let mut request = Self::new(
             key,
             expected_revision,
@@ -163,7 +172,7 @@ impl SaveCommitRequest {
             SaveMutation::Put(bytes),
         )
         .with_limits(limits);
-        request.validate_previous = Some(PreviousSchema::of::<T>(schema));
+        request.typed = Some(typed);
         Ok(request)
     }
 
@@ -207,7 +216,14 @@ impl SaveCommitRequest {
             if bytes.len() > self.limits.max_save_bytes() {
                 return Err(SaveError::PayloadTooLarge(bytes.len() - wire::HEADER_BYTES));
             }
-            SaveFile::parse_with_limits(bytes, self.limits, || self.key.location())?;
+            let file = SaveFile::parse_with_limits(bytes, self.limits, || self.key.location())?;
+            // A caller may replace the public mutation or narrow the policy after encoding.
+            if let Some(typed) = &self.typed
+                && (self.limits.max_collection_elements < typed.limits.max_collection_elements
+                    || wire::stored_digest(bytes) != typed.digest)
+            {
+                (typed.validate)(&file, typed.schema, self.limits, &self.key)?;
+            }
         }
         Ok(PreparedSaveCommit(self))
     }
@@ -232,23 +248,36 @@ impl PreparedSaveCommit {
     }
 
     /// Validates a prospective backup before a write transaction starts.
-    pub fn verify_previous(&self, record: &SaveSlotRecord) -> Option<VerifiedSavePrimary> {
+    pub fn verify_previous(
+        &self,
+        record: &SaveSlotRecord,
+    ) -> Result<Option<VerifiedSavePrimary>, SaveError> {
         if !self.may_rotate_primary() || self.0.expected_revision != Some(record.revision) {
-            return None;
+            return Ok(None);
         }
-        let previous = record.primary.as_deref()?;
+        let Some(previous) = record.primary.as_deref() else {
+            return Ok(None);
+        };
         let location = || self.key().location();
-        let file = SaveFile::parse_with_limits(previous, self.0.limits, location).ok()?;
-        let rotate = match self.0.validate_previous {
-            Some(schema) => schema.accepts(&file, self.0.limits),
+        let file = match SaveFile::parse_with_limits(previous, self.0.limits, location) {
+            Ok(file) => file,
+            Err(error @ SaveError::PayloadTooLarge(_)) => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        let rotate = match &self.0.typed {
+            Some(typed) => match (typed.validate)(&file, typed.schema, self.0.limits, self.key()) {
+                Ok(()) => true,
+                Err(error @ SaveError::ElementBudgetExceeded { .. }) => return Err(error),
+                Err(_) => false,
+            },
             None => !record.backup.as_deref().is_some_and(|bytes| {
                 SaveFile::parse_with_limits(bytes, self.0.limits, location).is_ok()
             }),
         };
-        rotate.then(|| VerifiedSavePrimary {
+        Ok(rotate.then(|| VerifiedSavePrimary {
             revision: record.revision,
             digest: blake3::hash(previous),
-        })
+        }))
     }
 }
 
@@ -279,21 +308,9 @@ impl SaveSlotRecord {
         PREFIX_BYTES + RECEIPT_LIMIT * RECEIPT_BYTES + DIGEST_BYTES + 2 * limits.max_save_bytes()
     }
 
-    pub(super) fn check_size(
-        &self,
-        limits: SaveLimits,
-        location: SaveLocation,
-    ) -> Result<(), SaveError> {
-        if self
-            .primary
-            .iter()
-            .chain(&self.backup)
-            .any(|bytes| bytes.len() > limits.max_save_bytes())
-        {
-            return Err(SaveError::Corrupt {
-                path: location,
-                reason: "save copy exceeds the configured limit",
-            });
+    pub(super) fn check_size(&self, limits: SaveLimits) -> Result<(), SaveError> {
+        for bytes in self.primary.iter().chain(&self.backup) {
+            check_copy_size(bytes.len(), limits)?;
         }
         Ok(())
     }
@@ -308,7 +325,9 @@ impl SaveSlotRecord {
     ) -> Result<SaveCommitReceipt, SaveError> {
         let verified = current
             .as_ref()
-            .and_then(|record| prepared.verify_previous(record));
+            .map(|record| prepared.verify_previous(record))
+            .transpose()?
+            .flatten();
         Self::apply_verified(current, incarnation, prepared, durability, verified)
     }
 
@@ -488,8 +507,9 @@ impl SaveSlotRecord {
                 _ => corrupt("truncated save container version"),
             })?;
         let (revision, tombstone, count, primary_len, backup_len) =
-            decode_prefix(&mut cursor, limits)
-                .ok_or_else(|| corrupt("invalid save container header"))?;
+            decode_prefix(&mut cursor).ok_or_else(|| corrupt("invalid save container header"))?;
+        check_copy_size(primary_len, limits)?;
+        check_copy_size(backup_len, limits)?;
         let metadata_len = PREFIX_BYTES + count * RECEIPT_BYTES;
         if bytes.len() < metadata_len + DIGEST_BYTES
             || bytes.len() > metadata_len + DIGEST_BYTES + primary_len + backup_len
@@ -529,10 +549,14 @@ impl SaveSlotRecord {
     }
 }
 
-fn decode_prefix(
-    cursor: &mut ByteReader<'_>,
-    limits: SaveLimits,
-) -> Option<(SaveRevision, bool, usize, usize, usize)> {
+fn check_copy_size(size: usize, limits: SaveLimits) -> Result<(), SaveError> {
+    if size > limits.max_save_bytes() {
+        return Err(SaveError::PayloadTooLarge(size - wire::HEADER_BYTES));
+    }
+    Ok(())
+}
+
+fn decode_prefix(cursor: &mut ByteReader<'_>) -> Option<(SaveRevision, bool, usize, usize, usize)> {
     let [flags, count] = cursor.array().ok()?;
     let count = usize::from(count);
     let revision = SaveRevision {
@@ -545,9 +569,7 @@ fn decode_prefix(
         return None;
     }
     let tombstone = match flags {
-        0 if wire::valid_size(primary, limits)
-            && (backup == 0 || wire::valid_size(backup, limits)) =>
-        {
+        0 if primary >= wire::HEADER_BYTES && (backup == 0 || backup >= wire::HEADER_BYTES) => {
             false
         }
         1 if primary == 0 && backup == 0 => true,

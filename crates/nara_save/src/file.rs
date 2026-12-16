@@ -503,11 +503,13 @@ fn read_regular_file(
         .len();
     let max = SaveSlotRecord::max_encoded_bytes(limits);
     if size > max as u64 {
-        return Err(corrupt("file size exceeds the save limit"));
+        return Err(SaveError::ContainerTooLarge(SaveLocation::File(
+            path.to_owned(),
+        )));
     }
     let bytes = read_bounded(&mut file, max).map_err(|error| {
         if error.kind() == io::ErrorKind::FileTooLarge {
-            corrupt("file size exceeds the save limit")
+            SaveError::ContainerTooLarge(SaveLocation::File(path.to_owned()))
         } else {
             path_error(path, error)
         }

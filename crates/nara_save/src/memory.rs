@@ -79,7 +79,7 @@ impl SaveBackend for MemorySaveBackend {
             let capabilities = self.capabilities();
             Ok(Some(match state.slots.get(key).and_then(Option::as_ref) {
                 Some(record) => {
-                    record.check_size(self.limits, key.location())?;
+                    record.check_size(self.limits)?;
                     record
                         .clone()
                         .into_loaded(capabilities, key.location())
@@ -114,7 +114,7 @@ impl SaveBackend for MemorySaveBackend {
             let incarnation = state.incarnation;
             let current = state.slots.entry(key.clone()).or_default();
             if let Some(record) = current.as_ref() {
-                record.check_size(self.limits, key.location())?;
+                record.check_size(self.limits)?;
             }
             let receipt =
                 SaveSlotRecord::apply(current, incarnation, prepared, SaveDurability::Volatile);
