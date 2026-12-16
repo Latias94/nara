@@ -20,6 +20,88 @@ fn offscreen_camera() -> Camera2d {
 }
 
 #[test]
+fn explicit_snapshot_and_same_key_queue_preserve_30k_sprite_order() {
+    for with_view in [false, true] {
+        let mut app = sprite_app();
+        app.init_resource::<batching::ExtractSpritesWithoutViews>()
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        if with_view {
+            world.spawn(offscreen_camera());
+        }
+        world
+            .spawn_batch((0..30_000).map(|_| {
+                (
+                    Sprite::from_color(Vec2::ONE, Color::WHITE),
+                    Transform2d::default(),
+                )
+            }))
+            .for_each(drop);
+        let mut runtime = start_runtime(app);
+        runtime.drive(Duration::ZERO).unwrap();
+        runtime.drive(Duration::ZERO).unwrap();
+        let world = runtime.world();
+        let extracted = world.resource::<ExtractedSprites>();
+        assert_eq!(extracted.len(), 30_000);
+        assert!(
+            extracted
+                .as_slice()
+                .windows(2)
+                .all(|pair| pair[0].entity.index_u32() < pair[1].entity.index_u32())
+        );
+        let queued = world.resource::<QueuedSpriteItems>();
+        let batches = world.resource::<SpriteBatches>();
+        assert_eq!(batches.len(), usize::from(with_view));
+        assert_eq!(queued.len(), if with_view { 30_000 } else { 0 });
+        assert_eq!(batches.total_instances(), queued.len());
+        for (index, item) in queued.as_slice().iter().enumerate() {
+            assert_eq!(item.entity, extracted.as_slice()[index].entity);
+            assert_eq!(item.source_order, index as u64);
+        }
+        assert!(extracted.snapshot.sprites_for_queue(false).is_empty());
+        let snapshot = extracted.clone();
+        assert!(std::ptr::eq(snapshot.as_slice(), extracted.as_slice()));
+        let retained = batches.clone();
+        let first = snapshot.as_slice()[0].entity;
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let mut sprite = world.get_mut::<Sprite>(first).unwrap();
+                    sprite.material.tint = Color::BLACK;
+                    sprite.sort_key = 1;
+                })
+            })
+            .unwrap();
+        runtime.drive(Duration::ZERO).unwrap();
+        assert!(
+            snapshot
+                .as_slice()
+                .iter()
+                .all(|item| item.color == Color::WHITE)
+        );
+        let world = runtime.world();
+        assert_eq!(
+            world.resource::<ExtractedSprites>().as_slice()[0].color,
+            Color::BLACK
+        );
+        let current = world.resource::<SpriteBatches>();
+        if with_view {
+            assert_eq!(retained.as_slice()[0].instances[0].color, Color::WHITE);
+            assert_eq!(current.len(), 2);
+            assert_eq!(current.as_slice()[1].instances[0].color, Color::BLACK);
+            #[cfg(feature = "wgpu")]
+            {
+                assert_eq!(retained.owners.as_ref().unwrap()[0], first);
+                assert_eq!(current.owners.as_ref().unwrap()[29_999], first);
+            }
+        } else {
+            assert!(current.is_empty());
+        }
+        runtime.finish().unwrap();
+    }
+}
+
+#[test]
 fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
     let mut app = sprite_app();
     let world = app.world_mut().unwrap();

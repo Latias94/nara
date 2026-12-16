@@ -286,7 +286,29 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
     assert_eq!(pixel(&pixels, WIDTH / 2, HEIGHT / 2), [0, 0, 255, 255]);
     assert_eq!(pixel(&pixels, 4, HEIGHT / 2), [0, 255, 0, 255]);
     capture(&runner, &steady, "50k-instances.png");
+    let steady_writes = steady.report.work.issued_buffer_write_calls;
     drop(steady);
+
+    for (indices, writes) in [
+        (vec![10, 11], 1),
+        (vec![0, 49_999], 2),
+        ((0..16).map(|i| 100 + i * 100).collect(), 16),
+    ] {
+        edit(&mut runner, |world| {
+            let mut mesh = world.get_mut::<MultiMesh2d>(entity).unwrap();
+            for &index in &indices {
+                instances[index].custom_data.x += 1.0;
+                mesh.instances
+                    .set_range(index, &instances[index..=index])
+                    .unwrap();
+            }
+        });
+        let frame = runner.step(STEP).unwrap();
+        let work = &frame.report.work;
+        assert_eq!(work.dirty_draw_slots, indices.len());
+        assert_eq!(work.draw_data_uploaded_bytes, indices.len() as u64 * 72);
+        assert_eq!(work.issued_buffer_write_calls, steady_writes + writes);
+    }
 
     // The initial 50,000 instances reserve the next power of two. A small growth reuses it.
     instances.push(MultiMesh2dInstance {
@@ -397,6 +419,30 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
         [0, 0, 255, 255]
     );
     drop(limited);
+    // Edits past the draw prefix must already be resident when the prefix grows.
+    edit(&mut runner, |world| {
+        let mut mesh = world.get_mut::<MultiMesh2d>(entity).unwrap();
+        let mut last = mesh.instances.as_slice()[50_000];
+        last.color = RED;
+        mesh.instances.set_range(50_000, &[last]).unwrap();
+    });
+    let hidden = runner.step(STEP).unwrap();
+    assert_eq!(hidden.report.work.draw_data_uploaded_bytes, 72);
+    drop(hidden);
+    edit(&mut runner, |world| {
+        world.get_mut::<MultiMesh2d>(entity).unwrap().visible_count = None;
+    });
+    let restored = runner.step(STEP).unwrap();
+    assert_eq!(restored.report.work.draw_data_uploaded_bytes, 0);
+    assert_eq!(
+        pixel(
+            &runner.readback_primary(&restored).unwrap(),
+            WIDTH / 2,
+            HEIGHT / 2
+        ),
+        [255, 0, 0, 255]
+    );
+    drop(restored);
     runner.renderer_mut().check_errors().unwrap();
     runner.finish().unwrap();
 }

@@ -3,6 +3,35 @@ use nara_render_core::gpu::OffscreenRunner;
 use super::*;
 
 #[test]
+fn multimesh_upload_coalesces_small_gaps_and_limits_fragmented_writes() {
+    let base = MultiMesh2dInstance::default();
+    let changed = MultiMesh2dInstance {
+        rotation: 1.0,
+        ..base
+    };
+    let mut data = MultiMesh2dInstances::new(vec![base; 1000]).unwrap();
+    let revision = data.revision();
+    data.set_ranges(&[(35, &[changed]), (17, &[changed]), (0, &[changed])])
+        .unwrap();
+    assert_eq!(upload_spans(&data, revision), [0..18, 35..36]);
+    let revision = data.revision();
+    for i in 0..17 {
+        data.set_range(100 + i * 20, &[changed]).unwrap();
+    }
+    assert_eq!(
+        upload_spans(&data, revision).as_slice(),
+        std::slice::from_ref(&(100..421))
+    );
+    let revision = data.revision();
+    data.set_ranges(&[(1, &[changed; 300]), (600, &[changed; 300])])
+        .unwrap();
+    assert_eq!(
+        upload_spans(&data, revision).as_slice(),
+        std::slice::from_ref(&(1..900))
+    );
+}
+
+#[test]
 #[ignore = "requires native Vulkan"]
 fn budget_evicts_the_least_recent_idle_revision_before_the_working_set() {
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();

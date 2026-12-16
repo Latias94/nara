@@ -130,9 +130,54 @@ impl TextureUvRect {
     }
 }
 
-#[derive(Debug, Default, Clone, Resource)]
+/// An immutable frame snapshot. Clones retain the captured geometry and image versions.
+#[derive(Debug, Default, Clone, PartialEq, Resource)]
 pub struct ExtractedSprites {
+    pub(super) snapshot: Arc<SpriteSnapshot>,
+}
+
+impl ExtractedSprites {
+    // Swap a completed frame into place. Never clone the old frame just to clear it.
+    pub(super) fn publish(&mut self, next: &mut SpriteSnapshot) {
+        if let Some(previous) = Arc::get_mut(&mut self.snapshot) {
+            std::mem::swap(previous, next);
+            next.clear();
+        } else {
+            self.snapshot = Arc::new(std::mem::take(next));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn push(&mut self, sprite: ExtractedSprite) {
+        Arc::make_mut(&mut self.snapshot).push(sprite);
+    }
+
+    #[cfg(test)]
+    pub(super) fn tilemaps(&self) -> &[ExtractedTilemap] {
+        self.snapshot.tilemaps()
+    }
+
+    /// Materializes the authored extraction order for inspection. Queue traverses chunks directly.
+    #[must_use]
+    pub fn as_slice(&self) -> &[ExtractedSprite] {
+        self.snapshot.as_slice()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.snapshot.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct SpriteSnapshot {
     sprites: Vec<ExtractedSprite>,
+    needs_texture_checks: bool,
     tilemaps: Vec<ExtractedTilemap>,
     tile_cells: usize,
     images: BTreeMap<AssetHandleId, Option<PreparedImageSnapshot>>,
@@ -140,7 +185,7 @@ pub struct ExtractedSprites {
     flattened: OnceLock<Arc<[ExtractedSprite]>>,
 }
 
-impl PartialEq for ExtractedSprites {
+impl PartialEq for SpriteSnapshot {
     fn eq(&self, other: &Self) -> bool {
         self.sprites == other.sprites
             && self.tilemaps == other.tilemaps
@@ -149,9 +194,11 @@ impl PartialEq for ExtractedSprites {
     }
 }
 
-impl ExtractedSprites {
-    pub(crate) fn push(&mut self, sprite: ExtractedSprite) {
+impl SpriteSnapshot {
+    pub(super) fn push(&mut self, sprite: ExtractedSprite) {
         self.flattened.take();
+        self.needs_texture_checks |=
+            sprite.material.texture.is_some() || sprite.texture_region != TextureUvRect::FULL;
         self.sprites.push(sprite);
     }
 
@@ -163,7 +210,8 @@ impl ExtractedSprites {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
+        self.needs_texture_checks = false;
         self.sprites.clear();
         self.tilemaps.clear();
         self.tile_cells = 0;
@@ -187,12 +235,12 @@ impl ExtractedSprites {
         self.images.get(&handle.id())?.as_ref()
     }
 
-    pub(super) fn pin_texture(
+    pub(super) fn pin_texture_extent(
         &mut self,
         texture: &TextureRef,
         server: Option<&AssetServer>,
         capture: impl FnOnce(Handle<ImageAsset>) -> Option<PreparedImageSnapshot>,
-    ) -> Option<PreparedTexture2d> {
+    ) -> Option<ImageExtent> {
         let handle = match texture {
             TextureRef::Image(AssetSlot::Handle(handle)) => *handle,
             TextureRef::Image(AssetSlot::Product(product)) => {
@@ -201,10 +249,32 @@ impl ExtractedSprites {
                     .entry(*product)
                     .or_insert_with(|| server?.get_product_handle(*product)))?
             }
-            _ => return self.texture(texture),
+            TextureRef::Image(AssetSlot::Inline(image)) => return Some(image.extent()),
+            TextureRef::RenderTarget(_) => return None,
         };
-        self.pin_image(handle, capture);
+        Some(self.pin_image(handle, capture)?.resource().extent())
+    }
+
+    pub(super) fn pin_texture(
+        &mut self,
+        texture: &TextureRef,
+        server: Option<&AssetServer>,
+        capture: impl FnOnce(Handle<ImageAsset>) -> Option<PreparedImageSnapshot>,
+    ) -> Option<PreparedTexture2d> {
+        self.pin_texture_extent(texture, server, capture);
         self.texture(texture)
+    }
+
+    pub(super) fn texture_ready(&self, texture: &TextureRef) -> bool {
+        match texture {
+            TextureRef::Image(AssetSlot::Handle(handle)) => self.image(*handle).is_some(),
+            TextureRef::Image(AssetSlot::Product(product)) => self
+                .products
+                .get(product)
+                .and_then(|handle| self.image((*handle)?))
+                .is_some(),
+            TextureRef::Image(AssetSlot::Inline(_)) | TextureRef::RenderTarget(_) => true,
+        }
     }
 
     pub(super) fn texture(&self, texture: &TextureRef) -> Option<PreparedTexture2d> {
@@ -223,7 +293,11 @@ impl ExtractedSprites {
         })
     }
 
-    pub(super) fn sprites(&self) -> &[ExtractedSprite] {
+    // Untextured, full-UV sprites cannot contribute any queue diagnostics.
+    pub(super) fn sprites_for_queue(&self, has_views: bool) -> &[ExtractedSprite] {
+        if !has_views && !self.needs_texture_checks {
+            return &[];
+        }
         &self.sprites
     }
 
@@ -231,9 +305,7 @@ impl ExtractedSprites {
         &self.tilemaps
     }
 
-    /// Materializes the authored extraction order for inspection. Queue traverses chunks directly.
-    #[must_use]
-    pub fn as_slice(&self) -> &[ExtractedSprite] {
+    fn as_slice(&self) -> &[ExtractedSprite] {
         if self.tilemaps.is_empty() {
             return &self.sprites;
         }
@@ -253,13 +325,8 @@ impl ExtractedSprites {
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.sprites.len() + self.tile_cells
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
@@ -412,6 +479,7 @@ impl PreparedTexture2d {
         }
     }
 
+    #[cfg(feature = "wgpu")]
     pub(crate) fn extent(&self) -> Option<ImageExtent> {
         match self {
             Self::Image(image) | Self::Product(_, image) => Some(image.resource().extent()),
@@ -494,8 +562,14 @@ impl QueuedSpriteItems {
     }
 
     pub(crate) fn sort(&mut self) {
-        self.items
-            .sort_by(crate::sprite_render::queue::compare_queued_sprite_items);
+        use super::queue::compare_queued_sprite_items;
+        // Stable sorting large records allocates scratch even for an ordered run.
+        if !self
+            .items
+            .is_sorted_by(|a, b| !compare_queued_sprite_items(a, b).is_gt())
+        {
+            self.items.sort_by(compare_queued_sprite_items);
+        }
     }
 
     #[must_use]

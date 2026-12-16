@@ -21,6 +21,7 @@ mod auto_exposure3d;
 mod canvas_group_2d;
 mod components2d;
 mod components3d;
+mod dirty_revision;
 pub mod geometry;
 mod gi3d;
 mod gpu_particle_playback;

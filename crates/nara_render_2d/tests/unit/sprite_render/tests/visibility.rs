@@ -3,6 +3,26 @@ use nara_core::Mat3;
 use nara_ecs::bevy_ecs::system::RunSystemOnce;
 
 #[test]
+fn no_view_queue_preserves_validation_and_missing_texture_counts() {
+    let mut missing = placeholder_extracted_sprite();
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    missing.material.texture = Some(nara_asset::TextureRef::handle(handle));
+    let mut invalid = missing.clone();
+    invalid.texture_region.min.x = f32::NAN;
+    let sprites = [placeholder_extracted_sprite(), missing, invalid];
+    let (queued, stats) = run_queue(&sprites, &[]);
+    assert!(queued.is_empty());
+    assert_eq!(stats.invalid_texture_regions, 1);
+    assert_eq!(stats.unprepared_textures, 1);
+    let (_, visible) = run_queue(&sprites, &[clip_view()]);
+    assert_eq!(
+        visible.invalid_texture_regions,
+        stats.invalid_texture_regions
+    );
+    assert_eq!(visible.unprepared_textures, stats.unprepared_textures);
+}
+
+#[test]
 fn clip_bounds_keep_touching_affine_and_uncertain_quads() {
     let half_x = Vec2::new(0.5, 0.0);
     let half_y = Vec2::new(0.0, 0.5);

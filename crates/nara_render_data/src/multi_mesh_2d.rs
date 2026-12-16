@@ -15,6 +15,7 @@ use nara_reflect::{
 };
 use nara_scene::spatial::Transform2d;
 
+use crate::dirty_revision::{DirtyRevisionHistory, apply_edits, plan_edits};
 use crate::{AlphaMode, TextureRef, TextureRegion};
 
 /// One quad in a [`MultiMesh2d`], in the owning entity's local space.
@@ -55,13 +56,16 @@ pub struct Aabb2d {
     pub max: Vec2,
 }
 
-/// Immutable instance storage. Cloning shares the slice, revision and bounds.
+const CHUNK_SIZE: usize = 256;
+
+/// Validated instance storage. Cloning shares the slice, history and chunk bounds.
 #[derive(Debug, Clone, Default)]
 pub struct MultiMesh2dInstances {
     instances: Arc<[MultiMesh2dInstance]>,
     revision: Arc<u64>,
     bounds: Option<InstanceBounds>,
-    edit: Option<(u64, Range<usize>)>,
+    chunks: Arc<[InstanceBounds]>,
+    history: DirtyRevisionHistory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,56 +98,27 @@ impl MultiMesh2dInstances {
         instances: impl Into<Arc<[MultiMesh2dInstance]>>,
     ) -> Result<Self, MultiMesh2dInstancesError> {
         let instances = instances.into();
-        let bounds = Self::bounds(&instances, 0)?;
+        let mut chunks = Vec::with_capacity(instances.len().div_ceil(CHUNK_SIZE));
+        for (index, chunk) in instances.chunks(CHUNK_SIZE).enumerate() {
+            let mut bounds = None;
+            for (offset, instance) in chunk.iter().enumerate() {
+                let next = InstanceBounds::of(instance);
+                if !instance.valid_appearance() || !next.is_finite() {
+                    return Err(MultiMesh2dInstancesError::InvalidInstance(
+                        index * CHUNK_SIZE + offset,
+                    ));
+                }
+                bounds = Some(bounds.map_or(next, |prior| InstanceBounds::union(prior, next)));
+            }
+            chunks.push(bounds.unwrap());
+        }
         Ok(Self {
             instances,
             revision: next_revision()?,
-            bounds,
-            edit: None,
+            bounds: chunks.iter().copied().reduce(InstanceBounds::union),
+            chunks: chunks.into(),
+            history: DirtyRevisionHistory::default(),
         })
-    }
-
-    fn bounds(
-        instances: &[MultiMesh2dInstance],
-        first: usize,
-    ) -> Result<Option<InstanceBounds>, MultiMesh2dInstancesError> {
-        let mut bounds: Option<InstanceBounds> = None;
-        for (index, instance) in instances.iter().enumerate() {
-            let center = instance.translation;
-            let (sin, cos) = instance.rotation.sin_cos();
-            let x = (Vec2::new(cos, sin) * instance.scale.x).abs();
-            let y = (Vec2::new(-sin, cos) * instance.scale.y).abs();
-            let half = x * 0.5 + y * 0.5;
-            let (min, max) = (center - half, center + half);
-            let color = instance.color;
-            if !min.is_finite()
-                || !max.is_finite()
-                || !instance.custom_data.is_finite()
-                || !Vec4::new(color.r, color.g, color.b, color.a).is_finite()
-                || !instance.uv_rect.is_valid_uv()
-            {
-                return Err(MultiMesh2dInstancesError::InvalidInstance(first + index));
-            }
-            if let Some(bounds) = &mut bounds {
-                bounds.unit.min = bounds.unit.min.min(min);
-                bounds.unit.max = bounds.unit.max.max(max);
-                bounds.centers.min = bounds.centers.min.min(center);
-                bounds.centers.max = bounds.centers.max.max(center);
-                bounds.max_x_axis = bounds.max_x_axis.max(x);
-                bounds.max_y_axis = bounds.max_y_axis.max(y);
-            } else {
-                bounds = Some(InstanceBounds {
-                    unit: Aabb2d { min, max },
-                    centers: Aabb2d {
-                        min: center,
-                        max: center,
-                    },
-                    max_x_axis: x,
-                    max_y_axis: y,
-                });
-            }
-        }
-        Ok(bounds)
     }
 
     /// Edits a contiguous range, preserving the count and every instance ordinal.
@@ -152,42 +127,72 @@ impl MultiMesh2dInstances {
         first: usize,
         instances: &[MultiMesh2dInstance],
     ) -> Result<(), MultiMesh2dInstancesError> {
-        let end = first
-            .checked_add(instances.len())
-            .ok_or(MultiMesh2dInstancesError::OutOfRange)?;
-        let range = first..end;
-        let old = self
-            .instances
-            .get(range.clone())
-            .ok_or(MultiMesh2dInstancesError::OutOfRange)?;
-        if old != instances {
-            let bounds = [
-                Self::bounds(&self.instances[..first], 0)?,
-                Self::bounds(instances, first)?,
-                Self::bounds(&self.instances[end..], end)?,
-            ]
-            .into_iter()
-            .flatten()
-            .reduce(InstanceBounds::union);
-            let revision = next_revision()?;
-            Arc::make_mut(&mut self.instances)[range.clone()].copy_from_slice(instances);
-            self.edit = Some((self.revision(), range));
-            self.revision = revision;
-            self.bounds = bounds;
+        self.set_ranges(&[(first, instances)])
+    }
+
+    /// Atomically replaces ranges in input order. Later entries win overlaps.
+    /// Every entry must be valid. Only a net change publishes a new revision.
+    pub fn set_ranges(
+        &mut self,
+        edits: &[(usize, &[MultiMesh2dInstance])],
+    ) -> Result<(), MultiMesh2dInstancesError> {
+        let mut dirty_chunks = Vec::new();
+        let spans = plan_edits(
+            &self.instances,
+            edits,
+            MultiMesh2dInstancesError::OutOfRange,
+            |index, old, new| {
+                // Equal transforms have already passed the finite projected-extrema check.
+                if !new.valid_appearance()
+                    || (!old.same_geometry(new) && !InstanceBounds::of(new).is_finite())
+                {
+                    return Err(MultiMesh2dInstancesError::InvalidInstance(index));
+                }
+                Ok(())
+            },
+            |index, old, new| {
+                let chunk = index / CHUNK_SIZE;
+                if !old.same_geometry(new) && dirty_chunks.last() != Some(&chunk) {
+                    dirty_chunks.push(chunk);
+                }
+            },
+        )?;
+        if spans.is_empty() {
+            return Ok(());
         }
+        let revision = next_revision()?;
+        apply_edits(&mut self.instances, edits);
+        if !dirty_chunks.is_empty() {
+            let chunks = Arc::make_mut(&mut self.chunks);
+            for chunk in dirty_chunks {
+                let first = chunk * CHUNK_SIZE;
+                let end = (first + CHUNK_SIZE).min(self.instances.len());
+                chunks[chunk] = self.instances[first..end]
+                    .iter()
+                    .map(InstanceBounds::of)
+                    .reduce(InstanceBounds::union)
+                    .unwrap();
+            }
+            self.bounds = chunks.iter().copied().reduce(InstanceBounds::union);
+        }
+        self.history.record(self.revision(), spans);
+        self.revision = revision;
         Ok(())
     }
 
-    /// Returns a contiguous upload range relative to the given resident revision.
+    /// The smallest range covering [`Self::dirty_spans_since`], or `0..0` if unchanged.
     #[must_use]
     pub fn dirty_range_since(&self, revision: u64) -> Range<usize> {
-        if self.revision() == revision {
-            return 0..0;
-        }
-        match &self.edit {
-            Some((prior, range)) if *prior == revision => range.clone(),
-            _ => 0..self.instances.len(),
-        }
+        self.history
+            .range(revision, self.revision(), self.instances.len())
+    }
+
+    /// Sorted disjoint changes across the last 32 edits, including hidden instances.
+    /// Unknown or expired revisions require the entire current slice.
+    #[must_use]
+    pub fn dirty_spans_since(&self, revision: u64) -> Vec<Range<usize>> {
+        self.history
+            .spans(revision, self.revision(), self.instances.len())
     }
 
     #[must_use]
@@ -221,7 +226,48 @@ impl MultiMesh2dInstances {
     }
 }
 
+impl MultiMesh2dInstance {
+    fn same_geometry(&self, other: &Self) -> bool {
+        self.translation == other.translation
+            && self.rotation == other.rotation
+            && self.scale == other.scale
+    }
+
+    fn valid_appearance(&self) -> bool {
+        let color = self.color;
+        self.custom_data.is_finite()
+            && Vec4::new(color.r, color.g, color.b, color.a).is_finite()
+            && self.uv_rect.is_valid_uv()
+    }
+}
+
 impl InstanceBounds {
+    fn of(instance: &MultiMesh2dInstance) -> Self {
+        #[cfg(test)]
+        bounds_tests::EVALUATIONS.set(bounds_tests::EVALUATIONS.get() + 1);
+        let center = instance.translation;
+        let (sin, cos) = instance.rotation.sin_cos();
+        let x = (Vec2::new(cos, sin) * instance.scale.x).abs();
+        let y = (Vec2::new(-sin, cos) * instance.scale.y).abs();
+        let half = x * 0.5 + y * 0.5;
+        Self {
+            unit: Aabb2d {
+                min: center - half,
+                max: center + half,
+            },
+            centers: Aabb2d {
+                min: center,
+                max: center,
+            },
+            max_x_axis: x,
+            max_y_axis: y,
+        }
+    }
+
+    fn is_finite(self) -> bool {
+        self.unit.min.is_finite() && self.unit.max.is_finite()
+    }
+
     fn union(self, other: Self) -> Self {
         Self {
             unit: Aabb2d {
@@ -387,6 +433,10 @@ impl MultiMesh2d {
         self
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/multi_mesh_2d.rs"]
+mod bounds_tests;
 
 #[cfg(test)]
 mod tests {

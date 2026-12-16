@@ -33,7 +33,11 @@ fn instance_edits_validate_atomically_and_keep_the_changed_range() {
     assert_eq!(instances.revision(), revision);
     assert_eq!(instances.as_slice()[1].color, Vec4::ONE);
     instances.set_range(0, &[red]).unwrap();
-    assert_eq!(instances.dirty_range_since(original.revision()), 0..5);
+    assert_eq!(instances.dirty_range_since(original.revision()), 0..4);
+    assert_eq!(
+        instances.dirty_spans_since(original.revision()),
+        [0..1, 3..4]
+    );
 }
 
 #[test]
