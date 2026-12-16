@@ -152,6 +152,7 @@ impl EditorViewport {
             },
             ViewportProjection3D::Orthographic { .. } => ViewportProjection3D::default(),
         };
+        self.cancel_initial_frame();
         if self.camera_3d.set_projection(next).is_none() {
             return false;
         }
@@ -272,10 +273,16 @@ impl EditorViewport {
         if self.drag.is_some() {
             return;
         }
+        self.cancel_initial_frame();
         self.mode = match self.mode {
             ViewportMode::TwoD => ViewportMode::ThreeD,
             ViewportMode::ThreeD => ViewportMode::TwoD,
         };
+        if self.mode == ViewportMode::TwoD
+            && let Some(gpu) = &mut self.gpu
+        {
+            gpu.update_spatial_overlay(None);
+        }
         self.manual_mode = true;
         self.dirty = true;
     }
@@ -343,12 +350,11 @@ impl EditorViewport {
             grid: self.show_grid.then(OverlayGrid3d::default),
             ..Default::default()
         };
-        let selected: std::collections::HashSet<_> = snapshot.selection.iter().copied().collect();
         self.visible_spatial_count = 0;
         for (id, marker, world) in self.scene.visible_3d() {
             self.visible_spatial_count += 1;
             let bounds = marker.bounds;
-            let is_selected = selected.contains(&id);
+            let is_selected = self.scene.selected_3d(id);
             let selected_stroke = OverlayStroke::new(Color::rgb(1.0, 0.58, 0.12), 1.25);
             if let Some(light) = marker.light(world, is_selected) {
                 frame

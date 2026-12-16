@@ -8,13 +8,12 @@ use nara_app::{App, RealTime, RuntimeInstance};
 #[cfg(test)]
 use nara_asset::ProjectAssetDatabase;
 use nara_asset::{
-    AssetEvents, AssetPlugin, AssetProductRef, AssetStates, Assets, Handle,
-    allocate_anonymous_handle,
+    AssetBatch, AssetPlugin, AssetProductRef, Assets, Handle, allocate_anonymous_handle,
 };
 #[cfg(test)]
 use nara_core::vfs::DirAssetSource;
 use nara_core::{Aabb3d, Affine2, Affine3A, AssetId, Color, EntityUuid, Vec2, Vec3};
-use nara_ecs::{Component, Entity, EntityWorldMut, Mut, World};
+use nara_ecs::{Component, Entity, EntityWorldMut, World};
 use nara_editor_core::viewport::{LocalBounds2D, PickCandidate2D, ViewportCamera2D};
 use nara_editor_core::{SceneChangeSet, viewport3d::ViewportCamera3D};
 use nara_editor_gizmo::{
@@ -147,7 +146,7 @@ impl PreviewScene {
         if !same_document {
             document.validate()?;
         }
-        let rows = document
+        let mut rows = document
             .entities
             .iter()
             .map(SceneRow::read)
@@ -215,11 +214,26 @@ impl PreviewScene {
             || self.materials != materials
             || self.shaded.models_changed(assets)
         {
+            self.shaded
+                .prepare_rows(self.world(), &self.entities, assets, &mut rows)?;
+            let mut batch = AssetBatch::default();
+            for (handle, value) in pending {
+                batch.stage(handle, Some(value));
+            }
+            for handle in retired {
+                batch.stage(handle, None);
+            }
+            let catalogue = self
+                .shaded
+                .stage_products(self.world(), assets, &mut batch)?;
             self.runtime
                 .with_driver_scope(|scope| {
                     scope.with_world_mut(|world| {
-                        publish_assets(world, pending, retired)?;
-                        self.shaded.publish_models(world, assets)?;
+                        batch.commit(world)?;
+                        if let Some(server) = catalogue {
+                            world.insert_resource(server);
+                            self.shaded.adopt_products(assets);
+                        }
                         let live: HashSet<_> = rows.iter().map(|row| row.id).collect();
                         let removed: Vec<_> = self
                             .entities
@@ -235,12 +249,12 @@ impl PreviewScene {
                             &materials,
                             &removed,
                             &mut self.shaded,
-                        )?;
+                        );
                         Ok::<(), ViewportError>(())
                     })
                 })?
                 .output?;
-            self.runtime.drive(Duration::ZERO)?;
+            self.propagate_scene()?;
         }
         self.images = images;
         self.materials = materials;
@@ -289,25 +303,41 @@ impl PreviewScene {
             rows.push(row);
         }
         if !rows.is_empty() || !changes.removed.is_empty() {
+            self.shaded
+                .prepare_rows(self.world(), &self.entities, Some(assets), &mut rows)?;
+            self.runtime.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    apply_rows(
+                        world,
+                        &mut self.entities,
+                        rows,
+                        &self.images,
+                        &self.materials,
+                        &changes.removed,
+                        &mut self.shaded,
+                    )
+                })
+            })?;
             self.document = None;
-            self.runtime
-                .with_driver_scope(|scope| {
-                    scope.with_world_mut(|world| {
-                        apply_rows(
-                            world,
-                            &mut self.entities,
-                            rows,
-                            &self.images,
-                            &self.materials,
-                            &changes.removed,
-                            &mut self.shaded,
-                        )
-                    })
-                })?
-                .output?;
-            self.runtime.drive(Duration::ZERO)?;
+            self.propagate_scene()?;
         }
         Ok(())
+    }
+
+    fn propagate_scene(&mut self) -> Result<(), ViewportError> {
+        self.runtime.drive(Duration::ZERO)?;
+        self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| self.shaded.update_studio(world, &self.entities))
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn missing_models(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
+        self.shaded.missing_models.values().copied()
+    }
+
+    pub(super) fn selected_3d(&self, id: EntityUuid) -> bool {
+        self.shaded.selected.contains(&id)
     }
 
     pub(crate) fn render_input_3d(
@@ -565,6 +595,12 @@ impl SpatialMarker {
             let radius = c.radius;
             let half_height = c.half_height;
             match c.shape.as_str() {
+                // Product-backed shapes have no authored dimensions. Use the same
+                // unit proxy for drawing, picking and framing until geometry is available.
+                "mesh_bounds" | "mesh_trimesh" | "convex_hull_set" => {
+                    half = Vec3::splat(0.5);
+                    ColliderOverlay3d::Box { half_extents: half }
+                }
                 "sphere" => {
                     half = Vec3::splat(radius);
                     ColliderOverlay3d::Sphere { radius }
@@ -650,6 +686,7 @@ struct SceneRow {
     sky: Option<SkyboxSource>,
     gradient: Option<nara_render_3d::ProceduralSky>,
     bounds: Option<SpatialMarker>,
+    proxy: Option<(shaded::Proxy, nara_render_3d::Mesh3d)>,
     visibility: Visibility,
     sprite: Option<SpriteSource>,
     collider: Option<ColliderSource>,
@@ -671,6 +708,7 @@ impl SceneRow {
             sky: typed(entity)?,
             gradient: typed(entity)?,
             spatial: typed::<Transform3d>(entity)?.unwrap_or_default(),
+            proxy: None,
             bounds: is_3d(entity)
                 .then(|| SpatialMarker::read(entity, directional, spot, point))
                 .transpose()?,
@@ -713,7 +751,7 @@ fn apply_rows(
     materials: &HashMap<AssetId, Material2dBinding>,
     removed: &[EntityUuid],
     shaded: &mut ShadedScene,
-) -> Result<(), ViewportError> {
+) {
     for row in &rows {
         entities.entry(row.id).or_insert_with(|| {
             world
@@ -737,9 +775,9 @@ fn apply_rows(
             entity.despawn();
         }
     }
-    for row in rows {
+    for mut row in rows {
         let id = entities[&row.id];
-        shaded.apply(world, id, &row, images)?;
+        shaded.apply(world, id, &mut row, images);
         let mut entity = world.entity_mut(id);
         if entity.get::<Transform3d>() != Some(&row.spatial) {
             entity.insert(row.spatial);
@@ -763,8 +801,6 @@ fn apply_rows(
             entity.insert(ChildOf(parent));
         }
     }
-    shaded.update_studio(world);
-    Ok(())
 }
 
 fn set_optional<T: Component + PartialEq>(entity: &mut EntityWorldMut<'_>, value: Option<T>) {
@@ -775,28 +811,6 @@ fn set_optional<T: Component + PartialEq>(entity: &mut EntityWorldMut<'_>, value
             entity.remove::<T>();
         }
     }
-}
-
-fn publish_assets<T: nara_asset::Asset>(
-    world: &mut World,
-    pending: Vec<(Handle<T>, T)>,
-    retired: Vec<Handle<T>>,
-) -> Result<(), ViewportError> {
-    if pending.is_empty() && retired.is_empty() {
-        return Ok(());
-    }
-    world.resource_scope(|world, mut assets: Mut<Assets<T>>| {
-        world.resource_scope(|world, mut states: Mut<AssetStates>| {
-            let mut events = world.resource_mut::<AssetEvents>();
-            for (handle, image) in pending {
-                assets.commit_loaded(handle, image, &mut states, &mut events)?;
-            }
-            for handle in retired {
-                assets.remove_with_state(handle, &mut states, &mut events)?;
-            }
-            Ok(())
-        })
-    })
 }
 
 fn camera_geometry(

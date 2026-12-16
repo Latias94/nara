@@ -118,6 +118,71 @@ impl<T: Asset> AssetStore<'_, T> {
     }
 }
 
+/// Publishes a heterogeneous set of replacements and removals in one exclusive world scope.
+/// Each handle has one final operation. Validation errors leave all stores and events intact.
+#[derive(Default)]
+pub struct AssetBatch {
+    edits: std::collections::BTreeMap<crate::AssetHandleId, BatchEdit>,
+}
+
+type ApplyEdit = Box<dyn FnOnce(&mut World, AssetVersion, u64)>;
+
+struct BatchEdit {
+    remove: bool,
+    apply: ApplyEdit,
+}
+
+impl AssetBatch {
+    /// The last operation for a repeated handle wins.
+    pub fn stage<T: Asset>(&mut self, handle: Handle<T>, value: Option<T>) {
+        self.edits.insert(
+            handle.id(),
+            BatchEdit {
+                remove: value.is_none(),
+                apply: Box::new(move |world, version, epoch| {
+                    if let Some(value) = value {
+                        publish_asset_version(world, handle, value, version);
+                    } else {
+                        world.resource_mut::<AssetStates>().commit_removal(
+                            handle.id(),
+                            version,
+                            epoch,
+                        );
+                        if let Some(mut assets) = world.get_resource_mut::<Assets<T>>() {
+                            assets.remove(handle);
+                        }
+                        world.resource_mut::<AssetEvents>().push(
+                            handle.id(),
+                            version,
+                            crate::AssetEventKind::Removed,
+                        );
+                    }
+                }),
+            },
+        );
+    }
+
+    /// Requires the resources installed by `AssetPlugin`.
+    pub fn commit(self, world: &mut World) -> Result<(), AssetStateError> {
+        let states = world.resource::<AssetStates>();
+        let versions = self
+            .edits
+            .keys()
+            .map(|&id| states.next_version(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let epoch = if self.edits.values().any(|edit| edit.remove) {
+            // A batch has one publication boundary. All removals share its epoch.
+            AssetStates::reserve_removal_epoch()?
+        } else {
+            0
+        };
+        for (edit, version) in self.edits.into_values().zip(versions) {
+            (edit.apply)(world, version, epoch);
+        }
+        Ok(())
+    }
+}
+
 /// Makes a procedural asset ready for immediate use by the game and renderer.
 pub fn add_asset<T: Asset>(world: &mut World, value: T) -> Result<Handle<T>, AddAssetError> {
     ensure_asset_plugin(world)?;

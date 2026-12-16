@@ -92,7 +92,8 @@ pub use nara_core::source::{
 };
 #[cfg(feature = "runtime")]
 pub use plugin::{
-    ASSET_PLUGIN_DECLARATION, ASSET_PLUGIN_ID, AddAssetError, AssetPlugin, AssetStore, add_asset,
+    ASSET_PLUGIN_DECLARATION, ASSET_PLUGIN_ID, AddAssetError, AssetBatch, AssetPlugin, AssetStore,
+    add_asset,
 };
 pub use reference::{AssetRefError, AssetRefExportPolicy, AssetRefExt};
 #[cfg(feature = "runtime")]

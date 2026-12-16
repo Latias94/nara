@@ -840,6 +840,7 @@ fn spatial_placement_rejects_images_and_batches_model_and_prefab() {
 }
 
 #[test]
+#[ignore = "requires a native WGPU adapter for offscreen rendering"]
 fn spatial_viewport_renders_shaded_models_and_occludes_gizmos() {
     crate::blueprints::with_workbench_stack(render_shaded_fixture).unwrap();
 }
@@ -1120,4 +1121,146 @@ fn render_shaded_fixture() {
             peak(&plain, x)
         );
     }
+}
+
+#[test]
+fn initial_async_model_load_frames_real_bounds_once() {
+    use nara_asset::{
+        AssetProductRef, AssetScanMode, AssetSourcePath, ProjectAssetDatabase,
+        model::export_mesh_to_glb,
+    };
+    use nara_scene::{authoring::SceneEntity, components::ModelScene3dSource};
+    let (_copy, mut ws) = crate::workspace::fixture();
+    let id = open_spatial_tab(&mut ws);
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("assets");
+    std::fs::create_dir(&dir).unwrap();
+    let model = AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
+    std::fs::write(
+        dir.join("large.glb.meta"),
+        format!(
+            r#"AssetMeta(id:"{}",importer:"nara.baozi",settings:())"#,
+            model.source_id()
+        ),
+    )
+    .unwrap();
+    let mut doc = SceneDocument::new(id);
+    let mut row = SceneEntity::new(
+        EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap(),
+        "Large",
+    );
+    row.set(&ModelScene3dSource {
+        model,
+        material: None,
+        enable_cameras: false,
+        enable_shadows: false,
+        animation_root: None,
+        collider: "none".into(),
+    })
+    .unwrap();
+    doc.entities.push(row);
+    let source = DirAssetSource::new(root.path()).unwrap();
+    let load = |size| {
+        let mesh = nara_render_data::geometry::cuboid(Vec3::splat(size)).unwrap();
+        std::fs::write(
+            dir.join("large.glb"),
+            export_mesh_to_glb(&mesh, &Default::default()).unwrap(),
+        )
+        .unwrap();
+        let database = ProjectAssetDatabase::scan(
+            root.path(),
+            &[AssetSourcePath::new("assets").unwrap()],
+            AssetScanMode::ReadOnly,
+        )
+        .unwrap();
+        PreviewAssets::load(&doc, &source, &database, &PreviewAssets::default()).unwrap()
+    };
+    let large = load(20.);
+    let larger = load(40.);
+    let revision = || PreviewStamp {
+        document: EditorSession::new_untitled(id, ws.session().registry().clone())
+            .unwrap()
+            .stamp(),
+        ..ws.preview_revision()
+    };
+    let layout = Layout {
+        origin: Vec2::ZERO,
+        size: PanelSize::new(800., 520.).unwrap(),
+        scale: 1.,
+    };
+    for action in 0..5 {
+        let mut viewport = EditorViewport::new().unwrap();
+        viewport.sync_scene(&doc, &PreviewAssets::default(), revision(), &[]);
+        viewport.apply_layout(layout);
+        match action {
+            1 => viewport.camera_3d.pan(Vec2::X * 15.).unwrap(),
+            2 => viewport.camera_3d.orbit(Vec2::Y * 12.).unwrap(),
+            3 => viewport.camera_3d.fly_move(Vec3::Z, 0.1).unwrap(),
+            4 => viewport.frame_selection(&[]),
+            _ => {}
+        }
+        let camera = viewport.camera_3d;
+        viewport.sync_scene(&doc, &large, revision(), &[]);
+        viewport.apply_layout(layout);
+        if action == 0 {
+            assert!(viewport.camera_3d.position().length() > camera.position().length() * 10.);
+        } else {
+            assert_eq!(viewport.camera_3d, camera);
+        }
+        let after = viewport.camera_3d;
+        viewport.sync_scene(&doc, &larger, revision(), &[]);
+        viewport.apply_layout(layout);
+        assert_eq!(viewport.camera_3d, after);
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter for offscreen rendering"]
+fn same_gpu_3d_2d_3d_switch_and_device_recovery() {
+    crate::blueprints::with_workbench_stack(|| {
+        let (_copy, mut ws) = crate::workspace::fixture();
+        open_spatial_tab(&mut ws);
+        ws.create_3d(Vec3::ZERO).unwrap();
+        let mut viewport = EditorViewport::new().unwrap();
+        viewport.sync_workspace(&ws);
+        let (mut ui, _mount, node) = scene_pane();
+        let (config, instance) = create_shared_gpu().unwrap();
+        let mut shared = SharedGpuContext::from_shared(&config).unwrap().unwrap();
+        let mut render = |viewport: &mut EditorViewport,
+                          shared: &mut SharedGpuContext,
+                          instance: &wgpu::Instance| {
+            let before = viewport.stats().rendered_frames;
+            viewport.render_if_needed(instance, shared, &mut ui.tree, node, 1., ws.session());
+            assert_eq!(
+                viewport.stats().rendered_frames,
+                before + 1,
+                "{:?}",
+                viewport.last_error
+            );
+            viewport.presented();
+            let gpu = viewport.gpu.as_mut().unwrap();
+            assert_eq!(
+                gpu.spatial_overlay_active,
+                viewport.mode == ViewportMode::ThreeD
+            );
+            gpu.read_pixels()
+        };
+        let first = render(&mut viewport, &mut shared, &instance);
+        let camera = viewport.camera_3d;
+        viewport.toggle_mode();
+        assert!(!viewport.gpu.as_ref().unwrap().spatial_overlay_active);
+        let flat = render(&mut viewport, &mut shared, &instance);
+        assert!(flat != first);
+        viewport.toggle_mode();
+        assert!(render(&mut viewport, &mut shared, &instance) == first);
+        viewport.purge_gpu_resources();
+        drop(shared);
+        let (new_config, new_instance) = create_shared_gpu().unwrap();
+        let mut recovered = SharedGpuContext::from_shared(&new_config).unwrap().unwrap();
+        viewport.on_gpu_recovered();
+        assert!(render(&mut viewport, &mut recovered, &new_instance) == first);
+        assert_eq!(viewport.camera_3d, camera);
+        assert_eq!(viewport.stats().gpu_recoveries, 1);
+    })
+    .unwrap();
 }

@@ -323,12 +323,32 @@ impl AssetStates {
         version: AssetVersion,
     ) -> Result<(), AssetStateError> {
         #[cfg(feature = "runtime")]
-        let removed_at = REMOVAL_EPOCH
+        let removed_at = Self::reserve_removal_epoch()?;
+        self.commit_removal(
+            id,
+            version,
+            #[cfg(feature = "runtime")]
+            removed_at,
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn reserve_removal_epoch() -> Result<u64, AssetStateError> {
+        REMOVAL_EPOCH
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |epoch| {
                 epoch.checked_add(1)
             })
-            .map_err(|_| AssetStateError::RemovalEpochExhausted)?
-            + 1;
+            .map(|epoch| epoch + 1)
+            .map_err(|_| AssetStateError::RemovalEpochExhausted)
+    }
+
+    pub(crate) fn commit_removal(
+        &mut self,
+        id: AssetHandleId,
+        version: AssetVersion,
+        #[cfg(feature = "runtime")] removed_at: u64,
+    ) {
         self.states.insert(
             id,
             AssetState {
@@ -340,7 +360,6 @@ impl AssetStates {
                 removed_at,
             },
         );
-        Ok(())
     }
 }
 

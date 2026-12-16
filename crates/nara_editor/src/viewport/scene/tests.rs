@@ -776,12 +776,31 @@ fn model_reload_preserves_instances_and_reports_invalid_sources_without_losing_t
         .render_input_3d(camera, extent, CameraShading3d::Lit, &[])
         .unwrap();
     assert!(scene.world().get::<Outline3d>(primitive).is_none());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(root.join(path))
+            .unwrap();
+        let blocked = PreviewAssets::load(&doc, &source, &database, &assets).unwrap();
+        assert!(blocked.needs_retry(), "{:?}", blocked.errors);
+        assert!(std::sync::Arc::ptr_eq(
+            &blocked.models[&model],
+            &assets.models[&model]
+        ));
+        drop(lock);
+        let restored = PreviewAssets::load(&doc, &source, &database, &blocked).unwrap();
+        assert!(restored.same_content(&assets));
+    }
     fs::write(root.join(path), b"invalid").unwrap();
     let invalid = PreviewAssets::load(&doc, &source, &database, &assets).unwrap();
     assert!(matches!(
         invalid.diagnostics().next(),
         Some(ViewportError::Model { .. })
     ));
+    assert!(!invalid.needs_retry());
     scene.install_document(&doc, Some(&invalid)).unwrap();
     assert!(scene.world().get::<Mesh3d>(primitive).is_some());
     assert!(scene.selection_quad(entity_id(2)).is_some());
@@ -797,4 +816,517 @@ fn model_reload_preserves_instances_and_reports_invalid_sources_without_losing_t
             .size()
             .abs_diff_eq(Vec3::splat(3.), 1e-4)
     );
+}
+
+#[test]
+fn failed_proxy_install_preserves_previous_world_and_assets() {
+    use nara_asset::{AssetEvents, AssetStates};
+    use nara_render_3d::Mesh3d;
+    let dir = tempfile::tempdir().unwrap();
+    let image = asset_id(1);
+    write_image(dir.path(), "assets/sprite.png", image, PNG);
+    let source = DirAssetSource::new(dir.path()).unwrap();
+    let first = entity_id(1);
+    let second = entity_id(2);
+    let mut original = document(vec![sprite_entity(first, 0, Some(image))]);
+    let mut scene = PreviewScene::new().unwrap();
+    scene
+        .set_document(&original, Some((&source, &scan(dir.path()))))
+        .unwrap();
+    let handle = scene.images[&image].handle;
+    let events = scene.world().resource::<AssetEvents>().sequence();
+    let version = scene.world().resource::<AssetStates>().version(handle.id());
+    let mut row = SceneEntity::new(second, "Proxy");
+    // A finite, positive half extent whose full size cannot be represented.
+    row.set(&Collider3dSource {
+        half_extents: Vec3::splat(f32::MAX),
+        ..Default::default()
+    })
+    .unwrap();
+    let invalid = document(vec![row]);
+    let assets = scene.source_assets.clone();
+    let changes = SceneChangeSet {
+        removed: vec![first],
+        added: vec![second],
+        ..Default::default()
+    };
+    for incremental in [false, true] {
+        let result = if incremental {
+            scene.install_changes(&invalid, &assets, &changes)
+        } else {
+            scene.install_document(&invalid, Some(&assets))
+        };
+        assert!(
+            matches!(result, Err(ViewportError::Geometry(_))),
+            "{result:?}"
+        );
+        assert_eq!(scene.document.as_ref(), Some(&original));
+        assert!(!scene.entities.contains_key(&second));
+        assert!(scene.selection_quad(first).is_some());
+        assert!(
+            scene
+                .world()
+                .resource::<Assets<ImageAsset>>()
+                .contains(handle)
+        );
+        assert_eq!(
+            scene.world().resource::<AssetStates>().version(handle.id()),
+            version
+        );
+        assert_eq!(scene.world().resource::<AssetEvents>().sequence(), events);
+    }
+    for shape in ["mesh_bounds", "mesh_trimesh", "convex_hull_set"] {
+        original.entities[0]
+            .set(&Collider3dSource {
+                shape: shape.into(),
+                half_extents: Vec3::ZERO,
+                mesh: Some(AssetProductRef::primary(asset_id(2))),
+                ..Default::default()
+            })
+            .unwrap();
+        scene.install_document(&original, Some(&assets)).unwrap();
+        assert_eq!(scene.marker(first).unwrap().bounds.size(), Vec3::ONE);
+        assert!(
+            scene
+                .world()
+                .get::<Mesh3d>(scene.entities[&first])
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn hidden_parent_light_restores_studio_lighting() {
+    use nara_render_3d::{ProceduralSky, Skybox};
+    let mut parent = SceneEntity::new(entity_id(1), "Rig");
+    parent.set(&Transform3d::IDENTITY).unwrap();
+    let mut light = SceneEntity::new(entity_id(2), "Key");
+    light.parent = Some(parent.id);
+    light.set(&DirectionalLight::default()).unwrap();
+    let mut doc = document(vec![parent, light]);
+    let mut scene = PreviewScene::new().unwrap();
+    let assets = PreviewAssets::default();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    let camera = scene.shaded.camera;
+    let changes = SceneChangeSet {
+        updated: vec![entity_id(1)],
+        ..Default::default()
+    };
+    for hidden in [true, false, true] {
+        doc.entities[0]
+            .set(&if hidden {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            })
+            .unwrap();
+        scene.install_changes(&doc, &assets, &changes).unwrap();
+        assert_eq!(scene.world().get::<ProceduralSky>(camera).is_some(), hidden);
+        assert_eq!(scene.visible_pose(entity_id(2)).is_none(), hidden);
+    }
+    doc.entities[1].set(&SkyboxSource::default()).unwrap();
+    let mut sky = SceneEntity::new(entity_id(3), "Visible sky");
+    sky.set(&SkyboxSource {
+        color: Color::WHITE,
+        ..Default::default()
+    })
+    .unwrap();
+    doc.entities.push(sky);
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    assert_eq!(
+        scene.world().get::<Skybox>(camera).unwrap().color,
+        Color::WHITE
+    );
+}
+
+fn model_entity(
+    id: EntityUuid,
+    model: AssetProductRef,
+    material: Option<AssetProductRef>,
+) -> SceneEntity {
+    let mut row = SceneEntity::new(id, "Model");
+    row.set(&ModelScene3dSource {
+        model,
+        material,
+        enable_cameras: false,
+        enable_shadows: false,
+        animation_root: None,
+        collider: "none".into(),
+    })
+    .unwrap();
+    row
+}
+
+#[test]
+fn external_material_and_texture_overrides_follow_reload_and_retirement() {
+    use nara_asset::{
+        AssetServer, AssetStates,
+        model::{Material3dAsset, export_mesh_to_glb},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let model = AssetProductRef::primary(asset_id(1));
+    let material = AssetProductRef::primary(asset_id(2));
+    let image = AssetProductRef::primary(asset_id(3));
+    write_image(root, "assets/image.png", asset_id(3), PNG);
+    let glb = export_mesh_to_glb(
+        &nara_render_data::geometry::cuboid(Vec3::ONE).unwrap(),
+        &Default::default(),
+    )
+    .unwrap();
+    fs::write(root.join("assets/model.glb"), glb).unwrap();
+    write_sidecar(
+        root,
+        "assets/model.glb",
+        asset_id(1),
+        nara_asset::MODEL_IMPORTER,
+    );
+    let write = |roughness: f32| {
+        let text = format!(
+            r#"(
+            roughness: {roughness},
+            base_color_texture: Some((texture: (source: "{}", product: (kind: "primary")))),
+        )"#,
+            asset_id(3)
+        );
+        fs::write(root.join("assets/paint.mat3d.ron"), text).unwrap()
+    };
+    write(0.42);
+    write_sidecar(
+        root,
+        "assets/paint.mat3d.ron",
+        asset_id(2),
+        nara_asset::MATERIAL_3D_IMPORTER,
+    );
+    let source = DirAssetSource::new(root).unwrap();
+    let mut doc = document(vec![
+        model_entity(entity_id(1), model, Some(material)),
+        model_entity(entity_id(2), model, Some(material)),
+    ]);
+    let mut scene = PreviewScene::new().unwrap();
+    let load = |doc: &SceneDocument, prev: &PreviewAssets| {
+        PreviewAssets::load(doc, &source, &scan(root), prev).unwrap()
+    };
+    let first = load(&doc, &PreviewAssets::default());
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    assert!(first.same_content(&load(&doc, &first)));
+    // A conflict on the last product type must not publish the earlier images or
+    // materials, reserve their catalogue entries or spawn any model nodes.
+    let mut conflict = PreviewScene::new().unwrap();
+    let mesh = *first.models[&model].meshes.keys().next().unwrap();
+    conflict
+        .runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world
+                    .resource_mut::<AssetServer>()
+                    .reserve_product::<ImageAsset>(mesh)
+                    .unwrap();
+            })
+        })
+        .unwrap();
+    let before = conflict.world().resource::<AssetServer>().clone();
+    assert!(matches!(
+        conflict.install_document(&doc, Some(&first)),
+        Err(ViewportError::Asset(_))
+    ));
+    assert_eq!(&before, conflict.world().resource::<AssetServer>());
+    assert!(conflict.entities.is_empty());
+    assert!(conflict.world().resource::<Assets<ImageAsset>>().is_empty());
+    scene.install_document(&doc, Some(&first)).unwrap();
+    let server = scene.world().resource::<AssetServer>();
+    let mh = server
+        .get_product_handle::<Material3dAsset>(material)
+        .unwrap();
+    let ih = server.get_product_handle::<ImageAsset>(image).unwrap();
+    let version = scene.world().resource::<AssetStates>().version(ih.id());
+    let hash = scene
+        .world()
+        .resource::<Assets<ImageAsset>>()
+        .get(ih)
+        .unwrap()
+        .content_hash();
+    write(0.9);
+    let next = load(&doc, &first);
+    assert!(!first.same_content(&next));
+    scene.install_document(&doc, Some(&next)).unwrap();
+    assert_eq!(
+        scene
+            .world()
+            .resource::<Assets<Material3dAsset>>()
+            .get(mh)
+            .unwrap()
+            .descriptor()
+            .roughness,
+        0.9
+    );
+    assert_eq!(
+        scene.world().resource::<AssetStates>().version(ih.id()),
+        version
+    );
+    fs::write(
+        root.join("assets/image.png.meta"),
+        format!(
+            r#"AssetMeta(id:"{}",importer:"nara.image",settings:(srgb:false))"#,
+            asset_id(3)
+        ),
+    )
+    .unwrap();
+    let updated = load(&doc, &next);
+    assert!(!next.same_content(&updated));
+    scene.install_document(&doc, Some(&updated)).unwrap();
+    assert_ne!(
+        scene
+            .world()
+            .resource::<Assets<ImageAsset>>()
+            .get(ih)
+            .unwrap()
+            .content_hash(),
+        hash
+    );
+    doc.entities.pop();
+    let single = load(&doc, &updated);
+    scene.install_document(&doc, Some(&single)).unwrap();
+    assert!(scene.world().resource::<Assets<ImageAsset>>().contains(ih));
+    assert!(
+        scene
+            .world()
+            .resource::<Assets<Material3dAsset>>()
+            .contains(mh)
+    );
+    fs::write(root.join("assets/paint.mat3d.ron"), "invalid").unwrap();
+    let invalid = load(&doc, &single);
+    assert!(invalid.errors.contains_key(&material));
+    assert!(invalid.surfaces.images.contains_key(&image));
+    write(0.9);
+    doc.entities[0] = model_entity(entity_id(1), model, None);
+    let meta = format!(
+        r#"AssetMeta(id:"{}", importer:"nara.baozi", settings:(
+        material_overrides:{{"material:name:Material":(source:"{}", product:(kind:"primary"))}}
+    ))"#,
+        asset_id(1),
+        asset_id(2)
+    );
+    fs::write(root.join("assets/model.glb.meta"), meta).unwrap();
+    let remapped = load(&doc, &single);
+    assert!(remapped.errors.is_empty(), "{:?}", remapped.errors);
+    assert!(remapped.surfaces.materials.contains_key(&material));
+    scene.install_document(&doc, Some(&remapped)).unwrap();
+    // A linked product can also come from a second model which is not instantiated.
+    let external = nara_asset::model::named_material_product(asset_id(5), "Material").unwrap();
+    let textured = export_mesh_to_glb(
+        &nara_render_data::geometry::cuboid(Vec3::ONE).unwrap(),
+        &nara_asset::model::GlbExportMaterial {
+            base_color_texture: Some(nara_asset::model::GlbExportTexture::Rgba8 {
+                width: 1,
+                height: 1,
+                pixels: &[12, 160, 96, 255],
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs::write(root.join("assets/external.glb"), textured).unwrap();
+    write_sidecar(
+        root,
+        "assets/external.glb",
+        asset_id(5),
+        nara_asset::MODEL_IMPORTER,
+    );
+    doc.entities[0] = model_entity(entity_id(1), model, Some(external));
+    let linked = load(&doc, &remapped);
+    assert!(linked.errors.is_empty(), "{:?}", linked.errors);
+    let texture = linked.surfaces.materials[&external]
+        .dependencies()
+        .next()
+        .unwrap()
+        .0;
+    assert!(linked.surfaces.images.contains_key(&texture));
+    scene.install_document(&doc, Some(&linked)).unwrap();
+    let texture_handle = scene
+        .world()
+        .resource::<AssetServer>()
+        .get_product_handle::<ImageAsset>(texture)
+        .unwrap();
+    assert!(
+        scene
+            .world()
+            .resource::<Assets<ImageAsset>>()
+            .contains(texture_handle)
+    );
+    doc.entities.clear();
+    let empty = load(&doc, &linked);
+    scene.install_document(&doc, Some(&empty)).unwrap();
+    assert!(
+        !scene
+            .world()
+            .resource::<Assets<ImageAsset>>()
+            .contains(texture_handle)
+    );
+    assert!(!scene.world().resource::<Assets<ImageAsset>>().contains(ih));
+    assert!(
+        !scene
+            .world()
+            .resource::<Assets<Material3dAsset>>()
+            .contains(mh)
+    );
+}
+
+#[test]
+fn morph_and_skinned_model_bounds_match_presented_geometry() {
+    use nara_render_3d::{Mesh3d, SkinnedMesh};
+    use nara_scene::spatial::{Children, MorphWeights3d};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    let path = "assets/posed.glb";
+    let mut bin = Vec::new();
+    bin.extend(
+        [0_f32, 0., 0., 1., 0., 0., 0., 1., 0.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    bin.extend([0_u8; 12]);
+    bin.extend(
+        [1_f32, 0., 0., 0.]
+            .repeat(3)
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    bin.extend(
+        [0_f32, 4., 0.]
+            .repeat(3)
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    let json = r#"{
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1,2]}],
+        "nodes":[{"mesh":0,"skin":0,"weights":[0.75],"translation":[2,0,0]},
+                 {"translation":[5,0,0]}, {"mesh":0}],
+        "skins":[{"joints":[1]}], "buffers":[{"byteLength":132}],
+        "bufferViews":[{"buffer":0,"byteLength":36},
+            {"buffer":0,"byteOffset":36,"byteLength":12,"byteStride":4},
+            {"buffer":0,"byteOffset":48,"byteLength":48},
+            {"buffer":0,"byteOffset":96,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"},
+            {"bufferView":2,"componentType":5126,"count":3,"type":"VEC4"},
+            {"bufferView":3,"componentType":5126,"count":3,"type":"VEC3","min":[0,4,0],"max":[0,4,0]}],
+        "meshes":[{"weights":[0.25],"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"targets":[{"POSITION":3}]}]}]
+    }"#;
+    let mut json = json.as_bytes().to_vec();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut bytes = b"glTF".to_vec();
+    bytes.extend(2_u32.to_le_bytes());
+    bytes.extend(((28 + json.len() + bin.len()) as u32).to_le_bytes());
+    for (tag, data) in [(b"JSON", json), (b"BIN\0", bin)] {
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(tag);
+        bytes.extend(data);
+    }
+    fs::write(root.join(path), bytes).unwrap();
+    write_sidecar(root, path, asset_id(1), nara_asset::MODEL_IMPORTER);
+    let id = entity_id(1);
+    let doc = document(vec![model_entity(
+        id,
+        AssetProductRef::primary(asset_id(1)),
+        None,
+    )]);
+    let mut scene = PreviewScene::new().unwrap();
+    scene
+        .set_document(
+            &doc,
+            Some((&DirAssetSource::new(root).unwrap(), &scan(root))),
+        )
+        .unwrap();
+    assert!(
+        scene.source_assets.errors.is_empty(),
+        "{:?}",
+        scene.source_assets.errors
+    );
+    let world = scene.world();
+    let mut children = vec![scene.entities[&id]];
+    let mut positions = Vec::new();
+    while let Some(entity) = children.pop() {
+        if let Some(list) = world.get::<Children>(entity) {
+            children.extend(list.iter().copied());
+        }
+        let Some(slot) = world.get::<Mesh3d>(entity) else {
+            continue;
+        };
+        let mesh = nara_asset::AssetResolver::resolve(world, Some(&slot.0))
+            .value
+            .unwrap();
+        let global = world.get::<GlobalTransform3d>(entity).unwrap().affine();
+        let weight = world.get::<MorphWeights3d>(entity).unwrap().weights[0];
+        let skin = world.get::<SkinnedMesh>(entity);
+        assert_eq!(weight, if skin.is_some() { 0.75 } else { 0.25 });
+        for &p in mesh.positions() {
+            let morphed = p + Vec3::Y * (4. * weight);
+            let posed = skin.map_or(morphed, |s| s.joint_matrices()[0].transform_point3(morphed));
+            positions.push(global.transform_point3(posed));
+        }
+    }
+    assert_eq!(positions.len(), 6);
+    let bounds = scene.marker(id).unwrap().bounds;
+    assert_eq!(bounds, Aabb3d::from_points(positions).unwrap());
+    // The importer maps the glTF fixture into the engine basis.
+    assert_eq!(bounds.min(), Vec3::new(-6., 1., 0.));
+    assert_eq!(bounds.max(), Vec3::new(0., 4., 0.));
+}
+
+#[test]
+fn configured_obj_scope_matches_cook_texture_override_slots() {
+    use nara_asset::AssetPathScope;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let prefix = AssetSourcePath::new("content/art").unwrap();
+    let model = AssetProductRef::primary(asset_id(1));
+    let image = AssetProductRef::primary(asset_id(4));
+    write_image(root, "content/art/models/tile.png", asset_id(3), PNG);
+    write_image(root, "content/art/override.png", asset_id(4), PNG);
+    fs::write(
+        root.join("content/art/models/paint.mtl"),
+        "newmtl paint\nKd 1 1 1\nmap_Kd tile.png\n",
+    )
+    .unwrap();
+    write_sidecar(
+        root,
+        "content/art/models/paint.mtl",
+        asset_id(2),
+        "nara.raw",
+    );
+    fs::write(root.join("content/art/models/mesh.obj"), "mtllib paint.mtl\nusemtl paint\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n").unwrap();
+    fs::write(
+        root.join("content/art/models/mesh.obj.meta"),
+        format!(
+            r#"AssetMeta(
+        id:"{}", importer:"nara.baozi", settings:(texture_overrides:{{
+            "image:srgb:obj:models/tile.png":(source:"{}",product:(kind:"primary"))
+        }}))"#,
+            asset_id(1),
+            asset_id(4)
+        ),
+    )
+    .unwrap();
+    let source = DirAssetSource::new(root).unwrap();
+    let db =
+        ProjectAssetDatabase::scan(root, std::slice::from_ref(&prefix), AssetScanMode::ReadOnly)
+            .unwrap();
+    let doc = document(vec![model_entity(entity_id(1), model, None)]);
+    let assets = PreviewAssets::load_scoped(
+        &doc,
+        &source,
+        &db,
+        AssetPathScope::under(prefix),
+        &PreviewAssets::default(),
+    )
+    .unwrap();
+    assert!(assets.errors.is_empty(), "{:?}", assets.errors);
+    assert!(
+        assets.surfaces.images.contains_key(&image),
+        "{:?}",
+        assets.surfaces.images.keys()
+    );
+    assert_eq!(assets.surfaces.images.len(), 1);
 }

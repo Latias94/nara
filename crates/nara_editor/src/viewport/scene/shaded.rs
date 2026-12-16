@@ -1,12 +1,13 @@
-use super::super::assets::PreparedModel;
+use super::super::assets::{PreparedModel, Surfaces};
 use super::*;
-use nara_asset::{Asset, AssetServer, TextureRef};
+use nara_asset::{Asset, AssetBatch, AssetServer, TextureRef};
 use nara_editor_core::viewport3d::ViewportProjection3D;
 use nara_render_3d::{
     GtaoSettings, Mesh3d, Outline3d, OutlineSettings3d, ProceduralSky, Projection3d, Skybox,
     StandardMaterial,
 };
 use nara_render_data::geometry;
+use nara_scene::spatial::MorphWeights3d;
 use std::sync::Arc;
 
 const ORANGE: Color = Color::rgb(1.0, 0.58, 0.12);
@@ -19,7 +20,10 @@ pub(super) struct ShadedScene {
     ambient: HashSet<EntityUuid>,
     skies: BTreeMap<EntityUuid, (Option<Skybox>, Option<ProceduralSky>)>,
     models: HashMap<AssetProductRef, Arc<PreparedModel>>,
-    selected: HashSet<EntityUuid>,
+    pub selected: HashSet<EntityUuid>,
+    pub missing_models: HashMap<EntityUuid, AssetProductRef>,
+    scratch: HashSet<EntityUuid>,
+    surfaces: Surfaces,
     cube: Mesh3d,
     clay: StandardMaterial,
 }
@@ -29,11 +33,11 @@ struct Instance {
     model: Arc<PreparedModel>,
     material: Option<AssetProductRef>,
     roots: Vec<Entity>,
-    meshes: Vec<Entity>,
+    meshes: Arc<[Entity]>,
 }
 
 #[derive(Component, PartialEq)]
-struct Proxy(Option<ColliderOverlay3d>, Aabb3d);
+pub(super) struct Proxy(Option<ColliderOverlay3d>, Aabb3d);
 
 impl Proxy {
     fn mesh(&self, cube: &Mesh3d) -> Result<Mesh3d, ViewportError> {
@@ -94,18 +98,24 @@ impl ShadedScene {
             skies: BTreeMap::new(),
             models: HashMap::new(),
             selected: HashSet::new(),
+            missing_models: HashMap::new(),
+            scratch: HashSet::new(),
+            surfaces: Surfaces::default(),
             cube: Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?),
             clay: StandardMaterial::matte(Color::rgb(0.48, 0.53, 0.61), 0.72),
         };
-        scene.update_studio(world);
+        scene.update_studio(world, &HashMap::new());
         Ok(scene)
     }
 
     pub fn models_changed(&self, assets: Option<&PreviewAssets>) -> bool {
         let Some(assets) = assets else {
-            return !self.models.is_empty();
+            return !self.models.is_empty()
+                || !self.surfaces.materials.is_empty()
+                || !self.surfaces.images.is_empty();
         };
-        self.models.len() != assets.models.len()
+        !self.surfaces.same_content(&assets.surfaces)
+            || self.models.len() != assets.models.len()
             || self.models.iter().any(|(key, old)| {
                 assets
                     .models
@@ -114,32 +124,101 @@ impl ShadedScene {
             })
     }
 
-    pub fn publish_models(
-        &mut self,
-        world: &mut World,
+    pub fn stage_products(
+        &self,
+        world: &World,
         assets: Option<&PreviewAssets>,
-    ) -> Result<(), ViewportError> {
+        batch: &mut AssetBatch,
+    ) -> Result<Option<AssetServer>, ViewportError> {
         if !self.models_changed(assets) {
-            return Ok(());
+            return Ok(None);
         }
-        let next = assets.map(|a| a.models.clone()).unwrap_or_default();
-        for (key, previous) in &self.models {
-            if !next.contains_key(key) {
-                publish_model(world, Some(previous), None)?;
+        // Claims on this private catalogue also detect conflicting types within the new batch.
+        let mut server = world.resource::<AssetServer>().clone();
+        let empty = PreviewAssets::default();
+        let next = assets.unwrap_or(&empty);
+        let changed = |key: &AssetProductRef| !self.surfaces.unchanged(&next.surfaces, key);
+        stage_products(
+            &mut server,
+            batch,
+            &self.surfaces.images,
+            &next.surfaces.images,
+            changed,
+        )?;
+        stage_products(
+            &mut server,
+            batch,
+            &self.surfaces.materials,
+            &next.surfaces.materials,
+            changed,
+        )?;
+        let empty = HashMap::new();
+        for (key, old) in &self.models {
+            if !next.models.contains_key(key) {
+                stage_products(&mut server, batch, &old.meshes, &empty, |_| true)?;
             }
         }
-        for (key, model) in &next {
-            let previous = self.models.get(key);
-            if previous.is_none_or(|old| !Arc::ptr_eq(old, model)) {
-                publish_model(world, previous.map(Arc::as_ref), Some(model))?;
+        for (key, new) in &next.models {
+            let old = self.models.get(key);
+            if old.is_none_or(|old| !Arc::ptr_eq(old, new)) {
+                stage_products(
+                    &mut server,
+                    batch,
+                    old.map_or(&empty, |m| &m.meshes),
+                    &new.meshes,
+                    |_| true,
+                )?;
             }
         }
-        self.models = next;
+        Ok(Some(server))
+    }
+
+    pub fn adopt_products(&mut self, assets: Option<&PreviewAssets>) {
+        self.models = assets.map(|a| a.models.clone()).unwrap_or_default();
+        self.surfaces = assets.map(|a| a.surfaces.clone()).unwrap_or_default();
+    }
+
+    pub fn prepare_rows(
+        &self,
+        world: &World,
+        entities: &HashMap<EntityUuid, Entity>,
+        assets: Option<&PreviewAssets>,
+        rows: &mut [SceneRow],
+    ) -> Result<(), ViewportError> {
+        for row in rows {
+            let Some(marker) = row.bounds.as_mut() else {
+                continue;
+            };
+            let model = row
+                .model
+                .as_ref()
+                .and_then(|source| assets?.models.get(&source.model));
+            if let Some(model) = model {
+                marker.bounds = model.bounds;
+                continue;
+            }
+            marker.empty = marker.collider.is_none()
+                && (marker.light.is_some()
+                    || row.ambient.is_some()
+                    || row.sky.is_some()
+                    || row.gradient.is_some());
+            if !marker.empty {
+                let shape = Proxy(marker.collider, marker.bounds);
+                let old = entities
+                    .get(&row.id)
+                    .and_then(|&entity| world.get::<Proxy>(entity));
+                if old != Some(&shape) {
+                    let mesh = shape.mesh(&self.cube)?;
+                    row.proxy = Some((shape, mesh));
+                }
+            }
+        }
         Ok(())
     }
 
     pub fn remove(&mut self, id: &EntityUuid) {
         self.markers.remove(id);
+        self.missing_models.remove(id);
         self.lights.remove(id);
         self.ambient.remove(id);
         self.skies.remove(id);
@@ -149,9 +228,9 @@ impl ShadedScene {
         &mut self,
         world: &mut World,
         entity: Entity,
-        row: &SceneRow,
+        row: &mut SceneRow,
         images: &HashMap<AssetId, PreviewImage>,
-    ) -> Result<(), ViewportError> {
+    ) {
         self.remove(&row.id);
         let mut object = world.entity_mut(entity);
         set_optional(&mut object, row.directional);
@@ -164,7 +243,16 @@ impl ShadedScene {
             .model
             .as_ref()
             .and_then(|source| self.models.get(&source.model));
-        let material = row.model.as_ref().and_then(|source| source.material);
+        if model.is_none()
+            && let Some(source) = &row.model
+        {
+            self.missing_models.insert(row.id, source.model);
+        }
+        let material = row
+            .model
+            .as_ref()
+            .and_then(|source| source.material)
+            .filter(|key| self.surfaces.materials.contains_key(key));
         if let Some(instance) = object.get::<Instance>()
             && (model.is_none_or(|m| !Arc::ptr_eq(m, &instance.model))
                 || material != instance.material)
@@ -175,9 +263,9 @@ impl ShadedScene {
             }
         }
         let mut object = world.entity_mut(entity);
-        let Some(mut marker) = row.bounds else {
+        let Some(marker) = row.bounds else {
             object.remove::<(Proxy, Mesh3d, StandardMaterial, Outline3d)>();
-            return Ok(());
+            return;
         };
         if marker.light.is_some() {
             self.lights.insert(row.id);
@@ -205,35 +293,41 @@ impl ShadedScene {
             });
             self.skies.insert(row.id, (sky, row.gradient));
         }
-        let light_only = marker.light.is_some()
-            || row.ambient.is_some()
-            || row.sky.is_some()
-            || row.gradient.is_some();
-        let proxy = model.is_none() && (marker.collider.is_some() || !light_only);
-        if proxy {
-            let shape = Proxy(marker.collider, marker.bounds);
-            if object.get::<Proxy>() != Some(&shape) {
-                let mesh = shape.mesh(&self.cube)?;
-                object.insert((shape, mesh, self.clay.clone()));
-            }
-        } else {
+        if let Some((shape, mesh)) = row.proxy.take() {
+            object.insert((shape, mesh, self.clay.clone()));
+        } else if model.is_some() || marker.empty {
             object.remove::<(Proxy, Mesh3d, StandardMaterial)>();
         }
-        if let Some(model) = model {
-            marker.bounds = model.bounds;
-            if !object.contains::<Instance>() {
-                let instance = Instance::spawn(world, entity, model, material, &self.clay);
-                world.entity_mut(entity).insert(instance);
-            }
-        }
-        marker.empty = !proxy && model.is_none();
+        let selected = self.selected.contains(&row.id);
+        let spawned = if let Some(model) = model
+            && !object.contains::<Instance>()
+        {
+            let instance = Instance::spawn(world, entity, model, material, &self.clay);
+            world.entity_mut(entity).insert(instance);
+            true
+        } else {
+            false
+        };
         self.markers.insert(row.id, marker);
-        outline(world, entity, self.selected.contains(&row.id));
-        Ok(())
+        if (spawned && selected) || world.get::<Outline3d>(entity).is_some() != selected {
+            outline(world, entity, selected);
+        }
     }
 
-    pub fn update_studio(&self, world: &mut World) {
-        let fallback = self.lights.is_empty();
+    pub fn update_studio(&self, world: &mut World, entities: &HashMap<EntityUuid, Entity>) {
+        let visible = |id: &EntityUuid| {
+            entities
+                .get(id)
+                .and_then(|&entity| world.get::<InheritedVisibility>(entity))
+                .is_some_and(|v| v.get())
+        };
+        let fallback = !self.lights.iter().any(visible);
+        let ambient = !self.ambient.iter().any(visible);
+        let sky = self
+            .skies
+            .iter()
+            .find(|(id, _)| visible(id))
+            .map(|(_, sky)| sky.clone());
         let mut studio = world.entity_mut(self.studio);
         set_optional(
             &mut studio,
@@ -245,12 +339,12 @@ impl ShadedScene {
         );
         set_optional(
             &mut studio,
-            (fallback && self.ambient.is_empty()).then_some(AmbientLight {
+            (fallback && ambient).then_some(AmbientLight {
                 color: Color::rgb(0.81, 0.89, 1.0),
                 intensity: 0.42,
             }),
         );
-        let (sky, gradient) = self.skies.values().next().cloned().unwrap_or_else(|| {
+        let (sky, gradient) = sky.unwrap_or_else(|| {
             (
                 None,
                 fallback.then_some(ProceduralSky {
@@ -274,13 +368,18 @@ impl ShadedScene {
         selection: &[EntityUuid],
         entities: &HashMap<EntityUuid, Entity>,
     ) -> Result<(), ViewportError> {
-        let selected = selection.iter().copied().collect::<HashSet<_>>();
-        for id in self.selected.symmetric_difference(&selected) {
-            if let Some(&entity) = entities.get(id) {
-                outline(world, entity, selected.contains(id));
+        if selection.len() != self.selected.len()
+            || selection.iter().any(|id| !self.selected.contains(id))
+        {
+            self.scratch.clear();
+            self.scratch.extend(selection.iter().copied());
+            for id in self.selected.symmetric_difference(&self.scratch) {
+                if let Some(&entity) = entities.get(id) {
+                    outline(world, entity, self.scratch.contains(id));
+                }
             }
+            std::mem::swap(&mut self.selected, &mut self.scratch);
         }
-        self.selected = selected;
         let transform =
             Transform3d::from_looking_to(camera.position(), camera.forward(), camera.up())
                 .ok_or(ViewportError::InvalidCamera)?;
@@ -335,17 +434,13 @@ impl Instance {
             .iter()
             .map(|pose| world.spawn(*pose).id())
             .collect();
-        let mut instance = Self {
-            model: Arc::clone(model),
-            material,
-            roots: Vec::new(),
-            meshes: Vec::new(),
-        };
-        for (node, &entity) in model.model.nodes().iter().zip(&nodes) {
+        let mut meshes = Vec::new();
+        let mut roots = Vec::new();
+        for ((node, &entity), skin) in model.model.nodes().iter().zip(&nodes).zip(&model.skins) {
             let owner = match node.parent {
                 Some(index) => nodes[index as usize],
                 None => {
-                    instance.roots.push(entity);
+                    roots.push(entity);
                     parent
                 }
             };
@@ -354,19 +449,33 @@ impl Instance {
                 let surface = material
                     .or(primitive.material)
                     .map_or_else(|| clay.clone(), StandardMaterial::product);
-                instance.meshes.push(
-                    world
-                        .spawn((
-                            ChildOf(entity),
-                            Mesh3d::product(primitive.mesh),
-                            surface,
-                            Transform3d::IDENTITY,
-                        ))
-                        .id(),
-                );
+                let mut child = world.spawn((
+                    ChildOf(entity),
+                    Mesh3d::product(primitive.mesh),
+                    surface,
+                    Transform3d::IDENTITY,
+                ));
+                if let Some(skin) = skin {
+                    child.insert(skin.clone());
+                }
+                let weights = node
+                    .morph_weights
+                    .as_deref()
+                    .unwrap_or_else(|| model.meshes[&primitive.mesh].default_morph_weights());
+                if !weights.is_empty() {
+                    child.insert(MorphWeights3d {
+                        weights: weights.to_vec(),
+                    });
+                }
+                meshes.push(child.id());
             }
         }
-        instance
+        Self {
+            model: Arc::clone(model),
+            material,
+            roots,
+            meshes: meshes.into(),
+        }
     }
 }
 
@@ -374,39 +483,31 @@ fn outline(world: &mut World, entity: Entity, selected: bool) {
     let value = selected.then_some(Outline3d::VISIBLE.with_color(ORANGE));
     set_optional(&mut world.entity_mut(entity), value);
     if let Some(instance) = world.get::<Instance>(entity) {
-        for child in instance.meshes.clone() {
+        for &child in Arc::clone(&instance.meshes).iter() {
             set_optional(&mut world.entity_mut(child), value);
         }
     }
 }
 
-fn publish_model(
-    world: &mut World,
-    old: Option<&PreparedModel>,
-    new: Option<&PreparedModel>,
+fn stage_products<T: Asset + Clone>(
+    server: &mut AssetServer,
+    batch: &mut AssetBatch,
+    old: &HashMap<AssetProductRef, T>,
+    new: &HashMap<AssetProductRef, T>,
+    changed: impl Fn(&AssetProductRef) -> bool,
 ) -> Result<(), ViewportError> {
-    publish_products(world, old.map(|m| &m.images), new.map(|m| &m.images))?;
-    publish_products(world, old.map(|m| &m.materials), new.map(|m| &m.materials))?;
-    publish_products(world, old.map(|m| &m.meshes), new.map(|m| &m.meshes))
-}
-
-fn publish_products<T: Asset + Clone>(
-    world: &mut World,
-    old: Option<&HashMap<AssetProductRef, T>>,
-    new: Option<&HashMap<AssetProductRef, T>>,
-) -> Result<(), ViewportError> {
-    let mut server = world.resource_mut::<AssetServer>();
-    let mut pending = Vec::new();
-    let mut retired = Vec::new();
-    for (&key, value) in new.into_iter().flatten() {
-        pending.push((server.reserve_product::<T>(key)?, value.clone()));
-    }
-    for key in old.into_iter().flat_map(HashMap::keys) {
-        if new.is_none_or(|new| !new.contains_key(key))
-            && let Some(handle) = server.get_product_handle::<T>(*key)
-        {
-            retired.push(handle);
+    for (&key, value) in new {
+        server.validate_product_type::<T>(key)?;
+        if changed(&key) {
+            batch.stage(server.reserve_product::<T>(key)?, Some(value.clone()));
         }
     }
-    publish_assets(world, pending, retired)
+    for key in old.keys() {
+        if !new.contains_key(key)
+            && let Some(handle) = server.get_product_handle::<T>(*key)
+        {
+            batch.stage(handle, None);
+        }
+    }
+    Ok(())
 }

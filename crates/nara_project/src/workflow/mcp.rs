@@ -86,12 +86,16 @@ pub fn serve_io(
                 rejected
                     .try_send(Reply::Rejected(id, error))
                     .map_err(|error| {
-                        reader_shutdown.store(true, Ordering::Relaxed);
                         match error {
                             mpsc::TrySendError::Full(_) => {
+                                // Stop reading and drop the request sender. The executor
+                                // still owes replies for all previously accepted calls.
                                 io::Error::new(io::ErrorKind::WouldBlock, "MCP reply queue is full")
                             }
-                            mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
+                            mpsc::TrySendError::Disconnected(_) => {
+                                reader_shutdown.store(true, Ordering::Relaxed);
+                                io::ErrorKind::BrokenPipe.into()
+                            }
                         }
                     })
             })

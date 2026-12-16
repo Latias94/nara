@@ -64,7 +64,7 @@ fn portable_decoder_rejects_a_window_larger_than_the_entry() {
 #[test]
 fn portable_writer_declares_entry_sizes_across_window_and_block_boundaries() {
     let mut frame = Vec::new();
-    for len in [1, 255, 256, 4096, 131071, 131072, 131073, 524288] {
+    for len in [0, 1, 255, 256, 4096, 131071, 131072, 131073, 524288] {
         let data: Vec<_> = (0..len).map(|index| (index % 251) as u8).collect();
         crate::cooked::write::encode_portable_zstd(&data, &mut frame).unwrap();
         let header = crate::zstd_frame::header(&frame).unwrap();

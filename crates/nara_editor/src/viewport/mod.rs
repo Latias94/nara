@@ -40,6 +40,8 @@ use self::scene::PreviewScene;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ViewportError {
+    #[error("invalid preview asset root: {0}")]
+    AssetRoot(String),
     #[error("Could not preview model {model:?}: {source:#}")]
     Model {
         model: nara_asset::AssetProductRef,
@@ -235,6 +237,8 @@ pub struct EditorViewport {
     manual_mode: bool,
     manual_space: Option<nara_editor_core::viewport3d::GizmoSpace>,
     pending_frame: bool,
+    initial_models: Vec<nara_asset::AssetProductRef>,
+    initial_camera: Option<ViewportCamera3D>,
     layout: Option<Layout>,
     pending_snapshot: Option<Rc<Snapshot>>,
     presented_snapshot: Option<Rc<Snapshot>>,
@@ -275,6 +279,8 @@ impl EditorViewport {
             manual_mode: false,
             manual_space: None,
             pending_frame: false,
+            initial_models: Vec::new(),
+            initial_camera: None,
             layout: None,
             pending_snapshot: None,
             presented_snapshot: None,
@@ -369,7 +375,7 @@ impl EditorViewport {
                 self.last_error = Some(error.to_string());
                 return;
             }
-            self.finish_sync(revision);
+            self.finish_sync(revision, ws.preview_assets());
         }
         self.sync_scene(
             session.preview_scene(),
@@ -379,7 +385,7 @@ impl EditorViewport {
         );
     }
 
-    fn finish_sync(&mut self, revision: PreviewStamp) {
+    fn finish_sync(&mut self, revision: PreviewStamp, assets: &PreviewAssets) {
         let new_document = self
             .last_revision
             .is_none_or(|old| old.document.id != revision.document.id);
@@ -398,10 +404,24 @@ impl EditorViewport {
         self.last_error = None;
         self.dirty = true;
         if new_document || mode != self.mode {
+            self.cancel_initial_frame();
             self.pending_frame = self.mode == ViewportMode::ThreeD;
-            if !self.pending_frame {
+            if self.pending_frame {
+                self.initial_models.extend(self.scene.missing_models());
+            } else {
                 self.frame_selection(&[]);
             }
+        } else if !self.initial_models.is_empty()
+            && self
+                .initial_models
+                .iter()
+                .any(|key| assets.models.contains_key(key))
+        {
+            self.pending_frame = self
+                .initial_camera
+                .is_none_or(|camera| camera == self.camera_3d);
+            self.initial_models.clear();
+            self.initial_camera = None;
         }
     }
 
@@ -414,7 +434,7 @@ impl EditorViewport {
     ) {
         if self.last_revision != Some(revision) {
             match self.scene.install_document(document, Some(assets)) {
-                Ok(()) => self.finish_sync(revision),
+                Ok(()) => self.finish_sync(revision, assets),
                 Err(error) => {
                     self.last_error = Some(error.to_string());
                 }
@@ -426,9 +446,15 @@ impl EditorViewport {
         }
     }
 
+    fn cancel_initial_frame(&mut self) {
+        self.initial_camera = None;
+        self.initial_models.clear();
+        self.pending_frame = false;
+    }
+
     pub fn frame_selection(&mut self, selection: &[EntityUuid]) {
         if self.mode == ViewportMode::ThreeD {
-            self.pending_frame = false;
+            self.cancel_initial_frame();
             self.frame_3d(selection);
             return;
         }
@@ -519,9 +545,7 @@ impl EditorViewport {
         let Some(gpu) = self.gpu.as_mut() else {
             return false;
         };
-        if let Some(frame) = spatial_frame {
-            gpu.overlay_3d.update(frame);
-        }
+        gpu.update_spatial_overlay(spatial_frame);
         match gpu.render_and_publish(
             self.scene.world(),
             &input,
@@ -659,12 +683,20 @@ impl EditorViewport {
     fn apply_layout(&mut self, layout: Layout) {
         if self.layout != Some(layout) {
             self.camera_2d.resize(layout.size);
+            let untouched = self.initial_camera == Some(self.camera_3d);
             let _ = self.camera_3d.resize(layout.size);
+            if untouched {
+                self.initial_camera = Some(self.camera_3d);
+            }
             self.layout = Some(layout);
             self.dirty = true;
         }
         if self.pending_frame && self.mode == ViewportMode::ThreeD {
-            self.frame_selection(&[]);
+            self.pending_frame = false;
+            self.frame_3d(&[]);
+            if !self.initial_models.is_empty() {
+                self.initial_camera = Some(self.camera_3d);
+            }
         }
     }
 
@@ -835,6 +867,7 @@ impl EditorViewport {
                                 .zoom_at(PanelPoint(Vec2::new(lx, ly)), factor);
                         }
                         ViewportMode::ThreeD => {
+                            self.cancel_initial_frame();
                             let _ = self.camera_3d.zoom(factor);
                         }
                     }
@@ -861,6 +894,9 @@ impl EditorViewport {
                         cancel_on_escape: true,
                     },
                 ) {
+                    if self.mode == ViewportMode::ThreeD {
+                        self.cancel_initial_frame();
+                    }
                     let last = Vec2::from_array(*point);
                     let action = if *button == PointerButton::Secondary
                         && self.mode == ViewportMode::ThreeD

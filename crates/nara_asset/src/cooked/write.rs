@@ -269,6 +269,8 @@ pub(super) fn encode_portable_zstd(input: &[u8], scratch: &mut Vec<u8>) -> std::
     use crate::zstd_frame::{header, invalid};
     use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 
+    let len = u32::try_from(input.len())
+        .map_err(|_| invalid("entry exceeds 4-byte Zstd content size"))?;
     let frame = compress_to_vec(input, CompressionLevel::Fastest);
     let window = header(&frame)?.window;
     let descriptor = frame[4];
@@ -283,7 +285,7 @@ pub(super) fn encode_portable_zstd(input: &[u8], scratch: &mut Vec<u8>) -> std::
     if !single {
         scratch.push(frame[5]);
     }
-    scratch.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    scratch.extend_from_slice(&len.to_le_bytes());
     scratch.extend_from_slice(&frame[6..]);
     Ok(())
 }

@@ -192,7 +192,8 @@ pub struct ViewportGpu {
     gpu: GpuContext,
     renderer: Renderer,
     overlay: OverlayState,
-    pub(super) overlay_3d: OverlayState3d,
+    overlay_3d: OverlayState3d,
+    pub(super) spatial_overlay_active: bool,
     registered_texture: bool,
     last_output: Option<Arc<WgpuImageOutput>>,
 }
@@ -218,12 +219,23 @@ impl ViewportGpu {
             .map_err(WgpuRenderError::from)?;
         Ok(Self {
             overlay_3d,
+            spatial_overlay_active: false,
             gpu,
             renderer,
             overlay,
             registered_texture: false,
             last_output: None,
         })
+    }
+
+    pub(super) fn update_spatial_overlay(
+        &mut self,
+        frame: Option<nara_editor_gizmo::OverlayFrame3d>,
+    ) {
+        if frame.is_some() || self.spatial_overlay_active {
+            self.spatial_overlay_active = frame.is_some();
+            self.overlay_3d.update(frame.unwrap_or_default());
+        }
     }
 
     pub fn render_and_publish(
