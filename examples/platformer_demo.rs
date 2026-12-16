@@ -91,10 +91,56 @@ fn capture(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
     for _ in 0..120 {
         runner.runtime_mut().drive(step)?;
         if runner.runtime().world().resource::<DemoRun>().jumped {
+            let takeoff_y = runner
+                .runtime_mut()
+                .with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| {
+                        world
+                            .query_filtered::<&Transform2d, With<Jumper>>()
+                            .single(world)
+                            .map(|pose| pose.translation.y)
+                    })
+                })?
+                .output?;
             for _ in 0..23 {
                 runner.runtime_mut().drive(step)?;
             }
+            let (airborne, current_y) = runner
+                .runtime_mut()
+                .with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| {
+                        world
+                            .query::<(&Jumper, &Transform2d)>()
+                            .single(world)
+                            .map(|(jumper, pose)| (!jumper.grounded, pose.translation.y))
+                    })
+                })?
+                .output?;
+            if !airborne || current_y <= takeoff_y + 0.5 {
+                return Err(format!(
+                    "platformer jumper did not become physically airborne (airborne={airborne}, y={current_y:.2} vs takeoff={takeoff_y:.2})"
+                )
+                .into());
+            }
             let output = runner.step(step)?;
+            let rgba = runner.readback_primary(&output)?;
+            let mut jumper_pixels = 0usize;
+            let mut platform_pixels = 0usize;
+            for px in rgba.chunks_exact(4) {
+                let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+                if a > 200 && r > 200 && g > 170 && b < 170 {
+                    jumper_pixels += 1;
+                }
+                if a > 200 && g > 160 && b > 120 && r < 90 {
+                    platform_pixels += 1;
+                }
+            }
+            if jumper_pixels < 100 || platform_pixels < 500 {
+                return Err(format!(
+                    "platformer capture missing visible jumper ({jumper_pixels}px) or platforms ({platform_pixels}px)"
+                )
+                .into());
+            }
             runner.write_primary_png(&output, dir.join("platformer_demo.png"))?;
             runner.finish()?;
             return Ok(());

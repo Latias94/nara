@@ -73,6 +73,26 @@ fn capture_first_game_gallery() -> Result<(), Box<dyn Error>> {
         .with_driver_scope(|scope| scope.with_world_mut(game::player_x))?
         .output?;
     assert!(x > start_x, "scripted movement did not advance the player");
+    let rgba = runner.readback_primary(&frame)?;
+    let mut player_pixels = 0usize;
+    let mut wall_pixels = 0usize;
+    for px in rgba.chunks_exact(4) {
+        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+        if a > 200 && g > 170 && b > 140 && b.saturating_sub(r) > 20 {
+            player_pixels += 1;
+        }
+        if a > 200 && r > 170 && r.saturating_sub(b) > 80 && g > 60 && g < 180 {
+            wall_pixels += 1;
+        }
+    }
+    assert!(
+        player_pixels >= 200,
+        "expected visible player sprite pixels in First Game capture, got {player_pixels}"
+    );
+    assert!(
+        wall_pixels >= 500,
+        "expected visible coral wall pixels in First Game capture, got {wall_pixels}"
+    );
     runner.write_primary_png(&frame, dir.join("first_game.png"))?;
     runner.finish()?;
     Ok(())

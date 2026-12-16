@@ -12,6 +12,8 @@ name: WebGPU Examples Gallery
       - 'reference-game-3d/**'
       - 'examples/**'
       - 'tests/gallery_first_game_capture.rs'
+      - 'tests/integration/builtin_schema_round_trip_font.rs'
+      - 'vendor/winit/**'
       - 'tools/gallery/**'
       - 'tools/webgpu_e2e/fixtures/**'
       - 'tools/webgpu_e2e/qualify.py'
@@ -47,20 +49,28 @@ jobs:
         include:
           - bucket: render_foundry
             slugs: render_foundry
+            cache_key: gallery-showcases-3d
           - bucket: toon_shrine
             slugs: toon_shrine
+            cache_key: gallery-showcases-3d
           - bucket: archipelago_stress
             slugs: archipelago_stress
+            cache_key: gallery-showcases-3d
           - bucket: painterly_world
             slugs: painterly_world
+            cache_key: gallery-showcases-3d
           - bucket: ghibli_seasons
             slugs: ghibli_seasons
+            cache_key: gallery-showcases-3d
           - bucket: character_physics_showcase
             slugs: character_physics_showcase
+            cache_key: gallery-showcases-3d
           - bucket: core-examples
             slugs: first_game platformer_demo pbr_demo game_ui
+            cache_key: gallery-showcases-core
           - bucket: reference-games
             slugs: night_relay relay_vault
+            cache_key: gallery-showcases-refs
     env:
       WGPU_BACKEND: vulkan
       NARA_WGPU_FORCE_FALLBACK: "1"
@@ -72,11 +82,11 @@ jobs:
       - run: rustup toolchain install 1.100.0 --profile minimal
       - uses: &rust-cache Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: gallery-showcases
+          shared-key: ${{ matrix.cache_key }}
           workspaces: |
             . -> target
-            reference-game -> target
-            reference-game-3d -> target
+            reference-game -> ../target
+            reference-game-3d -> ../target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Install software Vulkan and device libraries
@@ -130,8 +140,8 @@ jobs:
           key: gallery-web-${{ matrix.group }}
           workspaces: |
             . -> target
-            reference-game -> target
-            reference-game-3d -> target
+            reference-game -> ../target
+            reference-game-3d -> ../target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1

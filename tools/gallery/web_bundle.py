@@ -108,6 +108,52 @@ def _validate_json_manifest(root: Path) -> None:
             _reference(root, root, url)
 
 
+def _read_u32_leb128(data: bytes, offset: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    for _ in range(5):
+        if offset >= len(data):
+            raise ValueError("truncated LEB128 integer in WebAssembly module")
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, offset
+        shift += 7
+    raise ValueError("overlong LEB128 integer in WebAssembly module")
+
+
+def _validate_wasm(wasm: Path) -> None:
+    data = wasm.read_bytes()
+    if len(data) <= 8 or data[:8] != b"\0asm\x01\0\0\0":
+        raise ValueError(f"invalid or empty WebAssembly module: {wasm.name}")
+    offset = 8
+    sections = 0
+    while offset < len(data):
+        section_id = data[offset]
+        offset += 1
+        if section_id > 12:
+            raise ValueError(f"invalid WebAssembly section id {section_id} in {wasm.name}")
+        size, offset = _read_u32_leb128(data, offset)
+        if offset + size > len(data):
+            raise ValueError(f"truncated WebAssembly section in {wasm.name}")
+        offset += size
+        sections += 1
+    if sections == 0:
+        raise ValueError(f"empty WebAssembly module: {wasm.name}")
+
+
+def _validate_game_exports(game_js: Path, kind: str) -> None:
+    source = game_js.read_text(encoding="utf-8")
+    entrypoint = "nara_example_start" if kind == "example" else "nara_segmented_start"
+    if not re.search(r"\bexport\s+default\b", source):
+        raise ValueError(f"{game_js.name} must export a default Wasm initializer")
+    exported_fn = re.search(rf"\bexport\s+(?:async\s+)?function\s+{entrypoint}\b", source)
+    exported_list = re.search(rf"\bexport\s*\{{[^}}]*\b{entrypoint}\b[^}}]*\}}", source)
+    if not (exported_fn or exported_list):
+        raise ValueError(f"{game_js.name} must export {entrypoint} for {kind} Web delivery")
+
+
 def validate_web_bundle(root: Path, *, kind: str = "project") -> None:
     if kind not in ("project", "example"):
         raise ValueError(f"unknown Web export kind: {kind!r}")
@@ -119,10 +165,8 @@ def validate_web_bundle(root: Path, *, kind: str = "project") -> None:
             raise ValueError(f"Web exports must be self-contained, not symlinked: {path}")
     for name in WEB_FILES:
         _nonempty_file(root / name)
-    wasm = root / "game_bg.wasm"
-    with wasm.open("rb") as stream:
-        if stream.read(8) != b"\0asm\x01\0\0\0" or not stream.read(1):
-            raise ValueError(f"invalid or empty WebAssembly module: {wasm.name}")
+    _validate_wasm(root / "game_bg.wasm")
+    _validate_game_exports(root / "game.js", kind)
     page = _LaunchPage(root)
     page.feed((root / "index.html").read_text(encoding="utf-8"))
     page.close()

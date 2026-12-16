@@ -129,6 +129,8 @@ function reveal() {
   clearTimeout(timer);
   loading.hidden = true;
   $("#poster").hidden = true;
+  $("#status").textContent = "WebGPU Live";
+  $("#status").classList.add("live");
 }
 
 function mount() {
@@ -149,8 +151,8 @@ function mount() {
     return;
   }
   notice.hidden = true;
-  $("#status").textContent = "WebGPU Live";
-  $("#status").classList.add("live");
+  $("#status").textContent = "Starting WebGPU…";
+  $("#status").classList.remove("live");
   loading.hidden = false;
   const player = document.createElement("iframe");
   player.className = "demo-frame";
@@ -164,7 +166,11 @@ function mount() {
   }
   frame = player;
   viewport.append(player);
-  timer = setTimeout(reveal, 12000);
+  timer = setTimeout(() => {
+    if (player === frame) {
+      fallback("WebGPU demo timed out before its first frame — click Reload or view rendered captures");
+    }
+  }, 25000);
 }
 window.addEventListener("message", event => {
   if (!frame || event.source !== frame.contentWindow || event.origin !== location.origin ||

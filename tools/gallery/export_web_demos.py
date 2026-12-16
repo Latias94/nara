@@ -3,6 +3,7 @@
 
 import argparse
 from html import escape
+import json
 import os
 from pathlib import Path
 import shutil
@@ -49,14 +50,40 @@ def _first_game(cli: Path, scratch: Path, output: Path) -> None:
         _export_project(cli, project, output)
 
 
+def _resolve_wasm_opt() -> str | None:
+    configured = os.environ.get("NARA_WASM_OPT")
+    if configured:
+        candidate = Path(configured)
+        if not candidate.is_file():
+            raise ValueError(f"NARA_WASM_OPT does not point to an executable file: {configured}")
+        return str(candidate)
+    return shutil.which("wasm-opt")
+
+
+def _build_example_wasm(entry: Entry) -> Path:
+    command = [*CARGO, *entry.web_build_args(), "--message-format=json-render-diagnostics"]
+    result = subprocess.run(command, cwd=REPO, stdout=subprocess.PIPE, text=True, encoding="utf-8", check=True)
+    artifact = None
+    for line in result.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        message = json.loads(line)
+        if message.get("reason") != "compiler-artifact":
+            continue
+        target = message.get("target") or {}
+        if target.get("name") == entry.slug and "example" in target.get("kind", []) and message.get("executable"):
+            artifact = Path(message["executable"])
+    if artifact is None or not artifact.is_file():
+        raise ValueError(f"Cargo did not report a Wasm artifact for example {entry.slug!r}")
+    return artifact
+
+
 def _export_example(entry: Entry, output: Path) -> None:
-    subprocess.run([*CARGO, *entry.web_build_args()], cwd=REPO, check=True)
-    target = REPO / os.environ.get("CARGO_TARGET_DIR", "target")
-    artifact = target / TARGET / "wasm-release/examples" / f"{entry.slug}.wasm"
+    artifact = _build_example_wasm(entry)
     output.mkdir()
     subprocess.run(["wasm-bindgen", str(artifact), "--target", "web", "--no-typescript",
                     "--out-dir", str(output), "--out-name", "game"], cwd=REPO, check=True)
-    optimizer = shutil.which("wasm-opt")
+    optimizer = _resolve_wasm_opt()
     if optimizer:
         wasm = str(output / "game_bg.wasm")
         # Match the Rust Wasm features accepted by nara_cook's Web optimizer.

@@ -485,20 +485,26 @@ fn gallery_ready(world: &World, sector: Sector) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn install_gallery_sector(app: &mut App, sector: Sector) -> Result<(), Box<dyn Error>> {
-    #[cfg(not(feature = "source"))]
-    if !std::env::current_exe()?
-        .with_file_name("game.npak")
-        .is_file()
+    #[cfg(feature = "source")]
     {
-        let local = Path::new(".nara/game.npak");
-        let archive = if local.is_file() {
-            local
-        } else {
-            Path::new("reference-game/.nara/game.npak")
-        };
-        return install_archive(app, archive, sector);
+        return install_source(app, None, sector);
     }
-    install_current_runtime(app, sector)
+    #[cfg(not(feature = "source"))]
+    {
+        if !std::env::current_exe()?
+            .with_file_name("game.npak")
+            .is_file()
+        {
+            let local = Path::new(".nara/game.npak");
+            let archive = if local.is_file() {
+                local
+            } else {
+                Path::new("reference-game/.nara/game.npak")
+            };
+            return install_archive(app, archive, sector);
+        }
+        install_current_runtime(app, sector)
+    }
 }
 
 fn poll_saves(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {

@@ -24,16 +24,23 @@ def _arguments(command: str) -> list[str]:
 
 
 def capture(entry: Entry, output: Path) -> None:
-    directory = str(output / entry.slug)
+    directory = output / entry.slug
     if entry.prepare:
         subprocess.run(_arguments(entry.prepare), cwd=REPO, check=True)
     if entry.capture_cmd:
-        args = [word.replace("{output_dir}", directory) for word in _arguments(entry.capture_cmd)]
-        subprocess.run(args, cwd=REPO, check=True, env={**os.environ, "NARA_GALLERY_OUTPUT_DIR": directory})
+        args = [word.replace("{output_dir}", str(directory)) for word in _arguments(entry.capture_cmd)]
+        subprocess.run(args, cwd=REPO, check=True, env={**os.environ, "NARA_GALLERY_OUTPUT_DIR": str(directory)})
+        source_cmd = entry.capture_cmd
     else:
         command = parse_command(entry.run).words
         subprocess.run([*command, "--", "--help"], cwd=REPO, check=True)
-        subprocess.run([*command, "--", "--verify", "--output-dir", directory], cwd=REPO, check=True)
+        subprocess.run([*command, "--", "--verify", "--output-dir", str(directory)], cwd=REPO, check=True)
+        source_cmd = entry.run
+    missing = [name for name in entry.captures()
+               if not (directory / name).is_file() or (directory / name).stat().st_size == 0]
+    if missing:
+        raise ValueError(f"{entry.slug}: capture command did not produce expected PNGs {missing} "
+                         f"in {directory} ({source_cmd})")
 
 
 def main() -> int:

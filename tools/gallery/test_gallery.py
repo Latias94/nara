@@ -131,17 +131,21 @@ required-features = ["required"]
         for name in ("main.png", "detail.png"):
             capture(self.captures / "fixture" / name)
 
-    def web_export(self):
+    def web_export(self, *, kind="project"):
         bundle = self.root / "web/fixture"
         pack = f"packs/{'01' * 32}.npak"
+        entrypoint = "nara_example_start" if kind == "example" else "nara_segmented_start"
         files = {
             "index.html": b'<script type="module" src="./boot.js"></script>',
             "boot.js": b'import("./game.js");',
             "style.css": b'body {}',
-            "game.js": b"import './snippets/helpers.js'; import { report_start } from './snippets/inline0.js';\n",
+            "game.js": (
+                "import './snippets/helpers.js'; import { report_start } from './snippets/inline0.js';\n"
+                f"export default async function init() {{}}\nexport async function {entrypoint}() {{}}\n"
+            ).encode(),
             "snippets/helpers.js": b"export {};\n",
             "snippets/inline0.js": b"export function report_start() {}\n",
-            "game_bg.wasm": b"\0asm\x01\0\0\0\x01\x01\x00",
+            "game_bg.wasm": b"\0asm\x01\0\0\0\x01\x04\x01\x60\x00\x00",
             "assets.manifest": (struct.pack("<4sI32xII", b"NMAN", 1, 1, 0)
                                 + struct.pack("<Q32sII", 7, bytes([1]) * 32, 0, 0)),
             pack: b"fixture",
@@ -230,12 +234,19 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
                     validate_web_bundle(bundle, kind=kind)
 
     def test_bundle_kinds_and_recursive_imports(self):
-        bundle, pack = self.web_export()
+        bundle, pack = self.web_export(kind="project")
         validate_web_bundle(bundle)
         for kind in ("project", "example"):
+            if kind == "example":
+                bundle, pack = self.web_export(kind="example")
+            entrypoint = "nara_example_start" if kind == "example" else "nara_segmented_start"
             for name, content, diagnostic in (
                 ("game_bg.wasm", b"not wasm!", "WebAssembly"),
                 ("game_bg.wasm", b"\0asm\x01\0\0\0", "WebAssembly"),
+                ("game_bg.wasm", b"\0asm\x01\0\0\0\x01\x08\x01", "truncated WebAssembly"),
+                ("game_bg.wasm", b"\0asm\x01\0\0\0\x20\x00", "section id"),
+                ("game.js", f"export function {entrypoint}() {{}}\n".encode(), "default Wasm initializer"),
+                ("game.js", b"export default async function init() {}\n", entrypoint),
                 ("boot.js", None, "missing file"),
                 ("style.css", b"", "empty file"),
                 ("index.html", b'<script src="./boot.js"></script>', "as a module"),
@@ -257,14 +268,14 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         for name in (pack, "assets.manifest", "manifest.json"):
             (bundle / name).unlink()
         validate_web_bundle(bundle, kind="example")
-        with self.assertRaisesRegex(ValueError, "assets.manifest"):
+        with self.assertRaisesRegex(ValueError, "nara_segmented_start"):
             validate_web_bundle(bundle)
         with self.assertRaisesRegex(ValueError, "unknown"):
             validate_web_bundle(bundle, kind="bogus")
 
     def test_stage_metadata_and_progressive_links(self):
         self.capture_set()
-        bundle, pack = self.web_export()
+        bundle, pack = self.web_export(kind="example")
         for name in (pack, "assets.manifest", "manifest.json"):
             (bundle / name).unlink()
         entry, = read_entries(self.manifest)
@@ -300,7 +311,14 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         entry, = read_entries(self.manifest)
         output = self.root / "captures with spaces"
         destination = str(output / entry.slug)
-        with patch.object(subprocess, "run") as run:
+
+        def write_captures(args, **kwargs):
+            if args[-2:] == ["--", "--help"] or args[-3:] == ["cook", "game", "--trusted"]:
+                return
+            for name in entry.captures():
+                capture(output / entry.slug / name)
+
+        with patch.object(subprocess, "run", side_effect=write_captures) as run:
             capture_showcases.capture(replace(entry, prepare="cargo run --locked -- cook game --trusted",
                                               capture_cmd="cargo test --locked -- --dir={output_dir}"), output)
             self.assertEqual(run.call_count, 2)
@@ -308,9 +326,14 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
             self.assertEqual(run.call_args.args[0], ["cargo", "test", "--locked", "--", "--dir=" + destination])
             self.assertEqual(run.call_args.kwargs["env"]["NARA_GALLERY_OUTPUT_DIR"], destination)
             run.reset_mock()
+            shutil.rmtree(output / entry.slug)
             capture_showcases.capture(entry, output)
             self.assertEqual(run.call_args_list[0].args[0][-2:], ["--", "--help"])
             self.assertEqual(run.call_args.args[0][-3:], ["--verify", "--output-dir", destination])
+        shutil.rmtree(output / entry.slug)
+        with patch.object(subprocess, "run"):
+            with self.assertRaisesRegex(ValueError, "did not produce expected PNGs"):
+                capture_showcases.capture(replace(entry, capture_cmd="cargo test --locked -- --help"), output)
 
     def test_demo_selection_and_project_lock(self):
         entry, = read_entries(self.manifest)
@@ -330,30 +353,49 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         entry, = read_entries(self.manifest)
         entry = replace(entry, web_kind="example", web_features=["dev", "required"])
         output = self.root / "demos/fixture"
-        target = self.root / "target"
-        bundle, _ = self.web_export()
+        custom_target = self.root / "custom-out"
+        artifact = custom_target / "wasm32-unknown-unknown/wasm-release/examples/fixture.wasm"
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        bundle, _ = self.web_export(kind="example")
+        shutil.copyfile(bundle / "game_bg.wasm", artifact)
+        wasm_opt = self.root / "pinned-wasm-opt"
+        wasm_opt.write_bytes(b"opt")
 
         def build_tool(args, **kwargs):
+            if args[0] == "cargo":
+                payload = json.dumps({
+                    "reason": "compiler-artifact",
+                    "target": {"name": "fixture", "kind": ["example"]},
+                    "executable": str(artifact),
+                })
+                return subprocess.CompletedProcess(args, 0, stdout=payload + "\n")
             if args[0] == "wasm-bindgen":
                 staging = Path(args[args.index("--out-dir") + 1])
-                (staging / "game.js").write_text("export function nara_example_start() {}", encoding="utf-8")
+                (staging / "game.js").write_text(
+                    "export default async function init() {}\nexport function nara_example_start() {}\n",
+                    encoding="utf-8",
+                )
                 shutil.copyfile(bundle / "game_bg.wasm", staging / "game_bg.wasm")
+            return subprocess.CompletedProcess(args, 0, stdout="")
 
-        with patch.dict(os.environ, CARGO_TARGET_DIR=str(target)), patch.object(shutil, "which", return_value="opt"), \
+        with patch.dict(os.environ, {"NARA_WASM_OPT": str(wasm_opt)}), patch.object(shutil, "which", return_value=None), \
                 patch.object(subprocess, "run", side_effect=build_tool) as run:
             exporter.export(entry, None, self.root, output)
             cargo, bindgen, optimizer = [call.args[0] for call in run.call_args_list]
             self.assertEqual(cargo, ["cargo", "+1.100.0", "build", "--locked", "--target", "wasm32-unknown-unknown",
                                      "--profile", "wasm-release", "--example", "fixture", "--no-default-features",
-                                     "--features", "dev,required"])
-            self.assertEqual(Path(bindgen[1]), target / "wasm32-unknown-unknown/wasm-release/examples/fixture.wasm")
-            self.assertEqual(optimizer[:2], ["opt", "-Os"])
+                                     "--features", "dev,required", "--message-format=json-render-diagnostics"])
+            self.assertEqual(Path(bindgen[1]), artifact)
+            self.assertEqual(optimizer[:2], [str(wasm_opt), "-Os"])
             self.assertIn('aria-label="A &lt; B &amp; C"', (output / "index.html").read_text(encoding="utf-8"))
             (bundle / "game_bg.wasm").write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "WebAssembly"):
                 exporter.export(entry, None, self.root, output)
             validate_web_bundle(output, kind="example")
             self.assertEqual(list(output.parent.iterdir()), [output])
+        with patch.dict(os.environ, {"NARA_WASM_OPT": str(self.root / "missing-wasm-opt")}):
+            with self.assertRaisesRegex(ValueError, "NARA_WASM_OPT"):
+                exporter._resolve_wasm_opt()
 
     def test_first_game_wrapper_and_direct_project_export(self):
         bundle, _ = self.web_export()

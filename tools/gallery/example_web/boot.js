@@ -36,7 +36,6 @@ async function start() {
     throw new Error("Missing nara_example_start. Rebuild the example for WebGPU.");
   }
   await game.nara_example_start();
-  globalThis.__nara_on_ready();
 }
 
 start().catch(globalThis.__nara_on_error);

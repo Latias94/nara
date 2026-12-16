@@ -87,11 +87,10 @@ fn capture(dir: &std::path::Path) -> ExampleResult<()> {
 
 fn interactive(_verify: bool) -> ExampleResult<()> {
     let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins::new("Nara Game UI")
-            .with_window_size(640, 400)
-            .without_gamepad(),
-    )?;
+    let plugins = DefaultPlugins::new("Nara Game UI").with_window_size(640, 400);
+    #[cfg(not(target_arch = "wasm32"))]
+    let plugins = plugins.without_gamepad();
+    app.add_plugins(plugins)?;
     #[cfg(all(
         feature = "gamepad",
         any(windows, target_os = "linux", target_os = "macos")
