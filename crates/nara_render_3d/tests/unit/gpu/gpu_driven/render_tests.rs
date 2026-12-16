@@ -14,7 +14,7 @@ use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
     RenderFramePacketError, RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d,
     RenderImagePacket, RenderTarget, RenderViewId, ViewportRect, build_image_render_frame_packet,
-    gpu::{GpuContext, RenderFrameOutput, RenderInput, Renderer, TextureCache, WgpuRenderError},
+    gpu::{GpuContext, RenderFrameOutput, RenderInput, Renderer, WgpuRenderError},
 };
 use nara_scene::{
     WorldOriginOffset3d,
@@ -419,7 +419,7 @@ fn gpu_driven_one_shot_rtt_leases_bound_view_residency() {
     let first = image_target(8, 8);
     let view = spawn_view(&mut world, first);
     propagate_scene(&mut world);
-    for index in 0..TextureCache::MAX_ACTIVE + 5 {
+    for index in 0..nara_render_core::gpu::RenderPassRegistry::MAX_RETAINED_IMAGE_OUTPUTS + 5 {
         let image = if index == 0 {
             first
         } else {
@@ -458,7 +458,10 @@ fn gpu_driven_one_shot_rtt_leases_bound_view_residency() {
             drop(lease.replace(output));
         }
     }
-    assert_eq!(probe.driven().views.len(), TextureCache::MAX_ACTIVE);
+    assert_eq!(
+        probe.driven().views.len(),
+        nara_render_core::gpu::RenderPassRegistry::MAX_RETAINED_IMAGE_OUTPUTS
+    );
     assert!(!probe.driven().views.contains_key(&(view.target, view.id)));
     probe.renderer.check_errors().unwrap();
 }

@@ -31,15 +31,11 @@ pub(in crate::gpu) struct HistoryGroup {
     pub optional: bool,
 }
 
-fn frame_texture_cache(backend: wgpu::Backend) -> TextureCache {
-    // WebGPU completion is asynchronous. Leave room for a second full frame while the
-    // first still owns its leases, and cache both sets when the GPU becomes idle.
-    // Renderer preflight bounds each submission separately.
-    if backend == wgpu::Backend::BrowserWebGpu {
-        TextureCache::with_max_active(2 * TextureCache::MAX_ACTIVE)
-    } else {
-        TextureCache::default()
-    }
+fn frame_texture_cache(_backend: wgpu::Backend) -> TextureCache {
+    // Transient render targets scale dynamically with viewports, effects, and in-flight frames
+    // (matching Bevy/Godot), governed by idle_texture_budget_bytes, 3-frame idle eviction,
+    // and optional RenderMemoryBudget::max_active_textures.
+    TextureCache::default()
 }
 
 /// A named history allocation within one render view.
@@ -406,6 +402,9 @@ impl GpuFrameResources {
         self.retained.clear();
         self.submission_fields.finish(submission);
         self.finish_history(submission);
+        if submission.is_some() {
+            self.textures.advance_frame();
+        }
         self.planned_history.clear();
         self.skipped_history.clear();
     }

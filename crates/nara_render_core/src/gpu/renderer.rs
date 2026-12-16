@@ -34,13 +34,107 @@ use super::timing::{
 use super::{
     GpuContext, GpuFrameResources, GpuSubmission, GpuTelemetry, GraphResourceKey,
     PooledTextureDescriptor, RenderPassContext, RenderPassRegistry, RenderShaderErrors,
-    RenderTargetView, SubmissionPassContext, TextureCache, TextureCacheStats, WgpuImageOutput,
+    RenderTargetView, SubmissionPassContext, TextureCacheStats, WgpuImageOutput,
     WgpuNativeWorkStats, WgpuRenderError,
     canvas::CanvasPipelines,
     frame_graph::{FrameDeclaration, FrameNode, FramePlan, FrameRequirements, GraphBindings},
     post_process::{CameraPostProcess, SceneComposite},
     submission::{SubmissionBindings, SubmissionPlan},
 };
+
+trait AcquiredSurfaceFrames: Default {
+    type Views<'a>
+    where
+        Self: 'a;
+
+    fn create_views(&self) -> Self::Views<'_>;
+    #[cfg(feature = "winit")]
+    fn target_view<'a, 'b>(
+        views: &'a Self::Views<'b>,
+        window: WindowId,
+    ) -> Option<RenderTargetView<'a>>
+    where
+        Self: 'b;
+}
+
+impl AcquiredSurfaceFrames for () {
+    type Views<'a> = ();
+
+    fn create_views(&self) -> Self::Views<'_> {}
+
+    #[cfg(feature = "winit")]
+    fn target_view<'a, 'b>(
+        _views: &'a Self::Views<'b>,
+        _window: WindowId,
+    ) -> Option<RenderTargetView<'a>>
+    where
+        Self: 'b,
+    {
+        None
+    }
+}
+
+#[cfg(feature = "winit")]
+impl AcquiredSurfaceFrames for Vec<(WindowId, Extent2d, super::SurfaceFrame<'_>)> {
+    type Views<'a>
+        = Vec<(
+        WindowId,
+        Extent2d,
+        wgpu::TextureFormat,
+        super::SurfaceFrameView<'a>,
+    )>
+    where
+        Self: 'a;
+
+    fn create_views(&self) -> Self::Views<'_> {
+        self.iter()
+            .map(|(id, extent, frame)| (*id, *extent, frame.format(), frame.create_view()))
+            .collect()
+    }
+
+    fn target_view<'a, 'b>(
+        views: &'a Self::Views<'b>,
+        window: WindowId,
+    ) -> Option<RenderTargetView<'a>>
+    where
+        Self: 'b,
+    {
+        views
+            .iter()
+            .find(|(id, _, _, _)| *id == window)
+            .map(|(_, extent, format, view)| RenderTargetView {
+                view: view.view(),
+                format: *format,
+                extent: *extent,
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum JobTarget<'a> {
+    Attached(RenderTargetView<'a>),
+    #[cfg(feature = "winit")]
+    Deferred {
+        window: WindowId,
+        format: wgpu::TextureFormat,
+    },
+}
+
+impl JobTarget<'_> {
+    fn format(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Attached(target) => target.format,
+            #[cfg(feature = "winit")]
+            Self::Deferred { format, .. } => format,
+        }
+    }
+}
+
+#[cfg(feature = "winit")]
+pub(super) struct DesktopSubmission<'surface> {
+    pub(super) output: Option<Result<RenderFrameOutput, WgpuRenderError>>,
+    pub(super) acquired: Vec<(WindowId, Extent2d, super::SurfaceFrame<'surface>)>,
+}
 
 /// Immutable view packet and captured stock camera settings for one destination.
 #[derive(Clone)]
@@ -346,6 +440,9 @@ impl Renderer {
         let max_pixels = self.surface_pixels.values().copied().max().unwrap_or(0);
         self.resources
             .set_idle_texture_budget_bytes(budget.for_surfaces(max_pixels));
+        self.resources
+            .textures
+            .set_max_active(budget.max_active_textures);
     }
 
     fn refresh_memory_budget(&self, world: &World) {
@@ -618,14 +715,46 @@ impl Renderer {
     }
 
     #[cfg(feature = "winit")]
-    pub(super) fn render_available_frame(
+    pub(super) fn render_desktop_frame<'surface, E>(
         &mut self,
         world: &World,
         frame: &RenderFrame,
-        windows: &[(WindowId, RenderTargetView<'_>)],
+        windows: &[(WindowId, Extent2d, wgpu::TextureFormat)],
         images: &HashSet<Handle<RenderImage2d>>,
-    ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        self.render_window_batch(world, frame, windows, Some(images))
+        acquire: impl FnOnce(
+            &super::work::GpuBoundary<'_>,
+            &[WindowId],
+        )
+            -> Result<Vec<(WindowId, Extent2d, super::SurfaceFrame<'surface>)>, E>,
+    ) -> Result<DesktopSubmission<'surface>, E> {
+        let inputs: Vec<_> = frame
+            .packets()
+            .iter()
+            .cloned()
+            .map(|packet| RenderInput::capture(world, packet))
+            .collect();
+        let mut jobs = Vec::with_capacity(inputs.len());
+        for input in &inputs {
+            let target = match input.packet.target() {
+                RenderFrameTarget::Window(window) => {
+                    let Some(&(id, extent, format)) =
+                        windows.iter().find(|(id, _, _)| *id == window.id)
+                    else {
+                        continue;
+                    };
+                    if let Err(error) = self.validate_extent(input, extent) {
+                        return Ok(DesktopSubmission {
+                            output: Some(Err(error)),
+                            acquired: Vec::new(),
+                        });
+                    }
+                    Some(JobTarget::Deferred { window: id, format })
+                }
+                RenderFrameTarget::Image(_) => None,
+            };
+            jobs.push((input, target));
+        }
+        self.submit_desktop(world, &jobs, frame, images, acquire)
     }
 
     #[cfg(feature = "winit")]
@@ -946,7 +1075,70 @@ impl Renderer {
         frame: Option<&RenderFrame>,
         selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        self.check_errors()?;
+        let jobs: Vec<_> = jobs
+            .iter()
+            .map(|&(input, target)| (input, target.map(JobTarget::Attached)))
+            .collect();
+        let (output, ()) = match self.submit_with_acquire(
+            world,
+            &jobs,
+            frame,
+            selected_images,
+            |_owner, _needed| Ok::<_, std::convert::Infallible>(()),
+        ) {
+            Ok(pair) => pair,
+            Err(never) => match never {},
+        };
+        match output {
+            Some(result) => result,
+            None => Err(WgpuRenderError::InvalidTarget("missing render submission")),
+        }
+    }
+
+    #[cfg(feature = "winit")]
+    fn submit_desktop<'surface, E>(
+        &mut self,
+        world: &World,
+        jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
+        frame: &RenderFrame,
+        selected_images: &HashSet<Handle<RenderImage2d>>,
+        acquire: impl FnOnce(
+            &super::work::GpuBoundary<'_>,
+            &[WindowId],
+        )
+            -> Result<Vec<(WindowId, Extent2d, super::SurfaceFrame<'surface>)>, E>,
+    ) -> Result<DesktopSubmission<'surface>, E> {
+        let mut acquire = Some(acquire);
+        let (output, acquired) = self.submit_with_acquire(
+            world,
+            jobs,
+            Some(frame),
+            Some(selected_images),
+            |owner, needed| {
+                if needed.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    (acquire.take().expect("single acquire"))(owner, needed)
+                }
+            },
+        )?;
+        Ok(DesktopSubmission { output, acquired })
+    }
+
+    fn submit_with_acquire<A, E>(
+        &mut self,
+        world: &World,
+        jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
+        frame: Option<&RenderFrame>,
+        selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
+        acquire: impl FnOnce(&super::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
+    ) -> Result<(Option<Result<RenderFrameOutput, WgpuRenderError>>, A), E>
+    where
+        A: AcquiredSurfaceFrames,
+    {
+        if let Err(error) = self.check_errors() {
+            return Ok((Some(Err(error)), A::default()));
+        }
         for (input, _) in jobs {
             if let RenderFrameTarget::Window(window) = input.packet.target() {
                 let pixels = u64::from(window.resolution.physical_width)
@@ -962,12 +1154,23 @@ impl Renderer {
                 .get_resource::<super::GpuProfilerConfig>()
                 .is_some_and(super::GpuProfilerConfig::uses_counters)
         {
-            self.counters = Some(GpuCounterPool::new(&self.context)?);
+            match GpuCounterPool::new(&self.context) {
+                Ok(pool) => self.counters = Some(pool),
+                Err(error) => return Ok((Some(Err(error)), A::default())),
+            }
         }
-        let submission_id = next_presentation_id()?;
+        let submission_id = match next_presentation_id() {
+            Ok(id) => id,
+            Err(error) => return Ok((Some(Err(error)), A::default())),
+        };
         let context = self.context.clone();
-        let owner = context.owner()?;
-        context.collect(&owner)?;
+        let owner = match context.owner() {
+            Ok(owner) => owner,
+            Err(error) => return Ok((Some(Err(error)), A::default())),
+        };
+        if let Err(error) = context.collect(&owner) {
+            return Ok((Some(Err(error)), A::default()));
+        }
         let native_work = super::work::FrameWorkScope::begin(context.device());
         let frames: Vec<_> = frame.map_or_else(
             || jobs.iter().map(|(input, _)| input.packet()).collect(),
@@ -975,19 +1178,33 @@ impl Renderer {
         );
         self.passes
             .begin_frame_extraction(&self.context, world, &frames, frame.is_some());
-        let result = self.encode_submission(
+        let encoded = self.encode_submission(
             world,
             jobs,
-            (frame.is_some(), frames.is_empty()),
+            (frame.is_some(), frames.is_empty(), submission_id),
             selected_images,
-            submission_id,
             (&context, &owner),
+            acquire,
         );
-        let committed = result
-            .as_ref()
-            .is_ok_and(|output| frames.is_empty() || !output.report.targets.is_empty());
+        let (result, acquired) = match encoded {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.passes.finish_frame_extraction(false);
+                return Err(error);
+            }
+        };
+        let committed = result.as_ref().is_some_and(|res| {
+            res.as_ref()
+                .is_ok_and(|output| frames.is_empty() || !output.report.targets.is_empty())
+        });
         self.passes.finish_frame_extraction(committed);
-        let mut output = result?;
+        let Some(result) = result else {
+            return Ok((None, acquired));
+        };
+        let mut output = match result {
+            Ok(output) => output,
+            Err(error) => return Ok((Some(Err(error)), acquired)),
+        };
         for target in &output.report.targets {
             let image = target.image_output.map(|index| &output.images[index].1);
             self.passes.on_submitted(world, &target.packet, image);
@@ -995,7 +1212,7 @@ impl Renderer {
         self.prune_image_presentations(world);
         native_work.collect(&mut output.report.work);
         self.native_work = Some((output.report.ticket.ticket(), output.report.work));
-        Ok(output)
+        Ok((Some(Ok(output)), acquired))
     }
 
     fn prune_image_presentations(&mut self, world: &World) {
@@ -1005,22 +1222,28 @@ impl Renderer {
         });
     }
 
-    fn encode_submission(
+    fn encode_submission<A, E>(
         &mut self,
         world: &World,
-        jobs: &[(&RenderInput, Option<RenderTargetView<'_>>)],
-        (prepare_overlays, commit_empty): (bool, bool),
+        jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
+        (prepare_overlays, commit_empty, submission_id): (bool, bool, NonZeroU64),
         selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
-        submission_id: NonZeroU64,
         (context, owner): (&GpuContext, &super::work::GpuBoundary<'_>),
-    ) -> Result<RenderFrameOutput, WgpuRenderError> {
+        acquire: impl FnOnce(&super::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
+    ) -> Result<(Option<Result<RenderFrameOutput, WgpuRenderError>>, A), E>
+    where
+        A: AcquiredSurfaceFrames,
+    {
         let mut requirements =
             self.inspect_requirements(world, jobs.iter().map(|(input, _)| *input));
-        let order = self.resolve_frame_image_order(
+        let order = match self.resolve_frame_image_order(
             world,
             jobs.iter().map(|(input, _)| input.packet()),
             &requirements,
-        )?;
+        ) {
+            Ok(order) => order,
+            Err(error) => return Ok((Some(Err(error)), A::default())),
+        };
         let ordered_inputs = order.map(|order| {
             order
                 .into_iter()
@@ -1043,8 +1266,10 @@ impl Renderer {
             .map(|images| retry_jobs(world, jobs, images, &mut needs_fresh_extraction));
         let jobs = filtered_jobs.as_deref().unwrap_or(jobs);
         for (input, target) in jobs {
-            if target.is_none() {
-                self.validate_extent(input, input.packet.target().extent())?;
+            if target.is_none()
+                && let Err(error) = self.validate_extent(input, input.packet.target().extent())
+            {
+                return Ok((Some(Err(error)), A::default()));
             }
         }
         let outputs = jobs.iter().filter(|(_, target)| target.is_none()).count();
@@ -1065,10 +1290,12 @@ impl Renderer {
             reusable: Vec::new(),
             count: outputs,
         };
-        // Validate every graph and the combined lease budget before preparing overlays or
-        // recording any commands. View passes retain the CPU snapshots used in these plans.
+        // Validate every graph, submission field update, and the combined lease budget before
+        // acquiring any swapchain surface texture, preparing overlays, or recording commands.
         let plans = (|| {
+            context.callbacks().check_submission_capacity()?;
             let submission = self.passes.plan_submission(world, &frames)?;
+            submission.check_updates(&mut self.resources, world.id(), context.epoch())?;
             let mut plans = Vec::with_capacity(jobs.len());
             for (frame, target) in &jobs {
                 let format = target.map_or_else(
@@ -1076,7 +1303,7 @@ impl Renderer {
                         RenderFrameTarget::Image(image) => image.format(),
                         RenderFrameTarget::Window(_) => WgpuImageOutput::FORMAT,
                     },
-                    |target| target.format,
+                    JobTarget::format,
                 );
                 let plan = self.compile_target_plan(
                     world,
@@ -1088,9 +1315,6 @@ impl Renderer {
                         .ok_or(WgpuRenderError::InvalidTarget("missing frame requirements"))?,
                 )?;
                 leases.include_target(plan.frame.graph.slot_descriptors());
-                if leases.count > TextureCache::MAX_ACTIVE {
-                    return Err(WgpuRenderError::Capacity("render frame texture leases"));
-                }
                 plans.push(plan);
             }
             self.resources.textures.check_available(leases.count)?;
@@ -1113,9 +1337,49 @@ impl Renderer {
                 if invalidates_gpu_caches(&error) {
                     self.discard_caches();
                 }
+                return Ok((Some(Err(error)), A::default()));
+            }
+        };
+        let needed: Vec<WindowId> = jobs
+            .iter()
+            .filter_map(|(_, target)| match *target {
+                #[cfg(feature = "winit")]
+                Some(JobTarget::Deferred { window, .. }) => Some(window),
+                _ => None,
+            })
+            .collect();
+        let acquired = match acquire(owner, &needed) {
+            Ok(acquired) => acquired,
+            Err(error) => {
+                self.passes.abort_frame();
                 return Err(error);
             }
         };
+        let views = acquired.create_views();
+        let mut active_jobs = Vec::with_capacity(jobs.len());
+        let mut active_plans = Vec::with_capacity(plans.len());
+        for ((frame, target), plan) in jobs.into_iter().zip(plans) {
+            let resolved = match target {
+                None => Some(None),
+                Some(JobTarget::Attached(view)) => Some(Some(view)),
+                #[cfg(feature = "winit")]
+                Some(JobTarget::Deferred { window, .. }) => {
+                    A::target_view(&views, window).map(Some)
+                }
+            };
+            if let Some(view) = resolved {
+                active_jobs.push((frame, view));
+                active_plans.push(plan);
+            } else {
+                self.passes.finish_unpresented_target(frame.packet(), false);
+            }
+        }
+        if active_jobs.is_empty() && !commit_empty {
+            self.passes.abort_frame();
+            drop(active_jobs);
+            drop(views);
+            return Ok((None, acquired));
+        }
         let mut encoder =
             self.context
                 .device()
@@ -1125,7 +1389,7 @@ impl Renderer {
         #[cfg(feature = "timestamp-support")]
         let profiling = world.get_resource::<super::GpuProfilerConfig>();
         #[cfg(feature = "timestamp-support")]
-        let mut timing = jobs.first().and_then(|(frame, _)| {
+        let mut timing = active_jobs.first().and_then(|(frame, _)| {
             let pass_profiling = profiling.is_some_and(|config| config.pass_profiling);
             #[cfg(feature = "render-diagnostics")]
             let pass_profiling = pass_profiling
@@ -1156,11 +1420,15 @@ impl Renderer {
         self.passes.begin_overlays();
         self.post_process.begin_frame();
         let mut work = WgpuNativeWorkStats::default();
-        let mut targets = Vec::with_capacity(jobs.len());
+        let mut targets = Vec::with_capacity(active_jobs.len());
         let mut images: Vec<(RenderImagePacket, WgpuImageOutput)> = Vec::with_capacity(outputs);
         // A frame can commit a subset of destinations. Direct renders propagate retries.
         let isolate_targets = prepare_overlays;
-        let mut commands = Vec::with_capacity(if isolate_targets { jobs.len() + 2 } else { 1 });
+        let mut commands = Vec::with_capacity(if isolate_targets {
+            active_jobs.len() + 2
+        } else {
+            1
+        });
         #[cfg(feature = "timestamp-support")]
         if isolate_targets && timing.is_some() {
             commands.push(encoder.finish());
@@ -1201,7 +1469,7 @@ impl Renderer {
                 let next = context.device().create_command_encoder(&Default::default());
                 commands.push(std::mem::replace(recording.encoder, next).finish());
             }
-            for ((frame, target), plan) in jobs.iter().zip(&plans) {
+            for ((frame, target), plan) in active_jobs.iter().zip(&active_plans) {
                 let target = *target;
                 if isolate_targets
                     && frame
@@ -1412,10 +1680,10 @@ impl Renderer {
         if rendered.as_ref().is_err_and(invalidates_gpu_caches) {
             self.discard_caches();
         }
-        Ok(RenderFrameOutput {
-            report: rendered?,
-            images,
-        })
+        drop(active_jobs);
+        drop(views);
+        let output = rendered.map(|report| RenderFrameOutput { report, images });
+        Ok((Some(output), acquired))
     }
 
     fn inspect_requirements<'a>(
@@ -1532,10 +1800,10 @@ type FrameImageOrder = Vec<(usize, Vec<RenderImagePacket>)>;
 
 fn retry_jobs<'a, 'view>(
     world: &World,
-    jobs: &[(&'a RenderInput, Option<RenderTargetView<'view>>)],
+    jobs: &[(&'a RenderInput, Option<JobTarget<'view>>)],
     selected_images: &HashSet<Handle<RenderImage2d>>,
     needs_fresh_extraction: &mut HashSet<RenderTarget>,
-) -> Vec<(&'a RenderInput, Option<RenderTargetView<'view>>)> {
+) -> Vec<(&'a RenderInput, Option<JobTarget<'view>>)> {
     let registry = world.get_resource::<crate::RenderImageTargets>();
     let mut live = HashSet::new();
     let mut ready = Vec::with_capacity(jobs.len());

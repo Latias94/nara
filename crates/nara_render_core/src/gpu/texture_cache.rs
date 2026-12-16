@@ -13,10 +13,13 @@ use super::{
     WgpuRenderError,
 };
 
-const MAX_IDLE_TEXTURES: usize = 32;
-// Split-screen and independent RTT views can use separate MSAA surfaces at two extents.
-// Keep room for isolated camera layers, planar reflections, reactive masks, and multi-pass scratch.
-const MAX_ACTIVE_TEXTURES: usize = 64;
+// Engine safety ceiling against unbounded lease leaks when no explicit active cap is configured.
+// Normal multi-viewport, split-screen, and pipelined 3D frames scale dynamically (like Bevy/Godot).
+const SAFETY_MAX_ACTIVE_TEXTURES: usize = 4096;
+// Evict idle transient textures unused for this many committed frames (~1s at 60 FPS),
+// preventing thrashing on throttled multi-frame passes (e.g. CSM cascade 2 / planar reflections)
+// while reclaiming old resized/closed viewport targets automatically.
+const IDLE_EVICTION_FRAMES: u64 = 64;
 
 /// Cumulative checkout statistics for pooled render targets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,6 +266,7 @@ struct CachedTexture {
     allocation: OnceLock<GpuAllocation>,
     descriptor: PooledTextureDescriptor,
     estimated_bytes: u64,
+    last_used_frame: u64,
 }
 
 #[derive(Debug, Default)]
@@ -272,6 +276,7 @@ struct TexturePool {
     idle_budget_bytes: u64,
     max_active: usize,
     active: usize,
+    frame: u64,
     created: u64,
     reused: u64,
 }
@@ -291,13 +296,12 @@ fn lock_pool(cache: &Mutex<TexturePool>) -> std::sync::MutexGuard<'_, TexturePoo
             .textures
             .iter()
             .try_fold(0u64, |n, t| n.checked_add(t.estimated_bytes));
-        let obsolete = if count > pool.max_active.max(MAX_IDLE_TEXTURES)
-            || bytes.is_none_or(|b| b > pool.idle_budget_bytes)
-        {
-            Some(std::mem::take(&mut pool.textures))
-        } else {
-            None
-        };
+        let obsolete =
+            if count > pool.max_active || bytes.is_none_or(|b| b > pool.idle_budget_bytes) {
+                Some(std::mem::take(&mut pool.textures))
+            } else {
+                None
+            };
         pool.created = pool.created.max((pool.active + pool.textures.len()) as u64);
         cache.clear_poison();
         drop(pool);
@@ -343,17 +347,21 @@ impl Default for TextureCache {
 }
 
 impl TextureCache {
-    pub const MAX_ACTIVE: usize = MAX_ACTIVE_TEXTURES;
+    /// Engine safety ceiling for simultaneously active textures in an uncapped pool.
+    pub const SAFETY_MAX_ACTIVE: usize = SAFETY_MAX_ACTIVE_TEXTURES;
     pub const DEFAULT_IDLE_BUDGET_BYTES: u64 = super::RenderMemoryBudget::DEFAULT_IDLE_BUDGET_BYTES;
 
     /// Creates a cache with a byte budget for the estimated backing memory of idle textures.
     #[must_use]
     pub fn with_idle_budget_bytes(budget_bytes: u64) -> Self {
-        Self::with_limits(budget_bytes, MAX_ACTIVE_TEXTURES)
+        Self::with_limits(budget_bytes, SAFETY_MAX_ACTIVE_TEXTURES)
     }
 
     pub(super) fn with_max_active(max_active: usize) -> Self {
-        Self::with_limits(Self::DEFAULT_IDLE_BUDGET_BYTES, max_active.max(2))
+        Self::with_limits(
+            Self::DEFAULT_IDLE_BUDGET_BYTES,
+            max_active.clamp(1, SAFETY_MAX_ACTIVE_TEXTURES),
+        )
     }
 
     fn with_limits(budget_bytes: u64, max_active: usize) -> Self {
@@ -362,6 +370,34 @@ impl TextureCache {
             max_active,
             ..TexturePool::default()
         })))
+    }
+
+    /// Updates the optional active texture lease ceiling (`None` uses [`Self::SAFETY_MAX_ACTIVE`]).
+    pub fn set_max_active(&self, limit: Option<usize>) {
+        let mut pool = lock_pool(&self.0);
+        pool.max_active = limit.map_or(SAFETY_MAX_ACTIVE_TEXTURES, |n| {
+            n.clamp(1, SAFETY_MAX_ACTIVE_TEXTURES)
+        });
+    }
+
+    /// Advances the frame clock and retires idle textures unused for [`IDLE_EVICTION_FRAMES`].
+    pub fn advance_frame(&self) {
+        let mut retired = Vec::new();
+        {
+            let mut pool = lock_pool(&self.0);
+            pool.frame = pool.frame.saturating_add(1);
+            let frame = pool.frame;
+            let mut kept = VecDeque::with_capacity(pool.textures.len());
+            while let Some(texture) = pool.textures.pop_front() {
+                if frame.saturating_sub(texture.last_used_frame) >= IDLE_EVICTION_FRAMES {
+                    retired.push(texture);
+                } else {
+                    kept.push_back(texture);
+                }
+            }
+            pool.textures = kept;
+        }
+        retire_cached_textures(retired);
     }
 
     /// Changes the idle byte budget and immediately evicts the oldest entries as needed.
@@ -408,7 +444,7 @@ impl TextureCache {
         if count > pool.max_active {
             return Err(WgpuRenderError::Capacity("render frame texture leases"));
         }
-        if count > pool.max_active - pool.active {
+        if count > pool.max_active.saturating_sub(pool.active) {
             return Err(WgpuRenderError::TargetsBusy);
         }
         Ok(())
@@ -442,12 +478,13 @@ impl TextureCache {
             cached
         } else {
             descriptor.validate_on(context)?;
-            let reservation = {
+            let (reservation, frame) = {
                 let mut idle = lock_pool(&self.0);
                 check_pool(&idle, epoch)?;
                 idle.epoch = Some(epoch);
                 idle.created += 1;
-                ActiveReservation::new(&self.0, &mut idle)
+                let frame = idle.frame;
+                (ActiveReservation::new(&self.0, &mut idle), frame)
             };
             let allocation = wgpu::TextureDescriptor {
                 label: Some("nara_render_target"),
@@ -472,6 +509,7 @@ impl TextureCache {
                 allocation: OnceLock::new(),
                 descriptor,
                 estimated_bytes: estimated_allocation_bytes(&allocation),
+                last_used_frame: frame,
             };
             (cached, reservation)
         };
@@ -602,11 +640,14 @@ impl Drop for TextureLease {
                     .idle_budget_bytes
                     .checked_sub(texture.as_ref().unwrap().estimated_bytes)
             {
-                if idle.textures.len() == idle.max_active.max(MAX_IDLE_TEXTURES) {
+                if idle.textures.len() >= idle.max_active {
                     retired.extend(idle.textures.pop_front());
                 }
                 idle.trim_idle(remaining, &mut retired);
-                idle.textures.extend(texture.take());
+                if let Some(mut returned) = texture.take() {
+                    returned.last_used_frame = idle.frame;
+                    idle.textures.push_back(returned);
+                }
             }
         }
         retired.extend(texture);
@@ -622,6 +663,16 @@ impl Drop for TextureLease {
             super::work::retire_on_worker(retired);
         }
     }
+}
+
+fn retire_cached_textures(mut retired: Vec<CachedTexture>) {
+    if retired.is_empty() {
+        return;
+    }
+    for texture in &mut retired {
+        texture.allocation.take();
+    }
+    super::work::retire_on_worker(retired);
 }
 
 #[cfg(test)]

@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use nara_ecs::bevy_ecs::world::WorldId;
 
@@ -61,7 +64,7 @@ impl FieldPair {
 struct Field {
     resident: Option<FieldPair>,
     replacement: Option<FieldPair>,
-    pending: Option<GpuSubmission>,
+    in_flight: VecDeque<GpuSubmission>,
     written: bool,
 }
 
@@ -75,22 +78,19 @@ impl Field {
     }
 
     fn settle(&mut self) {
-        let Some(ticket) = self.pending.as_ref() else {
-            return;
-        };
-        match ticket.status() {
-            GpuWorkStatus::Pending => return,
-            GpuWorkStatus::Complete => {
-                if let Some(replacement) = self.replacement.take() {
-                    self.resident = Some(replacement);
+        while let Some(front) = self.in_flight.front() {
+            match front.status() {
+                GpuWorkStatus::Pending => break,
+                GpuWorkStatus::Complete => {
+                    self.in_flight.pop_front();
                 }
-                if let Some(pair) = &mut self.resident {
-                    pair.front = 1 - pair.front;
+                GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {
+                    self.in_flight.pop_front();
+                    self.resident = None;
+                    self.replacement = None;
                 }
             }
-            GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => self.replacement = None,
         }
-        self.pending = None;
     }
 }
 
@@ -135,7 +135,63 @@ impl SubmissionFields {
 
     pub(in crate::gpu) fn prune_scopes(&mut self, active: impl Fn(GraphResourceKey) -> bool) {
         self.fields
-            .retain(|&key, field| !key.is_scoped() || active(key) || field.pending.is_some());
+            .retain(|&key, field| !key.is_scoped() || active(key) || !field.in_flight.is_empty());
+    }
+
+    pub(in crate::gpu) fn check_updates(
+        &mut self,
+        world: WorldId,
+        epoch: GpuEpoch,
+        active: impl Fn(GraphResourceKey) -> bool,
+        updates: impl Iterator<Item = (GraphResourceKey, PooledTextureDescriptor)>,
+        mut committed_only: impl Iterator<Item = GraphResourceKey>,
+    ) -> Result<(), WgpuRenderError> {
+        if self.scope != Some((world, epoch)) {
+            if let Some(key) = committed_only.next() {
+                return Err(unavailable(key));
+            }
+            if updates.count() > MAX_FIELD_PAIRS {
+                return Err(WgpuRenderError::Capacity("world field texture pairs"));
+            }
+            return Ok(());
+        }
+        self.settle();
+        for key in committed_only {
+            if self.committed(key).is_none() {
+                return Err(unavailable(key));
+            }
+        }
+        let resident = self
+            .fields
+            .iter()
+            .filter(|&(&key, field)| {
+                (!key.is_scoped() || active(key) || !field.in_flight.is_empty())
+                    && field.resident.is_some()
+            })
+            .count();
+        let mut replacements = 0;
+        for (key, descriptor) in updates {
+            let field = self.fields.get(&key);
+            let descriptor = descriptor.normalized();
+            let matches = |slot: &FieldTextureBinding| slot.lease.descriptor() == descriptor;
+            if !field.is_some_and(|field| field.committed().is_some_and(matches)) {
+                replacements += 1;
+            }
+        }
+        if resident + replacements > MAX_FIELD_PAIRS {
+            return Err(WgpuRenderError::Capacity("world field texture pairs"));
+        }
+        let prunable_textures = self
+            .fields
+            .iter()
+            .filter(|&(&key, field)| key.is_scoped() && !active(key) && field.in_flight.is_empty())
+            .map(|(_, field)| {
+                2 * (usize::from(field.resident.is_some())
+                    + usize::from(field.replacement.is_some()))
+            })
+            .sum::<usize>();
+        self.textures
+            .check_available((2 * replacements).saturating_sub(prunable_textures))
     }
 
     pub(in crate::gpu) fn reserve_updates(
@@ -148,26 +204,16 @@ impl SubmissionFields {
             .filter(|field| field.resident.is_some())
             .count();
         let mut replacements = 0;
-        let mut pending = false;
         for (key, descriptor) in updates {
             let field = self.fields.get(&key);
-            pending |= field.is_some_and(|field| field.pending.is_some());
             let descriptor = descriptor.normalized();
             let matches = |slot: &FieldTextureBinding| slot.lease.descriptor() == descriptor;
-            if !field.is_some_and(|field| {
-                field.committed().is_some_and(matches)
-                    || (field.resident.is_some()
-                        && field.pending.is_some()
-                        && field.staging().is_some_and(|pair| matches(pair.back())))
-            }) {
+            if !field.is_some_and(|field| field.committed().is_some_and(matches)) {
                 replacements += 1;
             }
         }
         if resident + replacements > MAX_FIELD_PAIRS {
             return Err(WgpuRenderError::Capacity("world field texture pairs"));
-        }
-        if pending {
-            return Err(WgpuRenderError::TargetsBusy);
         }
         self.textures.check_available(2 * replacements)
     }
@@ -210,7 +256,7 @@ impl SubmissionFields {
         dirty_tiles: &[u32],
     ) -> Result<(), WgpuRenderError> {
         let field = self.fields.get_mut(&key).ok_or_else(|| unavailable(key))?;
-        if field.written || field.pending.is_some() {
+        if field.written {
             return Err(WgpuRenderError::Validation(format!(
                 "world field {key:?} already has a published write"
             )));
@@ -267,10 +313,16 @@ impl SubmissionFields {
 
     pub(in crate::gpu) fn finish(&mut self, submission: Option<&GpuSubmission>) {
         for field in self.fields.values_mut() {
-            if std::mem::take(&mut field.written) {
-                field.pending = submission.cloned();
-            }
-            if field.pending.is_none() {
+            let written = std::mem::take(&mut field.written);
+            if written && let Some(ticket) = submission {
+                if let Some(replacement) = field.replacement.take() {
+                    field.resident = Some(replacement);
+                }
+                if let Some(pair) = &mut field.resident {
+                    pair.front = 1 - pair.front;
+                }
+                field.in_flight.push_back(ticket.clone());
+            } else {
                 field.replacement = None;
             }
         }
@@ -280,7 +332,7 @@ impl SubmissionFields {
     pub(in crate::gpu) fn settle(&mut self) {
         self.fields.retain(|_, field| {
             field.settle();
-            field.resident.is_some() || field.pending.is_some() || field.replacement.is_some()
+            field.resident.is_some() || !field.in_flight.is_empty() || field.replacement.is_some()
         });
     }
 }

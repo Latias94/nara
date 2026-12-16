@@ -734,3 +734,160 @@ fn resumed_surface_retries_only_the_replaced_window_on_the_same_frame() {
     assert!(sibling_lease.can_acquire_frame());
     assert!(!stale.can_acquire_frame());
 }
+
+#[test]
+fn gpu_busy_retry_wakes_immediately_without_disturbing_surface_retries() {
+    use nara_window::backend::WindowHandleProvider;
+
+    let handles = BackendWindowHandles::default();
+    let busy_window = WindowId::PRIMARY;
+    let surface_window = WindowId::new(2);
+    for id in [busy_window, surface_window] {
+        handles
+            .insert(id, WindowHandleProvider::new(Arc::new(FakeNative)))
+            .unwrap();
+    }
+    let busy_stamp = handles.surface_lifecycle(busy_window).unwrap().stamp;
+    let surface_stamp = handles.surface_lifecycle(surface_window).unwrap().stamp;
+    let now = Instant::now();
+    let busy_retry = SurfaceRetry::after_gpu_busy(busy_stamp, now).unwrap();
+    let surface_retry = SurfaceRetry::after_attempt(surface_stamp, now).unwrap();
+    assert!(busy_retry.at < surface_retry.at);
+
+    let mut driver = DesktopPresentationDriver::default();
+    driver.surfaces.insert(
+        busy_window,
+        SurfaceSlot {
+            retry: Some(busy_retry),
+            ..Default::default()
+        },
+    );
+    driver.surfaces.insert(
+        surface_window,
+        SurfaceSlot {
+            retry: Some(surface_retry),
+            ..Default::default()
+        },
+    );
+    let busy_image = RenderImage2d::allocate_handle().unwrap();
+    let surface_image = RenderImage2d::allocate_handle().unwrap();
+    let extent = Extent2d::new(4, 4).unwrap();
+    driver.image_retries.insert(
+        busy_image,
+        ImageRetry {
+            packet: RenderImagePacket::new(busy_image, extent).unwrap(),
+            registration: None,
+            kind: RetryKind::GpuBusy,
+            at: now + GPU_POLL_INTERVAL,
+        },
+    );
+    driver.image_retries.insert(
+        surface_image,
+        ImageRetry {
+            packet: RenderImagePacket::new(surface_image, extent).unwrap(),
+            registration: None,
+            kind: RetryKind::Surface,
+            at: now + SURFACE_RETRY_INTERVAL,
+        },
+    );
+
+    let mut redraws = HashSet::new();
+    driver.wake_gpu_busy_retries(&mut redraws);
+    assert!(driver.surfaces[&busy_window].retry.is_none());
+    assert!(driver.surfaces[&surface_window].retry.is_some());
+    assert!(!driver.image_retries.contains_key(&busy_image));
+    assert!(driver.image_retries.contains_key(&surface_image));
+    assert!(redraws.contains(&RenderTarget::Window(busy_window)));
+    assert!(redraws.contains(&RenderTarget::Image(busy_image)));
+    assert!(!redraws.contains(&RenderTarget::Window(surface_window)));
+    assert!(!redraws.contains(&RenderTarget::Image(surface_image)));
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn render_desktop_frame_preflight_targets_busy_skips_surface_acquire() {
+    use crate::{
+        RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, WorldCanvas,
+        build_image_render_frame_packet,
+        gpu::{RenderInput, RenderMemoryBudget},
+    };
+
+    let extent = Extent2d::new(16, 16).unwrap();
+    let mut runtime = desktop_runtime(WorldCanvas::new(extent.width, extent.height), true);
+    runtime.drive(Duration::ZERO).unwrap();
+    let generation = runtime.generation();
+    let mut renderer = Renderer::new(crate::prepare_tests::gpu::isolated_gpu(
+        None,
+        Default::default(),
+    ));
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: Entity::PLACEHOLDER,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Clear(nara_core::Color::WHITE),
+    });
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let (_held, _) = renderer
+        .render_to_image(&World::new(), &RenderInput::capture(&World::new(), packet))
+        .unwrap();
+    let mut acquire_called = false;
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.insert_resource(RenderMemoryBudget {
+                    max_active_textures: Some(1),
+                    ..Default::default()
+                });
+                let window = world.query::<&Window>().single(world).unwrap();
+                let window_extent = Extent2d::new(
+                    window.resolution.physical_width,
+                    window.resolution.physical_height,
+                )
+                .unwrap();
+                let frame = capture_desktop_frame(world, generation, 1, [window], None)
+                    .unwrap()
+                    .unwrap();
+                let submission = renderer
+                    .render_desktop_frame(
+                        world,
+                        &frame,
+                        &[(
+                            WindowId::PRIMARY,
+                            window_extent,
+                            wgpu::TextureFormat::Bgra8UnormSrgb,
+                        )],
+                        &HashSet::new(),
+                        |_owner, _needed| {
+                            acquire_called = true;
+                            Ok::<_, AppRunError>(Vec::new())
+                        },
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    submission.output,
+                    Some(Err(WgpuRenderError::TargetsBusy))
+                ));
+                assert!(submission.acquired.is_empty());
+            });
+        })
+        .unwrap();
+    assert!(
+        !acquire_called,
+        "desktop preflight TargetsBusy must not acquire a swapchain texture"
+    );
+}

@@ -312,7 +312,17 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
     }
     let batch = builder.build().unwrap();
 
+    const TEST_ACTIVE_CAP: usize = 16;
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget {
+        max_active_textures: Some(TEST_ACTIVE_CAP),
+        ..Default::default()
+    });
     let mut renderer = gpu();
+    renderer
+        .resources
+        .textures
+        .set_max_active(Some(TEST_ACTIVE_CAP));
     let gpu = renderer.context().clone();
     let device = gpu.device();
     let output = PooledTextureDescriptor::target(extent, WgpuImageOutput::FORMAT);
@@ -324,7 +334,7 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
     let held_descriptor =
         PooledTextureDescriptor::target(Extent2d::new(1, 1).unwrap(), WgpuImageOutput::FORMAT);
     let mut cache_work = WgpuNativeWorkStats::default();
-    let mut held: Vec<_> = (0..TextureCache::MAX_ACTIVE - 4)
+    let mut held: Vec<_> = (0..TEST_ACTIVE_CAP - 4)
         .map(|_| {
             renderer
                 .resources
@@ -366,7 +376,6 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
         )
         .unwrap();
 
-    let world = World::new();
     assert!(matches!(
         renderer.render_frame(&world, &batch, &[]),
         Err(WgpuRenderError::TargetsBusy)

@@ -13,8 +13,8 @@ use crate::{
     RenderPresentationStamp, ViewDimension, ViewPipelineId,
     gpu::{
         GpuContext, GraphPass, PostProcessPass, PostProcessStage, SubmissionGraph,
-        SubmissionPassContext, TextureCache, TextureLease, ViewPassResources, ViewStepId,
-        WgpuImageOutput, WgpuRenderError,
+        SubmissionPassContext, TextureLease, ViewPassResources, ViewStepId, WgpuImageOutput,
+        WgpuRenderError,
         submission::{SubmissionDeclaration, SubmissionPlan},
     },
     graph::{GraphError, PassId},
@@ -88,6 +88,9 @@ pub struct RenderPassRegistry {
 }
 
 impl RenderPassRegistry {
+    /// Maximum number of abandoned offscreen image presentations kept before pruning.
+    pub const MAX_RETAINED_IMAGE_OUTPUTS: usize = 64;
+
     pub(in crate::gpu) fn with_stock_effects() -> Self {
         use crate::gpu::post_process::{
             COLOR_GRADING_PASS, FXAA_PASS,
@@ -736,7 +739,7 @@ impl RenderPassRegistry {
             }
         }
         // A lease still held by a producer, sampler, or host can still be displayed.
-        while self.image_outputs.len() > TextureCache::MAX_ACTIVE
+        while self.image_outputs.len() > Self::MAX_RETAINED_IMAGE_OUTPUTS
             && let Some(index) = self.image_outputs.iter().position(|presented| {
                 matches!(&presented.lifetime,
                     ImagePresentationLifetime::Leased(lease) if lease.strong_count() == 0)

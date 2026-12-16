@@ -1,8 +1,6 @@
 use std::{collections::HashMap, hash::Hash, mem::size_of};
 
-use crate::gpu::{
-    RenderPassContext, TextureCache, begin_color_pass, sampler_layout_entry, texture_layout_entry,
-};
+use crate::gpu::{RenderPassContext, begin_color_pass, sampler_layout_entry, texture_layout_entry};
 
 use super::Settings;
 
@@ -271,7 +269,8 @@ impl<K: Clone + Eq + Hash, V> BindingCache<K, V> {
     }
 
     pub fn get_or_create(&mut self, key: &K, frame: u64, create: impl FnOnce() -> V) -> &V {
-        if self.0.len() == TextureCache::MAX_ACTIVE
+        const MAX_CACHED_BINDINGS: usize = 256;
+        if self.0.len() == MAX_CACHED_BINDINGS
             && !self.0.contains_key(key)
             && let Some(oldest) = self
                 .0

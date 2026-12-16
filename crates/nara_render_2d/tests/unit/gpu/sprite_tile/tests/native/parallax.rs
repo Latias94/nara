@@ -232,7 +232,7 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
         .unwrap();
     assert_eq!(pick(world, &image, old, starts_at), Some(sprite));
     let mut abandoned = None;
-    for _ in 0..nara_render_core::gpu::TextureCache::MAX_ACTIVE {
+    for _ in 0..nara_render_core::gpu::RenderPassRegistry::MAX_RETAINED_IMAGE_OUTPUTS {
         let target = RenderImagePacket::new(
             RenderImage2d::allocate_handle().unwrap(),
             harness.packet_target.extent(),

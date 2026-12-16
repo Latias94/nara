@@ -189,6 +189,17 @@ impl DesktopSurface {
         self.lease.surface_generation()
     }
 
+    pub fn configured_format(&self) -> Option<wgpu::TextureFormat> {
+        self.configured.map(|config| config.format)
+    }
+
+    /// Forces swapchain reconfiguration on the next frame without clearing the last presented
+    /// observation. Required whenever an acquired surface texture is dropped unpresented
+    /// (wgpu-hal Vulkan `discard_texture` is a no-op; see wgpu#5723).
+    pub fn mark_reconfigure(&mut self) {
+        self.configured = None;
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn compatible_surface(&self) -> &wgpu::Surface<'static> {
         &self.handle
@@ -257,51 +268,40 @@ impl DesktopSurface {
         &mut self,
         context: &GpuContext,
     ) -> Result<SurfaceAcquisition<'_>, SurfaceError> {
-        use wgpu::CurrentSurfaceTexture;
-
         let _operation = self.lease.lock_operations();
         let Some((current, owner)) = acquisition_boundary(context.callbacks(), &self.lease)? else {
             return Ok(SurfaceAcquisition::Skipped);
         };
-        let Some(configured) = self
-            .configured
-            .filter(|config| config.surface == current.stamp && config.epoch == context.epoch())
-        else {
-            return Ok(SurfaceAcquisition::Reconfigure);
+        acquire_with_boundary(
+            &self.handle,
+            &self.lease,
+            &mut self.configured,
+            &mut self.next_presentation_sequence,
+            context,
+            current,
+            &owner,
+        )
+    }
+
+    pub(super) fn acquire_owned(
+        &mut self,
+        context: &GpuContext,
+        owner: &GpuBoundary<'_>,
+    ) -> Result<SurfaceAcquisition<'_>, SurfaceError> {
+        let _operation = self.lease.lock_operations();
+        let Some(current) = self.lease.ready() else {
+            return Ok(SurfaceAcquisition::Skipped);
         };
-        context.check_device_health(&owner)?;
-        let texture = match self.handle.get_current_texture() {
-            CurrentSurfaceTexture::Success(texture) => texture,
-            CurrentSurfaceTexture::Suboptimal(texture) => {
-                self.configured = None;
-                self.lease.invalidate_presentation();
-                drop(texture);
-                return Ok(SurfaceAcquisition::Reconfigure);
-            }
-            CurrentSurfaceTexture::Timeout => return Ok(SurfaceAcquisition::Retry),
-            CurrentSurfaceTexture::Occluded => return Ok(transient_occlusion(&self.lease)),
-            CurrentSurfaceTexture::Outdated => {
-                self.configured = None;
-                self.lease.invalidate_presentation();
-                return Ok(SurfaceAcquisition::Reconfigure);
-            }
-            CurrentSurfaceTexture::Lost => {
-                self.configured = None;
-                self.lease.invalidate_presentation();
-                return Ok(SurfaceAcquisition::Lost);
-            }
-            CurrentSurfaceTexture::Validation => return Err(SurfaceError::Validation),
-        };
-        let presentation_sequence = self.next_presentation_sequence;
-        self.next_presentation_sequence = presentation_sequence.saturating_add(1);
-        Ok(SurfaceAcquisition::Ready(SurfaceFrame {
-            texture,
-            configured,
-            presentation_sequence,
-            _surface: &self.handle,
-            lease: &self.lease,
-            _image: owner.track_surface_image(),
-        }))
+        owner.check_live()?;
+        acquire_with_boundary(
+            &self.handle,
+            &self.lease,
+            &mut self.configured,
+            &mut self.next_presentation_sequence,
+            context,
+            current,
+            owner,
+        )
     }
 
     pub fn invalidate(&mut self) {
@@ -313,6 +313,57 @@ impl DesktopSurface {
         drop(self.handle);
         self.lease.confirm_owner_dropped()
     }
+}
+
+fn acquire_with_boundary<'surface>(
+    handle: &'surface wgpu::Surface<'static>,
+    lease: &'surface WindowSurfaceLease,
+    configured_slot: &mut Option<ConfiguredSurface>,
+    next_presentation_sequence: &mut u64,
+    context: &GpuContext,
+    current: WindowSurfaceLifecycle,
+    owner: &GpuBoundary<'_>,
+) -> Result<SurfaceAcquisition<'surface>, SurfaceError> {
+    use wgpu::CurrentSurfaceTexture;
+
+    let Some(configured) = (*configured_slot)
+        .filter(|config| config.surface == current.stamp && config.epoch == context.epoch())
+    else {
+        return Ok(SurfaceAcquisition::Reconfigure);
+    };
+    context.check_device_health(owner)?;
+    let texture = match handle.get_current_texture() {
+        CurrentSurfaceTexture::Success(texture) => texture,
+        CurrentSurfaceTexture::Suboptimal(texture) => {
+            *configured_slot = None;
+            lease.invalidate_presentation();
+            drop(texture);
+            return Ok(SurfaceAcquisition::Reconfigure);
+        }
+        CurrentSurfaceTexture::Timeout => return Ok(SurfaceAcquisition::Retry),
+        CurrentSurfaceTexture::Occluded => return Ok(transient_occlusion(lease)),
+        CurrentSurfaceTexture::Outdated => {
+            *configured_slot = None;
+            lease.invalidate_presentation();
+            return Ok(SurfaceAcquisition::Reconfigure);
+        }
+        CurrentSurfaceTexture::Lost => {
+            *configured_slot = None;
+            lease.invalidate_presentation();
+            return Ok(SurfaceAcquisition::Lost);
+        }
+        CurrentSurfaceTexture::Validation => return Err(SurfaceError::Validation),
+    };
+    let presentation_sequence = *next_presentation_sequence;
+    *next_presentation_sequence = presentation_sequence.saturating_add(1);
+    Ok(SurfaceAcquisition::Ready(SurfaceFrame {
+        texture,
+        configured,
+        presentation_sequence,
+        _surface: handle,
+        lease,
+        _image: owner.track_surface_image(),
+    }))
 }
 
 pub(super) fn transient_occlusion(lease: &WindowSurfaceLease) -> SurfaceAcquisition<'static> {

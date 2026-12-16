@@ -499,11 +499,15 @@ fn vignette_bounds_hdr_before_attenuating_it() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn post_process_preserves_canvas_and_leased_image_targets() {
-    const MAX_ACTIVE_TEXTURES: usize = nara_render_core::gpu::TextureCache::MAX_ACTIVE;
+    const MAX_ACTIVE_TEXTURES: usize = 8;
 
     let mut renderer = Renderer::new(crate::gpu::isolated_gpu(None, Default::default()));
     let context = renderer.context().clone();
     let mut world = World::new();
+    world.insert_resource(nara_render_core::gpu::RenderMemoryBudget {
+        max_active_textures: Some(MAX_ACTIVE_TEXTURES),
+        ..Default::default()
+    });
     let camera = world
         .spawn((
             VignetteSettings {
@@ -554,18 +558,18 @@ fn post_process_preserves_canvas_and_leased_image_targets() {
     let plain = frame(false).1;
     let mut held = Vec::new();
     for _ in 0..MAX_ACTIVE_TEXTURES - 2 {
-        held.push(renderer.render_to_image(&World::new(), &plain).unwrap().0);
+        held.push(renderer.render_to_image(&world, &plain).unwrap().0);
     }
     wait(context.device(), None);
     renderer.poll_gpu().unwrap();
     let cache = renderer.texture_cache_stats();
     assert!(matches!(
-        renderer.render_to_image(&World::new(), &effects),
+        renderer.render_to_image(&world, &effects),
         Err(WgpuRenderError::TargetsBusy)
     ));
     assert_eq!(renderer.texture_cache_stats(), cache);
     drop(held.pop());
-    let (reused, report) = renderer.render_to_image(&World::new(), &effects).unwrap();
+    let (reused, report) = renderer.render_to_image(&world, &effects).unwrap();
     assert_no_native_creates(report.work);
     assert_ne!(reused.native_texture(), output.native_texture());
     assert_eq!(read_output(&reused), pixels);

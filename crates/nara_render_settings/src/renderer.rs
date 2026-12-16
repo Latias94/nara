@@ -205,17 +205,22 @@ impl GpuDrivenConfig {
     }
 }
 
-/// Idle GPU attachment memory available for texture reuse across frames.
-/// An active window surface can raise this budget to cover its attachment footprint.
-#[derive(Clone, Copy, Debug, Resource)]
+/// Idle GPU attachment memory and optional active lease cap for transient render textures.
+/// An active window surface can raise the idle budget to cover its attachment footprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Resource)]
 pub struct RenderMemoryBudget {
     pub idle_texture_budget_bytes: u64,
+    /// Optional cap on simultaneously active transient render textures. `None` (default,
+    /// matching Bevy/Godot) scales naturally with viewports and in-flight frames up to the
+    /// engine safety limit.
+    pub max_active_textures: Option<usize>,
 }
 
 impl Default for RenderMemoryBudget {
     fn default() -> Self {
         Self {
             idle_texture_budget_bytes: Self::DEFAULT_IDLE_BUDGET_BYTES,
+            max_active_textures: None,
         }
     }
 }

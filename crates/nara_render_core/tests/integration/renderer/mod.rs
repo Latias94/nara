@@ -30,7 +30,7 @@ use nara_render_core::{
 };
 use nara_render_core::{
     ViewDimension,
-    gpu::{GraphPass, RenderPass, TextureCache, ViewGraph},
+    gpu::{GraphPass, RenderPass, ViewGraph},
 };
 use std::sync::Arc;
 
@@ -653,26 +653,31 @@ fn editor_overlay_reuses_uploaded_buffers_and_clears_caches_on_device_loss() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn offscreen_targets_apply_backpressure_until_a_lease_returns() {
-    const MAX_ACTIVE_TEXTURES: usize = TextureCache::MAX_ACTIVE;
+    const MAX_ACTIVE_TEXTURES: usize = 8;
 
     let mut renderer = gpu();
     let context = renderer.context().clone();
+    let mut world = World::new();
+    world.insert_resource(nara_render_core::gpu::RenderMemoryBudget {
+        max_active_textures: Some(MAX_ACTIVE_TEXTURES),
+        ..Default::default()
+    });
     let (_, input, _) = frame(false);
     let mut held = Vec::new();
     for _ in 0..MAX_ACTIVE_TEXTURES {
-        let (output, _) = renderer.render_to_image(&World::new(), &input).unwrap();
+        let (output, _) = renderer.render_to_image(&world, &input).unwrap();
         held.push(output);
     }
     wait(context.device(), None);
     assert!(matches!(
-        renderer.render_to_image(&World::new(), &input),
+        renderer.render_to_image(&world, &input),
         Err(WgpuRenderError::TargetsBusy)
     ));
 
     let released = held.pop().unwrap();
     let texture = released.native_texture().unwrap().clone();
     drop(released);
-    let (reused, report) = renderer.render_to_image(&World::new(), &input).unwrap();
+    let (reused, report) = renderer.render_to_image(&world, &input).unwrap();
     assert_eq!(reused.native_texture(), Some(&texture));
     assert_eq!(report.work.created_texture_calls, 0);
 }
@@ -1118,6 +1123,7 @@ fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn oversized_submissions_report_capacity_even_with_an_empty_pool() {
+    const TEST_ACTIVE_CAP: usize = 8;
     struct ScratchTextures;
     impl nara_render_core::gpu::RenderViewPass for ScratchTextures {
         fn plan(
@@ -1127,7 +1133,7 @@ fn oversized_submissions_report_capacity_even_with_an_empty_pool() {
         ) -> Result<(), WgpuRenderError> {
             let descriptor =
                 PooledTextureDescriptor::target(graph.extent(), wgpu::TextureFormat::Rgba16Float);
-            let writes: Vec<_> = (0..TextureCache::MAX_ACTIVE)
+            let writes: Vec<_> = (0..TEST_ACTIVE_CAP)
                 .map(|index| {
                     graph.transient(
                         nara_render_core::gpu::GraphResourceKey::new("test", "over_budget")
@@ -1161,9 +1167,14 @@ fn oversized_submissions_report_capacity_even_with_an_empty_pool() {
         .passes_mut()
         .register_view_pass(nara_render_core::ViewPipelineId::RENDER_2D, ScratchTextures)
         .unwrap();
+    let mut world = World::new();
+    world.insert_resource(nara_render_core::gpu::RenderMemoryBudget {
+        max_active_textures: Some(TEST_ACTIVE_CAP),
+        ..Default::default()
+    });
     let (_, input, _) = frame(false);
     assert!(matches!(
-        renderer.render_to_image(&World::new(), &input),
+        renderer.render_to_image(&world, &input),
         Err(WgpuRenderError::Capacity("render frame texture leases"))
     ));
     assert_eq!(renderer.texture_cache_stats().idle, 0);

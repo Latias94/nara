@@ -35,8 +35,8 @@ use crate::{
 
 use super::{
     DesktopSurface, DeviceLifecycle, DeviceLifecycleState, GpuContext, GpuDeviceRequirements,
-    RenderPassRegistry, RenderTargetView, Renderer, SurfaceAcquisition, SurfaceError,
-    WgpuNativeWorkStats, WgpuRenderError,
+    RenderPassRegistry, Renderer, SurfaceAcquisition, SurfaceError, WgpuNativeWorkStats,
+    WgpuRenderError,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -163,9 +163,16 @@ struct SurfaceSlot {
     retry: Option<SurfaceRetry>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryKind {
+    Surface,
+    GpuBusy,
+}
+
 #[derive(Clone, Copy)]
 struct SurfaceRetry {
     stamp: WindowSurfaceStamp,
+    kind: RetryKind,
     at: Instant,
 }
 
@@ -173,7 +180,20 @@ impl SurfaceRetry {
     fn after_attempt(stamp: WindowSurfaceStamp, now: Instant) -> Option<Self> {
         Some(Self {
             stamp,
+            kind: RetryKind::Surface,
             at: now.checked_add(SURFACE_RETRY_INTERVAL)?,
+        })
+    }
+
+    fn after_gpu_busy(stamp: WindowSurfaceStamp, now: Instant) -> Option<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let interval = GPU_POLL_INTERVAL;
+        #[cfg(target_arch = "wasm32")]
+        let interval = SURFACE_RETRY_INTERVAL;
+        Some(Self {
+            stamp,
+            kind: RetryKind::GpuBusy,
+            at: now.checked_add(interval)?,
         })
     }
 }
@@ -181,6 +201,7 @@ impl SurfaceRetry {
 struct ImageRetry {
     packet: RenderImagePacket,
     registration: Option<u64>,
+    kind: RetryKind,
     at: Instant,
 }
 
@@ -203,22 +224,30 @@ impl DesktopPresentationDriver {
             self.surface_retirement = None;
         }
         let mut redraw_targets = self.sync_surfaces(world, handles)?;
+        let mut gpu_freed = false;
         if let Some(renderer) = &mut self.renderer {
             let (redraw_all, targets) = renderer.context().callbacks().take_redraws();
             if redraw_all {
                 self.last_frame = None;
             }
             redraw_targets.extend(targets);
+            let before_serial = renderer.context().callbacks().completed_serial();
             match renderer.poll_gpu() {
                 Ok(_) | Err(WgpuRenderError::GpuBoundaryBusy) => {}
                 Err(error) => return Err(desktop_error(error)),
             }
+            let callbacks = renderer.context().callbacks();
+            gpu_freed =
+                callbacks.completed_serial() != before_serial || !callbacks.has_pending_work();
             #[cfg(target_arch = "wasm32")]
             self.web.poll_ready();
             #[cfg(feature = "render-diagnostics")]
             if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
                 diagnostics.collect_timings(renderer);
             }
+        }
+        if gpu_freed {
+            self.wake_gpu_busy_retries(&mut redraw_targets);
         }
         #[cfg(target_arch = "wasm32")]
         if self.web.is_device_pending() {
@@ -255,6 +284,30 @@ impl DesktopPresentationDriver {
             next_wake,
             ..Default::default()
         })
+    }
+
+    fn wake_gpu_busy_retries(&mut self, redraw_targets: &mut HashSet<RenderTarget>) {
+        for (&id, slot) in &mut self.surfaces {
+            if slot
+                .retry
+                .is_some_and(|retry| retry.kind == RetryKind::GpuBusy)
+            {
+                slot.retry = None;
+                redraw_targets.insert(RenderTarget::Window(id));
+            }
+        }
+        let mut ready_images = Vec::new();
+        self.image_retries.retain(|&id, retry| {
+            if retry.kind == RetryKind::GpuBusy {
+                ready_images.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        for id in ready_images {
+            redraw_targets.insert(RenderTarget::Image(id));
+        }
     }
 
     fn next_retry(&self) -> Option<Instant> {
@@ -430,7 +483,7 @@ impl DesktopPresentationDriver {
         if context.callbacks().has_pending_work() {
             for (&id, &stamp) in &eligible {
                 if let Some(slot) = self.surfaces.get_mut(&id) {
-                    slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                    slot.retry = SurfaceRetry::after_gpu_busy(stamp, now);
                 }
             }
             if let Some(at) = now.checked_add(SURFACE_RETRY_INTERVAL) {
@@ -441,6 +494,7 @@ impl DesktopPresentationDriver {
                         ImageRetry {
                             packet,
                             registration,
+                            kind: RetryKind::GpuBusy,
                             at,
                         },
                     );
@@ -461,8 +515,15 @@ impl DesktopPresentationDriver {
             let Some(surface) = &mut slot.surface else {
                 continue;
             };
-            match surface.configure(&context, packet.target().extent(), target.present_mode) {
-                Ok(_) => configured.push(id),
+            let extent = packet.target().extent();
+            match surface.configure(&context, extent, target.present_mode) {
+                Ok(_) => {
+                    if let Some(format) = surface.configured_format() {
+                        configured.push((id, extent, format));
+                    } else {
+                        invalidated.push(id);
+                    }
+                }
                 Err(SurfaceError::Gpu(WgpuRenderError::GpuBoundaryBusy)) => busy.push(id),
                 Err(SurfaceError::Gpu(error)) => return Err(desktop_error(error)),
                 Err(error) => {
@@ -472,72 +533,73 @@ impl DesktopPresentationDriver {
                 }
             }
         }
-        let mut acquired = Vec::new();
-        for (&id, slot) in &mut self.surfaces {
-            if !configured.contains(&id) {
-                continue;
-            }
-            let stamp = eligible[&id];
-            let (_, packet) = packets[&id];
-            let extent = packet.target().extent();
-            let Some(surface) = &mut slot.surface else {
-                continue;
-            };
-            match surface.acquire(&context) {
-                Ok(SurfaceAcquisition::Ready(frame)) if frame.extent() == extent => {
-                    acquired.push((id, extent, frame));
-                }
-                Ok(SurfaceAcquisition::Ready(_)) => {
-                    slot.retry = SurfaceRetry::after_attempt(stamp, now);
-                    invalidated.push(id);
-                    reconfigure.push(id);
-                }
-                Ok(SurfaceAcquisition::Occluded | SurfaceAcquisition::Reconfigure) => {
-                    slot.retry = SurfaceRetry::after_attempt(stamp, now);
-                    invalidated.push(id);
-                }
-                Ok(SurfaceAcquisition::Retry)
-                | Err(SurfaceError::Gpu(WgpuRenderError::GpuBoundaryBusy)) => {
-                    slot.retry = SurfaceRetry::after_attempt(stamp, now);
-                }
-                Ok(SurfaceAcquisition::Skipped) => invalidated.push(id),
-                Ok(SurfaceAcquisition::Lost) => {
-                    slot.retry = SurfaceRetry::after_attempt(stamp, now);
-                    detached.push(id);
-                }
-                Err(SurfaceError::Gpu(error)) => return Err(desktop_error(error)),
-                Err(error) => {
-                    record_error(world, error);
-                    slot.retry = SurfaceRetry::after_attempt(stamp, now);
-                    detached.push(id);
-                }
-            }
-        }
-        let views: Vec<_> = acquired
-            .iter()
-            .map(|(_, _, frame)| frame.create_view())
-            .collect();
-        let attachments: Vec<_> = acquired
-            .iter()
-            .zip(&views)
-            .map(|((id, extent, frame), view)| {
-                (
-                    *id,
-                    RenderTargetView {
-                        view: view.view(),
-                        format: frame.format(),
-                        extent: *extent,
-                    },
-                )
-            })
-            .collect();
-        let rendered = if attachments.is_empty() && images.is_empty() {
+        let mut acquire_called = false;
+        let mut acquire_errors = Vec::new();
+        let mut image_retry_kind = RetryKind::Surface;
+        let submission = if configured.is_empty() && images.is_empty() {
             None
         } else {
-            Some(renderer.render_available_frame(world, &frame, &attachments, &images))
+            let surfaces = &mut self.surfaces;
+            let submission = renderer.render_desktop_frame(
+                world,
+                &frame,
+                &configured,
+                &images,
+                |owner, needed| {
+                    acquire_called = true;
+                    let mut acquired = Vec::with_capacity(needed.len());
+                    for (&id, slot) in surfaces {
+                        if !needed.contains(&id) {
+                            continue;
+                        }
+                        let stamp = eligible[&id];
+                        let (_, packet) = packets[&id];
+                        let extent = packet.target().extent();
+                        let Some(surface) = &mut slot.surface else {
+                            continue;
+                        };
+                        match surface.acquire_owned(&context, owner) {
+                            Ok(SurfaceAcquisition::Ready(frame)) if frame.extent() == extent => {
+                                acquired.push((id, extent, frame));
+                            }
+                            Ok(SurfaceAcquisition::Ready(_)) => {
+                                slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                                invalidated.push(id);
+                                reconfigure.push(id);
+                            }
+                            Ok(SurfaceAcquisition::Occluded | SurfaceAcquisition::Reconfigure) => {
+                                slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                                invalidated.push(id);
+                            }
+                            Ok(SurfaceAcquisition::Retry)
+                            | Err(SurfaceError::Gpu(WgpuRenderError::GpuBoundaryBusy)) => {
+                                slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                            }
+                            Ok(SurfaceAcquisition::Skipped) => invalidated.push(id),
+                            Ok(SurfaceAcquisition::Lost) => {
+                                slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                                detached.push(id);
+                            }
+                            Err(SurfaceError::Gpu(error)) => return Err(desktop_error(error)),
+                            Err(error) => {
+                                acquire_errors.push(error.to_string());
+                                slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                                detached.push(id);
+                            }
+                        }
+                    }
+                    Ok(acquired)
+                },
+            )?;
+            Some(submission)
         };
-        drop(attachments);
-        drop(views);
+        for error in acquire_errors {
+            record_error(world, error);
+        }
+        let (rendered, acquired) = match submission {
+            Some(submission) => (submission.output, submission.acquired),
+            None => (None, Vec::new()),
+        };
         let mut presented = Vec::new();
         match (rendered, acquired) {
             (Some(Ok(output)), acquired) => {
@@ -550,9 +612,13 @@ impl DesktopPresentationDriver {
                 for (id, extent, acquired) in acquired {
                     let Some(stamp) = output.report.presentation_stamp(packets[&id].1.target())
                     else {
-                        // Dropping the acquired frame keeps the last completed presentation.
+                        // Dropping an acquired Vulkan swapchain image without presenting leaks a
+                        // swapchain slot until the surface is reconfigured (wgpu#5723). Keep the
+                        // last completed presentation intact while forcing a clean reconfigure.
+                        reconfigure.push(id);
                         if !deferred.contains(&RenderTarget::Window(id)) {
                             busy.push(id);
+                            image_retry_kind = RetryKind::GpuBusy;
                         }
                         continue;
                     };
@@ -561,6 +627,7 @@ impl DesktopPresentationDriver {
                         Ok(Some(stamp)) => presented.push((id, extent, mode, stamp)),
                         outcome => {
                             renderer.passes_mut().discard_window_submission(id, stamp);
+                            reconfigure.push(id);
                             match outcome {
                                 Ok(_) => invalidated.push(id),
                                 Err(WgpuRenderError::GpuBoundaryBusy) => busy.push(id),
@@ -623,17 +690,37 @@ impl DesktopPresentationDriver {
             (
                 Some(Err(WgpuRenderError::TargetsBusy | WgpuRenderError::GpuBoundaryBusy)),
                 acquired,
-            ) => busy.extend(acquired.into_iter().map(|(id, _, _)| id)),
+            ) => {
+                image_retry_kind = RetryKind::GpuBusy;
+                if acquire_called {
+                    for (id, _, _) in acquired {
+                        busy.push(id);
+                        reconfigure.push(id);
+                    }
+                } else {
+                    busy.extend(configured.iter().map(|&(id, _, _)| id));
+                }
+            }
             (Some(Err(error @ (WgpuRenderError::Device(_) | WgpuRenderError::DeviceLost))), _) => {
                 return Err(desktop_error(error));
             }
-            (Some(Err(error)), _) => {
+            (Some(Err(error)), acquired) => {
+                reconfigure.extend(acquired.into_iter().map(|(id, _, _)| id));
                 images.clear();
                 record_error(world, error);
             }
-            (None, _) => {}
+            (None, acquired) => {
+                reconfigure.extend(acquired.into_iter().map(|(id, _, _)| id));
+            }
         }
-        if let Some(at) = now.checked_add(SURFACE_RETRY_INTERVAL) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let image_retry_interval = match image_retry_kind {
+            RetryKind::GpuBusy => GPU_POLL_INTERVAL,
+            RetryKind::Surface => SURFACE_RETRY_INTERVAL,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let image_retry_interval = SURFACE_RETRY_INTERVAL;
+        if let Some(at) = now.checked_add(image_retry_interval) {
             for id in images {
                 let (packet, registration) = image_packets[&id];
                 self.image_retries.insert(
@@ -641,6 +728,7 @@ impl DesktopPresentationDriver {
                     ImageRetry {
                         packet,
                         registration,
+                        kind: image_retry_kind,
                         at,
                     },
                 );
@@ -648,7 +736,7 @@ impl DesktopPresentationDriver {
         }
         for id in busy {
             if let Some(slot) = self.surfaces.get_mut(&id) {
-                slot.retry = SurfaceRetry::after_attempt(eligible[&id], now);
+                slot.retry = SurfaceRetry::after_gpu_busy(eligible[&id], now);
             }
         }
         for id in invalidated {
@@ -660,7 +748,7 @@ impl DesktopPresentationDriver {
                 .get_mut(&id)
                 .and_then(|slot| slot.surface.as_mut())
             {
-                surface.invalidate();
+                surface.mark_reconfigure();
             }
         }
         for id in detached {

@@ -59,7 +59,8 @@ impl SubmissionPassPlan<'_> {
     }
 
     /// Reads the previous committed version, when initialized, and publishes a staging write.
-    /// Updating a field with an unverified write returns [`WgpuRenderError::TargetsBusy`].
+    /// Pipelined submissions advance the active ping-pong slot on queue submission (ordered by
+    /// the GPU queue) and invalidate the field if an in-flight submission later fails.
     pub fn write_texture(
         &mut self,
         key: GraphResourceKey,
@@ -153,6 +154,31 @@ impl SubmissionPlan {
 
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
+    }
+
+    pub fn check_updates(
+        &self,
+        resources: &mut GpuFrameResources,
+        world: nara_ecs::bevy_ecs::world::WorldId,
+        epoch: super::GpuEpoch,
+    ) -> Result<(), WgpuRenderError> {
+        resources.submission_fields.check_updates(
+            world,
+            epoch,
+            |key| self.fields.contains_key(&key),
+            self.fields
+                .iter()
+                .filter_map(|(&key, field)| match field.mode {
+                    Some(Publication::Update(descriptor)) => Some((key, descriptor)),
+                    _ => None,
+                }),
+            self.fields
+                .iter()
+                .filter_map(|(&key, field)| match field.mode {
+                    Some(Publication::Committed) => Some(key),
+                    _ => None,
+                }),
+        )
     }
 
     pub fn prepare(

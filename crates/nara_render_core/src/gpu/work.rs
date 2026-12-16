@@ -705,6 +705,18 @@ impl GpuCallbackHub {
         let work = lock(&self.work);
         !work.submissions.is_empty() || !work.maps.is_empty()
     }
+
+    #[cfg(feature = "winit")]
+    pub(super) fn completed_serial(&self) -> u64 {
+        lock(&self.work).completed_through
+    }
+
+    pub(super) fn check_submission_capacity(&self) -> Result<(), WgpuRenderError> {
+        if lock(&self.work).submissions.len() >= 256 {
+            return Err(WgpuRenderError::TargetsBusy);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for GpuCallbackHub {

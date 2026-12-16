@@ -49,3 +49,47 @@ fn simultaneous_resize_accounts_for_resident_and_replacement_pairs() {
     drop(held);
     fields.reserve_updates(resize().take(32)).unwrap();
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn back_to_back_writes_pipeline_across_in_flight_submissions_and_invalidate_on_failure() {
+    let gpu = crate::prepare_tests::gpu::shared_gpu(None);
+    let mut fields = SubmissionFields::default();
+    let mut work = WgpuNativeWorkStats::default();
+    let world = nara_ecs::World::new();
+    let field = key(0);
+    let desc = descriptor(1);
+
+    fields.begin(world.id(), gpu.epoch());
+    fields.prepare(&gpu, &mut work, field, desc).unwrap();
+    fields.publish_write(field, &[1]).unwrap();
+    let first = {
+        let owner = gpu.owner().unwrap();
+        gpu.submit_owned(&owner, [], Vec::new()).unwrap().0
+    };
+    fields.finish(Some(&first));
+    assert_eq!(fields.committed(field).unwrap().generation, 1);
+
+    // A second write submitted before the first completes pipelines onto the alternate slot
+    // instead of serializing the CPU and GPU with TargetsBusy.
+    fields
+        .check_updates(
+            world.id(),
+            gpu.epoch(),
+            |k| k == field,
+            std::iter::once((field, desc)),
+            std::iter::empty(),
+        )
+        .unwrap();
+    fields.prepare(&gpu, &mut work, field, desc).unwrap();
+    fields.publish_write(field, &[2]).unwrap();
+    assert_eq!(fields.output(field, true).unwrap().generation, 2);
+    assert_eq!(fields.committed(field).unwrap().generation, 1);
+    let second = {
+        let owner = gpu.owner().unwrap();
+        gpu.submit_owned(&owner, [], Vec::new()).unwrap().0
+    };
+    fields.finish(Some(&second));
+    assert_eq!(fields.committed(field).unwrap().generation, 2);
+    assert_eq!(fields.active_textures(), 2);
+}
