@@ -8,7 +8,6 @@ use crate::{
     SaveRevision, SaveSlotKey, SaveStore, wire::SaveSchema,
 };
 
-#[derive(Clone)]
 pub(super) struct SaveView<T> {
     pub(super) status: SaveSlotStatus,
     pub(super) request_state: SaveRequestState,
@@ -16,6 +15,20 @@ pub(super) struct SaveView<T> {
     pub(super) receipt: Option<SaveCommitReceipt>,
     // A reload can publish external changes while a newer Web checkpoint waits for the worker.
     pub(super) reload_generation: u64,
+}
+
+// The slot publishes shared snapshots. Neither publication nor last-write-wins
+// needs to copy a potentially large game value or require a Clone schema.
+impl<T> Clone for SaveView<T> {
+    fn clone(&self) -> Self {
+        Self {
+            status: self.status.clone(),
+            request_state: self.request_state.clone(),
+            snapshot: self.snapshot.clone(),
+            receipt: self.receipt,
+            reload_generation: self.reload_generation,
+        }
+    }
 }
 
 impl<T> Default for SaveView<T> {
@@ -58,13 +71,11 @@ enum Baseline {
     Observed(Option<SaveRevision>),
 }
 
-#[derive(Clone)]
 struct Checkpoint<T> {
     value: Arc<T>,
     merge: bool,
 }
 
-#[derive(Clone)]
 enum Pending<T> {
     Put(Checkpoint<T>),
     Delete {
@@ -84,7 +95,7 @@ pub(super) struct Session<T, B> {
     pub(super) view: SaveView<T>,
     pub(super) key: SaveSlotKey,
     schema: Option<SaveSchema>,
-    merge: Arc<dyn SaveMerge<T>>,
+    merge: Option<Arc<dyn SaveMerge<T>>>,
     migration: Option<Arc<PrepareMigration>>,
     baseline: Baseline,
     copy_digests: (Option<blake3::Hash>, Option<blake3::Hash>),
@@ -97,7 +108,7 @@ pub(super) struct Session<T, B> {
     direct_blocking: bool,
 }
 
-impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
+impl<T: Schema, B: SaveBackend> Session<T, B> {
     pub(super) fn new(config: &SaveManagerConfig<T>, store: SaveStore<B>) -> Self {
         Self {
             store: store.with_limits(config.limits),
@@ -286,11 +297,13 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                     }
                     Err(error @ SaveError::Conflict { .. }) => {
                         let delete = matches!(attempt.pending, Some(Pending::Delete { .. }));
-                        if let Some(Pending::Put(checkpoint)) = &attempt.pending {
-                            self.queued
-                                .get_or_insert_with(|| Pending::Put(checkpoint.clone()));
+                        if let Some(Attempt {
+                            pending: Some(pending @ Pending::Put(_)),
+                            ..
+                        }) = self.unresolved.take()
+                        {
+                            self.queued.get_or_insert(pending);
                         }
-                        self.unresolved = None;
                         self.baseline = Baseline::Reload;
                         if delete {
                             let _ = self.reload(&mut operation_id).await;
@@ -363,10 +376,14 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                 return Err(SaveError::PermissionDenied);
             }
             let snapshot = match pending {
-                Pending::Put(checkpoint) => Some(match (checkpoint.merge, &self.view.snapshot) {
-                    (true, Some(remote)) => Arc::new(self.merge.merge(&checkpoint.value, remote)),
-                    _ => checkpoint.value.clone(),
-                }),
+                Pending::Put(checkpoint) => {
+                    Some(match (checkpoint.merge, &self.view.snapshot, &self.merge) {
+                        (true, Some(remote), Some(merge)) => {
+                            Arc::new(merge.merge(&checkpoint.value, remote))
+                        }
+                        _ => checkpoint.value.clone(),
+                    })
+                }
                 Pending::Delete { .. } => None,
             };
             let operation = operation_id(self.store.backend())?;

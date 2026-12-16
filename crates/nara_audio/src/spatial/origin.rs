@@ -8,7 +8,7 @@ use crate::{AudioClockMode, AudioVelocity3d};
 
 #[derive(Default, Resource)]
 pub(crate) struct DopplerHistory {
-    gameplay: PoseSamples,
+    pub(crate) gameplay: PoseSamples,
     realtime: PoseSamples,
 }
 
@@ -21,12 +21,13 @@ impl DopplerHistory {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct PoseSamples {
     previous: EntityHashMap<PoseSample>,
     current: EntityHashMap<PoseSample>,
 }
 
+#[derive(Clone)]
 struct PoseSample {
     position: Vec3,
     elapsed: Duration,

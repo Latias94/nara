@@ -59,6 +59,17 @@ pub async fn run_managed_save_browser_tests() {
         .await
         .unwrap();
 
+    let explicit = SaveManager::<Progress>::open_named_with_store(
+        SaveStore::with_backend(remote.backend().clone()),
+        config.slot.as_str(),
+        config.limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        explicit.snapshot(config.slot.as_str()),
+        Some(&Progress::new(5, 0))
+    );
     let mut managed = ManagedSaveSlot::<Progress>::new(config.clone()).unwrap();
     assert_eq!(managed.status(), &SaveSlotStatus::Loading);
     managed.poll(Duration::ZERO);

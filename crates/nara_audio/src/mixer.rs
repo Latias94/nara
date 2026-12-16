@@ -230,6 +230,7 @@ pub enum AudioError {
 #[derive(Resource)]
 pub struct AudioMixer {
     backend: OutputBackend,
+    pub(crate) manual_delta: Duration,
     master: BusMix,
     master_limiter: LookaheadLimiterHandle,
     buses: BTreeMap<AudioBusId, AudioBus>,
@@ -323,6 +324,7 @@ impl AudioMixer {
             sends,
             paused: Arc::default(),
             clock: Arc::default(),
+            manual_delta: Duration::ZERO,
             random: AudioRandom::default(),
             bgm: None,
             device_error: None,
@@ -353,6 +355,9 @@ impl AudioMixer {
     /// Also maintains DSP state for device-backed mixers.
     pub fn advance_mock(&mut self, elapsed: Duration) {
         let _ = self.sync_dsp();
+        if self.output() == AudioOutput::Mock {
+            self.manual_delta = self.manual_delta.saturating_add(elapsed);
+        }
         self.backend.advance_mock(elapsed, AudioClockMode::Gameplay);
         self.reap_voices();
     }
@@ -660,6 +665,35 @@ impl AudioMixer {
         } else {
             Ok(&mut self.sound_bus(id)?.mix)
         }
+    }
+
+    /// Target path gain, including solo routing and every ancestor up to master.
+    pub(crate) fn voice_route(&self, id: &AudioBusId) -> Result<(usize, usize, f32), AudioError> {
+        if *id == AudioBusId::MASTER {
+            return Err(AudioError::MasterIsOutputOnly);
+        }
+        let bus = self
+            .bus(id)
+            .ok_or_else(|| AudioError::UnknownBus(id.clone()))?;
+        let mut gain = if bus.voices.audible.load(Ordering::Relaxed) {
+            1.0
+        } else {
+            0.0
+        };
+        let mut current = id;
+        loop {
+            let settings = self.mix(current)?.settings;
+            if settings.muted {
+                gain = 0.0;
+                break;
+            }
+            gain *= settings.volume;
+            let Some(parent) = self.bus_parent(current) else {
+                break;
+            };
+            current = parent;
+        }
+        Ok((bus.index, bus.track.sound_capacity(), gain))
     }
 
     pub(super) fn start_sound(

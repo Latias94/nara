@@ -32,6 +32,11 @@ use crate::{
     },
 };
 
+mod budget;
+mod rollback;
+pub use budget::{AudioVoiceBudget, AudioVoiceDiagnostics, VoiceVirtualization};
+use budget::{Candidate, Residency, Transport};
+
 /// A clip and the controls for its ECS-owned playback.
 ///
 /// The clip and bus are selected at start. Changing the clip handle replaces the current
@@ -47,6 +52,8 @@ pub struct AudioPlayer {
     /// Base playback rate. Spatial Doppler multiplies this within the supported rate range.
     pub pitch: f32,
     pub looping: bool,
+    /// By default spatial loops virtualize and other clips use the kill policy.
+    pub virtualization: Option<VoiceVirtualization>,
     pub autoplay: bool,
     pub despawn_on_finish: bool,
     /// Larger values can replace lower-priority voices on the selected bus when it is full.
@@ -65,6 +72,7 @@ impl AudioPlayer {
             volume: 1.0,
             pitch: 1.0,
             looping: false,
+            virtualization: None,
             autoplay: true,
             despawn_on_finish: false,
             priority: 0,
@@ -140,6 +148,18 @@ impl AudioPlayer {
         self
     }
 
+    #[must_use]
+    pub fn with_virtualization(mut self, policy: VoiceVirtualization) -> Self {
+        self.virtualization = Some(policy);
+        self
+    }
+
+    pub(crate) fn virtualizes(&self, spatial: bool) -> bool {
+        self.virtualization.map_or(self.looping && spatial, |p| {
+            p == VoiceVirtualization::Virtualize
+        })
+    }
+
     fn voice_settings(
         &self,
         spatial: SpatialMix,
@@ -187,6 +207,8 @@ pub enum PlaybackState {
     Idle,
     WaitingForClip,
     Playing,
+    /// The logical clip is running without an output voice.
+    Virtual,
     Paused,
     Stopped,
     Finished,
@@ -202,11 +224,12 @@ pub enum PlaybackState {
 pub struct AudioPlayback {
     clip: Option<Handle<AudioClip>>,
     voice: Option<PlayerVoice>,
+    transport: Option<Transport>,
     command: Option<PlaybackCommand>,
     seek: Option<Duration>,
     fade_in: Duration,
     state: PlaybackState,
-    error: Option<AudioError>,
+    error: Option<std::sync::Arc<AudioError>>,
     failed_while_paused: bool,
 }
 
@@ -225,19 +248,42 @@ impl AudioPlayback {
     #[must_use]
     pub fn state(&self) -> PlaybackState {
         if let Some(voice) = &self.voice {
-            if voice.routed.was_stolen() {
+            if voice.routed.was_stolen() && !self.transport.as_ref().is_some_and(|t| t.virtualizes)
+            {
                 return PlaybackState::Stopped;
             }
             if self.state == PlaybackState::Playing && voice.routed.is_paused() {
                 return PlaybackState::Paused;
             }
         }
+        if self.state == PlaybackState::Playing
+            && let Some(track) = &self.transport
+        {
+            if track.bus_paused {
+                return PlaybackState::Paused;
+            }
+            if self.is_virtual() {
+                return PlaybackState::Virtual;
+            }
+        }
         self.state
+    }
+
+    /// True also for a paused virtual clip.
+    #[must_use]
+    pub fn is_virtual(&self) -> bool {
+        self.transport.as_ref().is_some_and(|t| {
+            t.residency == Residency::Virtual
+                || (t.virtualizes && self.voice.as_ref().is_some_and(|v| v.routed.was_stolen()))
+        })
     }
 
     #[must_use]
     pub fn is_playing(&self) -> bool {
-        self.state() == PlaybackState::Playing
+        matches!(
+            self.state(),
+            PlaybackState::Playing | PlaybackState::Virtual
+        )
     }
 
     #[must_use]
@@ -250,9 +296,14 @@ impl AudioPlayback {
         self.state() == PlaybackState::Finished
     }
 
-    /// Returns the last published position of the active voice.
+    /// Virtualizable clips publish their logical phase on both sides of a transition.
     #[must_use]
     pub fn position(&self) -> Option<Duration> {
+        if let Some(track) = &self.transport
+            && track.virtualizes
+        {
+            return Some(track.position);
+        }
         self.voice.as_ref().map(PlayerVoice::position)
     }
 
@@ -260,7 +311,7 @@ impl AudioPlayback {
     /// and occlusion. Playback fades, bus effects, and bus gain apply separately.
     #[must_use]
     pub fn effective_gain(&self) -> Option<f32> {
-        self.active_voice().map(|voice| voice.settings.gain)
+        self.active_settings().map(|settings| settings.gain)
     }
 
     /// Returns the active voice's occlusion cutoff target in Hz, before sample-rate limits.
@@ -268,20 +319,29 @@ impl AudioPlayback {
     /// has no configured cutoff or playback has ended.
     #[must_use]
     pub fn occlusion_cutoff_hz(&self) -> Option<f32> {
-        self.active_voice()
-            .and_then(|voice| voice.settings.occlusion)
+        self.active_settings()
+            .and_then(|settings| settings.occlusion)
             .map(|low_pass| low_pass.cutoff_hz as f32)
     }
 
-    fn active_voice(&self) -> Option<&PlayerVoice> {
-        self.voice.as_ref().filter(|voice| {
-            !voice.routed.was_stolen() && voice.routed.handle.state() != KiraPlaybackState::Stopped
-        })
+    fn active_settings(&self) -> Option<&VoiceSettings> {
+        if let Some(track) = &self.transport
+            && track.virtualizes
+        {
+            return Some(&track.settings);
+        }
+        self.voice
+            .as_ref()
+            .filter(|voice| {
+                !voice.routed.was_stolen()
+                    && voice.routed.handle.state() != KiraPlaybackState::Stopped
+            })
+            .map(|v| &v.settings)
     }
 
     #[must_use]
     pub fn error(&self) -> Option<&AudioError> {
-        self.error.as_ref()
+        self.error.as_deref()
     }
 
     /// Starts the current clip from the beginning, replacing any current playback.
@@ -322,6 +382,7 @@ impl AudioPlayback {
 
     fn reset(&mut self, state: PlaybackState) {
         self.voice = None;
+        self.transport = None;
         self.state = state;
         self.error = None;
         self.failed_while_paused = false;
@@ -330,14 +391,14 @@ impl AudioPlayback {
     pub(super) fn fail(&mut self, error: AudioError) {
         let paused = self.failed_while_paused || self.state == PlaybackState::Paused;
         self.reset(PlaybackState::Failed);
-        self.error = Some(error);
+        self.error = Some(error.into());
         self.failed_while_paused = paused;
     }
 
     pub(super) fn fail_clip_switch(&mut self, error: AudioError) {
         *self = Self {
             state: PlaybackState::Failed,
-            error: Some(error),
+            error: Some(error.into()),
             ..Self::default()
         };
     }
@@ -371,13 +432,14 @@ impl AudioPlayback {
         });
     }
 
-    fn update(
+    fn prepare(
         &mut self,
         player: &AudioPlayer,
         settings: impl FnOnce(&AudioMixer) -> Result<VoiceSettings, AudioError>,
         clips: &Assets<AudioClip>,
         states: Option<&AssetStates>,
-        mixer: &mut AudioMixer,
+        mixer: &AudioMixer,
+        tick: budget::Tick,
     ) -> Option<PlaybackEnd> {
         if self.clip != Some(player.clip) {
             self.clip = Some(player.clip);
@@ -388,7 +450,6 @@ impl AudioPlayback {
                 PlaybackState::Idle
             });
         }
-
         let command = self.command.take();
         match command {
             Some(PlaybackCommand::Play(fade)) => {
@@ -411,90 +472,87 @@ impl AudioPlayback {
                 }
             }
             Some(PlaybackCommand::Resume)
-                if self.voice.is_none()
+                if self.transport.is_none()
                     && (self.state == PlaybackState::Paused || self.failed_while_paused) =>
             {
-                self.reset(PlaybackState::WaitingForClip);
+                self.reset(PlaybackState::WaitingForClip)
             }
             _ => (),
         }
-
-        if let Some(voice) = &mut self.voice {
-            if voice.routed.was_stolen() {
-                self.reset(PlaybackState::Stopped);
-                return Some(PlaybackEnd::Stolen);
-            }
-            if voice.routed.handle.state() == KiraPlaybackState::Stopped {
+        if let Some(voice) = &self.voice {
+            let stolen = voice.routed.was_stolen();
+            if stolen || voice.routed.handle.state() == KiraPlaybackState::Stopped {
                 if voice.stopping {
                     self.reset(PlaybackState::Stopped);
                     return None;
                 }
-                self.reset(PlaybackState::Finished);
-                return Some(PlaybackEnd::Natural);
-            }
-            if voice.stopping {
+                if !self.transport.as_ref().is_some_and(|t| t.virtualizes) {
+                    if stolen {
+                        self.reset(PlaybackState::Stopped);
+                        return Some(PlaybackEnd::Stolen);
+                    }
+                    self.reset(PlaybackState::Finished);
+                    return Some(PlaybackEnd::Natural);
+                }
+                self.voice = None;
+            } else if voice.stopping {
                 return None;
             }
-            self.state = match command {
-                Some(PlaybackCommand::Pause) => PlaybackState::Paused,
-                Some(PlaybackCommand::Resume) => PlaybackState::Playing,
-                _ => self.state,
-            };
-            let settings = match settings(mixer) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    self.fail(error);
-                    return None;
-                }
-            };
-            voice.update(
-                settings,
-                player.clock_mode,
-                self.state == PlaybackState::Paused,
-            );
-            if let Some(seek) = self.seek.take() {
-                voice.seek(seek);
+        }
+        if let Some(track) = &mut self.transport {
+            track.bus_paused = mixer.bus_paused(&track.bus).unwrap_or(false);
+            if self.state != PlaybackState::Paused && !track.bus_paused && track.advance(tick.delta)
+            {
+                self.reset(PlaybackState::Finished);
+                return Some(PlaybackEnd::Natural);
             }
         } else if self.state == PlaybackState::WaitingForClip {
             let Some(clip) = clips.get(player.clip) else {
                 if let Some(LoadState::Failed { message }) = states
-                    .and_then(|states| states.state(player.clip.id()))
-                    .map(|state| state.load_state())
+                    .and_then(|s| s.state(player.clip.id()))
+                    .map(|s| s.load_state())
                 {
                     self.fail(AudioError::ClipLoadFailed(message.clone()));
                 }
                 return None;
             };
-            let duration = clip.duration();
-            let started = settings(mixer).and_then(|mut settings| {
-                settings.fade_in = self.fade_in;
-                settings.start = seek_position(
-                    self.seek.take().unwrap_or_default(),
-                    duration,
-                    settings.looping,
-                );
-                mixer
-                    .start_sound(clip, &player.bus, settings)
-                    .map(|routed| {
-                        if !routed.has_spatial_send_tap() {
-                            settings.spatial_sends = SpatialSendLevels::default();
-                        }
-                        PlayerVoice {
-                            routed,
-                            settings,
-                            duration,
-                            paused: false,
-                            stopping: false,
-                            paused_seek: None,
-                        }
-                    })
-            });
-            match started {
-                Ok(voice) => {
-                    self.voice = Some(voice);
-                    self.state = PlaybackState::Playing;
-                }
-                Err(error) => self.fail(error),
+            self.transport = Some(Transport::new(clip, player, mixer));
+            self.state = PlaybackState::Playing;
+        } else {
+            return None;
+        }
+        self.state = match command {
+            Some(PlaybackCommand::Pause) => PlaybackState::Paused,
+            Some(PlaybackCommand::Resume) => PlaybackState::Playing,
+            _ => self.state,
+        };
+        let settings = match settings(mixer) {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.fail(error);
+                return None;
+            }
+        };
+        let track = self.transport.as_mut().unwrap();
+        if tick.virtualizes
+            && !track.virtualizes
+            && let Some(voice) = &self.voice
+        {
+            track.position = voice.position();
+        }
+        track.settings = settings;
+        track.virtualizes = tick.virtualizes;
+        if let Some(voice) = &mut self.voice {
+            voice.update(
+                settings,
+                player.clock_mode,
+                self.state == PlaybackState::Paused,
+            );
+        }
+        if let Some(seek) = self.seek.take() {
+            track.position = seek_position(seek, track.duration, settings.looping);
+            if let Some(voice) = &mut self.voice {
+                voice.seek(track.position);
             }
         }
         None
@@ -612,6 +670,8 @@ pub struct AudioFinished {
 pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
     world.init_resource::<Assets<AudioClip>>();
     world.init_resource::<AudioDopplerSettings>();
+    world.init_resource::<AudioVoiceBudget>();
+    world.init_resource::<AudioVoiceDiagnostics>();
     if !world.contains_resource::<DopplerHistory>() {
         world.init_resource::<DopplerHistory>();
         world.get_resource_or_init::<Schedules>().add_systems(
@@ -670,6 +730,10 @@ type ReverbZoneQuery = (
 pub struct AudioPlayerUpdate<'w, 's> {
     commands: Commands<'w, 's>,
     mixer: ResMut<'w, AudioMixer>,
+    budget: Res<'w, AudioVoiceBudget>,
+    diagnostics: ResMut<'w, AudioVoiceDiagnostics>,
+    candidates: Local<'s, Vec<Candidate>>,
+    simulation: Option<Res<'w, nara_app::FixedSimulation>>,
     clips: Res<'w, Assets<AudioClip>>,
     states: Option<Res<'w, AssetStates>>,
     listeners: Query<'w, 's, (Entity, PoseQuery2d), With<AudioListener2d>>,
@@ -716,6 +780,18 @@ impl AudioPlayerUpdate<'_, '_> {
         use AudioClockMode::{Gameplay, Realtime};
 
         let gameplay_elapsed = self.gameplay_elapsed();
+        let manual = std::mem::take(&mut self.mixer.manual_delta);
+        // A directly scheduled host owns both mock clocks. Plugin schedules advance
+        // exactly one clock, even when no physical voices need rendering.
+        let (gameplay_delta, realtime_delta) = if clock.is_none() {
+            (manual, manual)
+        } else {
+            (
+                self.fixed_time.as_ref().map_or(manual, |t| t.delta()),
+                self.real_time.as_ref().map_or(manual, |t| t.delta),
+            )
+        };
+        self.candidates.clear();
         let realtime_elapsed = self.real_time.as_ref().map(|time| time.elapsed);
         let listener = self
             .listeners
@@ -767,7 +843,14 @@ impl AudioPlayerUpdate<'_, '_> {
             occlusion_3d,
         ) in &mut self.players
         {
+            let virtualizes = player.virtualizes(spatial.is_some() || spatial_3d.is_some());
+            if self.simulation.is_some() && (!virtualizes || player.clock_mode == Realtime) {
+                // Replay never kills, despawns or retargets a live presentation voice.
+                continue;
+            }
             if clock.is_some_and(|mode| player.clock_mode != mode) {
+                // Share the budget across both clocks without ticking the other transport.
+                playback.enqueue(entity, &self.mixer, &self.budget, &mut self.candidates);
                 continue;
             }
             let (listener_3d, elapsed) = match player.clock_mode {
@@ -831,12 +914,17 @@ impl AudioPlayerUpdate<'_, '_> {
                     sends,
                 )
             };
-            if let Some(end) = playback.update(
+            let delta = match player.clock_mode {
+                Gameplay => gameplay_delta,
+                Realtime => realtime_delta,
+            };
+            if let Some(end) = playback.prepare(
                 player,
                 settings,
                 &self.clips,
                 self.states.as_deref(),
-                &mut self.mixer,
+                &self.mixer,
+                budget::Tick { delta, virtualizes },
             ) {
                 if matches!(end, PlaybackEnd::Natural) {
                     self.commands.trigger(AudioFinished {
@@ -848,7 +936,9 @@ impl AudioPlayerUpdate<'_, '_> {
                     self.commands.entity(entity).try_despawn();
                 }
             }
+            playback.enqueue(entity, &self.mixer, &self.budget, &mut self.candidates);
         }
+        self.allocate();
         for mode in [Gameplay, Realtime] {
             if clock.is_none_or(|clock| clock == mode) {
                 self.position_history.for_clock(mode).commit();
@@ -907,6 +997,50 @@ mod tests {
             settings: Default::default(),
             slice: None,
         })
+    }
+
+    #[test]
+    fn promotion_seeks_kira_to_the_wrapped_mock_clock_phase() {
+        let mut world = World::new();
+        setup_audio(&mut world, AudioMixer::mock().unwrap());
+        let clip = allocate_anonymous_handle().unwrap();
+        world.resource_mut::<Assets<AudioClip>>().insert(
+            clip,
+            AudioClip(StaticSoundData {
+                sample_rate: 48000,
+                frames: vec![Frame::from_mono(0.5); 4800].into(),
+                settings: Default::default(),
+                slice: None,
+            }),
+        );
+        let emitter = world
+            .spawn(
+                AudioPlayer::new(clip)
+                    .with_looping(true)
+                    .with_virtualization(VoiceVirtualization::Virtualize),
+            )
+            .id();
+        world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 0;
+        world.run_system_once(update_audio_players).unwrap();
+        assert!(world.get::<AudioPlayback>(emitter).unwrap().voice.is_none());
+        world
+            .resource_mut::<AudioMixer>()
+            .advance_mock(Duration::from_millis(243));
+        world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 1;
+        world.run_system_once(update_audio_players).unwrap();
+        world
+            .resource_mut::<AudioMixer>()
+            .advance_mock(Duration::from_millis(10));
+        let voice = world
+            .get::<AudioPlayback>(emitter)
+            .unwrap()
+            .voice
+            .as_ref()
+            .unwrap();
+        assert_eq!(voice.settings.fade_in, Duration::from_millis(5));
+        assert_eq!(voice.settings.start, Duration::from_millis(43));
+        assert!(voice.position().abs_diff(Duration::from_millis(53)) < Duration::from_millis(1));
+        assert!(world.resource::<AudioMixer>().meter_snapshot()[&AudioBusId::SFX].peak_left > 0.4);
     }
 
     #[test]
@@ -1158,6 +1292,10 @@ mod tests {
         let zone = room_zone();
         let pose = GlobalTransform3d::IDENTITY;
         let listener = ListenerPose3d::from_global(&pose, None).unwrap();
+        let tick = || budget::Tick {
+            delta: Duration::ZERO,
+            virtualizes: false,
+        };
         let scans = Cell::new(0);
         let settings = |mixer: &AudioMixer| {
             let zone = std::iter::once((&zone, &pose, &InheritedVisibility::VISIBLE))
@@ -1172,26 +1310,27 @@ mod tests {
             )
         };
 
-        playback.update(&player, settings, &clips, None, &mut mixer);
+        playback.prepare(&player, settings, &clips, None, &mixer, tick());
         assert_eq!(playback.state(), PlaybackState::Idle);
         assert_eq!(scans.get(), 0);
 
         playback.play();
-        playback.update(&player, settings, &clips, None, &mut mixer);
+        playback.prepare(&player, settings, &clips, None, &mixer, tick());
         assert_eq!(playback.state(), PlaybackState::WaitingForClip);
         assert_eq!(scans.get(), 0);
         clips.insert(clip, impulse());
-        playback.update(&player, settings, &clips, None, &mut mixer);
+        playback.prepare(&player, settings, &clips, None, &mixer, tick());
+        playback.materialize(&mut mixer).unwrap();
         assert_eq!(playback.state(), PlaybackState::Playing);
         assert!(playback.is_playing());
         assert_eq!(scans.get(), 1);
         mixer.advance_mock(Duration::from_millis(2));
 
-        let end = playback.update(&player, settings, &clips, None, &mut mixer);
+        let end = playback.prepare(&player, settings, &clips, None, &mixer, tick());
         assert!(matches!(end, Some(PlaybackEnd::Natural)));
         assert_eq!(playback.state(), PlaybackState::Finished);
         assert!(playback.is_finished());
-        playback.update(&player, settings, &clips, None, &mut mixer);
+        playback.prepare(&player, settings, &clips, None, &mixer, tick());
         assert_eq!(scans.get(), 1);
     }
 }

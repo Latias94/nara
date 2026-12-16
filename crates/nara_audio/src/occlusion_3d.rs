@@ -42,7 +42,6 @@ impl Plugin for AudioOcclusion3dPlugin {
         app.add_systems(
             CoreStage::FixedUpdate,
             update_gameplay_occlusion
-                .run_if(|simulation: Option<Res<nara_app::FixedSimulation>>| simulation.is_none())
                 .in_set(FixedUpdateSet::Finalize)
                 .after(SpatialSet::AfterFixed)
                 .before(AudioSpatialSet),
@@ -70,6 +69,7 @@ type Emitters<'w, 's> = Query<
 
 #[derive(SystemParam)]
 struct OcclusionUpdate<'w, 's> {
+    simulation: Option<Res<'w, nara_app::FixedSimulation>>,
     bodies: OcclusionBodies<'w, 's>,
     listeners: Query<'w, 's, (Entity, &'static GlobalTransform3d), With<AudioListener3d>>,
     emitters: Emitters<'w, 's>,
@@ -88,6 +88,9 @@ impl OcclusionUpdate<'_, '_> {
         let listener = select_audio_listener_3d(self.listeners.iter())
             .map(|(entity, global)| (global.translation(), self.bodies.for_endpoint(entity)));
         for (entity, mut occlusion, global, probe, player) in &mut self.emitters {
+            if self.simulation.is_some() && !player.is_some_and(|p| p.virtualizes(true)) {
+                continue;
+            }
             if player.map_or(AudioClockMode::Gameplay, |player| player.clock_mode) != clock {
                 continue;
             }

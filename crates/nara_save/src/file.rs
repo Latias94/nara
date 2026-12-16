@@ -177,6 +177,10 @@ impl FileSaveBackend {
         self.directory.join(format!("{hash}{suffix}"))
     }
 
+    pub(super) fn ensure_directory(&self) -> Result<(), SaveError> {
+        self.prepare_directory(true).map(drop)
+    }
+
     fn prepare_directory(&self, create: bool) -> Result<SafeDir, SaveError> {
         let open = |path: &Path| {
             let path = if path.as_os_str().is_empty() {

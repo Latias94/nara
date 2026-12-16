@@ -14,7 +14,7 @@
 //! use nara_app::App;
 //! use nara_save::prelude::*;
 //!
-//! fn install<T: Schema + Clone>(app: &mut App, config: SaveManagerConfig<T>) -> EcsResult {
+//! fn install<T: Schema>(app: &mut App, config: SaveManagerConfig<T>) -> EcsResult {
 //!     app.register_save_slot(config)?;
 //!     Ok(())
 //! }
@@ -36,21 +36,37 @@ use nara_ecs::{Res, ResMut, Resource};
 use nara_reflect::Schema;
 
 use crate::{
-    LoadedSaveSlot, SaveCommitRequest, SaveError, SaveLocation, SaveOperationId, SaveSlotKey,
-    normalize_app_id, wire::SaveSchema,
+    LoadedSaveSlot, SaveCommitRequest, SaveError, SaveLimits, SaveLocation, SaveOperationId,
+    SaveSlotKey, SaveStore, normalize_app_id, wire::SaveSchema,
 };
 
 #[cfg(any(unix, windows))]
 mod desktop;
 mod session;
-#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(not(any(unix, windows)))]
 mod web;
+#[cfg(any(unix, windows))]
+use crate::FileSaveBackend as PlatformBackend;
+#[cfg(any(unix, windows))]
+pub trait ManagedBackend: crate::SaveBackend + Send + Sync + 'static {}
+#[cfg(any(unix, windows))]
+impl<B: crate::SaveBackend + Send + Sync + 'static> ManagedBackend for B {}
+#[cfg(not(any(
+    unix,
+    windows,
+    all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
+)))]
+use crate::MemorySaveBackend as PlatformBackend;
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+use crate::ResilientWebSaveBackend as PlatformBackend;
+#[cfg(not(any(unix, windows)))]
+pub use web::ManagedBackend;
 
 #[cfg(any(unix, windows))]
 pub use desktop::DesktopSaveSlot;
 #[cfg(any(unix, windows))]
 pub use desktop::DesktopSaveSlot as ManagedSaveSlot;
-#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(not(any(unix, windows)))]
 pub use web::WebSaveSlot as ManagedSaveSlot;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 pub use web::{WebSaveSlot, notify_web_save_status};
@@ -86,7 +102,6 @@ type PrepareMigration = dyn Fn(
     + Send
     + Sync;
 
-#[derive(Clone)]
 pub struct SaveManagerConfig<T> {
     namespace: Arc<str>,
     role: Arc<str>,
@@ -94,11 +109,25 @@ pub struct SaveManagerConfig<T> {
     pub limits: crate::SaveLimits,
     /// How long Web startup may block on the initial snapshot. `None` waits for the load.
     pub startup_timeout: Option<Duration>,
-    merge: Arc<dyn SaveMerge<T>>,
+    merge: Option<Arc<dyn SaveMerge<T>>>,
     migration: Option<Arc<PrepareMigration>>,
 }
 
-impl<T: Clone> SaveManagerConfig<T> {
+impl<T> Clone for SaveManagerConfig<T> {
+    fn clone(&self) -> Self {
+        Self {
+            namespace: self.namespace.clone(),
+            role: self.role.clone(),
+            slot: self.slot.clone(),
+            limits: self.limits,
+            startup_timeout: self.startup_timeout,
+            merge: self.merge.clone(),
+            migration: self.migration.clone(),
+        }
+    }
+}
+
+impl<T> SaveManagerConfig<T> {
     /// Selects the namespace of an existing project by its durable ID.
     pub fn new(project_id: DocumentId, slot: SaveSlotKey) -> Self {
         Self::with_namespace(project_id.to_string().into(), slot)
@@ -120,7 +149,7 @@ impl<T: Clone> SaveManagerConfig<T> {
             slot,
             limits: crate::SaveLimits::default(),
             startup_timeout: Some(Duration::from_secs(5)),
-            merge: Arc::new(LastWriteWins),
+            merge: None,
             migration: None,
         }
     }
@@ -144,12 +173,12 @@ impl<T: Schema> SaveManagerConfig<T> {
 
 /// Multiple named checkpoint slots sharing one save schema and project identity.
 #[derive(Resource)]
-pub struct SaveManager<T> {
+pub struct SaveManager<T, B = PlatformBackend> {
     namespace: Option<Arc<str>>,
-    slots: BTreeMap<String, ManagedSaveSlot<T>>,
+    slots: BTreeMap<String, ManagedSaveSlot<T, B>>,
 }
 
-impl<T> Default for SaveManager<T> {
+impl<T, B> Default for SaveManager<T, B> {
     fn default() -> Self {
         Self {
             namespace: None,
@@ -158,7 +187,79 @@ impl<T> Default for SaveManager<T> {
     }
 }
 
-impl<T: Schema + Clone> SaveManager<T> {
+impl<T: Schema> SaveManager<T> {
+    /// Opens the verified "default" slot. Await the initial transaction on Web.
+    #[cfg(any(unix, windows))]
+    pub fn open_with_store<B: ManagedBackend>(
+        store: SaveStore<B>,
+        limits: SaveLimits,
+    ) -> Result<SaveManager<T, B>, SaveError> {
+        Self::open_named_with_store(store, "default", limits)
+    }
+
+    /// Opens a named slot and returns initial storage or decoding errors directly.
+    #[cfg(any(unix, windows))]
+    pub fn open_named_with_store<B: ManagedBackend>(
+        store: SaveStore<B>,
+        slot_key: impl Into<String>,
+        limits: SaveLimits,
+    ) -> Result<SaveManager<T, B>, SaveError> {
+        let config = Self::explicit_config(slot_key, limits)?;
+        SaveManager::from_slot(DesktopSaveSlot::try_with_store_blocking(config, store)?)
+    }
+
+    /// Opens the verified "default" slot. Await the initial transaction on Web.
+    #[cfg(not(any(unix, windows)))]
+    pub async fn open_with_store<B: ManagedBackend>(
+        store: SaveStore<B>,
+        limits: SaveLimits,
+    ) -> Result<SaveManager<T, B>, SaveError> {
+        Self::open_named_with_store(store, "default", limits).await
+    }
+
+    /// Opens a named slot and returns initial storage or decoding errors directly.
+    #[cfg(not(any(unix, windows)))]
+    pub async fn open_named_with_store<B: ManagedBackend>(
+        store: SaveStore<B>,
+        slot_key: impl Into<String>,
+        limits: SaveLimits,
+    ) -> Result<SaveManager<T, B>, SaveError> {
+        let config = Self::explicit_config(slot_key, limits)?;
+        SaveManager::from_slot(ManagedSaveSlot::verified(config, store).await?)
+    }
+
+    fn explicit_config(
+        slot_key: impl Into<String>,
+        limits: SaveLimits,
+    ) -> Result<SaveManagerConfig<T>, SaveError> {
+        let limits = SaveLimits::new(limits.max_payload_bytes, limits.max_collection_elements)?;
+        let key = SaveSlotKey::new(&slot_key.into())?;
+        Ok(SaveManagerConfig::with_namespace(Arc::from("explicit-store"), key).with_limits(limits))
+    }
+
+    /// Creates the directory if needed and synchronously verifies the named slot.
+    /// Subsequent writes use the normal asynchronous checkpoint queue.
+    #[cfg(any(unix, windows))]
+    pub fn open_in_dir(
+        dir: impl Into<std::path::PathBuf>,
+        slot_key: impl Into<String>,
+        limits: SaveLimits,
+    ) -> Result<Self, SaveError> {
+        let config = Self::explicit_config(slot_key, limits)?;
+        let store = SaveStore::in_dir(dir);
+        store.backend().ensure_directory()?;
+        Self::from_slot(DesktopSaveSlot::try_with_store_blocking(config, store)?)
+    }
+
+    /// Opens a named desktop slot with the default save budgets.
+    #[cfg(any(unix, windows))]
+    pub fn open_in_dir_default(
+        dir: impl Into<std::path::PathBuf>,
+        slot_key: impl Into<String>,
+    ) -> Result<Self, SaveError> {
+        Self::open_in_dir(dir, slot_key, SaveLimits::default())
+    }
+
     /// Opens a new named slot with the platform backend, or returns the already open slot.
     /// Each manager is bound to the namespace of its first successful registration.
     pub fn open(
@@ -195,9 +296,16 @@ impl<T: Schema + Clone> SaveManager<T> {
             }
         }
     }
+}
+impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
+    fn from_slot(slot: ManagedSaveSlot<T, B>) -> Result<Self, SaveError> {
+        let mut manager = Self::default();
+        manager.try_insert(slot)?;
+        Ok(manager)
+    }
 
     /// Registers an explicitly constructed slot. An occupied name requires [`Self::replace`].
-    pub fn try_insert(&mut self, slot: ManagedSaveSlot<T>) -> Result<(), SaveError> {
+    pub fn try_insert(&mut self, slot: ManagedSaveSlot<T, B>) -> Result<(), SaveError> {
         self.check_namespace(slot.namespace())?;
         match self.slots.entry(slot.key().as_str().to_owned()) {
             Entry::Occupied(entry) => Err(SaveError::SlotAlreadyRegistered(entry.key().clone())),
@@ -214,8 +322,8 @@ impl<T: Schema + Clone> SaveManager<T> {
     /// The caller can keep polling the returned slot to settle any outstanding checkpoint.
     pub fn replace(
         &mut self,
-        slot: ManagedSaveSlot<T>,
-    ) -> Result<Option<ReplacedSaveSlot<T>>, SaveError> {
+        slot: ManagedSaveSlot<T, B>,
+    ) -> Result<Option<ReplacedSaveSlot<T, B>>, SaveError> {
         self.check_namespace(slot.namespace())?;
         self.namespace
             .get_or_insert_with(|| Arc::from(slot.namespace()));
@@ -240,11 +348,11 @@ impl<T: Schema + Clone> SaveManager<T> {
         Ok(())
     }
 
-    pub fn get(&self, name: &str) -> Option<&ManagedSaveSlot<T>> {
+    pub fn get(&self, name: &str) -> Option<&ManagedSaveSlot<T, B>> {
         self.slots.get(name)
     }
 
-    pub fn get_mut(&mut self, name: &str) -> Option<&mut ManagedSaveSlot<T>> {
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut ManagedSaveSlot<T, B>> {
         self.slots.get_mut(name)
     }
 
@@ -270,7 +378,7 @@ impl<T: Schema + Clone> SaveManager<T> {
         self.status(name) == Some(&SaveSlotStatus::Ready)
     }
 
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &ManagedSaveSlot<T>)> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &ManagedSaveSlot<T, B>)> {
         self.slots.iter().map(|(name, slot)| (name.as_str(), slot))
     }
 
@@ -285,8 +393,8 @@ impl<T: Schema + Clone> SaveManager<T> {
     }
 }
 
-pub struct ReplacedSaveSlot<T> {
-    pub slot: ManagedSaveSlot<T>,
+pub struct ReplacedSaveSlot<T, B = PlatformBackend> {
+    pub slot: ManagedSaveSlot<T, B>,
     /// A write was queued or awaiting confirmation when this slot left the manager.
     pub had_pending_write: bool,
 }
@@ -294,7 +402,7 @@ pub struct ReplacedSaveSlot<T> {
 /// Registers and polls typed save slots from independent game modules.
 pub trait SaveAppExt {
     /// Opens the slot once and shares one poll system per schema.
-    fn register_save_slot<T: Schema + Clone>(
+    fn register_save_slot<T: Schema>(
         &mut self,
         config: SaveManagerConfig<T>,
     ) -> Result<&mut Self, RegisterSaveSlotError>;
@@ -309,7 +417,7 @@ pub enum RegisterSaveSlotError {
 }
 
 impl SaveAppExt for App {
-    fn register_save_slot<T: Schema + Clone>(
+    fn register_save_slot<T: Schema>(
         &mut self,
         config: SaveManagerConfig<T>,
     ) -> Result<&mut Self, RegisterSaveSlotError> {
@@ -342,7 +450,7 @@ impl SaveAppExt for App {
 #[derive(Resource)]
 struct PollsSlots<T>(PhantomData<fn() -> T>);
 
-fn install_slots<T: Schema + Clone>(app: &mut App) -> Result<(), PluginError> {
+fn install_slots<T: Schema>(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<SaveManager<T>>()?;
     if !app.world().contains_resource::<PollsSlots<T>>() {
         app.add_systems(
@@ -366,7 +474,7 @@ pub struct SavePlugin {
 
 impl SavePlugin {
     #[must_use]
-    pub fn with_slots<T: Schema + Clone>(mut self) -> Self {
+    pub fn with_slots<T: Schema>(mut self) -> Self {
         self.schemas.insert(TypeId::of::<T>(), install_slots::<T>);
         self
     }
@@ -413,7 +521,7 @@ impl<T> SaveManagerConfig<T> {
 
     #[must_use]
     pub fn with_merge(mut self, merge: impl SaveMerge<T>) -> Self {
-        self.merge = Arc::new(merge);
+        self.merge = Some(Arc::new(merge));
         self
     }
 
@@ -469,16 +577,10 @@ impl SaveSlotStatus {
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-#[cfg(any(
-    test,
-    all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
-))]
+#[cfg(any(test, not(any(unix, windows))))]
 struct StartupDeadline(Option<Duration>);
 
-#[cfg(any(
-    test,
-    all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
-))]
+#[cfg(any(test, not(any(unix, windows))))]
 impl StartupDeadline {
     fn expired(&mut self, real_delta: Duration) -> bool {
         self.0.as_mut().is_some_and(|remaining| {

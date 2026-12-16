@@ -3,6 +3,7 @@ use std::{sync::Arc, time::Duration};
 use nara_app::tasks::{Task, block_on, io_pool, poll_once};
 use nara_ecs::Resource;
 use nara_reflect::Schema;
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 use web_sys::{
     js_sys::{Function, Reflect, global},
     wasm_bindgen::{JsCast, JsValue},
@@ -13,32 +14,70 @@ use super::{
     StartupDeadline,
     session::{SaveView, Session},
 };
-use crate::{
-    ResilientWebSaveBackend, SaveBackend, SaveCommitReceipt, SaveError, SaveSlotKey, SaveStore,
-};
+use crate::{SaveBackend, SaveCommitReceipt, SaveError, SaveOperationId, SaveSlotKey, SaveStore};
 
-type WebSession<T> = Session<T, ResilientWebSaveBackend>;
-struct Work<T> {
-    task: Task<Result<WebSession<T>, SaveError>>,
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+use crate::ResilientWebSaveBackend;
+
+/// Operation IDs belong to the same storage lifetime as the backend.
+pub trait ManagedBackend: SaveBackend + Send + Sync + 'static {
+    fn operation_id(&self) -> Result<SaveOperationId, SaveError>;
+    fn changed(&self) -> bool {
+        false
+    }
+}
+
+impl ManagedBackend for crate::MemorySaveBackend {
+    fn operation_id(&self) -> Result<SaveOperationId, SaveError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map(|n| SaveOperationId(n.into()))
+            .map_err(|_| SaveError::RevisionExhausted)
+    }
+}
+
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+impl ManagedBackend for crate::IndexedDbSaveBackend {
+    fn operation_id(&self) -> Result<SaveOperationId, SaveError> {
+        self.new_operation_id()
+    }
+}
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+impl ManagedBackend for ResilientWebSaveBackend {
+    fn operation_id(&self) -> Result<SaveOperationId, SaveError> {
+        self.new_operation_id()
+    }
+    fn changed(&self) -> bool {
+        self.take_change_hint()
+    }
+}
+
+type Reopen<T, B> = fn(SaveManagerConfig<T>, Arc<str>, Option<B>) -> Work<T, B>;
+
+struct Work<T, B> {
+    task: Task<Result<Session<T, B>, SaveError>>,
     may_write: bool,
 }
 
 /// An IndexedDB slot driven by a single browser-main-thread worker at a time.
 #[derive(Resource)]
-pub struct WebSaveSlot<T> {
+pub struct WebSaveSlot<T, B = super::PlatformBackend> {
     config: SaveManagerConfig<T>,
     role: Arc<str>,
     backend_name: &'static str,
     startup: Option<StartupDeadline>,
     view: SaveView<T>,
-    task: Option<Work<T>>,
-    idle: Option<WebSession<T>>,
+    task: Option<Work<T, B>>,
+    idle: Option<Session<T, B>>,
     queued: Option<(Option<T>, u64)>,
     retry_in: Duration,
     retry_open: bool,
+    reopen: Option<Reopen<T, B>>,
 }
 
-impl<T: Schema + Clone> WebSaveSlot<T> {
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+impl<T: Schema> WebSaveSlot<T> {
     /// Starts loading in the background using the role configured on `config` (default `"game"`).
     pub fn new(config: SaveManagerConfig<T>) -> Result<Self, SaveError> {
         let role = Arc::clone(&config.role);
@@ -91,6 +130,7 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
             queued: None,
             retry_in: Duration::ZERO,
             retry_open: false,
+            reopen: Some(Self::open),
         }
     }
 
@@ -98,7 +138,7 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         config: SaveManagerConfig<T>,
         role: Arc<str>,
         backend: Option<ResilientWebSaveBackend>,
-    ) -> Work<T> {
+    ) -> Work<T, ResilientWebSaveBackend> {
         let may_write = config.migration.is_some();
         let task = io_pool().spawn_local(async move {
             let backend = match backend {
@@ -114,6 +154,45 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
             Ok(session)
         });
         Work { task, may_write }
+    }
+}
+
+#[cfg(not(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")))]
+impl<T: Schema> WebSaveSlot<T> {
+    pub fn new(config: SaveManagerConfig<T>) -> Result<Self, SaveError> {
+        let mut session = Session::new(
+            &config,
+            SaveStore::with_backend(crate::MemorySaveBackend::default()),
+        );
+        block_on(session.advance(ManagedBackend::operation_id, false))?;
+        Ok(Self::loaded(config, session))
+    }
+}
+
+impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
+    pub(super) async fn verified(
+        config: SaveManagerConfig<T>,
+        store: SaveStore<B>,
+    ) -> Result<Self, SaveError> {
+        let mut session = Session::new(&config, store);
+        session.advance(ManagedBackend::operation_id, false).await?;
+        Ok(Self::loaded(config, session))
+    }
+
+    fn loaded(config: SaveManagerConfig<T>, session: Session<T, B>) -> Self {
+        Self {
+            role: config.role.clone(),
+            config,
+            backend_name: session.store.backend().backend_name(),
+            startup: None,
+            view: session.view.clone(),
+            task: None,
+            idle: Some(session),
+            queued: None,
+            retry_in: Duration::ZERO,
+            retry_open: false,
+            reopen: None,
+        }
     }
 
     /// Observes completed I/O and drives retries. Drive with unscaled frame time.
@@ -175,8 +254,11 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
                 }
             }
         }
-        if self.retry_open && self.retry_in.is_zero() {
-            self.task = Some(Self::open(self.config.clone(), self.role.clone(), None));
+        if self.retry_open
+            && self.retry_in.is_zero()
+            && let Some(reopen) = self.reopen
+        {
+            self.task = Some(reopen(self.config.clone(), self.role.clone(), None));
         }
         self.start_write();
     }
@@ -274,7 +356,7 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
 
     fn start_write(&mut self) {
         let Some(session) = &self.idle else { return };
-        let refresh = session.store.backend().take_change_hint();
+        let refresh = session.store.backend().changed();
         let has_write = self.queued.is_some() || session.needs_retry();
         if !refresh && self.queued.is_none() && (!has_write || !self.retry_in.is_zero()) {
             return;
@@ -299,15 +381,14 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         }
         let may_write = session.has_pending_write() || self.config.migration.is_some();
         let task = io_pool().spawn_local(async move {
-            let _ = session
-                .advance(ResilientWebSaveBackend::new_operation_id, refresh)
-                .await;
+            let _ = session.advance(ManagedBackend::operation_id, refresh).await;
             Ok(session)
         });
         self.task = Some(Work { task, may_write });
     }
 }
 
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 /// Displays or clears a save notice through the optional browser boot HUD hook.
 pub fn notify_web_save_status(message: Option<&str>) {
     let global = global();

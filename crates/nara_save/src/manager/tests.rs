@@ -139,6 +139,33 @@ async fn recover_newer_revision_and_skip_redundant_write() {
 
 #[cfg(any(unix, windows))]
 mod native {
+    #[test]
+    fn explicit_memory_store_verifies_before_returning() {
+        let backend = MemorySaveBackend::default();
+        let open = |limits| {
+            SaveManager::<Progress>::open_with_store(
+                SaveStore::with_backend(backend.clone()),
+                limits,
+            )
+        };
+        let mut first = open(Default::default()).unwrap();
+        assert!(first.is_ready("default"));
+        let value = Progress::new(8, 13);
+        first
+            .get_mut("default")
+            .unwrap()
+            .checkpoint_blocking(value.clone())
+            .unwrap();
+        assert!(matches!(
+            open(crate::SaveLimits::new(1, 8).unwrap()),
+            Err(SaveError::PayloadTooLarge(_))
+        ));
+        assert_eq!(
+            open(Default::default()).unwrap().snapshot("default"),
+            Some(&value)
+        );
+    }
+
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},

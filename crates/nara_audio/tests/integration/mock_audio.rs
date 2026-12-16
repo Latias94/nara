@@ -1893,7 +1893,7 @@ fn assert_silent(meter: AudioBusMeter) {
     assert_eq!(meter, AudioBusMeter::default());
 }
 
-fn add_tone(world: &mut World, millis: u32) -> Handle<AudioClip> {
+pub(super) fn add_tone(world: &mut World, millis: u32) -> Handle<AudioClip> {
     let handle = allocate_anonymous_handle().unwrap();
     world
         .resource_mut::<Assets<AudioClip>>()

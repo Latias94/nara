@@ -82,6 +82,11 @@ impl Plugin for AudioPlugin {
             message: error.to_string(),
         })?;
         setup_audio(app.world_mut()?, mixer);
+        app.register_fixed_checkpoint::<crate::AudioPlayer>()
+            .map_err(|error| PluginError::SetupFailed {
+                plugin: AUDIO_PLUGIN_ID,
+                message: error.to_string(),
+            })?;
         register_loaders(app)?;
         register_schemas(app)?;
         #[cfg(feature = "scene-runtime")]
@@ -98,18 +103,23 @@ impl Plugin for AudioPlugin {
         app.add_systems(
             CoreStage::FixedUpdate,
             (
-                hydrate_audio_sources.run_if(resource_exists::<RuntimeAssetSource>),
-                advance_gameplay_clock,
+                hydrate_audio_sources
+                    .run_if(resource_exists::<RuntimeAssetSource>)
+                    .run_if(nara_ecs::not(resource_exists::<nara_app::FixedSimulation>)),
+                advance_gameplay_clock
+                    .run_if(nara_ecs::not(resource_exists::<nara_app::FixedSimulation>)),
                 (
                     update_gameplay_players,
-                    update_gameplay_streams,
-                    restart_recovered_audio_sources.run_if(resource_exists::<RuntimeAssetSource>),
+                    update_gameplay_streams
+                        .run_if(nara_ecs::not(resource_exists::<nara_app::FixedSimulation>)),
+                    restart_recovered_audio_sources
+                        .run_if(resource_exists::<RuntimeAssetSource>)
+                        .run_if(nara_ecs::not(resource_exists::<nara_app::FixedSimulation>)),
                 )
                     .chain_ignore_deferred()
                     .in_set(AudioSpatialSet),
             )
                 .chain()
-                .run_if(nara_ecs::not(resource_exists::<nara_app::FixedSimulation>))
                 .after(SpatialSet::AfterFixed)
                 .after(WorldOriginRebaseSet)
                 .in_set(FixedUpdateSet::Finalize),

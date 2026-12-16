@@ -4,7 +4,10 @@
 //! realtime clip players during frame updates. When scheduling audio directly, install an
 //! [`AudioMixer`] with [`setup_audio`] and call
 //! [`AudioMixer::advance_mock`] before [`update_audio_players`] in headless runs. The device
-//! callback owns the playback clock when hardware is active.
+//! callback owns the playback clock when hardware is active. Spatial loops use a logical
+//! clock across physical and virtual playback. Set the [`AudioVoiceBudget`] resource to
+//! tune admission and inspect [`AudioVoiceDiagnostics`] for occupancy and transitions.
+//! [`AudioPlayer::with_virtualization`] overrides the automatic spatial-loop policy.
 //!
 //! With [`AssetPlugin`](nara_asset::AssetPlugin), [`AudioPlugin`] registers a loader for source
 //! PCM WAV, Ogg Vorbis, Ogg Opus, and cooked NAUD clips and a loader for NAMX mixes.
@@ -61,7 +64,8 @@ pub use nara_scene::spatial::{
 };
 pub use one_shot::{AudioClipBank, OneShot, OneShotOptions};
 pub use player::{
-    AudioFinished, AudioPlayback, AudioPlayer, PlaybackState, setup_audio, update_audio_players,
+    AudioFinished, AudioPlayback, AudioPlayer, AudioVoiceBudget, AudioVoiceDiagnostics,
+    PlaybackState, VoiceVirtualization, setup_audio, update_audio_players,
 };
 pub use plugin::{AUDIO_PLUGIN_ID, AudioPlugin, AudioSpatialSet, builtin_audio_schemas};
 pub use source::AudioClipSource;
@@ -86,9 +90,9 @@ pub mod prelude {
         AudioMixAsset, AudioMixer, AudioOcclusion, AudioOcclusion3d, AudioPlayback, AudioPlayer,
         AudioPlugin, AudioReverbZone3d, AudioSendId, AudioStream, AudioStreamError,
         AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback, AudioStreamPlayer,
-        AudioStreamSettings, AudioVelocity3d, BusDucking, BusEffectConfig,
-        LookaheadLimiterSettings, OneShot, OneShotOptions, PlaybackState, ReverbSendConfig,
-        SpatialAudio2d, SpatialAudio3d, StreamPlayback,
+        AudioStreamSettings, AudioVelocity3d, AudioVoiceBudget, AudioVoiceDiagnostics, BusDucking,
+        BusEffectConfig, LookaheadLimiterSettings, OneShot, OneShotOptions, PlaybackState,
+        ReverbSendConfig, SpatialAudio2d, SpatialAudio3d, StreamPlayback, VoiceVirtualization,
     };
     #[cfg(feature = "authoring")]
     pub use crate::{

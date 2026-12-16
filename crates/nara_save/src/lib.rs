@@ -14,11 +14,6 @@ use nara_reflect::ComponentCodecError;
 mod file;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 mod indexed_db;
-#[cfg(any(
-    unix,
-    windows,
-    all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
-))]
 pub mod manager;
 mod memory;
 mod record;
@@ -34,6 +29,7 @@ mod wire;
 pub use file::FileSaveBackend;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 pub use indexed_db::IndexedDbSaveBackend;
+pub use manager::SaveManager;
 pub use memory::{MemorySaveBackend, MemorySaveFault};
 pub use record::{PreparedSaveCommit, SaveSlotRecord, VerifiedSavePrimary};
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
@@ -49,11 +45,6 @@ pub use wire::{
 
 /// Snapshot storage and platform save-slot management.
 pub mod prelude {
-    #[cfg(any(
-        unix,
-        windows,
-        all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
-    ))]
     pub use crate::manager::{
         LastWriteWins, ManagedSaveSlot, RegisterSaveSlotError, ReplacedSaveSlot, SaveAppExt,
         SaveManager, SaveManagerConfig, SaveMerge, SavePlugin, SaveRequestState, SaveSlotStatus,
