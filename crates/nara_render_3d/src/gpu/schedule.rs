@@ -122,13 +122,8 @@ pub(super) fn plan(
         }
     }
     let [opaque, before, composite, after] = shared_plan.stages;
-    let needs_gtao = needs_gtao(
-        batches,
-        settings,
-        [opaque, before, composite, after]
-            .iter()
-            .any(|stage| stage.depth_prepass),
-    );
+    let feature_depth = shared_plan.stages.iter().any(|stage| stage.depth_prepass);
+    let needs_gtao = needs_gtao(batches, settings, feature_depth);
     let opaque_history = batches.shading == crate::CameraShading3d::Lit
         && (shared_plan.opaque_history
             || needs_gtao && settings.is_some_and(|settings| settings.ssil.is_some()));
@@ -265,21 +260,19 @@ pub(super) fn plan(
     }
 
     let shared = shared_plan.declare(graph)?;
-    let mut csm = None;
     let mut atlas = None;
     if has_csm {
-        let (map, _) = plan_attachment(
-            graph,
-            Render3dShared::CSM_LABEL,
-            texture::CSM,
-            shadows::descriptor(resolution),
-            publish_csm,
-            false,
-        )?;
+        // Internal consumers sample the persistent array directly. Only export a
+        // graph texture when a separate pipeline requests the shared CSM label.
         let (reads, mut writes) = shared_plan.bindings(CSM, &shared);
-        writes.push(map);
+        if publish_csm {
+            let mut desc = shadows::descriptor(resolution);
+            desc.usage |= wgpu::TextureUsages::COPY_DST;
+            let key = texture::CSM;
+            let label = Render3dShared::CSM_LABEL;
+            writes.push(plan_attachment(graph, label, key, desc, true, false)?.0);
+        }
         graph.add_pass(PassId("3d.csm"), CSM, &reads, &writes);
-        csm = Some(map);
     }
     if let Some(plan) = &batches.shadows.local {
         let descriptor = local_shadows::descriptor(plan.layout);
@@ -408,7 +401,7 @@ pub(super) fn plan(
         }
         graph.add_pass(PassId("3d.shared_prepare"), SHARED_PREPARE, &reads, &writes);
     }
-    let lighting_inputs = [csm, atlas, ao];
+    let lighting_inputs = [atlas, ao];
     let opaque_resolves_final = multisampled && !continues_color && !needs_decals;
     let snapshot_from_opaque = snapshot_resolve.is_some() && !needs_decals;
     let mut scene_color = if opaque_resolves_final {
@@ -599,18 +592,31 @@ pub(super) fn plan(
         .get::<crate::ProjectedLightMask>()
         .is_some();
     let opaque_snapshot = scene_color_copy.filter(|_| scene_color_opaque);
-    if reflectance {
-        let reads = std::iter::once(raster_depth)
-            .chain(opaque_snapshot)
-            .chain(lighting_inputs.into_iter().flatten())
-            .chain(shared_plan.bindings(REFLECTANCE, &shared).0);
-        plan_reflectance(graph, raster_depth, samples, reads)?;
+    let mut capture = |pass, cloud| {
         materials.capture_opaque_replay(
             &renderer.scene,
             batches,
-            DrawPass::SurfaceReplay(samples, SurfaceReplay::Reflectance),
+            pass,
             cloud,
             &renderer.draws.instances,
+        );
+    };
+    let replay_reads = |depth, step| {
+        std::iter::once(depth)
+            .chain(opaque_snapshot)
+            .chain(lighting_inputs.into_iter().flatten())
+            .chain(shared_plan.bindings(step, &shared).0)
+    };
+    if reflectance {
+        plan_reflectance(
+            graph,
+            raster_depth,
+            samples,
+            replay_reads(raster_depth, REFLECTANCE),
+        )?;
+        capture(
+            DrawPass::SurfaceReplay(samples, SurfaceReplay::Reflectance),
+            cloud,
         );
         let (opaque_color, depth) = if multisampled {
             (
@@ -659,11 +665,12 @@ pub(super) fn plan(
     }
     let plan_feature_layer =
         |graph: &mut ViewGraph<'_>,
-         (stage, step, name): (RenderFeature3dStage, ViewStepId, &'static str),
+         (step, name): (ViewStepId, &'static str),
          needs: StageNeeds,
          final_color: bool,
          (color, depth): (GraphTextureHandle, GraphTextureHandle)| {
-            let read_only = stage == RenderFeature3dStage::OpaqueComposite;
+            let stage = feature_stage(step).expect("feature step");
+            let read_only = step == OPAQUE_COMPOSITE;
             let mut inputs = vec![depth, color];
             if !read_only {
                 inputs.extend(feature_scene_color.filter(|_| needs.scene_color));
@@ -701,7 +708,6 @@ pub(super) fn plan(
             } else {
                 graph.next_version(depth)
             };
-            inputs.extend(csm.filter(|_| needs.cascades || needs.scene_lighting));
             if needs.scene_lighting {
                 inputs.extend([atlas, ao].into_iter().flatten());
             }
@@ -725,20 +731,12 @@ pub(super) fn plan(
     let ends_before_transparency = !transparent && !after_transparent;
     for (stage, needs, final_color) in [
         (
-            (
-                RenderFeature3dStage::BeforeTransparent,
-                BEFORE_TRANSPARENT,
-                "3d.before_transparent",
-            ),
+            (BEFORE_TRANSPARENT, "3d.before_transparent"),
             before,
             !composite.active && ends_before_transparency,
         ),
         (
-            (
-                RenderFeature3dStage::OpaqueComposite,
-                OPAQUE_COMPOSITE,
-                "3d.opaque_composite",
-            ),
+            (OPAQUE_COMPOSITE, "3d.opaque_composite"),
             composite,
             ends_before_transparency,
         ),
@@ -793,11 +791,7 @@ pub(super) fn plan(
         // granting writable depth to features.
         (_, raster_depth, scene_color) = plan_feature_layer(
             graph,
-            (
-                RenderFeature3dStage::AfterTransparent,
-                AFTER_TRANSPARENT,
-                "3d.after_transparent",
-            ),
+            (AFTER_TRANSPARENT, "3d.after_transparent"),
             after,
             true,
             (mesh_color, raster_depth),
@@ -821,12 +815,6 @@ pub(super) fn plan(
     if keep_depth {
         graph.set_view_depth(final_depth);
     }
-    let replay_reads = |step| {
-        std::iter::once(raster_depth)
-            .chain(opaque_snapshot)
-            .chain(lighting_inputs.into_iter().flatten())
-            .chain(shared_plan.bindings(step, &shared).0)
-    };
     if publish_normal {
         let normals = plan_normals(graph, final_depth, preserves_outside)?;
         if shading_normals {
@@ -835,14 +823,11 @@ pub(super) fn plan(
                 raster_depth,
                 normals,
                 samples,
-                replay_reads(SHADING_NORMALS).collect(),
+                replay_reads(raster_depth, SHADING_NORMALS).collect(),
             );
-            materials.capture_opaque_replay(
-                &renderer.scene,
-                batches,
+            capture(
                 DrawPass::SurfaceReplay(samples, SurfaceReplay::Normals),
                 cloud,
-                &renderer.draws.instances,
             );
         }
     }
@@ -855,16 +840,8 @@ pub(super) fn plan(
             preserves_outside,
             shared_plan.bindings(MOTION, &shared).0,
         )?;
-        materials.capture_opaque_replay(
-            &renderer.scene,
-            batches,
-            DrawPass::Motion(
-                samples,
-                batches.shading == crate::CameraShading3d::Wireframe,
-            ),
-            false,
-            &renderer.draws.instances,
-        );
+        let wireframe = batches.shading == crate::CameraShading3d::Wireframe;
+        capture(DrawPass::Motion(samples, wireframe), false);
     }
     for (output, enabled) in
         SURFACES

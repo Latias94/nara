@@ -165,3 +165,15 @@ fn half_resolution_grid_is_view_local() {
         Extent2d::new(52, 55).unwrap()
     );
 }
+
+#[test]
+fn webgpu_core_gtao_ssil_and_history_layouts() {
+    for entry in [
+        "fs_gtao",
+        "fs_gtao_blur",
+        "fs_view_normal",
+        "fs_opaque_history",
+    ] {
+        crate::assert_webgpu_core_layout(entry, &[&layout_entries(entry)]);
+    }
+}

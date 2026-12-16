@@ -586,6 +586,27 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
         ..config
     });
     let unshadowed = render(&world, 2);
+    assert!(render(&world, 3) == unshadowed);
+    world
+        .entity_mut(views.as_slice()[0].camera_entity)
+        .insert(crate::CameraLightingCut3d::default());
+    assert!(render(&world, 4) == unshadowed);
+    let pass = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap();
+    let [a, b] = views.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(
+        pass.cascade_stats(a.id).unwrap().reasons[2],
+        Some(crate::CascadeRedraw::Cut)
+    );
+    assert_eq!(pass.cascade_stats(b.id).unwrap().reused_cascades, [0, 0, 1]);
+    assert_ne!(
+        pass.csm.submitted(a.id).unwrap().depth.id.id(),
+        pass.csm.submitted(b.id).unwrap().depth.id.id()
+    );
     let pixel = |x: usize| 32 * 128 + x;
     let red = shadowed[pixel(16)];
     let green = shadowed[pixel(112)];
@@ -602,4 +623,143 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
     renderer.check_errors().unwrap();
 
     capture_pixels("camera-layers", MsaaSamples::Off, extent, &shadowed);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn persistent_csm_reuses_far_depth_and_invalidates_on_cuts_sun_and_casters() {
+    use crate::{CameraCut3d, CameraLightingCut3d, CascadeRedraw::*};
+    let (mut world, _, mut view) = oblique_cascade_scene();
+    let extent = Extent2d::new(256, 256).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    view.viewport = ViewportRect::from_extent(extent).unwrap();
+    view.target = RenderTarget::Image(image.image());
+    let sun = world
+        .query_filtered::<nara_ecs::Entity, nara_ecs::With<DirectionalLight>>()
+        .single(&world)
+        .unwrap();
+    let angle = |r| Quat::from_rotation_y(r) * Quat::from_rotation_x(-0.35);
+    world.get_mut::<Transform3d>(sun).unwrap().rotation = angle(0.51);
+    // Both the receiver and the floating blocker are beyond the second split.
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(4., 4., 0.1)).unwrap()),
+        Transform3d::from_translation(Vec3::NEG_Z * 14.),
+    ));
+    let mesh = Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.65, 0.65, 0.35)).unwrap());
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    eprintln!("CSM adapter {:?}", gpu.adapter().get_info());
+    let mut renderer = Renderer::new(gpu.clone());
+    let pipeline = nara_render_core::ViewPipelineId::RENDER_3D;
+    renderer
+        .passes_mut()
+        .register_view_pass(pipeline, Gpu3dPass::default())
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut frame = 0;
+    let mut render = |world: &mut World, reason| {
+        spatial.run(world);
+        frame += 1;
+        let packet = cascade_frame(image, view, generation, frame, Vec3::ZERO);
+        let input = RenderInput::capture(world, packet);
+        let (output, report) = renderer.render_to_image(world, &input).unwrap();
+        let pixels = read_image(&gpu, &output);
+        let stats = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(pipeline)
+            .unwrap()
+            .cascade_stats(view.id)
+            .unwrap();
+        eprintln!(
+            "CSM {frame} {stats:?} buffers={} textures={}",
+            report.work.created_buffer_calls, report.work.created_texture_calls
+        );
+        assert_eq!(stats.reasons, [Some(Near), Some(Near), reason]);
+        assert_eq!(stats.redrawn_cascades, [1, 1, u8::from(reason.is_some())]);
+        assert_eq!(stats.reused_cascades, [0, 0, u8::from(reason.is_none())]);
+        if reason.is_none() {
+            assert_eq!(report.work.created_buffer_calls, 0);
+            assert_eq!(report.work.created_texture_calls, 0);
+        }
+        pixels
+    };
+    let blocker_pose = Transform3d::from_translation(Vec3::new(0.3, 0.2, -12.7));
+    let blue = StandardMaterial::from_asset(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgb(0.05, 0.35, 0.9),
+            ..Default::default()
+        })
+        .unwrap(),
+    ));
+    let blocker = world.spawn((mesh.clone(), blocker_pose, blue.clone())).id();
+    let first = render(&mut world, Some(Cold));
+    assert!(first.iter().any(|p| p[0] > 64));
+    for _ in 0..9 {
+        assert!(first == render(&mut world, None));
+    }
+    capture_pixels("persistent-csm", MsaaSamples::Off, extent, &first);
+    world
+        .entity_mut(view.camera_entity)
+        .insert(CameraLightingCut3d::default());
+    assert!(first == render(&mut world, Some(Cut)));
+    world
+        .entity_mut(view.camera_entity)
+        .insert(CameraCut3d::default());
+    assert!(first == render(&mut world, Some(Cut)));
+    world.entity_mut(blocker).insert(NotShadowCaster);
+    let lit = render(&mut world, Some(Casters));
+    assert!(
+        first
+            .iter()
+            .zip(&lit)
+            .filter(|(a, b)| b[0].saturating_sub(a[0]) > 20)
+            .count()
+            > 100
+    );
+    world.entity_mut(blocker).remove::<NotShadowCaster>();
+    assert!(first == render(&mut world, Some(Casters)));
+    world.get_mut::<Transform3d>(blocker).unwrap().translation.x -= 0.5;
+    let moved = render(&mut world, Some(Casters));
+    assert!(first != moved && moved == render(&mut world, None));
+    world.despawn(blocker);
+    assert!(moved != render(&mut world, Some(Casters)));
+    let blocker = world.spawn((mesh.clone(), blocker_pose, blue)).id();
+    assert!(first == render(&mut world, Some(Casters)));
+    world.get_mut::<Transform3d>(sun).unwrap().rotation = angle(-0.4);
+    let rotated = render(&mut world, Some(Light));
+    assert!(rotated != first && rotated == render(&mut world, None));
+    world.resource_mut::<ShadowConfig3d>().cascade_resolution = 256;
+    render(&mut world, Some(Cold));
+    world.insert_resource(crate::RenderQualityTier::Low);
+    render(&mut world, Some(Settings));
+    let multi_pose = |x| MultiMesh3dInstance {
+        transform: Affine3A::from_translation(Vec3::new(x, -0.3, -12.5)),
+        ..Default::default()
+    };
+    let instances = MultiMesh3dInstances::new(vec![multi_pose(-1.)]).unwrap();
+    let group = world.spawn(MultiMesh3d::new(mesh.0, instances)).id();
+    let before = render(&mut world, Some(Casters));
+    assert!(before == render(&mut world, None));
+    world
+        .get_mut::<MultiMesh3d>(group)
+        .unwrap()
+        .instances
+        .set_range(0, &[multi_pose(-0.5)])
+        .unwrap();
+    let after = render(&mut world, Some(Casters));
+    assert!(before != after && after == render(&mut world, None));
+    world.entity_mut(blocker).insert(crate::Material3d::from_wgsl_with_options(
+        "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement { return VertexDisplacement(vec3f(0.1 * sin(input.time_seconds),0.0,0.0),input.world_normal,input.world_tangent); }",
+        crate::Material3dOptions { vertex_bounds_padding: 0.1, ..Default::default() }).unwrap());
+    render(&mut world, Some(Animated));
+    render(&mut world, Some(Animated));
+    world.despawn(blocker);
+    render(&mut world, Some(Animated));
+    render(&mut world, None);
+    renderer.check_errors().unwrap();
 }

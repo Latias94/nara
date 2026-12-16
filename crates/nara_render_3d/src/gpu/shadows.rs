@@ -5,9 +5,10 @@ use nara_core::{
 use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::{
     Extent2d, ViewMapping3d,
-    gpu::{PooledTextureDescriptor, RenderPassContext},
+    gpu::{GpuAllocation, PooledTextureDescriptor, RenderPassContext, ViewHistory},
 };
 use nara_scene::spatial::Frustum;
+use std::sync::Arc;
 
 use crate::{RenderFeature3dCascades, ShadowConfig3d, render_feature::ShadowProjection};
 
@@ -264,21 +265,158 @@ pub(super) fn projection_margin(normal_offset: f32, filter_radius: f32, resoluti
 }
 
 pub(super) fn descriptor(resolution: u32) -> PooledTextureDescriptor {
-    PooledTextureDescriptor {
-        size: wgpu::Extent3d {
-            width: resolution,
-            height: resolution,
-            depth_or_array_layers: CASCADE_COUNT as u32,
-        },
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_dimension: Some(wgpu::TextureViewDimension::D2Array),
-        ..PooledTextureDescriptor::target(
-            Extent2d {
-                width: resolution,
-                height: resolution,
-            },
-            DEPTH_FORMAT,
-        )
+    let size = Extent2d {
+        width: resolution,
+        height: resolution,
+    };
+    let mut desc = PooledTextureDescriptor::target(size, DEPTH_FORMAT);
+    desc.size.depth_or_array_layers = CASCADE_COUNT as u32;
+    desc.usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+    desc.view_dimension = Some(wgpu::TextureViewDimension::D2Array);
+    desc
+}
+
+pub(super) struct Depth {
+    pub(super) view: wgpu::TextureView,
+    pub(super) id: GpuAllocation,
+    pub(super) layers: [wgpu::TextureView; CASCADE_COUNT],
+}
+
+impl Depth {
+    fn new(context: &mut RenderPassContext<'_>, side: u32) -> Self {
+        let desc = descriptor(side);
+        let texture = context.create_texture(&wgpu::TextureDescriptor {
+            label: Some("3D persistent cascades"),
+            size: desc.size,
+            format: DEPTH_FORMAT,
+            dimension: wgpu::TextureDimension::D2,
+            mip_level_count: 1,
+            sample_count: 1,
+            usage: desc.usage | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        Self {
+            view: texture.create_view(&Default::default()),
+            id: GpuAllocation::default(),
+            layers: std::array::from_fn(|i| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: i as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CascadeRedraw {
+    Near,
+    Cold,
+    Cut,
+    Settings,
+    Light,
+    Casters,
+    Animated,
+    Projection,
+}
+
+/// Per-layer counts and primary redraw causes for the last submitted view.
+#[derive(Debug, Clone, Copy)]
+pub struct CascadeStats {
+    pub redrawn_cascades: [u8; CASCADE_COUNT],
+    pub reused_cascades: [u8; CASCADE_COUNT],
+    pub reasons: [Option<CascadeRedraw>; CASCADE_COUNT],
+}
+
+impl super::Gpu3dPass {
+    pub fn cascade_stats(&self, view: nara_render_core::RenderViewId) -> Option<CascadeStats> {
+        self.csm.submitted(view).map(|cache| cache.stats)
+    }
+}
+
+pub(super) struct Cache {
+    pub(super) depth: Arc<Depth>,
+    pub(super) stats: CascadeStats,
+    settings: (
+        ShadowConfig3d,
+        crate::RenderQualityTier,
+        super::GpuDrivenConfig,
+        usize,
+    ),
+    light: (Option<nara_ecs::Entity>, Vec3, Vec3),
+    casters: (u64, ViewVisibility, Vec3),
+    projections: [(Mat4, Vec3); CASCADE_COUNT],
+    animated: u64,
+}
+
+impl Cache {
+    pub(super) fn prepare(
+        context: &mut RenderPassContext<'_>,
+        history: &mut ViewHistory<Self>,
+        record: super::ViewRecord<'_>,
+        temporal: crate::ViewTemporalContext,
+        driven: super::GpuDrivenConfig,
+        animated: u64,
+    ) -> Self {
+        use CascadeRedraw::*;
+        let scene = record.scene;
+        let plan = &record.batches.shadows;
+        let visibility = &record.batches.visibility;
+        let cascades = plan.cascades.as_ref().expect("planned CSM");
+        let cameras = record.data.cascades(record.view.id);
+        let projections = std::array::from_fn(|i| (cameras[i].relative_clip, cameras[i].origin));
+        let settings = (scene.shadow_config, scene.quality, driven, cameras.len());
+        let light = (
+            scene.lighting(visibility.layers).sun_entity,
+            cascades.light_direction,
+            cascades.filter,
+        );
+        let casters = (
+            scene.instances.caster_revision,
+            visibility.clone(),
+            plan.eye(),
+        );
+        let side = resolution(scene.shadow_config, context.device);
+        let id = record.view.id;
+        // Only encoded depth passes write this array. Queue order preserves earlier
+        // readers. Submitted but discarded targets explicitly retire their history.
+        history.take_recycled(id);
+        let old = history.previous(context.frame, record.view, temporal);
+        let storage = history
+            .submitted(id)
+            .filter(|s| s.depth.view.texture().width() == side);
+        let reasons = std::array::from_fn(|i| {
+            Some(match old {
+                _ if i < 2 => Near,
+                _ if storage.is_none() => Cold,
+                _ if temporal.reset_lighting => Cut,
+                None => Cold,
+                Some(s) if settings != s.settings => Settings,
+                Some(s) if light != s.light => Light,
+                Some(s) if (animated | s.animated) & (1 << i) != 0 => Animated,
+                Some(s) if casters != s.casters => Casters,
+                Some(s) if projections[i] != s.projections[i] => Projection,
+                _ => return None,
+            })
+        });
+        let stats = CascadeStats {
+            redrawn_cascades: reasons.map(|r| r.is_some() as u8),
+            reused_cascades: reasons.map(|r| r.is_none() as u8),
+            reasons,
+        };
+        let depth =
+            storage.map_or_else(|| Arc::new(Depth::new(context, side)), |s| s.depth.clone());
+        Self {
+            depth,
+            stats,
+            settings,
+            light,
+            casters,
+            projections,
+            animated,
+        }
     }
 }
 

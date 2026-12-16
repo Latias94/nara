@@ -532,18 +532,5 @@ fn layout_entries(fragment: &str) -> Vec<wgpu::BindGroupLayoutEntry> {
 }
 
 #[cfg(test)]
-#[test]
-fn webgpu_core_gtao_ssil_and_history_layouts() {
-    for entry in [
-        "fs_gtao",
-        "fs_gtao_blur",
-        "fs_view_normal",
-        "fs_opaque_history",
-    ] {
-        crate::assert_webgpu_core_layout(entry, &[&layout_entries(entry)]);
-    }
-}
-
-#[cfg(test)]
 #[path = "../../tests/unit/gpu/gtao/tests.rs"]
 mod tests;

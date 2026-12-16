@@ -9,7 +9,7 @@ use nara_render_core::{
     ExtractedView, RenderViewId,
     gpu::{
         BindGroupKind, RenderPassContext, ViewPassResources, WgpuRenderError, begin_raster_pass,
-        bind_group_with_kind, color_attachment, depth_attachment, texture_binding,
+        bind_group_with_kind, buffer_binding, color_attachment, depth_attachment, texture_binding,
     },
 };
 
@@ -20,7 +20,7 @@ use super::{
     DeviceData, DrawPass, ViewDraws, ViewRecord,
     batch::DrawBatch,
     custom_bindings::PreparedResourceKey,
-    frame::{Binding, append, append_storage, nonempty},
+    frame::{Binding, CachedBindingKey, append, append_storage, binding_key, nonempty},
     instances::{DrawData, InstanceTable},
     pipeline::{DEPTH_FORMAT, Pipelines, RasterPipeline, depth_state},
     scene::{Camera, Matrix, ViewSettings},
@@ -45,6 +45,7 @@ pub(super) struct MotionFrame {
     pub(super) history: nara_render_core::gpu::ViewHistory<Snapshot>,
     previous_morphs: HashMap<(RenderViewId, u32), [u32; 4]>,
     previous_poses: Vec<DrawData>,
+    revisions: Vec<u64>,
     previous_parameters: HashMap<Entity, Arc<[u8]>>,
     bytes: Vec<u8>,
 }
@@ -127,6 +128,7 @@ impl Snapshot {
 }
 
 struct Pose {
+    revision: u64,
     key: PoseKey,
     data: DrawData,
     teleport_generation: u64,
@@ -351,6 +353,7 @@ impl MotionFrame {
             .globals(inputs.temporal.world_position_f64(inputs.origin).to_array());
         let previous = self.history.previous(context.frame, view, inputs.temporal);
         self.previous_poses.clear();
+        self.revisions.clear();
         self.previous_parameters.clear();
         self.bytes.clear();
         let uniform = MotionUniform::new(inputs, previous, draws.map_or(0, |(_, _, first)| first));
@@ -394,6 +397,7 @@ impl MotionFrame {
                 }
                 if !inputs.temporal.reset_geometry {
                     // Replay uses the submitted pose and camera origin in their original basis.
+                    let mut revision = 0;
                     let mut old = DrawData::zeroed();
                     old.skin_offset = CAMERA_ONLY;
                     if let Some(pose) = previous.and_then(|sample| sample.pose(key, position)) {
@@ -407,6 +411,10 @@ impl MotionFrame {
                                     .or_insert_with(|| Arc::clone(parameters));
                             }
                             old = pose.data;
+                            // Palette offsets and previous morph weights are repacked per view.
+                            if old.skin_count == 0 && old.morph[2] == 0 {
+                                revision = pose.revision;
+                            }
                             old.morph = if old.morph[2] == 0 {
                                 [0; 4]
                             } else {
@@ -422,6 +430,7 @@ impl MotionFrame {
                         }
                     }
                     self.previous_poses.push(old);
+                    self.revisions.push(revision);
                 }
                 if data.morph[2] != 0 {
                     let first = table.morph.weight_index(data.morph[1]);
@@ -434,6 +443,7 @@ impl MotionFrame {
                     next.morph_weights.extend_from_slice(weights);
                 }
                 let pose = Pose {
+                    revision: table.pose_revisions[index as usize],
                     key,
                     data,
                     teleport_generation: draw.teleport_generation,
@@ -497,24 +507,65 @@ impl MotionFrame {
 struct PoseBuffer {
     used: u64,
     buffer: Option<wgpu::Buffer>,
-    resident: Vec<DrawData>,
+    mirror: PoseMirror,
 }
 
-fn pose_changes(resident: &[DrawData], next: &[DrawData]) -> Range<usize> {
-    let common = resident.len().min(next.len());
-    if bytemuck::cast_slice::<_, u8>(&resident[..common])
-        == bytemuck::cast_slice::<_, u8>(&next[..common])
-    {
-        return common..next.len();
+#[derive(Default)]
+struct PoseMirror {
+    resident: Vec<DrawData>,
+    revisions: Vec<u64>,
+    stats: PoseUploadStats,
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct PoseUploadStats {
+    uploaded_bytes: usize,
+    write_calls: usize,
+}
+
+fn pose_changes(
+    resident: &[DrawData],
+    next: &[DrawData],
+    hints: Option<(&[u64], &[u64])>,
+) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut count = 0;
+    let hints = hints.filter(|(old, new)| old.len() == next.len() && new.len() == next.len());
+    for (chunk, data) in next.chunks(64).enumerate() {
+        let start = 64 * chunk;
+        let range = start..start + data.len();
+        if let Some((old, new)) = hints {
+            if old[range.clone()] == new[range.clone()] && !new[range].contains(&0) {
+                continue;
+            }
+        } else if let Some(old) = resident.get(range)
+            && bytemuck::cast_slice::<_, u8>(old) == bytemuck::cast_slice::<_, u8>(data)
+        {
+            continue;
+        }
+        for (offset, pose) in data.iter().enumerate() {
+            let i = start + offset;
+            if resident
+                .get(i)
+                .is_some_and(|old| bytemuck::bytes_of(old) == bytemuck::bytes_of(pose))
+            {
+                continue;
+            }
+            if let Some(last) = spans.last_mut()
+                && i <= last.end + 4
+            {
+                count += i + 1 - last.end;
+                last.end = i + 1;
+            } else {
+                spans.push(i..i + 1);
+                count += 1;
+            }
+            if spans.len() > 16 || count > next.len() / 2 {
+                return std::iter::once(0..next.len()).collect();
+            }
+        }
     }
-    let different = |i: &usize| bytemuck::bytes_of(&resident[*i]) != bytemuck::bytes_of(&next[*i]);
-    let first = (0..common).find(different).unwrap();
-    let end = if common < next.len() {
-        next.len()
-    } else {
-        (first..common).rfind(different).unwrap() + 1
-    };
-    first..end
+    spans
 }
 
 impl PoseBuffer {
@@ -523,6 +574,7 @@ impl PoseBuffer {
         context: &mut RenderPassContext<'_>,
         frame: u64,
         data: &[DrawData],
+        revisions: &mut Vec<u64>,
     ) -> Result<&wgpu::Buffer, WgpuRenderError> {
         self.used = frame;
         let bytes = std::mem::size_of_val(data) as u64;
@@ -541,28 +593,44 @@ impl PoseBuffer {
             self.buffer = Some(context.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("3D previous poses"),
                 size: bytes.next_power_of_two().min(limit),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }));
-            self.resident.clear();
+            self.mirror.resident.clear();
+            self.mirror.revisions.clear();
         }
         let buffer = self.buffer.as_ref().unwrap();
-        let dirty = pose_changes(&self.resident, data);
-        if !dirty.is_empty() {
-            if data.len() > self.resident.len() {
-                self.resident
-                    .try_reserve(data.len() - self.resident.len())
-                    .map_err(|_| HISTORY_CAPACITY)?;
-                self.resident.resize(data.len(), DrawData::zeroed());
-            }
-            context.write_buffer(
-                buffer,
-                (dirty.start * size_of::<DrawData>()) as u64,
-                bytemuck::cast_slice(&data[dirty.clone()]),
-            );
-            self.resident[dirty.clone()].copy_from_slice(&data[dirty]);
-        }
+        self.mirror.update(data, revisions, |offset, bytes| {
+            context.write_buffer(buffer, offset, bytes)
+        })?;
         Ok(buffer)
+    }
+}
+
+impl PoseMirror {
+    fn update(
+        &mut self,
+        data: &[DrawData],
+        revisions: &mut Vec<u64>,
+        mut write: impl FnMut(u64, &[u8]),
+    ) -> Result<(), WgpuRenderError> {
+        let spans = pose_changes(&self.resident, data, Some((&self.revisions, revisions)));
+        self.resident
+            .try_reserve(data.len().saturating_sub(self.resident.len()))
+            .map_err(|_| HISTORY_CAPACITY)?;
+        self.resident.resize(data.len(), DrawData::zeroed());
+        self.stats = PoseUploadStats::default();
+        for span in spans {
+            let bytes = bytemuck::cast_slice(&data[span.clone()]);
+            write((span.start * size_of::<DrawData>()) as u64, bytes);
+            self.stats.uploaded_bytes += bytes.len();
+            self.stats.write_calls += 1;
+            self.resident[span.clone()].copy_from_slice(&data[span]);
+        }
+        std::mem::swap(&mut self.revisions, revisions);
+        Ok(())
     }
 }
 
@@ -582,14 +650,7 @@ enum Fullscreen {
     Resolve,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum ResourceKey {
-    Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
-    Texture(wgpu::TextureView),
-    Sampler(wgpu::Sampler),
-}
-
-type GroupKey = (wgpu::BindGroupLayout, [Option<(u32, ResourceKey)>; 6]);
+type GroupKey = (wgpu::BindGroupLayout, [Option<(u32, CachedBindingKey)>; 6]);
 type Residency = [Option<GpuAllocationId>; 2];
 
 #[derive(Default)]
@@ -606,22 +667,7 @@ impl MotionBindings {
     ) -> wgpu::BindGroup {
         let key = (
             layout.clone(),
-            std::array::from_fn(|index| {
-                let entry = entries.get(index)?;
-                let resource = match &entry.resource {
-                    wgpu::BindingResource::Buffer(buffer) => {
-                        ResourceKey::Buffer(buffer.buffer.clone(), buffer.offset, buffer.size)
-                    }
-                    wgpu::BindingResource::TextureView(view) => {
-                        ResourceKey::Texture((*view).clone())
-                    }
-                    wgpu::BindingResource::Sampler(sampler) => {
-                        ResourceKey::Sampler((*sampler).clone())
-                    }
-                    _ => unreachable!("unexpected motion binding resource"),
-                };
-                Some((entry.binding, resource))
-            }),
+            std::array::from_fn(|i| entries.get(i).map(binding_key)),
         );
         let kind = if label == "nara_3d_motion_geometry" {
             BindGroupKind::Geometry
@@ -751,6 +797,13 @@ impl DeviceData {
             )
         });
         let upload = motion.upload(context, record.view, inputs, instances, &self.pipelines)?;
+        let key = (inputs.temporal.target, record.view.id);
+        if upload.joints.is_none()
+            && let Some(poses) = self.motion.poses.get_mut(&key)
+        {
+            poses.mirror.revisions.clear();
+            poses.mirror.stats = PoseUploadStats::default();
+        }
         let mut views = super::frame::PbrViewGroups::default();
         if let Some(joints) = upload.joints {
             self.custom_bindings.prepare_previous(
@@ -774,26 +827,20 @@ impl DeviceData {
                 (scene_color, None),
                 false,
             )?;
-            let poses = self
-                .motion
-                .poses
-                .entry((inputs.temporal.target, record.view.id))
-                .or_default()
-                .upload(context, record.frame, &motion.previous_poses)?;
+            let poses = self.motion.poses.entry(key).or_default().upload(
+                context,
+                record.frame,
+                &motion.previous_poses,
+                &mut motion.revisions,
+            )?;
             let view = record.data.view_uniform_entry(record.view.id)?;
+            let pose_bytes = std::mem::size_of_val(motion.previous_poses.as_slice()) as u64;
             let wind = &record.data.wind;
             views.prepare(self.commands.iter().map(|command| command.view), |key| {
                 let mut entries = vec![
                     view.clone(),
                     upload.uniform.entry(VIEW_BINDING, &upload.buffer),
-                    nara_render_core::gpu::buffer_binding(
-                        POSE_BINDING,
-                        poses,
-                        0,
-                        wgpu::BufferSize::new(std::mem::size_of_val(
-                            motion.previous_poses.as_slice(),
-                        ) as u64),
-                    ),
+                    buffer_binding(POSE_BINDING, poses, 0, wgpu::BufferSize::new(pose_bytes)),
                     joints.entry(JOINT_BINDING, &upload.buffer),
                 ];
                 if key.wind_field {
@@ -810,7 +857,7 @@ impl DeviceData {
                 ))
             })?;
         }
-        let depth = graph.read(texture::DEPTH)?.target.view;
+        let depth = graph.read(texture::DEPTH)?;
         let (mode, binding) = match record.samples {
             MsaaSamples::Off => (Fullscreen::Surface, 2),
             MsaaSamples::X4 => (Fullscreen::SurfaceMsaa, 1),
@@ -820,20 +867,14 @@ impl DeviceData {
             mode,
             &[
                 upload.uniform.entry(VIEW_BINDING, &upload.buffer),
-                texture_binding(binding, depth),
+                texture_binding(binding, depth.target.view),
             ],
-            [
-                Some(upload.residency),
-                graph
-                    .read(texture::DEPTH)
-                    .ok()
-                    .and_then(|binding| binding.allocation_id),
-            ],
+            [Some(upload.residency), depth.allocation_id],
         );
         let mut pass = begin_motion(
             context,
             graph.write(texture::VELOCITY)?.target.view,
-            Some(depth),
+            Some(depth.target.view),
             preserve,
         );
         set_viewport(&mut pass, record.view.viewport);

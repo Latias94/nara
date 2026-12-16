@@ -5,7 +5,9 @@ fn static_previous_poses_write_zero_bytes_and_one_move_writes_one_pose() {
         vec![DrawData::from_transform(nara_core::Affine3A::IDENTITY, Vec3::ZERO).unwrap(); 4700];
     let mut next = resident.clone();
     let upload = |data: &[DrawData]| {
-        let dirty = pose_changes(&resident, data);
+        let dirty = pose_changes(&resident, data, None)
+            .pop()
+            .unwrap_or_default();
         (dirty.start, std::mem::size_of_val(&data[dirty]))
     };
     assert_eq!(upload(&next).1, 0);
@@ -14,8 +16,214 @@ fn static_previous_poses_write_zero_bytes_and_one_move_writes_one_pose() {
         DrawData::from_transform(nara_core::Affine3A::from_translation(Vec3::X), Vec3::ZERO)
             .unwrap();
     assert_eq!(upload(&next), (1500, 256));
-    assert_eq!(pose_changes(&next, &next).len(), 0);
+    assert_eq!(pose_changes(&next, &next, None).len(), 0);
     next[42].skin_offset = INVALID_POSE;
-    assert_eq!(pose_changes(&resident, &next), 42..1501);
-    assert_eq!(pose_changes(&[], &next), 0..4700);
+    assert_eq!(pose_changes(&resident, &next, None), [42..43, 1500..1501]);
+    assert_eq!(
+        pose_changes(&[], &next, None).as_slice(),
+        std::slice::from_ref(&(0..4700))
+    );
+}
+
+#[test]
+fn motion_50000_slots_bound_write_count_and_preserve_reorders() {
+    let mut mirror = PoseMirror::default();
+    let mut data = vec![DrawData::zeroed(); 50_000];
+    let mut revisions: Vec<_> = (1..=50_000).collect();
+    let mut gpu = vec![0xff; 12_800_000];
+    let mut upload = |data: &[DrawData], hints: &[u64], bytes, calls| {
+        let mut writes = Vec::new();
+        mirror
+            .update(data, &mut hints.to_vec(), |offset, chunk| {
+                let start = offset as usize;
+                writes.push((start, chunk.len()));
+                gpu[start..start + chunk.len()].copy_from_slice(chunk);
+            })
+            .unwrap();
+        assert_eq!(
+            mirror.stats,
+            PoseUploadStats {
+                uploaded_bytes: bytes,
+                write_calls: calls
+            }
+        );
+        assert_eq!(writes.len(), calls);
+        assert!(gpu[..std::mem::size_of_val(data)] == *bytemuck::cast_slice::<_, u8>(data));
+        writes
+    };
+    upload(&data, &revisions, 12_800_000, 1);
+    upload(&data, &revisions, 0, 0);
+    for i in [0, 49_999] {
+        data[i].skin_offset = 1;
+        revisions[i] += 50_000;
+    }
+    assert_eq!(
+        upload(&data, &revisions, 512, 2),
+        [(0, 256), (49_999 * 256, 256)]
+    );
+    for i in [0, 1] {
+        data[i].skin_offset = 2;
+        revisions[i] += 100_000;
+    }
+    assert_eq!(upload(&data, &revisions, 512, 1), [(0, 512)]);
+    data.swap(0, 49_999);
+    revisions.swap(0, 49_999);
+    upload(&data, &revisions, 512, 2);
+    upload(&data[..40_000], &revisions[..40_000], 0, 0);
+    upload(&data, &revisions, 2_560_000, 1);
+    for i in (0..170).step_by(10) {
+        data[i].skin_offset = INVALID_POSE;
+        revisions[i] = 0;
+    }
+    upload(&data, &revisions, 12_800_000, 1);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn motion_gpu_replay_matches_submitted_slots_after_removal_and_camera_cut() {
+    use crate::{CameraCut3d, Gpu3dPass, Mesh3d, MotionVectors3d, Projection3d, geometry};
+    use nara_ecs::{Schedule, World};
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+        RenderTarget, ViewPipelineId, ViewportRect, build_image_render_frame_packet,
+        gpu::{GpuContext, RenderInput, Renderer},
+    };
+    use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewPipelineId::RENDER_3D, Gpu3dPass::default())
+        .unwrap();
+    let mut world = World::new();
+    let camera = world
+        .spawn((crate::Camera3d::default(), MotionVectors3d::default()))
+        .id();
+    let extent = Extent2d::new(64, 64).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let target = RenderTarget::Image(image.image());
+    let projection = Projection3d::Orthographic {
+        viewport_height: 4.,
+        near: 0.1,
+        far: 16.,
+    };
+    let id = RenderViewId::try_acquire().unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView::from_camera(
+        id,
+        camera,
+        target,
+        viewport,
+        projection.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
+        0,
+        Some(nara_core::Color::BLACK),
+    ));
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    // Keep every slot in the motion set, with equal depth and a single opaque batch.
+    world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
+    let mesh = Mesh3d::from_mesh(geometry::quad(nara_core::Vec2::splat(0.03)).unwrap());
+    world.spawn_batch((0..50_000).map(|_| {
+        (
+            mesh.clone(),
+            Transform3d::from_translation(Vec3::NEG_Z * 3.),
+        )
+    }));
+    let mut slots = Vec::new();
+    register_spatial_3d(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    let mut expected = HashMap::new();
+    for frame in 1..=9 {
+        match frame {
+            3 | 4 => {
+                for i in [0, if frame == 3 { 49_999 } else { 1 }] {
+                    world
+                        .get_mut::<Transform3d>(slots[i])
+                        .unwrap()
+                        .translation
+                        .y += 0.5;
+                }
+            }
+            6 => {
+                world.despawn(slots[0]);
+            }
+            7 => {
+                world.entity_mut(camera).insert(CameraCut3d::default());
+            }
+            _ => {}
+        }
+        spatial.run(&mut world);
+        let packet = build_image_render_frame_packet(generation, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(&world, packet);
+        let (_image, _) = renderer.render_to_image(&world, &input).unwrap();
+        let pass = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+            .unwrap();
+        let snapshot = pass.motion.history.submitted(id).unwrap();
+        assert_eq!(
+            snapshot.poses.len(),
+            if frame < 6 { 50_000 } else { 49_999 }
+        );
+        slots = snapshot.poses.iter().map(|p| p.key.0).collect();
+        if frame != 1 && frame != 7 {
+            let buffer = &pass.gpu.as_ref().unwrap().motion.poses[&(target, id)];
+            let reference: Vec<DrawData> =
+                snapshot.poses.iter().map(|p| expected[&p.key]).collect();
+            let bytes = bytemuck::cast_slice::<_, u8>(&reference);
+            let size = bytes.len() as u64;
+            let staging = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = gpu.device().create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(buffer.buffer.as_ref().unwrap(), 0, &staging, 0, size);
+            let submission = gpu.queue().submit([encoder.finish()]);
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            crate::gpu::readback::wait_for_submission(&gpu, submission);
+            assert!(
+                &*staging.slice(..).get_mapped_range().unwrap() == bytes,
+                "replay mismatch at frame {frame}"
+            );
+            eprintln!(
+                "frame {frame}, {} slots, {:?}",
+                slots.len(),
+                buffer.mirror.stats
+            );
+            if matches!(frame, 3 | 9) {
+                assert_eq!(buffer.mirror.stats, PoseUploadStats::default());
+            }
+            if matches!(frame, 4 | 5) {
+                assert_eq!(buffer.mirror.stats.uploaded_bytes, 512);
+                assert_eq!(
+                    buffer.mirror.stats.write_calls,
+                    if frame == 4 { 2 } else { 1 }
+                );
+            }
+        } else {
+            assert!(pass.motion.previous_poses.is_empty());
+        }
+        expected = snapshot
+            .poses
+            .iter()
+            .map(|p| {
+                let mut data = p.data;
+                data.morph[3] = p.draw_index;
+                (p.key, data)
+            })
+            .collect();
+    }
+    renderer.check_errors().unwrap();
 }

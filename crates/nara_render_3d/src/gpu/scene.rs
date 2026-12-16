@@ -126,6 +126,7 @@ pub(super) struct CapturedScene {
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
     pub(super) view_order: Vec<RenderViewId>,
     lights: HashMap<RenderLayers, ViewLights>,
+    pub(super) quality: crate::RenderQualityTier,
     pub(super) shadow_config: ShadowConfig3d,
     pub(super) world_origin: WorldOriginOffset3d,
     environments: OnceCell<Environments>,
@@ -441,6 +442,7 @@ impl Scene {
                     .iter()
                     .any(|draw| outlined.contains_key(&draw.entity));
         }
+        self.target.quality = world.get_resource().copied().unwrap_or_default();
         self.target.shadow_config = world
             .get_resource::<ShadowConfig3d>()
             .copied()

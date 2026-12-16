@@ -107,6 +107,7 @@ impl Gpu3dPass {
             .finish_target(frame.target().logical_id(), true);
         self.view_jitters.lock().finish(frame, true);
         self.motion.history.finish(frame, true);
+        self.csm.finish(frame, true);
         for feature in self.features_mut() {
             feature.finish_target(frame, true);
         }
@@ -289,16 +290,15 @@ impl RenderViewPass for Gpu3dPass {
             feature.inspect_demand(world, frames);
         }
         self.mesh_presentation.set_enabled(world);
-        self.view_jitters.lock().stage_retirements(
-            |camera| world.get::<crate::Camera3d>(camera).is_some(),
-            frames,
-            complete,
-        );
-        self.motion.history.stage_retirements(
-            |camera| world.get::<crate::Camera3d>(camera).is_some(),
-            frames,
-            complete,
-        );
+        let alive = |camera| world.get::<crate::Camera3d>(camera).is_some();
+        self.view_jitters
+            .lock()
+            .stage_retirements(alive, frames, complete);
+        self.motion
+            .history
+            .stage_retirements(alive, frames, complete);
+        self.csm
+            .stage_retirements(|camera| world.get_entity(camera).is_ok(), frames, complete);
         self.driven.config = world
             .get_resource::<GpuDrivenConfig>()
             .copied()
@@ -424,6 +424,7 @@ impl RenderViewPass for Gpu3dPass {
         self.extraction_started = false;
         self.view_jitters.lock().finish_retirements(submitted);
         self.motion.history.finish_retirements(submitted);
+        self.csm.finish_retirements(submitted);
         self.driven.finish_retirements(submitted);
         self.scene.instances.lods.finish_extraction(submitted);
         for feature in self.submission_features_mut() {
@@ -435,12 +436,14 @@ impl RenderViewPass for Gpu3dPass {
         self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
         self.motion.history = Default::default();
+        self.csm = Default::default();
     }
 
     fn abort_frame(&mut self) {
         self.gi.pending.clear();
         self.view_jitters.lock().abort();
         self.motion.history.abort();
+        self.csm.abort();
         self.scene.instances.lods.finish_extraction(false);
         self.mesh_presentation.abort_recording();
         self.target_captures.clear();
@@ -473,6 +476,10 @@ impl RenderViewPass for Gpu3dPass {
             .finish_target(frame.target().logical_id(), false);
         self.view_jitters.lock().finish(frame, false);
         self.motion.history.finish(frame, false);
+        self.csm.finish(frame, false);
+        if submitted {
+            self.csm.retire_target(frame.temporal_target(), None);
+        }
         for feature in self.features_mut() {
             feature.finish_target(frame, submitted);
         }
@@ -580,6 +587,7 @@ impl RenderViewPass for Gpu3dPass {
         self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
         self.motion = motion::MotionFrame::default();
+        self.csm = Default::default();
         self.wind_noise = None;
         self.mesh_presentation = presentation::MeshPresentation::default();
         self.target_captures.clear();
@@ -644,6 +652,7 @@ impl RenderPresentationHook for Gpu3dPass {
         });
         self.view_jitters.lock().retire_target(target, stamp);
         self.motion.history.retire_target(target, stamp);
+        self.csm.retire_target(target, stamp);
         for feature in self.features_mut() {
             feature.retire_targets(&|candidate, submitted| {
                 candidate == target && stamp.is_none_or(|stamp| stamp == submitted)
@@ -669,6 +678,7 @@ impl RenderPresentationHook for Gpu3dPass {
         self.gi.retire(|candidate, _| candidate == target);
         self.view_jitters.lock().retire_target(target, None);
         self.motion.history.retire_target(target, None);
+        self.csm.retire_target(target, None);
         self.driven.retire_target(target, None);
         self.scene
             .instances
@@ -690,6 +700,7 @@ impl RenderPresentationHook for Gpu3dPass {
         self.gi.retire(|target, _| window_target(target));
         self.view_jitters.lock().retire_windows();
         self.motion.history.retire_windows();
+        self.csm.retire_windows();
         self.driven.retire_targets(window_target, None);
         self.scene.instances.lods.retire_targets(window_target);
         for feature in self.features_mut() {

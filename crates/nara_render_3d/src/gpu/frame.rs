@@ -67,6 +67,17 @@ pub(super) enum CachedBindingKey {
     Sampler(wgpu::Sampler),
 }
 
+pub(super) fn binding_key(entry: &wgpu::BindGroupEntry<'_>) -> (u32, CachedBindingKey) {
+    use wgpu::BindingResource::*;
+    let resource = match entry.resource {
+        Buffer(ref b) => CachedBindingKey::Buffer(b.buffer.clone(), b.offset, b.size),
+        TextureView(v) => CachedBindingKey::TextureView(v.clone()),
+        Sampler(s) => CachedBindingKey::Sampler(s.clone()),
+        _ => unreachable!("unexpected view binding resource"),
+    };
+    (entry.binding, resource)
+}
+
 pub(super) type PbrViewGroupKey = (
     PbrViewLayoutKey,
     Vec<(u32, CachedBindingKey)>,
@@ -568,24 +579,7 @@ impl FrameData {
         if !residency.iter().flatten().all(|id| id.is_live()) {
             return create();
         }
-        let resources = entries
-            .iter()
-            .map(|entry| {
-                let resource = match entry.resource {
-                    wgpu::BindingResource::Buffer(ref buffer) => {
-                        CachedBindingKey::Buffer(buffer.buffer.clone(), buffer.offset, buffer.size)
-                    }
-                    wgpu::BindingResource::TextureView(view) => {
-                        CachedBindingKey::TextureView(view.clone())
-                    }
-                    wgpu::BindingResource::Sampler(sampler) => {
-                        CachedBindingKey::Sampler(sampler.clone())
-                    }
-                    _ => unreachable!("unexpected PBR view binding resource"),
-                };
-                (entry.binding, resource)
-            })
-            .collect();
+        let resources = entries.iter().map(binding_key).collect();
         let key = (key, resources, residency);
         let frame = pipelines.view_group_frame;
         let mut groups = pipelines.view_groups.borrow_mut();

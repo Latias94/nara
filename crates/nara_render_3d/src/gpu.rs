@@ -94,6 +94,7 @@ pub use scene::CameraGeometry3d;
 use scene::{Background, Scene};
 use shadow_pass::ShadowCommand;
 use shadows::ShadowFallback;
+pub use shadows::{CascadeRedraw, CascadeStats};
 use view_pass::TargetCaptures;
 
 /// Native metallic-roughness rendering for the host's ordered 3D views.
@@ -107,6 +108,7 @@ pub struct Gpu3dPass {
     lightmap_views: RefCell<LightmapViews>,
     view_jitters: ViewJitters3d,
     motion: motion::MotionFrame,
+    csm: nara_render_core::gpu::ViewHistory<shadows::Cache>,
 
     mesh_presentation: presentation::MeshPresentation,
     target_captures: TargetCaptures,
@@ -283,6 +285,7 @@ impl Gpu3dPass {
         {
             // Keep the current graph's requests. They describe CPU data for the new device.
             self.gpu = None;
+            self.csm = Default::default();
             self.uploaded = None;
             self.pipeline_cache = None;
             self.clear_feature_caches();
@@ -385,8 +388,6 @@ struct DeviceData {
     indirect_shadow_groups: Vec<shadow_pass::IndirectShadowGroup>,
     indirect_shadow_map: std::collections::HashMap<shadow_pass::IndirectShadowKey, usize>,
     pending_shadow_groups: Vec<shadow_pass::PendingIndirectGroup>,
-    shadow_layers:
-        std::collections::HashMap<(nara_render_core::gpu::GpuAllocationId, u32), wgpu::TextureView>,
     shadow_fallback: Option<ShadowFallback>,
     empty_froxel_lut: wgpu::TextureView,
     screen_fallbacks: Option<screen_lighting::ScreenLightingFallbacks>,
@@ -424,7 +425,6 @@ impl DeviceData {
             indirect_shadow_groups: Vec::new(),
             indirect_shadow_map: Default::default(),
             pending_shadow_groups: Vec::new(),
-            shadow_layers: Default::default(),
             shadow_fallback: None,
             empty_froxel_lut: fog::empty_froxel_lut(device),
             screen_fallbacks: None,
@@ -449,7 +449,6 @@ impl DeviceData {
         self.indirect_shadow_groups = Vec::new();
         self.indirect_shadow_map.clear();
         self.pending_shadow_groups = Vec::new();
-        self.shadow_layers.clear();
         self.color_bindings = None;
     }
 }
@@ -526,6 +525,7 @@ struct ViewRecord<'a> {
     before_transparent: bool,
     transparent: bool,
     after_transparent: bool,
+    csm: Option<&'a shadows::Depth>,
     after_opaque_needs_cascades: bool,
     after_opaque: bool,
     has_decals: bool,

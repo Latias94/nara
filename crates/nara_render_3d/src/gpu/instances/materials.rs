@@ -5,10 +5,7 @@ use std::{
 };
 
 use nara_asset::{AssetServer, Assets, image::ImageAsset, model::Material3dAsset};
-use nara_ecs::{
-    World,
-    bevy_ecs::change_detection::{DetectChanges, Tick},
-};
+use nara_ecs::{World, bevy_ecs::change_detection::Tick};
 
 use crate::{
     Material3d, Material3dOptions, MaterialLayoutTier,
@@ -228,21 +225,17 @@ impl MaterialTable {
         remapped
     }
 
-    pub(super) fn refresh_images(&mut self, world: &World, since: Option<Tick>) {
+    pub(super) fn refresh_images(&mut self, world: &World, since: Option<Tick>) -> bool {
+        use super::resource_tick;
         let ticks = [
-            world
-                .get_resource_ref::<nara_asset::AssetStates>()
-                .map(|states| states.last_changed()),
-            world
-                .get_resource_ref::<AssetServer>()
-                .map(|assets| assets.last_changed()),
-            world
-                .get_resource_ref::<Assets<ImageAsset>>()
-                .map(|assets| assets.last_changed()),
+            resource_tick::<nara_asset::AssetStates>(world),
+            resource_tick::<AssetServer>(world),
+            resource_tick::<Assets<ImageAsset>>(world),
         ];
         if self.image_ticks == ticks && !ticks.iter().flatten().any(|&tick| since == Some(tick)) {
-            return;
+            return false;
         }
+        let mut refreshed = false;
         self.image_ticks = ticks;
         for (entry, surface) in self.entries.iter_mut().zip(&mut self.surfaces) {
             let Some(material) = entry else { continue };
@@ -253,6 +246,7 @@ impl MaterialTable {
                 .iter()
                 .any(|(_, texture)| texture.is_some())
             {
+                refreshed = true;
                 material.images =
                     MaterialImages::capture(world, asset.descriptor(), material.custom.is_some());
                 *surface = material.images.surface_data(asset.descriptor());
@@ -261,5 +255,6 @@ impl MaterialTable {
                 custom.capture_textures(world);
             }
         }
+        refreshed
     }
 }

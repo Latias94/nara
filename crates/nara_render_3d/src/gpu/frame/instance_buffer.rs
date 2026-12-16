@@ -76,6 +76,17 @@ impl InstanceBuffer {
             }
             context.record_draw_data_upload(uploaded, table.dirty.len());
         }
+        // Each revision identifies the exact bytes AND dense index captured by a pose.
+        // Leave equal-byte swap replacements at their destination revision.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static REVISION: AtomicU64 = AtomicU64::new(1);
+        table.pose_revisions.resize(table.data.len(), 0);
+        if !table.dirty.is_empty() {
+            let base = REVISION.fetch_add(table.dirty.len() as u64, Ordering::Relaxed);
+            for (i, &slot) in table.dirty.iter().enumerate() {
+                table.pose_revisions[slot] = base + i as u64;
+            }
+        }
         table.dirty.clear();
         Ok(buffer)
     }
