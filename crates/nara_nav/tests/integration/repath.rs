@@ -3,8 +3,9 @@ use nara_asset::AssetPlugin;
 use nara_core::{Vec2, Vec3};
 use nara_ecs::Entity;
 use nara_nav::{
-    MotionMode, Nav2dPlugin, Nav3dPlugin, NavAgent2d, NavAgent3d, NavAreaMask, NavMesh2dAsset,
-    NavMesh2dQuery, NavMesh3dAsset, NavMesh3dQuery, NavPathStatus, NavQueryFilter, TiledNavMesh3d,
+    MotionMode, Nav2dPlugin, Nav3dPlugin, NavAgent2d, NavAgent3d, NavAreaId, NavAreaMask,
+    NavMesh2dAsset, NavMesh2dQuery, NavMesh3dAsset, NavMesh3dQuery, NavPathStatus, NavQueryFilter,
+    TiledNavMesh3d,
 };
 use nara_scene::spatial::{Transform2d, Transform3d};
 use std::sync::Arc;
@@ -98,17 +99,63 @@ fn zero_acceleration_reaches_the_same_speed_in_both_dimensions_from_rest() {
 fn area_cost_edits_keep_valid_routes_moving_until_admission_in_all_planners() {
     for tiled in [false, true] {
         let (mut app, ids) = fixture(96, tiled);
+        // A short central strip and two longer lanes. The pulled path must leave the strip
+        // when its area becomes expensive, even though all faces remain traversable.
+        let vertices: Vec<_> = (0..=4)
+            .flat_map(|y| (0..=8).map(move |x| Vec2::new(x as f32, y as f32)))
+            .collect();
+        let mut faces = Vec::new();
+        let mut areas = Vec::new();
+        for y in 0..4 {
+            for x in 0..8 {
+                let a = y * 9 + x;
+                faces.extend([[a, a + 1, a + 10], [a, a + 10, a + 9]]);
+                areas.extend([NavAreaId(u8::from(y == 1)); 2]);
+            }
+        }
+        let flat = NavMesh2dAsset::new(vertices.clone(), faces.clone())
+            .unwrap()
+            .with_navigation(areas.clone(), [1.; 64], vec![])
+            .unwrap();
+        let spatial = NavMesh3dAsset::new(vertices.into_iter().map(xyz).collect(), faces)
+            .unwrap()
+            .with_areas(areas, [1.; 64])
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(NavMesh2dQuery::new(Arc::new(flat)).unwrap());
+        if tiled {
+            world.insert_resource(TiledNavMesh3d::from_mesh(Default::default(), &spatial).unwrap());
+        } else {
+            world.insert_resource(NavMesh3dQuery::new(Arc::new(spatial)).unwrap());
+        }
+        let start = Vec2::new(0.5, 1.5);
+        let goal = Vec2::new(7.5, 1.5);
         for &id in &ids {
-            let world = app.world_mut().unwrap();
-            world.get_mut::<NavAgent2d>(id).unwrap().auto_repath = true;
-            world.get_mut::<NavAgent3d>(id).unwrap().auto_repath = true;
+            world.get_mut::<Transform2d>(id).unwrap().translation = start;
+            world.get_mut::<Transform3d>(id).unwrap().translation = xyz(start);
+            let mut flat = world.get_mut::<NavAgent2d>(id).unwrap();
+            flat.set_destination(goal);
+            flat.auto_repath = true;
+            let mut spatial = world.get_mut::<NavAgent3d>(id).unwrap();
+            spatial.set_destination(xyz(goal));
+            spatial.auto_repath = true;
         }
         for _ in 0..3 {
             step(&mut app);
         }
+        for &id in &ids {
+            assert_eq!(
+                app.world().get::<NavAgent2d>(id).unwrap().remaining(),
+                &[goal]
+            );
+            assert_eq!(
+                app.world().get::<NavAgent3d>(id).unwrap().remaining(),
+                &[xyz(goal)]
+            );
+        }
         let world = app.world_mut().unwrap();
         let mut filter = NavQueryFilter::default();
-        filter.set_area_cost(nara_nav::NavAreaId(0), 2.).unwrap();
+        filter.set_area_cost(NavAreaId(1), 50.).unwrap();
         world
             .resource_mut::<NavMesh2dQuery>()
             .set_filter(filter.clone());
@@ -117,15 +164,19 @@ fn area_cost_edits_keep_valid_routes_moving_until_admission_in_all_planners() {
         } else {
             world.resource_mut::<NavMesh3dQuery>().set_filter(filter);
         }
-        for _ in 0..3 {
+        for expected in [32, 64, 96] {
             step(&mut app);
+            let mut switched = [0, 0];
             for &id in &ids {
                 let flat = app.world().get::<NavAgent2d>(id).unwrap();
                 let spatial = app.world().get::<NavAgent3d>(id).unwrap();
                 assert_eq!(flat.path_status(), NavPathStatus::Following);
                 assert_eq!(spatial.path_status(), NavPathStatus::Following);
-                assert!(flat.velocity().x > 0. && spatial.velocity().x > 0.);
+                assert!(flat.velocity().length() > 0. && spatial.velocity().length() > 0.);
+                switched[0] += usize::from(flat.remaining().iter().any(|p| p.y != start.y));
+                switched[1] += usize::from(spatial.remaining().iter().any(|p| p.z != start.y));
             }
+            assert_eq!(switched, [expected; 2], "tiled={tiled}");
         }
         // A policy edit can close an existing corridor even when the surface stamp is unchanged.
         for &id in &ids {
@@ -136,6 +187,92 @@ fn area_cost_edits_keep_valid_routes_moving_until_admission_in_all_planners() {
         step(&mut app);
         for &id in &ids {
             assert_path(&app, id, false);
+        }
+    }
+}
+
+#[test]
+fn tightening_snap_rejects_old_projected_goals_and_starts_in_all_planners() {
+    for tiled in [false, true] {
+        for start_outside in [false, true] {
+            let (mut app, ids) = fixture(1, tiled);
+            let id = ids[0];
+            let world = app.world_mut().unwrap();
+            let outside = Vec2::new(-0.4, 3.);
+            if start_outside {
+                world.get_mut::<Transform2d>(id).unwrap().translation = outside;
+                world.get_mut::<Transform3d>(id).unwrap().translation = xyz(outside);
+            } else {
+                world
+                    .get_mut::<NavAgent2d>(id)
+                    .unwrap()
+                    .set_destination(outside);
+                world
+                    .get_mut::<NavAgent3d>(id)
+                    .unwrap()
+                    .set_destination(xyz(outside));
+            }
+            step(&mut app);
+            assert_path(&app, id, true);
+            let world = app.world_mut().unwrap();
+            world.get_mut::<NavAgent2d>(id).unwrap().max_snap_distance = 0.05;
+            world.get_mut::<NavAgent3d>(id).unwrap().max_snap_distance = 0.05;
+            step(&mut app);
+            let flat = app.world().get::<NavAgent2d>(id).unwrap().path_status();
+            let spatial = app.world().get::<NavAgent3d>(id).unwrap().path_status();
+            if start_outside {
+                assert_eq!([flat, spatial], [NavPathStatus::WaitingForSurface; 2]);
+            } else {
+                assert_eq!(flat, NavPathStatus::Partial);
+                assert_eq!(
+                    spatial,
+                    if tiled {
+                        NavPathStatus::Unreachable
+                    } else {
+                        NavPathStatus::Partial
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_repath_after_teleport_cannot_keep_a_stale_arrival_or_active_route() {
+    for tiled in [false, true] {
+        for arrived in [true, false] {
+            let (mut app, ids) = fixture(1, tiled);
+            let id = ids[0];
+            step(&mut app);
+            if arrived {
+                let world = app.world_mut().unwrap();
+                world.get_mut::<Transform2d>(id).unwrap().translation = Vec2::splat(6.);
+                world.get_mut::<Transform3d>(id).unwrap().translation = xyz(Vec2::splat(6.));
+                step(&mut app);
+                assert_eq!(
+                    app.world().get::<NavAgent2d>(id).unwrap().path_status(),
+                    NavPathStatus::Arrived
+                );
+                assert_eq!(
+                    app.world().get::<NavAgent3d>(id).unwrap().path_status(),
+                    NavPathStatus::Arrived
+                );
+            }
+            let world = app.world_mut().unwrap();
+            world.get_mut::<Transform2d>(id).unwrap().translation = Vec2::splat(100.);
+            world.get_mut::<Transform3d>(id).unwrap().translation = xyz(Vec2::splat(100.));
+            world.get_mut::<NavAgent2d>(id).unwrap().request_repath();
+            world.get_mut::<NavAgent3d>(id).unwrap().request_repath();
+            step(&mut app);
+            assert_path(&app, id, false);
+            assert_eq!(
+                app.world().get::<NavAgent2d>(id).unwrap().path_status(),
+                NavPathStatus::WaitingForSurface
+            );
+            assert_eq!(
+                app.world().get::<NavAgent3d>(id).unwrap().path_status(),
+                NavPathStatus::WaitingForSurface
+            );
         }
     }
 }

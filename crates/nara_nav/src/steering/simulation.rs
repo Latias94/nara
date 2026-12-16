@@ -465,7 +465,10 @@ fn measured_velocity(
 }
 
 fn zero_velocity(agent: &mut nara_ecs::Mut<'_, NavAgent3d>) {
-    if agent.motion_mode != MotionMode::Manual && agent.motion_remainder.is_some() {
+    if agent.motion_mode != MotionMode::Manual
+        && agent.retreat.is_none()
+        && agent.motion_remainder.is_some()
+    {
         agent.motion_remainder = None;
     }
     if agent.velocity != Vec3::ZERO || agent.desired_velocity != Vec3::ZERO {

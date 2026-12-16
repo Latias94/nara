@@ -214,19 +214,25 @@ impl TiledNavMesh3d {
         max_snap_distance: f32,
         filter: &NavQueryFilter,
     ) -> Option<NavPath3d> {
-        self.find_path_observed(start, goal, max_snap_distance, filter, None)
+        self.find_path_observed(
+            start.as_dvec3(),
+            goal.as_dvec3(),
+            max_snap_distance,
+            filter,
+            None,
+        )
     }
 
     pub(crate) fn find_path_observed(
         &self,
-        start: Vec3,
-        goal: Vec3,
+        start: DVec3,
+        goal: DVec3,
         max_snap_distance: f32,
         filter: &NavQueryFilter,
         mut watch: Option<&mut SearchWatch>,
     ) -> Option<NavPath3d> {
-        let start = start.as_dvec3() - self.source_to_local;
-        let goal = goal.as_dvec3() - self.source_to_local;
+        let start = start - self.source_to_local;
+        let goal = goal - self.source_to_local;
         if let Some(watch) = &mut watch {
             watch.endpoints =
                 [start, goal].map(|point| self.projection_range(point, max_snap_distance));
@@ -531,11 +537,11 @@ impl TiledNavMesh3d {
 
     pub(crate) fn can_project_start(
         &self,
-        point: Vec3,
+        point: DVec3,
         snap: f32,
         filter: &NavQueryFilter,
     ) -> bool {
-        self.path_start(point.as_dvec3() - self.source_to_local, snap, filter)
+        self.path_start(point - self.source_to_local, snap, filter)
             .is_some()
     }
 

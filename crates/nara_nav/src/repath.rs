@@ -6,6 +6,34 @@ use crate::NavAreaMask;
 
 const SEARCHES_PER_TICK: usize = 32;
 
+/// Independent of a particular search result. Retain the entry until it is reached,
+/// including across deferred searches and repeated changes to the route home.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Retreat<P> {
+    pub anchor: P,
+    pub last_position: P,
+}
+
+impl<P: Copy + PartialEq> Retreat<P> {
+    // An external controller can move a stranded agent back onto navigable ground.
+    // Never choose the far bank simply because the stationary pose is within snap range.
+    pub(crate) fn search_start(
+        retreat: &mut Option<Self>,
+        position: P,
+        can_project: impl Fn(P) -> bool,
+    ) -> P {
+        let Some(state) = *retreat else {
+            return position;
+        };
+        if state.last_position != position && !can_project(state.anchor) && can_project(position) {
+            *retreat = None;
+            position
+        } else {
+            state.anchor
+        }
+    }
+}
+
 /// One entry per active destination owner. A changed goal never resets its queue age.
 /// Older deferrals lead, then first searches, then least recently served. With N continuously
 /// eligible agents, even a repeat request is served within ceil(N / 32) ticks.
@@ -70,6 +98,13 @@ pub(crate) struct RepathPolicy {
 }
 
 impl RepathPolicy {
+    // Explicit requests clear the stamp, so their endpoints must also be checked afresh.
+    pub(crate) fn requires_snap_check(self, previous: Option<Self>) -> bool {
+        previous.is_none_or(|old| {
+            self.max_snap_distance < old.max_snap_distance || !self.max_snap_distance.is_finite()
+        })
+    }
+
     #[cfg(feature = "rollback")]
     pub(crate) fn write_digest(
         self,

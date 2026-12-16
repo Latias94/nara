@@ -363,6 +363,9 @@ pub(crate) fn update(
                 cache.entries.insert(motion.entity, Some(pose));
                 staged.push((motion.entity, local));
                 let applied = pose.affine.translation;
+                if let Some(retreat) = &mut agent.retreat {
+                    retreat.last_position = applied;
+                }
                 agent.consume_waypoints(motion.to);
                 agent.motion_remainder = (!motion.clamped && agent.has_path())
                     .then_some((applied, motion.to - applied.as_dvec2()));

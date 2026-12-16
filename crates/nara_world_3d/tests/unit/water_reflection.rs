@@ -103,7 +103,7 @@ fn extraction_retires_ecs_owned_rigs_and_preserves_manually_held_rigs() {
         WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
     let manual =
         WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
-    let owner = world.spawn(automatic).id();
+    let owner = world.spawn(automatic.clone()).id();
     extract_planar_reflections(&mut world);
     assert!(world.get_entity(automatic.camera_entity).is_ok());
     assert!(world.get_entity(manual.camera_entity).is_ok());
@@ -115,7 +115,7 @@ fn extraction_retires_ecs_owned_rigs_and_preserves_manually_held_rigs() {
 
     let early =
         WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
-    let owner = world.spawn(early).id();
+    let owner = world.spawn(early.clone()).id();
     assert!(world.despawn(owner));
     extract_planar_reflections(&mut world);
     assert!(world.get_entity(early.camera_entity).is_err());
@@ -235,7 +235,7 @@ fn disabled_planar_reflection_rig_preserves_producer_camera_and_reappears_on_ena
     let mut water = Water3d::default();
     let binding = rig.bind_water(&mut water);
     world.spawn((water, binding));
-    let owner = world.spawn(rig).id();
+    let owner = world.spawn(rig.clone()).id();
     let camera = world.spawn((Camera3d::default(), RenderLayers::ALL)).id();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let pose = Transform3d::from_translation(Vec3::new(0., 3., 6.))
@@ -303,13 +303,15 @@ fn replacement_retires_both_producers_and_preserves_the_manual_camera() {
         };
         let manual = create(&mut world);
         let initial = create(&mut world);
-        let owner = world.spawn((initial, AlwaysRenderPlanarReflection)).id();
+        let owner = world
+            .spawn((initial.clone(), AlwaysRenderPlanarReflection))
+            .id();
         extract(&mut world);
         let replacement = create(&mut world);
         if in_place {
-            *world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap() = replacement;
+            *world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap() = replacement.clone();
         } else {
-            world.entity_mut(owner).insert(replacement);
+            world.entity_mut(owner).insert(replacement.clone());
         }
         if extract_before_despawn {
             extract(&mut world);
@@ -342,6 +344,78 @@ fn replacement_retires_both_producers_and_preserves_the_manual_camera() {
         assert!(managed.active_consumers.is_empty());
         assert!(world.get::<Camera3d>(manual.camera_entity).is_some());
     }
+}
+
+#[test]
+fn consecutive_in_place_writes_retire_even_the_unobserved_middle_camera() {
+    let mut world = World::new();
+    let create = |world: &mut World| {
+        WaterPlanarReflectionRig3d::create(world, Vec3::ZERO, Vec3::Y, extent()).unwrap()
+    };
+    let manual = create(&mut world);
+    let manual_copy = manual.clone();
+    drop(manual_copy);
+    let [a, b, c] = std::array::from_fn(|_| create(&mut world));
+    let cameras = [a.camera_entity, b.camera_entity, c.camera_entity];
+    let owner = world.spawn(a).id();
+    extract_planar_reflections(&mut world);
+    let mut rig = world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap();
+    *rig = b;
+    *rig = c;
+    world.despawn(owner);
+    extract_planar_reflections(&mut world);
+    for camera in cameras {
+        assert!(world.get_entity(camera).is_err());
+    }
+    assert!(world.get::<Camera3d>(manual.camera_entity).is_some());
+}
+
+#[test]
+fn mismatched_rigs_never_claim_another_camera_or_keep_their_old_producer_alive() {
+    let mut world = World::new();
+    let create = |world: &mut World| {
+        WaterPlanarReflectionRig3d::create(world, Vec3::ZERO, Vec3::Y, extent()).unwrap()
+    };
+    let [a, b, manual] = std::array::from_fn(|_| create(&mut world));
+    let first = world.spawn(a.clone()).id();
+    let second = world.spawn(b.clone()).id();
+    let shared = world.spawn(b.clone()).id();
+    extract_planar_reflections(&mut world);
+    world
+        .get_mut::<WaterPlanarReflectionRig3d>(first)
+        .unwrap()
+        .camera_entity = b.camera_entity;
+    world
+        .get_mut::<WaterPlanarReflectionRig3d>(second)
+        .unwrap()
+        .camera_entity = a.camera_entity;
+    extract_planar_reflections(&mut world);
+    assert!(world.get_entity(a.camera_entity).is_err());
+    assert!(world.get::<Camera3d>(b.camera_entity).is_some());
+    world.despawn(first);
+    world.despawn(second);
+    extract_planar_reflections(&mut world);
+    assert!(world.get::<Camera3d>(b.camera_entity).is_some());
+    world
+        .get_mut::<WaterPlanarReflectionRig3d>(shared)
+        .unwrap()
+        .view_id = manual.view_id;
+    extract_planar_reflections(&mut world);
+    assert!(world.get_entity(b.camera_entity).is_err());
+    assert!(world.get::<Camera3d>(manual.camera_entity).is_some());
+}
+
+#[test]
+fn disabled_producer_is_discovered_after_owner_despawns_before_first_extract() {
+    let mut world = World::new();
+    let rig =
+        WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    let camera = rig.camera_entity;
+    let owner = world.spawn(rig).id();
+    world.entity_mut(camera).insert(nara_ecs::Disabled);
+    world.despawn(owner);
+    extract_planar_reflections(&mut world);
+    assert!(world.get_entity(camera).is_err());
 }
 
 #[test]

@@ -7,7 +7,7 @@ use nara_scene::spatial::Transform2d;
 
 use crate::{
     MotionMode, NavAreaMask, NavMesh2dQuery, NavPath2d, NavPathStatus, NavQueryFilter, nonnegative,
-    repath::{Invalidation, RepathPolicy, RepathRequest},
+    repath::{Invalidation, RepathPolicy, RepathRequest, Retreat},
     velocity_step,
 };
 
@@ -80,7 +80,7 @@ pub struct NavAgent2d {
     plan: Option<Plan>,
     partial: bool,
     invalidated: bool,
-    return_anchor: Option<Vec2>,
+    retreat: Option<Retreat<Vec2>>,
     velocity: Vec2,
     desired_velocity: Vec2,
     motion_remainder: Option<(Vec2, DVec2)>,
@@ -126,7 +126,7 @@ impl Default for NavAgent2d {
             plan: None,
             partial: false,
             invalidated: false,
-            return_anchor: None,
+            retreat: None,
             velocity: Vec2::ZERO,
             desired_velocity: Vec2::ZERO,
             motion_remainder: None,
@@ -160,12 +160,17 @@ impl NavAgent2d {
     pub fn request_repath(&mut self) {
         if self.target.is_some() {
             self.plan = None;
+            if !self.has_path() {
+                self.reset_route();
+            }
         }
     }
 
     /// Clears the destination, path, and published velocity.
     pub fn stop(&mut self) {
         self.target = None;
+        self.retreat = None;
+        self.motion_remainder = None;
         self.plan = None;
         self.reset_route();
         self.velocity = Vec2::ZERO;
@@ -265,6 +270,9 @@ impl NavAgent2d {
                 return (position.as_dvec2() + offset * (budget / distance)).as_vec2();
             }
             budget -= distance;
+            if self.next == 0 {
+                self.retreat = None;
+            }
             self.next += 1;
             position = waypoint;
         }
@@ -318,8 +326,6 @@ impl NavAgent2d {
         self.next = 0;
         self.partial = false;
         self.invalidated = false;
-        self.return_anchor = None;
-        self.motion_remainder = None;
     }
 
     fn link_entry(&self) -> Option<Vec2> {
@@ -332,6 +338,9 @@ impl NavAgent2d {
     }
 
     fn consume_waypoints(&mut self, position: DVec2) {
+        if self.retreat.is_some_and(|r| r.anchor == position.as_vec2()) {
+            self.retreat = None;
+        }
         while let Some(&target) = self.remaining().first() {
             let tolerance =
                 if self.remaining().len() == 1 && self.next != 0 && self.link_entry().is_none() {
@@ -343,6 +352,9 @@ impl NavAgent2d {
                 };
             if target.as_dvec2().distance(position) > tolerance {
                 break;
+            }
+            if self.next == 0 {
+                self.retreat = None;
             }
             self.next += 1;
         }
@@ -370,8 +382,20 @@ impl NavAgent2d {
         let filter_changed =
             plan.is_some_and(|p| !Arc::ptr_eq(&p.filter_revision, nav.filter_revision()));
         let revised = surface_changed || filter_changed;
+        let policy = self.policy();
+        let check_snap = policy.requires_snap_check(plan.map(|p| p.policy));
+        let crossing = self.link_entry().filter(|&entry| entry != position);
         let invalid = self.path.as_ref().is_some_and(|path| {
             surface_changed
+                || (check_snap
+                    && ((!self.partial
+                        && path
+                            .points()
+                            .last()
+                            .is_some_and(|p| p.distance(target) > snap))
+                        || (self.next == 0
+                            && self.retreat.is_none()
+                            && path.points()[0].distance(position) > snap)))
                 || (plan.is_none_or(|p| p.effective_mask.0 & !filter.area_mask.0 != 0)
                     && !nav.remaining_is_open(
                         path,
@@ -380,7 +404,6 @@ impl NavAgent2d {
                         filter,
                     ))
         });
-        let policy = self.policy();
         let replan = budget
             .reason(
                 policy,
@@ -394,14 +417,18 @@ impl NavAgent2d {
             .is_some();
         if replan || revised {
             if invalid {
-                let entry = self.link_entry();
+                if let Some(anchor) = crossing {
+                    self.retreat = Some(Retreat {
+                        anchor,
+                        last_position: position,
+                    });
+                }
                 self.reset_route();
-                self.return_anchor = entry;
                 self.invalidated = !replan;
             }
             let mut waiting_for_surface = false;
             if replan {
-                if self.link_entry().is_some() {
+                if !invalid && crossing.is_some() {
                     return;
                 }
                 if !budget.take() {
@@ -410,16 +437,22 @@ impl NavAgent2d {
                     }
                     return;
                 }
-                let start = self.return_anchor.unwrap_or(position);
+                let start = Retreat::search_start(&mut self.retreat, position, |point| {
+                    nav.can_project_start(point, snap, filter)
+                });
+                let can_keep = self.has_path() && !check_snap;
                 if let Some(result) = nav.find_path_with_options(start, target, snap, filter, true)
-                    && (!result.is_partial || self.partial || self.path.is_none())
                 {
-                    self.reset_route();
-                    self.path = Some(result.path);
-                    self.partial = result.is_partial;
-                } else if self.path.is_none() {
-                    self.invalidated = false;
+                    if !result.is_partial || self.partial || !can_keep {
+                        self.reset_route();
+                        self.path = Some(result.path);
+                        self.partial = result.is_partial;
+                    }
+                } else {
                     waiting_for_surface = !nav.can_project_start(start, snap, filter);
+                    if waiting_for_surface || !can_keep {
+                        self.reset_route();
+                    }
                 }
             }
             self.plan = Some(Plan {
@@ -442,8 +475,18 @@ impl NavAgent2d {
         dt: f64,
         budget: &mut RepathRequest<'_>,
     ) -> Option<Travel> {
+        if self.motion_mode == MotionMode::Velocity
+            && (self.link_entry().is_some() || self.retreat.is_some())
+        {
+            self.consume_waypoints(position.as_dvec2());
+        }
         if let Some(target) = self.target {
             self.refresh_plan(nav, filter, position, target, budget);
+        }
+        if self.has_path()
+            && let Some(retreat) = &mut self.retreat
+        {
+            retreat.last_position = position;
         }
         let position = self.precise_position(position);
         if self.target.is_none() {

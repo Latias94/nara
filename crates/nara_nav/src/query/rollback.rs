@@ -27,8 +27,9 @@ impl NavMesh3dQuery {
         self.binding == other.binding
             && self.source_to_local == other.source_to_local
             && Arc::ptr_eq(&self.revision, &other.revision)
-            && Arc::ptr_eq(&self.removal_revision, &other.removal_revision)
+            && Arc::ptr_eq(&self.removal_revision.token, &other.removal_revision.token)
             && Arc::ptr_eq(&self.carve_revision, &other.carve_revision)
+            && self.surface.as_ref().map(|s| &s.carves) == other.surface.as_ref().map(|s| &s.carves)
     }
 
     pub(crate) fn write_digest(&self, digest: &mut CanonicalDigest) -> DigestResult {

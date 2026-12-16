@@ -60,6 +60,15 @@ impl NavPath3d {
             .map(|&point| point + self.source_to_local)
     }
 
+    pub(crate) fn active_link(&self, next: usize) -> Option<&NavPathLink3d> {
+        let entry = next.checked_sub(1)?;
+        let index = self
+            .links
+            .binary_search_by_key(&entry, |link| link.start_index)
+            .ok()?;
+        self.links.get(index)
+    }
+
     pub(crate) fn route_distance(&self, next: usize, position: DVec3) -> f64 {
         self.source_points.get(next).map_or(0.0, |&point| {
             (position - self.source_to_local).distance(point) + self.suffix_lengths[next]
@@ -135,8 +144,16 @@ pub struct NavMesh3dQuery {
     source_to_local: DVec3,
     filter: NavQueryFilter,
     revision: Arc<()>,
-    removal_revision: Arc<()>,
+    removal_revision: RemovalRevision,
+    // A snapshot can fork at any deletion. Retain identities only until the next addition.
+    removal_ancestors: Vec<Arc<()>>,
     carve_revision: Arc<()>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RemovalRevision {
+    pub(crate) token: Arc<()>,
+    depth: usize,
 }
 
 #[derive(Debug)]
@@ -244,6 +261,8 @@ impl NavMesh3dQuery {
         .resolve(surface.asset.surface_index(), self.source_to_local)?;
         let id = surface.links.add_link(link, self.source_to_local)?;
         self.revision = Arc::new(());
+        self.removal_ancestors.clear();
+        self.removal_revision = RemovalRevision::default();
         Ok(id)
     }
 
@@ -255,7 +274,9 @@ impl NavMesh3dQuery {
             .is_some_and(|surface| surface.links.remove_link(id, self.source_to_local));
         if removed {
             // Deleting an edge cannot improve another route. Check only remaining handles.
-            self.removal_revision = Arc::new(());
+            self.removal_ancestors
+                .push(std::mem::take(&mut self.removal_revision.token));
+            self.removal_revision.depth = self.removal_ancestors.len();
         }
         removed
     }
@@ -349,9 +370,26 @@ impl NavMesh3dQuery {
         filter: &NavQueryFilter,
         allow_partial: bool,
     ) -> Option<NavPath3dResult> {
+        self.find_path_precise(
+            start.as_dvec3(),
+            goal.as_dvec3(),
+            max_snap_distance,
+            filter,
+            allow_partial,
+        )
+    }
+
+    pub(crate) fn find_path_precise(
+        &self,
+        start: DVec3,
+        goal: DVec3,
+        max_snap_distance: f32,
+        filter: &NavQueryFilter,
+        allow_partial: bool,
+    ) -> Option<NavPath3dResult> {
         let surface = self.surface.as_ref()?;
-        let start = start.as_dvec3() - self.source_to_local;
-        let goal = goal.as_dvec3() - self.source_to_local;
+        let start = start - self.source_to_local;
+        let goal = goal - self.source_to_local;
         if !goal.is_finite() {
             return None;
         }
@@ -373,19 +411,25 @@ impl NavMesh3dQuery {
         &self.carve_revision
     }
 
-    pub(crate) fn removal_revision(&self) -> &Arc<()> {
+    pub(crate) fn removal_revision(&self) -> &RemovalRevision {
         &self.removal_revision
+    }
+
+    pub(crate) fn only_removed_since(&self, previous: &RemovalRevision) -> bool {
+        self.removal_ancestors
+            .get(previous.depth)
+            .is_some_and(|token| Arc::ptr_eq(token, &previous.token))
     }
 
     pub(crate) fn can_project_start(
         &self,
-        point: Vec3,
+        point: DVec3,
         snap: f32,
         filter: &NavQueryFilter,
     ) -> bool {
         self.surface.as_ref().is_some_and(|surface| {
             surface
-                .path_start(point.as_dvec3() - self.source_to_local, snap, filter)
+                .path_start(point - self.source_to_local, snap, filter)
                 .is_some()
         })
     }
@@ -424,7 +468,7 @@ impl NavMesh3dQuery {
         &self,
         path: &NavPath3d,
         next: usize,
-        position: Vec3,
+        position: DVec3,
         filter: &NavQueryFilter,
     ) -> bool {
         let Some(surface) = self
@@ -434,13 +478,29 @@ impl NavMesh3dQuery {
         else {
             return false;
         };
-        let current = surface.vertical_projection(position.as_dvec3(), filter);
-        if current.is_some_and(|point| !surface.walkable(point.triangle, filter)) {
-            return false;
-        }
-        let first = current
-            .and_then(|point| path.triangles.iter().position(|&id| id == point.triangle))
-            .unwrap_or(0);
+        // A vertical ray from a crossing can land on an unrelated floor. The directed
+        // takeoff and landing faces are consecutive entries in the original corridor.
+        let first = if let Some(marker) = path.active_link(next) {
+            let Some(link) = surface.links.entries.get(&marker.id) else {
+                return false;
+            };
+            let mut faces = [link.start.triangle, link.end.triangle];
+            if path.source_points[marker.start_index] == link.end.position {
+                faces.reverse();
+            }
+            path.triangles
+                .windows(2)
+                .position(|pair| pair == faces)
+                .unwrap_or(0)
+        } else {
+            let current = surface.vertical_projection(position, filter);
+            if current.is_some_and(|point| !surface.walkable(point.triangle, filter)) {
+                return false;
+            }
+            current
+                .and_then(|point| path.triangles.iter().position(|&id| id == point.triangle))
+                .unwrap_or(0)
+        };
         path.triangles[first..]
             .iter()
             .all(|&id| surface.walkable(id, filter))

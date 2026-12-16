@@ -2,6 +2,41 @@ use nara_core::Vec3;
 
 use super::*;
 
+#[cfg(feature = "rollback")]
+#[test]
+fn rollback_restores_carve_geometry_even_if_the_blocked_triangle_is_unchanged() {
+    use crate::rollback::NavCheckpoint3d;
+    use nara_ecs::World;
+    use nara_input::replay::CanonicalDigest;
+    let mut world = World::new();
+    let asset = NavMesh3dAsset::new(
+        vec![Vec3::ZERO, Vec3::X * 8., Vec3::Z * 8.],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let mut nav = NavMesh3dQuery::new(Arc::new(asset)).unwrap();
+    let carve = |x| {
+        vec![Carve {
+            base: DVec3::new(x, -0.5, 1.),
+            radius: 0.25,
+            height: 1.,
+        }]
+    };
+    assert!(nav.set_carves(carve(1.)));
+    world.insert_resource(nav);
+    let digest = |world: &World| {
+        let mut digest = CanonicalDigest::new("carve");
+        NavCheckpoint3d::write_digest(world, |_| None, &mut digest).unwrap();
+        digest.finish()
+    };
+    let checkpoint = NavCheckpoint3d::capture(&world, |_| true);
+    let initial = digest(&world);
+    assert!(!world.resource_mut::<NavMesh3dQuery>().set_carves(carve(2.)));
+    assert_ne!(digest(&world), initial);
+    checkpoint.restore(&mut world);
+    assert_eq!(digest(&world), initial);
+}
+
 #[test]
 fn projected_ridge_endpoints_stay_on_the_portal_until_waypoint_emission() {
     for base in [Vec3::ZERO, Vec3::new(10_000.0, 0.0, 10_000.0)] {

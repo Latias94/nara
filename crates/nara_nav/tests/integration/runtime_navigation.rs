@@ -923,6 +923,103 @@ fn adding_a_shortcut_upgrades_32_walkers_per_step_without_stalling_the_rest() {
 }
 
 #[test]
+fn losing_the_only_bridge_returns_the_walker_to_a_near_bank_partial_path() {
+    let mut nav = banks();
+    let direct = nav.add_off_mesh_link(bridge(1.), 0.).unwrap();
+    let mut app = app(nav);
+    let id = spawn(
+        &mut app,
+        bridge(1.).start,
+        NavAgent3d::autonomous(ground(23., 1.))
+            .with_speed(4.)
+            .with_acceleration(0.)
+            .with_max_snap_distance(0.1),
+    );
+    for _ in 0..20 {
+        tick(&mut app);
+    }
+    let interrupted = pose(&app, id).translation.x;
+    assert!(interrupted > 12. && interrupted < 15.);
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NavMesh3dQuery>()
+            .remove_off_mesh_link(direct)
+    );
+    tick(&mut app);
+    assert_eq!(agent(&app, id).path_status(), NavPathStatus::Partial);
+    assert!(pose(&app, id).translation.x < interrupted);
+    assert_eq!(agent(&app, id).remaining()[0], bridge(1.).start);
+    for _ in 0..50 {
+        tick(&mut app);
+    }
+    assert!(agent(&app, id).is_finished());
+    assert_eq!(agent(&app, id).path_status(), NavPathStatus::Partial);
+    assert!(pose(&app, id).translation.x <= 10.);
+}
+
+#[test]
+fn crossing_ignores_a_lower_floor_carve_but_rejects_a_blocked_landing() {
+    let high = Vec3::Y * 5.;
+    let mut nav = query(rectangles(&[
+        (Vec3::ZERO, ground(25., 12.)),
+        (high, ground(10., 12.) + high),
+        (ground(15., 0.) + high, ground(25., 12.) + high),
+    ]));
+    let entry = bridge(1.).start + high;
+    let landing = bridge(1.).end + high;
+    nav.add_off_mesh_link(link(entry, landing, 1., NavAreaId(0), 1), 0.)
+        .unwrap();
+    let mut app = app(nav);
+    let id = spawn(
+        &mut app,
+        entry,
+        NavAgent3d::autonomous(ground(23., 1.) + high)
+            .with_speed(4.)
+            .with_acceleration(0.)
+            .with_radius(0.),
+    );
+    for _ in 0..15 {
+        tick(&mut app);
+    }
+    let mid = pose(&app, id).translation;
+    assert!(mid.x > 11. && mid.x < 14.);
+    obstacle(&mut app, mid - high, 0.2, true);
+    tick(&mut app);
+    assert_eq!(agent(&app, id).path_status(), NavPathStatus::Following);
+    assert!(agent(&app, id).velocity().x > 0.);
+    assert_eq!(agent(&app, id).remaining()[0], landing);
+    obstacle(&mut app, landing, 0.2, true);
+    tick(&mut app);
+    assert_eq!(agent(&app, id).path_status(), NavPathStatus::Partial);
+    assert!(agent(&app, id).velocity().x < 0.);
+    assert_eq!(agent(&app, id).remaining()[0], entry);
+}
+
+#[cfg(feature = "rollback")]
+#[test]
+fn restoring_a_query_or_switching_removal_branches_can_reopen_a_shortcut() {
+    for fork in [false, true] {
+        let mut nav = banks();
+        let direct = nav.add_off_mesh_link(bridge(1.), 0.).unwrap();
+        nav.add_off_mesh_link(bridge(9.), 0.).unwrap();
+        let distant = nav.add_off_mesh_link(bridge(11.), 0.).unwrap();
+        let mut restored = nav.clone();
+        assert!(nav.remove_off_mesh_link(direct));
+        if fork {
+            assert!(restored.remove_off_mesh_link(distant));
+        }
+        let mut app = app(nav);
+        let id = walkers(&mut app, 1, ground(23., 1.))[0];
+        tick(&mut app);
+        assert!(agent(&app, id).remaining().contains(&bridge(9.).start));
+        app.world_mut().unwrap().insert_resource(restored);
+        tick(&mut app);
+        assert!(agent(&app, id).remaining().contains(&bridge(1.).start));
+    }
+}
+
+#[test]
 fn interrupted_crossing_returns_to_takeoff_and_finishes_via_the_detour() {
     let (start, goal) = (ground(0.5, 0.5), Vec3::new(6.5, 1.0, 0.5));
     let (takeoff, landing) = (ground(1.75, 0.5), Vec3::new(5.25, 1.0, 0.5));

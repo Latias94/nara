@@ -5,7 +5,7 @@ use nara_core::Vec3;
 use nara_ecs::{Component, SystemSet};
 use nara_scene::spatial::Transform3d;
 
-use crate::repath::RepathPolicy;
+use crate::repath::{RepathPolicy, Retreat};
 use crate::tiled::query::{CorridorCursor, SearchWatch};
 use crate::{MotionMode, NavAreaMask, NavObstacleShape3d, NavPath3d, NavPathStatus};
 
@@ -113,7 +113,7 @@ pub struct NavAgent3d {
     unreachable: bool,
     invalidated: bool,
     // Last safe anchor when a crossing is interrupted outside the mesh's snap range.
-    return_anchor: Option<DVec3>,
+    retreat: Option<Retreat<DVec3>>,
     velocity: Vec3,
     desired_velocity: Vec3,
     motion_remainder: Option<(Vec3, DVec3)>,
@@ -130,7 +130,7 @@ enum PlanStamp {
 #[cfg_attr(feature = "rollback", derive(PartialEq))]
 struct StandalonePlan {
     revision: Arc<()>,
-    removal_revision: Arc<()>,
+    removal_revision: crate::query::RemovalRevision,
     surface_revision: Arc<()>,
     policy: RepathPolicy,
     waiting_for_surface: bool,
@@ -175,7 +175,7 @@ impl Default for NavAgent3d {
             partial: false,
             unreachable: false,
             invalidated: false,
-            return_anchor: None,
+            retreat: None,
             velocity: Vec3::ZERO,
             desired_velocity: Vec3::ZERO,
             motion_remainder: None,
@@ -193,8 +193,9 @@ impl NavAgent3d {
         if let Some(target) = &mut self.target {
             *target += delta.as_dvec3();
         }
-        if let Some(anchor) = &mut self.return_anchor {
-            *anchor += delta.as_dvec3();
+        if let Some(retreat) = &mut self.retreat {
+            retreat.anchor += delta.as_dvec3();
+            retreat.last_position += delta.as_dvec3();
         }
         if let Some(path) = &mut self.path {
             path.translate_origin(delta);
@@ -220,6 +221,8 @@ impl NavAgent3d {
     /// Clears the destination, path, and published velocity.
     pub fn stop(&mut self) {
         self.target = None;
+        self.retreat = None;
+        self.motion_remainder = None;
         self.plan = None;
         self.reset_route();
         self.velocity = Vec3::ZERO;
@@ -244,6 +247,9 @@ impl NavAgent3d {
     pub fn request_repath(&mut self) {
         if self.target.is_some() {
             self.plan = None;
+            if !self.has_path() {
+                self.reset_route();
+            }
         }
     }
 
@@ -338,8 +344,6 @@ impl NavAgent3d {
         self.partial = false;
         self.unreachable = false;
         self.invalidated = false;
-        self.return_anchor = None;
-        self.motion_remainder = None;
     }
 
     fn precise_position(&self, position: Vec3) -> DVec3 {
@@ -408,6 +412,9 @@ impl NavAgent3d {
                 .is_some_and(|tolerance| (target.y - position.y).abs() > f64::from(tolerance))
             {
                 break;
+            }
+            if self.next == 0 {
+                self.retreat = None;
             }
             self.next += 1;
             distance -= remaining;
