@@ -76,8 +76,7 @@ fn capture_first_game_gallery() -> Result<(), Box<dyn Error>> {
     let rgba = runner.readback_primary(&frame)?;
     let mut player_pixels = 0usize;
     let mut wall_pixels = 0usize;
-    for px in rgba.chunks_exact(4) {
-        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
         if a > 200 && g > 170 && b > 140 && b.saturating_sub(r) > 20 {
             player_pixels += 1;
         }

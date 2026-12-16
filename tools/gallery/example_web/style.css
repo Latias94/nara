@@ -16,26 +16,58 @@ html, body {
   outline: none;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 #nara-status {
   position: fixed;
   z-index: 1;
   top: 50%;
   left: 50%;
+  display: grid;
+  gap: 0.55rem;
   box-sizing: border-box;
-  width: max-content;
-  max-width: min(32rem, calc(100% - 2rem));
+  width: min(24rem, calc(100% - 2rem));
   max-height: calc(100% - 2rem);
   transform: translate(-50%, -50%);
   overflow: auto;
   overflow-wrap: anywhere;
-  padding: 0.75rem 1rem;
+  padding: 0.85rem 1.05rem;
   border: 1px solid #576479;
   border-radius: 0.5rem;
   background: #1c2635;
+  text-align: center;
 }
 
 #nara-status[data-state="error"] {
   color: #ffe2e2;
   border-color: #ba676a;
   background: #391e23;
+}
+
+.progress-track {
+  width: 100%;
+  height: 0.35rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #2f3d52;
+}
+
+#nara-progress-bar {
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: #d8fa89;
+  transition: width 120ms linear;
+}
+
+#nara-progress-bar.indeterminate {
+  width: 38%;
+  animation: nara-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes nara-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(280%); }
 }

@@ -126,8 +126,7 @@ fn capture(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
             let rgba = runner.readback_primary(&output)?;
             let mut jumper_pixels = 0usize;
             let mut platform_pixels = 0usize;
-            for px in rgba.chunks_exact(4) {
-                let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+            for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
                 if a > 200 && r > 200 && g > 170 && b < 170 {
                     jumper_pixels += 1;
                 }

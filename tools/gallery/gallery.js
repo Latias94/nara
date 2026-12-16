@@ -10,6 +10,8 @@ const narrow = matchMedia("(width < 60rem)");
 const stage = $("#stage");
 const viewport = $(".stage-viewport");
 const loading = $("#loading");
+const loadingText = $("#loading-text");
+const loadingBar = $("#loading-bar");
 const notice = $("#notice");
 const dialog = $("#preview");
 const cards = all("[data-card]");
@@ -133,6 +135,34 @@ function reveal() {
   $("#status").classList.add("live");
 }
 
+function armTimeout(player, ms, message) {
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    if (player === frame) fallback(message);
+  }, ms);
+}
+
+function updateProgress(data) {
+  const text = data.message || "Starting WebGPU demo…";
+  if (loadingText) loadingText.textContent = text;
+  $("#status").textContent = data.phase === "download" ? "Downloading…" :
+    data.phase === "compile" ? "Compiling…" : "Compiling shaders…";
+  if (loadingBar) {
+    if (data.phase === "download" && data.total > 0 && data.loaded <= data.total) {
+      loadingBar.classList.remove("indeterminate");
+      loadingBar.style.width = Math.min(100, Math.round((data.loaded / data.total) * 100)) + "%";
+    } else {
+      loadingBar.classList.add("indeterminate");
+      loadingBar.style.width = "";
+    }
+  }
+  if (frame) {
+    const budget = data.phase === "shaders" ? 90000 : 30000;
+    armTimeout(frame, budget,
+      "WebGPU demo timed out before its first frame — click Reload or view rendered captures");
+  }
+}
+
 function mount() {
   unload();
   const demo = demos.get(active.dataset.slug);
@@ -153,6 +183,11 @@ function mount() {
   notice.hidden = true;
   $("#status").textContent = "Starting WebGPU…";
   $("#status").classList.remove("live");
+  if (loadingText) loadingText.textContent = "Starting WebGPU demo…";
+  if (loadingBar) {
+    loadingBar.classList.add("indeterminate");
+    loadingBar.style.width = "";
+  }
   loading.hidden = false;
   const player = document.createElement("iframe");
   player.className = "demo-frame";
@@ -166,15 +201,13 @@ function mount() {
   }
   frame = player;
   viewport.append(player);
-  timer = setTimeout(() => {
-    if (player === frame) {
-      fallback("WebGPU demo timed out before its first frame — click Reload or view rendered captures");
-    }
-  }, 25000);
+  armTimeout(player, 45000,
+    "WebGPU demo timed out before its first frame — click Reload or view rendered captures");
 }
 window.addEventListener("message", event => {
   if (!frame || event.source !== frame.contentWindow || event.origin !== location.origin ||
       event.origin === "null" || event.data?.type !== "nara-demo-status") return;
+  if (event.data.state === "progress") updateProgress(event.data);
   if (event.data.state === "ready") reveal();
   if (event.data.state === "error") fallback(event.data.message || "Could not start WebGPU.");
 });

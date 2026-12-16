@@ -2,6 +2,19 @@ const status = document.getElementById("nara-status");
 const saveStatus = document.getElementById("nara-save-status");
 let startupFailed = false;
 
+function notifyParent(state, message, extra = {}) {
+  if (!window.parent || window.parent === window || !window.location || window.location.origin === "null") return;
+  try {
+    window.parent.postMessage({ type: "nara-demo-status", state, message, ...extra }, window.location.origin);
+  } catch { /* Embedder may have navigated away. */ }
+}
+
+function setLoadingStatus(phase, text, loaded = 0, total = 0) {
+  if (startupFailed || status.dataset.state === "error") return;
+  status.textContent = text;
+  notifyParent("progress", text, { phase, loaded, total });
+}
+
 globalThis.__nara_on_error = (error) => {
   startupFailed = true;
   if (status.dataset.state === "error") return;
@@ -10,9 +23,13 @@ globalThis.__nara_on_error = (error) => {
   status.hidden = false;
   if (saveStatus) saveStatus.hidden = true;
   status.textContent = error instanceof Error ? error.message : String(error);
+  notifyParent("error", status.textContent);
 };
 globalThis.__nara_on_ready = () => {
-  if (status.dataset.state !== "error") status.hidden = true;
+  if (status.dataset.state !== "error") {
+    status.hidden = true;
+    notifyParent("ready", "");
+  }
 };
 globalThis.__nara_on_save_status = (message) => {
   if (!saveStatus || startupFailed) return;
@@ -26,6 +43,48 @@ window.addEventListener("error", (event) => {
 window.addEventListener("unhandledrejection", (event) => {
   globalThis.__nara_on_error(event.reason);
 });
+
+function trackWasmProgress(response) {
+  if (typeof Response !== "function" || typeof ReadableStream !== "function" ||
+      !response?.body || typeof response.body.getReader !== "function") {
+    return response;
+  }
+  const encoded = Boolean(response.headers?.get?.("content-encoding"));
+  const rawLength = Number(response.headers?.get?.("content-length") || 0);
+  const total = !encoded && Number.isFinite(rawLength) && rawLength > 0 ? rawLength : 0;
+  const reader = response.body.getReader();
+  let loaded = 0;
+  let lastReport = 0;
+  const fmtMb = (b) => (b / (1024 * 1024)).toFixed(1) + " MB";
+  const stream = new ReadableStream({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        setLoadingStatus("compile", "Compiling WebAssembly…", loaded, total);
+        controller.close();
+        return;
+      }
+      loaded += value.byteLength;
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - lastReport >= 60 || (total > 0 && loaded >= total)) {
+        lastReport = now;
+        const label = total > 0
+          ? `Downloading game… ${fmtMb(loaded)} / ${fmtMb(total)} (${Math.min(100, Math.round((loaded / total) * 100))}%)`
+          : `Downloading game… ${fmtMb(loaded)}`;
+        setLoadingStatus("download", label, loaded, total);
+      }
+      controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+  const headers = new Headers(response.headers);
+  headers.set("content-type", "application/wasm");
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  return new Response(stream, { status: response.status, statusText: response.statusText, headers });
+}
 
 async function fetchFile(url) {
   const response = await fetch(url);
@@ -239,8 +298,11 @@ try {
   if (typeof game.nara_segmented_start !== "function") {
     throw new Error("The game must export nara_segmented_start for Web delivery.");
   }
-  const wasmInstance = await game.default({ module_or_path: wasm });
-  if (!startupFailed) await game.nara_segmented_start();
+  const wasmInstance = await game.default({ module_or_path: trackWasmProgress(wasm) });
+  if (!startupFailed) {
+    setLoadingStatus("shaders", "Initializing WebGPU & shaders…");
+    await game.nara_segmented_start();
+  }
   if (!startupFailed && typeof hook?.afterInit === "function") {
     await hook.afterInit({ ...boot, game, wasm: wasmInstance });
   }

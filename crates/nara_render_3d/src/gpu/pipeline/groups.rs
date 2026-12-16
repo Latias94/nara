@@ -674,7 +674,14 @@ impl Pipelines {
             self.compile_group(&mut group, shader, missing, frame)?;
             Ok(Arc::new(group))
         };
-        let state = ValidationState::start(&device, create);
+        // Built-in stock pipelines are engine-authored and do not need async WebGPU
+        // error-scope validation; publishing immediately prevents frame-1 draws from
+        // missing the cache and compiling the same stock PSOs a second time on WebGPU.
+        let state = if shader.is_some() {
+            ValidationState::start(&device, create)
+        } else {
+            ValidationState::Ready(create())
+        };
         #[cfg(test)]
         let state = match state {
             ValidationState::Ready(Ok(group)) if shader.is_some() => {

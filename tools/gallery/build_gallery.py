@@ -218,7 +218,10 @@ def _page(items: list[dict], commit: str) -> str:
       <p id="notice" role="status" hidden></p>
       <div class="stage-viewport">
         <div id="poster"></div>
-        <div id="loading" role="status" hidden>Starting WebGPU demo…</div>
+        <div id="loading" role="status" hidden>
+          <span id="loading-text">Starting WebGPU demo…</span>
+          <div class="progress-track"><div id="loading-bar" class="indeterminate"></div></div>
+        </div>
       </div>
       <div id="controls" hidden><strong>Controls</strong> <kbd></kbd></div>
       <p id="description"></p>
