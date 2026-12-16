@@ -92,13 +92,42 @@ fn cherry(world: &mut World) -> DemoResult<()> {
         vertex
     });
     let hook = tree.lods().wind_sway_material()?;
-    world.spawn((
-        ChildOf(hero.root),
-        Mesh3d::from(Arc::new(shoots.build()?)),
-        tree.lods().bark_material(),
-        hook,
-        tree.lods().wind_sway_instance(1.3, 0.23, 0.092),
-    ));
+    let branches = world
+        .spawn((
+            ChildOf(hero.root),
+            Mesh3d::from(Arc::new(shoots.build()?)),
+            tree.lods().bark_material(),
+            hook,
+            tree.lods().wind_sway_instance(1.3, 0.23, 0.092),
+        ))
+        .id();
+    if world.resource::<ShowcaseQuality>().skip_tree_shadows {
+        for draw in [hero.bark, hero.canopy, branches] {
+            world.entity_mut(draw).insert(NotShadowCaster);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn tree_shadow_switch_covers_all_three_cherry_draws() -> DemoResult<()> {
+    for skip in [false, true] {
+        let mut world = World::new();
+        world.init_resource::<AssetServer>();
+        world.insert_resource(ShowcaseQuality {
+            skip_tree_shadows: skip,
+            ..Default::default()
+        });
+        cherry(&mut world)?;
+        let mut draws = world.query::<(&Mesh3d, Option<&NotShadowCaster>)>();
+        assert_eq!(draws.iter(&world).count(), 3);
+        assert!(
+            draws
+                .iter(&world)
+                .all(|(_, marker)| marker.is_some() == skip)
+        );
+    }
     Ok(())
 }
 

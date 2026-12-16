@@ -405,13 +405,21 @@ pub(super) fn build(
     params: &TreeParams,
     skeleton: &BranchSkeleton,
     detail: Detail,
-) -> Result<(MeshAsset, MeshAsset), TreeGenerationError> {
+) -> Result<(MeshAsset, MeshBuilder3d), TreeGenerationError> {
     let mut tree = TreeBuilder {
         detail,
         bark: MeshBuilder::default(),
         height: params.height,
     };
-    let mut remaining = if params.species.is_needle() { 28 } else { 11 };
+    // Growth emits primary limbs bottom to top, interleaved with their descendants.
+    // Sample evenly between the first and last limb, including both endpoints.
+    let budget = if params.species.is_needle() { 28 } else { 11 };
+    let count = params.branch_count.min(budget);
+    let intervals = (count - 1).max(1);
+    let mut selected = (0..count)
+        .map(|i| (i * (params.branch_count - 1) + intervals / 2) / intervals)
+        .peekable();
+    let mut primary = 0;
     for &branch in &skeleton.branches {
         if let Some(parent) = branch.parent {
             match detail.branches {
@@ -425,10 +433,14 @@ pub(super) fn build(
                     }
                 }
                 BranchDetail::Primary => {
-                    if parent != 0 || remaining == 0 {
+                    if parent != 0 {
                         continue;
                     }
-                    remaining -= 1;
+                    let index = primary;
+                    primary += 1;
+                    if selected.next_if_eq(&index).is_none() {
+                        continue;
+                    }
                 }
                 BranchDetail::Trunk => continue,
             }
@@ -486,7 +498,7 @@ pub(super) fn build(
         .with_aux(Some(aux))?;
         canopy.add_mesh(&mesh, nara_core::Affine3A::IDENTITY, cluster.part_flags)?;
     }
-    Ok((bark, canopy.build()?))
+    Ok((bark, canopy))
 }
 
 fn coverage_payload(aux: &MeshAuxVertex) -> Vec2 {

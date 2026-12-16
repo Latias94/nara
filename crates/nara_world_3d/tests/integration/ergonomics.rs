@@ -69,7 +69,15 @@ fn quality_scales_sampling_budgets_without_changing_the_weather() {
         assert_eq!(clouds.light_steps, [3, 5, 6, 9][index]);
         assert_eq!(clouds.resolution_scale, [0.25, 0.375, 0.5, 0.75][index]);
         let rays = rays.with_quality_tier(tier);
-        assert_eq!(rays.ray_steps, [16, 24, 32, 48][index]);
+        assert_eq!(rays.enabled, tier.godrays_enabled());
+        assert_eq!(rays.ray_steps, tier.godrays_ray_steps());
+        assert_eq!(rays.resolution_scale, tier.godrays_resolution_scale());
+        assert_eq!(rays, rays.with_quality_tier(tier).sanitized());
+        assert_eq!(
+            rays,
+            rays.with_quality_tier(RenderQualityTier::Low)
+                .with_quality_tier(tier)
+        );
         assert_eq!(rays.intensity, 0.3);
         let water = water.with_quality_tier(tier);
         assert_eq!(water.subdivisions, [32, 48, 64, 96][index]);

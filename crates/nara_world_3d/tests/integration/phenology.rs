@@ -463,3 +463,60 @@ fn tree_showcase_lod_triangle_and_silhouette_budgets() {
         }
     }
 }
+
+#[test]
+fn yamazakura_shadow_proxy_preserves_each_material_and_vertex_flag() {
+    let tree =
+        ProceduralTree3d::generate(&TreeParams::from_species(TreeSpecies3d::Yamazakura, 1717))
+            .unwrap();
+    let proxy = tree.shadow_proxy.unwrap();
+    let aux = proxy.aux().unwrap();
+    assert_eq!(proxy.submeshes().len(), 3);
+    let mut triangles = proxy.draw_triangles();
+    for (range, part) in proxy
+        .draw_index_ranges()
+        .zip([PART_BARK, PART_LEAF, PART_BLOSSOM])
+    {
+        assert!(!range.is_empty());
+        for triangle in triangles.by_ref().take(range.len() / 3) {
+            assert!(
+                triangle
+                    .into_iter()
+                    .all(|index| aux[index as usize].part_flags == part)
+            );
+        }
+    }
+    assert_eq!(triangles.next(), None);
+}
+
+#[test]
+fn tree_lod2_keeps_primary_limbs_across_the_full_height_of_a_tall_oak() {
+    let tree = ProceduralTree3d::generate(&TreeParams {
+        height: 32.,
+        branch_count: 32,
+        branch_levels: 1,
+        ..TreeParams::from_species(TreeSpecies3d::Oak, 42)
+    })
+    .unwrap();
+    let retained: HashSet<_> = tree.bark()[2]
+        .aux()
+        .unwrap()
+        .iter()
+        .map(|v| v.cluster_id)
+        .collect();
+    let heights: Vec<_> = tree
+        .skeleton
+        .branches
+        .iter()
+        .filter(|b| b.parent == Some(0) && retained.contains(&b.cluster_id))
+        .map(|b| b.base.y)
+        .collect();
+    assert_eq!(heights.len(), 11);
+    assert!(heights[0] < 11. && heights[10] > 27., "{heights:?}");
+    assert!(
+        heights
+            .windows(2)
+            .all(|pair| (1.5..2.5).contains(&(pair[1] - pair[0]))),
+        "{heights:?}"
+    );
+}

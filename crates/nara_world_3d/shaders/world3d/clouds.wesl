@@ -426,6 +426,8 @@ fn hero_density(hero: HeroCloud, point: vec3f, footprint: f32) -> f32 {
     return hero.center_density.w * 0.018 * shape * base * (1.0 - smoothstep(0.91, 1.0, envelope));
 }
 
+const OPTICAL_DEPTH_LIMIT: f32 = 14.0;
+
 fn hero_optical_depth(origin: vec3f, direction: vec3f, limit: f32, steps: u32, footprint: f32) -> f32 {
     // Light rays can reach off-screen casters. Reject the entire tower field only
     // when the ray starts outside one of its slabs and travels away from it.
@@ -442,7 +444,7 @@ fn hero_optical_depth(origin: vec3f, direction: vec3f, limit: f32, steps: u32, f
         for (var step = 0u; step < steps; step += 1u) {
             let point = origin + direction * (range.x + (f32(step) + 0.5) * stride);
             depth += hero_density(hero, point, max(stride, footprint)) * stride;
-            if depth > 6.9 { return depth; }
+            if depth >= OPTICAL_DEPTH_LIMIT { return OPTICAL_DEPTH_LIMIT; }
         }
     }
     return depth;
@@ -457,9 +459,7 @@ fn optical_depth(point: vec3f, direction: vec3f, segment: vec4f, count: u32, foo
     for (var i = 0u; i < count; i += 1u) {
         let distance = shell_distance(segment, (f32(i) + 0.5) * stride);
         depth += cloud_density(point + direction * distance, max(stride, footprint)).x * stride;
-        if depth > 10.0 {
-            break;
-        }
+        if depth >= OPTICAL_DEPTH_LIMIT { return OPTICAL_DEPTH_LIMIT; }
     }
     return depth;
 }
@@ -470,9 +470,11 @@ fn light_transmission(point: vec3f, direction: vec3f, footprint: f32) -> f32 {
     }
     let segment = cloud_range(point, direction, 1e20);
     var depth = optical_depth(point, direction, segment, clouds.steps.y, footprint);
-    // Below 0.5% direct transmission only the residual powder term remains.
-    if depth < 5.3 {
-        depth += hero_optical_depth(point, direction, 1e20, clouds.steps.y, footprint);
+    // The powder tail decays more slowly than direct light. Fade the tower
+    // contribution to zero before skipping it, at <0.34% residual transmission.
+    if depth < OPTICAL_DEPTH_LIMIT {
+        let weight = 1.0 - smoothstep(10.0, OPTICAL_DEPTH_LIMIT, depth);
+        depth += weight * hero_optical_depth(point, direction, 1e20, clouds.steps.y, footprint);
     }
     let beer = exp(-depth);
     let powder = 1.0 - exp(-2.0 * depth);
@@ -554,6 +556,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     }
     let has_hero = span_mask != 3u;
     var hit = -1.0;
+    var deck_weight = 0.0;
     var result = vec4f(0.0);
     if step_length > 0.0 || has_hero {
         let jitter = volume_jitter(clouds.view, texel);
@@ -641,6 +644,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
                 color += (fog_t * clouds.view.fog.near_center.w) * light * weight;
                 visible_opacity += fog_t * weight;
                 weighted_distance += distance * weight;
+                deck_weight += weight * (deck_sample.x / density);
                 transmittance *= step_transmittance;
                 if transmittance < 0.005 {
                     break;
@@ -650,12 +654,15 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
         let opacity = 1.0 - transmittance;
         if opacity > 1e-5 {
             hit = weighted_distance / opacity;
+            deck_weight = clamp(deck_weight / opacity, 0.0, 1.0);
             let fade_start = select(shell_distance(segment, 0.0), start, has_hero);
             let fade = 1.0 - smoothstep(0.78, 1.0, fade_start / clouds.view.reprojection.x);
             result = vec4f(min(color, vec3f(65504.0)), min(visible_opacity, opacity)) * fade;
         }
     }
-    let encoded = volume_geometry(clouds.view, ray, hit, limit, depth);
+    var encoded = volume_geometry(clouds.view, ray, hit, limit, depth);
+    // The deck moves with mean wind. Authored tower envelopes stay in world space.
+    encoded.w = deck_weight;
     if sparse {
         textureStore(cloud_output, id.xy + vec2u(0u, compact.y), encoded);
     } else if all(id.xy < textureDimensions(geometry_output)) {
@@ -667,6 +674,39 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
 fn cloud_phase_xy() -> vec2u {
     let phase = clouds.view.temporal.x & 3u;
     return vec2u(phase & 1u, phase >> 1u);
+}
+
+struct CloudHistoryTap {
+    hit: f32,
+    deck_weight: f32,
+    pixel: vec2u,
+}
+
+// A skipped lane without a fresh hit has no depth anchor. Use the last hit at
+// this pixel to predict the previous texel, then validate the actual sample.
+fn skipped_cloud_history(pixel: vec2u, ray: VolumeRay, surface: f32, axial_limit: f32) -> CloudHistoryTap {
+    let empty = CloudHistoryTap(-1.0, 0.0, vec2u(0u));
+    let view = clouds.view;
+    let last = f32((view.temporal.x - 1u) & 1023u);
+    let seed = textureLoad(history_geometry, pixel, 0);
+    if seed.z != last || seed.x < 0.0 { return empty; }
+    let axial = max(dot(ray.direction, view.depth_axis.xyz), 1e-5);
+    let wind = clouds.hero_noise_phase.zw * seed.w;
+    let point = ray.origin + ray.direction * ((exp2(seed.x) - 1.0) / axial);
+    let clip = view.relative_to_prev_clip * vec4f(point - vec3f(wind.x, 0.0, wind.y), 1.0);
+    if clip.w <= 1e-5 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) >= vec2f(clip.w)) {
+        return empty;
+    }
+    let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+    let tap = min(vec2u(uv * vec2f(view.image_size.xy)), view.image_size.xy - 1u);
+    let previous = textureLoad(history_geometry, tap, 0);
+    let depths = exp2(previous.xy) - 1.0;
+    let expected = (clip.w - clip.z) * view.reprojection.z;
+    if previous.z != last || previous.x < 0.0 || depths.x > axial_limit * 1.01
+        || !similar_volume_surface(depths.y, surface) || !similar_volume_surface(depths.x, expected) {
+        return empty;
+    }
+    return CloudHistoryTap(previous.x, previous.w, tap);
 }
 
 @compute @workgroup_size(8, 8)
@@ -691,7 +731,9 @@ fn resolve_history(@builtin(global_invocation_id) id: vec3u) {
     var weight = 0.0;
     var hit = 0.0;
     var hit_weight = 0.0;
+    var deck_weight = 0.0;
     var fresh = false;
+    var result = vec4f(0.0);
     // Fresh taps only. Reject foreground/background crossings before deriving a
     // reprojection anchor, so newly revealed surfaces cannot inherit a stale cloud.
     for (var y = -1; y <= 1; y++) {
@@ -705,23 +747,44 @@ fn resolve_history(@builtin(global_invocation_id) id: vec3u) {
             low = min(low, sample_color);
             high = max(high, sample_color);
             let coord = min(2u * vec2u(tap) + phase, size - 1u);
+            if all(coord == id.xy) {
+                fresh = true;
+                if sample_color.a > 1e-5 {
+                    result = sample_color;
+                    encoded.x = geom.x;
+                    encoded.w = geom.w;
+                }
+                continue;
+            }
             let delta = abs(vec2i(coord) - vec2i(id.xy));
             let k = max(vec2i(0), vec2i(2) - delta);
             let w = f32(k.x * k.y);
-            fresh = fresh || all(coord == id.xy);
             color += sample_color * w;
             weight += w;
             let opacity = w * sample_color.a;
             hit += depths.x * opacity;
+            deck_weight += geom.w * opacity;
             hit_weight += opacity;
         }
     }
-    var result = color / max(weight, 1.0);
-    if hit_weight > 1e-5 {
-        encoded.x = log2(1.0 + max(0.0, hit / hit_weight));
-        let blend = select(mix(view.reprojection.y, 1.0, 0.75), view.reprojection.y, fresh);
-        result = blend_history(view, ray, encoded, result, low, high, clouds.hero_noise_phase.zw,
-            blend, history_color, history_geometry);
+    if !fresh && hit_weight <= 1e-5 {
+        let previous = skipped_cloud_history(id.xy, ray, surface, axial_limit);
+        if previous.hit >= 0.0 {
+            encoded.x = previous.hit;
+            encoded.w = previous.deck_weight;
+            result = textureLoad(history_color, previous.pixel, 0);
+        }
+    } else {
+        if !fresh {
+            result = color / max(weight, 1.0);
+            encoded.x = log2(1.0 + max(0.0, hit / hit_weight));
+            encoded.w = deck_weight / hit_weight;
+        }
+        if encoded.x >= 0.0 {
+            let blend = select(mix(view.reprojection.y, 1.0, 0.75), view.reprojection.y, fresh);
+            result = blend_history(view, ray, encoded, result, low, high, clouds.hero_noise_phase.zw * encoded.w,
+                blend, history_color, history_geometry);
+        }
     }
     textureStore(geometry_output, id.xy, encoded);
     textureStore(cloud_output, id.xy, result);

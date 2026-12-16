@@ -259,7 +259,7 @@ pub fn sync_atmosphere_and_gi(
             u8::from(ctrl.ink_enabled) as f32,
         );
         let previous_style = rig.style;
-        rig.style = if snap {
+        rig.style = if snap || dt == 0.0 {
             target
         } else {
             rig.style.lerp(target, 1.0 - (-dt * 18.0).exp())
@@ -488,15 +488,14 @@ fn cloud_deck(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricCl
 }
 
 fn godrays(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricGodrays3d {
+    let preset = VolumetricGodrays3d::default().with_quality_tier(quality.tier);
     VolumetricGodrays3d {
-        enabled: quality.tier.godrays_enabled() && !quality.skip_fog && !quality.skip_godrays,
-        resolution_scale: quality.tier.godrays_resolution_scale(),
-        ray_steps: quality.tier.godrays_ray_steps(),
+        enabled: preset.enabled && !quality.skip_fog && !quality.skip_godrays,
         intensity: 0.22,
         density: climate.fog_density * 3.6,
         dust_strength: 0.24,
         tint: climate.fog_color,
-        ..Default::default()
+        ..preset
     }
 }
 

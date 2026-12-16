@@ -296,13 +296,46 @@ fn fixed_climate_keeps_static_components_clean_and_wind_live() -> DemoResult<()>
     tick_showcase_world(&mut world);
     assert_eq!(wind(&world), paused);
     clean!(Transform3d, GiDirtyRegion3d);
+    {
+        let mut ctrl = world.resource_mut::<SeasonController>();
+        ctrl.set_target_season(3.0);
+        ctrl.painterly_enabled = false;
+        ctrl.ink_enabled = false;
+    }
+    tick_showcase_world(&mut world);
+    let history = world.resource::<EnvironmentHistory3d>();
+    assert_eq!(history.current(), history.previous());
+    assert_eq!(history.current().climate_weights, [0., 0., 0., 1.]);
+    assert_eq!(
+        history.current().surface_targets.snow,
+        world.resource::<SeasonController>().snow_state
+    );
+    assert_eq!(wind(&world), paused);
+    assert!(!world.get::<PainterlySettings3d>(camera).unwrap().enabled);
+    assert!(!world.get::<InkCreaseSettings3d>(camera).unwrap().enabled);
+    clean!(CameraLightingCut3d);
+    assert_eq!(changes::<GiDirtyRegion3d>(&mut world), 3);
+    world.clear_trackers();
     world
         .resource_mut::<SeasonController>()
         .snap_to(2.0, TimeOfDay::GoldenHour);
-    sync_world_now(&mut world);
+    tick_showcase_world(&mut world);
     assert_eq!(changes::<HeroCloudVolume3d>(&mut world), 8);
     assert_eq!(changes::<DirectionalLight>(&mut world), 1);
-    assert_eq!(changes::<GiDirtyRegion3d>(&mut world), 3);
+    clean!(GiDirtyRegion3d);
+    let first_cut = *world.get::<CameraLightingCut3d>(camera).unwrap();
+    world.clear_trackers();
+    world
+        .resource_mut::<SeasonController>()
+        .snap_to(2.1, TimeOfDay::GoldenHour);
+    tick_showcase_world(&mut world);
+    clean!(CameraLightingCut3d);
+    world.resource_mut::<SeasonController>().time_of_day = TimeOfDay::Moonlight;
+    tick_showcase_world(&mut world);
+    assert_ne!(world.get::<CameraLightingCut3d>(camera), Some(&first_cut));
+    world.clear_trackers();
+    tick_showcase_world(&mut world);
+    clean!(CameraLightingCut3d);
     Ok(())
 }
 

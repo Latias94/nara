@@ -51,15 +51,17 @@ Usage:
                  [--time noon|golden|blue_hour|moonlight]
                  [--shot panorama|creek_walk|closeup|witness|orbit]
                  [--quality low|medium|high|ultra] [--lite]
-                 [--skip grass,forest,tree-shadows,clouds,shadows,gi,fog,reflection]
-                 [--skip cloud-deck,hero-clouds,godrays,froxel-fog,particles]
-                 [--raw-pbr]
-  ghibli_seasons --verify [--output-dir DIR]
+                 [--skip LIST] [--raw-pbr]
+  ghibli_seasons --verify [--output-dir DIR | --out-dir DIR]
   ghibli_seasons --full-matrix [--output-dir DIR]
   ghibli_seasons --bench [--frames N] [--resolution WxH]
                  [--season SEASON] [--time TIME] [--shot SHOT]
                  [--quality TIER] [--lite] [--skip LIST] [--raw-pbr]
   ghibli_seasons --help
+
+Pass --skip once with a comma-separated list of targets
+  grass,forest,tree-shadows,clouds,shadows,gi,fog,reflection,
+  cloud-deck,hero-clouds,godrays,froxel-fog,particles
 
 Controls:
   1–5 shots, Q/E nudge season, T time, P painterly, I ink, C auto-cycle, Space pause
@@ -217,6 +219,7 @@ pub fn sync_world_now(world: &mut World) {
 #[derive(Resource, PartialEq)]
 struct ShowcaseRevisions {
     season: f32,
+    target_season: f32,
     time: TimeOfDay,
     surface: [f32; 4],
     shot: CameraShotKind,
@@ -229,16 +232,9 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
         .cloned()
         .unwrap_or_default();
     let climate = ctrl.climate();
-    let frame = climate.to_environment_frame();
-    if let Some(mut history) = world.get_resource_mut::<EnvironmentHistory3d>() {
-        if !snap {
-            history.advance_with(frame, f64::from(dt_seconds));
-        } else {
-            history.snap_preserving_wind_phase(frame);
-        }
-    }
     let next = ShowcaseRevisions {
         season: ctrl.season_t,
+        target_season: ctrl.target_season_t,
         time: ctrl.time_of_day,
         surface: [
             ctrl.snow_state,
@@ -249,10 +245,25 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
         shot: ctrl.active_shot,
     };
     let previous = world.get_resource::<ShowcaseRevisions>();
-    let weather = previous.is_none_or(|old| old.season != next.season || old.time != next.time);
+    let time_changed = previous.is_some_and(|old| old.time != next.time);
+    let weather = time_changed || previous.is_none_or(|old| old.season != next.season);
     let climate_changed = weather || previous.is_none_or(|old| old.surface != next.surface);
     let shot_changed = previous.is_none_or(|old| old.shot != next.shot);
-    if climate_changed || shot_changed {
+    let revision_changed = previous != Some(&next);
+    if let Some(mut history) = world.get_resource_mut::<EnvironmentHistory3d>() {
+        if snap || (dt_seconds == 0.0 && climate_changed) {
+            history.snap_preserving_wind_phase(climate.to_environment_frame());
+        } else if dt_seconds > 0.0 {
+            history.advance_with(climate.to_environment_frame(), f64::from(dt_seconds));
+        }
+    }
+    if time_changed {
+        let camera = world.resource::<cameras::ShowcaseCameraRig>().camera_entity;
+        world
+            .entity_mut(camera)
+            .insert(CameraLightingCut3d::default());
+    }
+    if revision_changed {
         world.insert_resource(next);
     }
     if climate_changed {
@@ -290,8 +301,20 @@ fn tick_showcase_world(world: &mut World) {
             .get_resource::<VirtualTime>()
             .map_or(1.0 / 60.0, |time| time.delta_seconds().clamp(0.0, 0.1))
     };
-    if !paused && let Some(mut ctrl) = world.get_resource_mut::<SeasonController>() {
-        ctrl.advance(dt);
+    let previous = world
+        .get_resource::<ShowcaseRevisions>()
+        .map(|old| (old.season, old.target_season));
+    if let Some(mut ctrl) = world.get_resource_mut::<SeasonController>() {
+        if !paused {
+            ctrl.advance(dt);
+        } else if previous.is_some_and(|(season, target)| {
+            season == ctrl.season_t && target != ctrl.target_season_t
+        }) && ctrl.season_t != ctrl.target_season_t
+        {
+            let target = ctrl.target_season_t;
+            let time = ctrl.time_of_day;
+            ctrl.snap_to(target, time);
+        }
     }
     sync_world_step(world, dt, false);
 }
@@ -330,6 +353,7 @@ fn main() -> DemoResult<()> {
     let mut shot = CameraShotKind::HeroPanorama;
     let mut raw_pbr = false;
     let mut quality = ShowcaseQuality::default();
+    let mut out_dir = None;
     let options = Options {
         benchmark_warmup: Some(runner::WARMUP_FRAMES),
         scene_flags: &[
@@ -341,10 +365,11 @@ fn main() -> DemoResult<()> {
             "--lite",
             "--skip",
         ],
-        standalone_flag: None,
+        standalone_flag: Some("--out-dir"),
     };
     let Some(mode) = showcase_cli::parse(HELP, options, |flag, args| {
         match flag {
+            "--out-dir" => out_dir = Some(PathBuf::from(args.value(flag)?)),
             "--season" => season = args.text(flag)?.parse()?,
             "--time" => time = args.text(flag)?.parse()?,
             "--shot" => {
@@ -374,7 +399,13 @@ fn main() -> DemoResult<()> {
     };
 
     match mode {
-        Mode::Verify { output_dir } => runner::run_verify(output_dir.as_deref()),
+        Mode::Verify { output_dir } => {
+            if output_dir.is_some() && out_dir.is_some() {
+                return Err("specify only one of --output-dir and --out-dir".into());
+            }
+            runner::run_verify(output_dir.or(out_dir).as_deref())
+        }
+        _ if out_dir.is_some() => Err("--out-dir requires --verify".into()),
         Mode::Bench { extent, frames } => runner::run_bench(
             extent,
             u64::from(frames),
