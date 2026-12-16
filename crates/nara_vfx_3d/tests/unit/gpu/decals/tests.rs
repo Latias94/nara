@@ -621,3 +621,78 @@ fn decal_storage_checks_both_binding_and_aligned_buffer_limits() {
         assert_eq!(bytes.len(), 4);
     }
 }
+
+#[test]
+fn draw_groups_release_earlier_runs_when_a_later_upload_fails() {
+    let mut storage = Vec::new();
+    let reference = std::sync::Arc::new(());
+    for error in [WgpuRenderError::TargetsBusy, CAPACITY] {
+        let result = (|| -> Result<(), WgpuRenderError> {
+            let scratch = DrawGroups(&mut storage);
+            scratch.0.push(reference.clone());
+            Err(error)?
+        })();
+        assert!(result.is_err());
+        assert_eq!(std::sync::Arc::strong_count(&reference), 1);
+        assert!(storage.is_empty());
+        assert!(storage.capacity() > 0);
+    }
+}
+
+#[test]
+fn two_full_views_keep_all_alternating_decal_runs_until_idle() {
+    let mut world = World::new();
+    let image = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        image,
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255; 4],
+        )
+        .unwrap(),
+    );
+    for order in 0..2048 {
+        let mut entity = world.spawn(Decal3d {
+            order,
+            ..Default::default()
+        });
+        if order % 2 == 0 {
+            entity.insert(DecalMaterial3d::from_image(image));
+        }
+    }
+    let mut scene = DecalScene::default();
+    scene.capture(
+        &world,
+        std::iter::once((RenderLayers::ALL, frustum_at(0.0))),
+    );
+    let mut gpu = GpuDecals::default();
+    let mut cache = DecalGroups::new();
+    let mut keys = Vec::new();
+    for x in [0.0, 0.1] {
+        let view = orthographic_view_at(x);
+        gpu.prepare(
+            &scene,
+            (&view, &RenderLayers::DEFAULT.into(), Default::default()),
+            ViewFog::default(),
+            false,
+            &wgpu::Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(gpu.runs.len(), 2048);
+        for run in &gpu.runs {
+            let key = ((view.id, run.clusters.clone()), [None; 3]);
+            cache.get(&key, 1, || keys.len());
+            keys.push(key);
+        }
+    }
+    assert_eq!(cache.entries.len(), 4096);
+    for (index, key) in keys.iter().enumerate() {
+        assert_eq!(cache.get(key, 1, || panic!("active run evicted")), index);
+    }
+    cache.begin_frame(2);
+    cache.begin_frame(3);
+    assert_eq!(cache.entries.len(), 2048);
+}

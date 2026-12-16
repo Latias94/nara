@@ -14,6 +14,7 @@ use nara_render_data::RenderLayers;
 
 use crate::camera::parallax::{ParallaxPlacement, ParallaxScene};
 
+use super::capacity::Usage;
 use super::tile_chunks::{ExtractedTilemap, TileChunk};
 
 use crate::sprite_render::{
@@ -27,6 +28,7 @@ pub(super) struct SpriteViews<'w, 's> {
     views: Res<'w, ExtractedViews>,
     layers: Option<Res<'w, CameraLayers2d>>,
     authored_layers: Query<'w, 's, &'static RenderLayers>,
+    scratch_usage: Local<'s, [Usage; 2]>,
     visible: Local<'s, Vec<SpriteView>>,
     parallax: ParallaxScene<'w, 's>,
     placements: Local<'s, HashMap<(RenderViewId, Entity), Option<ParallaxPlacement>>>,
@@ -67,6 +69,7 @@ pub(super) fn queue_sprites(
         layers,
         authored_layers,
         visible,
+        scratch_usage,
         parallax,
         placements,
         #[cfg(feature = "wgpu")]
@@ -113,6 +116,8 @@ pub(super) fn queue_sprites(
     {
         queued.views = Some(Arc::from(views.as_slice()));
     }
+    scratch_usage[0].trim_vec(visible);
+    scratch_usage[1].trim_map(placements);
 }
 
 fn queue_for_views(
@@ -380,22 +385,41 @@ impl super::types::CanvasQueueOrder {
     }
 }
 
+#[derive(Default)]
+pub(super) struct BatchUsage {
+    queue: Usage,
+    batches: Usage,
+    instances: Usage,
+    #[cfg(feature = "wgpu")]
+    canvas: Usage,
+}
+
 pub fn sort_and_batch_sprites(
+    mut usage: Local<BatchUsage>,
     mut queued: ResMut<QueuedSpriteItems>,
     mut batches: ResMut<SpriteBatches>,
     mut stats: ResMut<SpriteRenderStats>,
 ) {
-    finish_batches(&mut queued, &mut batches);
+    finish_batches(&mut queued, &mut batches, &mut usage);
     stats.batches = saturating_u32(batches.len());
 }
 
-fn finish_batches(queued: &mut QueuedSpriteItems, batches: &mut SpriteBatches) {
+pub(super) fn finish_batches(
+    queued: &mut QueuedSpriteItems,
+    batches: &mut SpriteBatches,
+    usage: &mut BatchUsage,
+) {
+    queued.trim(&mut usage.queue);
+    #[cfg(feature = "wgpu")]
+    usage.canvas.trim_map(&mut queued.canvas_order.first);
     queued.sort();
     let items = queued.as_slice();
     if Arc::get_mut(&mut batches.batches).is_none() {
         batches.batches = Arc::new(Vec::with_capacity(batches.len()));
     }
-    fill_batches(items, Arc::get_mut(&mut batches.batches).unwrap());
+    let output = Arc::get_mut(&mut batches.batches).unwrap();
+    fill_batches_with_usage(items, output, &mut usage.instances);
+    usage.batches.trim_vec(output);
     #[cfg(feature = "wgpu")]
     {
         batches.views = queued.views.clone();
@@ -515,7 +539,7 @@ impl SpriteBatches {
             },
         );
         let mut batches = Self::default();
-        finish_batches(&mut queued, &mut batches);
+        finish_batches(&mut queued, &mut batches, &mut BatchUsage::default());
         batches
     }
 }
@@ -671,7 +695,16 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
     batches
 }
 
+#[cfg(test)]
 pub(super) fn fill_batches(items: &[QueuedSpriteItem], batches: &mut Vec<SpriteBatch>) {
+    fill_batches_with_usage(items, batches, &mut Usage::default());
+}
+
+fn fill_batches_with_usage(
+    items: &[QueuedSpriteItem],
+    batches: &mut Vec<SpriteBatch>,
+    usage: &mut Usage,
+) {
     // Drop the ranges before trying to reclaim the stream. An outstanding packet or a
     // separately retained batch keeps its data immutable until its last reader is gone.
     if items.is_empty() {
@@ -701,6 +734,7 @@ pub(super) fn fill_batches(items: &[QueuedSpriteItem], batches: &mut Vec<SpriteB
         end += 1;
     }
     data.extend(items[end..].iter().map(|item| item.instance));
+    usage.trim_vec(data);
     let mut index = 0;
     loop {
         let item = &items[index];

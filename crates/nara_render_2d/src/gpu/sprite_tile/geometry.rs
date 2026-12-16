@@ -10,10 +10,10 @@ use nara_ecs::Entity;
 
 use super::super::frame_cache::FrameCache;
 use super::{DrawPosition, ViewLighting, canvas::CanvasViews};
-use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{
     NormalMapState, SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance,
 };
+use crate::sprite_render::{SpriteTileChunk, capacity::Usage};
 use crate::tilemap::TileChunkCoord;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 use nara_render_core::image::{ImageColorSpace, ImageFormat};
@@ -147,6 +147,13 @@ pub(super) fn trail_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 
 #[derive(Default)]
 pub(super) struct FrameGeometry {
+    dynamic_usage: Usage,
+    normal_usage: Usage,
+    trail_usage: Usage,
+    view_usage: Usage,
+    material_usage: Usage,
+    pub(super) shifted_usage: Usage,
+    chunk_usage: Usage,
     pub(super) views: Vec<ViewGeometry>,
     pub(super) material_offsets: HashMap<usize, u64>,
     pub(super) shifted_views: HashMap<[u32; 2], u64>,
@@ -158,6 +165,7 @@ pub(super) struct FrameGeometry {
 
 #[derive(Default)]
 pub(super) struct ViewGeometry {
+    batch_usage: Usage,
     pub(super) batches: Vec<BatchGeometry>,
     pub(super) uniform_offset: Option<u64>,
 }
@@ -172,6 +180,40 @@ pub(super) struct BatchGeometry {
 }
 
 impl FrameGeometry {
+    pub(super) fn finish_target(&mut self) {
+        self.dynamic_usage.observe(self.dynamic.len());
+        self.normal_usage.observe(self.normals.len());
+        self.trail_usage.observe(self.trails.len());
+        self.material_usage.observe(self.material_offsets.len());
+        self.chunk_usage.observe(self.chunks.len());
+        self.chunks.clear();
+        for view in &mut self.views {
+            view.batch_usage.observe(view.batches.len());
+            view.batches.clear();
+        }
+    }
+
+    pub(super) fn finish_frame(&mut self) {
+        self.dynamic.clear();
+        self.normals.clear();
+        self.trails.clear();
+        self.material_offsets.clear();
+        self.shifted_views.clear();
+        self.dynamic_usage.trim_vec(&mut self.dynamic);
+        self.normal_usage.trim_vec(&mut self.normals);
+        self.trail_usage.trim_vec(&mut self.trails);
+        self.material_usage.trim_map(&mut self.material_offsets);
+        self.shifted_usage.trim_map(&mut self.shifted_views);
+        self.chunk_usage.trim_map(&mut self.chunks);
+        for view in &mut self.views {
+            view.batch_usage.trim_vec(&mut view.batches);
+        }
+        if let Some(target) = self.view_usage.finish(self.views.capacity(), 16) {
+            self.views.truncate(target);
+            self.views.shrink_to(target);
+        }
+    }
+
     pub(super) fn collect<'a>(
         mut staging: Self,
         views: &[ExtractedView],
@@ -182,10 +224,13 @@ impl FrameGeometry {
         staging.dynamic.clear();
         staging.normals.clear();
         staging.trails.clear();
-        staging
-            .views
-            .resize_with(views.len(), ViewGeometry::default);
-        for view in &mut staging.views {
+        staging.view_usage.observe(views.len());
+        if staging.views.len() < views.len() {
+            staging
+                .views
+                .resize_with(views.len(), ViewGeometry::default);
+        }
+        for view in &mut staging.views[..views.len()] {
             view.batches.clear();
             view.uniform_offset = None;
         }
@@ -273,6 +318,7 @@ impl FrameGeometry {
 pub(super) struct TileBuffers {
     resident: FrameCache<TileBufferKey, TileBuffer, RETAIN_CHUNKS, MAX_CACHED_CHUNKS>,
     staging: Vec<QuadInstance>,
+    staging_usage: Usage,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -308,6 +354,11 @@ impl TileBuffers {
                 )
                 .unwrap_or(true)
         });
+    }
+
+    pub(super) fn finish_frame(&mut self) {
+        self.staging.clear();
+        self.staging_usage.trim_vec(&mut self.staging);
     }
 
     pub(super) fn prune(&mut self, frame: u64) {
@@ -346,6 +397,7 @@ impl TileBuffers {
         self.staging.clear();
         self.staging
             .extend(chunk.geometry.iter().map(QuadInstance::from));
+        self.staging_usage.observe(self.staging.len());
         let bytes = bytemuck::cast_slice(&self.staging);
         let size = bytes.len() as u64;
         let max_buffer_size = ctx.device.limits().max_buffer_size;

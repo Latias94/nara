@@ -1027,3 +1027,38 @@ fn throughput_sprite_batches_10k() {
     samples.sort_unstable();
     eprintln!("10k fill_batches median {:?}", samples[50]);
 }
+
+#[test]
+fn sprite_batches_shrink_a_spike_then_reuse_the_10k_stream() {
+    let mut queued = QueuedSpriteItems::default();
+    let mut batches = SpriteBatches::default();
+    let mut usage = queue::BatchUsage::default();
+    for i in 0..65_536 {
+        queued.push(QueuedSpriteItem {
+            sort_key: i as i32,
+            ..queued_item(i)
+        });
+    }
+    queue::finish_batches(&mut queued, &mut batches, &mut usage);
+    assert_eq!(batches.len(), 65_536);
+    queued.clear();
+    for i in 0..10_000 {
+        queued.push(queued_item(i));
+    }
+    for _ in 0..63 {
+        queue::finish_batches(&mut queued, &mut batches, &mut usage);
+    }
+    assert_eq!(batches.batches[0].instances.data.capacity(), 65536);
+    assert!(batches.batches.capacity() >= 65536);
+    queue::finish_batches(&mut queued, &mut batches, &mut usage);
+    assert_eq!(batches.batches[0].instances.data.capacity(), 16384);
+    assert_eq!(batches.batches.capacity(), 16384);
+    let ptr = batches.batches[0].instances.as_ptr();
+    let queue_ptr = queued.as_slice().as_ptr();
+    for _ in 0..65 {
+        queue::finish_batches(&mut queued, &mut batches, &mut usage);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches.batches[0].instances.as_ptr(), ptr);
+        assert_eq!(queued.as_slice().as_ptr(), queue_ptr);
+    }
+}

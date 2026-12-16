@@ -9,7 +9,7 @@ use nara_render_core::{
 };
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     rc::Rc,
     sync::{Arc, Mutex},
     task::Waker,
@@ -17,7 +17,7 @@ use std::{
 
 use super::{
     NativeScene, ViewLighting,
-    pipeline::{CustomPipelines, DrawPipelineKey, validate_capture},
+    pipeline::{CustomPipelineKey, CustomPipelines, DrawPipelineKey, validate_capture},
     textures::SpriteTextureCache,
 };
 
@@ -25,6 +25,7 @@ pub(super) use nara_render_core::shader::PipelineValidation as ValidationState;
 /// The PSOs and sampled bindings that were ready together for one draw. Uniform bytes are
 /// uploaded into the current frame ring each time, including when reusing a previous material.
 pub(super) struct BoundMaterial {
+    raster: DrawPipelineKey,
     pub(super) pipelines: CustomPipelines,
     pub(super) capture: Arc<PreparedMaterial2d>,
     pub(super) texture: wgpu::BindGroup,
@@ -45,7 +46,7 @@ pub struct MaterialDrawDiagnostic2d {
 }
 
 /// The stage that rejected the candidate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MaterialDrawStage2d {
     Pipeline,
     BaseTexture,
@@ -53,24 +54,83 @@ pub enum MaterialDrawStage2d {
 
 /// Diagnostics emitted by the 2D renderer before falling back or skipping a draw.
 #[derive(Clone, Default, nara_ecs::Resource)]
-pub struct MaterialDrawDiagnostics2d(Arc<Mutex<Vec<MaterialDrawDiagnostic2d>>>);
+pub struct MaterialDrawDiagnostics2d(Arc<Mutex<DiagnosticQueue>>);
+
+const MAX_DIAGNOSTICS: usize = 256;
+type Rejection = (GpuEpoch, CustomPipelineKey, MaterialDrawStage2d);
+
+#[derive(Default)]
+struct DiagnosticQueue {
+    entries: VecDeque<(Option<Rejection>, MaterialDrawDiagnostic2d)>,
+    // Digest keys do not retain material generations, even after take().
+    rejected: HashMap<Rejection, u64>,
+    dropped: u64,
+    swept: Option<u64>,
+}
 
 impl MaterialDrawDiagnostics2d {
-    /// Drains currently available diagnostics without affecting deduplication.
-    pub fn take(&self) -> Vec<MaterialDrawDiagnostic2d> {
-        std::mem::take(
-            &mut *self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    fn push(&self, entry: MaterialDrawDiagnostic2d) {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DiagnosticQueue> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(entry);
+    }
+
+    /// Drains currently available diagnostics without affecting deduplication.
+    pub fn take(&self) -> Vec<MaterialDrawDiagnostic2d> {
+        self.lock()
+            .entries
+            .drain(..)
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+
+    /// Cumulative diagnostics discarded by the bounded queue or rejection table.
+    pub fn dropped(&self) -> u64 {
+        self.lock().dropped
+    }
+
+    pub(super) fn admitted(&self, key: Rejection) {
+        let mut queue = self.lock();
+        if queue.rejected.remove(&key).is_some() {
+            queue.entries.retain(|(id, _)| *id != Some(key));
+        }
+    }
+
+    pub(super) fn push(&self, key: CustomPipelineKey, frame: u64, entry: MaterialDrawDiagnostic2d) {
+        let mut queue = self.lock();
+        let rejection = if matches!(entry.error, WgpuRenderError::Capacity(_)) {
+            let id = (entry.epoch, key, entry.stage);
+            if let Some(used) = queue.rejected.get_mut(&id) {
+                *used = frame;
+                return;
+            }
+            if queue.rejected.len() >= MAX_DIAGNOSTICS {
+                if queue.swept != Some(frame) {
+                    queue.swept = Some(frame);
+                    let before = queue.entries.len();
+                    let DiagnosticQueue {
+                        entries, rejected, ..
+                    } = &mut *queue;
+                    rejected.retain(|_, used| frame.saturating_sub(*used) <= 1);
+                    entries.retain(|(id, _)| id.is_none_or(|key| rejected.contains_key(&key)));
+                    let dropped = before - entries.len();
+                    queue.dropped = queue.dropped.saturating_add(dropped as u64);
+                }
+                if queue.rejected.len() >= MAX_DIAGNOSTICS {
+                    queue.dropped = queue.dropped.saturating_add(1);
+                    return;
+                }
+            }
+            queue.rejected.insert(id, frame);
+            Some(id)
+        } else {
+            None
+        };
+        if queue.entries.len() == MAX_DIAGNOSTICS {
+            queue.entries.pop_front();
+            queue.dropped = queue.dropped.saturating_add(1);
+        }
+        queue.entries.push_back((rejection, entry));
     }
 }
 
@@ -99,14 +159,20 @@ struct DrawSlot {
     target: RenderTarget,
     view: RenderViewId,
     kind: SpriteBatchKind,
-    raster: DrawPipelineKey,
     owner: Owner,
 }
 
+// Raster state belongs to the value. A successful reload replaces the owner's
+// previous raster in O(1), and only compatible state can serve as fallback.
 #[derive(Default)]
 pub(super) struct LastGoodMaterials(HashMap<DrawSlot, (Rc<BoundMaterial>, u64)>);
 
 impl LastGoodMaterials {
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub(super) fn retain(
         &mut self,
         world: &World,
@@ -187,7 +253,6 @@ impl DrawOwners {
         index: usize,
         instance: usize,
         view: &ExtractedView,
-        raster: DrawPipelineKey,
     ) -> Option<DrawSlot> {
         let (source, target) = self.frame?;
         Some(DrawSlot {
@@ -195,7 +260,6 @@ impl DrawOwners {
             target,
             view: view.id,
             kind: batch.kind,
-            raster,
             owner: self.owner(batch, index, instance)?,
         })
     }
@@ -211,9 +275,11 @@ impl DrawOwners {
     ) -> bool {
         let count = self.entities.get(&index).map_or(1, Vec::len);
         (0..count).any(|instance| {
-            self.slot(batch, index, instance, view, raster)
+            self.slot(batch, index, instance, view)
                 .and_then(|slot| materials.0.get(&slot))
-                .is_some_and(|(active, _)| family(&active.capture.binding) == family(binding))
+                .is_some_and(|(active, _)| {
+                    active.raster == raster && family(&active.capture.binding) == family(binding)
+                })
         })
     }
 }
@@ -266,7 +332,7 @@ impl NativeScene {
                 .as_ref();
             let (ready, skip_stock) = self.prepare_candidate(ctx, batch, capture, raster, waker)?;
             let view = &packet.views()[view_index];
-            let slot = |instance| owners.slot(batch, index, instance, view, raster);
+            let slot = |instance| owners.slot(batch, index, instance, view);
             let frame_local = batch.frame_images().next().is_some();
             if let Some(ready) = ready {
                 if !frame_local && owners.entities.contains_key(&index) {
@@ -295,7 +361,9 @@ impl NativeScene {
                     return None;
                 }
                 let (active, used) = self.materials.0.get_mut(&slot(instance)?)?;
-                (family(&active.capture.binding) == family(&capture.binding)).then(|| {
+                (active.raster == raster
+                    && family(&active.capture.binding) == family(&capture.binding))
+                .then(|| {
                     *used = self.frame;
                     Rc::clone(active)
                 })
@@ -343,6 +411,7 @@ impl NativeScene {
     ) -> Result<(Option<Rc<BoundMaterial>>, bool), WgpuRenderError> {
         let generation = capture.binding.generation();
         let epoch = ctx.epoch;
+        let key = CustomPipelineKey::new(raster, generation);
         let diagnostic = |stage, error| MaterialDrawDiagnostic2d {
             epoch,
             generation: generation.clone(),
@@ -356,10 +425,19 @@ impl NativeScene {
             .pipelines
             .custom(raster, generation, self.frame, epoch, waker)
         {
-            Ok(pipelines) => pipelines.cloned(),
+            Ok(pipelines) => {
+                if pipelines.is_some() {
+                    self.diagnostics
+                        .admitted((epoch, key, MaterialDrawStage2d::Pipeline));
+                }
+                pipelines.cloned()
+            }
             Err(error) => {
-                self.diagnostics
-                    .push(diagnostic(MaterialDrawStage2d::Pipeline, error.clone()));
+                self.diagnostics.push(
+                    key,
+                    self.frame,
+                    diagnostic(MaterialDrawStage2d::Pipeline, error.clone()),
+                );
                 None
             }
         };
@@ -369,7 +447,11 @@ impl NativeScene {
             batch.material.sampler,
             self.frame,
         ) {
-            Ok(texture) => texture,
+            Ok(texture) => {
+                self.diagnostics
+                    .admitted((epoch, key, MaterialDrawStage2d::BaseTexture));
+                texture
+            }
             Err(WgpuRenderError::TargetsBusy) => {
                 if let Some(waker) = waker {
                     waker.wake_by_ref();
@@ -381,8 +463,11 @@ impl NativeScene {
                 | WgpuRenderError::Validation(_)
                 | WgpuRenderError::InvalidTarget(_)),
             ) => {
-                self.diagnostics
-                    .push(diagnostic(MaterialDrawStage2d::BaseTexture, error));
+                self.diagnostics.push(
+                    key,
+                    self.frame,
+                    diagnostic(MaterialDrawStage2d::BaseTexture, error),
+                );
                 return Ok((None, true));
             }
             Err(error) => return Err(error),
@@ -400,6 +485,7 @@ impl NativeScene {
                 })
                 .collect::<Result<_, _>>()?;
             Ok(BoundMaterial {
+                raster,
                 pipelines,
                 capture: Arc::clone(capture),
                 texture,

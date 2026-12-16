@@ -4,6 +4,7 @@
 //! ascending sort key and descending world Y. Equal keys use hierarchy order within each
 //! root and entity index across roots.
 
+pub(crate) mod capacity;
 #[cfg(feature = "wgpu")]
 pub(crate) mod clip;
 mod extract;

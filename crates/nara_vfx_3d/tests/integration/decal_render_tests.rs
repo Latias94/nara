@@ -617,3 +617,77 @@ fn decal_512_composites_over_all_earlier_projectors() {
         513
     );
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn two_views_reuse_4096_alternating_decal_bindings() {
+    let mut world = World::new();
+    let cameras = [(); 2].map(|_| {
+        world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id()
+    });
+    world.spawn((rect(Vec2::splat(-1.0), Vec2::ONE, 0.0), unlit(Color::WHITE)));
+    let image = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        image,
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![0, 255, 0, 255],
+        )
+        .unwrap(),
+    );
+    for order in 0..2048 {
+        let mut entity = world.spawn(Decal3d {
+            order,
+            color: Color::WHITE,
+            ..Default::default()
+        });
+        if order % 2 == 1 {
+            entity.insert(DecalMaterial3d::from_image(image));
+        }
+    }
+    prepare_world(&mut world);
+    let mut probe = Probe::new(
+        cameras[0],
+        Mat4::from_translation(Vec3::Z * 2.0),
+        Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        },
+    );
+    probe.views = ExtractedViews::default();
+    for (i, camera_entity) in cameras.into_iter().enumerate() {
+        probe.views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity,
+            order: i as i32,
+            viewport: ViewportRect::new(i as u32 * 44, 0, 44, 44).unwrap(),
+            load: if i == 0 {
+                ViewLoadOp::Clear(Color::BLACK)
+            } else {
+                ViewLoadOp::Load
+            },
+            ..probe.view
+        });
+    }
+    for frame in 1..=6 {
+        let (output, report) = probe.render(&world, frame);
+        let pixels = read_image(&probe.gpu, &output);
+        for x in [22, 66] {
+            assert_eq!(pixels[22 * 88 + x], [0, 255, 0, 255]);
+        }
+        assert_eq!(
+            report.world_instances(RenderFrameTarget::Image(probe.image)),
+            4098
+        );
+        if frame == 1 {
+            assert!(report.work.total_bind_group_calls() >= 4096);
+        } else if frame >= 5 {
+            assert_eq!(report.work.total_bind_group_calls(), 0);
+        }
+    }
+}

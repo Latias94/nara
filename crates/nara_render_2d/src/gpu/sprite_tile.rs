@@ -72,6 +72,7 @@ pub struct SpriteTilePass {
     particle_error: Option<WgpuRenderError>,
     canvas: CanvasViews,
     uniform_bytes: Vec<u8>,
+    uniform_usage: crate::sprite_render::capacity::Usage,
     custom_batches: Vec<Vec<usize>>,
     draw_owners: DrawOwners,
     view_lighting: Vec<ViewLighting>,

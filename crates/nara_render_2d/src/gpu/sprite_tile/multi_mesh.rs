@@ -9,6 +9,7 @@ use nara_render_core::{
 };
 use nara_render_data::{MultiMesh2dInstance, MultiMesh2dInstances};
 
+use crate::sprite_render::capacity::Usage;
 use crate::{
     material::SamplerDescriptor, sprite::sanitize_normal_scale,
     sprite_render::subtrees::ExtractedMultiMesh2d,
@@ -149,6 +150,12 @@ fn resize_stream<T: Zeroable + Clone>(
 }
 
 impl Streams {
+    fn shrink_to(&mut self, target: usize) {
+        self.transforms.shrink_to(target);
+        self.tints.shrink_to(target);
+        self.attributes.shrink_to(target);
+    }
+
     fn resize(&mut self, len: usize) -> Result<(), WgpuRenderError> {
         resize_stream(&mut self.transforms, len)?;
         resize_stream(&mut self.tints, len)?;
@@ -201,29 +208,145 @@ fn update_slot<T: Pod>(slot: &mut T, value: T, dirty: &mut bool) {
 const UNUSED_REVISION_FRAMES: u64 = 16;
 const INSTANCE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
-// Keep small gaps in the staging copy to trade a few vertices for fewer queue writes.
 const MAX_GAP: usize = 16;
-fn upload_spans(instances: &MultiMesh2dInstances, previous: u64) -> Vec<Range<usize>> {
-    const MAX_WRITES: usize = 16;
-    let mut spans = instances.dirty_spans_since(previous);
-    spans.dedup_by(|next, prior| {
-        if next.start - prior.end > MAX_GAP {
-            return false;
+const MAX_WRITES: usize = 16;
+
+#[derive(Default)]
+struct UploadPlan {
+    spans: [Vec<Range<usize>>; 3],
+    gaps: Vec<usize>,
+}
+
+impl UploadPlan {
+    fn push(&mut self, range: Range<usize>, dirty: [bool; 3]) {
+        for (spans, changed) in self.spans.iter_mut().zip(dirty) {
+            if !changed {
+                continue;
+            }
+            if let Some(last) = spans.last_mut()
+                && range.start - last.end <= MAX_GAP
+            {
+                last.end = range.end;
+            } else {
+                spans.push(range.clone());
+            }
         }
-        prior.end = next.end;
-        true
-    });
-    if spans.len() > 1
-        && (spans.len() > MAX_WRITES
-            || spans.iter().map(Range::len).sum::<usize>() > instances.as_slice().len() / 2)
-    {
-        spans[0].end = spans.last().unwrap().end;
-        spans.truncate(1);
     }
-    spans
+
+    fn coalesce(&mut self, count: usize) {
+        // Keep dense planes contiguous. Rank the remaining gaps across all
+        // planes together. A write can bridge a gap only within its own plane.
+        self.gaps.clear();
+        let strides = [TRANSFORM as usize, TINT as usize, ATTRIBUTES as usize];
+        let mut writes = 0;
+        for (spans, stride) in self.spans.iter_mut().zip(strides) {
+            if spans.len() > 1 && spans.iter().map(Range::len).sum::<usize>() > count / 2 {
+                spans[0].end = spans.last().unwrap().end;
+                spans.truncate(1);
+            }
+            writes += spans.len();
+            self.gaps.extend(
+                spans
+                    .windows(2)
+                    .map(|pair| (pair[1].start - pair[0].end) * stride),
+            );
+        }
+        if writes <= MAX_WRITES {
+            return;
+        }
+        // Rank by extra bytes. For a single fragmented plane, keep coalescing
+        // equally cheap gaps. For mixed updates, stop at the shared budget.
+        let merges = writes - MAX_WRITES;
+        let threshold = *self.gaps.select_nth_unstable(merges - 1).1;
+        let mut ties = if writes - self.gaps.len() == 1 {
+            usize::MAX
+        } else {
+            merges - self.gaps.iter().filter(|&&gap| gap < threshold).count()
+        };
+        for (spans, stride) in self.spans.iter_mut().zip(strides) {
+            spans.dedup_by(|next, prior| {
+                let cost = (next.start - prior.end) * stride;
+                if cost > threshold || (cost == threshold && ties == 0) {
+                    return false;
+                }
+                if cost == threshold {
+                    ties -= 1;
+                }
+                prior.end = next.end;
+                true
+            });
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        streams: &mut Streams,
+        instances: &MultiMesh2dInstances,
+        previous: Option<u64>,
+    ) -> usize {
+        for spans in &mut self.spans {
+            spans.clear();
+        }
+        let source = instances.as_slice();
+        let mut slots = 0;
+        let mut update = |span: Range<usize>| {
+            let dirty = streams.update(span.start, &source[span.clone()], previous.is_none());
+            if dirty.contains(&true) {
+                slots += span.len();
+                self.push(span, dirty);
+            }
+        };
+        if let Some(previous) = previous {
+            let range = instances.dirty_range_since(previous);
+            if range.len() == 1 {
+                update(range);
+            } else {
+                for span in instances.dirty_spans_since(previous) {
+                    update(span);
+                }
+            }
+        } else {
+            update(0..source.len());
+        }
+        self.coalesce(source.len());
+        slots
+    }
+
+    fn upload(
+        &self,
+        ctx: &mut RenderPassContext<'_>,
+        buffer: &wgpu::Buffer,
+        streams: &Streams,
+        slots: usize,
+    ) {
+        let capacity = buffer.size() / STRIDE;
+        let mut uploaded = 0;
+        let planes = [
+            (
+                TRANSFORM,
+                bytemuck::cast_slice::<_, u8>(&streams.transforms),
+            ),
+            (TINT, bytemuck::cast_slice(&streams.tints)),
+            (ATTRIBUTES, bytemuck::cast_slice(&streams.attributes)),
+        ];
+        let mut base = 0;
+        for (ranges, (stride, bytes)) in self.spans.iter().zip(planes) {
+            for range in ranges {
+                let start = range.start * stride as usize;
+                let data = &bytes[start..range.end * stride as usize];
+                ctx.write_buffer(buffer, base + start as u64, data);
+                uploaded += data.len();
+            }
+            base += capacity * stride;
+        }
+        if uploaded > 0 {
+            ctx.record_draw_data_upload(uploaded, slots);
+        }
+    }
 }
 
 struct ResidentInstances {
+    usage: Usage,
     streams: Streams,
     buffer: wgpu::Buffer,
     revision: Weak<u64>,
@@ -232,9 +355,39 @@ struct ResidentInstances {
 
 #[derive(Default)]
 pub(super) struct MultiMeshBuffers {
+    uploads: UploadPlan,
     revisions: HashMap<u64, ResidentInstances>,
     owners: HashMap<(RenderFrameSourceGeneration, Entity), (u64, u64)>,
     eviction_order: Vec<(u64, u64)>,
+}
+
+impl ResidentInstances {
+    fn shrink(&mut self, ctx: &mut RenderPassContext<'_>, target: usize) {
+        self.buffer = allocate(ctx, target as u64);
+        self.streams.shrink_to(target);
+    }
+
+    fn shrink_target(&mut self, frame: u64, count: usize) -> Option<usize> {
+        if self.last_used == frame {
+            return None;
+        }
+        if self.last_used.saturating_add(1) != frame {
+            self.usage = Usage::default();
+        }
+        self.last_used = frame;
+        self.usage.observe(count);
+        self.usage
+            .finish((self.buffer.size() / STRIDE) as usize, 1024)
+    }
+}
+
+fn allocate(ctx: &mut RenderPassContext<'_>, capacity: u64) -> wgpu::Buffer {
+    ctx.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nara_multi_mesh_2d_instances"),
+        size: capacity * STRIDE,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
 impl MultiMeshBuffers {
@@ -286,8 +439,14 @@ impl MultiMeshBuffers {
     ) -> Result<wgpu::Buffer, WgpuRenderError> {
         let owner = (ctx.frame.source_generation(), entity);
         let revision = instances.revision();
+        let len = instances.as_slice().len();
         if let Some(resident) = self.revisions.get_mut(&revision) {
-            resident.last_used = frame;
+            if let Some(target) = resident.shrink_target(frame, len) {
+                resident.shrink(ctx, target);
+                let slots = self.uploads.prepare(&mut resident.streams, instances, None);
+                self.uploads
+                    .upload(ctx, &resident.buffer, &resident.streams, slots);
+            }
             self.owners.insert(owner, (revision, frame));
             return Ok(resident.buffer.clone());
         }
@@ -316,78 +475,38 @@ impl MultiMeshBuffers {
                     .remove(&previous)
                     .map(|resident| (previous, resident))
             });
-        let (buffer, mut streams, previous) = if let Some((previous, resident)) = previous
-            && resident.buffer.size() >= count * stride
-        {
-            (resident.buffer, resident.streams, Some(previous))
-        } else {
-            (
-                ctx.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("nara_multi_mesh_2d_instances"),
-                    size: count.next_power_of_two().min(limit) * stride,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                Streams::default(),
+        let (mut resident, mut previous) = match previous {
+            Some((id, resident)) if resident.buffer.size() >= count * stride => {
+                (resident, Some(id))
+            }
+            _ => (
+                ResidentInstances {
+                    buffer: allocate(ctx, count.next_power_of_two().min(limit)),
+                    streams: Streams::default(),
+                    revision: Weak::new(),
+                    last_used: frame,
+                    usage: Usage::default(),
+                },
                 None,
-            )
+            ),
         };
-        let capacity = buffer.size() / stride;
-        let source = instances.as_slice();
-        let full = streams.transforms.len() != source.len();
-        streams.resize(source.len())?;
-        let mut upload = |range: Range<usize>| {
-            let dirty = streams.update(range.start, &source[range.clone()], full);
-            let first = range.start as u64;
-            let mut uploaded = 0;
-            for (changed, offset, bytes) in [
-                (
-                    dirty[0],
-                    first * TRANSFORM,
-                    bytemuck::cast_slice(&streams.transforms[range.clone()]),
-                ),
-                (
-                    dirty[1],
-                    capacity * TRANSFORM + first * TINT,
-                    bytemuck::cast_slice(&streams.tints[range.clone()]),
-                ),
-                (
-                    dirty[2],
-                    capacity * (TRANSFORM + TINT) + first * ATTRIBUTES,
-                    bytemuck::cast_slice(&streams.attributes[range.clone()]),
-                ),
-            ] {
-                if changed {
-                    ctx.write_buffer(&buffer, offset, bytes);
-                    uploaded += bytes.len();
-                }
-            }
-            if uploaded != 0 {
-                ctx.record_draw_data_upload(uploaded, range.len());
-            }
-        };
-        if let Some(previous) = previous.filter(|_| !full) {
-            let range = instances.dirty_range_since(previous);
-            if range.len() <= MAX_GAP + 2 {
-                upload(range);
-            } else {
-                for span in upload_spans(instances, previous) {
-                    upload(span);
-                }
-            }
-        } else {
-            upload(0..source.len());
+        if resident.streams.transforms.len() != len {
+            previous = None;
         }
+        resident.streams.resize(len)?;
+        if let Some(target) = resident.shrink_target(frame, len) {
+            resident.shrink(ctx, target);
+            previous = None;
+        }
+        let slots = self
+            .uploads
+            .prepare(&mut resident.streams, instances, previous);
+        self.uploads
+            .upload(ctx, &resident.buffer, &resident.streams, slots);
+        let buffer = resident.buffer.clone();
+        resident.revision = instances.weak_revision();
         self.owners.insert(owner, (revision, frame));
-        self.revisions.insert(
-            revision,
-            ResidentInstances {
-                streams,
-                buffer: buffer.clone(),
-                revision: instances.weak_revision(),
-                last_used: frame,
-            },
-        );
+        self.revisions.insert(revision, resident);
         Ok(buffer)
     }
 }

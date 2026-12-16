@@ -27,6 +27,7 @@ use super::{
 #[derive(Default)]
 pub(super) struct PreparedView {
     pub(super) draws: Vec<Draw>,
+    pub(super) draw_usage: crate::sprite_render::capacity::Usage,
     pub(super) canvas_commands: CanvasCommands,
     pub(super) view_binding: Option<wgpu::BindGroup>,
     pub(super) canvas_uniforms: Option<wgpu::Buffer>,
@@ -42,7 +43,7 @@ pub(super) struct NativeScene {
     pub(super) materials: LastGoodMaterials,
     pub(super) diagnostics: MaterialDrawDiagnostics2d,
     pub(super) tiles: TileBuffers,
-    staging: FrameGeometry,
+    pub(super) staging: FrameGeometry,
     pub(super) meshes: MeshBuffers2d,
     pub(super) palettes: skin::PaletteBuffers,
     pub(super) multi_meshes: MultiMeshBuffers,
@@ -67,7 +68,7 @@ impl SpriteTilePass {
             return;
         }
         let mut scene = self.native.borrow_mut();
-        let submission = self.frame.saturating_add(1);
+        let submission = self.frame;
         let Some(native) = scene.as_mut() else { return };
         let target = lighting.draw_target(graph.format());
         for &index in candidates {
@@ -202,6 +203,7 @@ impl SpriteTilePass {
             .pack_uniforms(uniform_bytes, alignment as usize)?;
         self.canvas
             .pack_uniforms(uniform_bytes, alignment as usize)?;
+        self.uniform_usage.observe(uniform_bytes.len());
         let uniforms = (!uniform_bytes.is_empty())
             .then(|| {
                 ctx.upload_buffer(
@@ -361,9 +363,10 @@ impl SpriteTilePass {
             if lighting.canvas {
                 prepared.canvas_uniforms = uniforms.clone();
             }
+            prepared.draw_usage.observe(prepared.draws.len());
             prepared.immediates = immediates;
         }
-        staging.chunks.clear();
+        staging.finish_target();
         native.staging = geometry;
         Ok(())
     }
@@ -532,6 +535,7 @@ pub(super) fn pack_uniforms<'a>(
     bytes.clear();
     let material_offsets = &mut geometry.material_offsets;
     let shifted_views = &mut geometry.shifted_views;
+    let geometry_shifted_usage = &mut geometry.shifted_usage;
     material_offsets.clear();
     for (geometry, view) in geometry.views.iter_mut().zip(views) {
         shifted_views.clear();
@@ -581,6 +585,7 @@ pub(super) fn pack_uniforms<'a>(
                 };
             draw.uniform_offset = Some(offset);
         }
+        geometry_shifted_usage.observe(shifted_views.len());
     }
     Ok(())
 }

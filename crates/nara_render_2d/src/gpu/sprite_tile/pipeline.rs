@@ -1,5 +1,8 @@
 use super::super::frame_cache::FrameCache;
-use std::task::{Poll, Waker};
+use std::{
+    collections::HashMap,
+    task::{Poll, Waker},
+};
 
 use crate::material::{AlphaMode, Material2dDeclaration, Material2dGeneration};
 use crate::shader::builtin::{
@@ -176,14 +179,14 @@ struct PipelineKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct CustomPipelineKey {
+pub(super) struct CustomPipelineKey {
     draw: DrawPipelineKey,
     shader: [u8; 32],
     bindings: [u8; 32],
 }
 
 impl CustomPipelineKey {
-    fn new(draw: DrawPipelineKey, material: &Material2dGeneration) -> Self {
+    pub(super) fn new(draw: DrawPipelineKey, material: &Material2dGeneration) -> Self {
         Self {
             draw: DrawPipelineKey {
                 premultiplied_texture: false,
@@ -213,6 +216,37 @@ struct CustomPipelineEntry {
     reported_epoch: Option<GpuEpoch>,
 }
 
+// Admission limits retention only. Every key in a submission has one shared PSO.
+struct PipelineTable<K, V> {
+    resident: FrameCache<K, V, 64, MAX_CACHED_PIPELINES>,
+    overflow: HashMap<K, V>,
+}
+
+impl<K, V> Default for PipelineTable<K, V> {
+    fn default() -> Self {
+        Self {
+            resident: FrameCache::default(),
+            overflow: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V> PipelineTable<K, V> {
+    fn get_mut(&mut self, key: &K, frame: u64) -> Option<&mut V> {
+        self.resident
+            .get_mut(key, frame)
+            .or_else(|| self.overflow.get_mut(key))
+    }
+
+    fn insert(&mut self, key: K, value: V, frame: u64) {
+        if self.resident.has_room(frame) {
+            self.resident.insert(key, value, frame);
+        } else {
+            self.overflow.insert(key, value);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pipelines {
     pub(super) view_layout: Option<wgpu::BindGroupLayout>,
@@ -231,16 +265,37 @@ pub(super) struct Pipelines {
     normal_shader: Option<wgpu::ShaderModule>,
     skin_normal_shader: Option<wgpu::ShaderModule>,
     forward_shader: Option<wgpu::ShaderModule>,
-    stock: FrameCache<(PipelineKey, bool), wgpu::RenderPipeline, 64, MAX_CACHED_PIPELINES>,
-    custom: FrameCache<CustomPipelineKey, CustomPipelineEntry, 64, MAX_CACHED_PIPELINES>,
+    stock: PipelineTable<(PipelineKey, bool), wgpu::RenderPipeline>,
+    custom: PipelineTable<CustomPipelineKey, CustomPipelineEntry>,
+    // Native reload jobs and browser error scopes must survive a change in
+    // submission order. Only pending work lives here, never a validated PSO.
+    validating: HashMap<CustomPipelineKey, (ValidationState<CustomPipelines>, u64)>,
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(super) next_custom_shader: Option<&'static str>,
 }
 
 impl Pipelines {
     pub(super) fn prune(&mut self, frame: u64) {
-        self.stock.prune(frame, 3);
-        self.custom.prune(frame, 3);
+        self.finish_submission();
+        self.stock.resident.prune(frame, 3);
+        self.custom.resident.prune(frame, 3);
+        self.validating
+            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 1);
+    }
+
+    pub(super) fn finish_submission(&mut self) {
+        self.stock.overflow.clear();
+        self.custom.overflow.clear();
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn counts(&self) -> [usize; 4] {
+        [
+            self.stock.resident.len(),
+            self.stock.overflow.len(),
+            self.custom.resident.len(),
+            self.custom.overflow.len(),
+        ]
     }
 
     pub(super) fn stage_custom(
@@ -253,10 +308,14 @@ impl Pipelines {
         replaces_active: impl FnOnce() -> bool,
     ) {
         let key = CustomPipelineKey::new(draw, material);
-        if self.custom.get_mut(&key, frame).is_some() || !self.custom.has_room(frame) {
+        if self.custom.get_mut(&key, frame).is_some() {
             return;
         }
 
+        if let Some((_, used)) = self.validating.get_mut(&key) {
+            *used = frame;
+            return;
+        }
         let device = gpu.device();
         let validation = if let Err(error) = validate_device(
             material.declaration(),
@@ -318,7 +377,9 @@ impl Pipelines {
                 }
             };
             #[cfg(not(target_family = "wasm"))]
-            let validation = if replaces_active() {
+            // A native queued replacement yields its first frame. Transient entries
+            // must finish validation during planning before the table is cleared.
+            let validation = if self.custom.resident.has_room(frame) && replaces_active() {
                 let device = device.clone();
                 let Some(validation) = ValidationState::queue(
                     frame,
@@ -338,6 +399,19 @@ impl Pipelines {
             };
             validation
         };
+        if matches!(validation, ValidationState::Ready(_)) {
+            self.admit(key, validation, frame);
+        } else {
+            self.validating.insert(key, (validation, frame));
+        }
+    }
+
+    fn admit(
+        &mut self,
+        key: CustomPipelineKey,
+        validation: ValidationState<CustomPipelines>,
+        frame: u64,
+    ) {
         self.custom.insert(
             key,
             CustomPipelineEntry {
@@ -357,12 +431,14 @@ impl Pipelines {
         waker: Option<&Waker>,
     ) -> Result<Option<&CustomPipelines>, &WgpuRenderError> {
         let key = CustomPipelineKey::new(draw, material);
-        let full = self.custom.len() == MAX_CACHED_PIPELINES;
-        let Some(entry) = self.custom.get_mut(&key, frame) else {
-            if full {
-                const FULL: WgpuRenderError = WgpuRenderError::Capacity("2D custom pipeline cache");
-                return Err(&FULL);
+        if let Some((validation, _)) = self.validating.get_mut(&key) {
+            if validation.poll(frame, waker).is_pending() {
+                return Ok(None);
             }
+            let (validation, _) = self.validating.remove(&key).unwrap();
+            self.admit(key, validation, frame);
+        }
+        let Some(entry) = self.custom.get_mut(&key, frame) else {
             // A full compiler queue can be retried on the next frame.
             if let Some(waker) = waker {
                 waker.wake_by_ref();

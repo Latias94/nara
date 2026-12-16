@@ -358,3 +358,39 @@ mod promotion;
 
 #[cfg(not(target_family = "wasm"))]
 mod native;
+
+#[test]
+fn sprite_staging_reclaims_spikes_even_with_no_targets() {
+    let mut geometry = FrameGeometry::default();
+    geometry.dynamic.reserve(65536);
+    geometry.normals.reserve(65536);
+    geometry.trails.reserve(65536);
+    geometry.views.push(Default::default());
+    geometry.views[0].batches.reserve(65536);
+    geometry.material_offsets.reserve(65536);
+    geometry.shifted_views.reserve(65536);
+    geometry.chunks.reserve(65536);
+    // A busy first target followed by an empty one still counts as a busy frame.
+    geometry
+        .material_offsets
+        .extend((0..50_000).map(|i| (i, 0)));
+    geometry.finish_target();
+    geometry.material_offsets.clear();
+    geometry.finish_target();
+    geometry.finish_frame();
+    for _ in 1..63 {
+        geometry.finish_frame();
+    }
+    assert_eq!(geometry.dynamic.capacity(), 65536);
+    assert_eq!(geometry.views[0].batches.capacity(), 65536);
+    geometry.finish_frame();
+    assert_eq!(geometry.dynamic.capacity(), 16384);
+    assert_eq!(geometry.normals.capacity(), 16384);
+    assert_eq!(geometry.trails.capacity(), 16384);
+    assert_eq!(geometry.views[0].batches.capacity(), 16384);
+    assert!(geometry.shifted_views.capacity() < 32768);
+    assert!(geometry.chunks.capacity() < 32768);
+    assert!(geometry.material_offsets.capacity() >= 65536);
+    geometry.finish_frame();
+    assert!(geometry.material_offsets.capacity() < 32768);
+}
