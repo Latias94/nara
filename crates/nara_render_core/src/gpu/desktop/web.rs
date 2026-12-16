@@ -10,7 +10,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{GpuContext, GpuDeviceRequirements, WgpuRenderError};
-use crate::gpu::GpuEpoch;
+use crate::gpu::{GpuEpoch, GpuSubmission, GpuWorkStatus};
 
 type DeviceReply = Rc<RefCell<Option<Result<GpuContext, WgpuRenderError>>>>;
 
@@ -18,6 +18,7 @@ type DeviceReply = Rc<RefCell<Option<Result<GpuContext, WgpuRenderError>>>>;
 pub(super) struct WebPresentation {
     device_reply: Option<DeviceReply>,
     pending_instance: Option<wgpu::Instance>,
+    first_submission: Option<GpuSubmission>,
     ready: Cell<bool>,
 }
 
@@ -71,6 +72,36 @@ impl WebPresentation {
     pub(super) fn cancel_device_request(&mut self) {
         self.device_reply = None;
         self.pending_instance = None;
+    }
+
+    pub(super) fn track_presented_submission(&mut self, submission: &GpuSubmission) {
+        if self.ready.get() || self.first_submission.is_some() {
+            return;
+        }
+        if submission.status() == GpuWorkStatus::Complete {
+            self.notify_ready();
+        } else {
+            self.first_submission = Some(submission.clone());
+        }
+    }
+
+    pub(super) fn poll_ready(&mut self) {
+        if self.ready.get() {
+            return;
+        }
+        let Some(submission) = &self.first_submission else {
+            return;
+        };
+        match submission.status() {
+            GpuWorkStatus::Pending => {}
+            GpuWorkStatus::Complete => {
+                self.first_submission = None;
+                self.notify_ready();
+            }
+            GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {
+                self.first_submission = None;
+            }
+        }
     }
 
     pub(super) fn notify_ready(&self) {

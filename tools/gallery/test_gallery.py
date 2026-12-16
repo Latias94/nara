@@ -267,6 +267,12 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
                     path.write_bytes(original)
         for name in (pack, "assets.manifest", "manifest.json"):
             (bundle / name).unlink()
+        (bundle / "game.js").write_text(
+            "import './snippets/helpers.js';\n"
+            "export function nara_example_start() {}\n"
+            "export { initSync, __wbg_init as default };\n",
+            encoding="utf-8",
+        )
         validate_web_bundle(bundle, kind="example")
         with self.assertRaisesRegex(ValueError, "nara_segmented_start"):
             validate_web_bundle(bundle)

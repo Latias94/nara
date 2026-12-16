@@ -213,6 +213,8 @@ impl DesktopPresentationDriver {
                 Ok(_) | Err(WgpuRenderError::GpuBoundaryBusy) => {}
                 Err(error) => return Err(desktop_error(error)),
             }
+            #[cfg(target_arch = "wasm32")]
+            self.web.poll_ready();
             #[cfg(feature = "render-diagnostics")]
             if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
                 diagnostics.collect_timings(renderer);
@@ -421,6 +423,31 @@ impl DesktopPresentationDriver {
             .as_mut()
             .ok_or_else(|| desktop_error("GPU epoch was not installed"))?;
         let context = renderer.context().clone();
+        // Browser WebGPU's `getCurrentTexture()` allocates a cleared backbuffer for the current
+        // animation frame even if dropped without drawing. Never acquire a canvas texture while
+        // the previous GPU submission is still in flight.
+        #[cfg(target_arch = "wasm32")]
+        if context.callbacks().has_pending_work() {
+            for (&id, &stamp) in &eligible {
+                if let Some(slot) = self.surfaces.get_mut(&id) {
+                    slot.retry = SurfaceRetry::after_attempt(stamp, now);
+                }
+            }
+            if let Some(at) = now.checked_add(SURFACE_RETRY_INTERVAL) {
+                for id in images {
+                    let (packet, registration) = image_packets[&id];
+                    self.image_retries.insert(
+                        id,
+                        ImageRetry {
+                            packet,
+                            registration,
+                            at,
+                        },
+                    );
+                }
+            }
+            return Ok(false);
+        }
         let mut invalidated = Vec::new();
         let mut detached = Vec::new();
         let mut reconfigure = Vec::new();
@@ -590,7 +617,7 @@ impl DesktopPresentationDriver {
                     observation.latest = Some(frame);
                     observation.windows.insert(id, frame);
                     #[cfg(target_arch = "wasm32")]
-                    self.web.notify_ready();
+                    self.web.track_presented_submission(&output.report.ticket);
                 }
             }
             (

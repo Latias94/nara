@@ -146,7 +146,9 @@ def _validate_wasm(wasm: Path) -> None:
 def _validate_game_exports(game_js: Path, kind: str) -> None:
     source = game_js.read_text(encoding="utf-8")
     entrypoint = "nara_example_start" if kind == "example" else "nara_segmented_start"
-    if not re.search(r"\bexport\s+default\b", source):
+    default_direct = re.search(r"\bexport\s+default\b", source)
+    default_alias = re.search(r"\bexport\s*\{[^}]*\bas\s+default\b[^}]*\}", source)
+    if not (default_direct or default_alias):
         raise ValueError(f"{game_js.name} must export a default Wasm initializer")
     exported_fn = re.search(rf"\bexport\s+(?:async\s+)?function\s+{entrypoint}\b", source)
     exported_list = re.search(rf"\bexport\s*\{{[^}}]*\b{entrypoint}\b[^}}]*\}}", source)
