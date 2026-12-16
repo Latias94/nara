@@ -208,7 +208,6 @@ struct DecalGroupKey {
     sampler: wgpu::Sampler,
 }
 
-#[derive(Default)]
 pub(super) struct GpuDecals {
     gpu: Option<DecalPipelines>,
     groups: ResidencyBindGroupCache<DecalGroupKey>,
@@ -216,7 +215,24 @@ pub(super) struct GpuDecals {
     clusters: ClusterLists,
     bytes: Vec<u8>,
     runs: Vec<DecalRun>,
+    draw_groups: Vec<wgpu::BindGroup>,
     boxes: Vec<nara_core::Aabb3d>,
+}
+
+impl Default for GpuDecals {
+    fn default() -> Self {
+        Self {
+            gpu: None,
+            // Even alternating textures can reuse all runs of a full view.
+            groups: ResidencyBindGroupCache::new(Decal3d::MAX_PER_FRAME, 3),
+            data: Vec::new(),
+            clusters: ClusterLists::default(),
+            bytes: Vec::new(),
+            runs: Vec::new(),
+            draw_groups: Vec::new(),
+            boxes: Vec::new(),
+        }
+    }
 }
 
 impl GpuDecals {
@@ -227,6 +243,7 @@ impl GpuDecals {
     pub(super) fn clear_caches(&mut self) {
         self.gpu = None;
         self.groups.clear();
+        self.draw_groups.clear();
     }
 
     /// Loads scene color and reconstructs the projection at the matching depth sample.
@@ -289,10 +306,9 @@ impl GpuDecals {
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
         let excluded_depth = excluded.unwrap_or(depth).view;
         let excluded_alloc = excluded_residency.or(depth_residency);
-        let mut groups = Vec::new();
-        groups
-            .try_reserve_exact(self.runs.len())
-            .map_err(|_| CAPACITY)?;
+        let groups = &mut self.draw_groups;
+        groups.clear();
+        groups.try_reserve(self.runs.len()).map_err(|_| CAPACITY)?;
         for run in &self.runs {
             let image = match &scene.items[run.texture_source].image {
                 Some(image) => context.sampled_image(image)?,
@@ -350,6 +366,7 @@ impl GpuDecals {
         }
         context.record_world_instances(self.data.len());
         context.record_draw_calls(groups.len());
+        groups.clear();
         Ok(())
     }
 
@@ -432,6 +449,7 @@ impl GpuDecals {
         data.try_reserve(capacity).map_err(|_| CAPACITY)?;
         self.runs.try_reserve(capacity).map_err(|_| CAPACITY)?;
         let boxes = &mut self.boxes;
+        boxes.clear();
         boxes.try_reserve(capacity).map_err(|_| CAPACITY)?;
         // Draw the runs bottom to top. Group only adjacent textures in the visible list so each
         // cluster retains its composition order, including repeated textures in later runs.

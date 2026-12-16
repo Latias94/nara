@@ -159,6 +159,7 @@ fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
         )
         .unwrap()
         .unwrap();
+    assert_eq!(layout.decals.len(), 2_048 * size_of::<DecalData>());
     let uploaded = gpu.bytes[layout.decals]
         .as_chunks::<{ size_of::<DecalData>() }>()
         .0
@@ -179,7 +180,7 @@ fn each_view_uploads_its_own_decal_budget() {
     let mut world = World::new();
     let layer_a = RenderLayers::DEFAULT;
     let layer_b = RenderLayers::layer(3);
-    for order in 0..130 {
+    for order in 0..Decal3d::MAX_PER_FRAME as i32 + 2 {
         world.spawn((
             Decal3d {
                 order,
@@ -192,7 +193,7 @@ fn each_view_uploads_its_own_decal_budget() {
     world.spawn((
         Decal3d {
             color: Color::rgba(accent[0], accent[1], accent[2], accent[3]),
-            order: 130,
+            order: Decal3d::MAX_PER_FRAME as i32 + 2,
             ..Default::default()
         },
         layer_b,
@@ -601,4 +602,22 @@ fn check_shader_bindings(wgsl: &str, multisampled: bool) {
         module.types[binding(6).ty].inner,
         naga::TypeInner::Sampler { comparison: false }
     ));
+}
+
+#[test]
+fn decal_storage_checks_both_binding_and_aligned_buffer_limits() {
+    for (binding, buffer) in [(95, 1024), (96, 351)] {
+        let limits = wgpu::Limits {
+            max_storage_buffer_binding_size: binding,
+            max_buffer_size: buffer,
+            min_storage_buffer_offset_alignment: 256,
+            ..Default::default()
+        };
+        let mut bytes = vec![0; 4];
+        assert!(matches!(
+            append_storage(&mut bytes, &[0; 96], &limits),
+            Err(WgpuRenderError::Capacity(_))
+        ));
+        assert_eq!(bytes.len(), 4);
+    }
 }

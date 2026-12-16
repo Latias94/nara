@@ -25,6 +25,7 @@ pub(super) enum DrawSource {
 #[derive(Clone)]
 pub(super) enum DrawGeometry {
     Quads(wgpu::Buffer),
+    MultiMesh(wgpu::Buffer),
     Indexed {
         vertices: wgpu::Buffer,
         indices: Indices,
@@ -200,6 +201,10 @@ fn draw_run(
             pass.set_bind_group(3, normal, &[]);
         }
         match &draw.geometry {
+            DrawGeometry::MultiMesh(buffer) => {
+                super::multi_mesh::bind_instances(&mut pass, buffer);
+                pass.draw(0..6, draw.instances.clone());
+            }
             DrawGeometry::Quads(buffer) => {
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..6, draw.instances.clone());

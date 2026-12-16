@@ -45,7 +45,8 @@ pub struct Decal3d {
 impl Decal3d {
     /// Maximum decals rendered per 3D view. Among eligible projectors for that view, lower
     /// `order` values are kept first, using entity identity to break ties.
-    pub const MAX_PER_FRAME: usize = 128;
+    /// The storage array uses 96 bytes per projector (192 KiB at capacity).
+    pub const MAX_PER_FRAME: usize = 2_048;
 }
 
 impl Default for Decal3d {

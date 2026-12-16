@@ -1,6 +1,8 @@
 //! WGPU view rendering for sprites, tilemaps, and 2D lights.
 
 #[cfg(feature = "sprite-render")]
+mod frame_cache;
+#[cfg(feature = "sprite-render")]
 mod lighting;
 #[cfg(feature = "sprite-render")]
 mod sprite_tile;

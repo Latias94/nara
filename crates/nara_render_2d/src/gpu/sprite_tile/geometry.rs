@@ -8,6 +8,7 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use nara_ecs::Entity;
 
+use super::super::frame_cache::FrameCache;
 use super::{DrawPosition, ViewLighting, canvas::CanvasViews};
 use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{
@@ -18,7 +19,8 @@ use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 use nara_render_core::image::{ImageColorSpace, ImageFormat};
 use nara_render_core::{ExtractedView, RenderFrameSourceGeneration};
 
-const MAX_CACHED_CHUNKS: usize = 1024;
+const RETAIN_CHUNKS: usize = 1_024;
+const MAX_CACHED_CHUNKS: usize = 16_384;
 const CHUNK_GRACE_FRAMES: u64 = 2;
 
 #[repr(C)]
@@ -143,41 +145,51 @@ pub(super) fn trail_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-pub(super) struct FrameGeometry<'a> {
-    pub(super) views: Vec<ViewGeometry<'a>>,
+#[derive(Default)]
+pub(super) struct FrameGeometry {
+    pub(super) views: Vec<ViewGeometry>,
+    pub(super) material_offsets: HashMap<usize, u64>,
+    pub(super) shifted_views: HashMap<[u32; 2], u64>,
+    pub(super) chunks: HashMap<(Entity, TileChunkCoord, usize), wgpu::Buffer>,
     pub(super) dynamic: Vec<QuadInstance>,
     pub(super) normals: Vec<NormalQuadInstance>,
     pub(super) trails: Vec<TrailInstance>,
 }
 
 #[derive(Default)]
-pub(super) struct ViewGeometry<'a> {
-    pub(super) batches: Vec<BatchGeometry<'a>>,
+pub(super) struct ViewGeometry {
+    pub(super) batches: Vec<BatchGeometry>,
     pub(super) uniform_offset: Option<u64>,
 }
 
-pub(super) struct BatchGeometry<'a> {
-    pub(super) batch: &'a SpriteBatch,
+pub(super) struct BatchGeometry {
+    // Index in the selected input stream, before canvas clipping splits a run.
+    pub(super) source_index: usize,
     pub(super) position: DrawPosition,
     pub(super) instances: Range<u32>,
     pub(super) uniform_offset: Option<u64>,
     pub(super) shifted_view_offset: Option<u64>,
 }
 
-impl<'a> FrameGeometry<'a> {
-    pub(super) fn collect(
+impl FrameGeometry {
+    pub(super) fn collect<'a>(
+        mut staging: Self,
         views: &[ExtractedView],
         batches: impl IntoIterator<Item = (usize, DrawPosition, &'a SpriteBatch)>,
         lighting: &[ViewLighting],
         (canvas, sprites): (&CanvasViews, &SpriteBatches),
     ) -> Result<Self, WgpuRenderError> {
-        let mut frame = Self {
-            views: (0..views.len()).map(|_| ViewGeometry::default()).collect(),
-            dynamic: Vec::new(),
-            normals: Vec::new(),
-            trails: Vec::new(),
-        };
-        for (view_index, position, batch) in batches {
+        staging.dynamic.clear();
+        staging.normals.clear();
+        staging.trails.clear();
+        staging
+            .views
+            .resize_with(views.len(), ViewGeometry::default);
+        for view in &mut staging.views {
+            view.batches.clear();
+            view.uniform_offset = None;
+        }
+        for (source_index, (view_index, position, batch)) in batches.into_iter().enumerate() {
             let trail = batch.kind == SpriteBatchKind::Trail;
             let valid = views.get(view_index).is_some_and(|view| {
                 view.mapping_2d().is_some()
@@ -204,9 +216,9 @@ impl<'a> FrameGeometry<'a> {
                 let capacity = || WgpuRenderError::Capacity("scene instances are too large");
                 let start = u32::try_from(match &batch.tile_chunk {
                     Some(chunk) => chunk.first_instance + range.start,
-                    None if trail => frame.trails.len(),
-                    None if normal_mapped => frame.normals.len(),
-                    None => frame.dynamic.len(),
+                    None if trail => staging.trails.len(),
+                    None if normal_mapped => staging.normals.len(),
+                    None => staging.dynamic.len(),
                 })
                 .map_err(|_| capacity())?;
                 let count = u32::try_from(instances.len()).map_err(|_| capacity())?;
@@ -218,34 +230,34 @@ impl<'a> FrameGeometry<'a> {
                         ));
                     }
                 } else if trail {
-                    frame
+                    staging
                         .trails
                         .try_reserve(instances.len())
                         .map_err(|_| capacity())?;
                     for instance in instances {
-                        frame.trails.push(TrailInstance::capture(instance)?);
+                        staging.trails.push(TrailInstance::capture(instance)?);
                     }
                 } else if normal_mapped {
-                    frame
+                    staging
                         .normals
                         .try_reserve(instances.len())
                         .map_err(|_| capacity())?;
-                    frame.normals.extend(
+                    staging.normals.extend(
                         instances.iter().map(|instance| {
                             NormalQuadInstance::capture(instance, &batch.normal_map)
                         }),
                     );
                 } else {
-                    frame
+                    staging
                         .dynamic
                         .try_reserve(instances.len())
                         .map_err(|_| capacity())?;
-                    frame
+                    staging
                         .dynamic
                         .extend(instances.iter().map(QuadInstance::from));
                 }
-                frame.views[view_index].batches.push(BatchGeometry {
-                    batch,
+                staging.views[view_index].batches.push(BatchGeometry {
+                    source_index,
                     position: DrawPosition(position.0, position.1 + range.start),
                     instances: start..end,
                     uniform_offset: None,
@@ -253,13 +265,14 @@ impl<'a> FrameGeometry<'a> {
                 });
             }
         }
-        Ok(frame)
+        Ok(staging)
     }
 }
 
 #[derive(Default)]
 pub(super) struct TileBuffers {
-    resident: HashMap<TileBufferKey, TileBuffer>,
+    resident: FrameCache<TileBufferKey, TileBuffer, RETAIN_CHUNKS, MAX_CACHED_CHUNKS>,
+    staging: Vec<QuadInstance>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -272,7 +285,6 @@ struct TileBufferKey {
 struct TileBuffer {
     geometry: Weak<[SpriteInstance]>,
     buffer: wgpu::Buffer,
-    used_at: u64,
 }
 
 impl TileBuffers {
@@ -280,7 +292,7 @@ impl TileBuffers {
         use crate::tilemap::Tilemap;
         use nara_scene::spatial::InheritedVisibility;
 
-        self.resident.retain(|key, entry| {
+        self.resident.retain(|key, entry, _| {
             let visible = world.get::<Tilemap>(key.entity).is_some()
                 && world
                     .get::<InheritedVisibility>(key.entity)
@@ -299,13 +311,16 @@ impl TileBuffers {
     }
 
     pub(super) fn prune(&mut self, frame: u64) {
-        let full = self.resident.len() == MAX_CACHED_CHUNKS;
-        self.resident.retain(|_, entry| {
-            // Extraction still owns geometry for live chunks that are culled from every view.
-            // A short grace period lets a revised chunk reuse its previous allocation.
-            frame.saturating_sub(entry.used_at) <= CHUNK_GRACE_FRAMES
-                || (!full && entry.geometry.strong_count() > 0)
-        });
+        // Keep live culled chunks below the target. Revisions without an extraction
+        // owner can be recycled during the grace period.
+        if self.resident.len() >= RETAIN_CHUNKS {
+            self.resident.prune(frame, CHUNK_GRACE_FRAMES);
+        } else {
+            self.resident.retain(|_, entry, used| {
+                frame.saturating_sub(used) <= CHUNK_GRACE_FRAMES
+                    || entry.geometry.strong_count() > 0
+            });
+        }
     }
 
     pub(super) fn prepare(
@@ -320,21 +335,18 @@ impl TileBuffers {
             entity: chunk.entity,
             coord: chunk.change.coord,
         };
-        let has_room = self.resident.len() < MAX_CACHED_CHUNKS;
-        let mut current = self.resident.get_mut(&key);
-        if let Some(entry) = current.as_mut()
+        let mut current = self.resident.peek_mut(&key);
+        if let Some((entry, used)) = current.as_deref_mut()
             && std::ptr::eq(entry.geometry.as_ptr(), Arc::as_ptr(&chunk.geometry))
         {
-            entry.used_at = frame;
+            *used = frame;
             return Ok(entry.buffer.clone());
         }
 
-        let instances = chunk
-            .geometry
-            .iter()
-            .map(QuadInstance::from)
-            .collect::<Vec<_>>();
-        let bytes = bytemuck::cast_slice(&instances);
+        self.staging.clear();
+        self.staging
+            .extend(chunk.geometry.iter().map(QuadInstance::from));
+        let bytes = bytemuck::cast_slice(&self.staging);
         let size = bytes.len() as u64;
         let max_buffer_size = ctx.device.limits().max_buffer_size;
         if size > max_buffer_size {
@@ -344,17 +356,20 @@ impl TileBuffers {
         }
         // Queue writes follow earlier submissions and precede this submission's draws.
         // Two revisions of a chunk in the same submission need separate buffers.
-        if let Some(entry) = current.as_mut()
-            && entry.used_at != frame
+        if let Some((entry, used)) = current.as_deref_mut()
+            && *used != frame
             && entry.buffer.size() >= size
         {
             ctx.write_buffer(&entry.buffer, 0, bytes);
             entry.geometry = Arc::downgrade(&chunk.geometry);
-            entry.used_at = frame;
+            *used = frame;
             return Ok(entry.buffer.clone());
         }
 
-        let cache = current.map_or(has_room, |entry| entry.used_at != frame);
+        let cache = match current {
+            Some((_, used)) => *used != frame,
+            None => self.resident.has_room(frame),
+        };
         let capacity = if cache {
             size.next_power_of_two().min(max_buffer_size)
         } else {
@@ -373,8 +388,8 @@ impl TileBuffers {
                 TileBuffer {
                     geometry: Arc::downgrade(&chunk.geometry),
                     buffer: buffer.clone(),
-                    used_at: frame,
                 },
+                frame,
             );
         }
         Ok(buffer)

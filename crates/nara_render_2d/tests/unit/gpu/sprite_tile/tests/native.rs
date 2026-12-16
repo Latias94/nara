@@ -576,3 +576,58 @@ impl NativeSceneTest {
         pixels
     }
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn uniform_cache_reuses_a_working_set_above_512_and_trims_idle_groups() {
+    let gpu =
+        nara_render_core::gpu::OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None)
+            .unwrap();
+    let device = gpu.device();
+    let stride = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(16);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: stride * 600,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(16),
+            },
+            count: None,
+        }],
+    });
+    let mut cache = pipeline::UniformBindings::default();
+    let bind = |cache: &mut pipeline::UniformBindings, index: u64, frame| {
+        cache.bind(
+            device,
+            &layout,
+            wgpu::BufferBinding {
+                buffer: &buffer,
+                offset: index * stride,
+                size: wgpu::BufferSize::new(16),
+            },
+            Vec::new(),
+            frame,
+        )
+    };
+    let groups: Vec<_> = (0..600).map(|index| bind(&mut cache, index, 1)).collect();
+    assert_eq!(cache.len(), 600);
+    for (index, group) in groups.iter().enumerate().rev() {
+        assert_eq!(*group, bind(&mut cache, index as u64, 1));
+    }
+    cache.prune(2);
+    assert_eq!(groups[599], bind(&mut cache, 599, 2));
+    cache.prune(3);
+    assert_eq!(cache.len(), 512);
+    assert_eq!(groups[599], bind(&mut cache, 599, 3));
+    cache.prune(6);
+    assert_eq!(cache.len(), 0);
+}

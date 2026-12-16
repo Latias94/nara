@@ -1008,3 +1008,22 @@ fn distinct_keys_share_one_stream_and_retained_ranges_keep_their_frame() {
     queue::fill_batches(&items, &mut batches);
     assert_ne!(retained.instances[0], batches[0].instances[0]);
 }
+
+#[test]
+#[ignore = "CPU throughput measurement"]
+fn throughput_sprite_batches_10k() {
+    let items: Vec<_> = (0..10_000).map(queued_item).collect();
+    let mut batches = build_sprite_batches(&items);
+    let ptr = batches[0].instances.as_ptr();
+    let mut samples = [Duration::ZERO; 101];
+    for sample in &mut samples {
+        let start = std::time::Instant::now();
+        queue::fill_batches(std::hint::black_box(&items), &mut batches);
+        *sample = start.elapsed();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].instances.len(), items.len());
+        assert_eq!(batches[0].instances.as_ptr(), ptr);
+    }
+    samples.sort_unstable();
+    eprintln!("10k fill_batches median {:?}", samples[50]);
+}

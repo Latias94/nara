@@ -2,7 +2,7 @@ use nara_render_core::gpu::mesh_asset::{index_ranges, primitive_topology};
 use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 
 use nara_asset::{
-    image::{ImageAsset, ImageContentHash, SamplerDescriptor},
+    image::{ImageAsset, SamplerDescriptor},
     model::MeshAsset,
 };
 use nara_render_core::{
@@ -31,7 +31,8 @@ use geometry::{Instance, ViewInstances, ViewUniform};
 use pipeline::{PipelineKey, Pipelines};
 
 const CACHE_FRAMES: u64 = 3;
-const CACHE_CAPACITY: usize = 256;
+const RETAIN_IMAGES: usize = 1_024;
+const MAX_IMAGES: usize = 8_192;
 
 #[derive(Default)]
 pub(super) struct GpuVfx {
@@ -47,8 +48,7 @@ impl GpuVfx {
         self.abort_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.view_groups.begin_frame();
-            gpu.images
-                .retain(|_, group| frame.saturating_sub(group.used) <= CACHE_FRAMES);
+            gpu.images.begin_frame(frame);
         }
     }
 
@@ -208,13 +208,54 @@ struct DeviceVfx {
     device: wgpu::Device,
     pipelines: Pipelines,
     view_groups: ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView)>,
-    images: HashMap<Option<ImageContentHash>, ImageBinding>,
+    images: ImageGroups<wgpu::TextureView, wgpu::BindGroup>,
 }
 
-struct ImageBinding {
-    view: wgpu::TextureView,
-    group: wgpu::BindGroup,
-    used: u64,
+// The view identity includes the actual upload (including fallback and hot reload).
+// Preserve a large working set across consecutive submissions without rebuilding it.
+struct ImageGroups<K, V> {
+    entries: HashMap<K, (V, u64)>,
+    full_at: Option<u64>,
+}
+
+impl<K: Eq + std::hash::Hash, V: Clone> ImageGroups<K, V> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            full_at: None,
+        }
+    }
+
+    fn begin_frame(&mut self, frame: u64) {
+        let mut excess = self.entries.len().saturating_sub(RETAIN_IMAGES);
+        self.entries.retain(|_, (_, used)| {
+            let age = frame.saturating_sub(*used);
+            if age > CACHE_FRAMES || (age > 1 && excess > 0) {
+                excess = excess.saturating_sub(1);
+                return false;
+            }
+            true
+        });
+    }
+
+    fn get(&mut self, key: &K, frame: u64, create: impl FnOnce() -> V) -> V
+    where
+        K: Clone,
+    {
+        if let Some((group, used)) = self.entries.get_mut(key) {
+            *used = frame;
+            return group.clone();
+        }
+        let group = create();
+        if self.entries.len() == MAX_IMAGES && self.full_at != Some(frame) {
+            self.entries.retain(|_, (_, used)| *used == frame);
+            self.full_at = Some(frame);
+        }
+        if self.entries.len() < MAX_IMAGES {
+            self.entries.insert(key.clone(), (group.clone(), frame));
+        }
+        group
+    }
 }
 
 impl DeviceVfx {
@@ -223,7 +264,7 @@ impl DeviceVfx {
             device: device.clone(),
             pipelines: Pipelines::new(device),
             view_groups: ResidencyBindGroupCache::default(),
-            images: HashMap::new(),
+            images: ImageGroups::new(),
         }
     }
 
@@ -285,30 +326,14 @@ impl DeviceVfx {
         image: Option<&ImageAsset>,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let key = image.map(ImageAsset::content_hash);
         let view = match image {
             Some(image) => context.sampled_image(image)?,
             None => context.white_image()?,
         };
-        if let Some(resident) = self.images.get_mut(&key)
-            && resident.view == view
-        {
-            resident.used = frame;
-            return Ok(resident.group.clone());
-        }
-        let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
-        let group = self.pipelines.image_group(context.device, &view, &sampler);
-        if self.images.len() < CACHE_CAPACITY || self.images.contains_key(&key) {
-            self.images.insert(
-                key,
-                ImageBinding {
-                    view,
-                    group: group.clone(),
-                    used: frame,
-                },
-            );
-        }
-        Ok(group)
+        Ok(self.images.get(&view, frame, || {
+            let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
+            self.pipelines.image_group(context.device, &view, &sampler)
+        }))
     }
 }
 

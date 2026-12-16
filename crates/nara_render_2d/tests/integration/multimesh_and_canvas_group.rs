@@ -306,7 +306,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
         let frame = runner.step(STEP).unwrap();
         let work = &frame.report.work;
         assert_eq!(work.dirty_draw_slots, indices.len());
-        assert_eq!(work.draw_data_uploaded_bytes, indices.len() as u64 * 72);
+        assert_eq!(work.draw_data_uploaded_bytes, indices.len() as u64 * 32);
         assert_eq!(work.issued_buffer_write_calls, steady_writes + writes);
     }
 
@@ -388,7 +388,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
     });
     let edited = runner.step(STEP).unwrap();
     assert_eq!(edited.report.work.dirty_draw_slots, 1);
-    assert_eq!(edited.report.work.draw_data_uploaded_bytes, 72);
+    assert_eq!(edited.report.work.draw_data_uploaded_bytes, 16);
     assert_eq!(
         pixel(
             &runner.readback_primary(&edited).unwrap(),
@@ -427,7 +427,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
         mesh.instances.set_range(50_000, &[last]).unwrap();
     });
     let hidden = runner.step(STEP).unwrap();
-    assert_eq!(hidden.report.work.draw_data_uploaded_bytes, 72);
+    assert_eq!(hidden.report.work.draw_data_uploaded_bytes, 16);
     drop(hidden);
     edit(&mut runner, |world| {
         world.get_mut::<MultiMesh2d>(entity).unwrap().visible_count = None;
@@ -495,7 +495,7 @@ fn multimesh_disjoint_color_writes_update_both_quads_and_preserve_the_middle() {
     let frame = runner.step(STEP).unwrap();
     let work = &frame.report.work;
     assert_eq!(work.dirty_draw_slots, 2);
-    assert_eq!(work.draw_data_uploaded_bytes, 144);
+    assert_eq!(work.draw_data_uploaded_bytes, 32);
     assert_eq!(work.issued_buffer_write_calls, steady_writes + 2);
     assert_eq!(
         sample(&runner.readback_primary(&frame).unwrap()),
@@ -1320,5 +1320,65 @@ fn split_screen_keeps_canvas_masks_and_parallax_instancing_local_to_each_view() 
     capture(&runner, &output, "split-screen.png");
     drop(output);
     runner.renderer_mut().check_errors().unwrap();
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn throughput_multi_mesh_50k_tint_and_transform() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let mut instances: Vec<_> = (0..50_000)
+        .map(|i| MultiMesh2dInstance {
+            translation: Vec2::new((i % 250) as f32 - 125.0, (i / 250) as f32 - 100.0),
+            ..Default::default()
+        })
+        .collect();
+    let entity = world
+        .spawn(MultiMesh2d {
+            instances: MultiMesh2dInstances::new(instances.clone()).unwrap(),
+            alpha_mode: AlphaMode::Opaque,
+            lit: false,
+            ..Default::default()
+        })
+        .id();
+    let mut runner = start(app, packet);
+    let steady = runner.step_frames(8, STEP).unwrap();
+    let writes = steady.report.work.issued_buffer_write_calls;
+    drop(steady);
+    for (tint, stride) in [(true, 16), (false, 24)] {
+        let mut samples = [Duration::ZERO; 31];
+        for (i, sample) in samples.iter_mut().enumerate() {
+            for item in &mut instances {
+                if tint {
+                    item.color = if i % 2 == 0 { RED } else { GREEN };
+                } else {
+                    item.rotation = (i + 1) as f32 * 0.01;
+                }
+            }
+            let start = std::time::Instant::now();
+            edit(&mut runner, |world| {
+                world
+                    .get_mut::<MultiMesh2d>(entity)
+                    .unwrap()
+                    .instances
+                    .set_range(0, &instances)
+                    .unwrap();
+            });
+            let frame = runner.step(STEP).unwrap();
+            *sample = start.elapsed();
+            let work = &frame.report.work;
+            assert_eq!(work.dirty_draw_slots, 50_000);
+            assert_eq!(work.draw_data_uploaded_bytes, 50_000 * stride);
+            assert_eq!(work.issued_buffer_write_calls, writes + 1);
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "50k tint={tint} bytes={} edit + step median {:?}",
+            50_000 * stride,
+            samples[15]
+        );
+    }
     runner.finish().unwrap();
 }

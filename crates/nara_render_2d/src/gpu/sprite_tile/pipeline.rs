@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use super::super::frame_cache::FrameCache;
 use std::task::{Poll, Waker};
 
 use crate::material::{AlphaMode, Material2dDeclaration, Material2dGeneration};
@@ -12,8 +12,8 @@ use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind};
 #[cfg(not(target_family = "wasm"))]
 use nara_render_core::gpu::validate_custom_pipeline;
 use nara_render_core::gpu::{
-    BindGroupKind, GpuContext, GpuEpoch, RenderPipelineCache, WgpuRenderError,
-    bind_group_with_kind, texture_layout_entry,
+    BindGroupKind, GpuContext, GpuEpoch, WgpuRenderError, bind_group_with_kind,
+    texture_layout_entry,
 };
 
 use super::{
@@ -29,8 +29,8 @@ mod validation;
 pub(super) use validation::validate_capture;
 use validation::validate_device;
 
-const MAX_CACHED_PIPELINES: usize = 64;
-const MAX_CACHED_UNIFORM_BINDINGS: usize = 512;
+const MAX_CACHED_PIPELINES: usize = 512;
+const MAX_CACHED_UNIFORM_BINDINGS: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Projection {
@@ -209,7 +209,6 @@ pub(super) struct CustomPipelines {
 
 struct CustomPipelineEntry {
     validation: ValidationState<CustomPipelines>,
-    used_at: u64,
     // The digest-keyed cache owns rejection deduplication for the entry's residency.
     reported_epoch: Option<GpuEpoch>,
 }
@@ -232,16 +231,16 @@ pub(super) struct Pipelines {
     normal_shader: Option<wgpu::ShaderModule>,
     skin_normal_shader: Option<wgpu::ShaderModule>,
     forward_shader: Option<wgpu::ShaderModule>,
-    stock: Option<RenderPipelineCache<(PipelineKey, bool)>>,
-    custom: HashMap<CustomPipelineKey, CustomPipelineEntry>,
+    stock: FrameCache<(PipelineKey, bool), wgpu::RenderPipeline, 64, MAX_CACHED_PIPELINES>,
+    custom: FrameCache<CustomPipelineKey, CustomPipelineEntry, 64, MAX_CACHED_PIPELINES>,
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(super) next_custom_shader: Option<&'static str>,
 }
 
 impl Pipelines {
     pub(super) fn prune(&mut self, frame: u64) {
-        self.custom
-            .retain(|_, entry| frame.saturating_sub(entry.used_at) <= 3);
+        self.stock.prune(frame, 3);
+        self.custom.prune(frame, 3);
     }
 
     pub(super) fn stage_custom(
@@ -254,8 +253,7 @@ impl Pipelines {
         replaces_active: impl FnOnce() -> bool,
     ) {
         let key = CustomPipelineKey::new(draw, material);
-        if let Some(entry) = self.custom.get_mut(&key) {
-            entry.used_at = frame;
+        if self.custom.get_mut(&key, frame).is_some() || !self.custom.has_room(frame) {
             return;
         }
 
@@ -344,9 +342,9 @@ impl Pipelines {
             key,
             CustomPipelineEntry {
                 validation,
-                used_at: frame,
                 reported_epoch: None,
             },
+            frame,
         );
     }
 
@@ -359,7 +357,12 @@ impl Pipelines {
         waker: Option<&Waker>,
     ) -> Result<Option<&CustomPipelines>, &WgpuRenderError> {
         let key = CustomPipelineKey::new(draw, material);
-        let Some(entry) = self.custom.get_mut(&key) else {
+        let full = self.custom.len() == MAX_CACHED_PIPELINES;
+        let Some(entry) = self.custom.get_mut(&key, frame) else {
+            if full {
+                const FULL: WgpuRenderError = WgpuRenderError::Capacity("2D custom pipeline cache");
+                return Err(&FULL);
+            }
             // A full compiler queue can be retried on the next frame.
             if let Some(waker) = waker {
                 waker.wake_by_ref();
@@ -412,9 +415,7 @@ impl Pipelines {
             .then(|| self.particle_draw_layout(device).clone());
         let (view, vertex) = self.stock_inputs(device, draw, false);
         let (view, vertex) = (view.cloned(), vertex.cloned());
-        let entries = self
-            .stock
-            .get_or_insert_with(|| RenderPipelineCache::new(device, MAX_CACHED_PIPELINES));
+        let entries = &mut self.stock;
         let mut get = |target| {
             let key = PipelineKey {
                 target,
@@ -424,26 +425,25 @@ impl Pipelines {
                 stencil: draw.stencil,
                 premultiplied_texture: draw.premultiplied_texture,
             };
-            entries
-                .get_or_try_create((key, draw.flat_lit), frame, |device| {
-                    let layout = create_layout(
-                        device,
-                        draw.projection,
-                        texture_layout,
-                        particles.as_ref(),
-                        view.as_ref(),
-                        normal.as_ref(),
-                    );
-                    Ok((
-                        create_pipeline(device, key, &layout, &shader, vertex.as_ref()),
-                        (),
-                    ))
-                })
-                .map(|(pipeline, ())| pipeline)
+            let cache_key = (key, draw.flat_lit);
+            if let Some(pipeline) = entries.get_mut(&cache_key, frame) {
+                return pipeline.clone();
+            }
+            let layout = create_layout(
+                device,
+                draw.projection,
+                texture_layout,
+                particles.as_ref(),
+                view.as_ref(),
+                normal.as_ref(),
+            );
+            let pipeline = create_pipeline(device, key, &layout, &shader, vertex.as_ref());
+            entries.insert(cache_key, pipeline.clone(), frame);
+            pipeline
         };
         Ok(DrawPipelines {
-            color: get(color)?,
-            coverage: coverage.map(get).transpose()?,
+            color: get(color),
+            coverage: coverage.map(get),
         })
     }
 
@@ -755,7 +755,7 @@ fn uniform_layout_entry(
 
 #[derive(Default)]
 pub(super) struct UniformBindings {
-    entries: HashMap<UniformKey, (wgpu::BindGroup, u64)>,
+    entries: FrameCache<UniformKey, wgpu::BindGroup, 512, MAX_CACHED_UNIFORM_BINDINGS>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -769,8 +769,7 @@ struct UniformKey {
 
 impl UniformBindings {
     pub(super) fn prune(&mut self, frame: u64) {
-        self.entries
-            .retain(|_, (_, used_at)| frame.saturating_sub(*used_at) <= 2);
+        self.entries.prune(frame, 2);
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]
@@ -812,8 +811,7 @@ impl UniformBindings {
             size: uniform.size,
             textures,
         };
-        if let Some((group, used_at)) = self.entries.get_mut(&key) {
-            *used_at = frame;
+        if let Some(group) = self.entries.get_mut(&key, frame) {
             return group.clone();
         }
         let mut entries = Vec::with_capacity(1 + key.textures.len());
@@ -830,9 +828,7 @@ impl UniformBindings {
                 }),
         );
         let group = bind_group_with_kind(device, kind, "nara_scene_uniforms", layout, &entries);
-        if self.entries.len() < MAX_CACHED_UNIFORM_BINDINGS {
-            self.entries.insert(key, (group.clone(), frame));
-        }
+        self.entries.insert(key, group.clone(), frame);
         group
     }
 }

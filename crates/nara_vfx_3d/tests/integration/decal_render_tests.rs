@@ -579,3 +579,41 @@ fn view_visibility_decals_follow_camera_exclusions_on_same_layer() {
     assert_eq!(pixels[22 * 88 + 22], [255, 0, 0, 255]);
     assert_eq!(pixels[22 * 88 + 66], [255; 4]);
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn decal_512_composites_over_all_earlier_projectors() {
+    let mut world = World::new();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
+    world.spawn((rect(Vec2::splat(-1.0), Vec2::ONE, 0.0), unlit(Color::WHITE)));
+    for order in (0..512).rev() {
+        world.spawn(Decal3d {
+            order,
+            color: if order == 511 {
+                Color::rgb(0.0, 1.0, 0.0)
+            } else {
+                Color::rgb(1.0, 0.0, 0.0)
+            },
+            ..Default::default()
+        });
+    }
+    prepare_world(&mut world);
+    let mut probe = Probe::new(
+        camera,
+        Mat4::from_translation(Vec3::Z * 2.0),
+        Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        },
+    );
+    let (output, report) = probe.render(&world, 1);
+    let pixels = read_image(&probe.gpu, &output);
+    assert_eq!(probe.pixel(&pixels, Vec3::ZERO), [0, 255, 0, 255]);
+    assert_eq!(
+        report.world_instances(nara_render_core::RenderFrameTarget::Image(probe.image)),
+        513
+    );
+}

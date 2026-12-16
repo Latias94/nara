@@ -399,8 +399,12 @@ fn finish_batches(queued: &mut QueuedSpriteItems, batches: &mut SpriteBatches) {
     #[cfg(feature = "wgpu")]
     {
         batches.views = queued.views.clone();
-        batches.painter_orders = Arc::default();
-        batches.canvas_orders = Arc::default();
+        if !queued.canvas_order.enabled
+            && (!batches.painter_orders.is_empty() || !batches.canvas_orders.is_empty())
+        {
+            batches.painter_orders = Arc::default();
+            batches.canvas_orders = Arc::default();
+        }
         // A retained packet owns its old entity stream. Reuse only an unshared,
         // exactly sized stream and check pickability during the same traversal.
         let mut has_picks = false;
@@ -427,7 +431,9 @@ fn finish_batches(queued: &mut QueuedSpriteItems, batches: &mut SpriteBatches) {
                 .collect();
         }
         if !has_picks {
-            batches.picks = Arc::default();
+            if !batches.picks.is_empty() {
+                batches.picks = Arc::default();
+            }
             return;
         }
         use crate::sprite_render::presentation::{DrawPosition, PickQuad2d};
@@ -668,43 +674,36 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
 pub(super) fn fill_batches(items: &[QueuedSpriteItem], batches: &mut Vec<SpriteBatch>) {
     // Drop the ranges before trying to reclaim the stream. An outstanding packet or a
     // separately retained batch keeps its data immutable until its last reader is gone.
-    let mut stream = batches
-        .first()
-        .map(|b| b.instances.data.clone())
-        .unwrap_or_default();
-    batches.clear();
     if items.is_empty() {
+        batches.clear();
         return;
     }
+    let mut stream = batches
+        .pop()
+        .map(|batch| batch.instances.data)
+        .unwrap_or_else(|| Arc::new(Vec::with_capacity(items.len())));
+    batches.clear();
     if Arc::get_mut(&mut stream).is_none() {
         stream = Arc::new(Vec::with_capacity(items.len()));
     }
     let data = Arc::get_mut(&mut stream).unwrap();
     data.clear();
-    data.extend(items.iter().map(|item| item.instance));
-    for (index, item) in items.iter().enumerate() {
-        if let Some(batch) = batches.last_mut()
-            && batch.view_index == item.view_index
-            && batch.view_order == item.view_order
-            && batch.target == item.target
-            && batch.kind == item.kind
-            && batch.unlit == item.unlit
-            && batch.layer == item.layer
-            && batch.sort_key == item.sort_key
-            && batch.material == item.material
-            && batch.image == item.image
-            && batch.normal_map == item.normal_map
-            && batch.material_extension == item.material_extension
-            && match (&batch.tile_chunk, &item.tile_chunk) {
-                (None, None) => true,
-                (Some(first), Some(next)) => first.is_followed_by(batch.instances.len(), next),
-                _ => false,
-            }
-        {
-            batch.instances.range.end += 1;
-            continue;
+    data.reserve(items.len());
+    // Fuse copying and matching for the first run (often the entire stream).
+    // Once we share the Arc, remaining runs only need to find their boundaries.
+    let mut end = 1;
+    data.push(items[0].instance);
+    for item in &items[1..] {
+        if !compatible(&items[0], item, end) {
+            break;
         }
-
+        data.push(item.instance);
+        end += 1;
+    }
+    data.extend(items[end..].iter().map(|item| item.instance));
+    let mut index = 0;
+    loop {
+        let item = &items[index];
         batches.push(SpriteBatch {
             view_index: item.view_index,
             view_order: item.view_order,
@@ -719,11 +718,38 @@ pub(super) fn fill_batches(items: &[QueuedSpriteItem], batches: &mut Vec<SpriteB
             material_extension: item.material_extension.clone(),
             instances: super::types::SpriteInstances {
                 data: stream.clone(),
-                range: index..index + 1,
+                range: index..end,
             },
             tile_chunk: item.tile_chunk.clone(),
         });
+        if end == items.len() {
+            break;
+        }
+        index = end;
+        end += 1;
+        while end < items.len() && compatible(&items[index], &items[end], end - index) {
+            end += 1;
+        }
     }
+}
+
+fn compatible(first: &QueuedSpriteItem, item: &QueuedSpriteItem, count: usize) -> bool {
+    first.view_index == item.view_index
+        && first.view_order == item.view_order
+        && first.target == item.target
+        && first.kind == item.kind
+        && first.unlit == item.unlit
+        && first.layer == item.layer
+        && first.sort_key == item.sort_key
+        && first.material == item.material
+        && first.image == item.image
+        && first.normal_map == item.normal_map
+        && first.material_extension == item.material_extension
+        && match (&first.tile_chunk, &item.tile_chunk) {
+            (None, None) => true,
+            (Some(first), Some(next)) => first.is_followed_by(count, next),
+            _ => false,
+        }
 }
 
 pub fn compare_queued_sprite_items(left: &QueuedSpriteItem, right: &QueuedSpriteItem) -> Ordering {

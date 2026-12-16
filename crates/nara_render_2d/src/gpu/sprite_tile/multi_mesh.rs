@@ -78,49 +78,132 @@ impl MultiMeshUniform {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Instance {
+struct Transform {
     center: [f32; 2],
     x: [f32; 2],
     y: [f32; 2],
-    color: [f32; 4],
+}
+
+type Tint = [f32; 4];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Attributes {
     uv_min: [f32; 2],
     uv_size: [f32; 2],
     custom_data: [f32; 4],
 }
 
-impl From<&MultiMesh2dInstance> for Instance {
-    fn from(instance: &MultiMesh2dInstance) -> Self {
-        let (sin, cos) = instance.rotation.sin_cos();
-        let color = instance.color;
-        Self {
-            center: instance.translation.to_array(),
-            x: (Vec2::new(cos, sin) * instance.scale.x).to_array(),
-            y: (Vec2::new(-sin, cos) * instance.scale.y).to_array(),
-            color: [color.r, color.g, color.b, color.a],
-            uv_min: instance.uv_rect.min.to_array(),
-            uv_size: instance.uv_rect.size.to_array(),
-            custom_data: instance.custom_data.to_array(),
+const TRANSFORM: u64 = size_of::<Transform>() as u64;
+const TINT: u64 = size_of::<Tint>() as u64;
+const ATTRIBUTES: u64 = size_of::<Attributes>() as u64;
+const STRIDE: u64 = TRANSFORM + TINT + ATTRIBUTES;
+
+pub(super) const MULTI_MESH_VERTEX_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 3] = [
+    Some(wgpu::VertexBufferLayout {
+        array_stride: TRANSFORM,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2],
+    }),
+    Some(wgpu::VertexBufferLayout {
+        array_stride: TINT,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![3 => Float32x4],
+    }),
+    Some(wgpu::VertexBufferLayout {
+        array_stride: ATTRIBUTES,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![4 => Float32x2, 5 => Float32x2, 6 => Float32x4],
+    }),
+];
+
+// One allocation, three independently writable vertex streams. Base offsets depend
+// on capacity, so growing the visible prefix never moves an existing stream.
+pub(super) fn bind_instances(pass: &mut wgpu::RenderPass<'_>, buffer: &wgpu::Buffer) {
+    let capacity = buffer.size() / STRIDE;
+    let tint = capacity * TRANSFORM;
+    let attrs = tint + capacity * TINT;
+    pass.set_vertex_buffer(0, buffer.slice(..tint));
+    pass.set_vertex_buffer(1, buffer.slice(tint..attrs));
+    pass.set_vertex_buffer(2, buffer.slice(attrs..));
+}
+
+// A packed CPU mirror doubles as staging. It does not hold the source revision
+// alive or force the simulation to copy-on-write on the next edit.
+#[derive(Default)]
+struct Streams {
+    transforms: Vec<Transform>,
+    tints: Vec<Tint>,
+    attributes: Vec<Attributes>,
+}
+
+fn resize_stream<T: Zeroable + Clone>(
+    stream: &mut Vec<T>,
+    len: usize,
+) -> Result<(), WgpuRenderError> {
+    stream
+        .try_reserve(len.saturating_sub(stream.len()))
+        .map_err(|_| WgpuRenderError::Capacity("2D mesh instance staging"))?;
+    stream.resize(len, T::zeroed());
+    Ok(())
+}
+
+impl Streams {
+    fn resize(&mut self, len: usize) -> Result<(), WgpuRenderError> {
+        resize_stream(&mut self.transforms, len)?;
+        resize_stream(&mut self.tints, len)?;
+        resize_stream(&mut self.attributes, len)
+    }
+
+    fn update(&mut self, first: usize, source: &[MultiMesh2dInstance], full: bool) -> [bool; 3] {
+        let mut dirty = [full; 3];
+        let mut rotation = 0.0_f32;
+        let (mut sin, mut cos) = (0.0, 1.0);
+        let slots = self.transforms[first..]
+            .iter_mut()
+            .zip(&mut self.tints[first..])
+            .zip(&mut self.attributes[first..]);
+        for (instance, ((transform_slot, tint_slot), attrs_slot)) in source.iter().zip(slots) {
+            // Aligned grids and groups rotating together share a basis.
+            if rotation.to_bits() != instance.rotation.to_bits() {
+                rotation = instance.rotation;
+                (sin, cos) = rotation.sin_cos();
+            }
+            let transform = Transform {
+                center: instance.translation.to_array(),
+                x: (Vec2::new(cos, sin) * instance.scale.x).to_array(),
+                y: (Vec2::new(-sin, cos) * instance.scale.y).to_array(),
+            };
+            let color = instance.color;
+            let tint = [color.r, color.g, color.b, color.a];
+            let attrs = Attributes {
+                uv_min: instance.uv_rect.min.to_array(),
+                uv_size: instance.uv_rect.size.to_array(),
+                custom_data: instance.custom_data.to_array(),
+            };
+            // Custom data includes signed zero, so compare the exact vertex bytes.
+            update_slot(transform_slot, transform, &mut dirty[0]);
+            update_slot(tint_slot, tint, &mut dirty[1]);
+            update_slot(attrs_slot, attrs, &mut dirty[2]);
         }
+        dirty
     }
 }
 
-pub(super) const MULTI_MESH_VERTEX_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
-    [Some(wgpu::VertexBufferLayout {
-        array_stride: size_of::<Instance>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &wgpu::vertex_attr_array![
-            0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4,
-            4 => Float32x2, 5 => Float32x2, 6 => Float32x4,
-        ],
-    })];
+fn update_slot<T: Pod>(slot: &mut T, value: T, dirty: &mut bool) {
+    if *dirty || bytemuck::bytes_of(slot) != bytemuck::bytes_of(&value) {
+        *dirty = true;
+        *slot = value;
+    }
+}
 
 // Retain a briefly offscreen revision, but charge idle revisions against the GPU cache budget.
 const UNUSED_REVISION_FRAMES: u64 = 16;
 const INSTANCE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 // Keep small gaps in the staging copy to trade a few vertices for fewer queue writes.
+const MAX_GAP: usize = 16;
 fn upload_spans(instances: &MultiMesh2dInstances, previous: u64) -> Vec<Range<usize>> {
-    const MAX_GAP: usize = 16;
     const MAX_WRITES: usize = 16;
     let mut spans = instances.dirty_spans_since(previous);
     spans.dedup_by(|next, prior| {
@@ -141,6 +224,7 @@ fn upload_spans(instances: &MultiMesh2dInstances, previous: u64) -> Vec<Range<us
 }
 
 struct ResidentInstances {
+    streams: Streams,
     buffer: wgpu::Buffer,
     revision: Weak<u64>,
     last_used: u64,
@@ -150,7 +234,6 @@ struct ResidentInstances {
 pub(super) struct MultiMeshBuffers {
     revisions: HashMap<u64, ResidentInstances>,
     owners: HashMap<(RenderFrameSourceGeneration, Entity), (u64, u64)>,
-    staging: Vec<Instance>,
     eviction_order: Vec<(u64, u64)>,
 }
 
@@ -208,7 +291,7 @@ impl MultiMeshBuffers {
             self.owners.insert(owner, (revision, frame));
             return Ok(resident.buffer.clone());
         }
-        let stride = size_of::<Instance>() as u64;
+        let stride = STRIDE;
         let count = instances.as_slice().len() as u64;
         let limit = ctx.device.limits().max_buffer_size / stride;
         if count > limit || count > u64::from(u32::MAX) {
@@ -233,10 +316,10 @@ impl MultiMeshBuffers {
                     .remove(&previous)
                     .map(|resident| (previous, resident))
             });
-        let (buffer, spans) = if let Some((previous, resident)) = previous
+        let (buffer, mut streams, previous) = if let Some((previous, resident)) = previous
             && resident.buffer.size() >= count * stride
         {
-            (resident.buffer, upload_spans(instances, previous))
+            (resident.buffer, resident.streams, Some(previous))
         } else {
             (
                 ctx.create_buffer(&wgpu::BufferDescriptor {
@@ -245,28 +328,61 @@ impl MultiMeshBuffers {
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }),
-                std::iter::once(0..count as usize).collect(),
+                Streams::default(),
+                None,
             )
         };
-        self.staging.clear();
-        self.staging
-            .try_reserve(spans.iter().map(Range::len).max().unwrap_or_default())
-            .map_err(|_| WgpuRenderError::Capacity("2D mesh instance staging"))?;
-        for range in spans {
-            self.staging.clear();
-            self.staging.extend(
-                instances.as_slice()[range.clone()]
-                    .iter()
-                    .map(Instance::from),
-            );
-            let bytes = bytemuck::cast_slice(&self.staging);
-            ctx.write_buffer(&buffer, range.start as u64 * stride, bytes);
-            ctx.record_draw_data_upload(bytes.len(), range.len());
+        let capacity = buffer.size() / stride;
+        let source = instances.as_slice();
+        let full = streams.transforms.len() != source.len();
+        streams.resize(source.len())?;
+        let mut upload = |range: Range<usize>| {
+            let dirty = streams.update(range.start, &source[range.clone()], full);
+            let first = range.start as u64;
+            let mut uploaded = 0;
+            for (changed, offset, bytes) in [
+                (
+                    dirty[0],
+                    first * TRANSFORM,
+                    bytemuck::cast_slice(&streams.transforms[range.clone()]),
+                ),
+                (
+                    dirty[1],
+                    capacity * TRANSFORM + first * TINT,
+                    bytemuck::cast_slice(&streams.tints[range.clone()]),
+                ),
+                (
+                    dirty[2],
+                    capacity * (TRANSFORM + TINT) + first * ATTRIBUTES,
+                    bytemuck::cast_slice(&streams.attributes[range.clone()]),
+                ),
+            ] {
+                if changed {
+                    ctx.write_buffer(&buffer, offset, bytes);
+                    uploaded += bytes.len();
+                }
+            }
+            if uploaded != 0 {
+                ctx.record_draw_data_upload(uploaded, range.len());
+            }
+        };
+        if let Some(previous) = previous.filter(|_| !full) {
+            let range = instances.dirty_range_since(previous);
+            if range.len() <= MAX_GAP + 2 {
+                upload(range);
+            } else {
+                for span in upload_spans(instances, previous) {
+                    upload(span);
+                }
+            }
+        } else {
+            upload(0..source.len());
         }
         self.owners.insert(owner, (revision, frame));
         self.revisions.insert(
             revision,
             ResidentInstances {
+                streams,
                 buffer: buffer.clone(),
                 revision: instances.weak_revision(),
                 last_used: frame,
@@ -331,7 +447,7 @@ impl NativeScene {
             coverage_pipeline: coverage,
             unlit: mesh.unlit || key.normal_mapped,
             projection: Projection::MultiMesh,
-            geometry: super::DrawGeometry::Quads(buffer),
+            geometry: super::DrawGeometry::MultiMesh(buffer),
             instances: 0..mesh.mesh.visible_instances().len() as u32,
             texture,
             material: None,

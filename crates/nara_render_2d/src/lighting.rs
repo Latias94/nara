@@ -24,8 +24,12 @@ use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 use crate::camera::{CameraLayers2d, parallax};
 
 /// Point and spot lights share this budget in each view.
-pub const MAX_LIGHTS_2D: usize = 512;
-pub(crate) const MAX_LIGHT_OCCLUDERS: usize = 128;
+/// Each 16x16 tile stores 32 mask words (32 MiB at WebGPU Core's 8192²).
+/// Two 16-lane Z groups write disjoint words with no workgroup storage.
+/// The 1,024 local lights occupy 48 KiB in a separate storage binding.
+pub const MAX_LIGHTS_2D: usize = 1_024;
+// CPU contours rasterize into the fixed-size shadow field before GPU dispatch.
+pub(crate) const MAX_LIGHT_OCCLUDERS: usize = 1_024;
 #[cfg(test)]
 const MAX_OCCLUDER_VERTICES: usize = LightOccluderShape2d::MAX_VERTICES;
 pub(crate) const SHADOW_OVERSCAN: f32 = 0.2;
@@ -525,13 +529,19 @@ impl LightingSources {
                 };
                 let offscreen_blocker = view_bounds.is_some_and(|bounds| !overlaps(bounds));
                 stats.occluders.submitted += 1;
-                insert_bounded(
-                    &mut blockers,
+                blockers.push((
                     (*offscreen_light, offscreen_blocker, source.entity.to_bits()),
                     blocker,
-                    MAX_LIGHT_OCCLUDERS,
-                );
+                ));
+                // Bound temporary storage even in a heavily over-budget city. Partition
+                // in batches instead of shifting up to 1,024 contours on each insertion.
+                if blockers.len() == 2 * MAX_LIGHT_OCCLUDERS {
+                    blockers.select_nth_unstable_by_key(MAX_LIGHT_OCCLUDERS, |entry| entry.0);
+                    blockers.truncate(MAX_LIGHT_OCCLUDERS);
+                }
             }
+            blockers.sort_unstable_by_key(|entry| entry.0);
+            blockers.truncate(MAX_LIGHT_OCCLUDERS);
         }
         let mut point_lights = Vec::new();
         let mut spot_lights = Vec::new();
@@ -707,16 +717,6 @@ fn light_rank(mapping: ViewMapping2d, light: ExtractedPointLight2d) -> (bool, f6
 fn nonnegative_rgb(color: Color) -> Option<Vec3> {
     let rgb = Vec3::new(color.r, color.g, color.b);
     rgb.is_finite().then_some(rgb.max(Vec3::ZERO))
-}
-
-fn insert_bounded<K: PartialOrd, T>(entries: &mut Vec<(K, T)>, key: K, value: T, limit: usize) {
-    let index = entries.partition_point(|(other, _)| *other <= key);
-    if index < limit {
-        if entries.len() == limit {
-            entries.pop();
-        }
-        entries.insert(index, (key, value));
-    }
 }
 
 #[cfg(test)]

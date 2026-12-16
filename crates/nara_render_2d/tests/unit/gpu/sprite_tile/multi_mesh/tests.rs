@@ -41,6 +41,7 @@ fn budget_evicts_the_least_recent_idle_revision_before_the_working_set() {
         buffers.revisions.insert(
             **revision,
             ResidentInstances {
+                streams: Streams::default(),
                 buffer: gpu.device().create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: 64,
@@ -59,4 +60,20 @@ fn budget_evicts_the_least_recent_idle_revision_before_the_working_set() {
     buffers.prune_to_budget(10, 0);
     assert!(!buffers.revisions.contains_key(&8));
     assert!(buffers.revisions.contains_key(&9));
+}
+
+#[test]
+fn multi_mesh_streams_track_tint_transform_and_signed_zero_independently() {
+    let mut streams = Streams::default();
+    streams.resize(2).unwrap();
+    let mut item = MultiMesh2dInstance::default();
+    assert_eq!(streams.update(0, &[item; 2], true), [true; 3]);
+    item.color.r = 0.25;
+    assert_eq!(streams.update(1, &[item], false), [false, true, false]);
+    item.rotation = 1.0;
+    assert_eq!(streams.update(1, &[item], false), [true, false, false]);
+    item.custom_data.x = -0.0;
+    assert_eq!(streams.update(1, &[item], false), [false, false, true]);
+    assert_eq!(streams.update(1, &[item], false), [false; 3]);
+    assert_eq!(streams.tints[0], [1.0; 4]);
 }

@@ -479,3 +479,25 @@ fn rectangle(min: Vec2, max: Vec2, z: f32) -> Arc<MeshAsset> {
         .unwrap(),
     )
 }
+
+#[test]
+fn image_cache_protects_active_views_and_reclaims_idle_overflow() {
+    use super::{ImageGroups, MAX_IMAGES, RETAIN_IMAGES};
+    let mut cache = ImageGroups::new();
+    for i in 0..MAX_IMAGES {
+        cache.get(&i, 1, || i);
+    }
+    cache.get(&MAX_IMAGES, 1, || 0);
+    assert_eq!(cache.entries.len(), MAX_IMAGES);
+    cache.begin_frame(2);
+    for i in 0..MAX_IMAGES {
+        assert_eq!(cache.get(&i, 2, || panic!("rebuilt active view")), i);
+    }
+    cache.begin_frame(3);
+    cache.get(&0, 3, || unreachable!());
+    cache.begin_frame(4);
+    assert_eq!(cache.entries.len(), RETAIN_IMAGES);
+    cache.get(&0, 4, || unreachable!());
+    cache.begin_frame(8);
+    assert!(cache.entries.is_empty());
+}

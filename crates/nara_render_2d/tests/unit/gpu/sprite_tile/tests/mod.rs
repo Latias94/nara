@@ -48,6 +48,7 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
     ];
     let (canvas, sprites) = (CanvasViews::default(), SpriteBatches::default());
     let geometry = FrameGeometry::collect(
+        Default::default(),
         &views,
         batches
             .iter()
@@ -58,9 +59,9 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
     )
     .unwrap();
     let first = &geometry.views[0].batches;
-    assert!(std::ptr::eq(first[0].batch, &batches[0]));
-    assert!(std::ptr::eq(first[1].batch, &batches[2]));
-    assert!(std::ptr::eq(first[2].batch, &batches[3]));
+    assert_eq!(first[0].source_index, 0);
+    assert_eq!(first[1].source_index, 2);
+    assert_eq!(first[2].source_index, 3);
     assert_eq!(first[0].instances, 0..1);
     assert_eq!(first[1].instances, 1..2);
     assert_eq!(first[2].instances, 1..2);
@@ -71,12 +72,31 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
         &batches[4].tile_chunk.as_ref().unwrap().geometry
     ));
     assert_eq!(geometry.dynamic.len(), 2);
+    let storage = (geometry.dynamic.as_ptr(), first.as_ptr());
+    let reused = FrameGeometry::collect(
+        geometry,
+        &views,
+        batches
+            .iter()
+            .enumerate()
+            .map(|(index, batch)| (batch.view_index, DrawPosition(index, 0), batch)),
+        &[],
+        (&canvas, &sprites),
+    )
+    .unwrap();
+    assert_eq!(
+        storage,
+        (reused.dynamic.as_ptr(), reused.views[0].batches.as_ptr())
+    );
+    assert_eq!(reused.dynamic.len(), 2);
+    assert_eq!(reused.views[0].batches.len(), 3);
 
     let mut foreign_chunk = batches[0].clone();
     foreign_chunk.view_index = 1;
     foreign_chunk.view_order = views[1].order;
     assert!(matches!(
         FrameGeometry::collect(
+            Default::default(),
             &views,
             [(foreign_chunk.view_index, DrawPosition(0, 0), &foreign_chunk)],
             &[],
@@ -93,6 +113,7 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
         .collect();
     assert!(matches!(
         FrameGeometry::collect(
+            Default::default(),
             &views,
             [(overrun.view_index, DrawPosition(0, 0), &overrun)],
             &[],
@@ -220,6 +241,7 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
     }
     let (canvas, sprites) = (CanvasViews::default(), SpriteBatches::default());
     let mut geometry = FrameGeometry::collect(
+        Default::default(),
         &views,
         batches
             .iter()
@@ -233,6 +255,7 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
     pack_uniforms(
         &mut bytes,
         &mut geometry,
+        |draw| &batches[draw.source_index],
         &views,
         (None, Default::default()),
         Projection::TileImmediate,
