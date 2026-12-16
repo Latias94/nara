@@ -325,16 +325,13 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                     None => self.reload(&mut operation_id).await?,
                 };
                 match reloaded {
-                    Reload::Migration(request) => {
-                        match self.commit(&request).await {
+                    Reload::Migration(mut request) => {
+                        match self.commit_fresh(&mut request, &mut operation_id).await {
                             Ok(receipt) => {
                                 self.view.receipt = Some(receipt);
                                 self.baseline = Baseline::Reload;
                             }
-                            Err(
-                                SaveError::Indeterminate { .. }
-                                | SaveError::OperationAlreadyCommitted(_),
-                            ) => {
+                            Err(SaveError::Indeterminate { .. }) => {
                                 self.unresolved = Some(Attempt {
                                     request,
                                     pending: None,
@@ -387,7 +384,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 Pending::Delete { .. } => None,
             };
             let operation = operation_id(self.store.backend())?;
-            let request = match &snapshot {
+            let mut request = match &snapshot {
                 Some(value) => SaveCommitRequest::put_with_schema(
                     self.key.clone(),
                     revision,
@@ -425,13 +422,13 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 }
                 continue;
             }
-            match self.commit(&request).await {
+            match self.commit_fresh(&mut request, &mut operation_id).await {
                 Ok(receipt) => {
                     self.confirm(receipt, snapshot, fingerprint);
                     self.queued = None;
                     return Ok(());
                 }
-                Err(SaveError::Indeterminate { .. } | SaveError::OperationAlreadyCommitted(_)) => {
+                Err(SaveError::Indeterminate { .. }) => {
                     self.unresolved = Some(Attempt {
                         request,
                         pending: self.queued.take(),
@@ -453,6 +450,24 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    // A receipt for a fresh ID belongs to another writer. Only unresolved attempts
+    // have evidence of a previous submission of this exact mutation.
+    async fn commit_fresh(
+        &self,
+        request: &mut SaveCommitRequest,
+        next: &mut impl FnMut(&B) -> Result<SaveOperationId, SaveError>,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        for _ in 0..crate::store::ID_RETRIES {
+            match self.commit(request).await {
+                Err(SaveError::OperationAlreadyCommitted(_)) => {
+                    request.operation_id = next(self.store.backend())?
+                }
+                result => return result,
+            }
+        }
+        self.commit(request).await
     }
 
     async fn commit(&self, request: &SaveCommitRequest) -> Result<SaveCommitReceipt, SaveError> {

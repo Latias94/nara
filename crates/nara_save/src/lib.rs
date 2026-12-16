@@ -217,6 +217,19 @@ pub trait SaveBackend {
 
     fn capabilities(&self) -> SaveCapabilities;
 
+    /// Durable namespace and role, if this backend has a platform identity.
+    #[cfg(any(unix, windows))]
+    fn storage_coordinates(&self) -> Option<(&str, &str)> {
+        None
+    }
+
+    /// Verify initial access when opening a managed store. A read-only backend
+    /// can also advertise its capabilities and let the session open read-only.
+    #[cfg(any(unix, windows))]
+    fn verify_access(&self) -> Result<(), SaveError> {
+        Ok(())
+    }
+
     /// Stable backend kind identifier used in [`manager::SaveStorageIdentity`].
     fn backend_name(&self) -> &'static str {
         "custom"

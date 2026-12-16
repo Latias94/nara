@@ -171,17 +171,40 @@ impl<T: Schema> SaveManagerConfig<T> {
     }
 }
 
+#[derive(Default)]
+enum Binding {
+    #[default]
+    Unbound,
+    Namespace(Arc<str>),
+    // No durable coordinates exist for comparing unrelated stores.
+    Explicit,
+}
+
+impl Binding {
+    fn bind(&mut self, namespace: &str) {
+        if matches!(self, Self::Unbound) {
+            *self = if namespace.is_empty() {
+                Self::Explicit
+            } else {
+                Self::Namespace(namespace.into())
+            };
+        }
+    }
+}
+
 /// Multiple named checkpoint slots sharing one save schema and project identity.
+/// A manager opened on an anonymous explicit store owns just that binding.
+/// Its storage identity reports an empty namespace and role.
 #[derive(Resource)]
 pub struct SaveManager<T, B = PlatformBackend> {
-    namespace: Option<Arc<str>>,
+    binding: Binding,
     slots: BTreeMap<String, ManagedSaveSlot<T, B>>,
 }
 
 impl<T, B> Default for SaveManager<T, B> {
     fn default() -> Self {
         Self {
-            namespace: None,
+            binding: Binding::Unbound,
             slots: BTreeMap::new(),
         }
     }
@@ -204,7 +227,9 @@ impl<T: Schema> SaveManager<T> {
         slot_key: impl Into<String>,
         limits: SaveLimits,
     ) -> Result<SaveManager<T, B>, SaveError> {
-        let config = Self::explicit_config(slot_key, limits)?;
+        let config =
+            Self::explicit_config(slot_key, limits, store.backend().storage_coordinates())?;
+        store.backend().verify_access()?;
         SaveManager::from_slot(DesktopSaveSlot::try_with_store_blocking(config, store)?)
     }
 
@@ -224,17 +249,24 @@ impl<T: Schema> SaveManager<T> {
         slot_key: impl Into<String>,
         limits: SaveLimits,
     ) -> Result<SaveManager<T, B>, SaveError> {
-        let config = Self::explicit_config(slot_key, limits)?;
+        let config =
+            Self::explicit_config(slot_key, limits, store.backend().storage_coordinates())?;
         SaveManager::from_slot(ManagedSaveSlot::verified(config, store).await?)
     }
 
     fn explicit_config(
         slot_key: impl Into<String>,
         limits: SaveLimits,
+        coordinates: Option<(&str, &str)>,
     ) -> Result<SaveManagerConfig<T>, SaveError> {
         let limits = SaveLimits::new(limits.max_payload_bytes, limits.max_collection_elements)?;
         let key = SaveSlotKey::new(&slot_key.into())?;
-        Ok(SaveManagerConfig::with_namespace(Arc::from("explicit-store"), key).with_limits(limits))
+        // Empty coordinates denote an anonymous store. Its manager is sealed to
+        // the supplied slot because equality of two anonymous stores is unknowable.
+        let (namespace, role) = coordinates.unwrap_or_default();
+        Ok(SaveManagerConfig::with_namespace(Arc::from(namespace), key)
+            .with_role(role)
+            .with_limits(limits))
     }
 
     /// Creates the directory if needed and synchronously verifies the named slot.
@@ -245,10 +277,7 @@ impl<T: Schema> SaveManager<T> {
         slot_key: impl Into<String>,
         limits: SaveLimits,
     ) -> Result<Self, SaveError> {
-        let config = Self::explicit_config(slot_key, limits)?;
-        let store = SaveStore::in_dir(dir);
-        store.backend().ensure_directory()?;
-        Self::from_slot(DesktopSaveSlot::try_with_store_blocking(config, store)?)
+        Self::open_named_with_store(SaveStore::in_dir(dir), slot_key, limits)
     }
 
     /// Opens a named desktop slot with the default save budgets.
@@ -272,7 +301,7 @@ impl<T: Schema> SaveManager<T> {
             Entry::Vacant(entry) => {
                 let namespace = Arc::clone(&config.namespace);
                 let slot = ManagedSaveSlot::new(config)?;
-                self.namespace.get_or_insert(namespace);
+                self.binding.bind(&namespace);
                 Ok(entry.insert(slot))
             }
         }
@@ -291,7 +320,7 @@ impl<T: Schema> SaveManager<T> {
             Entry::Vacant(entry) => {
                 let namespace = Arc::clone(&config.namespace);
                 let slot = WebSaveSlot::with_backend(config, backend)?;
-                self.namespace.get_or_insert(namespace);
+                self.binding.bind(&namespace);
                 Ok(entry.insert(slot))
             }
         }
@@ -310,8 +339,7 @@ impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
         match self.slots.entry(slot.key().as_str().to_owned()) {
             Entry::Occupied(entry) => Err(SaveError::SlotAlreadyRegistered(entry.key().clone())),
             Entry::Vacant(entry) => {
-                self.namespace
-                    .get_or_insert_with(|| Arc::from(slot.namespace()));
+                self.binding.bind(slot.namespace());
                 entry.insert(slot);
                 Ok(())
             }
@@ -325,8 +353,7 @@ impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
         slot: ManagedSaveSlot<T, B>,
     ) -> Result<Option<ReplacedSaveSlot<T, B>>, SaveError> {
         self.check_namespace(slot.namespace())?;
-        self.namespace
-            .get_or_insert_with(|| Arc::from(slot.namespace()));
+        self.binding.bind(slot.namespace());
         Ok(self
             .slots
             .insert(slot.key().as_str().to_owned(), slot)
@@ -337,15 +364,18 @@ impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
     }
 
     fn check_namespace(&self, namespace: &str) -> Result<(), SaveError> {
-        if let Some(bound) = self.namespace.as_deref()
-            && bound != namespace
-        {
-            return Err(SaveError::WrongNamespace {
-                expected: bound.to_owned(),
+        match &self.binding {
+            Binding::Unbound => Ok(()),
+            Binding::Namespace(bound) if bound.as_ref() == namespace => Ok(()),
+            Binding::Namespace(bound) => Err(SaveError::WrongNamespace {
+                expected: bound.to_string(),
                 actual: namespace.to_owned(),
-            });
+            }),
+            Binding::Explicit => Err(SaveError::WrongNamespace {
+                expected: String::new(),
+                actual: namespace.to_owned(),
+            }),
         }
-        Ok(())
     }
 
     pub fn get(&self, name: &str) -> Option<&ManagedSaveSlot<T, B>> {

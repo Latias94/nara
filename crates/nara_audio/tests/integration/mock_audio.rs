@@ -1947,7 +1947,7 @@ fn tone(millis: u32) -> AudioClip {
     clip
 }
 
-fn tone_wav(millis: u32) -> Vec<u8> {
+pub(super) fn tone_wav(millis: u32) -> Vec<u8> {
     let frames = millis * 48;
     let data_bytes = frames * 2;
     let mut wav = b"RIFF".to_vec();

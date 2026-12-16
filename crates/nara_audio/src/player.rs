@@ -1,4 +1,8 @@
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 use kira::{
     Panning, PlaybackRate, Tween,
@@ -12,7 +16,7 @@ use nara_ecs::{
     bevy_ecs::{lifecycle::HookContext, schedule::Schedules, world::DeferredWorld},
 };
 use nara_scene::{
-    WorldOriginRebase, WorldOriginRebaseSet,
+    EntityIdentity, EntityOrderKey, WorldOriginRebase, WorldOriginRebaseSet,
     spatial::{ChildOf, GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Transform2d},
 };
 
@@ -24,7 +28,7 @@ use crate::{
         MAX_PITCH, MIN_PITCH, RoutedVoice, SpatialSendLevels, VoiceSettings, decibels, loop_region,
         tween, validate_pitch, validate_volume,
     },
-    select_audio_listener_3d,
+    spatial::ordered_listener_3d,
     spatial::{
         ListenerPose2d, ListenerPose3d, OcclusionLowPass, ResolvedReverbZone, SpatialMix,
         origin::{DopplerHistory, rebase_doppler},
@@ -42,7 +46,7 @@ use budget::{Candidate, Residency, Transport};
 /// The clip and bus are selected at start. Changing the clip handle replaces the current
 /// playback and applies `autoplay` again. Call [`AudioPlayback::play`] to change the route of
 /// a sound already playing. Volume, pitch, looping, and spatial controls update during playback.
-#[derive(Component, Clone, Debug)]
+#[derive(Component, Clone, Debug, PartialEq)]
 #[require(AudioPlayback)]
 #[component(on_remove = clear_playback)]
 pub struct AudioPlayer {
@@ -196,6 +200,11 @@ impl AudioPlayer {
 }
 
 fn clear_playback(mut world: DeferredWorld<'_>, context: HookContext) {
+    if !world.contains_resource::<nara_app::FixedSimulation>()
+        && let Some(mut live) = world.get_resource_mut::<PhysicalVoices>()
+    {
+        live.0.remove(&context.entity);
+    }
     if let Some(mut playback) = world.get_mut::<AudioPlayback>(context.entity) {
         *playback = AudioPlayback::default();
     }
@@ -223,7 +232,14 @@ pub enum PlaybackState {
 #[derive(Component, Default)]
 pub struct AudioPlayback {
     clip: Option<Handle<AudioClip>>,
-    voice: Option<PlayerVoice>,
+    // Only presentation owns strong references. Replacing a component during replay
+    // cannot issue commands or drop a Kira handle.
+    voice: Option<Weak<Mutex<PlayerVoice>>>,
+    residency: Residency,
+    resync: bool,
+    pub(super) clock_paused: bool,
+    finish_pending: bool,
+    sends: SpatialSendLevels,
     transport: Option<Transport>,
     command: Option<PlaybackCommand>,
     seek: Option<Duration>,
@@ -244,10 +260,18 @@ impl fmt::Debug for AudioPlayback {
     }
 }
 
+#[derive(nara_ecs::Resource, Default)]
+struct PhysicalVoices(nara_ecs::EntityHashMap<Arc<Mutex<PlayerVoice>>>);
+
 impl AudioPlayback {
+    fn live(&self) -> Option<Arc<Mutex<PlayerVoice>>> {
+        self.voice.as_ref()?.upgrade()
+    }
+
     #[must_use]
     pub fn state(&self) -> PlaybackState {
-        if let Some(voice) = &self.voice {
+        if let Some(live) = self.live() {
+            let voice = live.lock().unwrap();
             if voice.routed.was_stolen() && !self.transport.as_ref().is_some_and(|t| t.virtualizes)
             {
                 return PlaybackState::Stopped;
@@ -256,10 +280,8 @@ impl AudioPlayback {
                 return PlaybackState::Paused;
             }
         }
-        if self.state == PlaybackState::Playing
-            && let Some(track) = &self.transport
-        {
-            if track.bus_paused {
+        if self.state == PlaybackState::Playing && self.transport.is_some() {
+            if self.clock_paused {
                 return PlaybackState::Paused;
             }
             if self.is_virtual() {
@@ -273,8 +295,10 @@ impl AudioPlayback {
     #[must_use]
     pub fn is_virtual(&self) -> bool {
         self.transport.as_ref().is_some_and(|t| {
-            t.residency == Residency::Virtual
-                || (t.virtualizes && self.voice.as_ref().is_some_and(|v| v.routed.was_stolen()))
+            t.virtualizes
+                && self
+                    .live()
+                    .is_none_or(|v| v.lock().unwrap().routed.was_stolen())
         })
     }
 
@@ -304,7 +328,7 @@ impl AudioPlayback {
         {
             return Some(track.position);
         }
-        self.voice.as_ref().map(PlayerVoice::position)
+        self.live().map(|v| v.lock().unwrap().position())
     }
 
     /// Returns the active voice's last submitted linear gain target, including distance, cone,
@@ -324,19 +348,16 @@ impl AudioPlayback {
             .map(|low_pass| low_pass.cutoff_hz as f32)
     }
 
-    fn active_settings(&self) -> Option<&VoiceSettings> {
+    fn active_settings(&self) -> Option<VoiceSettings> {
         if let Some(track) = &self.transport
             && track.virtualizes
         {
-            return Some(&track.settings);
+            return Some(track.settings);
         }
-        self.voice
-            .as_ref()
-            .filter(|voice| {
-                !voice.routed.was_stolen()
-                    && voice.routed.handle.state() != KiraPlaybackState::Stopped
-            })
-            .map(|v| &v.settings)
+        let live = self.live()?;
+        let voice = live.lock().unwrap();
+        (!voice.routed.was_stolen() && voice.routed.handle.state() != KiraPlaybackState::Stopped)
+            .then_some(voice.settings)
     }
 
     #[must_use]
@@ -382,6 +403,9 @@ impl AudioPlayback {
 
     fn reset(&mut self, state: PlaybackState) {
         self.voice = None;
+        self.residency = Residency::Pending;
+        self.finish_pending = state == PlaybackState::Finished;
+        self.resync = false;
         self.transport = None;
         self.state = state;
         self.error = None;
@@ -432,6 +456,18 @@ impl AudioPlayback {
         });
     }
 
+    fn notify_end(&mut self, entity: Entity, player: &AudioPlayer, commands: &mut Commands) {
+        if std::mem::take(&mut self.finish_pending) {
+            commands.trigger(AudioFinished {
+                entity,
+                clip: player.clip,
+            });
+        }
+        if player.despawn_on_finish {
+            commands.entity(entity).try_despawn();
+        }
+    }
+
     fn prepare(
         &mut self,
         player: &AudioPlayer,
@@ -458,15 +494,11 @@ impl AudioPlayback {
             }
             Some(PlaybackCommand::Stop(fade)) => {
                 self.seek = None;
-                if let Some(voice) = &mut self.voice
-                    && !fade.is_zero()
-                    && !voice.paused
-                    && !voice.routed.is_paused()
+                if !fade.is_zero()
+                    && self.state == PlaybackState::Playing
+                    && let Some(t) = &mut self.transport
                 {
-                    if !voice.stopping {
-                        voice.routed.handle.stop(tween(fade));
-                        voice.stopping = true;
-                    }
+                    t.stop_remaining.get_or_insert(fade);
                 } else {
                     self.reset(PlaybackState::Stopped);
                 }
@@ -479,32 +511,48 @@ impl AudioPlayback {
             }
             _ => (),
         }
-        if let Some(voice) = &self.voice {
+        // Kill players and directly scheduled hosts may observe renderer completion.
+        // A fixed virtualizable transport never consults presentation state.
+        if (!tick.virtualizes || tick.direct)
+            && let Some(live) = self.live()
+        {
+            let voice = live.lock().unwrap();
             let stolen = voice.routed.was_stolen();
-            if stolen || voice.routed.handle.state() == KiraPlaybackState::Stopped {
+            if !tick.virtualizes && stolen {
+                self.reset(PlaybackState::Stopped);
+                return Some(PlaybackEnd::Stolen);
+            }
+            if !stolen
+                && voice.routed.handle.state() == KiraPlaybackState::Stopped
+                && (!tick.virtualizes || !voice.settings.looping)
+            {
                 if voice.stopping {
                     self.reset(PlaybackState::Stopped);
                     return None;
                 }
-                if !self.transport.as_ref().is_some_and(|t| t.virtualizes) {
-                    if stolen {
-                        self.reset(PlaybackState::Stopped);
-                        return Some(PlaybackEnd::Stolen);
-                    }
-                    self.reset(PlaybackState::Finished);
-                    return Some(PlaybackEnd::Natural);
-                }
-                self.voice = None;
-            } else if voice.stopping {
-                return None;
+                self.reset(PlaybackState::Finished);
+                return Some(PlaybackEnd::Natural);
             }
         }
         if let Some(track) = &mut self.transport {
-            track.bus_paused = mixer.bus_paused(&track.bus).unwrap_or(false);
-            if self.state != PlaybackState::Paused && !track.bus_paused && track.advance(tick.delta)
-            {
-                self.reset(PlaybackState::Finished);
-                return Some(PlaybackEnd::Natural);
+            let paused = self.state == PlaybackState::Paused
+                || self.clock_paused
+                || (player.clock_mode == AudioClockMode::Realtime
+                    && mixer.bus_paused(&track.bus).unwrap_or(false));
+            if !paused && track.virtualizes {
+                if let Some(remaining) = &mut track.stop_remaining
+                    && !matches!(command, Some(PlaybackCommand::Stop(_)))
+                {
+                    *remaining = remaining.saturating_sub(tick.delta);
+                    if remaining.is_zero() {
+                        self.reset(PlaybackState::Stopped);
+                        return None;
+                    }
+                }
+                if track.advance(tick.delta) {
+                    self.reset(PlaybackState::Finished);
+                    return Some(PlaybackEnd::Natural);
+                }
             }
         } else if self.state == PlaybackState::WaitingForClip {
             let Some(clip) = clips.get(player.clip) else {
@@ -516,7 +564,7 @@ impl AudioPlayback {
                 }
                 return None;
             };
-            self.transport = Some(Transport::new(clip, player, mixer));
+            self.transport = Some(Transport::new(clip, player));
             self.state = PlaybackState::Playing;
         } else {
             return None;
@@ -526,7 +574,7 @@ impl AudioPlayback {
             Some(PlaybackCommand::Resume) => PlaybackState::Playing,
             _ => self.state,
         };
-        let settings = match settings(mixer) {
+        let mut settings = match settings(mixer) {
             Ok(settings) => settings,
             Err(error) => {
                 self.fail(error);
@@ -534,32 +582,19 @@ impl AudioPlayback {
             }
         };
         let track = self.transport.as_mut().unwrap();
-        if tick.virtualizes
-            && !track.virtualizes
-            && let Some(voice) = &self.voice
-        {
-            track.position = voice.position();
-        }
+        self.sends = std::mem::take(&mut settings.spatial_sends);
         track.settings = settings;
         track.virtualizes = tick.virtualizes;
-        if let Some(voice) = &mut self.voice {
-            voice.update(
-                settings,
-                player.clock_mode,
-                self.state == PlaybackState::Paused,
-            );
-        }
         if let Some(seek) = self.seek.take() {
             track.position = seek_position(seek, track.duration, settings.looping);
-            if let Some(voice) = &mut self.voice {
-                voice.seek(track.position);
-            }
+            track.fraction = 0;
+            self.resync = true;
         }
         None
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum PlaybackCommand {
     Play(Duration),
     Pause,
@@ -670,6 +705,7 @@ pub struct AudioFinished {
 pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
     world.init_resource::<Assets<AudioClip>>();
     world.init_resource::<AudioDopplerSettings>();
+    world.init_resource::<PhysicalVoices>();
     world.init_resource::<AudioVoiceBudget>();
     world.init_resource::<AudioVoiceDiagnostics>();
     if !world.contains_resource::<DopplerHistory>() {
@@ -732,6 +768,8 @@ pub struct AudioPlayerUpdate<'w, 's> {
     mixer: ResMut<'w, AudioMixer>,
     budget: Res<'w, AudioVoiceBudget>,
     diagnostics: ResMut<'w, AudioVoiceDiagnostics>,
+    live: ResMut<'w, PhysicalVoices>,
+    identities: Query<'w, 's, &'static EntityIdentity>,
     candidates: Local<'s, Vec<Candidate>>,
     simulation: Option<Res<'w, nara_app::FixedSimulation>>,
     clips: Res<'w, Assets<AudioClip>>,
@@ -769,6 +807,7 @@ impl AudioPlayerUpdate<'_, '_> {
         let first_tick_after_pause = paused_frame
             .is_some_and(|status| time.tick().checked_sub(status.fixed_tick) == Some(1));
         if paused || first_tick_after_pause {
+            self.position_history.host_gameplay.clear();
             self.position_history
                 .for_clock(AudioClockMode::Gameplay)
                 .clear();
@@ -779,11 +818,25 @@ impl AudioPlayerUpdate<'_, '_> {
     fn run(&mut self, clock: Option<AudioClockMode>) {
         use AudioClockMode::{Gameplay, Realtime};
 
-        let gameplay_elapsed = self.gameplay_elapsed();
-        let manual = std::mem::take(&mut self.mixer.manual_delta);
+        // Plugin ticks receive an explicit fixed interval, even when the display is
+        // paused. Only independently scheduled hosts infer pauses from frame status.
+        let gameplay_elapsed = if clock.is_none() && self.simulation.is_none() {
+            self.gameplay_elapsed()
+        } else {
+            self.fixed_time.as_ref().map(|time| time.elapsed())
+        };
+        let simulation = self.simulation.is_some();
+        if simulation && clock == Some(Realtime) {
+            return;
+        }
+        let manual = if simulation {
+            Duration::ZERO
+        } else {
+            std::mem::take(&mut self.mixer.manual_delta)
+        };
         // A directly scheduled host owns both mock clocks. Plugin schedules advance
         // exactly one clock, even when no physical voices need rendering.
-        let (gameplay_delta, realtime_delta) = if clock.is_none() {
+        let (gameplay_delta, realtime_delta) = if clock.is_none() && !manual.is_zero() {
             (manual, manual)
         } else {
             (
@@ -799,12 +852,15 @@ impl AudioPlayerUpdate<'_, '_> {
             .filter_map(|(entity, transforms)| {
                 ListenerPose2d::from_pose(pose_2d(transforms)).map(|pose| (entity, pose))
             })
-            .min_by_key(|(entity, _)| entity.to_bits())
+            .min_by_key(|(entity, _)| {
+                EntityOrderKey::new(*entity, self.identities.get(*entity).ok())
+            })
             .map(|(_, pose)| pose);
-        let listener_3d = select_audio_listener_3d(
+        let listener_3d = ordered_listener_3d(
             self.listeners_3d
                 .iter()
                 .map(|(entity, global, _)| (entity, global)),
+            |entity| self.identities.get(entity).ok(),
         )
         .and_then(|(entity, global)| {
             let (_, _, velocity) = self.listeners_3d.get(entity).ok()?;
@@ -812,7 +868,7 @@ impl AudioPlayerUpdate<'_, '_> {
         });
         let [gameplay_listener, realtime_listener] =
             [(Gameplay, gameplay_elapsed), (Realtime, realtime_elapsed)].map(|(mode, elapsed)| {
-                if clock.is_some_and(|clock| clock != mode) {
+                if (simulation && mode == Realtime) || clock.is_some_and(|clock| clock != mode) {
                     return None;
                 }
                 let (entity, global, velocity) = listener_3d?;
@@ -825,7 +881,7 @@ impl AudioPlayerUpdate<'_, '_> {
                 });
                 ListenerPose3d::from_global(global, velocity.or(estimated.as_ref()))
             });
-        let zones_active = self.mixer.has_reverb_sends();
+        let zones_active = !simulation && self.mixer.has_reverb_sends();
         let mut zones_resolved = false;
 
         for (
@@ -848,11 +904,23 @@ impl AudioPlayerUpdate<'_, '_> {
                 // Replay never kills, despawns or retargets a live presentation voice.
                 continue;
             }
+            if !simulation && playback.finish_pending {
+                playback.notify_end(entity, player, &mut self.commands);
+            }
             if clock.is_some_and(|mode| player.clock_mode != mode) {
                 // Share the budget across both clocks without ticking the other transport.
-                playback.enqueue(entity, &self.mixer, &self.budget, &mut self.candidates);
+                playback.enqueue(
+                    entity,
+                    self.identities.get(entity).ok(),
+                    &self.mixer,
+                    &self.budget,
+                    &mut self.candidates,
+                );
                 continue;
             }
+            playback.clock_paused = player.clock_mode == Gameplay
+                && gameplay_elapsed.is_none()
+                && self.fixed_time.is_some();
             let (listener_3d, elapsed) = match player.clock_mode {
                 Gameplay => (gameplay_listener, gameplay_elapsed),
                 Realtime => (realtime_listener, realtime_elapsed),
@@ -861,11 +929,12 @@ impl AudioPlayerUpdate<'_, '_> {
                 .filter(|spatial| spatial.doppler_factor > 0.0)
                 .and(global_3d)
                 .and_then(|pose| {
-                    self.position_history.for_clock(player.clock_mode).sample(
-                        entity,
-                        pose.translation(),
-                        elapsed?,
-                    )
+                    let history = if !virtualizes && player.clock_mode == Gameplay {
+                        &mut self.position_history.host_gameplay
+                    } else {
+                        self.position_history.for_clock(player.clock_mode)
+                    };
+                    history.sample(entity, pose.translation(), elapsed?)
                 });
             let velocity = velocity.or(estimated.as_ref());
             let settings = |mixer: &AudioMixer| {
@@ -918,39 +987,78 @@ impl AudioPlayerUpdate<'_, '_> {
                 Gameplay => gameplay_delta,
                 Realtime => realtime_delta,
             };
-            if let Some(end) = playback.prepare(
-                player,
-                settings,
-                &self.clips,
-                self.states.as_deref(),
-                &self.mixer,
-                budget::Tick { delta, virtualizes },
-            ) {
-                if matches!(end, PlaybackEnd::Natural) {
-                    self.commands.trigger(AudioFinished {
-                        entity,
-                        clip: player.clip,
-                    });
-                }
-                if player.despawn_on_finish {
-                    self.commands.entity(entity).try_despawn();
-                }
+            if playback
+                .prepare(
+                    player,
+                    settings,
+                    &self.clips,
+                    self.states.as_deref(),
+                    &self.mixer,
+                    budget::Tick {
+                        delta,
+                        virtualizes,
+                        direct: clock.is_none() && !simulation,
+                    },
+                )
+                .is_some()
+                && !simulation
+            {
+                playback.notify_end(entity, player, &mut self.commands);
             }
-            playback.enqueue(entity, &self.mixer, &self.budget, &mut self.candidates);
+            if simulation {
+                playback.resync = true;
+            } else {
+                playback.enqueue(
+                    entity,
+                    self.identities.get(entity).ok(),
+                    &self.mixer,
+                    &self.budget,
+                    &mut self.candidates,
+                );
+            }
         }
-        self.allocate();
+        if !simulation {
+            self.allocate();
+        }
         for mode in [Gameplay, Realtime] {
-            if clock.is_none_or(|clock| clock == mode) {
+            if clock.is_none_or(|clock| clock == mode) && !(simulation && mode == Realtime) {
+                if mode == Gameplay && !simulation {
+                    self.position_history.host_gameplay.commit();
+                }
                 self.position_history.for_clock(mode).commit();
             }
         }
     }
 }
 
+/// Realizes the latest logical checkpoint without ticking either clock. Hosts that
+/// drive simulation-only batches can call this once after the final replay tick.
+pub fn reconcile_audio_voices(mut update: AudioPlayerUpdate) {
+    if update.simulation.is_some() {
+        return;
+    }
+    update.candidates.clear();
+    for (entity, player, mut playback, ..) in &mut update.players {
+        if playback.finish_pending {
+            playback.notify_end(entity, player, &mut update.commands);
+        }
+        playback.enqueue(
+            entity,
+            update.identities.get(entity).ok(),
+            &update.mixer,
+            &update.budget,
+            &mut update.candidates,
+        );
+    }
+    update.allocate();
+}
+
 /// Submits commands and observes natural completion for all players when scheduled directly.
 /// Run after scene propagation and any host-owned mock audio clock advance. When present,
 /// [`FixedTime`] and [`RealTime`] supply the Doppler sample times for gameplay and realtime
-/// players, respectively. Without those clocks, spatial audio still uses explicit velocities.
+/// players, respectively. These deltas also advance directly scheduled logical transports
+/// when no mock advance was supplied. Hosts without clocks can submit a delta using
+/// [`AudioMixer::advance_logical`].
 pub fn update_audio_players(mut players: AudioPlayerUpdate) {
     players.run(None);
 }
@@ -959,8 +1067,12 @@ pub(super) fn sync_player_clocks(
     players: Query<(&AudioPlayer, &AudioPlayback), Changed<AudioPlayer>>,
 ) {
     for (player, playback) in &players {
-        if let Some(voice) = &playback.voice {
-            voice.routed.set_clock_mode(player.clock_mode);
+        if let Some(voice) = playback.live() {
+            voice
+                .lock()
+                .unwrap()
+                .routed
+                .set_clock_mode(player.clock_mode);
         }
     }
 }
@@ -988,10 +1100,172 @@ mod tests {
 
     const IMPULSE_DURATION: Duration = Duration::from_millis(1);
 
+    #[test]
+    fn wide_pitch_arithmetic_wraps_and_accumulates_quarter_nanoseconds() {
+        let player = AudioPlayer::new(allocate_anonymous_handle().unwrap());
+        let mut t = Transport::new(&impulse(), &player);
+        t.virtualizes = true;
+        t.settings.pitch = 4.0;
+        t.settings.looping = true;
+        t.duration = Duration::from_millis(173);
+        let huge = Duration::from_secs(1 << 62);
+        assert!(!t.advance(huge));
+        assert_eq!(
+            t.position.as_nanos(),
+            huge.as_nanos() * 4 % t.duration.as_nanos()
+        );
+        t.settings.looping = false;
+        assert!(t.advance(huge));
+        t.settings.pitch = 0.25;
+        t.position = Duration::ZERO;
+        for i in 1..=8 {
+            assert!(!t.advance(Duration::from_nanos(1)));
+            assert_eq!(t.position, Duration::from_nanos(i / 4));
+        }
+    }
+
+    #[test]
+    fn fixed_replay_preserves_live_handle_and_unchanged_checkpoint_ticks() {
+        use nara_ecs::bevy_ecs::change_detection::DetectChanges;
+        let mut app = nara_app::App::new();
+        app.add_plugin(crate::AudioPlugin::mock()).unwrap();
+        let world = app.world_mut().unwrap();
+        let clip = allocate_anonymous_handle().unwrap();
+        world
+            .resource_mut::<Assets<AudioClip>>()
+            .insert(clip, impulse());
+        let e = world
+            .spawn(
+                AudioPlayer::new(clip)
+                    .with_looping(true)
+                    .with_virtualization(VoiceVirtualization::Virtualize),
+            )
+            .id();
+        let step = Duration::from_micros(100);
+        app.step_fixed(step).unwrap();
+        let checkpoint = app.capture_fixed_timeline().unwrap();
+        let ticks = |world: &World| {
+            let row = world.entity(e);
+            (
+                row.get_ref::<AudioPlayer>().unwrap().last_changed(),
+                row.get_ref::<AudioPlayback>().unwrap().last_changed(),
+                world.resource_ref::<DopplerHistory>().last_changed(),
+            )
+        };
+        let before = ticks(app.world());
+        let weak = app
+            .world()
+            .get::<AudioPlayback>(e)
+            .unwrap()
+            .voice
+            .clone()
+            .unwrap();
+        app.restore_fixed_timeline(&checkpoint).unwrap();
+        assert_eq!(ticks(app.world()), before);
+        assert!(
+            weak.ptr_eq(
+                app.world()
+                    .get::<AudioPlayback>(e)
+                    .unwrap()
+                    .voice
+                    .as_ref()
+                    .unwrap()
+            )
+        );
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 0;
+        world.get_mut::<AudioPlayer>(e).unwrap().volume = 0.25;
+        world.get_mut::<AudioPlayback>(e).unwrap().pause();
+        world.get_mut::<AudioPlayback>(e).unwrap().seek(step * 5);
+        app.step_fixed_simulation(step).unwrap();
+        let p = app.world().get::<AudioPlayback>(e).unwrap();
+        assert!(p.is_paused());
+        assert_eq!(p.position(), Some(step * 5));
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AudioPlayback>(e)
+            .unwrap()
+            .resume();
+        app.step_fixed_simulation(step).unwrap();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AudioPlayback>(e)
+            .unwrap()
+            .stop_with_fade(step * 4);
+        app.step_fixed_simulation(step).unwrap();
+        {
+            let live = weak.upgrade().unwrap();
+            let v = live.lock().unwrap();
+            assert!(!v.paused && !v.stopping && v.paused_seek.is_none());
+            assert_eq!(v.settings.gain, 1.0);
+            assert_eq!(v.position(), Duration::ZERO);
+        }
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<AudioVoiceBudget>()
+            .max_physical_voices = 1;
+        app.world_mut()
+            .unwrap()
+            .run_system_once(reconcile_audio_voices)
+            .unwrap();
+        let live = weak.upgrade().unwrap();
+        let v = live.lock().unwrap();
+        assert!(v.stopping);
+        assert_eq!(v.settings.gain, 0.25);
+    }
+
+    #[test]
+    fn only_gameplay_doppler_history_changes_the_fixed_digest() {
+        let mut app = nara_app::App::new();
+        app.add_plugin(crate::AudioPlugin::mock()).unwrap();
+        let world = app.world_mut().unwrap();
+        let e = world
+            .spawn((AudioListener3d, GlobalTransform3d::IDENTITY))
+            .id();
+        let digest = |app: &nara_app::App| {
+            let mut bytes = nara_app::FixedBytes::new(&|_| Some(1));
+            app.encode_fixed_checkpoints(&[e], &mut bytes);
+            bytes.try_finish().unwrap()
+        };
+        let checkpoint = app.capture_fixed_timeline().unwrap();
+        let initial = digest(&app);
+        for mode in [AudioClockMode::Realtime, AudioClockMode::Gameplay] {
+            let mut history = app.world_mut().unwrap().resource_mut::<DopplerHistory>();
+            let samples = history.for_clock(mode);
+            samples.sample(e, Vec3::Z, IMPULSE_DURATION);
+            samples.commit();
+            assert_eq!(initial == digest(&app), mode == AudioClockMode::Realtime);
+        }
+        app.restore_fixed_timeline(&checkpoint).unwrap();
+        assert_eq!(initial, digest(&app));
+    }
+
+    #[test]
+    fn direct_renderer_completion_without_any_reported_delta_does_not_restart() {
+        let mut world = World::new();
+        setup_audio(&mut world, AudioMixer::mock().unwrap());
+        let clip = allocate_anonymous_handle().unwrap();
+        world
+            .resource_mut::<Assets<AudioClip>>()
+            .insert(clip, impulse());
+        let e = world
+            .spawn(AudioPlayer::new(clip).with_virtualization(VoiceVirtualization::Virtualize))
+            .id();
+        world.run_system_once(update_audio_players).unwrap();
+        world
+            .resource_mut::<AudioMixer>()
+            .advance_clock(IMPULSE_DURATION * 3, AudioClockMode::Gameplay);
+        for _ in 0..2 {
+            world.run_system_once(update_audio_players).unwrap();
+            assert!(world.get::<AudioPlayback>(e).unwrap().is_finished());
+            assert_eq!(world.resource::<AudioVoiceDiagnostics>().physical_voices, 0);
+        }
+    }
+
     fn impulse() -> AudioClip {
         let mut frames = [Frame::ZERO; 48];
         frames[0] = Frame::from_mono(0.5);
-        AudioClip(StaticSoundData {
+        AudioClip::from_data(StaticSoundData {
             sample_rate: 48_000,
             frames: frames.into(),
             settings: Default::default(),
@@ -1006,7 +1280,7 @@ mod tests {
         let clip = allocate_anonymous_handle().unwrap();
         world.resource_mut::<Assets<AudioClip>>().insert(
             clip,
-            AudioClip(StaticSoundData {
+            AudioClip::from_data(StaticSoundData {
                 sample_rate: 48000,
                 frames: vec![Frame::from_mono(0.5); 4800].into(),
                 settings: Default::default(),
@@ -1031,12 +1305,8 @@ mod tests {
         world
             .resource_mut::<AudioMixer>()
             .advance_mock(Duration::from_millis(10));
-        let voice = world
-            .get::<AudioPlayback>(emitter)
-            .unwrap()
-            .voice
-            .as_ref()
-            .unwrap();
+        let voice = world.get::<AudioPlayback>(emitter).unwrap().live().unwrap();
+        let voice = voice.lock().unwrap();
         assert_eq!(voice.settings.fade_in, Duration::from_millis(5));
         assert_eq!(voice.settings.start, Duration::from_millis(43));
         assert!(voice.position().abs_diff(Duration::from_millis(53)) < Duration::from_millis(1));
@@ -1177,8 +1447,9 @@ mod tests {
             app.world()
                 .get::<AudioPlayback>(entity)
                 .unwrap()
-                .voice
-                .as_ref()
+                .live()
+                .unwrap()
+                .lock()
                 .unwrap()
                 .settings
         };
@@ -1295,6 +1566,7 @@ mod tests {
         let tick = || budget::Tick {
             delta: Duration::ZERO,
             virtualizes: false,
+            direct: true,
         };
         let scans = Cell::new(0);
         let settings = |mixer: &AudioMixer| {
@@ -1320,7 +1592,7 @@ mod tests {
         assert_eq!(scans.get(), 0);
         clips.insert(clip, impulse());
         playback.prepare(&player, settings, &clips, None, &mixer, tick());
-        playback.materialize(&mut mixer).unwrap();
+        let _live = playback.materialize(&mut mixer).unwrap();
         assert_eq!(playback.state(), PlaybackState::Playing);
         assert!(playback.is_playing());
         assert_eq!(scans.get(), 1);

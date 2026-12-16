@@ -15,7 +15,7 @@ const VERSION: u16 = 1;
 const PREFIX_BYTES: usize = 32;
 const DIGEST_BYTES: usize = 32;
 const RECEIPT_BYTES: usize = 25;
-const RECEIPT_LIMIT: usize = 16;
+pub(crate) const RECEIPT_LIMIT: usize = 16;
 
 #[derive(Debug, Clone)]
 pub(super) struct MigrationEvidence {

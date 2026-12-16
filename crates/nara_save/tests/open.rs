@@ -87,3 +87,29 @@ fn validates_before_creating_and_reports_path_errors() {
         Err(SaveError::UnsafePath(_) | SaveError::Io { .. })
     ));
 }
+
+#[test]
+fn directory_probe_respects_effective_create_rights_and_leaves_no_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let original = fs::metadata(path).unwrap().permissions();
+    let mut restricted = original.clone();
+    restricted.set_readonly(true);
+    fs::set_permissions(path, restricted).unwrap();
+    // Windows directory attributes and privileged Unix accounts may still allow creation.
+    let probe = path.join("control");
+    let control = fs::File::create_new(&probe).map(drop);
+    let opened = Saves::open_in_dir_default(path, "west");
+    fs::set_permissions(path, original).unwrap();
+    match control {
+        Ok(()) => {
+            fs::remove_file(probe).unwrap();
+            assert!(opened.is_ok());
+        }
+        Err(e) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(matches!(opened, Err(SaveError::PermissionDenied)));
+        }
+    }
+    assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+}

@@ -611,7 +611,7 @@ fn step_until(app: &mut App, ready: impl Fn(&App) -> bool) {
     );
 }
 
-fn opus() -> AudioStream {
+pub(super) fn opus() -> AudioStream {
     AudioStream::from_bytes(opus_bytes()).unwrap()
 }
 

@@ -1,7 +1,7 @@
 use super::mock_audio::add_tone;
 use nara_app::{App, FixedBytes};
 use nara_audio::prelude::*;
-use nara_ecs::Entity;
+use nara_ecs::{Entity, bevy_ecs::system::RunSystemOnce};
 use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
 use std::time::Duration;
 
@@ -51,7 +51,12 @@ fn harbor_500_spatial_loops_keep_phase_and_replay_every_allocation() {
             if replay {
                 app.restore_fixed_timeline(&checkpoint).unwrap();
                 assert_eq!(digest(&app, &emitters), baseline);
+                app.world_mut()
+                    .unwrap()
+                    .run_system_once(nara_audio::reconcile_audio_voices)
+                    .unwrap();
             }
+            let initial = *app.world().resource::<AudioVoiceDiagnostics>();
             let mut promoted = 0;
             let mut demoted = 0;
             let mut physical = [false; 500];
@@ -65,7 +70,17 @@ fn harbor_500_spatial_loops_keep_phase_and_replay_every_allocation() {
                         .translation
                         .x = x;
                     if replay {
+                        let before = *app.world().resource::<AudioVoiceDiagnostics>();
                         app.step_fixed_simulation(STEP).unwrap();
+                        assert_eq!(*app.world().resource::<AudioVoiceDiagnostics>(), before);
+                        assert!(
+                            digest(&app, &emitters) == frames[tick as usize],
+                            "simulation diverged at {tick}"
+                        );
+                        app.world_mut()
+                            .unwrap()
+                            .run_system_once(nara_audio::reconcile_audio_voices)
+                            .unwrap();
                     } else {
                         app.step_fixed(STEP).unwrap();
                     }
@@ -95,7 +110,10 @@ fn harbor_500_spatial_loops_keep_phase_and_replay_every_allocation() {
                 }
                 assert_eq!(physical.iter().filter(|&&v| v).count(), limit);
                 assert_eq!(
-                    (diagnostics.promotions, diagnostics.demotions),
+                    (
+                        diagnostics.promotions - initial.promotions,
+                        diagnostics.demotions - initial.demotions
+                    ),
                     (promoted, demoted)
                 );
                 match tick {
@@ -224,6 +242,19 @@ fn virtual_clocks_pause_seek_wrap_and_finish() {
     let before = phase(&app, game);
     app.update_with_delta(STEP * 5).unwrap();
     assert_eq!(phase(&app, game), before);
+    let paused = app.world().get::<AudioPlayback>(game).unwrap();
+    assert!(paused.is_paused() && paused.is_virtual());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_app::RuntimeTimeSettings>()
+        .set_paused(false);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let resumed = app.world().get::<AudioPlayback>(game).unwrap();
+    assert!(!resumed.is_paused() && resumed.is_virtual());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_app::RuntimeTimeSettings>()
+        .set_paused(true);
     assert_eq!(phase(&app, real), Duration::from_millis(26));
     let mut playback = app
         .world_mut()
@@ -341,4 +372,412 @@ fn equal_scores_use_entity_order_and_only_a_clear_challenger_displaces_the_winne
             displaced
         );
     }
+}
+
+fn loop_player(world: &mut nara_ecs::World) -> AudioPlayer {
+    AudioPlayer::new(add_tone(world, 173))
+        .with_looping(true)
+        .with_virtualization(VoiceVirtualization::Virtualize)
+}
+
+#[test]
+fn mixed_competitors_and_mixer_overrides_do_not_change_fixed_replay() {
+    for case in 0..3 {
+        let mut app = App::new();
+        app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let player = loop_player(world);
+        let e = world
+            .spawn((
+                player.clone(),
+                SpatialAudio3d::default(),
+                Transform3d::from_xyz(2., 0., 0.),
+            ))
+            .id();
+        let listener = world.spawn((AudioListener3d, Transform3d::IDENTITY)).id();
+        world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 1;
+        match case {
+            0 => {
+                world.spawn(
+                    player
+                        .with_priority(9)
+                        .with_virtualization(VoiceVirtualization::Kill),
+                );
+            }
+            1 => {
+                world.spawn(
+                    player
+                        .with_priority(9)
+                        .with_clock_mode(AudioClockMode::Realtime),
+                );
+            }
+            _ => {
+                let clip = world
+                    .resource::<nara_asset::Assets<AudioClip>>()
+                    .get(player.clip)
+                    .unwrap()
+                    .clone();
+                for _ in 0..128 {
+                    world
+                        .resource_mut::<AudioMixer>()
+                        .play_one_shot_with(&clip, OneShotOptions::default().with_priority(10))
+                        .unwrap();
+                }
+            }
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        app.step_fixed(STEP).unwrap();
+        assert!(app.world().get::<AudioPlayback>(e).unwrap().is_virtual());
+        let checkpoint = app.capture_fixed_timeline().unwrap();
+        let base = digest(&app, &[e]);
+        let world = app.world_mut().unwrap();
+        let mut mixer = world.resource_mut::<AudioMixer>();
+        mixer.set_bus_muted(&AudioBusId::SFX, true).unwrap();
+        mixer.set_bus_volume(&AudioBusId::MASTER, 0.25).unwrap();
+        mixer.pause_bus(&AudioBusId::SFX).unwrap();
+        assert_eq!(base, digest(&app, &[e]));
+        app.step_fixed(STEP).unwrap();
+        let expected = digest(&app, &[e]);
+        assert_eq!(
+            app.world().get::<AudioPlayback>(e).unwrap().position(),
+            Some(STEP)
+        );
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(listener)
+            .unwrap()
+            .translation
+            .x = 9.;
+        assert_ne!(expected, digest(&app, &[e]));
+        app.world_mut()
+            .unwrap()
+            .get_mut::<SpatialAudio3d>(e)
+            .unwrap()
+            .max_distance = 7.;
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<nara_app::RuntimeTimeSettings>()
+            .set_paused(true);
+        app.restore_fixed_timeline(&checkpoint).unwrap();
+        assert_eq!(base, digest(&app, &[e]));
+        assert_eq!(
+            app.world()
+                .get::<Transform3d>(listener)
+                .unwrap()
+                .translation
+                .x,
+            0.
+        );
+        assert_eq!(
+            *app.world().get::<SpatialAudio3d>(e).unwrap(),
+            SpatialAudio3d::default()
+        );
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<AudioMixer>()
+            .resume_bus(&AudioBusId::SFX)
+            .unwrap();
+        app.step_fixed_simulation(STEP).unwrap();
+        assert_eq!(expected, digest(&app, &[e]));
+    }
+}
+
+#[test]
+fn ownership_transitions_restore_existing_host_players_in_both_directions() {
+    for case in 0..3 {
+        let mut app = App::new();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        let world = app.world_mut().unwrap();
+        let mut fixed = loop_player(world);
+        if case == 2 {
+            fixed.virtualization = None;
+        }
+        let host = match case {
+            0 => fixed.clone().with_clock_mode(AudioClockMode::Realtime),
+            1 => fixed.clone().with_virtualization(VoiceVirtualization::Kill),
+            _ => fixed.clone(),
+        };
+        let e = world.spawn(host.clone()).id();
+        app.update_with_delta(STEP * 2).unwrap();
+        let before = app.capture_fixed_timeline().unwrap();
+        app.world_mut()
+            .unwrap()
+            .entity_mut(e)
+            .insert((fixed.clone(), SpatialAudio3d::default()));
+        app.step_fixed_simulation(STEP).unwrap();
+        let during = app.capture_fixed_timeline().unwrap();
+        app.restore_fixed_timeline(&before).unwrap();
+        assert_eq!(app.world().get::<AudioPlayer>(e), Some(&host));
+        assert!(app.world().get::<SpatialAudio3d>(e).is_none());
+        app.restore_fixed_timeline(&during).unwrap();
+        assert_eq!(app.world().get::<AudioPlayer>(e), Some(&fixed));
+        assert!(app.world().get::<SpatialAudio3d>(e).is_some());
+    }
+}
+
+#[test]
+fn authored_ids_order_listeners_and_competing_voices_across_spawn_orders() {
+    use nara_scene::EntityIdentity;
+    let identity = |n: u32| EntityIdentity(format!("{n:032x}").parse().unwrap());
+    for order in [[1, 2], [2, 1]] {
+        let mut app = App::new();
+        app.add_plugins((Spatial3dPlugin, AudioPlugin::mock()))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let player = loop_player(world);
+        world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 1;
+        let pair = order.map(|id| {
+            world.spawn((
+                identity(id),
+                AudioListener3d,
+                Transform3d::from_xyz(if id == 1 { 0. } else { 1000. }, 0., 0.),
+            ));
+            world
+                .spawn((
+                    identity(id + 2),
+                    player.clone(),
+                    SpatialAudio3d::default(),
+                    Transform3d::IDENTITY,
+                ))
+                .id()
+        });
+        app.step_fixed(STEP).unwrap();
+        for (e, id) in pair.into_iter().zip(order) {
+            let playback = app.world().get::<AudioPlayback>(e).unwrap();
+            assert_eq!(playback.effective_gain(), Some(1.));
+            assert_eq!(playback.is_virtual(), id == 2);
+        }
+    }
+}
+
+#[test]
+fn disabled_players_release_slots_even_with_custom_filters_and_zero_budget() {
+    use nara_ecs::{Component, bevy_ecs::entity_disabling::Disabled};
+    #[derive(Component)]
+    struct Hidden;
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<Hidden>();
+    world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 1;
+    let player = loop_player(world);
+    let first = world.spawn(player.clone().with_priority(2)).id();
+    let other = world.spawn(player).id();
+    for step in 0..5 {
+        let world = app.world_mut().unwrap();
+        match step {
+            1 => {
+                world.entity_mut(first).insert(Disabled);
+            }
+            2 => {
+                world.entity_mut(first).remove::<Disabled>();
+            }
+            3 => {
+                world.entity_mut(first).insert(Hidden);
+                world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 0;
+            }
+            4 => {
+                world.entity_mut(first).remove::<Hidden>();
+                world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 1;
+            }
+            _ => (),
+        }
+        app.step_fixed(STEP).unwrap();
+        let world = app.world();
+        assert_eq!(
+            world.resource::<AudioVoiceDiagnostics>().physical_voices,
+            usize::from(step != 3)
+        );
+        assert_eq!(
+            world.get::<AudioPlayback>(first).unwrap().is_virtual(),
+            step == 1 || step == 3
+        );
+        assert_eq!(
+            world.get::<AudioPlayback>(other).unwrap().is_virtual(),
+            step != 1
+        );
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn blocked_sfx_refunds_budget_to_voice_and_preserves_reserved_stream() {
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    let player = loop_player(world);
+    let clip = world
+        .resource::<nara_asset::Assets<AudioClip>>()
+        .get(player.clip)
+        .unwrap()
+        .clone();
+    let mut mixer = world.resource_mut::<AudioMixer>();
+    let stream = super::mock_stream::opus();
+    let reserved = mixer
+        .play_stream(&stream, &AudioBusId::SFX, Default::default())
+        .unwrap();
+    for _ in 0..127 {
+        mixer
+            .play_one_shot_with(&clip, OneShotOptions::default().with_priority(255))
+            .unwrap();
+    }
+    world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 1;
+    let blocked = world.spawn(player.clone().with_priority(255)).id();
+    let fallback = world.spawn(player.with_bus(AudioBusId::VOICE)).id();
+    app.step_fixed(STEP).unwrap();
+    assert!(
+        app.world()
+            .get::<AudioPlayback>(blocked)
+            .unwrap()
+            .is_virtual()
+    );
+    assert!(
+        !app.world()
+            .get::<AudioPlayback>(fallback)
+            .unwrap()
+            .is_virtual()
+    );
+    assert_eq!(
+        app.world()
+            .resource::<AudioVoiceDiagnostics>()
+            .physical_voices,
+        1
+    );
+    assert_eq!(reserved.state(), PlaybackState::Playing);
+}
+
+#[test]
+fn same_pass_preemption_counts_only_live_voices() {
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    let player = loop_player(world);
+    world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 129;
+    let mut all: Vec<_> = (0..128).map(|_| world.spawn(player.clone()).id()).collect();
+    app.step_fixed(STEP).unwrap();
+    let winner = app.world_mut().unwrap().spawn(player.with_priority(5)).id();
+    all.push(winner);
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let d = world.resource::<AudioVoiceDiagnostics>();
+    assert_eq!(
+        (d.physical_voices, d.virtual_voices, d.demotions),
+        (128, 1, 1)
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|&&e| world.get::<AudioPlayback>(e).unwrap().is_virtual())
+            .count(),
+        1
+    );
+    assert!(!world.get::<AudioPlayback>(winner).unwrap().is_virtual());
+}
+
+#[test]
+fn direct_logical_delta_finishes_once_and_wakes_loop_in_phase() {
+    let mut world = nara_ecs::World::new();
+    nara_audio::setup_audio(&mut world, AudioMixer::mock().unwrap());
+    let player = loop_player(&mut world);
+    let once = world.spawn(player.clone().with_looping(false)).id();
+    let looping = world.spawn(player).id();
+    world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 0;
+    world
+        .run_system_once(nara_audio::update_audio_players)
+        .unwrap();
+    world
+        .resource_mut::<AudioMixer>()
+        .advance_logical(Duration::from_millis(400));
+    world.resource_mut::<AudioVoiceBudget>().max_physical_voices = 2;
+    for _ in 0..3 {
+        world
+            .run_system_once(nara_audio::update_audio_players)
+            .unwrap();
+        assert!(world.get::<AudioPlayback>(once).unwrap().is_finished());
+        assert_eq!(
+            world.get::<AudioPlayback>(looping).unwrap().position(),
+            Some(Duration::from_millis(54))
+        );
+        assert_eq!(world.resource::<AudioVoiceDiagnostics>().physical_voices, 1);
+    }
+}
+
+#[test]
+fn fade_rewinds_with_remaining_time_and_clip_fingerprint_changes_digest() {
+    use nara_asset::{Assets, allocate_anonymous_handle};
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    let player = loop_player(world);
+    let e = world.spawn(player.clone()).id();
+    let other = allocate_anonymous_handle().unwrap();
+    let mut bytes = super::mock_audio::tone_wav(173);
+    bytes[44] ^= 1;
+    world
+        .resource_mut::<Assets<AudioClip>>()
+        .insert(other, AudioClip::from_bytes(bytes).unwrap());
+    let initial = digest(&app, &[e]);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioPlayer>(e)
+        .unwrap()
+        .clip = other;
+    assert_ne!(initial, digest(&app, &[e]));
+    app.step_fixed(STEP).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioPlayback>(e)
+        .unwrap()
+        .stop_with_fade(STEP * 4);
+    app.step_fixed(STEP).unwrap();
+    app.step_fixed(STEP).unwrap();
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    let middle = digest(&app, &[e]);
+    for replay in [false, true] {
+        if replay {
+            app.restore_fixed_timeline(&checkpoint).unwrap();
+            assert_eq!(middle, digest(&app, &[e]));
+        }
+        for i in 1..=3 {
+            if replay {
+                app.step_fixed_simulation(STEP).unwrap();
+            } else {
+                app.step_fixed(STEP).unwrap();
+            }
+            assert_eq!(
+                app.world().get::<AudioPlayback>(e).unwrap().state() == PlaybackState::Stopped,
+                i == 3
+            );
+        }
+    }
+}
+
+#[test]
+fn simulation_only_finishes_are_observed_once_at_presentation() {
+    use nara_ecs::{On, ResMut, Resource};
+    #[derive(Default, Resource)]
+    struct Notifications(usize);
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.init_resource::<Notifications>();
+    world.add_observer(|_: On<AudioFinished>, mut count: ResMut<Notifications>| count.0 += 1);
+    let clip = add_tone(world, 5);
+    let e = world
+        .spawn(AudioPlayer::one_shot(clip).with_virtualization(VoiceVirtualization::Virtualize))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    for _ in 0..2 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    assert_eq!(app.world().resource::<Notifications>().0, 0);
+    assert!(app.world().get::<AudioPlayback>(e).unwrap().is_finished());
+    for _ in 0..2 {
+        app.world_mut()
+            .unwrap()
+            .run_system_once(nara_audio::reconcile_audio_voices)
+            .unwrap();
+    }
+    assert_eq!(app.world().resource::<Notifications>().0, 1);
+    assert!(app.world().get_entity(e).is_err());
 }

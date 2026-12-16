@@ -65,7 +65,7 @@ pub use nara_scene::spatial::{
 pub use one_shot::{AudioClipBank, OneShot, OneShotOptions};
 pub use player::{
     AudioFinished, AudioPlayback, AudioPlayer, AudioVoiceBudget, AudioVoiceDiagnostics,
-    PlaybackState, VoiceVirtualization, setup_audio, update_audio_players,
+    PlaybackState, VoiceVirtualization, reconcile_audio_voices, setup_audio, update_audio_players,
 };
 pub use plugin::{AUDIO_PLUGIN_ID, AudioPlugin, AudioSpatialSet, builtin_audio_schemas};
 pub use source::AudioClipSource;

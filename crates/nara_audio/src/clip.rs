@@ -31,9 +31,24 @@ pub enum AudioCodec {
 
 /// A decoded PCM WAV, Ogg Vorbis, or Ogg Opus asset with shared, immutable samples.
 #[derive(Clone)]
-pub struct AudioClip(pub(super) StaticSoundData);
+pub struct AudioClip(pub(super) StaticSoundData, pub(super) u64);
 
 impl AudioClip {
+    // FNV-1a over canonical little-endian PCM. Compute once per immutable revision,
+    // never once per emitter or per fixed digest.
+    pub(super) fn from_data(data: StaticSoundData) -> Self {
+        let mut hash = 0xcbf29ce484222325u64;
+        let samples = data
+            .frames
+            .iter()
+            .flat_map(|f| [f.left, f.right])
+            .flat_map(f32::to_le_bytes);
+        for byte in data.sample_rate.to_le_bytes().into_iter().chain(samples) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+        Self(data, hash)
+    }
+
     /// Decodes a complete clip from memory with up to 128 MiB of stereo PCM frames.
     pub fn from_bytes(bytes: impl AsRef<[u8]> + Send + Sync) -> Result<Self, AudioClipError> {
         Self::decode(bytes.as_ref(), None)
@@ -61,7 +76,7 @@ impl AudioClip {
     fn decode(bytes: &[u8], header: Option<&AudioMetadata>) -> Result<Self, AudioClipError> {
         let mut frames = Vec::new();
         let metadata = decode::source(bytes, header, Some(&mut frames))?;
-        Ok(Self(StaticSoundData {
+        Ok(Self::from_data(StaticSoundData {
             sample_rate: metadata.sample_rate,
             // Kira needs an Arc slice. The conversion can briefly hold two bounded PCM buffers.
             frames: frames.into(),

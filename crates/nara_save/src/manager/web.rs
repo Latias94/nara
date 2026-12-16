@@ -22,6 +22,12 @@ use crate::ResilientWebSaveBackend;
 /// Operation IDs belong to the same storage lifetime as the backend.
 pub trait ManagedBackend: SaveBackend + Send + Sync + 'static {
     fn operation_id(&self) -> Result<SaveOperationId, SaveError>;
+    fn storage_coordinates(&self) -> Option<(&str, &str)> {
+        None
+    }
+    fn write_unavailable_reason(&self) -> Option<&SaveError> {
+        None
+    }
     fn changed(&self) -> bool {
         false
     }
@@ -39,12 +45,24 @@ impl ManagedBackend for crate::MemorySaveBackend {
 
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 impl ManagedBackend for crate::IndexedDbSaveBackend {
+    fn storage_coordinates(&self) -> Option<(&str, &str)> {
+        Some(self.coordinates())
+    }
+    fn write_unavailable_reason(&self) -> Option<&SaveError> {
+        Self::write_unavailable_reason(self)
+    }
     fn operation_id(&self) -> Result<SaveOperationId, SaveError> {
         self.new_operation_id()
     }
 }
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 impl ManagedBackend for ResilientWebSaveBackend {
+    fn storage_coordinates(&self) -> Option<(&str, &str)> {
+        self.namespace().zip(self.role())
+    }
+    fn write_unavailable_reason(&self) -> Option<&SaveError> {
+        Self::write_unavailable_reason(self)
+    }
     fn operation_id(&self) -> Result<SaveOperationId, SaveError> {
         self.new_operation_id()
     }
@@ -174,7 +192,12 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         config: SaveManagerConfig<T>,
         store: SaveStore<B>,
     ) -> Result<Self, SaveError> {
+        let reason = store
+            .backend()
+            .write_unavailable_reason()
+            .map(ToString::to_string);
         let mut session = Session::new(&config, store);
+        session.set_read_only_reason(reason);
         session.advance(ManagedBackend::operation_id, false).await?;
         Ok(Self::loaded(config, session))
     }

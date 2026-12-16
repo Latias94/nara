@@ -13,6 +13,9 @@ use super::{
     wire::{self, SaveFile, SaveSchema},
 };
 
+// One fresh ID beyond the full receipt window suffices for a sequential allocator.
+pub(crate) const ID_RETRIES: usize = crate::record::RECEIPT_LIMIT;
+
 /// The raw copies and the baseline of a slot, including tombstones.
 #[derive(Debug)]
 pub struct LoadedSaveSlot {
@@ -737,9 +740,17 @@ impl<B: SaveBackend> SaveStore<B> {
         if baseline.unresolved.is_some() {
             self.recover_blocking(&mut baseline)?;
         }
-        let request = request(key, baseline.revision)?;
-        match self.backend.commit_blocking(request.clone()) {
-            Err(SaveError::Indeterminate { .. } | SaveError::OperationAlreadyCommitted(_)) => {
+        let mut request = request(key, baseline.revision)?;
+        let mut result = self.backend.commit_blocking(request.clone());
+        for _ in 0..ID_RETRIES {
+            if !matches!(result, Err(SaveError::OperationAlreadyCommitted(_))) {
+                break;
+            }
+            request.operation_id = SaveOperationId::generate()?;
+            result = self.backend.commit_blocking(request.clone());
+        }
+        match result {
+            Err(SaveError::Indeterminate { .. }) => {
                 baseline.unresolved = Some(request);
                 self.recover_blocking(&mut baseline)
             }

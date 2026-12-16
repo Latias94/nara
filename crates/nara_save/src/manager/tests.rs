@@ -140,6 +140,42 @@ async fn recover_newer_revision_and_skip_redundant_write() {
 #[cfg(any(unix, windows))]
 mod native {
     #[test]
+    fn a_fresh_id_collision_cannot_confirm_an_old_payload() {
+        block_on(async {
+            let config = config();
+            let backend = MemorySaveBackend::default();
+            let remote = SaveStore::with_backend(backend.clone());
+            remote
+                .commit_async(&config.slot, None, SaveOperationId(1), &Progress::new(1, 0))
+                .await
+                .unwrap();
+            let mut session = Session::new(&config, SaveStore::with_backend(backend));
+            session.advance(|_| unreachable!(), false).await.unwrap();
+            session.queue(Progress::new(2, 0), false);
+            let mut next = 0;
+            session
+                .advance(
+                    |_| {
+                        next += 1;
+                        Ok(SaveOperationId(next))
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(next, 2);
+            assert_eq!(
+                remote
+                    .load_async::<Progress>(&config.slot)
+                    .await
+                    .unwrap()
+                    .value,
+                Some(Progress::new(2, 0))
+            );
+        });
+    }
+
+    #[test]
     fn explicit_memory_store_verifies_before_returning() {
         let backend = MemorySaveBackend::default();
         let open = |limits| {
@@ -150,6 +186,15 @@ mod native {
         };
         let mut first = open(Default::default()).unwrap();
         assert!(first.is_ready("default"));
+        assert_eq!(first.get("default").unwrap().namespace(), "");
+        let other = DesktopSaveSlot::with_store_blocking(
+            config(),
+            SaveStore::with_backend(MemorySaveBackend::default()),
+        );
+        assert!(matches!(
+            first.try_insert(other),
+            Err(SaveError::WrongNamespace { .. })
+        ));
         let value = Progress::new(8, 13);
         first
             .get_mut("default")
