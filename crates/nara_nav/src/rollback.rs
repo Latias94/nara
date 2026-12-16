@@ -7,7 +7,7 @@ use std::{any::TypeId, collections::HashMap};
 use nara_ecs::{Entity, Resource, World, bevy_ecs::component::Mutable};
 use nara_input::replay::{CanonicalDigest, CanonicalDigestError};
 
-use crate::{MotionMode, RepathBudget};
+use crate::{MotionMode, NavRepathConfig, RepathBudget};
 #[cfg(feature = "2d")]
 use crate::{NavMesh2dQuery, NavSteeringState2d};
 #[cfg(feature = "3d")]
@@ -39,6 +39,7 @@ pub fn pin_asset_bindings(world: &mut World) {
 /// The steering history, budget, and exact installed XY query generation.
 #[cfg(feature = "2d")]
 pub struct NavCheckpoint2d {
+    config: Option<NavRepathConfig>,
     query: Option<NavMesh2dQuery>,
     steering: Option<NavSteeringState2d>,
 }
@@ -70,12 +71,14 @@ impl NavCheckpoint2d {
                 .retain(|entity, _| state.previous.contains_key(entity));
         }
         Self {
+            config: world.get_resource::<NavRepathConfig>().copied(),
             query: world.get_resource::<NavMesh2dQuery>().cloned(),
             steering,
         }
     }
 
     pub fn restore(&self, world: &mut World) {
+        restore_repath(world, self.config.as_ref());
         restore(world, self.query.as_ref(), NavMesh2dQuery::checkpoint_eq);
         restore(world, self.steering.as_ref(), PartialEq::eq);
     }
@@ -85,6 +88,14 @@ impl NavCheckpoint2d {
         ordinal: impl Fn(Entity) -> Option<u64>,
         digest: &mut CanonicalDigest,
     ) -> DigestResult {
+        optional(
+            digest,
+            world.get_resource::<NavRepathConfig>(),
+            |digest, config| {
+                digest.push_u64(config.searches_per_tick as u64);
+                Ok(())
+            },
+        )?;
         optional(
             digest,
             world.get_resource::<NavMesh2dQuery>(),
@@ -107,6 +118,7 @@ impl NavCheckpoint2d {
 /// Tiled bakers in a rollback world run inline in the fixed schedule.
 #[cfg(feature = "3d")]
 pub struct NavCheckpoint3d {
+    config: Option<NavRepathConfig>,
     query: Option<NavMesh3dQuery>,
     steering: Option<NavSteeringState3d>,
     origins: Option<ObstacleOrigins>,
@@ -152,6 +164,7 @@ impl NavCheckpoint3d {
             origins.0.retain(|&entity, _| live_simulated(entity));
         }
         Self {
+            config: world.get_resource::<NavRepathConfig>().copied(),
             query: world.get_resource::<NavMesh3dQuery>().cloned(),
             steering,
             origins,
@@ -164,6 +177,7 @@ impl NavCheckpoint3d {
     }
 
     pub fn restore(&self, world: &mut World) {
+        restore_repath(world, self.config.as_ref());
         restore(world, self.query.as_ref(), NavMesh3dQuery::checkpoint_eq);
         restore(world, self.steering.as_ref(), PartialEq::eq);
         restore(world, self.origins.as_ref(), PartialEq::eq);
@@ -181,6 +195,14 @@ impl NavCheckpoint3d {
         ordinal: impl Fn(Entity) -> Option<u64>,
         digest: &mut CanonicalDigest,
     ) -> DigestResult {
+        optional(
+            digest,
+            world.get_resource::<NavRepathConfig>(),
+            |digest, config| {
+                digest.push_u64(config.searches_per_tick as u64);
+                Ok(())
+            },
+        )?;
         optional(
             digest,
             world.get_resource::<NavMesh3dQuery>(),
@@ -233,6 +255,14 @@ impl NavCheckpoint3d {
 #[cfg(feature = "3d")]
 pub use crate::tiled::rollback::tiled_bakes_are_checkpointable;
 
+fn restore_repath(world: &mut World, config: Option<&NavRepathConfig>) {
+    restore(world, config, PartialEq::eq);
+    // A replay can immediately reuse the tick number from the abandoned timeline.
+    if let Some(mut latch) = world.get_resource_mut::<crate::repath::RepathLatch>() {
+        *latch = Default::default();
+    }
+}
+
 fn restore<R: Resource<Mutability = Mutable> + Clone>(
     world: &mut World,
     saved: Option<&R>,
@@ -271,6 +301,7 @@ fn write_budget(
     if let Some(tick) = budget.tick {
         digest.push_u64(tick);
     }
+    digest.push_u64(budget.config.searches_per_tick as u64);
     digest.push_u64(budget.attempts as u64);
     write_rows(digest, &budget.history, ordinal, |digest, priority| {
         use crate::repath::Priority;

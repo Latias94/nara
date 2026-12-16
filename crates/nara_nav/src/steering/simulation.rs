@@ -76,7 +76,12 @@ impl NavSteeringState3d {
 }
 
 pub(crate) fn update(
-    (time, origins, identities): (Res<FixedTime>, Res<ObstacleOrigins>, Query<&EntityIdentity>),
+    (time, (repath, mut latch), origins, identities): (
+        Res<FixedTime>,
+        crate::repath::RepathInputs<'_>,
+        Res<ObstacleOrigins>,
+        Query<&EntityIdentity>,
+    ),
     mut nav: ResMut<NavMesh3dQuery>,
     tiled: Option<Res<TiledNavMesh3d>>,
     mut transforms: TransformAccess<'_, '_>,
@@ -95,7 +100,7 @@ pub(crate) fn update(
         entities,
         orca,
     } = &mut *scratch;
-    budget.begin_tick(time.tick());
+    budget.begin_tick(time.tick(), latch.at(time.tick(), repath.as_deref()));
     current.clear();
     // Keep measuring idle poses for next tick's avoidance and rollback history.
     let active = agents.iter().any(|(_, agent)| {

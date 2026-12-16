@@ -30,6 +30,7 @@ use crate::process::wait_for_lock;
 
 use super::{
     DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, SegmentedDeliveryReport,
+    assets::ArchiveKind,
     assets::Pack,
     check_stop,
     freshness::{ARCHIVE_RECEIPT, CookReceipt},
@@ -172,7 +173,7 @@ pub(super) fn export_web(
     fs::create_dir(output.join("packs"))?;
     let root = SourceDirectory::open_root(output)?;
     let directory = root.open_dir("packs")?;
-    let packs = publish_packs(grouping.complete(scenes), &directory, true, stop)?;
+    let packs = publish_packs(grouping.complete(scenes), &directory, true, None, stop)?;
     let mut manifest = packs.stage_manifest(&root, true)?;
     #[cfg(feature = "3d")]
     let pso = stage_pso(&root, pack, true)?;
@@ -259,14 +260,23 @@ pub(super) fn cook(
         entry_scene(scenes),
         &boot_products(pack, boot_assets),
         archive.file(),
+        ArchiveKind::Project,
     )?;
     archive.file().rewind()?;
     let archive_hash = hash(archive.file())?;
     let receipt = receipt.stage(&state, bytes, archive_hash)?;
+    // A non-file manifest target cannot be journaled or consulted during cleanup.
+    optional(state.open_file(ASSET_BUILD_MANIFEST))?;
+    let mut pending = PendingPacks {
+        state: &state,
+        directory: &directory,
+        created: Vec::new(),
+    };
     let packs = publish_packs(
         Grouping::boot(pack, scenes, boot_assets).complete(scenes),
         &directory,
         false,
+        Some(&mut pending),
         stop,
     )?;
     let manifest = packs.stage_manifest(&state, false)?;
@@ -287,17 +297,71 @@ pub(super) fn cook(
         ],
         archive_hash,
     )?;
+    pending.committed();
     // Publication is complete. Keep the Cook lock through collection so another writer
     // cannot publish packs between the manifest comparison and removal.
     prune_packs(&mut directory, &packs.manifest);
     Ok((packs, bytes))
 }
 
-fn prune_packs(directory: &mut SourceDirectory, manifest: &AssetBuildManifest) {
-    let active = std::iter::once(manifest.boot())
+// This guard lives inside the exclusive Cook lock through the manifest commit.
+// Keeping names instead of handles avoids exhausting file descriptors on large cooks.
+struct PendingPacks<'a> {
+    state: &'a SourceDirectory,
+    directory: &'a SourceDirectory,
+    created: Vec<String>,
+}
+
+impl PendingPacks<'_> {
+    fn committed(mut self) {
+        self.created.clear();
+    }
+
+    fn active(&self) -> io::Result<BTreeSet<String>> {
+        let Some(mut file) = optional(self.state.open_file(ASSET_BUILD_MANIFEST))? else {
+            return Ok(BTreeSet::new());
+        };
+        let bytes = nara_core::vfs::read_bounded(
+            &mut file,
+            nara_asset::cooked::MAX_ASSET_BUILD_MANIFEST_BYTES,
+        )?;
+        Ok(AssetBuildManifest::decode(&bytes)
+            .map(|manifest| pack_names(&manifest))
+            .unwrap_or_default())
+    }
+}
+
+impl Drop for PendingPacks<'_> {
+    fn drop(&mut self) {
+        if self.created.is_empty()
+            || !matches!(
+                JournaledDirCommit::new(self.state, COOK_JOURNAL).has_pending(),
+                Ok(false)
+            )
+        {
+            return;
+        }
+        // A failed finish can leave a committed manifest. A new file may also
+        // have repaired a missing pack from the previous generation.
+        let Ok(active) = self.active() else { return };
+        for name in &self.created {
+            if !active.contains(name) {
+                let _ = remove_if_present(self.directory, name);
+            }
+        }
+        let _ = self.directory.sync_entries();
+    }
+}
+
+fn pack_names(manifest: &AssetBuildManifest) -> BTreeSet<String> {
+    std::iter::once(manifest.boot())
         .chain(manifest.segments())
         .map(|segment| format!("{}.npak", segment.digest.to_hex()))
-        .collect::<BTreeSet<_>>();
+        .collect()
+}
+
+fn prune_packs(directory: &mut SourceDirectory, manifest: &AssetBuildManifest) {
+    let active = pack_names(manifest);
     let Ok(entries) = directory.read_dir() else {
         return;
     };
@@ -391,6 +455,7 @@ fn publish_packs(
     grouping: Grouping<'_>,
     directory: &SourceDirectory,
     public: bool,
+    mut pending: Option<&mut PendingPacks<'_>>,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
     let Grouping {
@@ -403,6 +468,15 @@ fn publish_packs(
     let boot_index = (!groups[0].is_empty() || entry_scene.is_some())
         .then(|| encode_boot_index(entry_scene, &groups[0]))
         .transpose()?;
+    pack.check_total(boot_index.as_deref())?;
+    // Check all groups before publishing any content-addressed files.
+    for (position, members) in groups.iter().enumerate() {
+        check_stop(stop)?;
+        pack.check_segment(
+            members.iter(),
+            boot_index.as_deref().filter(|_| position == 0),
+        )?;
+    }
     let mut descriptors = Vec::new();
     let mut bytes = 0;
     for (position, members) in groups.iter().enumerate() {
@@ -428,6 +502,7 @@ fn publish_packs(
         {
             entries.push(boot_index_entry(index));
         }
+
         let mut file = directory.stage_file(public)?;
         let paths = members
             .iter()
@@ -463,6 +538,8 @@ fn publish_packs(
                 )
                 .into());
             }
+        } else if let Some(pending) = &mut pending {
+            pending.created.push(name);
         }
         bytes += descriptor.byte_len;
         descriptors.push(descriptor);

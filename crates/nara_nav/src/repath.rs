@@ -1,10 +1,50 @@
 use std::collections::HashMap;
 
-use nara_ecs::Entity;
+use nara_ecs::{Entity, Res, ResMut};
 
 use crate::NavAreaMask;
 
-const SEARCHES_PER_TICK: usize = 32;
+/// Maximum path searches per fixed tick, independently for each navigation dimension.
+/// Changes take effect on the next tick. Zero still admits one search to ensure progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, nara_ecs::Resource)]
+pub struct NavRepathConfig {
+    pub searches_per_tick: usize,
+}
+
+impl NavRepathConfig {
+    #[must_use]
+    pub fn new(searches_per_tick: usize) -> Self {
+        Self {
+            searches_per_tick: searches_per_tick.max(1),
+        }
+    }
+}
+
+impl Default for NavRepathConfig {
+    fn default() -> Self {
+        Self::new(32)
+    }
+}
+
+// The first planner to run snapshots the policy for both dimensions. Each
+// steering state still owns its queue and counts admissions independently.
+#[derive(Default, nara_ecs::Resource)]
+pub(crate) struct RepathLatch(Option<(u64, NavRepathConfig)>);
+
+pub(crate) type RepathInputs<'w> = (Option<Res<'w, NavRepathConfig>>, ResMut<'w, RepathLatch>);
+
+impl RepathLatch {
+    pub(crate) fn at(&mut self, tick: u64, config: Option<&NavRepathConfig>) -> NavRepathConfig {
+        if let Some((latched_tick, policy)) = self.0
+            && latched_tick == tick
+        {
+            return policy;
+        }
+        let policy = config.copied().unwrap_or_default();
+        self.0 = Some((tick, policy));
+        policy
+    }
+}
 
 /// Independent of a particular search result. Retain the entry until it is reached,
 /// including across deferred searches and repeated changes to the route home.
@@ -36,7 +76,7 @@ impl<P: Copy + PartialEq> Retreat<P> {
 
 /// One entry per active destination owner. A changed goal never resets its queue age.
 /// Older deferrals lead, then first searches, then least recently served. With N continuously
-/// eligible agents, even a repeat request is served within ceil(N / 32) ticks.
+/// eligible agents, even a repeat request is served within ceil(N / searches_per_tick) ticks.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Priority {
     Deferred(u64, usize),
@@ -47,14 +87,16 @@ pub(crate) enum Priority {
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct RepathBudget {
     pub(crate) tick: Option<u64>,
+    pub(crate) config: NavRepathConfig,
     pub(crate) attempts: usize,
     pub(crate) history: HashMap<Entity, Priority>,
 }
 
 impl RepathBudget {
-    pub(crate) fn begin_tick(&mut self, tick: u64) {
+    pub(crate) fn begin_tick(&mut self, tick: u64, config: NavRepathConfig) {
         if self.tick != Some(tick) {
             self.tick = Some(tick);
+            self.config = NavRepathConfig::new(config.searches_per_tick);
             self.attempts = 0;
         }
     }
@@ -163,7 +205,7 @@ impl RepathRequest<'_> {
         // Keep the within-tick order when a full batch rejoins the queue together.
         let order = self.budget.attempts;
         self.budget.attempts += 1;
-        if order >= SEARCHES_PER_TICK {
+        if order >= self.budget.config.searches_per_tick {
             let priority = self
                 .budget
                 .history

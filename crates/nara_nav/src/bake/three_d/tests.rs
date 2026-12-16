@@ -330,6 +330,23 @@ fn static_physics_appends_only_solid_static_colliders_in_entity_order() {
 }
 
 #[test]
+fn large_source_triangle_stream_is_bounded_before_allocation() {
+    let mut geometry = NavBake3dGeometry::default();
+    let mut append = |count| {
+        geometry.append(
+            [Vec3::ZERO, Vec3::Z, Vec3::X].into_iter(),
+            std::iter::repeat_n([0, 1, 2], count),
+            count,
+            Affine3A::IDENTITY,
+        )
+    };
+    append(600_001).unwrap();
+    assert!(matches!(append(usize::MAX), Err(NavBakeError::TooLarge)));
+    assert_eq!(geometry.indices.len(), 600_001);
+    assert_eq!(geometry.vertices.len(), 3);
+}
+
+#[test]
 fn static_physics_restores_the_input_when_a_later_collider_exceeds_the_limit() {
     let shape = Collider3d::Cuboid {
         half_extents: Vec3::ONE,

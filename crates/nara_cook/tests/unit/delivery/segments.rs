@@ -56,10 +56,79 @@ fn payload(kind: NpakEntryKind, dependencies: Vec<AssetProductRef>, bytes: &[u8]
 
 fn pack(products: impl IntoIterator<Item = (AssetProductRef, Payload)>) -> Pack {
     Pack {
+        limits: Default::default(),
         products: products.into_iter().collect(),
         paths: BTreeMap::new(),
         pso_manifest: None,
         pso_manifest_cooked: None,
+    }
+}
+
+#[test]
+fn segmented_cook_applies_limits_to_each_group_and_standalone_export() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut project = pack([
+        (key(1), payload(NpakEntryKind::Raw, vec![], b"abc")),
+        (key(2), payload(NpakEntryKind::Raw, vec![], b"def")),
+    ]);
+    project.limits = crate::delivery::CookPackLimits {
+        max_total_bytes: 6,
+        max_pack_bytes: 3,
+        max_entries: 1,
+    };
+    let (published, _) = cook(&project, &[], &[], temp.path(), &mut || false).unwrap();
+    assert_eq!(published.manifest.segments().len(), 2);
+    let mut standalone = std::io::Cursor::new(Vec::new());
+    assert!(
+        project
+            .write(&mut standalone, None, &[], ArchiveKind::Standalone)
+            .is_err()
+    );
+    project.limits.max_pack_bytes = 2;
+    let error = cook(&project, &[], &[], temp.path(), &mut || false)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("payload byte budget"));
+    project.limits.max_pack_bytes = 6;
+    project
+        .products
+        .get_mut(&key(1))
+        .unwrap()
+        .dependencies
+        .push(key(2));
+    let error = cook(&project, &[], &[], temp.path(), &mut || false)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("entry budget"));
+}
+
+#[test]
+fn boot_index_is_charged_exactly_once_to_the_project_total() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut project = pack([
+        (key(1), payload(NpakEntryKind::Raw, vec![], b"abc")),
+        (key(2), payload(NpakEntryKind::Raw, vec![], b"def")),
+    ]);
+    let boot = [key(1)];
+    let declared = [key(1).source_id()];
+    let exact = 6 + encode_boot_index(None, &boot).unwrap().len();
+    for limit in [exact, exact - 1] {
+        project.limits.max_total_bytes = limit;
+        for kind in [ArchiveKind::Standalone, ArchiveKind::Project] {
+            let mut output = std::io::Cursor::new(Vec::new());
+            let result = project.write(&mut output, None, &boot, kind);
+            assert_eq!(result.is_ok(), limit == exact);
+            assert_eq!(output.into_inner().is_empty(), limit < exact);
+        }
+        let dir = SourceDirectory::open_root(temp.path()).unwrap();
+        let result = publish_packs(
+            Grouping::boot(&project, &[], &declared).complete(&[]),
+            &dir,
+            false,
+            None,
+            &mut || false,
+        );
+        assert_eq!(result.is_ok(), limit == exact);
     }
 }
 
@@ -151,6 +220,7 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
         Grouping::boot(&pack, &scenes, &declared).complete(&scenes),
         &packs,
         false,
+        None,
         &mut || false,
     )
     .unwrap();
@@ -226,6 +296,7 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
         Grouping::boot(&pack, &scenes, &declared).complete(&scenes),
         &packs,
         false,
+        None,
         &mut || false,
     )
     .unwrap();
@@ -238,6 +309,7 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
         Grouping::boot(&changed, &scenes, &declared).complete(&scenes),
         &packs,
         false,
+        None,
         &mut || {
             writes += 1;
             writes == 3
@@ -249,6 +321,7 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
         Grouping::boot(&changed, &scenes, &declared).complete(&scenes),
         &packs,
         false,
+        None,
         &mut || false,
     )
     .unwrap();
@@ -352,6 +425,8 @@ fn cook_collects_only_packs_obsoleted_by_a_successful_publication() {
     let live = state.join(original.manifest.segments()[0].relative_url());
     let unrelated = state.join("packs/keep.txt");
     fs::write(&unrelated, b"keep").unwrap();
+    let preexisting = state.join("packs").join(format!("{}.npak", "a".repeat(64)));
+    fs::write(&preexisting, b"keep").unwrap();
     let updated = two_scene_pack(b"updated");
     let failed = cook(&updated, &scenes, &[], root, &mut || {
         // Interrupt after the new boot pack reaches disk, before the manifest is committed.
@@ -360,18 +435,71 @@ fn cook_collects_only_packs_obsoleted_by_a_successful_publication() {
                 .filter_map(Result::ok)
                 .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "npak"))
                 .count()
-                > 2
+                > 3
         })
     });
     assert!(matches!(failed, Err(DeliveryError::Interrupted)));
     assert_eq!(fs::read(&manifest_path).unwrap(), original_manifest);
     assert!(stale.is_file() && live.is_file());
+    assert_eq!(fs::read(&preexisting).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(state.join("packs")).unwrap().count(), 4);
 
     let (new, _) = cook(&updated, &scenes, &[], root, &mut || false).unwrap();
     assert!(!stale.exists());
     assert!(live.is_file() && unrelated.is_file());
     assert!(state.join(new.manifest.boot().relative_url()).is_file());
     assert_eq!(fs::read(manifest_path).unwrap(), new.manifest.encode());
+}
+
+#[test]
+fn cancellation_keeps_a_repaired_pack_referenced_by_the_active_manifest() {
+    let project = tempfile::tempdir().unwrap();
+    let scenes = scene_ids();
+    let pack = two_scene_pack(b"original");
+    let (published, _) = cook(&pack, &scenes, &[], project.path(), &mut || false).unwrap();
+    let state = project.path().join(".nara");
+    let repaired = state.join(published.manifest.boot().relative_url());
+    fs::remove_file(&repaired).unwrap();
+    let result = cook(&pack, &scenes, &[], project.path(), &mut || {
+        repaired.is_file()
+    });
+    assert!(matches!(result, Err(DeliveryError::Interrupted)));
+    assert_eq!(
+        blake3::hash(&fs::read(repaired).unwrap()),
+        published.manifest.boot().digest
+    );
+}
+
+#[test]
+fn failed_segment_publish_removes_new_files_but_keeps_existing_files() {
+    let project = tempfile::tempdir().unwrap();
+    let scenes = scene_ids();
+    let original = two_scene_pack(b"original");
+    let (published, _) = cook(&original, &scenes, &[], project.path(), &mut || false).unwrap();
+    let state = project.path().join(".nara");
+    let existing = state.join(published.manifest.segments()[0].relative_url());
+    fs::write(&existing, b"damaged").unwrap();
+    let result = cook(
+        &two_scene_pack(b"changed"),
+        &scenes,
+        &[],
+        project.path(),
+        &mut || false,
+    );
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("content address")
+    );
+    assert_eq!(fs::read(existing).unwrap(), b"damaged");
+    assert!(
+        state
+            .join(published.manifest.boot().relative_url())
+            .is_file()
+    );
+    assert_eq!(fs::read_dir(state.join("packs")).unwrap().count(), 2);
 }
 
 #[test]
@@ -385,6 +513,7 @@ fn pack_pruning_keeps_manual_names_and_active_packs() {
         Grouping::boot(&pack, &scenes, &[]).complete(&scenes),
         &source,
         false,
+        None,
         &mut || false,
     )
     .unwrap()
@@ -520,6 +649,7 @@ fn failed_first_manifest_rename_leaves_no_desktop_archive() {
     );
     assert!(result.is_err());
     assert!(state.join(ASSET_BUILD_MANIFEST).is_dir());
+    assert_eq!(fs::read_dir(state.join("packs")).unwrap().count(), 0);
     assert!(!state.join(GAME_ARCHIVE).exists());
     assert!(!state.join(PSO_MANIFEST).exists());
     assert!(!state.join(PSO_MANIFEST_COOKED).exists());
@@ -584,16 +714,30 @@ fn read_generation(path: &Path) -> [Option<Vec<u8>>; ROLLBACK_FILES.len()] {
 
 fn publish_replacement(state: &SourceDirectory, publish_receipt: bool) {
     let replacement = two_scene_pack(b"new build");
+    let directory = state.open_dir("packs").unwrap();
+    let mut unpublished = PendingPacks {
+        state,
+        directory: &directory,
+        created: Vec::new(),
+    };
     let packs = publish_packs(
         Grouping::boot(&replacement, &scene_ids(), &[]).complete(&scene_ids()),
-        &state.open_dir("packs").unwrap(),
+        &directory,
         false,
+        Some(&mut unpublished),
         &mut || false,
     )
     .unwrap();
     let manifest = packs.stage_manifest(state, false).unwrap();
     let mut archive = state.stage_file(false).unwrap();
-    let archive_len = write_archive(&replacement, None, &[], archive.file()).unwrap();
+    let archive_len = write_archive(
+        &replacement,
+        None,
+        &[],
+        archive.file(),
+        ArchiveKind::Project,
+    )
+    .unwrap();
     archive.file().rewind().unwrap();
     let archive_hash = hash(archive.file()).unwrap();
     let receipt = CookReceipt::new("assets", None, Default::default())
@@ -621,6 +765,11 @@ fn publish_replacement(state: &SourceDirectory, publish_receipt: bool) {
         .begin(Some(&next))
         .unwrap();
     drop(pending);
+    // The pending journal protects packs even before the new manifest is visible.
+    drop(unpublished);
+    directory
+        .open_file(&format!("{}.npak", packs.manifest.boot().digest.to_hex()))
+        .unwrap();
     if !publish_receipt {
         staged[4] = None;
     }

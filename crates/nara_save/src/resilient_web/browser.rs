@@ -202,6 +202,13 @@ impl ResilientWebSaveBackend {
 }
 
 impl SaveBackend for ResilientWebSaveBackend {
+    fn set_limits(&mut self, limits: crate::SaveLimits) {
+        match Arc::make_mut(&mut self.selected) {
+            LockedBackend::IndexedDb(backend) => backend.set_limits(limits),
+            LockedBackend::MemoryFallback { backend, .. } => backend.set_limits(limits),
+        }
+    }
+
     fn backend_name(&self) -> &'static str {
         match self.kind() {
             WebSaveBackendKind::IndexedDb => "indexeddb",

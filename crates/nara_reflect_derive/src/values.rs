@@ -186,6 +186,7 @@ pub(super) fn expand_root_component(
         .authoring_initial
         .map(|_| quote!(.with_authoring_initial_value(default_value)));
     let schema_cache = schema_cache(&support);
+    let defaults = super::postcard_defaults(&support);
     Ok(quote! {
         #implementation
 
@@ -269,12 +270,18 @@ pub(super) fn expand_root_component(
             }
 
             #support::__schema_postcard_methods! {
-                fn encode_postcard(&self) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
-                    <#codec as #support::SchemaValue>::encode_value_postcard(#receiver)
+                #defaults
+                fn encode_postcard_with_limits(&self, limits: #support::PostcardLimits) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
+                    let mut bytes = ::std::vec::Vec::new();
+                    let mut budget = #support::PostcardElementBudget::with_limit(limits.max_elements);
+                    #support::write_postcard_field_with_budget(&mut bytes, #receiver, "<root>", &mut budget)?;
+                    ::core::result::Result::Ok(bytes)
                 }
 
-                fn decode_postcard(bytes: &[u8]) -> ::core::result::Result<Self, #support::ComponentCodecError> {
-                    let value = <#codec as #support::SchemaValue>::decode_value_postcard(bytes)?;
+                fn decode_postcard_with_limits(mut bytes: &[u8], limits: #support::PostcardLimits) -> ::core::result::Result<Self, #support::ComponentCodecError> {
+                    let mut budget = #support::PostcardElementBudget::with_limit(limits.max_elements);
+                    let value: #codec = #support::read_postcard_field_with_budget(&mut bytes, "<root>", &mut budget)?;
+                    #support::finish_postcard(bytes)?;
                     ::core::result::Result::Ok(#wrap)
                 }
 

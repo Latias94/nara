@@ -39,6 +39,8 @@ pub(super) fn is_terminal_write_error(error: &SaveError) -> bool {
             | SaveError::InvalidAppId(_)
             | SaveError::WrongNamespace { .. }
             | SaveError::PayloadTooLarge(_)
+            | SaveError::ContainerTooLarge(_)
+            | SaveError::ElementBudgetExceeded { .. }
             | SaveError::InvalidSchemaVersion(_)
             | SaveError::Codec(_)
             | SaveError::UnsupportedFormatVersion(_)
@@ -98,7 +100,7 @@ pub(super) struct Session<T, B> {
 impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
     pub(super) fn new(config: &SaveManagerConfig<T>, store: SaveStore<B>) -> Self {
         Self {
-            store,
+            store: store.with_limits(config.limits),
             view: SaveView::default(),
             key: config.slot.clone(),
             schema: None,
@@ -375,6 +377,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                     operation,
                     &**value,
                     self.schema()?,
+                    self.store.limits(),
                 )?,
                 None => SaveCommitRequest::new(
                     self.key.clone(),
@@ -501,6 +504,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         }
         let mut snapshot = None;
         if let Some(raw) = raw {
+            let raw = raw.with_limits(self.store.limits());
             match self
                 .schema()
                 .and_then(|schema| raw.decode_with_schema::<T>(true, schema))

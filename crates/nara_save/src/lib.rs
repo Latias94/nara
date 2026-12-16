@@ -42,7 +42,10 @@ pub use resilient_web::{
     install_web_save_backend,
 };
 pub use store::{LoadedSave, LoadedSaveSlot, SaveStore};
-pub use wire::MAX_SAVE_BYTES;
+pub use wire::{
+    DEFAULT_MAX_COLLECTION_ELEMENTS, DEFAULT_MAX_PAYLOAD_BYTES, HARD_MAX_COLLECTION_ELEMENTS,
+    HARD_MAX_PAYLOAD_BYTES, MAX_SAVE_BYTES, SaveLimits,
+};
 
 /// Snapshot storage and platform save-slot management.
 pub mod prelude {
@@ -64,7 +67,8 @@ pub mod prelude {
         manager::{WebSaveSlot, notify_web_save_status},
     };
     pub use crate::{
-        LoadedSave, SaveBackend, SaveCommitReceipt, SaveError, SaveRevision, SaveSlotKey, SaveStore,
+        LoadedSave, SaveBackend, SaveCommitReceipt, SaveError, SaveLimits, SaveRevision,
+        SaveSlotKey, SaveStore,
     };
 }
 
@@ -191,6 +195,7 @@ pub enum SaveMutation {
 
 #[derive(Debug, Clone)]
 pub struct SaveCommitRequest {
+    limits: SaveLimits,
     pub key: SaveSlotKey,
     /// `None` explicitly creates a never-written slot without an incarnation check.
     /// Revision zero binds a never-written slot to an observed storage incarnation.
@@ -199,8 +204,8 @@ pub struct SaveCommitRequest {
     pub operation_id: SaveOperationId,
     pub mutation: SaveMutation,
     /// The verified source snapshot to keep as the backup after a typed schema migration.
-    migration_evidence: Option<record::MigrationEvidence>,
-    validate_previous: Option<record::PreviousSchema>,
+    migration_evidence: Option<Box<record::MigrationEvidence>>,
+    typed: Option<Box<record::TypedPayload>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +220,10 @@ pub struct SaveCommitReceipt {
 /// A commit publishes the copies, revision, and receipt together. A successful receipt
 /// acknowledges publication. Dropping an in-flight future need not cancel publication.
 pub trait SaveBackend {
+    /// Configure storage reads on this handle before allocating or copying slot data.
+    /// Backends with no buffered reads may use the default implementation.
+    fn set_limits(&mut self, _limits: SaveLimits) {}
+
     fn capabilities(&self) -> SaveCapabilities;
 
     /// Stable backend kind identifier used in [`manager::SaveStorageIdentity`].
@@ -355,8 +364,18 @@ pub enum SaveError {
     UnsupportedFormatVersion(u16),
     #[error("unsupported save container version {0}")]
     UnsupportedContainerVersion(u16),
-    #[error("save payload has {0} bytes and exceeds 16 MiB")]
+    #[error("save limits exceed the hard payload or collection ceiling")]
+    InvalidLimits,
+    #[error("save payload of {0} bytes exceeds the configured limit")]
     PayloadTooLarge(usize),
+    #[error("save container at {0} exceeds the configured size limit")]
+    ContainerTooLarge(SaveLocation),
+    #[error("save collection budget exceeded at {path}: {source}")]
+    ElementBudgetExceeded {
+        path: SaveLocation,
+        #[source]
+        source: ComponentCodecError,
+    },
     #[error("schema version {0} is outside the NSAV range of 1..=65535")]
     InvalidSchemaVersion(u32),
     #[error("save schema version {found} does not match expected version {expected}")]

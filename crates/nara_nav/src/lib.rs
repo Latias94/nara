@@ -83,7 +83,7 @@ pub mod prelude {
     };
     pub use crate::{
         MotionMode, NavAreaId, NavAreaMask, NavMeshError, NavPathStatus, NavQueryError,
-        NavQueryFilter, NavReachability, OffMeshLinkId,
+        NavQueryFilter, NavReachability, NavRepathConfig, OffMeshLinkId,
     };
     #[cfg(feature = "2d")]
     pub use crate::{
@@ -98,6 +98,7 @@ pub mod prelude {
     };
 }
 
+pub use repath::NavRepathConfig;
 use repath::RepathBudget;
 
 use nara_app::{
@@ -173,7 +174,9 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
         ParamBuilder,
     )
         .build_system(steering::update);
-    app.init_resource::<NavSteeringState3d>()?
+    app.init_resource::<NavRepathConfig>()?
+        .init_resource::<repath::RepathLatch>()?
+        .init_resource::<NavSteeringState3d>()?
         .insert_resource(Nav3dRollbackGuard)?
         .init_resource::<origin::ObstacleOrigins>()?
         .add_systems(
@@ -249,6 +252,8 @@ impl Plugin for Nav2dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.register_asset_loader(NavMesh2dLoader)?
             .init_resource::<NavMesh2dQuery>()?
+            .init_resource::<NavRepathConfig>()?
+            .init_resource::<repath::RepathLatch>()?
             .init_resource::<NavSteeringState2d>()?
             .insert_resource(Nav2dRollbackGuard)?
             .configure_sets(

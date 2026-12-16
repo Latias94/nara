@@ -135,7 +135,9 @@ fn receipt_confirmation_retries_without_replaying_a_published_write() {
 fn golden_nsav_v1() {
     let unsupported = b"NSAV\x02\0\x01\0\0\0\0\0\x02\0\0\0\xfe\xf8\xf2\x92\xba\xcd\x3d\xfa\xe3\xe8\x18\x1c\x42\x85\x1f\xb5\x7d\x9c\xdb\x72\x67\xde\x83\x13\xff\x0c\x1e\x73\x64\xf0\xb5\xd8\x06\x65\xe7\xf0\x53\x7f\x1f\xa3\x51\x4c\x7e\x04\xe6\x4a\xf8\x70\x87\x02";
     assert!(matches!(
-        wire::SaveFile::parse(unsupported, || panic!("valid v1 envelope")),
+        wire::SaveFile::parse_with_limits(unsupported, Default::default(), || panic!(
+            "valid v1 envelope"
+        )),
         Err(SaveError::UnsupportedFormatVersion(2))
     ));
     let golden = b"NSAV\x01\0\x01\0\0\0\0\0\x02\0\0\0\
@@ -167,6 +169,44 @@ fn golden_nsav_v1() {
 }
 
 #[test]
+fn expanded_collection_budget_follows_typed_import_and_backup_rotation() {
+    #[derive(Schema)]
+    #[schema(crate = "nara_reflect", id = "game.Tiles", version = 1, transparent)]
+    struct Tiles(Vec<u8>);
+
+    let count = DEFAULT_MAX_COLLECTION_ELEMENTS + 1;
+    let limits = SaveLimits::new(count + 4, count).unwrap();
+    let store = Store::with_backend(MemorySaveBackend::default()).with_limits(limits);
+    let first = Tiles(vec![0; count]);
+    let bytes = Store::encode_snapshot_with_limits(&first, limits).unwrap();
+    let key = SaveSlotKey::new("tiles").unwrap();
+    block_on(async {
+        let receipt = store
+            .import_typed_async::<Tiles>(&key, None, SaveOperationId(1), bytes.clone())
+            .await
+            .unwrap();
+        let loaded = store
+            .load_async::<Tiles>(&key)
+            .await
+            .unwrap()
+            .value
+            .unwrap();
+        assert!(loaded.0 == first.0);
+        store
+            .commit_async(
+                &key,
+                Some(receipt.revision),
+                SaveOperationId(2),
+                &Tiles(vec![1]),
+            )
+            .await
+            .unwrap();
+        let raw = store.backend().load_slot(&key).await.unwrap().unwrap();
+        assert!(raw.backup() == Some(bytes.as_slice()));
+    });
+}
+
+#[test]
 fn an_oversized_collection_cannot_replace_a_readable_save() {
     #[derive(Debug, PartialEq, Schema)]
     #[schema(crate = "nara_reflect", id = "game.Inventory", version = 1)]
@@ -175,7 +215,10 @@ fn an_oversized_collection_cannot_replace_a_readable_save() {
         stored: Vec<u32>,
     }
 
-    let store = Store::with_backend(MemorySaveBackend::default());
+    let store = Store::with_backend(MemorySaveBackend::default()).with_limits(crate::SaveLimits {
+        max_collection_elements: 65_536,
+        ..Default::default()
+    });
     let key = SaveSlotKey::new("inventory").unwrap();
     let mut inventory = Inventory {
         carried: vec![0; 40_000],
@@ -480,7 +523,12 @@ fn portable_import_keeps_a_valid_backup_and_typed_import_validates_before_rotati
     let store = Store::with_backend(MemorySaveBackend::default());
     let key = SaveSlotKey::new("progress").unwrap();
     let good = Store::encode_snapshot(&Progress { checkpoint: 7 }).unwrap();
-    let malformed = wire::encode(wire::SaveSchema::of::<Progress>().unwrap(), &[0xff]).unwrap();
+    let malformed = wire::encode(
+        wire::SaveSchema::of::<Progress>().unwrap(),
+        &[0xff],
+        Default::default(),
+    )
+    .unwrap();
     block_on(async {
         let first = store
             .import_async(&key, None, SaveOperationId(1), good.clone())
@@ -562,7 +610,10 @@ fn preflight_evidence_rejects_changed_primary_even_at_the_same_revision() {
     .unwrap()
     .prepare()
     .unwrap();
-    let evidence = request.verify_previous(record.as_ref().unwrap()).unwrap();
+    let evidence = request
+        .verify_previous(record.as_ref().unwrap())
+        .unwrap()
+        .unwrap();
     let mut changed_bytes = record.unwrap().encode();
     let replacement = Store::encode_snapshot(&Progress { checkpoint: 3 }).unwrap();
     let primary_offset = changed_bytes.len() - replacement.len();

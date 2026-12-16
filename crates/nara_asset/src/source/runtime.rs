@@ -299,10 +299,14 @@ pub struct RuntimeAssetSource {
     product_overrides: Arc<std::collections::BTreeSet<AssetProductRef>>,
 }
 
+const RESIDENCY_CAPACITY: usize = 16_384;
+type ResidencyKey = (AssetProductRef, Option<NpakEntryKind>);
+
 #[derive(Default)]
 struct ResidencyCache {
     generation: u64,
-    products: HashMap<(AssetProductRef, Option<NpakEntryKind>), AssetResidency>,
+    stamp: u64,
+    products: HashMap<ResidencyKey, (u64, AssetResidency)>,
 }
 
 impl RuntimeAssetSource {
@@ -362,14 +366,26 @@ impl RuntimeAssetSource {
             cache.generation = generation;
         }
         let key = (reference, expected);
-        if let Some(result) = cache.products.get(&key) {
+        cache.stamp = cache.stamp.wrapping_add(1);
+        let now = cache.stamp;
+        if let Some((stamp, result)) = cache.products.get_mut(&key) {
+            *stamp = now;
             return result.clone();
         }
-        if cache.products.len() >= 4_096 {
-            cache.products.clear();
+        if cache.products.len() >= RESIDENCY_CAPACITY {
+            // Select by age so the oldest quarter is independent of hash iteration order.
+            let mut ages: Vec<_> = cache
+                .products
+                .values()
+                .map(|(stamp, _)| now.wrapping_sub(*stamp))
+                .collect();
+            let cutoff = *ages.select_nth_unstable(RESIDENCY_CAPACITY * 3 / 4).1;
+            cache
+                .products
+                .retain(|_, (stamp, _)| now.wrapping_sub(*stamp) < cutoff);
         }
         let result = self.backend.residency(reference, expected);
-        cache.products.insert(key, result.clone());
+        cache.products.insert(key, (now, result.clone()));
         result
     }
 
@@ -518,4 +534,25 @@ fn check_resident_kind(
         .into());
     }
     Ok(())
+}
+
+#[test]
+fn residency_cache_retains_recent_hits_across_capacity_eviction() {
+    let source = RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default());
+    let id = "0193f300-657f-7000-8000-000000000101".parse().unwrap();
+    let product = |i: usize| AssetProductRef::named(id, &i.to_string()).unwrap();
+    for i in 0..RESIDENCY_CAPACITY {
+        let _ = source.residency(product(i), None);
+    }
+    let _ = source.residency(product(0), None);
+    let _ = source.residency(product(RESIDENCY_CAPACITY), None);
+    let cache = source.residency.lock().unwrap();
+    assert_eq!(cache.products.len(), RESIDENCY_CAPACITY * 3 / 4 + 1);
+    assert!(cache.products.contains_key(&(product(0), None)));
+    assert!(!cache.products.contains_key(&(product(1), None)));
+    assert!(
+        cache
+            .products
+            .contains_key(&(product(RESIDENCY_CAPACITY), None))
+    );
 }

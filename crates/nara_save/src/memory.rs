@@ -24,6 +24,7 @@ pub enum MemorySaveFault {
 /// In-memory transactional storage. Clones address the same storage incarnation.
 #[derive(Debug, Clone, Default)]
 pub struct MemorySaveBackend {
+    limits: crate::SaveLimits,
     state: Arc<Mutex<MemoryState>>,
 }
 
@@ -54,6 +55,9 @@ impl MemorySaveBackend {
 }
 
 impl SaveBackend for MemorySaveBackend {
+    fn set_limits(&mut self, limits: crate::SaveLimits) {
+        self.limits = limits.bounded();
+    }
     fn backend_name(&self) -> &'static str {
         "memory"
     }
@@ -74,7 +78,13 @@ impl SaveBackend for MemorySaveBackend {
             let state = self.state.lock().map_err(|_| SaveError::Aborted)?;
             let capabilities = self.capabilities();
             Ok(Some(match state.slots.get(key).and_then(Option::as_ref) {
-                Some(record) => record.clone().into_loaded(capabilities, key.location()),
+                Some(record) => {
+                    record.check_size(self.limits)?;
+                    record
+                        .clone()
+                        .into_loaded(capabilities, key.location())
+                        .with_limits(self.limits)
+                }
                 None => LoadedSaveSlot::empty(state.incarnation, capabilities, key.location()),
             }))
         })
@@ -86,7 +96,7 @@ impl SaveBackend for MemorySaveBackend {
     ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
         Box::pin(async move {
             let operation_id = request.operation_id;
-            let prepared = request.prepare()?;
+            let prepared = request.prepare_for(self.limits)?;
             let key = prepared.key().clone();
             let mut state = self.state.lock().map_err(|_| SaveError::Aborted)?;
             let fault = state.fault.take();
@@ -103,6 +113,9 @@ impl SaveBackend for MemorySaveBackend {
             }
             let incarnation = state.incarnation;
             let current = state.slots.entry(key.clone()).or_default();
+            if let Some(record) = current.as_ref() {
+                record.check_size(self.limits)?;
+            }
             let receipt =
                 SaveSlotRecord::apply(current, incarnation, prepared, SaveDurability::Volatile);
             if current.is_none() {

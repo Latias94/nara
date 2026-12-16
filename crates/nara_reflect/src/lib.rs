@@ -70,7 +70,10 @@ mod value_ref;
 pub use asset_reference::{decode_asset_reference_value, encode_asset_reference_value};
 pub use authoring::{Schema, SchemaValue};
 #[cfg(feature = "postcard")]
-pub use binary::{PostcardElementBudget, PostcardField, PostcardReference};
+pub use binary::{
+    DEFAULT_MAX_POSTCARD_ELEMENTS, PostcardElementBudget, PostcardField, PostcardLimits,
+    PostcardReference,
+};
 pub use codec::ComponentCodecError;
 #[cfg(feature = "serde")]
 pub use format::{ComponentCatalogFileError, ComponentCatalogFileLimits};
@@ -124,10 +127,11 @@ pub mod __macro_support {
     pub use crate::__schema_postcard_methods;
     #[cfg(feature = "postcard")]
     pub use crate::binary::{
-        PostcardElementBudget, PostcardField, PostcardReference, WriteField, check_postcard_choice,
-        finish_postcard, read_postcard_field, read_postcard_field_with_budget, read_tuple_field,
-        visit_postcard_field_references, visit_postcard_field_references_with_demand,
-        write_postcard_field, write_postcard_field_with_budget,
+        PostcardElementBudget, PostcardField, PostcardLimits, PostcardReference, WriteField,
+        check_postcard_choice, finish_postcard, read_postcard_field,
+        read_postcard_field_with_budget, read_tuple_field, visit_postcard_field_references,
+        visit_postcard_field_references_with_demand, write_postcard_field,
+        write_postcard_field_with_budget,
     };
     pub use crate::{
         AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentEnumVariant,
@@ -150,6 +154,39 @@ pub mod __macro_support {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __schema_postcard_methods {
+    // A handwritten single-field codec can wrap the decoded field in a validated
+    // native type. Keep the conversion intact and budget the field as a whole.
+    (
+        fn encode_postcard(&$this:ident) -> $encoded:ty {
+            let mut $out:ident = $init:expr;
+            nara_reflect::__macro_support::write_postcard_field(&mut $dest:ident, $value:expr, $field:literal)?;
+            Ok($result:ident)
+        }
+        fn decode_postcard(mut $bytes:ident: &[u8]) -> $decoded:ty {
+            let $item:ident $(: $ty:ty)? = nara_reflect::__macro_support::read_postcard_field(&mut $src:ident, $name:literal)?;
+            $($finish:tt)*
+        }
+        $($rest:item)*
+    ) => {
+        fn encode_postcard(&$this) -> $encoded {
+            <Self as $crate::Schema>::encode_postcard_with_limits($this, $crate::PostcardLimits::default())
+        }
+        fn decode_postcard($bytes: &[u8]) -> $decoded {
+            <Self as $crate::Schema>::decode_postcard_with_limits($bytes, $crate::PostcardLimits::default())
+        }
+        fn encode_postcard_with_limits(&$this, limits: $crate::PostcardLimits) -> $encoded {
+            let mut $out = $init;
+            let mut budget = $crate::PostcardElementBudget::with_limit(limits.max_elements);
+            $crate::__macro_support::write_postcard_field_with_budget(&mut $dest, $value, $field, &mut budget)?;
+            Ok($result)
+        }
+        fn decode_postcard_with_limits(mut $bytes: &[u8], limits: $crate::PostcardLimits) -> $decoded {
+            let mut budget = $crate::PostcardElementBudget::with_limit(limits.max_elements);
+            let $item $(: $ty)? = $crate::__macro_support::read_postcard_field_with_budget(&mut $src, $name, &mut budget)?;
+            $($finish)*
+        }
+        $($rest)*
+    };
     ($($items:item)*) => { $($items)* };
 }
 
@@ -161,6 +198,8 @@ macro_rules! __schema_postcard_methods {
 }
 
 pub mod prelude {
+    #[cfg(feature = "postcard")]
+    pub use crate::PostcardLimits;
     pub use crate::{
         ComponentCapability, ComponentFieldEditorHint, ComponentFieldSchema, ComponentSchema,
         ComponentSchemaCatalog, ComponentValue, ComponentValueRef, ComponentValueShape, FieldPath,

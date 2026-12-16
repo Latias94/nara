@@ -356,6 +356,7 @@ impl ProductLinks {
             })
             .collect::<Result<_, DeliveryError>>()?;
         Ok(Pack {
+            limits: cooker.limits,
             products: pack,
             paths,
             pso_manifest,

@@ -103,7 +103,26 @@ impl<T: PostcardField> Serialize for WriteField<'_, T> {
     }
 }
 
-const MAX_POSTCARD_ELEMENTS: usize = 65_536;
+/// Shared collection limit for untrusted typed payloads.
+pub const DEFAULT_MAX_POSTCARD_ELEMENTS: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostcardLimits {
+    pub max_elements: usize,
+}
+
+impl PostcardLimits {
+    #[must_use]
+    pub const fn new(max_elements: usize) -> Self {
+        Self { max_elements }
+    }
+}
+
+impl Default for PostcardLimits {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_POSTCARD_ELEMENTS)
+    }
+}
 
 /// Shared element budget for a complete typed component payload.
 #[doc(hidden)]
@@ -114,14 +133,19 @@ pub struct PostcardElementBudget {
 
 impl Default for PostcardElementBudget {
     fn default() -> Self {
-        Self {
-            remaining: MAX_POSTCARD_ELEMENTS,
-            exceeded: false,
-        }
+        Self::with_limit(DEFAULT_MAX_POSTCARD_ELEMENTS)
     }
 }
 
 impl PostcardElementBudget {
+    #[must_use]
+    pub const fn with_limit(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            exceeded: false,
+        }
+    }
+
     pub(crate) fn reserve(&mut self, count: usize) -> Result<(), ElementBudgetExceeded> {
         let Some(remaining) = self.remaining.checked_sub(count) else {
             self.exceeded = true;
@@ -146,7 +170,9 @@ pub(crate) struct ElementBudgetExceeded;
 
 impl ElementBudgetExceeded {
     fn at_field(self, field: &str) -> ComponentCodecError {
-        ComponentCodecError::invalid_field(field, self.to_string())
+        ComponentCodecError::ElementBudgetExceeded {
+            field: field.into(),
+        }
     }
 }
 
