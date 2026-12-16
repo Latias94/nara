@@ -1335,6 +1335,11 @@ fn mesh_pool_tracks_world_budget_and_restores_indirect_draws() {
         mesh_pool_max_bytes: Some(0),
         ..Default::default()
     });
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
+    let cpu = probe.render_pixels(&world, image, view, &readback);
+    assert_eq!(probe.driven().pool.stats(), (0, 0));
+    assert_pixel_parity(&reference, &cpu, "CPU direct after disabling the pool");
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
     let direct = probe.render_pixels(&world, image, view, &readback);
     assert_eq!(probe.driven().pool.stats(), (0, 0));
     assert_pixel_parity(&reference, &direct, "pool disabled");

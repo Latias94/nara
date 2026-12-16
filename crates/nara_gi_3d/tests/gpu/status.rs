@@ -80,6 +80,12 @@ fn gi_reports_missing_features_invalid_ambient_grids_and_capacity() {
 fn ddgi_degrades_and_recovers_when_probe_history_cannot_be_reserved() {
     let mut scene = RenderTest::new(|pass| pass.register_feature(RequiredHistories(false)));
     scene.world.entity_mut(scene.camera).insert(volume());
+    scene
+        .world
+        .insert_resource(nara_render_core::gpu::RenderMemoryBudget {
+            max_history_pairs: Some(64),
+            ..Default::default()
+        });
     scene.world.insert_resource(HistoryPressure);
     scene.draw();
     let degraded = scene.gi_status();

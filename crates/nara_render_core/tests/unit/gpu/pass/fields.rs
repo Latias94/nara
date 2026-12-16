@@ -138,3 +138,52 @@ fn fields_reuse_96_pairs_then_release_on_scope_change() {
     assert_eq!(fields.active_textures(), 0);
     assert_eq!(fields.textures.stats().idle, 0);
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn fields_cannot_prune_a_published_read_only_lease_before_completion() {
+    let gpu = crate::prepare_tests::gpu::shared_gpu(None);
+    let world = nara_ecs::World::new();
+    let mut fields = SubmissionFields::default();
+    fields.textures.set_max_active(Some(2));
+    fields.begin(world.id(), gpu.epoch());
+    let old = key(0).scoped(1.try_into().unwrap());
+    let new = key(1).scoped(2.try_into().unwrap());
+    let mut work = WgpuNativeWorkStats::default();
+    fields.prepare(&gpu, &mut work, old, descriptor(2)).unwrap();
+    fields.publish_write(old, &[1]).unwrap();
+    let ticket = gpu
+        .submit_owned(&gpu.owner().unwrap(), [], Vec::new())
+        .unwrap()
+        .0;
+    fields.finish(Some(&ticket));
+    crate::prepare_tests::gpu::wait_for_submission(
+        &gpu,
+        &ticket,
+        std::time::Duration::from_secs(5),
+    );
+    fields.settle();
+    assert!(fields.fields[&old].in_flight.is_empty());
+    let mut retained = Vec::new();
+    fields.retain(old, false, &mut retained);
+    assert_eq!(retained.len(), 1);
+    let check = |fields: &mut SubmissionFields| {
+        fields.check_updates(
+            world.id(),
+            gpu.epoch(),
+            |k| k == new,
+            std::iter::once((new, descriptor(2))),
+            std::iter::empty(),
+        )
+    };
+    assert!(matches!(
+        check(&mut fields),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    assert_eq!(fields.committed(old).unwrap().generation, 1);
+    drop(retained);
+    check(&mut fields).unwrap();
+    fields.prune_scopes(|k| k == new);
+    fields.prepare(&gpu, &mut work, new, descriptor(2)).unwrap();
+    assert_eq!(fields.active_textures(), 2);
+}

@@ -78,17 +78,13 @@ impl Field {
     }
 
     fn settle(&mut self) {
-        while let Some(front) = self.in_flight.front() {
-            match front.status() {
-                GpuWorkStatus::Pending => break,
-                GpuWorkStatus::Complete => {
-                    self.in_flight.pop_front();
-                }
-                GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {
-                    self.in_flight.pop_front();
-                    self.resident = None;
-                    self.replacement = None;
-                }
+        while let Some(ticket) = self
+            .in_flight
+            .pop_front_if(|t| t.status() != GpuWorkStatus::Pending)
+        {
+            if ticket.status() != GpuWorkStatus::Complete {
+                self.resident = None;
+                self.replacement = None;
             }
         }
     }
@@ -144,25 +140,20 @@ impl SubmissionFields {
         epoch: GpuEpoch,
         active: impl Fn(GraphResourceKey) -> bool,
         updates: impl Iterator<Item = (GraphResourceKey, PooledTextureDescriptor)>,
-        mut committed_only: impl Iterator<Item = GraphResourceKey>,
+        committed_only: impl Iterator<Item = GraphResourceKey>,
     ) -> Result<(), WgpuRenderError> {
-        if self.scope != Some((world, epoch)) {
-            if let Some(key) = committed_only.next() {
-                return Err(unavailable(key));
-            }
-            if updates.count() > SAFETY_MAX_FIELD_PAIRS {
-                return Err(WgpuRenderError::Capacity("world field texture pairs"));
-            }
-            return Ok(());
-        }
         self.settle();
+        let switching = self.scope != Some((world, epoch));
         for key in committed_only {
-            if self.committed(key).is_none() {
+            if switching || self.committed(key).is_none() {
                 return Err(unavailable(key));
             }
+        }
+        if self.scope.is_some_and(|(_, old)| old != epoch) {
+            return Self::default().reserve_updates(updates);
         }
         self.check_space(updates, |key, field| {
-            key.is_scoped() && !active(key) && field.in_flight.is_empty()
+            switching || key.is_scoped() && !active(key) && field.in_flight.is_empty()
         })
     }
 
@@ -182,15 +173,24 @@ impl SubmissionFields {
         let mut prunable = 0;
         for (&key, field) in &self.fields {
             if prune(key, field) {
-                prunable += usize::from(field.resident.is_some())
-                    + usize::from(field.replacement.is_some());
+                // Read-only submissions may retain just the published half of a pair.
+                prunable += field
+                    .resident
+                    .iter()
+                    .chain(&field.replacement)
+                    .flat_map(|pair| &pair.slots)
+                    .filter(|slot| Arc::strong_count(&slot.lease) == 1)
+                    .count();
             } else {
                 resident += usize::from(field.resident.is_some());
             }
         }
         let replacements = updates
             .filter(|&(key, desc)| {
-                self.committed(key)
+                self.fields
+                    .get(&key)
+                    .filter(|f| !prune(key, f))
+                    .and_then(Field::committed)
                     .is_none_or(|slot| slot.lease.descriptor() != desc.normalized())
             })
             .count();
@@ -198,7 +198,7 @@ impl SubmissionFields {
             return Err(WgpuRenderError::Capacity("world field texture pairs"));
         }
         self.textures
-            .check_available(2 * replacements.saturating_sub(prunable))
+            .check_available((2 * replacements).saturating_sub(prunable))
     }
 
     pub(in crate::gpu) fn prepare(

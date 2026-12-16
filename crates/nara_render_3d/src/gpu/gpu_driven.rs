@@ -410,6 +410,12 @@ impl GpuDriven {
         self.limits.is_some()
     }
 
+    pub(super) fn set_pool_budget(&mut self, bytes: Option<u64>) {
+        if let Some(limits) = self.limits {
+            self.pool.set_budget(limits.pool, bytes);
+        }
+    }
+
     pub(super) fn cull_limits(&self) -> Option<CullLimits> {
         self.limits
             .filter(|_| self.config.mode != GpuDrivenMode::CpuDirect)

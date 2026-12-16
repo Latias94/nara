@@ -201,16 +201,10 @@ impl Gpu3dPass {
                 self.upload_bytes = Vec::new();
             }
             let min_screen_pixels = self.driven.config.resolved_min_screen_pixels();
-            let culling = self.driven.cull_limits().map(|limits| {
-                let bytes = world
-                    .get_resource::<RenderMemoryBudget>()
-                    .and_then(|b| b.mesh_pool_max_bytes);
-                self.driven.pool.set_budget(limits.pool, bytes);
-                CullAdmission {
-                    limits,
-                    pool: &mut self.driven.pool,
-                    frame: self.frame,
-                }
+            let culling = self.driven.cull_limits().map(|limits| CullAdmission {
+                limits,
+                pool: &mut self.driven.pool,
+                frame: self.frame,
             });
             self.draws
                 .prepare(&self.scene, frame, culling, min_screen_pixels);
@@ -399,6 +393,11 @@ impl RenderViewPass for Gpu3dPass {
         self.extract_probe_lods(world, frames);
         self.scene.instances.begin_extraction();
         self.driven.pool.prune(self.frame.saturating_add(1));
+        self.driven.set_pool_budget(
+            world
+                .get_resource::<RenderMemoryBudget>()
+                .and_then(|b| b.mesh_pool_max_bytes),
+        );
     }
 
     fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {

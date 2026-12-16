@@ -95,7 +95,7 @@ impl<'a> RenderPassContext<'a> {
     /// Keeps a resource or accounting reservation alive while the current commands are in flight.
     /// Discarding the target also releases its retentions.
     pub fn retain_for_submission(&mut self, resource: impl Send + Sync + 'static) {
-        self.resources.retained().push(Box::new(resource));
+        self.resources.retained.push(Box::new(resource));
     }
 
     #[cfg(feature = "timestamp-support")]

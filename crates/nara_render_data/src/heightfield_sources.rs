@@ -326,7 +326,8 @@ pub struct FoliageField3dSource {
 pub struct FoliageSettings3d {
     /// Requested visible blades per view. Zero disables this field. The renderer limits
     /// the 48-byte instances by storage binding, buffer size and the cull grid's scan
-    /// capacity. Quality tiers use WebGPU Core limits until a device is available.
+    /// capacity. `with_quality_tier` applies the WebGPU Core baseline. Device limits
+    /// can only reduce that tier-adjusted budget further.
     pub max_blades: u32,
     pub view_distance: f32,
     #[schema(default = true)]

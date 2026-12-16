@@ -216,7 +216,10 @@ pub struct RenderMemoryBudget {
     pub max_active_textures: Option<usize>,
     /// Padded block fallback bytes per frame (default 16 MiB). Must fit one aligned row.
     pub staging_bytes_per_frame: Option<usize>,
-    /// Static mesh page budget (default 256 MiB). Zero routes meshes to direct draws.
+    /// Maximum active history pairs, including replacements. Defaults to 1024, clamped to 1..=1024.
+    pub max_history_pairs: Option<usize>,
+    /// Static mesh page budget (default 256 MiB). Zero disables pooling for static meshes.
+    /// Standalone indirect meshes remain available.
     pub mesh_pool_max_bytes: Option<u64>,
 }
 
@@ -226,6 +229,7 @@ impl Default for RenderMemoryBudget {
             idle_texture_budget_bytes: Self::DEFAULT_IDLE_BUDGET_BYTES,
             max_active_textures: None,
             staging_bytes_per_frame: None,
+            max_history_pairs: None,
             mesh_pool_max_bytes: None,
         }
     }

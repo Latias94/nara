@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use nara_core::{Color, Mat3};
+use nara_core::{Color, Mat3, Mat4, RenderLayerMask, Vec3};
 use nara_ecs::World;
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
@@ -30,6 +30,7 @@ struct HistoryPass {
     requests: Vec<&'static str>,
     skip_geometry_write: Option<RenderTarget>,
     records: HistoryObservations,
+    temporal: Option<nara_render_core::gpu::ViewTemporalContext>,
 }
 
 impl RenderViewPass for HistoryPass {
@@ -51,6 +52,21 @@ impl RenderViewPass for HistoryPass {
         _: ViewStepId,
         pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
+        self.temporal = Some(context.prepare_view_temporal(
+            view,
+            RenderLayerMask::DEFAULT,
+            nara_render_core::gpu::ViewTemporalCamera {
+                world_to_clip: Mat4::IDENTITY,
+                relative_world_to_clip: Mat4::IDENTITY,
+                projection: Some(Mat4::IDENTITY),
+                position: Vec3::ZERO,
+                forward: Vec3::NEG_Z,
+                right: Vec3::X,
+                viewport: view.viewport,
+                extent: EXTENT,
+            },
+            Default::default(),
+        ));
         if self.requests == [COLOR, GEOMETRY] {
             let pairs = context.prepare_history_group(
                 view.id,
@@ -181,6 +197,7 @@ impl Harness {
                         .get(1)
                         .map(|image| RenderTarget::Image(image.image())),
                     records: records.clone(),
+                    temporal: None,
                 },
             )
             .unwrap();
@@ -277,4 +294,56 @@ fn history_capacity_publishes_written_slots_only_from_retained_targets() {
             .iter()
             .all(|&(target, slot, valid)| valid == (target == second && slot == COLOR))
     );
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn failed_world_preflight_keeps_committed_history_until_a_successful_switch() {
+    use nara_render_core::gpu::RenderMemoryBudget;
+    let mut harness = Harness::new(1, vec![COLOR, GEOMETRY]);
+    assert_eq!(harness.render(1).unwrap(), 1);
+    let temporal = |harness: &mut Harness| {
+        harness
+            .renderer
+            .passes_mut()
+            .view_pass_mut::<HistoryPass>(ViewPipelineId::RENDER_2D)
+            .unwrap()
+            .temporal
+            .unwrap()
+    };
+    assert_eq!(temporal(&mut harness).frame_index, 0);
+    let mut other = World::new();
+    other.spawn_empty();
+    other.insert_resource(RenderMemoryBudget {
+        max_history_pairs: Some(0),
+        ..Default::default()
+    });
+    std::mem::swap(&mut other, &mut harness.world);
+    harness.records.borrow_mut().clear();
+    assert!(matches!(
+        harness.render(2),
+        Err(WgpuRenderError::Capacity(_))
+    ));
+    assert!(harness.records.borrow().is_empty());
+    std::mem::swap(&mut other, &mut harness.world);
+    assert_eq!(harness.render(3).unwrap(), 1);
+    let resumed = temporal(&mut harness);
+    assert_eq!((resumed.frame_index, resumed.target_sequence), (1, 2));
+    assert!(!resumed.reset_geometry);
+    assert_eq!(harness.records.borrow().len(), 2);
+    assert!(harness.records.borrow().iter().all(|record| record.2));
+    std::mem::swap(&mut other, &mut harness.world);
+    harness
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<HistoryPass>(ViewPipelineId::RENDER_2D)
+        .unwrap()
+        .requests = vec![COLOR];
+    harness.records.borrow_mut().clear();
+    assert_eq!(harness.render(4).unwrap(), 1);
+    let switched = temporal(&mut harness);
+    assert_eq!((switched.frame_index, switched.target_sequence), (0, 1));
+    assert!(switched.reset_geometry);
+    assert_eq!(harness.records.borrow().len(), 1);
+    assert!(!harness.records.borrow()[0].2);
 }

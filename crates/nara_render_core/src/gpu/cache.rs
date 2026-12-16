@@ -173,6 +173,11 @@ impl GpuImageCache {
         layers: &[ImageAsset],
         frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        // Check before consuming staging bytes or removing a completed, unpublished upload.
+        let capacity = match key {
+            UploadKey::Image(_) => self.images.check_admission(frame)?,
+            UploadKey::Array(_) => self.arrays.check_admission(frame)?,
+        };
         let first = &layers[0];
         let format = upload_format(first, context.device().features());
         let pitch = self.start_strip_upload(first, format, frame)?;
@@ -182,7 +187,7 @@ impl GpuImageCache {
             if self.remaining < pitch {
                 return Err(WgpuRenderError::TargetsBusy);
             }
-            self.make_pending_space(key, frame)?;
+            self.make_pending_space(key, frame, capacity.max(1))?;
             let count = layers.len() as u32;
             let texture = create_image_texture(context, work, self.label, first, format, count)?;
             (texture, StripProgress::default(), None)
@@ -202,8 +207,12 @@ impl GpuImageCache {
         self.publish(key, frame, &texture)
     }
 
-    fn make_pending_space(&mut self, key: UploadKey, frame: u64) -> Result<(), WgpuRenderError> {
-        let capacity = self.images.capacity.max(1);
+    fn make_pending_space(
+        &mut self,
+        key: UploadKey,
+        frame: u64,
+        capacity: usize,
+    ) -> Result<(), WgpuRenderError> {
         if self.pending.len() >= capacity {
             let same_kind = self
                 .pending
@@ -359,7 +368,7 @@ impl GpuImageCache {
         };
         self.staging_frame = Some(previous.saturating_add(1));
         self.remaining = self.staging_bytes_per_frame;
-        if self.images.capacity == 0 {
+        if self.images.capacity == 0 && self.arrays.capacity == 0 {
             return;
         }
         let mut requested: Vec<_> = self
@@ -371,9 +380,11 @@ impl GpuImageCache {
         for key in requested {
             let mut staged = self.pending.remove(&key).expect("pending image");
             match self.advance_strips(&staged.texture, &staged.layers, &mut staged.progress, work) {
-                Ok(true) if !self.unavailable.load(Ordering::Acquire) => {
-                    let _ = self.publish(key, previous, &staged.texture);
-                }
+                // A previous-frame hit may have claimed the last slot. Keep the completed
+                // texture until its requester can admit it against the new frame's usage.
+                Ok(true)
+                    if !self.unavailable.load(Ordering::Acquire)
+                        && self.publish(key, previous, &staged.texture).is_ok() => {}
                 Err(WgpuRenderError::DeviceUnavailable) => {
                     self.clear();
                     break;
@@ -707,8 +718,20 @@ impl<K: Clone + Eq + Hash, V: Clone> CacheEntries<K, V> {
     }
 
     fn enable_growth(&mut self, ceiling: usize) {
-        let soft = *self.soft.get_or_insert(self.capacity);
-        self.capacity = ceiling.max(soft).max(self.entries.len());
+        self.soft = Some(self.soft.unwrap_or(self.capacity).min(ceiling));
+        self.capacity = ceiling;
+    }
+
+    fn check_admission(&self, frame: u64) -> Result<usize, WgpuRenderError> {
+        let len = self.entries.len();
+        if self.soft.is_some()
+            && (len > self.capacity
+                || len == self.capacity
+                    && self.entries.values().all(|(_, (used, _))| *used >= frame))
+        {
+            return Err(WgpuRenderError::Capacity("active GPU cache entries"));
+        }
+        Ok(self.capacity)
     }
 
     fn get(&self, key: &K) -> Option<&V> {
@@ -749,6 +772,7 @@ impl<K: Clone + Eq + Hash, V: Clone> CacheEntries<K, V> {
         if let Some(value) = self.resident(&key, frame) {
             return Ok(value);
         }
+        self.check_admission(frame)?;
         let victim = if let Some(soft) = self.soft
             && self.entries.len() >= soft
         {
@@ -764,15 +788,11 @@ impl<K: Clone + Eq + Hash, V: Clone> CacheEntries<K, V> {
                 self.victims
                     .sort_unstable_by_key(|k| std::cmp::Reverse(self.entries[k].1));
             }
-            let idle = std::iter::from_fn(|| self.victims.pop()).find(|k| {
+            std::iter::from_fn(|| self.victims.pop()).find(|k| {
                 self.entries
                     .get(k)
                     .is_some_and(|(_, (used, _))| *used < frame)
-            });
-            if idle.is_none() && self.entries.len() >= self.capacity {
-                return Err(WgpuRenderError::Capacity("active GPU cache entries"));
-            }
-            idle
+            })
         } else if self.entries.len() == self.capacity {
             self.entries
                 .iter()

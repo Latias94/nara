@@ -12,8 +12,9 @@ use crate::{RenderFrameSourceGeneration, RenderTarget, RenderViewId};
 
 use crate::gpu::{
     FrameRingBuffer, GpuContext, GpuEpoch, GpuImageCache, GpuMeshCache, GpuSubmission,
-    GpuWorkStatus, PooledTextureDescriptor, ResidencyBindGroupCache, SamplerCache, TextureCache,
-    TextureLease, ViewFrameContext3d, WgpuNativeWorkStats, WgpuRenderError,
+    GpuWorkStatus, PooledTextureDescriptor, RenderMemoryBudget, ResidencyBindGroupCache,
+    SamplerCache, TextureCache, TextureLease, ViewFrameContext3d, WgpuNativeWorkStats,
+    WgpuRenderError,
     mesh_asset::{MeshKey, Vertex},
     work::GpuBoundary,
 };
@@ -28,10 +29,6 @@ pub(super) const ACTIVE_ASSET_CEILING: usize = 16_384;
 pub(in crate::gpu) struct HistoryGroup {
     pub requests: Vec<(PersistentTextureKey, PooledTextureDescriptor)>,
     pub optional: bool,
-}
-
-fn frame_texture_cache(_backend: wgpu::Backend) -> TextureCache {
-    TextureCache::default()
 }
 
 /// A named history allocation within one render view.
@@ -216,7 +213,7 @@ pub struct GpuFrameResources {
     persistent_textures: TextureCache,
     pub(in crate::gpu) submission_fields: SubmissionFields,
     transients: Vec<Arc<TextureLease>>,
-    retained: Vec<Box<dyn Send + Sync>>,
+    pub(in crate::gpu) retained: Vec<Box<dyn Send + Sync>>,
     history_world: Option<WorldId>,
     committed_frames: u64,
     // (last global commit, number of commits on this destination).
@@ -236,7 +233,7 @@ pub struct GpuFrameResources {
 
 impl GpuFrameResources {
     pub fn new(context: &GpuContext) -> Self {
-        let resources = Self {
+        let mut resources = Self {
             uploads: FrameRingBuffer::default(),
             images: GpuImageCache::new(context, "nara_sampled_image", 1024)
                 .with_dynamic_ceiling(ACTIVE_ASSET_CEILING),
@@ -246,8 +243,8 @@ impl GpuFrameResources {
             residency_bind_groups: ResidencyBindGroupCache::default(),
             frame: 0,
             view_frame_context_3d: HashMap::new(),
-            textures: frame_texture_cache(context.adapter().get_info().backend),
-            persistent_textures: TextureCache::with_max_active(2 * SAFETY_MAX_HISTORY_PAIRS),
+            textures: TextureCache::default(),
+            persistent_textures: TextureCache::default(),
             submission_fields: SubmissionFields::default(),
             transients: Vec::new(),
             retained: Vec::new(),
@@ -266,7 +263,7 @@ impl GpuFrameResources {
             in_flight_history: VecDeque::new(),
             view_exposure: HashMap::new(),
         };
-        resources.set_idle_texture_budget_bytes(TextureCache::DEFAULT_IDLE_BUDGET_BYTES);
+        resources.apply_budget(RenderMemoryBudget::default(), 0);
         resources
     }
 
@@ -306,7 +303,16 @@ impl GpuFrameResources {
         )
     }
 
-    pub(in crate::gpu) fn set_idle_texture_budget_bytes(&self, budget_bytes: u64) {
+    pub(in crate::gpu) fn apply_budget(&mut self, budget: RenderMemoryBudget, pixels: u64) {
+        self.images
+            .set_staging_budget(budget.staging_bytes_per_frame);
+        self.textures.set_max_active(budget.max_active_textures);
+        let pairs = budget
+            .max_history_pairs
+            .unwrap_or(SAFETY_MAX_HISTORY_PAIRS)
+            .clamp(1, SAFETY_MAX_HISTORY_PAIRS);
+        self.persistent_textures.set_max_active(Some(2 * pairs));
+        let budget_bytes = budget.for_surfaces(pixels);
         let history_bytes = budget_bytes / 4;
         self.textures
             .set_idle_budget_bytes(budget_bytes - history_bytes);
@@ -322,11 +328,7 @@ impl GpuFrameResources {
     }
 
     pub(in crate::gpu) fn scope_history(&mut self, world: WorldId) {
-        if self
-            .history_world
-            .replace(world)
-            .is_some_and(|id| id != world)
-        {
+        if self.history_world.replace(world) != Some(world) {
             self.retire_history(|_| true);
             self.in_flight_history.clear();
         }
@@ -365,10 +367,6 @@ impl GpuFrameResources {
                 .cloned()
                 .map(|lease| Box::new(lease) as Box<dyn Send + Sync>),
         );
-    }
-
-    pub(in crate::gpu) fn retained(&mut self) -> &mut Vec<Box<dyn Send + Sync>> {
-        &mut self.retained
     }
 
     pub(in crate::gpu) fn discard_target_history(&mut self, frame: &crate::RenderFramePacket) {
@@ -482,6 +480,7 @@ impl GpuFrameResources {
     pub(in crate::gpu) fn plan_history<'a>(
         &mut self,
         gpu: &GpuContext,
+        world: WorldId,
         groups: impl Iterator<Item = &'a HistoryGroup> + Clone,
     ) -> Result<(), WgpuRenderError> {
         self.settle_in_flight_history();
@@ -507,11 +506,14 @@ impl GpuFrameResources {
         for group in groups.clone().filter(|g| !g.optional) {
             add(&mut self.planned_history, group)?;
         }
-        self.history_pressure(&self.planned_history)?;
+        let switching = self.history_world.is_some_and(|id| id != world);
+        self.history_pressure(&self.planned_history, switching)?;
         for group in groups.filter(|g| g.optional) {
             self.history_scratch.clone_from(&self.planned_history);
             if add(&mut self.history_scratch, group)?
-                && self.history_pressure(&self.history_scratch).is_ok()
+                && self
+                    .history_pressure(&self.history_scratch, switching)
+                    .is_ok()
             {
                 std::mem::swap(&mut self.planned_history, &mut self.history_scratch);
             } else {
@@ -529,24 +531,29 @@ impl GpuFrameResources {
     fn history_pressure(
         &self,
         plan: &HistoryPlan,
-    ) -> Result<(usize, Vec<PersistentTextureKey>), WgpuRenderError> {
-        if plan.len() > SAFETY_MAX_HISTORY_PAIRS {
+        switching: bool,
+    ) -> Result<Vec<PersistentTextureKey>, WgpuRenderError> {
+        let (active, limit) = self.persistent_textures.active_limits();
+        // Keep planned originals available for rollback until the resize commits.
+        let mut peak = plan.len();
+        let mut needed = 0;
+        for (key, desc) in plan {
+            if !switching && let Some(entry) = self.persistent.get(key) {
+                if entry.textures[0].descriptor() == *desc {
+                    continue;
+                }
+                peak += 1;
+            }
+            needed += 2 * usize::from(!self.pending_persistent.contains_key(key));
+        }
+        if peak > limit / 2 {
             return Err(WgpuRenderError::Capacity(
                 "render submission history texture pairs",
             ));
         }
-        let needed = 2 * plan
-            .iter()
-            .filter(|&(key, desc)| {
-                !self.pending_persistent.contains_key(key)
-                    && self
-                        .persistent
-                        .get(key)
-                        .is_none_or(|e| e.textures[0].descriptor() != *desc)
-            })
-            .count();
-        if self.persistent_textures.check_available(needed).is_ok() {
-            return Ok((needed, Vec::new()));
+        let excess = (active + needed).saturating_sub(limit).div_ceil(2);
+        if excess == 0 {
+            return Ok(Vec::new());
         }
         let frontier = self
             .in_flight_history
@@ -556,28 +563,21 @@ impl GpuFrameResources {
             .persistent
             .iter()
             .filter_map(|(&key, entry)| {
-                let requested = plan.get(&key);
-                (!self.pending_persistent.contains_key(&key)
+                ((switching || !plan.contains_key(&key))
                     && entry
                         .textures
                         .iter()
                         .all(|lease| Arc::strong_count(lease) == 1)
-                    && frontier.is_none_or(|sequence| entry.last_written < sequence)
-                    && requested != Some(&entry.textures[0].descriptor()))
+                    && frontier.is_none_or(|sequence| entry.last_written < sequence))
                 .then_some(key)
             })
             .collect();
-        self.persistent_textures
-            .check_available(needed.saturating_sub(2 * victims.len()))?;
-        victims.sort_unstable_by_key(|k| {
-            (
-                !plan.contains_key(k),
-                self.persistent[k].last_written,
-                k.view,
-                k.slot,
-            )
-        });
-        Ok((needed, victims))
+        if victims.len() < excess {
+            return Err(WgpuRenderError::TargetsBusy);
+        }
+        victims.sort_unstable_by_key(|k| (self.persistent[k].last_written, k.view, k.slot));
+        victims.truncate(excess);
+        Ok(victims)
     }
 
     pub(super) fn prepare_history_group(
@@ -613,18 +613,14 @@ impl GpuFrameResources {
                 ));
             }
         }
-        let (needed, victims) = self.history_pressure(&combined)?;
+        let victims = self.history_pressure(&combined, false)?;
         self.history_scratch = combined;
         for key in victims {
-            if self.persistent_textures.check_available(needed).is_ok() {
-                break;
-            }
             self.persistent
                 .remove(&key)
                 .expect("eviction candidate")
                 .discard();
         }
-        self.persistent_textures.check_available(needed)?;
         let mut staged = std::mem::take(&mut self.staged_pairs);
         for &(key, descriptor, reset) in requests {
             if self.pending_persistent.contains_key(&key)

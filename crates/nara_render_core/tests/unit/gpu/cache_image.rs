@@ -904,3 +904,109 @@ fn fallback_cache_retries_past_soft_capacity_without_restarting_uploads() {
     assert_eq!(work.created_texture_calls, 1201);
     assert_eq!(cache.images.entries.len(), 1201);
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter without BC enabled"]
+fn dynamic_ceiling_retries_completed_strips_without_reuploading_images_or_arrays() {
+    let gpu = no_bc_gpu();
+    let layers = |format, bytes| {
+        Arc::<[ImageAsset]>::from([ImageAsset::new(
+            ImageExtent::new(4, 4),
+            format,
+            ImageColorSpace::Linear,
+            bytes,
+        )
+        .unwrap()])
+    };
+    let bc = layers(ImageFormat::Bc4, vec![1; 8]);
+    let other = layers(ImageFormat::Bc4, vec![2; 8]);
+    let blocker = layers(ImageFormat::Rgba8, vec![255; 64]);
+    for array in [false, true] {
+        let mut cache = GpuImageCache::new(&gpu, "dynamic ceiling", 1024)
+            .with_dynamic_ceiling(1)
+            .with_staging_bytes_per_frame(2 * bc::ROW_ALIGNMENT);
+        let mut work = WgpuNativeWorkStats::default();
+        let request = |cache: &mut GpuImageCache,
+                       work: &mut WgpuNativeWorkStats,
+                       layers: &Arc<[ImageAsset]>,
+                       frame| {
+            if array {
+                cache.array_view(&gpu, work, layers, frame)
+            } else {
+                cache.view(&gpu, work, &layers[0], frame)
+            }
+        };
+        request(&mut cache, &mut work, &blocker, 0).unwrap();
+        assert!(matches!(
+            request(&mut cache, &mut work, &bc, 1),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+        let occupied = request(&mut cache, &mut work, &blocker, 1).unwrap();
+        cache.advance_previous_frame(&mut work);
+        let progress = &cache.pending.values().next().unwrap().progress;
+        assert_eq!(progress.layer, 1);
+        let uploaded = work;
+        assert_eq!(uploaded.created_texture_calls, 2);
+        assert_eq!(
+            request(&mut cache, &mut work, &blocker, 2).unwrap(),
+            occupied
+        );
+        for image in [&bc, &other] {
+            assert!(matches!(
+                request(&mut cache, &mut work, image, 2),
+                Err(WgpuRenderError::Capacity(_))
+            ));
+        }
+        assert_eq!(cache.pending.len(), 1);
+        cache.retain(|_, _| true);
+        // The completed texture can now replace the idle blocker without a new upload.
+        request(&mut cache, &mut work, &bc, 3).unwrap();
+        assert!(cache.pending.is_empty());
+        assert_eq!(work, uploaded);
+        assert!(matches!(
+            request(&mut cache, &mut work, &other, 3),
+            Err(WgpuRenderError::Capacity(_))
+        ));
+        assert_eq!(work, uploaded);
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn pending_uploads_use_their_own_image_or_array_ceiling() {
+    let gpu = no_bc_gpu();
+    let backend = staging_backend(4);
+    let source = RuntimeAssetSource::new(backend.clone());
+    let lease = backend.reserve_gpu_staging(4).unwrap();
+    let mut cache = GpuImageCache::new(&gpu, "pending slots", 4);
+    cache.set_asset_source(Some(&source));
+    cache.images.enable_growth(1);
+    cache.arrays.enable_growth(2);
+    let mut work = WgpuNativeWorkStats::default();
+    for value in 0..3 {
+        let layers: Arc<[ImageAsset]> = Arc::from([ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![value; 4],
+        )
+        .unwrap()]);
+        assert!(matches!(
+            cache.view(&gpu, &mut work, &layers[0], 1),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+        assert!(matches!(
+            cache.array_view(&gpu, &mut work, &layers, 1),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+    }
+    assert_eq!(cache.pending.len(), 3);
+    drop(lease);
+    cache.advance_previous_frame(&mut work);
+    assert!(cache.pending.is_empty());
+    assert_eq!(
+        (cache.images.entries.len(), cache.arrays.entries.len()),
+        (1, 2)
+    );
+    assert_eq!(work.created_texture_calls, 3);
+}

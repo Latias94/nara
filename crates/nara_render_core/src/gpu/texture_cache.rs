@@ -435,14 +435,19 @@ impl TextureCache {
         (pool.estimated_idle_bytes(), pool.active)
     }
 
+    pub(super) fn active_limits(&self) -> (usize, usize) {
+        let pool = lock_pool(&self.0);
+        (pool.active, pool.max_active)
+    }
+
     /// Check room for a frame's leases before acquiring any of them. Only the renderer acquires
     /// leases. The epoch owner returns completed leases before recording the next frame.
     pub fn check_available(&self, count: usize) -> Result<(), WgpuRenderError> {
-        let pool = lock_pool(&self.0);
-        if count > pool.max_active {
+        let (active, limit) = self.active_limits();
+        if count > limit {
             return Err(WgpuRenderError::Capacity("render frame texture leases"));
         }
-        if count > pool.max_active.saturating_sub(pool.active) {
+        if count > limit.saturating_sub(active) {
             return Err(WgpuRenderError::TargetsBusy);
         }
         Ok(())

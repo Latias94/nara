@@ -110,3 +110,32 @@ fn dynamic_cache_reranks_idle_entries_after_a_failed_upload() {
     assert_eq!(cache.get(&0), None);
     assert_eq!(cache.get(&1), Some(&1));
 }
+
+#[test]
+fn dynamic_ceiling_can_shrink_below_soft_capacity_and_residency() {
+    let mut cache = CacheEntries::new(4);
+    for key in 0..3 {
+        cache.get_or_try_create(key, 1, || Ok(key)).unwrap();
+    }
+    cache.enable_growth(1);
+    assert_eq!((cache.soft, cache.capacity), (Some(1), 1));
+    assert_eq!(cache.resident(&0, 2), Some(0));
+    assert!(matches!(
+        cache.get_or_try_create(3, 2, || panic!()),
+        Err(WgpuRenderError::Capacity(_))
+    ));
+    cache.retain(|_, frame| frame == 2);
+    assert!(matches!(
+        cache.get_or_try_create(3, 2, || panic!()),
+        Err(WgpuRenderError::Capacity(_))
+    ));
+    cache.get_or_try_create(3, 3, || Ok(3)).unwrap();
+    assert_eq!(cache.entries.len(), 1);
+    assert_eq!(cache.get(&0), None);
+    cache.enable_growth(0);
+    cache.clear();
+    assert!(matches!(
+        cache.get_or_try_create(1, 4, || panic!()),
+        Err(WgpuRenderError::Capacity(_))
+    ));
+}
