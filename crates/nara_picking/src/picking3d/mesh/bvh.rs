@@ -150,22 +150,38 @@ pub struct MeshBvhCacheStats {
     pub builds: u64,
     pub evictions: u64,
     pub entry_count: usize,
-    /// Vector capacities, BVH, Arc counters and occupied cache records. Excludes allocator
-    /// bookkeeping, spare hash buckets, in-flight builds and trees held only by active queries.
+    /// Vector capacities, BVH, tree and geometry control blocks, and occupied cache records.
+    /// Excludes allocator bookkeeping, spare hash buckets, in-flight builds and trees held
+    /// only by active queries.
     pub resident_bytes: usize,
     pub budget_bytes: usize,
 }
 
+#[derive(Clone)]
 struct Resident {
     // Keep the identity allocation alive without retaining the source geometry. This prevents
     // address reuse even after all copies of the source mesh have been dropped.
-    _owner: Weak<()>,
+    owner: Weak<()>,
     tree: Arc<MeshBvh>,
 }
 
 struct Build {
     owner: Weak<()>,
     tree: OnceLock<Arc<MeshBvh>>,
+}
+
+struct PendingGuard<'a> {
+    key: usize,
+    build: &'a Arc<Build>,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            cache().remove_pending(self.key, self.build);
+        }
+    }
 }
 
 struct BvhCache {
@@ -185,6 +201,44 @@ impl BvhCache {
             misses: 0,
             builds: 0,
         }
+    }
+
+    // A clear followed by a new request can install another build under the same key.
+    fn remove_pending(&mut self, key: usize, build: &Arc<Build>) -> bool {
+        if self
+            .pending
+            .get(&key)
+            .is_some_and(|active| Arc::ptr_eq(active, build))
+        {
+            self.pending.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn publish(&mut self, key: usize, build: &Arc<Build>, tree: &Arc<MeshBvh>) -> bool {
+        if !self.remove_pending(key, build) {
+            // A waiter or a stale build after clear must not refresh the newer entry.
+            return self
+                .trees
+                .peek(key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.tree, tree));
+        }
+        self.builds += 1;
+        // Both the tree Arc and the geometry Weak keep their control blocks allocated.
+        let bytes = size_of::<MeshBvh>()
+            + 2 * size_of::<[usize; 2]>()
+            + tree.nodes.capacity() * size_of::<Node>()
+            + tree.triangles.capacity() * size_of::<Triangle>();
+        self.trees.insert(
+            key,
+            Resident {
+                owner: build.owner.clone(),
+                tree: Arc::clone(tree),
+            },
+            bytes,
+        )
     }
 }
 
@@ -230,11 +284,10 @@ pub(super) fn eligible(mesh: &MeshAsset) -> bool {
 /// Returns false for meshes picked linearly, oversized trees or a concurrent clear.
 #[must_use]
 pub fn prepare_mesh_bvh(mesh: &MeshAsset) -> bool {
-    eligible(mesh) && acquire(mesh).1
+    eligible(mesh) && acquire(mesh.geometry_identity(), || MeshBvh::new(mesh)).1
 }
 
-fn acquire(mesh: &MeshAsset) -> (Arc<MeshBvh>, bool) {
-    let owner = mesh.geometry_identity();
+fn acquire(owner: Weak<()>, build_tree: impl FnOnce() -> MeshBvh) -> (Arc<MeshBvh>, bool) {
     let key = owner.as_ptr() as usize;
     let build = {
         let mut cache = cache();
@@ -257,44 +310,64 @@ fn acquire(mesh: &MeshAsset) -> (Arc<MeshBvh>, bool) {
     };
     // Only callers for this exact geometry share a OnceLock. Neither construction nor
     // traversal takes place under the global mutex.
-    let tree = build.tree.get_or_init(|| Arc::new(MeshBvh::new(mesh)));
-    let mut cache = cache();
-    let retained = if cache
-        .pending
-        .get(&key)
-        .is_some_and(|active| Arc::ptr_eq(active, &build))
-    {
-        cache.pending.remove(&key);
-        cache.builds += 1;
-        let bytes = size_of::<MeshBvh>()
-            + 2 * size_of::<usize>()
-            + tree.nodes.capacity() * size_of::<Node>()
-            + tree.triangles.capacity() * size_of::<Triangle>();
-        cache.trees.insert(
+    let tree = build.tree.get_or_init(|| {
+        // Remove a failed initializer before OnceLock releases waiting callers.
+        let mut guard = PendingGuard {
             key,
-            Resident {
-                _owner: build.owner.clone(),
-                tree: Arc::clone(tree),
-            },
-            bytes,
-        )
-    } else {
-        cache
-            .trees
-            .get(key)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.tree, tree))
-    };
+            build: &build,
+            armed: true,
+        };
+        let tree = Arc::new(build_tree());
+        guard.armed = false;
+        tree
+    });
+    let retained = cache().publish(key, &build, tree);
     (Arc::clone(tree), retained)
 }
 
-pub(super) fn visit(
-    mesh: &MeshAsset,
-    origin: [f64; 3],
-    direction: [f64; 3],
-    mut limit: f64,
-    mut test: impl FnMut(u32, [u32; 3], &mut f64),
-) {
-    acquire(mesh)
-        .0
-        .visit(0, origin, direction, &mut limit, &mut test);
+/// Keep consecutive instances off the global lock. Only nonresident trees need a per-ray
+/// table for reuse across nonconsecutive hosts and submitted draws.
+#[derive(Default)]
+pub(super) struct QueryBvhs {
+    current: Option<Resident>,
+    transient: HashMap<usize, Resident>,
 }
+
+impl QueryBvhs {
+    fn tree(&mut self, mesh: &MeshAsset) -> &MeshBvh {
+        let owner = mesh.geometry_identity();
+        let key = owner.as_ptr() as usize;
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|entry| !entry.owner.ptr_eq(&owner))
+        {
+            let entry = self.transient.get(&key).cloned().unwrap_or_else(|| {
+                let (tree, retained) = acquire(owner.clone(), || MeshBvh::new(mesh));
+                let entry = Resident { owner, tree };
+                if !retained {
+                    self.transient.insert(key, entry.clone());
+                }
+                entry
+            });
+            self.current = Some(entry);
+        }
+        &self.current.as_ref().unwrap().tree
+    }
+
+    pub(super) fn visit(
+        &mut self,
+        mesh: &MeshAsset,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        mut limit: f64,
+        mut test: impl FnMut(u32, [u32; 3], &mut f64),
+    ) {
+        self.tree(mesh)
+            .visit(0, origin, direction, &mut limit, &mut test);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/picking3d/mesh/bvh.rs"]
+mod tests;

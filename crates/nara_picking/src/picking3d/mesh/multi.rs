@@ -64,7 +64,7 @@ impl LocalBounds {
         }
     }
 
-    fn world(self, parent: Affine3A, padding: Vec3) -> Option<Aabb3d> {
+    fn world(self, parent: Affine3A, padding: Vec3, underflow: f32) -> Option<Aabb3d> {
         let mut bounds = self.bounds;
         let mut magnitude = self.magnitude;
         if padding != Vec3::ZERO {
@@ -76,7 +76,8 @@ impl LocalBounds {
         }
         // The narrow phase multiplies the affine matrices in f32 before transforming the box.
         // Bound dot-product rounding using absolute terms, even when translations cancel.
-        let error = absolute_transform(parent, magnitude) * (8.0 * f32::EPSILON);
+        let error =
+            absolute_transform(parent, magnitude) * (8.0 * f32::EPSILON) + Vec3::splat(underflow);
         expand(bounds.transformed(parent)?, error)
     }
 }
@@ -91,9 +92,10 @@ fn expand(bounds: Aabb3d, amount: Vec3) -> Option<Aabb3d> {
     )
 }
 
-// Geometry identity covers the bind pose only. Two clones can have different morph streams.
-// Validate a stored value by its publication revision, or pin the inline allocation's identity.
+// A reload preview can reuse an address and a published revision. Pin the geometry identity
+// as well. Clones may share that identity but have different morph streams.
 struct MorphExtents {
+    _geometry: Weak<()>,
     revision: Option<AssetSlotRevision>,
     _inline: Option<Weak<MeshAsset>>,
     extents: Arc<[Vec3]>,
@@ -104,12 +106,15 @@ fn morph_extents(
     multi: &MultiMesh3d,
     revision: Option<AssetSlotRevision>,
 ) -> Arc<[Vec3]> {
-    static EXTENTS: LazyLock<Mutex<ByteLru<usize, MorphExtents>>> =
+    type ExtentsCache = ByteLru<(usize, usize), MorphExtents>;
+    static EXTENTS: LazyLock<Mutex<ExtentsCache>> =
         LazyLock::new(|| Mutex::new(ByteLru::new(1024 * 1024)));
     let cache = || EXTENTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let key = std::ptr::from_ref(mesh).addr();
+    let geometry = mesh.geometry_identity();
+    let key = (geometry.as_ptr().addr(), std::ptr::from_ref(mesh).addr());
     if let Some(entry) = cache().get(key)
         && entry.revision == revision
+        && entry.extents.len() == mesh.morph_targets().len()
     {
         return Arc::clone(&entry.extents);
     }
@@ -128,10 +133,11 @@ fn morph_extents(
                 .fold(Vec3::ZERO, |max, delta| max.max(delta.abs())),
         })
         .collect();
-    let bytes = 2 * size_of::<usize>() + size_of_val(extents.as_ref());
+    let bytes = 2 * size_of::<[usize; 2]>() + size_of_val(extents.as_ref());
     cache().insert(
         key,
         MorphExtents {
+            _geometry: geometry,
             revision,
             _inline: multi.mesh.inline_asset().map(Arc::downgrade),
             extents: Arc::clone(&extents),
@@ -158,7 +164,7 @@ fn mesh_padding(
                 .and_then(|w| w.weights.get(i))
                 .copied()
                 .filter(|w| w.is_finite())
-                .unwrap_or(mesh.default_morph_weights()[i]);
+                .unwrap_or_else(|| mesh.default_morph_weights().get(i).copied().unwrap_or(0.0));
             if weight != 0.0 && extent != Vec3::ZERO {
                 bounds = expand(
                     bounds,
@@ -244,9 +250,20 @@ pub(super) fn visit(
     skin: Option<&SkinnedMesh>,
     revision: Option<AssetSlotRevision>,
 ) {
-    let group = group(multi, host.mesh.bounds());
+    let bounds = host.mesh.bounds();
+    let group = group(multi, bounds);
     let padding = mesh_padding(host.mesh, multi, weights, skin, revision);
-    let world = |bounds: LocalBounds| bounds.world(host.transform, padding?);
+    // Each of four composed affine coefficients can lose subnormal terms in its dot product.
+    // A lost coefficient is multiplied by a mesh coordinate in the narrow phase. Include the
+    // homogeneous 1 for translation and allow eight minimum subnormal steps per coefficient.
+    let coordinate = bounds
+        .min()
+        .abs()
+        .max(bounds.max().abs())
+        .max_element()
+        .max(1.0);
+    let underflow = (32.0 * f64::from(f32::from_bits(1)) * f64::from(coordinate)) as f32;
+    let world = |bounds: LocalBounds| bounds.world(host.transform, padding?, underflow);
     if !closest.overlaps(group.host.and_then(world)) {
         return;
     }
@@ -275,3 +292,7 @@ pub(super) fn visit(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/picking3d/mesh/morph.rs"]
+mod tests;

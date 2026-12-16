@@ -13,7 +13,7 @@ use nara_scene::spatial::{
     register_spatial_3d,
 };
 
-use super::{MeshPicker, Pickable3d, RayPickHit3d};
+use super::{Candidate, MeshPicker, Pickable3d, RayPickHit3d, bvh::QueryBvhs};
 use nara_render_data::StandardMaterial;
 use nara_render_data::{Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
 
@@ -535,24 +535,15 @@ fn bvh_matches_draw_order_for_sheared_reflected_and_inside_rays() {
                             h.normal.to_array().map(f32::to_bits),
                         )
                     };
-                    let fast = cast_mesh::<true>(
-                        Entity::PLACEHOLDER,
-                        &mesh,
+                    let candidate = Candidate {
+                        entity: Entity::PLACEHOLDER,
+                        mesh: &mesh,
                         surface,
                         transform,
-                        ray,
-                        origin,
-                        16.,
-                    );
-                    let brute = cast_mesh::<false>(
-                        Entity::PLACEHOLDER,
-                        &mesh,
-                        surface,
-                        transform,
-                        ray,
-                        origin,
-                        16.,
-                    );
+                    };
+                    let fast =
+                        cast_mesh(candidate, Some(&mut QueryBvhs::default()), ray, origin, 16.);
+                    let brute = cast_mesh(candidate, None, ray, origin, 16.);
                     assert_eq!(fast.map(bits), brute.map(bits));
                     hits += usize::from(fast.is_some());
                 }
@@ -587,13 +578,16 @@ fn bvh_equal_distance_prefers_the_earlier_triangle_even_in_the_far_child() {
     )
     .unwrap();
     let ray = Ray3d::new(Vec3::Z * 2., Vec3::NEG_Z).unwrap();
-    let hit = cast_mesh::<true>(
-        Entity::PLACEHOLDER,
-        &mesh,
-        Surface::Triangles {
-            double_sided: false,
+    let hit = cast_mesh(
+        Candidate {
+            entity: Entity::PLACEHOLDER,
+            mesh: &mesh,
+            surface: Surface::Triangles {
+                double_sided: false,
+            },
+            transform: Affine3A::IDENTITY,
         },
-        Affine3A::IDENTITY,
+        Some(&mut QueryBvhs::default()),
         ray,
         ray.origin(),
         2.,

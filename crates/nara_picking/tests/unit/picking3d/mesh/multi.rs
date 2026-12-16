@@ -23,11 +23,14 @@ fn brute_force(world: &World, host: Entity, ray: Ray3d, max: f32) -> Option<RayP
         .iter()
         .enumerate()
         .filter_map(|(index, instance)| {
-            let mut hit = cast_mesh::<false>(
-                host,
-                mesh,
-                Surface::Triangles { double_sided: true },
-                parent * instance.transform,
+            let mut hit = cast_mesh(
+                Candidate {
+                    entity: host,
+                    mesh,
+                    surface: Surface::Triangles { double_sided: true },
+                    transform: parent * instance.transform,
+                },
+                None,
                 ray,
                 ray.origin(),
                 max,
@@ -304,6 +307,36 @@ fn multimesh_later_chunks_use_the_current_best_and_keep_equal_distance_ties() {
     assert_eq!(hit, brute_force(&world, host, ray, 10.0));
     assert_eq!(hit.unwrap().instance_index, Some(0));
     assert_eq!((stats.chunks, stats.candidates), (3, 128));
+}
+
+#[test]
+fn multimesh_underflow_in_composed_shear_matches_linear_scan() {
+    let s = 2.0_f32.powi(-75);
+    let y = 2.0_f32.powi(80);
+    let mesh = triangle([
+        Vec3::new(-1.0, y, 1.0),
+        Vec3::new(1.0, y, 1.0),
+        Vec3::new(0.0, 2.0 * y, 1.0),
+    ]);
+    let mut instance = MultiMesh3dInstance::default();
+    instance.transform.matrix3.y_axis.x = s;
+    let multi = MultiMesh3d::new(mesh.0, MultiMesh3dInstances::new([instance]).unwrap());
+    let mut world = World::new();
+    let host = world
+        .spawn((
+            multi,
+            Transform3d::IDENTITY.with_scale(Vec3::new(s, 1.0, 1.0)),
+            Pickable3d::Triangles,
+        ))
+        .id();
+    propagate(&mut world);
+    let ray = forward(Vec3::new(0.0, 1.5 * y, 0.0));
+    let reference = brute_force(&world, host, ray, 1.0).unwrap();
+    assert_eq!(
+        (reference.instance_index, reference.distance),
+        (Some(0), 1.0)
+    );
+    assert_eq!(cast(&mut world, ray, 1.0), Some(reference));
 }
 
 #[test]

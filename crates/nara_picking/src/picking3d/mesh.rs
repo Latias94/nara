@@ -113,6 +113,7 @@ impl MeshPicker<'_, '_> {
             hit_origin: ray.origin(),
             distance: max_distance,
             hit: None,
+            trees: bvh::QueryBvhs::default(),
         };
         if let Some((ray_info, Some(draws))) = presented {
             closest.ray = ray_info.ray;
@@ -280,6 +281,7 @@ struct Closest {
     hit_origin: Vec3,
     distance: f32,
     hit: Option<RayPickHit3d>,
+    trees: bvh::QueryBvhs,
 }
 
 impl Closest {
@@ -306,11 +308,9 @@ impl Closest {
         if !self.overlaps(candidate.mesh.bounds().transformed(candidate.transform)) {
             return;
         }
-        let Some(mut hit) = cast_mesh::<true>(
-            candidate.entity,
-            candidate.mesh,
-            candidate.surface,
-            candidate.transform,
+        let Some(mut hit) = cast_mesh(
+            candidate,
+            Some(&mut self.trees),
             self.ray,
             self.hit_origin,
             self.distance,
@@ -331,11 +331,14 @@ impl Closest {
     }
 }
 
-fn cast_mesh<const ACCELERATED: bool>(
-    entity: Entity,
-    mesh: &MeshAsset,
-    surface: Surface,
-    world_from_local: Affine3A,
+fn cast_mesh(
+    Candidate {
+        entity,
+        mesh,
+        surface,
+        transform: world_from_local,
+    }: Candidate<'_>,
+    trees: Option<&mut bvh::QueryBvhs>,
     ray: Ray3d,
     hit_origin: Vec3,
     max_distance: f32,
@@ -417,8 +420,10 @@ fn cast_mesh<const ACCELERATED: bool>(
                     *best_t = distance;
                 }
             };
-            if ACCELERATED && bvh::eligible(mesh) {
-                bvh::visit(
+            if let Some(trees) = trees
+                && bvh::eligible(mesh)
+            {
+                trees.visit(
                     mesh,
                     local_origin.to_array(),
                     local_direction.to_array(),

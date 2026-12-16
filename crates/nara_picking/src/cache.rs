@@ -64,7 +64,12 @@ impl<K: Copy + Eq + Hash, V> ByteLru<K, V> {
             self.unlink(older, newer);
             self.append(key);
         }
-        Some(&self.entries[&key].value)
+        self.peek(key)
+    }
+
+    /// Inspect a value without changing the eviction order.
+    pub(super) fn peek(&self, key: K) -> Option<&V> {
+        self.entries.get(&key).map(|entry| &entry.value)
     }
 
     pub(super) fn set_budget(&mut self, bytes: usize) {
@@ -109,6 +114,17 @@ impl<K: Copy + Eq + Hash, V> ByteLru<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peeking_at_the_oldest_entry_does_not_promote_it() {
+        let mut cache = ByteLru::<u8, u8>::new(2 * size_of::<(u8, Entry<u8, u8>)>());
+        assert!(cache.insert(1, 10, 0));
+        assert!(cache.insert(2, 20, 0));
+        assert_eq!(cache.peek(1), Some(&10));
+        assert!(cache.insert(3, 30, 0));
+        assert_eq!(cache.peek(1), None);
+        assert_eq!(cache.peek(2), Some(&20));
+    }
 
     #[test]
     fn mixed_sizes_refresh_replace_and_trim_in_recency_order() {

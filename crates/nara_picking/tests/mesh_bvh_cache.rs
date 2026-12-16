@@ -9,7 +9,7 @@ use nara_picking::{
     Pickable3d, RayPick3d, RayPickQuery3d, clear_mesh_bvh_cache, mesh_bvh_cache_stats,
     prepare_mesh_bvh, set_mesh_bvh_cache_budget_bytes,
 };
-use nara_render_data::Mesh3d;
+use nara_render_data::{Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
 // A dedicated binary isolates global cache assertions from other picking tests. Also serialize
@@ -65,6 +65,53 @@ fn pick(world: &mut World) {
         .unwrap();
     assert_eq!(hit.distance, 1.0);
     assert_eq!(hit.instance_index, None);
+}
+
+#[test]
+fn zero_budget_builds_once_per_cast_for_overlapping_instances() {
+    let _guard = reset();
+    set_mesh_bvh_cache_budget_bytes(0);
+    let mut world = World::new();
+    register_spatial_3d(&mut world);
+    let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); 128]).unwrap();
+    world.spawn((
+        MultiMesh3d::from_mesh(grid(8), instances),
+        Pickable3d::Triangles,
+    ));
+    let mut schedule = Schedule::default();
+    schedule.add_systems(propagate_spatial_3d);
+    schedule.run(&mut world);
+    let mut state = SystemState::<RayPickQuery3d>::new(&mut world);
+    let picker = state.get(&world).unwrap();
+    let options = RayPick3d::default();
+    let miss = Ray3d::new(Vec3::NEG_X, Vec3::Z).unwrap();
+    assert!(picker.cast(miss, options).is_none());
+    assert_eq!(mesh_bvh_cache_stats().builds, 0);
+    let ray = Ray3d::new(Vec3::new(0.25, 0.25, 0.0), Vec3::Z).unwrap();
+    for _ in 0..2 {
+        let before = mesh_bvh_cache_stats();
+        let hit = picker.cast(ray, options).unwrap();
+        assert_eq!((hit.instance_index, hit.distance), (Some(0), 1.0));
+        let after = mesh_bvh_cache_stats();
+        assert_eq!(after.builds - before.builds, 1);
+        assert_eq!((after.entry_count, after.resident_bytes), (0, 0));
+    }
+}
+
+#[test]
+fn oversized_trees_are_reused_across_interleaved_meshes_only_within_one_cast() {
+    let _guard = reset();
+    set_mesh_bvh_cache_budget_bytes(1);
+    let first = grid(8);
+    let clone = Arc::new(first.as_ref().clone());
+    let mut world = scene(&[first, grid(8), clone]);
+    for _ in 0..2 {
+        let before = mesh_bvh_cache_stats();
+        pick(&mut world);
+        let after = mesh_bvh_cache_stats();
+        assert_eq!(after.builds - before.builds, 2);
+        assert_eq!((after.resident_bytes, after.entry_count), (0, 0));
+    }
 }
 
 #[test]
