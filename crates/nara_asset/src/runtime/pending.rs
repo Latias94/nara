@@ -506,6 +506,9 @@ pub(super) fn spawn(
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 pub(super) fn publish_ready(world: &mut World) {
+    if world.resource::<PendingLoads>().loads.is_empty() {
+        return;
+    }
     let generation = world.resource::<AssetServer>().runtime_source_generation();
     let completed = world.resource_scope(|world, mut pending: Mut<PendingLoads>| {
         pending

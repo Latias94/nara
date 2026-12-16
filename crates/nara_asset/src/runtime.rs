@@ -638,6 +638,12 @@ fn update_loads(world: &mut World) {
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     pending::publish_ready(world);
     let (source, requests, registry) = {
+        {
+            let server = world.resource::<AssetServer>();
+            if server.runtime.source.is_none() || server.runtime.requests.is_empty() {
+                return;
+            }
+        }
         let mut server = world.resource_mut::<AssetServer>();
         let Some(source) = server.runtime.source.clone() else {
             return;

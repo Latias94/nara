@@ -828,3 +828,30 @@ fn project_source_rejects_unmapped_importers_when_a_kind_is_expected() {
     }
     assert_eq!(hits.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn idle_asset_updates_do_not_bump_asset_server_change_tick() {
+    use nara_ecs::DetectChanges;
+
+    let (mut app, hits) = app(memory(b"hello"));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let tick_after_setup = app
+        .world()
+        .get_resource_ref::<AssetServer>()
+        .expect("AssetServer installed")
+        .last_changed();
+
+    for _ in 0..4 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let current_tick = app
+            .world()
+            .get_resource_ref::<AssetServer>()
+            .expect("AssetServer installed")
+            .last_changed();
+        assert_eq!(
+            current_tick, tick_after_setup,
+            "idle TaskUpdate frames with empty request queue must not mark AssetServer changed"
+        );
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+}

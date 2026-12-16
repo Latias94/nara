@@ -151,8 +151,13 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
         .entity_mut(sample)
         .insert(MeshSkin3d::new(skeleton, joints.to_vec())?);
 
-    let mut runner =
-        OffscreenRunner::start_with_renderer(renderer, app, Some(image), offscreen_config(None))?;
+    let device_type = renderer.context().adapter().get_info().device_type;
+    let mut runner = OffscreenRunner::start_with_renderer(
+        renderer,
+        app,
+        Some(image),
+        offscreen_config(None, device_type),
+    )?;
     let delta = Duration::from_millis(17);
     for (material, double_sided) in materials.iter().zip([false, true]) {
         runner.runtime_mut().with_driver_scope(|scope| {

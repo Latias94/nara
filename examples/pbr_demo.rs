@@ -407,20 +407,31 @@ fn offscreen_builder(
     steady_after: Option<u64>,
 ) -> Result<OffscreenRunnerBuilder, Box<dyn Error>> {
     let gpu = OffscreenRunner::request_gpu(None, None)?;
+    let device_type = gpu.adapter().get_info().device_type;
     Ok(OffscreenRunner::builder(
         gpu,
         app,
         extent,
-        offscreen_config(steady_after),
+        offscreen_config(steady_after, device_type),
     )?)
 }
 
-fn offscreen_config(steady_after: Option<u64>) -> OffscreenRunnerConfig {
+fn offscreen_config(
+    steady_after: Option<u64>,
+    device_type: wgpu::DeviceType,
+) -> OffscreenRunnerConfig {
+    let defaults = OffscreenRunnerConfig::default();
+    let timeout = if device_type == wgpu::DeviceType::Cpu {
+        Duration::from_secs(60).max(defaults.gpu_timeout)
+    } else {
+        defaults.gpu_timeout
+    };
     OffscreenRunnerConfig {
         warmup_frames: steady_after.unwrap_or_default(),
         assert_zero_steady_allocations: steady_after.is_some(),
-        gpu_timeout: Duration::from_secs(10),
-        ..Default::default()
+        gpu_timeout: timeout,
+        readback_timeout: timeout,
+        ..defaults
     }
 }
 
