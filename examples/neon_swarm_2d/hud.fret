@@ -1,0 +1,25 @@
+@fret(1)
+
+extern readonly mode: String = "hud.mode"
+extern readonly total: String = "hud.total"
+extern readonly telemetry: String = "hud.telemetry"
+extern readonly status: String = "hud.status"
+
+export component HarborHud() {
+    col(margin: 18px, pad: 13px, gap: 6px, w: 310px, bg: #060d20f5, border_width: 1px, border_color: #23516e, radius: 5px, hit: .none) {
+        row(gap: 9px) {
+            frame(w: 4px, h: 16px, bg: #4bf9ff)
+            text("NEON HARBOR", color: #e4fcff, font_size: 15px, font_weight: 700)
+            text(mode, color: #54f4ff, font_size: 15px, font_weight: 700)
+        }
+        row(gap: 9px) {
+            text(total, color: #ffffff, font_size: 26px, font_weight: 700)
+            text("INSTANCES", color: #9cb8d2, font_size: 12px)
+        }
+        text(telemetry, color: #bbe0f2, font_size: 13px)
+        text(status, color: #ffcb67, font_size: 13px, font_weight: 700)
+        frame(w: 100%, h: 1px, bg: #28415c)
+        text("WASD  Move     ·     1–4  Stress Presets", color: #b3cada, font_size: 13px)
+        text("L  Lighting     ·     Space  Pause     ·     F3  HUD", color: #b3cada, font_size: 13px)
+    }
+}

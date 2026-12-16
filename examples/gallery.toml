@@ -152,6 +152,24 @@ controls = "A/D or Arrows Move · Space Jump"
 source = "examples/platformer_demo.rs"
 
 [[example]]
+slug = "neon_swarm_2d"
+title = "Neon Harbor Swarm"
+category = "2D"
+description = "Defend a neon port against up to 25,000 animated instances as searchlights sweep the docks and interceptors cross the canal."
+run = "cargo run --release --locked --example neon_swarm_2d --no-default-features --features render-2d,physics-2d,nav-2d,desktop-winit,debug-hud"
+features = ["render-2d", "physics-2d", "nav-2d", "desktop-winit", "debug-hud"]
+primary_capture = "neon_swarm_action.png"
+secondary_captures = ["neon_swarm_lights.png", "neon_swarm_extreme.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = true
+web_kind = "example"
+web_features = ["render-2d", "physics-2d", "nav-2d", "desktop-winit", "debug-hud"]
+web_group = "examples-2d"
+controls = "WASD Move · 1–4 Stress Presets · L Lighting · Space Pause · F3 HUD"
+source = "examples/neon_swarm_2d/main.rs"
+
+[[example]]
 slug = "pbr_demo"
 title = "PBR Materials"
 category = "3D & PBR"
