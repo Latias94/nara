@@ -135,12 +135,6 @@ fn facing_normal(input: Varyings, front: bool, geometric: vec3f) -> vec3f {
     return unit(input.normal * select(-1.0, 1.0, front), geometric);
 }
 
-fn material_varyings(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool) -> Varyings {
-    @if(PBR_FULL) return parallax_varyings(input, surface, g, front,
-        select(-view.forward.xyz, -input.relative, view.eye.w != 0.0));
-    @if(!PBR_FULL) return input;
-}
-
 @if(PBR_FULL)
 fn parallax_varyings(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool, toward_source: vec3f) -> Varyings {
     var mapped = input;
@@ -204,11 +198,16 @@ fn material_surface(input: Varyings, raw_uv: vec4f, stock: SurfaceData, g: Mater
 
 @if(PBR_LIT)
 fn toward_light_relative(light: Light, relative: vec3<f32>) -> vec4<f32> {
-    if light.kind == DIRECTIONAL {
-        return vec4(-light.direction_outer.xyz, 1.0);
-    }
     if light.kind == AREA {
         return area_light_center(light, relative);
+    }
+    return punctual_light_relative(light, relative);
+}
+
+@if(PBR_LIT)
+fn punctual_light_relative(light: Light, relative: vec3f) -> vec4f {
+    if light.kind == DIRECTIONAL {
+        return vec4(-light.direction_outer.xyz, 1.0);
     }
     let delta = light.position_range.xyz - relative;
     let distance = length(delta);

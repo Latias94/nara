@@ -49,6 +49,7 @@ fn mesh_variant(format: wgpu::TextureFormat, reflected: bool) -> PassPipeline {
         format,
         MsaaSamples::Off,
         DrawLayer::Opaque,
+        Default::default(),
         crate::gpu::pipeline::OpaqueMrt::COLOR,
         false,
     )
@@ -120,7 +121,12 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
         color_formats: vec![format],
         sample_counts: vec![MsaaSamples::Off],
     };
-    let report = pipelines.prewarm(&manifest, &target, |_| Some(&shader), 0, false);
+    let prewarm = |pipelines: &mut Pipelines, frame| {
+        let mut plan = crate::gpu::pipeline::WarmPlan::default();
+        plan.collect(manifest.entries(), &target, |_| Some(&shader), false, None);
+        pipelines.submit_prewarm(plan, frame, &mut Default::default())
+    };
+    let report = prewarm(&mut pipelines, 0);
     assert_eq!(
         (report.compiled, report.skipped, report.failed),
         (32, 32, 0)
@@ -153,7 +159,7 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
         {
             assert!(saw_draw_unpinned);
             assert!(pipelines.groups.keys().all(|key| *key == draw_key));
-            let report = pipelines.prewarm(&manifest, &target, |_| Some(&shader), frame, false);
+            let report = prewarm(&mut pipelines, frame);
             assert_eq!(
                 (
                     report.compiled,
@@ -272,5 +278,89 @@ fn mrt_native_replacement_promotes_every_demand_together() {
         let result =
             pipelines.material_group(GroupShader::Custom(&shader), &changed, Some(&active), 2);
         assert!(matches!(result, Poll::Ready(Ok(group)) if Arc::ptr_eq(&group, &active)));
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn custom_groups_share_modules_without_expanding_mrt_outputs() {
+    let gpu = request_gpu();
+    let shader = compiled_shader();
+    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let mut modules = Vec::new();
+    for reflected in [false, true] {
+        let pass = mesh_variant(wgpu::TextureFormat::Rgba16Float, reflected);
+        let Poll::Ready(Ok(group)) = pipelines.material_group(
+            GroupShader::Custom(&shader),
+            &HashSet::from([pass]),
+            None,
+            1,
+        ) else {
+            panic!()
+        };
+        assert_eq!(group.passes.len(), 1);
+        assert!(group.passes.contains_key(&pass));
+        modules.push(
+            pipelines.custom_shaders[&(shader.digest(), false)]
+                .module
+                .clone(),
+        );
+    }
+    assert_eq!(modules[0], modules[1]);
+    assert_eq!(pipelines.creations.get(), 2);
+    pipelines.begin_frame(5);
+    assert!(pipelines.custom_shaders.is_empty());
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn live_mrt_keeps_last_good_while_both_validations_are_pending() {
+    let gpu = request_gpu();
+    let mut pipelines = Pipelines::new(gpu.device(), None);
+    let shader = compiled_shader();
+    let candidate = compile_material_3d(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(1.0); }",
+        None,
+        shader.options(),
+    )
+    .unwrap();
+    let color = mesh_variant(wgpu::TextureFormat::Rgba16Float, false);
+    let Poll::Ready(Ok(active)) =
+        pipelines.material_group(GroupShader::Live(&shader), &HashSet::from([color]), None, 1)
+    else {
+        panic!()
+    };
+    assert_eq!(active.passes.len(), 4);
+    // Even after cache eviction the active group owns the new MRT. Concurrent browser
+    // validations for both shaders must not displace the last-good selection.
+    pipelines.groups.clear();
+    pipelines.entries.clear();
+    let motion = color.mrt_variants().nth(2).unwrap();
+    for source in [&candidate, shader.as_ref()] {
+        pipelines.test_validation = Some(Box::pin(std::future::pending()));
+        assert!(
+            pipelines
+                .material_group(GroupShader::Live(source), &HashSet::from([motion]), None, 2)
+                .is_pending()
+        );
+    }
+    assert_eq!(
+        pipelines
+            .groups
+            .values()
+            .filter(|g| g.validation.is_pending())
+            .count(),
+        2
+    );
+    for pass in color.mrt_variants() {
+        let Poll::Ready(Ok(selected)) = pipelines.material_group(
+            GroupShader::Live(&shader),
+            &HashSet::from([pass]),
+            Some(&active),
+            2,
+        ) else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(&active, &selected));
     }
 }

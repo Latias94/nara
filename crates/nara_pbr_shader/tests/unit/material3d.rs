@@ -914,3 +914,74 @@ fn wesl_reports_the_imported_discard_and_vertex_sample_sites() {
         );
     }
 }
+
+#[test]
+fn material_overrides_are_engine_only() {
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        let options = Material3dOptions {
+            tier,
+            ..Default::default()
+        };
+        let compile =
+            |declaration| compile_material_3d(&format!("{declaration} {LIGHTING}"), None, options);
+        assert!(matches!(
+            compile("override nara_spec_gi: bool = false;"),
+            Err(ShaderCompileError::Interface)
+        ));
+        assert!(matches!(
+            compile("override authored: bool = false;"),
+            Err(ShaderCompileError::Interface)
+        ));
+        assert!(matches!(
+            compile("const nara_spec_probes = true;"),
+            Err(ShaderCompileError::ReservedName { .. })
+        ));
+        assert!(
+            parse_wgsl(compile("").unwrap().source())
+                .unwrap()
+                .overrides
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn specialization_identifiers_are_reserved_in_every_authored_scope() {
+    for declaration in [
+        "const authoredFlag = nara_spec_gi;",
+        "fn read_flag(nara_spec_probes_: bool) {}",
+        "fn sample_flag() -> bool { return nara_spec_area_lights; }",
+        "fn local_flag() { let nara_spec_local = 1; }",
+    ] {
+        assert!(matches!(
+            material(&format!("{declaration} {LIGHTING}")),
+            Err(ShaderCompileError::ReservedName { .. })
+        ));
+    }
+    assert!(
+        material(&format!(
+            "/* nara_spec_gi /* nara_spec_more */ */ {LIGHTING} // nara_spec_fog"
+        ))
+        .is_ok()
+    );
+    assert!(tokens::specialization_identifier(r#""nara_spec_gi" valid"#).is_none());
+}
+
+#[cfg(feature = "shader-wesl")]
+#[test]
+fn lowered_wesl_cannot_access_engine_specialization() {
+    let source = "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(select(0.0, 1.0, nara_spec_gi)); }";
+    assert!(matches!(
+        compile_material_3d_wesl(
+            WeslSource::new("custom.3d.wesl", source),
+            None,
+            Default::default(),
+            |_, _| unreachable!()
+        ),
+        Err(ShaderCompileError::ReservedName { .. })
+    ));
+}

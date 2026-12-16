@@ -598,6 +598,18 @@ fn parallax_moves_mask_coverage_and_vertex_color_is_opt_in_at_fourteen_textures(
         fixture.update(
             plane,
             Material3dDescriptor {
+                shading_model: nara_asset::model::ShadingModel3d::Unlit,
+                ..pom.clone()
+            },
+        );
+        let unlit = fixture.render(samples, "unlit-parallax-mask", false);
+        assert_eq!(
+            unlit, displaced,
+            "Unlit must displace the same mask in depth and color"
+        );
+        fixture.update(
+            plane,
+            Material3dDescriptor {
                 use_vertex_colors: true,
                 ..pom
             },

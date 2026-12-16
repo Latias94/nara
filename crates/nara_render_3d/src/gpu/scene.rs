@@ -114,6 +114,7 @@ pub(super) struct Scene {
     outline_markers: CachedQuery<(Entity, &'static Outline3d)>,
     outlined: Option<HashMap<Entity, Outline3d>>,
     light_scene: SceneLights,
+    area_lights: CachedQuery<(nara_ecs::EntityRef<'static>, &'static crate::AreaLight3d)>,
     pub(super) reflection_extractor: ReflectionExtractor,
     irradiance_extractor: IrradianceExtractor,
     ambient_extractor: AmbientExtractor,
@@ -126,6 +127,9 @@ pub(super) struct CapturedScene {
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
     pub(super) view_order: Vec<RenderViewId>,
     lights: HashMap<RenderLayers, ViewLights>,
+    area_layers: Vec<RenderLayers>,
+    has_lightmaps: bool,
+    pub(super) probe_specialization: super::pipeline::PbrSpecialization,
     pub(super) quality: crate::RenderQualityTier,
     pub(super) shadow_config: ShadowConfig3d,
     pub(super) world_origin: WorldOriginOffset3d,
@@ -142,6 +146,8 @@ impl CapturedScene {
         self.views.clear();
         self.view_order.clear();
         self.lights.clear();
+        self.area_layers.clear();
+        self.probe_specialization = Default::default();
         self.environments.take();
         self.probes.clear();
         self.irradiance_probes.clear();
@@ -448,6 +454,19 @@ impl Scene {
             .copied()
             .unwrap_or_default()
             .resolved();
+        self.target.has_lightmaps = super::instances::has_lightmaps(world)
+            && self.instances.draws.iter().any(Draw::has_lightmap_request);
+        self.target.area_layers.extend(
+            self.area_lights
+                .iter(world)
+                .filter(|(entity, light)| light.visible && super::lighting::visible(entity))
+                .map(|(entity, light)| {
+                    entity
+                        .get::<RenderLayers>()
+                        .copied()
+                        .unwrap_or(light.layers)
+                }),
+        );
         self.light_scene.capture(
             world,
             self.target.shadow_config,
@@ -460,6 +479,52 @@ impl Scene {
                 .entry(view.visibility.layers)
                 .or_insert_with(|| self.light_scene.for_layers(view.visibility.layers));
         }
+    }
+
+    pub(super) fn specialization(
+        &self,
+        id: RenderViewId,
+        view: &super::batch::ViewBatches,
+    ) -> super::pipeline::PbrSpecialization {
+        use super::pipeline::PbrSpecialization as Spec;
+        let layers = view.visibility.layers;
+        let settings = self.views.get(&id);
+        let mask = self
+            .view_order
+            .iter()
+            .position(|&candidate| candidate == id)
+            .map_or(0, |index| 1u32 << index);
+        let spatial = !self.ambient_cubes.is_empty()
+            || self
+                .irradiance_probes
+                .iter()
+                .any(|probe| probe.views() & mask != 0);
+        Spec::default()
+            .with(
+                Spec::AREA_LIGHTS,
+                self.area_layers.iter().any(|&v| v.intersects(layers)),
+            )
+            .with(
+                Spec::COOKIES,
+                self.lighting(layers)
+                    .visible_cookies(|_, _| true)
+                    .next()
+                    .is_some(),
+            )
+            .with(Spec::DIRECTIONAL_SHADOW, view.shadows.cascades.is_some())
+            .with(Spec::LOCAL_SHADOWS, view.shadows.local.is_some())
+            .with(
+                Spec::GI,
+                self.has_lightmaps || spatial || settings.is_some_and(|s| s.ssil.is_some()),
+            )
+            .with(
+                Spec::PROBES,
+                self.probes.iter().any(|probe| probe.views() & mask != 0),
+            )
+            .with(
+                Spec::FOG,
+                settings.is_some_and(|s| s.fog.is_some() && s.shading == CameraShading3d::Lit),
+            )
     }
 
     pub(super) fn lighting(&self, layers: RenderLayers) -> &ViewLights {
@@ -497,6 +562,24 @@ impl Scene {
         if views.clone().next().is_some() {
             self.reflection_extractor
                 .capture(world, views, &mut self.target.probes);
+            // Capture faces share the same material groups. They have no shadow maps,
+            // fog, screen lighting or recursive reflection probes.
+            use super::pipeline::PbrSpecialization as Spec;
+            let mut area = false;
+            let mut cookies = false;
+            for request in self.probes.iter().filter_map(Probe::capture_request) {
+                let layers = request.settings().capture_layers;
+                area |= self.area_layers.iter().any(|&v| v.intersects(layers));
+                cookies |= self
+                    .capture_lighting(layers)
+                    .visible_cookies(|_, _| true)
+                    .next()
+                    .is_some();
+            }
+            self.target.probe_specialization = Spec::default()
+                .with(Spec::AREA_LIGHTS, area)
+                .with(Spec::COOKIES, cookies)
+                .with(Spec::GI, self.has_lightmaps);
             self.irradiance_extractor.capture(
                 world,
                 &lit_views,

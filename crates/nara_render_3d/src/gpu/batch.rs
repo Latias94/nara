@@ -755,6 +755,14 @@ pub(super) struct DrawBatch {
     layer: DrawLayer,
 }
 
+impl DrawBatch {
+    pub(super) fn has_decal_exclusions(&self, scene: &Scene, indices: &[u32]) -> bool {
+        indices[self.instances.start as usize..self.instances.end as usize]
+            .iter()
+            .any(|&slot| scene.instances.draws[slot as usize].no_decal_receiver)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct IndirectBatch {
     pub(super) argument: u32,

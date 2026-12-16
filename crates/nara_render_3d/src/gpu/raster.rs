@@ -556,7 +556,7 @@ impl DeviceData {
                 attachments.surfaces.mrt(),
             )
         };
-        self.prepare_commands(context, record, batches, draw_pass, scene_color, false)?;
+        self.prepare_commands(context, record, batches, draw_pass, scene_color)?;
         bindings.prepare(
             context,
             &self.pipelines,

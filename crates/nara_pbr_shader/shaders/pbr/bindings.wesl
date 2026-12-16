@@ -149,7 +149,7 @@ struct ShadowView {
 @group(0) @binding(8) var<storage, read> local_shadow_tiles: array<LocalShadowTile>;
 @if(PBR_LIT)
 @group(0) @binding(13) var<storage, read> cluster_words: array<u32>;
-@if(PBR_FULL && VIEW_CLOUD_SHADOW)
+@if(PBR_LIT && VIEW_CLOUD_SHADOW)
 @group(0) @binding(17) var cloud_shadow_map: texture_2d<f32>;
 @if(VIEW_WIND_FIELD)
 @group(0) @binding(23) var world_wind_noise: texture_2d<f32>;

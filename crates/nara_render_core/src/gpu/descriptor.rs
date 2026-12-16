@@ -35,6 +35,15 @@ impl<'a> RasterPipeline<'a> {
     }
 
     pub fn create(self, device: &wgpu::Device) -> wgpu::RenderPipeline {
+        self.create_with_fragment_constants(device, &[])
+    }
+
+    /// Specializes only the fragment stage. Vertex and coverage pipelines keep their defaults.
+    pub fn create_with_fragment_constants(
+        self,
+        device: &wgpu::Device,
+        constants: &[(&str, f64)],
+    ) -> wgpu::RenderPipeline {
         super::GpuContext::create_render_pipeline(
             device,
             &wgpu::RenderPipelineDescriptor {
@@ -49,7 +58,10 @@ impl<'a> RasterPipeline<'a> {
                 fragment: self.fragment.map(|(module, entry)| wgpu::FragmentState {
                     module,
                     entry_point: Some(entry),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
                     targets: self.colors,
                 }),
                 primitive: self.primitive,

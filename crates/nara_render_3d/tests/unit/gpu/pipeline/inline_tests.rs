@@ -239,7 +239,9 @@ fn opaque_mrt_shader_variants_link_with_scene_color_wind_and_history_parameters(
         @group(3) @binding(1) var<storage, read> material_storage: array<vec4f>;
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             let wind = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0).r;
-            let offset = material_storage[0].xyz * wind * material_parameters.scale.x;
+            let direction = unit(material_storage[0].xyz, vec3f(0.0, 1.0, 0.0));
+            let v340282350000000000000000000000000000000f = material_parameters.scale.x;
+            let offset = direction * wind * clamp(v340282350000000000000000000000000000000f, -3.4028234e38, 3.4028234e38);
             return VertexDisplacement(offset, input.world_normal, input.world_tangent);
         }
     ";
@@ -269,7 +271,12 @@ fn opaque_mrt_shader_variants_link_with_scene_color_wind_and_history_parameters(
             let (prefix, mut source) = replay::append_source(&base, "nara_motion_", extension);
             if history {
                 source = shader.motion_parameter_source(&source, &prefix).unwrap();
+                assert!(source.contains("v340282350000000000000000000000000000000f"));
+                assert!(source.contains("-0x1.fffffep+127f"));
+                assert!(source.contains(", 0x1.fffffep+127f"));
+                nara_shader_build::assert_wgsl_float_literals_fit_f32("motion parameters", &source);
             }
+            assert_mesh_overrides(&source, tier);
             let counts =
                 nara_pbr_shader::binding_budget::assert_webgpu_core("opaque_mrt", &source, true);
             assert_eq!(
@@ -279,6 +286,125 @@ fn opaque_mrt_shader_variants_link_with_scene_color_wind_and_history_parameters(
                     .count(),
                 4
             );
+        }
+    }
+}
+
+fn assert_mesh_overrides(source: &str, tier: MaterialLayoutTier) {
+    let module = parse_wgsl(source).unwrap();
+    let names = PbrSpecialization::default().constants();
+    let expected = match tier {
+        MaterialLayoutTier::FullPbr => &names[..],
+        MaterialLayoutTier::LeanPbr => &names[1..],
+        MaterialLayoutTier::UnlitCustom => &[],
+    };
+    let mut checked = 0;
+    for entry in &module.entry_points {
+        if entry.name.starts_with("nara_motion_fs_")
+            || !["fs_opaque", "fs_mask", "fs_blend"]
+                .iter()
+                .any(|name| entry.name.contains(name))
+        {
+            continue;
+        }
+        let mut isolated = module.clone();
+        isolated
+            .entry_points
+            .retain(|candidate| candidate.name == entry.name);
+        naga::compact::compact(&mut isolated, naga::compact::KeepUnused::No);
+        let retained: Vec<_> = isolated
+            .overrides
+            .iter()
+            .filter_map(|(_, item)| item.id)
+            .collect();
+        assert_eq!(
+            retained.len(),
+            expected.len(),
+            "{}: {retained:?}",
+            entry.name
+        );
+        for (name, _) in expected {
+            assert!(
+                retained.contains(&name.parse::<u16>().unwrap()),
+                "{}: {retained:?} missing {name}",
+                entry.name
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn stock_manifest_digests_match_the_runtime_sources() {
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        let source = stock_source(tier, false, false, true);
+        assert_eq!(
+            nara_pbr_shader::stock_shader_digest(tier),
+            *blake3::hash(source.as_bytes()).as_bytes()
+        );
+    }
+}
+
+#[test]
+fn mesh_entry_points_use_exact_tier_overrides() {
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        for cloud in [false, true] {
+            for fallback in [false, true] {
+                let source = stock_source(tier, fallback, false, cloud);
+                assert_mesh_overrides(source, tier);
+                nara_shader_build::assert_wgsl_float_literals_fit_f32("stock", source);
+            }
+            assert_mesh_overrides(
+                stock_source(MaterialLayoutTier::FullPbr, false, true, cloud),
+                MaterialLayoutTier::FullPbr,
+            );
+        }
+    }
+}
+
+#[test]
+fn lit_hooks_keep_fragment_constants_in_transparent_replay() {
+    let direct = "fn direct_light_custom(input: DirectLightingInput) -> DirectLightingOutput {
+        return DirectLightingOutput(input.stock_diffuse, input.stock_specular);
+    }";
+    let indirect =
+        "fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput {
+        return IndirectLightingOutput(input.stock_diffuse, input.stock_specular);
+    }";
+    let both = format!("{direct} {indirect}");
+    let transparent = include_str!(concat!(env!("OUT_DIR"), "/transparent_material.wgsl"));
+    let stock =
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }";
+    let wind = "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+        let offset = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0).xyz;
+        return VertexDisplacement(offset, input.world_normal, input.world_tangent);
+    }";
+    for tier in [MaterialLayoutTier::LeanPbr, MaterialLayoutTier::FullPbr] {
+        for hooks in [stock, direct, indirect, &both] {
+            let options = crate::Material3dOptions {
+                tier,
+                uses_scene_color: true,
+                ..Default::default()
+            };
+            for displacement in ["", wind] {
+                let authored = format!("{hooks} {displacement}");
+                let shader =
+                    nara_pbr_shader::compile_material_3d(&authored, None, options).unwrap();
+                let source = shader.gpu_source(true);
+                nara_shader_build::assert_wgsl_float_literals_fit_f32("lit hooks", &source);
+                nara_pbr_shader::binding_budget::assert_webgpu_core("lit hooks", &source, true);
+                let (_, combined) = replay::append_source(&source, "nara_surface_", transparent);
+                assert_mesh_overrides(&combined, tier);
+            }
         }
     }
 }

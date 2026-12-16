@@ -24,6 +24,16 @@ pub(super) fn declarations(source: &str) -> impl Iterator<Item = (&str, &str, us
     })
 }
 
+pub(super) fn specialization_identifier(source: &str) -> Option<(&str, usize)> {
+    let mut rest = source;
+    while let Some(token) = next_token(&mut rest) {
+        if token.starts_with("nara_spec_") {
+            return Some((token, source.len() - rest.len() - token.len()));
+        }
+    }
+    None
+}
+
 fn next_token<'a>(source: &mut &'a str) -> Option<&'a str> {
     loop {
         *source = source.trim_start_matches(|c: char| {
@@ -36,6 +46,18 @@ fn next_token<'a>(source: &mut &'a str) -> Option<&'a str> {
             *source = &comment[end..];
         } else if let Some(comment) = source.strip_prefix("/*") {
             *source = after_block_comment(comment)?;
+        } else if let Some(quoted) = source.strip_prefix('"') {
+            let mut chars = quoted.chars();
+            loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => {
+                        chars.next()?;
+                    }
+                    _ => {}
+                }
+            }
+            *source = chars.as_str();
         } else {
             break;
         }
@@ -51,7 +73,7 @@ fn next_token<'a>(source: &mut &'a str) -> Option<&'a str> {
     Some(token)
 }
 
-fn word_char(c: char) -> bool {
+pub(super) fn word_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || c == '_'
         || (!c.is_ascii() && !c.is_whitespace() && !matches!(c, '\u{200e}' | '\u{200f}'))

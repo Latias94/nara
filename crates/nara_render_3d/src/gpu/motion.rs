@@ -905,7 +905,6 @@ impl DeviceData {
                     record.batches.shading == CameraShading3d::Wireframe,
                 ),
                 (scene_color, None),
-                false,
             )?;
             let view = record.data.view_uniform_entry(record.view.id)?;
             let wind = &record.data.wind;

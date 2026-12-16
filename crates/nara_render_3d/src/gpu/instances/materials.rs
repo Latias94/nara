@@ -91,6 +91,7 @@ impl<'a> MaterialInputs<'a> {
 }
 
 pub(in crate::gpu) struct Material {
+    pub(in crate::gpu) uses_tier2: bool,
     pub(in crate::gpu) images: MaterialImages,
     pub(in crate::gpu) alpha: PsoAlphaMode,
     pub(in crate::gpu) custom: Option<Material3d>,
@@ -122,11 +123,13 @@ impl Material {
     }
 
     pub(in crate::gpu) fn tier(&self) -> MaterialLayoutTier {
-        self.custom
-            .as_ref()
-            .map_or(MaterialLayoutTier::FullPbr, |material| {
-                material.options().tier
-            })
+        if let Some(custom) = &self.custom {
+            custom.options().tier
+        } else if self.uses_tier2 {
+            MaterialLayoutTier::FullPbr
+        } else {
+            MaterialLayoutTier::LeanPbr
+        }
     }
 
     pub(in crate::gpu) fn alpha_mode(&self) -> nara_asset::model::AlphaMode {
@@ -166,6 +169,7 @@ impl MaterialTable {
             material
         });
         let material = Some(Material {
+            uses_tier2: nara_render_data::surface_packing::uses_tier2_layers(descriptor),
             alpha: descriptor.alpha_mode.into(),
             double_sided: descriptor.double_sided,
             images,

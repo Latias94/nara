@@ -103,7 +103,11 @@ fn program(paper: bool, climate: &SeasonClimate) -> DemoResult<Material3d> {
         WeslSource::new(name, src),
         &Finish::Cedar.parameters(climate),
         Material3dOptions {
-            tier: MaterialLayoutTier::FullPbr,
+            tier: if paper {
+                MaterialLayoutTier::FullPbr
+            } else {
+                MaterialLayoutTier::LeanPbr
+            },
             uses_scene_color: paper,
             vertex_bounds_padding: if paper { 0.16 } else { 0.34 },
         },

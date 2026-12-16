@@ -11,12 +11,14 @@ use super::{DrawLayer, DrawPass, MeshPipeline, PassPipeline};
 
 #[derive(Default)]
 pub(in crate::gpu) struct MaterialRequests {
+    pub(in crate::gpu) specialization: super::PbrSpecialization,
     pub(super) by_entity: HashMap<Entity, MaterialRequest>,
     #[cfg(test)]
     pub(in crate::gpu) insertions: usize,
 }
 
 pub(super) struct MaterialRequest {
+    pub(super) uses_tier2: bool,
     pub(super) material: Material3d,
     pub(super) recorded: HashSet<PassPipeline>,
     pub(super) candidate: HashSet<PassPipeline>,
@@ -43,6 +45,27 @@ impl MaterialRequests {
                     pass,
                     (wireframe, cloud),
                     sample.mesh.indirect,
+                );
+            }
+        }
+    }
+
+    // The exclusion mask replays only excluded runs, directly from the original instance stream.
+    pub(in crate::gpu) fn capture_decal_exclusions(
+        &mut self,
+        scene: &Scene,
+        view: &ViewBatches,
+        indices: &[u32],
+        samples: crate::MsaaSamples,
+    ) {
+        for batch in view.opaque() {
+            if batch.indirect.is_some() && batch.has_decal_exclusions(scene, indices) {
+                self.add(
+                    scene,
+                    batch.draw,
+                    DrawPass::Depth(samples, false),
+                    (false, false),
+                    false,
                 );
             }
         }
@@ -116,6 +139,7 @@ impl MaterialRequests {
                 .by_entity
                 .entry(draw.entity)
                 .or_insert_with(|| MaterialRequest {
+                    uses_tier2: material.uses_tier2,
                     material: custom.clone(),
                     recorded: HashSet::new(),
                     candidate: HashSet::new(),
@@ -134,11 +158,23 @@ impl MaterialRequests {
                 }
                 let layer = DrawLayer::new(material.alpha, scene_color, wireframe);
                 if !matches!(pass, DrawPass::Depth(..)) || layer == DrawLayer::Opaque {
-                    let pass = PassPipeline::new(pass, mesh, occluded, layer).with_cloud(cloud);
-                    passes.insert(pass);
-                    if indirect && let Some(variant) = pass.indirect_variant() {
+                    let spec = if matches!(pass, DrawPass::Probe) {
+                        scene.probe_specialization
+                    } else {
+                        self.specialization
+                    };
+                    let pipeline = PassPipeline::new(pass, mesh, occluded, layer)
+                        .with_cloud(cloud)
+                        .specialized(
+                            spec.with(super::PbrSpecialization::TIER2, material.uses_tier2),
+                        );
+                    if indirect && let Some(variant) = pipeline.indirect_variant() {
                         passes.insert(variant);
+                        if !matches!(pass, DrawPass::Shadow) {
+                            return;
+                        }
                     }
+                    passes.insert(pipeline);
                 }
             };
             add(&mut request.recorded, draw.route.scene_color);

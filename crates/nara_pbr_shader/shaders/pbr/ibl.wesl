@@ -112,6 +112,8 @@ fn procedural_radiance(n: vec3f, reflection: vec3f, rough: f32) -> vec3f {
     return mix(center, ring * 0.25, rough);
 }
 
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(6) override nara_spec_probes: bool = true;
+
 fn environment_radiance(n: vec3f, v: vec3f, rough: f32, pixel: vec2f, world: vec3f) -> vec3f {
     let ray = reflect(-v, n);
     var radiance = vec3f(0.0);
@@ -120,6 +122,7 @@ fn environment_radiance(n: vec3f, v: vec3f, rough: f32, pixel: vec2f, world: vec
     } else if view.counts.y == 1u || view.counts.y == SKY_HDR {
         radiance = camera_radiance(ray, rough);
     }
+    @if(PBR_LIT && !COOK_MATERIAL_ABI) if !nara_spec_probes { return radiance; }
     return local_reflection(pixel, world, ray, rough, radiance);
 }
 

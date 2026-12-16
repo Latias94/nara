@@ -87,23 +87,20 @@ impl DeviceData {
         })
     }
 
-    pub(super) fn prepare_commands(
+    pub(super) fn prepare_commands<'a>(
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
-        batches: &[DrawBatch],
+        batches: impl IntoIterator<Item = &'a DrawBatch>,
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
-        recovery: bool,
     ) -> Result<(), WgpuRenderError> {
+        let batches = batches.into_iter();
         self.commands.clear();
         self.commands
-            .try_reserve(batches.len())
+            .try_reserve(batches.size_hint().1.unwrap_or(0))
             .map_err(|_| WgpuRenderError::Capacity("3D draw commands"))?;
-        for batch in batches
-            .iter()
-            .filter(|batch| !recovery || batch.indirect.is_some())
-        {
+        for batch in batches {
             let indirect = batch.indirect.is_some() && record.indirect.is_some();
             let command = self.command(
                 context,

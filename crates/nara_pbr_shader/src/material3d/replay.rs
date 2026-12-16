@@ -113,8 +113,30 @@ impl CompiledMaterial3d {
         naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
         let info =
             wgsl::validate(&module, source, |_| None).map_err(ShaderCompileError::Invalid)?;
-        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
-            .map_err(|error| ShaderCompileError::Invalid(error.to_string()))
+        let wgsl =
+            naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
+                .map_err(|error| ShaderCompileError::Invalid(error.to_string()))?;
+        // Naga rounds the largest finite f32 up in decimal. Tint checks the exact
+        // literal before rounding. A leading minus is a separate WGSL token.
+        const ROUNDED_MAX: &str = "340282350000000000000000000000000000000f";
+        let mut result = String::new();
+        let mut start = 0;
+        for (pos, _) in wgsl.match_indices(ROUNDED_MAX) {
+            let end = pos + ROUNDED_MAX.len();
+            if wgsl[..pos].ends_with(super::tokens::word_char)
+                || wgsl[end..].starts_with(super::tokens::word_char)
+            {
+                continue;
+            }
+            result.push_str(&wgsl[start..pos]);
+            result.push_str("0x1.fffffep+127f");
+            start = end;
+        }
+        if start == 0 {
+            return Ok(wgsl);
+        }
+        result.push_str(&wgsl[start..]);
+        Ok(result)
     }
 }
 

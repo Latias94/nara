@@ -1,8 +1,8 @@
 @if(PBR_LIT) import package::pbr::view_lighting::shadow_rotation;
-@if(PBR_FULL) import package::pbr::view_lighting::cloud_shadow_visibility;
-@if(PBR_FULL) import package::pbr::bindings::DIRECTIONAL;
-@if(PBR_FULL && VIEW_CLOUD_SHADOW) import package::pbr::bindings::cloud_shadow_map;
-@if(PBR_FULL) import package::pbr::reflections::ibl_sampler;
+@if(PBR_LIT) import package::pbr::view_lighting::cloud_shadow_visibility;
+@if(PBR_LIT) import package::pbr::bindings::DIRECTIONAL;
+@if(PBR_LIT && VIEW_CLOUD_SHADOW) import package::pbr::bindings::cloud_shadow_map;
+@if(PBR_LIT) import package::pbr::reflections::ibl_sampler;
 import package::core::math::unit;
 import package::pbr::bindings::{
     SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, STRAIGHT_BLEND_OUTPUT, SurfaceData, USES_SCENE_COLOR, Vertex,
@@ -10,27 +10,27 @@ import package::pbr::bindings::{
 };
 @if(PBR_LIT) import package::pbr::bindings::{MATERIAL_UNLIT, NO_SHADOW_RECEIVER, lights};
 @if(PBR_LIT) import package::pbr::area_light::{AREA, AREA_SAMPLE_COUNT, area_light_sample, area_light_specular, area_sample_bounds};
-@if(PBR_LIT) import package::pbr::brdf::{brdf_terms, direct_brdf, material_f0};
+@if(PBR_LIT) import package::pbr::brdf::{BrdfTerms, brdf_terms, direct_brdf, material_f0};
 @if(PBR_FULL) import package::pbr::brdf::fresnel;
 @if(PBR_FULL) import package::pbr::charlie::{CharlieSmith, charlie_lambda, charlie_smith};
 @if(PBR_LIT) import package::pbr::clusters::{cluster_lights, clustered_light_index};
 import package::pbr::fog::apply_fog;
 import package::pbr::fragment::{
-    MaterialGradients, material_gradients, material_gradients_with_bias, material_surface, material_varyings,
+    MaterialGradients, material_gradients, material_gradients_with_bias, material_surface,
 };
 @if(PBR_FULL) import package::pbr::fragment::parallax_varyings;
-@if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light, toward_light_relative};
+@if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light, toward_light_relative, punctual_light_relative};
 @if(PBR_FULL) import package::pbr::fragment::facing_normal;
 import package::pbr::hooks::SurfaceOverrideOutput;
 @if(MATERIAL_HOOKS) import package::pbr::hooks::{LightingCustomInput, clamp_scene_color_uv, lighting_custom};
 @if(MATERIAL_HOOKS) import package::pbr::hooks::{DirectLightingInput, direct_light_custom, IndirectLightingInput, indirect_light_custom};
 @if(PBR_LIT) import package::pbr::gi::{HAS_LIGHTMAP, diffuse_gi, has_spatial_irradiance, mixed_shadow_visibility};
-@if(PBR_LIT) import package::pbr::ibl::{brdf_lookup, specular_environment};
+@if(PBR_LIT) import package::pbr::ibl::{EnvironmentSpecular, diffuse_environment, brdf_lookup, specular_environment};
 @if(PBR_FULL) import package::pbr::ibl::environment_radiance;
 @if(!CUSTOM_MATERIAL) import package::pbr::ibl::environment;
-@if(PBR_FULL) import package::pbr::layers::{coat_layer, direct_sheen, sheen_layer};
+@if(PBR_FULL) import package::pbr::layers::{CoatLayer, SheenLayer, coat_layer, direct_sheen, sheen_layer};
 @if(PBR_LIT) import package::pbr::light_cookie::light_cookie;
-@if(PBR_FULL) import package::pbr::tier2::{anisotropic_lobe, anisotropic_reflection, direct_tier2, subsurface_lobe, tier2_specular_environment};
+@if(PBR_FULL) import package::pbr::tier2::{AnisotropicLobe, SubsurfaceLobe, anisotropic_lobe, anisotropic_reflection, direct_tier2, subsurface_lobe, tier2_specular_environment};
 @if(PBR_TRANSMISSION) import package::pbr::transmission::{transmit_scene, transmission_amount};
 @if(PBR_TRANSMISSION && MATERIAL_HOOKS) import package::pbr::transmission::transmission_uv;
 @if(PBR_TRANSMISSION) import package::pbr::surface_view::nara_surface_fog;
@@ -38,6 +38,35 @@ import package::pbr::hooks::SurfaceOverrideOutput;
 @if(PBR_LIT) import package::pbr::reflections::probe_data;
 @if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow};
 import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
+
+// The authored ABI validates without pipeline overrides. GPU variants default to full lighting.
+@if(PBR_FULL && !COOK_MATERIAL_ABI) @id(0) override nara_spec_tier2: bool = true;
+@if(PBR_FULL && COOK_MATERIAL_ABI) const nara_spec_tier2 = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(1) override nara_spec_area_lights: bool = true;
+@if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_area_lights = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(2) override nara_spec_local_shadows: bool = true;
+@if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_local_shadows = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(3) override nara_spec_cookies: bool = true;
+@if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_cookies = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(4) override nara_spec_directional_shadow: bool = true;
+@if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_directional_shadow = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(5) override nara_spec_gi: bool = true;
+@if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_gi = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(7) override nara_spec_fog: bool = true;
+@if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_fog = true;
+
+fn material_varyings(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool) -> Varyings {
+    @if(PBR_FULL) if nara_spec_tier2 {
+        return parallax_varyings(input, surface, g, front,
+            select(-view.forward.xyz, -input.relative, view.eye.w != 0.0));
+    }
+    return input;
+}
+
+fn mesh_fog(shaded: vec3f, relative: vec3f) -> vec3f {
+    @if(PBR_LIT) if !nara_spec_fog { return shaded * view.fog.near_center.w; }
+    return apply_fog(shaded, relative);
+}
 
 @vertex
 fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
@@ -152,7 +181,7 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
     @if(PBR_LIT) if (stock.flags.w & MATERIAL_UNLIT) == 0u {
         let lit = shade_lit(input, raw_uv, stock, surface, g, front, v, screen, opaque_depth);
         @if(PBR_TRANSMISSION && !CUSTOM_MATERIAL) return lit;
-        @if(PBR_TRANSMISSION && CUSTOM_MATERIAL) if stock.transmission.x > 0.0 {
+        @if(PBR_TRANSMISSION && CUSTOM_MATERIAL) if nara_spec_tier2 && stock.transmission.x > 0.0 {
             return lit;
         }
         @if(!PBR_TRANSMISSION || CUSTOM_MATERIAL) shaded = lit;
@@ -162,7 +191,7 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
         let uv = clamp_scene_color_uv(input.position.xy * view.attachment_inverse_size.xy);
         shaded = evaluate_lighting_hook(input, raw_uv, surface, v, shaded, uv, opaque_depth, screen);
     }
-    return apply_fog(shaded, input.relative);
+    return mesh_fog(shaded, input.relative);
 }
 
 @if(PBR_LIT)
@@ -175,18 +204,24 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
     let ao = surface.ao;
     let n = surface.world_normal;
     let f0 = material_f0(base, metal, stock.transmission.y);
-    @if(PBR_TRANSMISSION) let transmitted = transmission_amount(input, stock, g);
-    @if(!PBR_TRANSMISSION) let transmitted = 0.0;
-    @if(PBR_FULL) let anisotropy = anisotropic_lobe(input, stock, g, front, n, rough);
-    @if(PBR_FULL) let subsurface = subsurface_lobe(input, stock, g);
-    @if(PBR_FULL) let coat = coat_layer(input, stock, g, front, facing_normal(input, front, geometric));
-    @if(PBR_FULL) let sheen = sheen_layer(input, stock, g);
+    var transmitted = 0.0;
+    @if(PBR_FULL) var anisotropy: AnisotropicLobe;
+    @if(PBR_FULL) var subsurface: SubsurfaceLobe;
+    @if(PBR_FULL) var coat: CoatLayer;
+    @if(PBR_FULL) var sheen: SheenLayer;
+    @if(PBR_FULL) if nara_spec_tier2 {
+        @if(PBR_TRANSMISSION) transmitted = transmission_amount(input, stock, g);
+        anisotropy = anisotropic_lobe(input, stock, g, front, n, rough);
+        subsurface = subsurface_lobe(input, stock, g);
+        coat = coat_layer(input, stock, g, front, facing_normal(input, front, geometric));
+        sheen = sheen_layer(input, stock, g);
+    }
     @if(PBR_FULL) let has_sheen = any(sheen.color > vec3f(0.0));
     let no_v = clamp(dot(n, v), 0.0, 1.0);
     @if(PBR_FULL) let sheen_strength = clamp(max(sheen.color.r, max(sheen.color.g, sheen.color.b)), 0.0, 1.0);
     @if(PBR_FULL) var sheen_view_albedo = 0.0;
     @if(PBR_FULL) var sheen_light = vec3f(0.0);
-    @if(PBR_FULL) if has_sheen {
+    @if(PBR_FULL) if nara_spec_tier2 && has_sheen {
         sheen_view_albedo = brdf_lookup(no_v, sheen.roughness).z;
         sheen_light = sheen.color * view.ambient.rgb * (sheen_view_albedo * ao * visibility);
     }
@@ -194,7 +229,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
     @if(PBR_FULL) var coat_light = vec3f(0.0);
     let draw = draws[input.draw_index];
     let has_lightmap = (draw.lightmap_meta.y & HAS_LIGHTMAP) != 0u;
-    let has_diffuse = view.counts.y != 0u || has_lightmap || has_spatial_irradiance() || any(screen.rgb > vec3f(0.0));
+    let has_diffuse = view.counts.y != 0u || (nara_spec_gi && (has_lightmap || has_spatial_irradiance())) || any(screen.rgb > vec3f(0.0));
     let has_specular = view.counts.y != 0u || probe_data.header.reflection_count != 0u;
     var ks = vec3f(0.0);
     var specular_light = vec3f(0.0);
@@ -202,20 +237,25 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         @if(INDIRECT_LIGHT_HOOK) var specular_radiance = vec3f(0.0);
     }
     if has_specular {
-        @if(PBR_FULL) let reflection = anisotropic_reflection(n, v, rough, anisotropy);
-        @if(PBR_FULL) let specular = tier2_specular_environment(reflection, n, v, rough, f0, input.position.xy, input.world);
-        @if(!PBR_FULL) let specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
+        var specular: EnvironmentSpecular;
+        @if(PBR_FULL) if nara_spec_tier2 {
+            let reflection = anisotropic_reflection(n, v, rough, anisotropy);
+            specular = tier2_specular_environment(reflection, n, v, rough, f0, input.position.xy, input.world);
+        } else {
+            specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
+        }
+        @if(!PBR_FULL) specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
         ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
         specular_light = specular.radiance * ks * specular_occlusion(no_v, visibility, rough);
         @if(MATERIAL_HOOKS) {
             @if(INDIRECT_LIGHT_HOOK) specular_radiance = specular.radiance;
         }
-        @if(PBR_FULL) if coat.amount > 0.0 {
+        @if(PBR_FULL) if nara_spec_tier2 && coat.amount > 0.0 {
             let reflected = specular_environment(coat.normal, v, coat.roughness, vec3f(0.04), input.position.xy, input.world);
             let coat_no_v = clamp(dot(coat.normal, v), 0.0, 1.0);
             coat_light += reflected.radiance * reflected.reflectance * (ao * specular_occlusion(coat_no_v, visibility, coat.roughness));
         }
-        @if(PBR_FULL) if has_sheen {
+        @if(PBR_FULL) if nara_spec_tier2 && has_sheen {
             let spread = max(0.45, sheen.roughness);
             let radiance = environment_radiance(n, v, spread, input.position.xy, input.world);
             sheen_light += sheen.color * radiance * (sheen_view_albedo * ao * specular_occlusion(no_v, visibility, spread));
@@ -228,7 +268,12 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         @if(INDIRECT_LIGHT_HOOK) var diffuse_irradiance = view.ambient.rgb;
     }
     if has_diffuse {
-        let irradiance = diffuse_gi(draw, raw_uv.xy, raw_uv.zw, input.world, n, input.position.xy) + screen.rgb;
+        var irradiance = screen.rgb;
+        if nara_spec_gi {
+            irradiance += diffuse_gi(draw, raw_uv.xy, raw_uv.zw, input.world, n, input.position.xy);
+        } else if view.counts.y != 0u {
+            irradiance += diffuse_environment(n);
+        }
         diffuse_light += irradiance * base * (vec3f(1.0) - ks) * ((1.0 - metal) * (1.0 - transmitted) * visibility);
         @if(MATERIAL_HOOKS) {
             @if(INDIRECT_LIGHT_HOOK) diffuse_irradiance += irradiance;
@@ -253,27 +298,28 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
     let light_count = view.counts.w + local_range.y - local_range.x;
     @if(PBR_FULL) var sheen_smith: CharlieSmith;
     @if(PBR_FULL) var sheen_lambda = 0.0;
-    @if(PBR_FULL) if has_sheen && no_v > 0.0 && light_count != 0u {
+    @if(PBR_FULL) if nara_spec_tier2 && has_sheen && no_v > 0.0 && light_count != 0u {
         sheen_smith = charlie_smith(sheen.roughness);
         sheen_lambda = charlie_lambda(no_v, sheen_smith);
     }
-    @if(PBR_FULL && VIEW_CLOUD_SHADOW) let cloud_visibility = cloud_shadow_visibility(
+    @if(PBR_LIT && VIEW_CLOUD_SHADOW) let cloud_visibility = cloud_shadow_visibility(
         cloud_shadow_map, ibl_sampler, view.cloud_shadow_bounds, input.world.xz,
     );
     for (var visit = 0u; visit < light_count; visit += 1u) {
         let index = clustered_light_index(visit, local_range.x);
         let light = lights[index];
-        let rectangle = light.kind == AREA;
+        let rectangle = nara_spec_area_lights && light.kind == AREA;
         var incident: vec4f;
         if rectangle {
             incident = vec4f(unit(light.position_range.xyz - input.relative, n), 0.0);
         } else {
-            incident = toward_light_relative(light, input.relative);
+            incident = punctual_light_relative(light, input.relative);
             if incident.w == 0.0 {
                 continue;
             }
         }
-        let cookie = light_cookie(light, input.relative);
+        var cookie = vec3f(1.0);
+        if nara_spec_cookies { cookie = light_cookie(light, input.relative); }
         var shadow = 1.0;
         var needs_shadow = receives_shadows;
         var skip_backfacing_shadow = false;
@@ -298,16 +344,18 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         }
         if needs_shadow {
             let primary = view.counts.z == index + 1u;
-            if primary {
+            if nara_spec_directional_shadow && primary {
                 shadow = directional_shadow(input.relative, geometric, incident.xyz, rotation, light.shadow_filter.xyz, g);
-            } else if light.shadow_base != 0u {
+            } else if nara_spec_local_shadows && light.shadow_base != 0u {
                 shadow = local_shadow(light, input.relative, geometric, incident.xyz, rotation, g);
             }
-            shadow = min(shadow, mixed_shadow_visibility(draw, raw_uv.xy, raw_uv.zw, light.shadowmask_key));
-            if primary && opaque_depth {
+            if nara_spec_gi {
+                shadow = min(shadow, mixed_shadow_visibility(draw, raw_uv.xy, raw_uv.zw, light.shadowmask_key));
+            }
+            if nara_spec_directional_shadow && primary && opaque_depth {
                 shadow *= contact_visibility(input.position.xy);
             }
-            @if(PBR_FULL && VIEW_CLOUD_SHADOW) if light.kind == DIRECTIONAL
+            @if(PBR_LIT && VIEW_CLOUD_SHADOW) if light.kind == DIRECTIONAL
                 && all(abs(light.direction_outer.xyz - view.cloud_shadow_direction.xyz) <= vec3f(1e-5)) {
                 shadow *= cloud_visibility;
             }
@@ -315,7 +363,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         var area_bounds = vec4f(0.0);
         if rectangle {
             area_bounds = area_sample_bounds(light, input.relative);
-            @if(PBR_FULL) if coat.amount > 0.0 {
+            @if(PBR_FULL) if nara_spec_tier2 && coat.amount > 0.0 {
                 let l = area_light_specular(light, input.relative, coat.normal, v, coat.roughness);
                 if l.w > 0.0 {
                     coat_light += direct_brdf(vec3f(0.0), vec3f(0.04), 1.0, coat.roughness, coat.normal, v, l.xyz)
@@ -345,7 +393,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
             }
             let radiance = light.radiance * (l.w * shadow) * cookie;
             var base_scale = 1.0;
-            @if(PBR_FULL) if has_sheen {
+            @if(PBR_FULL) if nara_spec_tier2 && has_sheen {
                 let no_l = dot(n, l.xyz);
                 if no_l > 0.0 {
                     let sheen_light_albedo = brdf_lookup(no_l, sheen.roughness).z;
@@ -355,9 +403,13 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
                     }
                 }
             }
-            @if(PBR_FULL) let brdf = direct_tier2(base, f0, metal, rough, n, v, l.xyz,
-                transmitted, anisotropy, subsurface);
-            @if(!PBR_FULL) let brdf = brdf_terms(base, f0, metal, rough, n, v, l.xyz);
+            var brdf: BrdfTerms;
+            @if(PBR_FULL) if nara_spec_tier2 {
+                brdf = direct_tier2(base, f0, metal, rough, n, v, l.xyz, transmitted, anisotropy, subsurface);
+            } else {
+                brdf = brdf_terms(base, f0, metal, rough, n, v, l.xyz);
+            }
+            @if(!PBR_FULL) brdf = brdf_terms(base, f0, metal, rough, n, v, l.xyz);
             let diffuse = select(brdf.diffuse, vec3f(0.0), rectangle_specular);
             let specular = select(brdf.specular, vec3f(0.0), rectangle && !rectangle_specular);
             let base_radiance = radiance * base_scale;
@@ -373,7 +425,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
                 @else outgoing += (diffuse + specular) * base_radiance;
             }
             @else outgoing += (diffuse + specular) * base_radiance;
-            @if(PBR_FULL) if coat.amount > 0.0 && !rectangle {
+            @if(PBR_FULL) if nara_spec_tier2 && coat.amount > 0.0 && !rectangle {
                 coat_light += direct_brdf(vec3f(0.0), vec3f(0.04), 1.0, coat.roughness, coat.normal, v, l.xyz) * radiance;
             }
         }
@@ -389,21 +441,23 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
             }
         }
     }
-    @if(PBR_FULL) outgoing += sheen_light + surface.emissive;
-    @if(!PBR_FULL) outgoing += surface.emissive;
-    @if(PBR_FULL) let coat_fresnel = fresnel(vec3f(0.04), clamp(dot(coat.normal, v), 0.0, 1.0)).r;
-    @if(PBR_FULL) let coat_weight = 1.0 - coat.amount * coat_fresnel;
-    @if(PBR_FULL) outgoing = outgoing * coat_weight + coat_light * coat.amount;
-    @if(PBR_TRANSMISSION) if stock.transmission.x > 0.0 {
+    outgoing += surface.emissive;
+    @if(PBR_FULL) var coat_weight = 1.0;
+    @if(PBR_FULL) if nara_spec_tier2 {
+        let coat_fresnel = fresnel(vec3f(0.04), clamp(dot(coat.normal, v), 0.0, 1.0)).r;
+        coat_weight = 1.0 - coat.amount * coat_fresnel;
+        outgoing = (outgoing + sheen_light) * coat_weight + coat_light * coat.amount;
+    }
+    @if(PBR_TRANSMISSION) if nara_spec_tier2 && stock.transmission.x > 0.0 {
         @if(MATERIAL_HOOKS) {
             let uv = transmission_uv(input.position.xy * view.attachment_inverse_size.xy);
             outgoing = evaluate_lighting_hook(input, raw_uv, surface, v, outgoing, uv, opaque_depth, screen);
         }
         let fog = nara_surface_fog(input);
         let scatter = fog.rgb * view.fog.near_center.w;
-        var color = apply_fog(outgoing, input.relative) * fog.a + scatter;
+        var color = mesh_fog(outgoing, input.relative) * fog.a + scatter;
         if transmitted > 0.0 && metal < 1.0 {
-            let front_scattering = apply_fog(vec3f(0.0), input.relative) * fog.a + scatter;
+            let front_scattering = mesh_fog(vec3f(0.0), input.relative) * fog.a + scatter;
             color += transmit_scene(input, stock, g, geometric, n, v, rough, base, f0, front_scattering)
                 * (transmitted * (1.0 - metal) * (1.0 - sheen_strength * sheen_view_albedo) * coat_weight);
         }

@@ -4,36 +4,75 @@ use std::{
 };
 
 use nara_asset::{AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource};
-use nara_pbr_shader::{Material3dShaderAsset, PsoManifest};
+use nara_pbr_shader::{Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry};
 use nara_render_core::gpu::{GpuContext, GpuEpoch, RenderPassRegistry, WgpuRenderError};
 
-use super::{Gpu3dPass, MsaaSamples, PsoPrewarmTarget};
+use super::{Gpu3dPass, MsaaSamples, PsoPrewarmDemand, PsoPrewarmTarget};
 
-#[derive(Clone, Default, PartialEq, Eq)]
-struct WarmedTarget {
-    formats: Vec<wgpu::TextureFormat>,
-    samples: Vec<MsaaSamples>,
+// Keep view combinations intact. Two cameras must not warm each other's outputs.
+type ViewDemand = (wgpu::TextureFormat, MsaaSamples, PsoPrewarmDemand);
+type WarmedTarget = HashMap<ViewDemand, BTreeSet<PsoManifestEntry>>;
+
+#[derive(Default)]
+struct Planned {
+    seen: WarmedTarget,
+    pending: WarmedTarget,
+}
+
+// Both automatic tiers can share a cooked stock row. The actual draw selects
+// its tier, while custom shaders retain the layout identified by their digest.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct WarmMaterial {
+    pub(super) shader: Option<[u8; 32]>,
+    pub(super) alpha: PsoAlphaMode,
+    pub(super) topology: wgpu::PrimitiveTopology,
+    pub(super) double_sided: bool,
+    pub(super) scene_color: bool,
+}
+
+impl From<PsoManifestEntry> for WarmMaterial {
+    fn from(row: PsoManifestEntry) -> Self {
+        Self {
+            shader: row.custom_shader.and(row.shader_digest),
+            alpha: row.alpha,
+            topology: nara_render_core::gpu::mesh_asset::primitive_topology(row.topology),
+            double_sided: row.double_sided,
+            scene_color: row.uses_scene_color,
+        }
+    }
 }
 
 pub(super) struct StartupPrewarm {
-    manifest: PsoManifest,
+    inventory: HashMap<WarmMaterial, Vec<PsoManifestEntry>>,
     source: RuntimeAssetSource,
     unresolved: BTreeSet<AssetProductRef>,
     shaders: HashMap<AssetProductRef, Material3dShaderAsset>,
-    target: RefCell<WarmedTarget>,
-    warmed: Option<(GpuEpoch, WarmedTarget, usize)>,
+    target: RefCell<Planned>,
+    waiting: HashMap<AssetProductRef, Vec<(ViewDemand, PsoManifestEntry)>>,
+    epoch: Option<GpuEpoch>,
+    capacity: super::pipeline::WarmCapacity,
     #[cfg(test)]
     pub(super) runs: usize,
+    #[cfg(test)]
+    pub(super) rows_processed: usize,
 }
 
 impl StartupPrewarm {
-    pub(super) fn plan(&self, format: wgpu::TextureFormat, samples: MsaaSamples) {
-        let mut target = self.target.borrow_mut();
-        if !target.formats.contains(&format) {
-            target.formats.push(format);
-        }
-        if !target.samples.contains(&samples) {
-            target.samples.push(samples);
+    pub(super) fn plan(
+        &self,
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
+        demand: PsoPrewarmDemand,
+        material: WarmMaterial,
+    ) {
+        if let Some(rows) = self.inventory.get(&material) {
+            let view = (format, samples, demand);
+            let mut planned = self.target.borrow_mut();
+            for &row in rows {
+                if planned.seen.entry(view).or_default().insert(row) {
+                    planned.pending.entry(view).or_default().insert(row);
+                }
+            }
         }
     }
 
@@ -44,6 +83,14 @@ impl StartupPrewarm {
                 Ok(payload) => {
                     if let Ok(shader) = Material3dShaderAsset::from_cooked(&payload.bytes) {
                         self.shaders.insert(reference, shader);
+                        for (view, row) in self.waiting.remove(&reference).unwrap_or_default() {
+                            self.target
+                                .get_mut()
+                                .pending
+                                .entry(view)
+                                .or_default()
+                                .insert(row);
+                        }
                     }
                     false
                 }
@@ -64,15 +111,28 @@ impl Gpu3dPass {
             .iter()
             .filter_map(|row| row.custom_shader)
             .collect();
+        let mut inventory = HashMap::<_, Vec<_>>::new();
+        for &row in manifest.entries() {
+            if row.custom_shader.is_none() || row.shader_digest.is_some() {
+                inventory
+                    .entry(WarmMaterial::from(row))
+                    .or_default()
+                    .push(row);
+            }
+        }
         self.startup_prewarm = Some(StartupPrewarm {
-            manifest,
+            inventory,
             source: source.clone(),
             unresolved,
             shaders: HashMap::new(),
             target: RefCell::default(),
-            warmed: None,
+            waiting: HashMap::new(),
+            epoch: None,
+            capacity: Default::default(),
             #[cfg(test)]
             runs: 0,
+            #[cfg(test)]
+            rows_processed: 0,
         });
     }
 
@@ -85,13 +145,13 @@ impl Gpu3dPass {
         }
         prewarm.resolve_resident();
         let target = prewarm.target.get_mut();
-        if prewarm
-            .warmed
-            .as_ref()
-            .is_some_and(|(epoch, warmed, resolved)| {
-                *epoch == gpu.epoch() && warmed == target && *resolved == prewarm.shaders.len()
-            })
-        {
+        if prewarm.epoch != Some(gpu.epoch()) {
+            prewarm.epoch = Some(gpu.epoch());
+            prewarm.capacity = Default::default();
+            prewarm.waiting.clear();
+            target.pending.clone_from(&target.seen);
+        }
+        if target.pending.is_empty() {
             if let Some(device) = self.gpu.as_mut() {
                 device.pipelines.poll_groups(self.frame);
             }
@@ -106,20 +166,48 @@ impl Gpu3dPass {
         {
             prewarm.runs += 1;
         }
-        let result = self.prewarm_pso_manifest(
-            gpu,
-            &prewarm.manifest,
-            &PsoPrewarmTarget {
-                color_formats: target.formats.clone(),
-                sample_counts: target.samples.clone(),
-            },
-            |reference| prewarm.shaders.get(&reference),
-        );
+        let mut plan = super::pipeline::WarmPlan::default();
+        let result = target.pending.iter().try_for_each(|(&view, rows)| {
+            let (format, samples, demand) = view;
+            let target = PsoPrewarmTarget {
+                color_formats: vec![format],
+                sample_counts: vec![samples],
+            };
+            let entries: Vec<_> = rows.iter().copied().collect();
+            #[cfg(test)]
+            {
+                prewarm.rows_processed += entries.len();
+            }
+            let indirect = self.prepare_prewarm(gpu, &entries, &target, Some(demand))?;
+            for &row in &entries {
+                if let Some(reference) = row.custom_shader
+                    && prewarm.unresolved.contains(&reference)
+                {
+                    prewarm
+                        .waiting
+                        .entry(reference)
+                        .or_default()
+                        .push((view, row));
+                }
+            }
+            plan.collect(
+                &entries,
+                &target,
+                |reference| prewarm.shaders.get(&reference),
+                indirect,
+                Some(demand),
+            );
+            Ok(())
+        });
         if result.is_ok() {
-            prewarm.warmed = Some((gpu.epoch(), target.clone(), prewarm.shaders.len()));
+            let frame = self.frame;
+            self.device_data(gpu)
+                .pipelines
+                .submit_prewarm(plan, frame, &mut prewarm.capacity);
+            target.pending.clear();
         }
         self.startup_prewarm = Some(prewarm);
-        result.map(|_| ())
+        result
     }
 }
 

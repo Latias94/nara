@@ -5,8 +5,7 @@ use std::{
 
 use nara_asset::AssetProductRef;
 use nara_pbr_shader::{
-    CompiledMaterial3d, Material3dShaderAsset, PsoManifest, PsoManifestEntry, PsoPassMask,
-    stock_shader_digest,
+    CompiledMaterial3d, Material3dShaderAsset, PsoManifestEntry, PsoPassMask, stock_shader_digest,
 };
 
 use super::{
@@ -19,6 +18,60 @@ use super::{
 pub struct PsoPrewarmTarget {
     pub color_formats: Vec<wgpu::TextureFormat>,
     pub sample_counts: Vec<MsaaSamples>,
+}
+
+/// Shadow caster admission is independent of the main camera's draw mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShadowDemand {
+    Disabled,
+    Direct,
+    /// Both modes can occur within one shadow atlas when the indirect budget fills.
+    #[default]
+    Both,
+}
+
+/// One exact mesh and lighting configuration. A bare target enumerates all mesh variants.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PsoPrewarmDemand {
+    pub mrt: super::OpaqueMrt,
+    pub reflected: bool,
+    pub dithered: bool,
+    pub has_aux: bool,
+    pub indirect: bool,
+    pub shadows: ShadowDemand,
+    pub cloud_shadow: bool,
+    pub wireframe: bool,
+    pub specialization: super::PbrSpecialization,
+}
+
+macro_rules! lighting_option {
+    ($name:ident, $bit:ident) => {
+        #[must_use]
+        pub fn $name(mut self, enabled: bool) -> Self {
+            self.specialization = self
+                .specialization
+                .with(super::PbrSpecialization::$bit, enabled);
+            self
+        }
+    };
+}
+
+impl PsoPrewarmDemand {
+    lighting_option!(tier2, TIER2);
+    lighting_option!(area_lights, AREA_LIGHTS);
+    lighting_option!(local_shadows, LOCAL_SHADOWS);
+    lighting_option!(cookies, COOKIES);
+    lighting_option!(directional_shadow, DIRECTIONAL_SHADOW);
+    lighting_option!(gi, GI);
+    lighting_option!(probes, PROBES);
+    lighting_option!(fog, FOG);
+}
+
+impl PsoPrewarmTarget {
+    /// Start with a direct color-only view and enable the features used by that view.
+    pub fn view(&self) -> PsoPrewarmDemand {
+        PsoPrewarmDemand::default()
+    }
 }
 
 /// Counts distinct pipeline variants in the expanded manifest.
@@ -37,41 +90,84 @@ struct WarmGroup<'a> {
     passes: HashSet<PassPipeline>,
 }
 
-impl Pipelines {
-    pub(in crate::gpu) fn prewarm<'a>(
+#[derive(Default)]
+pub(in crate::gpu) struct WarmPlan<'a> {
+    groups: HashMap<MaterialPipelineKey, WarmGroup<'a>>,
+    report: PsoPrewarmReport,
+}
+
+/// Keys accumulated across incremental startup submissions in this GPU epoch.
+#[derive(Default)]
+pub(in crate::gpu) struct WarmCapacity {
+    keys: HashSet<PipelineKey>,
+    depth: usize,
+}
+
+impl<'a> WarmPlan<'a> {
+    pub(in crate::gpu) fn collect(
         &mut self,
-        manifest: &PsoManifest,
+        entries: &[PsoManifestEntry],
         target: &PsoPrewarmTarget,
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
-        frame: u64,
         indirect: bool,
-    ) -> PsoPrewarmReport {
-        let mut groups = HashMap::<MaterialPipelineKey, WarmGroup<'_>>::new();
-        let mut report = PsoPrewarmReport::default();
+        demand: Option<PsoPrewarmDemand>,
+    ) {
         if target.color_formats.is_empty() || target.sample_counts.is_empty() {
-            return report;
+            return;
         }
-        for entry in manifest.entries() {
-            let transmission = entry.uses_scene_color
-                && (entry.custom_shader.is_none()
-                    || entry.tier == super::MaterialLayoutTier::FullPbr);
-            let passes = expand(entry, target, indirect, transmission);
-            let fallback = MaterialPipelineKey {
-                tier: entry.tier,
-                custom: None,
-                fallback: entry.custom_shader.is_some(),
-                transmission: false,
+        for entry in entries {
+            let full = entry.tier == super::MaterialLayoutTier::FullPbr;
+            let custom = entry.custom_shader.is_some();
+            let transmission = entry.uses_scene_color && (!custom || full);
+            let passes = expand(entry, target, indirect, transmission, demand);
+            // Cook records the authored tier. Only a concrete view identifies the base layers.
+            let layered = full
+                && ((!custom && transmission)
+                    || demand.is_some_and(|view| {
+                        view.specialization
+                            .contains(super::PbrSpecialization::TIER2)
+                    }));
+            let tiers = if demand.is_none() && full && (custom || !transmission) {
+                &[false, true][..]
+            } else {
+                std::slice::from_ref(&layered)
             };
-            if let Some(reference) = entry.custom_shader {
-                // Fallbacks must be resident even when the custom shader is unavailable or
-                // its browser validation is still in flight.
-                groups
-                    .entry(fallback)
-                    .or_default()
-                    .passes
-                    .extend(passes.iter().copied());
-                let Some(asset) = resolve_shader(reference) else {
-                    report.skipped += passes.len();
+            if !custom
+                && ((transmission && !full)
+                    || entry
+                        .shader_digest
+                        .is_some_and(|digest| digest != stock_shader_digest(entry.tier)))
+            {
+                self.report.failed += passes.len();
+                continue;
+            }
+            let resolved = entry.custom_shader.map(&resolve_shader);
+            for &tier2 in tiers {
+                let stock = MaterialPipelineKey::stock(entry.tier, custom, tier2);
+                let specialized = passes.iter().map(|&pass| {
+                    pass.specialized(
+                        pass.specialization()
+                            .with(super::PbrSpecialization::TIER2, tier2),
+                    )
+                });
+                for pass in specialized.clone() {
+                    let key = MaterialPipelineKey {
+                        transmission: !custom
+                            && transmission
+                            && matches!(pass, PassPipeline::Mesh(..)),
+                        ..stock.clone()
+                    };
+                    self.groups
+                        .entry(key)
+                        .or_default()
+                        .passes
+                        .insert(pass.for_tier(stock.tier));
+                }
+                let Some(asset) = resolved else {
+                    continue;
+                };
+                let Some(asset) = asset else {
+                    self.report.skipped += passes.len();
                     continue;
                 };
                 let shader = asset.compiled();
@@ -80,48 +176,42 @@ impl Pipelines {
                     || options.tier != entry.tier
                     || options.uses_scene_color != entry.uses_scene_color
                 {
-                    report.failed += passes.len();
+                    self.report.failed += passes.len();
                     continue;
                 }
-                let group = groups
+                let group = self
+                    .groups
                     .entry(MaterialPipelineKey::custom(shader))
                     .or_default();
                 group.shader = Some(shader);
                 group
                     .passes
-                    .extend(passes.into_iter().filter(|pass| pass.uses_hooks(shader)));
-            } else {
-                let digest = stock_shader_digest(entry.tier);
-                if (transmission && entry.tier != super::MaterialLayoutTier::FullPbr)
-                    || entry
-                        .shader_digest
-                        .is_some_and(|candidate| candidate != digest)
+                    .extend(specialized.filter(|pass| pass.uses_hooks(shader)));
+            }
+        }
+    }
+}
+
+impl Pipelines {
+    pub(in crate::gpu) fn submit_prewarm(
+        &mut self,
+        plan: WarmPlan<'_>,
+        frame: u64,
+        capacity: &mut WarmCapacity,
+    ) -> PsoPrewarmReport {
+        let WarmPlan { groups, mut report } = plan;
+        for (key, group) in &groups {
+            for &pass in &group.passes {
+                if capacity.keys.insert(PipelineKey(pass, key.clone()))
+                    && matches!(pass, PassPipeline::Depth(..) | PassPipeline::Motion(..))
                 {
-                    report.failed += passes.len();
-                    continue;
-                }
-                for pass in passes {
-                    let key = MaterialPipelineKey {
-                        transmission: transmission && matches!(pass, PassPipeline::Mesh(..)),
-                        ..fallback.clone()
-                    };
-                    groups.entry(key).or_default().passes.insert(pass);
+                    capacity.depth += 1;
                 }
             }
         }
-        let mut depth = 0;
-        let mut color = 0;
-        for group in groups.values() {
-            for pass in &group.passes {
-                if matches!(pass, PassPipeline::Depth(..)) {
-                    depth += 1;
-                } else {
-                    color += 1;
-                }
-            }
-        }
-        self.depth_entries.ensure_capacity(depth);
-        self.entries.ensure_capacity(color);
+        self.depth_entries.ensure_capacity(capacity.depth);
+        self.entries
+            .ensure_capacity(capacity.keys.len() - capacity.depth);
         for (key, group) in groups {
             self.prewarm_group(key, group, frame, &mut report);
         }
@@ -163,6 +253,7 @@ fn expand(
     target: &PsoPrewarmTarget,
     indirect: bool,
     transmission: bool,
+    demand: Option<PsoPrewarmDemand>,
 ) -> HashSet<PassPipeline> {
     let mesh = MeshPipeline {
         topology: nara_render_core::gpu::mesh_asset::primitive_topology(entry.topology),
@@ -174,8 +265,14 @@ fn expand(
         has_aux: false,
     };
     let mut variants = HashSet::new();
-    for reflected in [false, true] {
-        for dithered in [false, true] {
+    let choices = |value| match value {
+        None => &[false, true][..],
+        Some(true) => &[true],
+        Some(false) => &[false],
+    };
+    let spec = demand.unwrap_or_default().specialization;
+    for &reflected in choices(demand.map(|d| d.reflected)) {
+        for &dithered in choices(demand.map(|d| d.dithered)) {
             let mesh = MeshPipeline {
                 reflected,
                 dithered,
@@ -183,23 +280,54 @@ fn expand(
             };
             let layer = DrawLayer::new(mesh.alpha, entry.uses_scene_color, false);
             let mut add = |pass, key: MeshPipeline, occluded| {
-                for has_aux in [false, true] {
-                    variants.extend(
+                for &has_aux in choices(demand.map(|d| d.has_aux)) {
+                    let pipeline =
                         PassPipeline::new(pass, MeshPipeline { has_aux, ..key }, occluded, layer)
-                            .mrt_variants(),
-                    );
+                            .specialized(spec)
+                            .for_tier(entry.tier);
+                    if let Some(view) = demand {
+                        let pipeline = pipeline
+                            .with_cloud(
+                                matches!(pipeline, PassPipeline::Mesh(..)) && view.cloud_shadow,
+                            )
+                            .for_tier(entry.tier);
+                        // Shadow caster admission uses its own limits and instance stream.
+                        if matches!(pass, DrawPass::Shadow) {
+                            if indirect && view.shadows == ShadowDemand::Both {
+                                variants.extend(pipeline.indirect_variant());
+                            }
+                            variants.insert(pipeline);
+                            continue;
+                        }
+                        let pipeline = if view.indirect
+                            && indirect
+                            && !entry.uses_scene_color
+                            && mesh.alpha.blend().is_none()
+                        {
+                            pipeline.indirect_variant().unwrap_or(pipeline)
+                        } else {
+                            pipeline
+                        };
+                        variants.insert(pipeline);
+                    } else {
+                        variants.extend(pipeline.mrt_variants());
+                    }
                 }
             };
-            if entry.passes.contains(PsoPassMask::SHADOW) {
+            if entry.passes.contains(PsoPassMask::SHADOW)
+                && demand.is_none_or(|view| view.shadows != ShadowDemand::Disabled)
+            {
                 let alpha = crate::gpu::shadows::coverage_alpha(mesh.alpha, transmission);
                 add(DrawPass::Shadow, MeshPipeline { alpha, ..mesh }, false);
                 if transmission && entry.custom_shader.is_some() && alpha != mesh.alpha {
                     add(DrawPass::Shadow, mesh, false);
                 }
             }
-            let wireframe = entry.passes.contains(PsoPassMask::WIREFRAME);
+            let wireframe =
+                entry.passes.contains(PsoPassMask::WIREFRAME) && demand.is_none_or(|d| d.wireframe);
             for &samples in &target.sample_counts {
-                if entry.passes.contains(PsoPassMask::DEPTH) {
+                if entry.passes.contains(PsoPassMask::DEPTH) && demand.is_none_or(|d| !d.wireframe)
+                {
                     add(DrawPass::Depth(samples, false), mesh, false);
                 }
                 if wireframe && mesh.alpha.blend().is_none() {
@@ -211,9 +339,19 @@ fn expand(
                     }
                 }
                 for &format in &target.color_formats {
-                    if entry.passes.contains(PsoPassMask::MESH) {
+                    if entry.passes.contains(PsoPassMask::MESH)
+                        && demand.is_none_or(|d| !d.wireframe)
+                    {
                         add(
-                            DrawPass::Scene(format, samples, super::OpaqueMrt::COLOR),
+                            DrawPass::Scene(
+                                format,
+                                samples,
+                                if samples == MsaaSamples::Off && mesh.alpha.blend().is_none() {
+                                    demand.map_or(super::OpaqueMrt::COLOR, |d| d.mrt)
+                                } else {
+                                    super::OpaqueMrt::COLOR
+                                },
+                            ),
                             mesh,
                             false,
                         );
@@ -225,14 +363,14 @@ fn expand(
             }
         }
     }
-    if indirect && !entry.uses_scene_color && mesh.alpha.blend().is_none() {
+    if demand.is_none() && indirect && !entry.uses_scene_color && mesh.alpha.blend().is_none() {
         let indirect_variants: Vec<_> = variants
             .iter()
             .filter_map(|pass| pass.indirect_variant())
             .collect();
         variants.extend(indirect_variants);
     }
-    if entry.tier == super::MaterialLayoutTier::FullPbr {
+    if demand.is_none() && entry.tier != super::MaterialLayoutTier::UnlitCustom {
         let cloudy: Vec<_> = variants
             .iter()
             .copied()

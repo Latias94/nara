@@ -73,6 +73,7 @@ fn webgpu_core_stock_and_custom_pipeline_layouts() {
     let geometry = geometry_entries();
     for (tier, color, textures, samplers) in [
         (MaterialLayoutTier::FullPbr, PbrViewPass::Lit, 2, 7),
+        (MaterialLayoutTier::LeanPbr, PbrViewPass::Lit, 5, 9),
         (MaterialLayoutTier::LeanPbr, PbrViewPass::Lit, 6, 9),
         (MaterialLayoutTier::UnlitCustom, PbrViewPass::Unlit, 15, 15),
     ] {
@@ -88,7 +89,8 @@ fn webgpu_core_stock_and_custom_pipeline_layouts() {
             PbrViewPass::Motion,
             PbrViewPass::Shadow,
         ] {
-            let cloud = tier == MaterialLayoutTier::FullPbr
+            let cloud = (tier == MaterialLayoutTier::FullPbr
+                || tier == MaterialLayoutTier::LeanPbr && textures == 5)
                 && matches!(pass, PbrViewPass::Lit | PbrViewPass::LitMotion);
             let label = format!("{tier:?}/{pass:?}");
             check(

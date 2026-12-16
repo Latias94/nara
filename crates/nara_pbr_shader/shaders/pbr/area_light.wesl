@@ -40,7 +40,7 @@ fn area_closest_point(light: Light, delta: vec3f) -> vec3f {
         return right * uv.x + up * uv.y;
     }
     var nearest = vec3f(0.0);
-    var distance = 3.4028234e38;
+    var distance = 3.402823e38;
     for (var edge = 0u; edge < 4u; edge += 1u) {
         let axis = select(right, up, edge >= 2u);
         let center = select(up, right, edge >= 2u) * select(-1.0, 1.0, (edge & 1u) != 0u);
@@ -101,7 +101,7 @@ fn area_light_specular(light: Light, relative: vec3f, n: vec3f, v: vec3f, rough:
     var delta = center;
     if abs(facing) > 1e-5 {
         let depth = dot(normal, center) / facing;
-        if depth > 0.0 && depth < 3.4028234e38 {
+        if depth > 0.0 && depth < 3.402823e38 {
             // Project the mirror ray onto the rectangle, allowing shear in the entity transform.
             let hit = reflected * depth - center;
             delta += area_closest_point(light, hit);

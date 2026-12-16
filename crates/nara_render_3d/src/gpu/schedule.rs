@@ -193,6 +193,8 @@ pub(super) fn plan(
         let scratch = graph.transient(texture::ENVIRONMENT_BAKE, ibl::radiance_descriptor());
         graph.add_pass(PassId("3d.ibl_bake"), IBL_BAKE, &[], &[scratch]);
     }
+    let spec = renderer.scene.specialization(view.id, batches);
+    shared_plan.metadata.insert(spec);
     renderer.plan_probe_capture(graph, view.id, PROBE_CAPTURE)?;
     if batches.is_empty()
         && !(has_csm && publish_csm)
@@ -290,9 +292,6 @@ pub(super) fn plan(
     }
 
     let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
-    if let Some(prewarm) = &renderer.startup_prewarm {
-        prewarm.plan(graph.format(), samples);
-    }
     let multisampled = samples == MsaaSamples::X4;
     let resolve_final = multisampled
         && needs_final_depth
@@ -910,6 +909,55 @@ pub(super) fn plan(
         if enabled {
             plan_surface(graph, final_depth, output)?;
         }
+    }
+    materials.specialization = spec;
+    if let Some(prewarm) = &renderer.startup_prewarm {
+        let shadows = if !has_csm && batches.shadows.local.is_none() {
+            super::pipeline::ShadowDemand::Disabled
+        } else if renderer.driven.shadow_limits().is_none() {
+            super::pipeline::ShadowDemand::Direct
+        } else {
+            super::pipeline::ShadowDemand::Both
+        };
+        for batch in batches.all() {
+            let draw = &renderer.scene.instances.draws[batch.draw];
+            let material = renderer.scene.instances.materials.get(draw.material);
+            prewarm.plan(
+                graph.format(),
+                samples,
+                super::PsoPrewarmDemand {
+                    mrt,
+                    reflected: draw.reflected,
+                    dithered: draw.dithered,
+                    has_aux: draw.mesh.0.aux().is_some(),
+                    indirect: batch.indirect.is_some(),
+                    shadows,
+                    cloud_shadow: cloud,
+                    wireframe: batches.shading == crate::CameraShading3d::Wireframe,
+                    specialization: spec.with(
+                        super::pipeline::PbrSpecialization::TIER2,
+                        material.uses_tier2,
+                    ),
+                },
+                super::pso_delivery::WarmMaterial {
+                    shader: material.custom.as_ref().map(crate::Material3d::digest),
+                    alpha: material.alpha,
+                    topology: nara_render_core::gpu::mesh_asset::primitive_topology(
+                        draw.mesh.0.topology(),
+                    ),
+                    double_sided: draw.double_sided,
+                    scene_color: draw.route.scene_color,
+                },
+            );
+        }
+    }
+    if needs_decals && batches.has_decal_exclusions {
+        materials.capture_decal_exclusions(
+            &renderer.scene,
+            batches,
+            &renderer.draws.instances,
+            samples,
+        );
     }
     materials.capture(
         &renderer.scene,

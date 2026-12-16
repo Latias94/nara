@@ -548,3 +548,72 @@ fn late_velocity_effect_requests_motion_unless_the_camera_disables_it() {
     assert_eq!(raster_pixel(&pixels, image.extent(), 24, 8), [0, 0, 0, 255]);
     renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn decal_exclusions_skip_indirect_displaced_multimesh_depth() {
+    use nara_render_3d::{GpuDrivenConfig, GpuDrivenMode, Material3d};
+    use nara_render_data::{
+        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, NotDecalReceiver,
+    };
+    let gpu = request_gpu();
+    let mut world = scene_world();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    let image = image_target(32, 32);
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
+    let view = full_view(image, camera, Mat4::IDENTITY);
+    let material = Material3d::from_wgsl(
+        "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+        return VertexDisplacement(vec3f(0.01, 0.0, 0.0), input.world_normal, input.world_tangent);
+    }",
+    )
+    .unwrap();
+    let mesh = quad(Vec2::splat(0.34));
+    world.spawn((
+        MultiMesh3d::new(
+            mesh.0.clone(),
+            MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
+        ),
+        material.clone(),
+        unlit(Color::WHITE, AlphaMode::Opaque),
+        Transform3d::from_translation(Vec3::new(-0.5, 0.0, -3.0)),
+    ));
+    world.spawn((
+        mesh,
+        material,
+        NotDecalReceiver,
+        unlit(Color::WHITE, AlphaMode::Opaque),
+        Transform3d::from_translation(Vec3::new(0.5, 0.0, -3.0)),
+    ));
+    world.spawn((
+        Decal3d {
+            half_extents: Vec3::new(1.0, 1.0, 0.1),
+            color: Color::rgb(1.0, 0.0, 0.0),
+            coverage: DecalCoverage3d::Box { feather: 0.0 },
+            order: 0,
+        },
+        Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+    ));
+    propagate_scene(&mut world);
+    let input = RenderInput::capture(&world, single_target(image, [view]));
+    let mut pass = Gpu3dPass::default();
+    install_vfx_3d(&mut pass);
+    let mut renderer = renderer(&gpu, pass);
+    let (output, _) = renderer.render_to_image(&world, &input).unwrap();
+    let stats = renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .gpu_driven_stats(view.target, view.id)
+        .unwrap();
+    assert_eq!(stats.eligible_indirect_draws, 1);
+    let pixels = ImageReadback::new(&gpu, image.extent()).read(&gpu, &output);
+    assert_eq!(
+        raster_pixel(&pixels, image.extent(), 8, 16),
+        [255, 0, 0, 255]
+    );
+    assert_eq!(raster_pixel(&pixels, image.extent(), 24, 16), [255; 4]);
+    renderer.check_errors().unwrap();
+}
