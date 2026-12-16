@@ -560,12 +560,14 @@ impl DesktopPresentationDriver {
                     match acquired.present(&context, index) {
                         Ok(Some(stamp)) => {
                             #[cfg(not(target_family = "wasm"))]
-                            if let Some(stats) = &mut self.stats
-                                && world
-                                    .get_resource::<PrimaryWindowId>()
-                                    .is_some_and(|primary| primary.0 == id)
-                            {
-                                stats.pacing.present(id, mode, Instant::now());
+                            if let Some(stats) = &mut self.stats {
+                                stats.pacing.present(
+                                    world,
+                                    id,
+                                    stamp.surface.binding.get(),
+                                    mode,
+                                    Instant::now(),
+                                );
                             }
                             presented.push((id, extent, mode, stamp));
                         }
@@ -806,6 +808,15 @@ impl DesktopPresentationDriver {
         handles: &BackendWindowHandles,
         window: WindowId,
     ) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(stats) = &mut self.stats
+            && stats
+                .pacing
+                .last
+                .is_some_and(|(key, _)| key.window == window)
+        {
+            stats.pacing = PresentPacing::default();
+        }
         handles.clear_presentation(window);
         clear_presented_window_frame(world, window);
         let mut observation = world.get_resource_or_init::<DesktopPresentation>();
@@ -830,6 +841,10 @@ impl DesktopPresentationDriver {
     }
 
     fn detach_display(&mut self, world: &mut World, handles: &BackendWindowHandles) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(stats) = &mut self.stats {
+            stats.pacing = PresentPacing::default();
+        }
         self.image_retries.clear();
         for slot in self.surfaces.values_mut() {
             slot.retry = None;
@@ -1204,20 +1219,46 @@ struct PresentationStats {
     pacing: PresentPacing,
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PacingKey {
+    window: WindowId,
+    surface_generation: u64,
+    mode: wgpu::PresentMode,
+}
+
 // Wall time between successful primary-window Present calls. This includes
 // swapchain backpressure and CPU work, without claiming display scanout times.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 struct PresentPacing {
-    last: Option<(WindowId, wgpu::PresentMode, Instant)>,
+    last: Option<(PacingKey, Instant)>,
     intervals: Vec<Duration>,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl PresentPacing {
-    fn present(&mut self, window: WindowId, mode: wgpu::PresentMode, now: Instant) {
-        if let Some((id, previous_mode, previous)) = self.last.replace((window, mode, now)) {
-            if (id, previous_mode) == (window, mode) {
+    fn present(
+        &mut self,
+        world: &World,
+        window: WindowId,
+        surface_generation: u64,
+        mode: wgpu::PresentMode,
+        now: Instant,
+    ) {
+        if world
+            .get_resource::<PrimaryWindowId>()
+            .is_none_or(|primary| primary.0 != window)
+        {
+            return;
+        }
+        let key = PacingKey {
+            window,
+            surface_generation,
+            mode,
+        };
+        if let Some((old, previous)) = self.last.replace((key, now)) {
+            if old == key {
                 self.intervals.push(now.duration_since(previous));
             } else {
                 self.intervals.clear();
@@ -1228,7 +1269,7 @@ impl PresentPacing {
     fn report(&mut self) -> String {
         let summary = super::OffscreenDurationSummary::from_samples(&self.intervals);
         self.intervals.clear();
-        let (Some(samples), Some((_, mode, _))) = (summary, self.last) else {
+        let (Some(samples), Some((PacingKey { mode, .. }, _))) = (summary, self.last) else {
             return "windowed_present_p50_ms=n/a windowed_present_p95_ms=n/a".into();
         };
         format!(

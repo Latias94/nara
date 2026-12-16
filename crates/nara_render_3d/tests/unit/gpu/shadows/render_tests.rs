@@ -99,6 +99,148 @@ fn cascade_frame(
         .unwrap()
 }
 
+fn fit_scene(scene: &mut Scene, world: &World, packet: &RenderFramePacket) -> Cascades {
+    scene.capture(world, packet, false, &LodViews::default());
+    let camera = Camera::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
+    Cascades::new(
+        scene,
+        camera,
+        &ViewVisibility::default(),
+        CASCADE_RESOLUTION,
+        &[],
+    )
+    .unwrap()
+}
+
+fn proxy_outlier() -> MultiMesh3dInstance {
+    MultiMesh3dInstance {
+        transform: Affine3A::from_scale_rotation_translation(
+            Vec3::new(1.0e38, 0.1, 0.1),
+            Quat::IDENTITY,
+            Vec3::X * 3.25e38,
+        ),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn mixed_proxy_overflow_selects_and_fits_the_ordinary_mesh() {
+    let (mut world, image, view) = oblique_cascade_scene();
+    let packet = cascade_frame(
+        image,
+        view,
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        Vec3::ZERO,
+    );
+    let mut scene = Scene::default();
+    let light = fit_scene(&mut scene, &world, &packet).toward_light();
+    let normal = MultiMesh3dInstance {
+        transform: Affine3A::from_translation(light * 48.0 - Vec3::Z * 13.0),
+        ..Default::default()
+    };
+    let owner = world
+        .spawn(MultiMesh3d::from_mesh(
+            geometry::cuboid(Vec3::splat(0.18)).unwrap(),
+            MultiMesh3dInstances::new(vec![normal, proxy_outlier()]).unwrap(),
+        ))
+        .id();
+    let ordinary = fit_scene(&mut scene, &world, &packet);
+    world.get_mut::<MultiMesh3d>(owner).unwrap().shadow_proxy =
+        Some(geometry::cuboid(Vec3::ONE).unwrap().into());
+    let fallback = fit_scene(&mut scene, &world, &packet);
+    assert_eq!(scene.instances.proxy_padding(owner), f32::INFINITY);
+    assert!(scene.instances.shadow_proxy(owner).is_none());
+    assert_eq!(fallback.matrices[2].relative, ordinary.matrices[2].relative);
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .instances
+        .set_range(1, &[normal])
+        .unwrap();
+    let recovered = fit_scene(&mut scene, &world, &packet);
+    assert!(scene.instances.shadow_proxy(owner).is_some());
+    assert!(recovered.inverse_depth_spans[2] < ordinary.inverse_depth_spans[2]);
+}
+
+#[test]
+fn bucket_overflow_preserves_cold_cascade_depth_for_normal_and_proxy_bounds() {
+    use nara_core::Aabb3d;
+    // A positive camera Y overflows the unpadded box during rebasing. With a
+    // zero origin the box survives rebasing, but proxy expansion still overflows.
+    for eye in [Vec3::Y * 8.0, Vec3::ZERO] {
+        let (mut world, image, view) = oblique_cascade_scene();
+        let packet = cascade_frame(
+            image,
+            view,
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            eye,
+        );
+        let camera = Camera::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
+        let fit = |scene: &mut Scene, world: &World| fit_scene(scene, world, &packet);
+        let mut scene = Scene::default();
+        let empty = fit(&mut scene, &world);
+        let normal = eye - Vec3::Z * 13.0 + empty.toward_light() * 48.0;
+        let at = |position| MultiMesh3dInstance {
+            transform: Affine3A::from_translation(position),
+            ..Default::default()
+        };
+        let mut records = vec![at(normal); 65];
+        let anchor = |x| at(Vec3::new(normal.x - x, 0.0, normal.z));
+        records[0] = anchor(100.0);
+        records[1] = MultiMesh3dInstance {
+            bounds: Aabb3d::new(Vec3::new(-0.5, -f32::MAX, -0.5), Vec3::splat(0.5)),
+            ..anchor(11.0)
+        };
+        let mut host = MultiMesh3d::from_mesh(
+            geometry::cuboid(Vec3::ONE).unwrap(),
+            MultiMesh3dInstances::new(records).unwrap(),
+        );
+        if eye == Vec3::ZERO {
+            host = host.with_shadow_proxy(geometry::cuboid(Vec3::splat(5.0)).unwrap());
+        }
+        let owner = world.spawn(host).id();
+        fit(&mut scene, &world);
+        // Shrinking the host pins the old grid. A cold grid separates the pair.
+        world
+            .get_mut::<MultiMesh3d>(owner)
+            .unwrap()
+            .instances
+            .set_range(0, &[anchor(80.0)])
+            .unwrap();
+        let warm = fit(&mut scene, &world);
+        let mut fresh = Scene::default();
+        let cold = fit(&mut fresh, &world);
+        assert_eq!(
+            scene.instances.multi_caster_buckets(owner).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            fresh.instances.multi_caster_buckets(owner).unwrap().len(),
+            3
+        );
+        let merged = scene.instances.multi_caster_buckets(owner).unwrap()[1];
+        assert!(merged.contains(normal));
+        if eye == Vec3::ZERO {
+            let padding = scene.instances.shadow_proxy(owner).unwrap().padding;
+            assert!(padding > 0.0 && super::pad_vertex_bounds(merged, padding).is_none());
+        } else {
+            assert!(
+                merged
+                    .transformed(Affine3A::from_translation(-camera.relative_origin(None)))
+                    .is_none()
+            );
+        }
+        assert!(cold.inverse_depth_spans[2] < empty.inverse_depth_spans[2]);
+        assert_eq!(warm.inverse_depth_spans[2], cold.inverse_depth_spans[2]);
+        assert_eq!(warm.matrices[2].relative, cold.matrices[2].relative);
+        if eye != Vec3::ZERO {
+            assert_eq!(warm.inverse_depth_spans, cold.inverse_depth_spans);
+        }
+    }
+}
+
 #[test]
 fn cascade_texel_phase_survives_an_oblique_non_texel_rebase() {
     let (mut world, image, view) = oblique_cascade_scene();
@@ -1102,7 +1244,12 @@ fn csm_feature_stability_compacts_dirty_layers_and_renders_far_shadow_proxy() {
         );
         if commands > 0 {
             assert_eq!(stats.prepared_layers, [1, 1, redraw]);
-            let work = [commands, 2, commands];
+            let instances = world
+                .get::<MultiMesh3d>(group)
+                .unwrap()
+                .visible_instances()
+                .len() as u32;
+            let work = [commands, 1 + instances, commands];
             assert_eq!(
                 stats.cull_work,
                 [work, work, if redraw == 1 { work } else { [0; 3] }]
@@ -1150,5 +1297,13 @@ fn csm_feature_stability_compacts_dirty_layers_and_renders_far_shadow_proxy() {
     world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
     assert!(moved == render(&mut world, Some(CascadeRedraw::Settings), 0));
     assert!(moved == render(&mut world, None, 0));
+
+    // The distant instance fits the ordinary mesh but overflows the wider proxy.
+    // The visible instance must now cast exactly the original shadow in both paths.
+    world.get_mut::<MultiMesh3d>(group).unwrap().instances =
+        MultiMesh3dInstances::new(vec![pose(0.3), proxy_outlier()]).unwrap();
+    assert!(original == render(&mut world, Some(CascadeRedraw::Casters), 0));
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    assert!(original == render(&mut world, Some(CascadeRedraw::Settings), 4));
     renderer.check_errors().unwrap();
 }

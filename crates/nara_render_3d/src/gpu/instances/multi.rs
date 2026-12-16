@@ -12,7 +12,6 @@ use super::{
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct MultiDraw {
     pub(in crate::gpu) lod_count: u32,
-    pub(in crate::gpu) proxy_arguments: u32,
     pub(in crate::gpu) lod_arguments: usize,
     pub(super) ordinal: usize,
     pub(super) local_bounds: Option<Aabb3d>,
@@ -49,6 +48,7 @@ struct CachedHost {
     // it in place. A shifted prefix or a rejected transform forces a full rebuild.
     start: Option<usize>,
     count: usize,
+    proxy_arguments: u32,
     spatial: CasterSummary,
     seen: bool,
 }
@@ -72,6 +72,13 @@ pub(in crate::gpu) struct ResolvedLod {
     pub(in crate::gpu) transition: [f32; 2],
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct ShadowProxy<'a> {
+    pub(in crate::gpu) mesh: &'a MeshKey,
+    pub(in crate::gpu) arguments: u32,
+    pub(in crate::gpu) padding: f32,
+}
+
 impl InstanceTable {
     /// Ordinary draws are singletons. Each multi host occupies one continuous
     /// range of extraction order, even when its dense slots are scattered.
@@ -88,12 +95,27 @@ impl InstanceTable {
         })
     }
 
+    #[cfg(test)]
     pub(in crate::gpu) fn proxy_padding(&self, entity: Entity) -> f32 {
         self.multi.hosts[&entity].spatial.proxy_padding
     }
 
-    pub(in crate::gpu) fn shadow_proxy(&self, entity: Entity) -> Option<&MeshKey> {
+    #[cfg(test)]
+    pub(super) fn resolved_proxy(&self, entity: Entity) -> Option<&MeshKey> {
         self.multi.hosts.get(&entity)?.fingerprint.proxy.as_ref()
+    }
+
+    // A single overflow invalidates the host-wide expansion. Fitting, culling and
+    // both draw paths must then use the ordinary shadow LOD for the entire host.
+    pub(in crate::gpu) fn shadow_proxy(&self, entity: Entity) -> Option<ShadowProxy<'_>> {
+        let host = self.multi.hosts.get(&entity)?;
+        let padding = host.spatial.proxy_padding;
+        let mesh = host.fingerprint.proxy.as_ref()?;
+        padding.is_finite().then_some(ShadowProxy {
+            mesh,
+            arguments: host.proxy_arguments,
+            padding,
+        })
     }
 
     pub(in crate::gpu) fn multi_lods(&self, entity: Entity) -> impl Iterator<Item = &ResolvedLod> {
@@ -284,7 +306,6 @@ impl MultiExtractor {
                                     ordinal,
                                     lod_arguments,
                                     lod_count,
-                                    proxy_arguments,
                                     local_bounds: if let Some(pose) = &deformation {
                                         pose.bounds.and_then(|deformed| {
                                             let combined = union_bounds(bounds, deformed);
@@ -353,6 +374,7 @@ impl MultiExtractor {
                     revision: multi.instances.revision(),
                     start: stable.then_some(start),
                     count: table.live - start,
+                    proxy_arguments,
                     spatial,
                     seen: true,
                 },

@@ -263,13 +263,23 @@ impl MaterialTable {
         }
         use crate::gpu::shadows::{caster_geometry, coverage_alpha};
         const BASE_COLOR: u16 = 1;
+        const METALLIC_ROUGHNESS: u16 = 1 << 1;
         const TRANSMISSION: u16 = 1 << 10;
+        const HEIGHT: u16 = 1 << 14;
         changed
             && draws.iter().any(|d| {
                 let material = self.get(d.material);
                 let delta = material.image_delta;
                 let transmission = d.route.stock_transmission;
-                (delta & BASE_COLOR != 0 || transmission && delta & TRANSMISSION != 0)
+                // fs_shadow_mask uses parallax-adjusted UVs and attenuates
+                // transmitted coverage by the sampled metallic factor.
+                (delta & BASE_COLOR != 0
+                    || transmission && delta & (TRANSMISSION | METALLIC_ROUGHNESS) != 0
+                    || delta & HEIGHT != 0
+                        && material
+                            .source
+                            .as_ref()
+                            .is_some_and(|asset| asset.descriptor().height_scale > 0.0))
                     && caster_geometry(d)
                     && coverage_alpha(material.alpha, transmission) == PsoAlphaMode::Mask
             })

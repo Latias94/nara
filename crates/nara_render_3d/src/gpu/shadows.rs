@@ -71,22 +71,25 @@ impl Cascades {
         };
         let mut caster_bounds = Vec::new();
         let mut proxy_bounds = Vec::new();
-        for (draw, _) in scene.instances.host_spans() {
+        for (draw, slots) in scene.instances.host_spans() {
             if !visibility.includes(draw) || !casts_shadow(scene, draw) {
                 continue;
             }
-            if draw.multi.is_some() {
-                if let Some(buckets) = scene.instances.multi_caster_buckets(draw.entity) {
-                    caster_bounds.extend(buckets.iter().copied().filter_map(relative_to_light));
-                    let padding = scene.instances.proxy_padding(draw.entity);
-                    if padding > 0.0 {
-                        proxy_bounds.extend(
-                            buckets
-                                .iter()
-                                .filter_map(|&b| pad_vertex_bounds(b, padding))
-                                .filter_map(relative_to_light),
-                        );
-                    }
+            if draw.multi.is_some()
+                && let Some(buckets) = scene.instances.multi_caster_buckets(draw.entity)
+            {
+                let instances = || {
+                    slots
+                        .iter()
+                        .filter_map(|&slot| scene.instances.draws[slot].bounds)
+                };
+                append_caster_bounds(&mut caster_bounds, buckets, instances(), relative_to_light);
+                if let Some(proxy) = scene.instances.shadow_proxy(draw.entity)
+                    && proxy.padding > 0.0
+                {
+                    append_caster_bounds(&mut proxy_bounds, buckets, instances(), |b| {
+                        relative_to_light(pad_vertex_bounds(b, proxy.padding)?)
+                    });
                 }
             } else if let Some(bounds) = draw.bounds.and_then(relative_to_light) {
                 caster_bounds.push(bounds);
@@ -238,6 +241,25 @@ impl Cascades {
                 .depth_axis
                 .extend(-camera.near_center.dot(camera.depth_axis)),
         }
+    }
+}
+
+// A merged box can overflow even when some members still fit. Roll back only
+// this host's contribution and retry each member under the same projection.
+fn append_caster_bounds(
+    output: &mut Vec<Aabb3d>,
+    buckets: &[Aabb3d],
+    instances: impl Iterator<Item = Aabb3d>,
+    project: impl Fn(Aabb3d) -> Option<Aabb3d>,
+) {
+    let start = output.len();
+    for &bucket in buckets {
+        let Some(bounds) = project(bucket) else {
+            output.truncate(start);
+            output.extend(instances.filter_map(project));
+            return;
+        };
+        output.push(bounds);
     }
 }
 
@@ -396,7 +418,8 @@ impl Cache {
                     }
                     let padding = draw
                         .multi
-                        .map_or(0.0, |_| scene.instances.proxy_padding(draw.entity));
+                        .and_then(|_| scene.instances.shadow_proxy(draw.entity))
+                        .map_or(0.0, |proxy| proxy.padding);
                     slots.iter().any(|&index| {
                         scene.instances.draws[index]
                             .bounds

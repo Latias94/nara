@@ -83,7 +83,7 @@ fn check_full(table: &InstanceTable, owner: Entity, margin: f32, pinned: Option<
     };
     assert_eq!(bits(buckets(table, owner)), bits(&expected));
     let mut raw = 0.0f32;
-    if let Some(proxy) = table.shadow_proxy(owner) {
+    if let Some(proxy) = table.resolved_proxy(owner) {
         let local = pad_vertex_bounds(proxy.0.bounds(), margin).unwrap();
         for &slot in slots {
             let draw = &table.draws[slot];
@@ -205,6 +205,80 @@ fn coverage_edits_refresh_shadows_without_spatial_work() {
 }
 
 #[test]
+fn coverage_texture_refresh_invalidates_shadows_with_or_without_rgb_edits() {
+    use nara_asset::{
+        TextureRef,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    };
+    let image = |value| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![value; 4],
+        )
+        .unwrap()
+    };
+    let mask = AlphaMode::Mask { cutoff: 0.5 };
+    for (height, alpha_mode, transmission, expected) in [
+        (true, mask, false, true),
+        (false, AlphaMode::Opaque, true, true),
+        (true, AlphaMode::Opaque, false, false),
+        (false, mask, false, false),
+    ] {
+        let mut world = World::new();
+        let handle = allocate_anonymous_handle::<ImageAsset>().unwrap();
+        world
+            .get_resource_or_init::<Assets<ImageAsset>>()
+            .insert(handle, image(255));
+        let material = Material3dAsset::new(Material3dDescriptor {
+            alpha_mode,
+            height_scale: if height { 0.1 } else { 0.0 },
+            height_texture: height.then(|| TextureRef::handle(handle).into()),
+            metallic: 1.0,
+            metallic_roughness_texture: (!height).then(|| TextureRef::handle(handle).into()),
+            transmission_factor: if transmission { 1.0 } else { 0.0 },
+            ..Default::default()
+        })
+        .unwrap();
+        let owner = world
+            .spawn((
+                forest(512),
+                StandardMaterial::from_asset(Arc::new(material)),
+            ))
+            .id();
+        let mut table = InstanceTable::default();
+        refresh(&mut table, &world);
+        for (value, rgb) in [(127, false), (0, true)] {
+            let before = table.caster_revision;
+            world.increment_change_tick();
+            world
+                .resource_mut::<Assets<ImageAsset>>()
+                .insert(handle, image(value));
+            if rgb {
+                edit(
+                    &mut world,
+                    owner,
+                    0,
+                    MultiMesh3dInstance {
+                        color: Vec4::new(0.5, 0.5, 0.5, 1.0),
+                        ..Default::default()
+                    },
+                );
+            }
+            refresh(&mut table, &world);
+            assert_eq!(
+                table.caster_revision != before,
+                expected,
+                "height={height}, transmission={transmission}, rgb={rgb}"
+            );
+            assert_eq!(table.extracted, usize::from(rgb));
+            work(&table, 0, 0);
+        }
+    }
+}
+
+#[test]
 fn mirrored_bounds_margin_and_low_translation_are_spatial_inputs() {
     let mut world = World::new();
     let owner = world
@@ -251,12 +325,14 @@ fn proxy_overflow_recovers_and_bounds_only_edits_update_the_summary() {
     refresh(&mut table, &world);
     work(&table, 256, 1);
     assert_eq!(table.proxy_padding(owner), f32::INFINITY);
+    assert!(table.shadow_proxy(owner).is_none());
     check_full(&table, owner, 0.0, None);
     record.transform = Affine3A::IDENTITY;
     edit(&mut world, owner, 0, record);
     refresh(&mut table, &world);
     work(&table, 256, 1);
     assert_eq!(table.proxy_padding(owner), 2.0f32.next_up());
+    assert_eq!(table.shadow_proxy(owner).unwrap().padding, 2.0f32.next_up());
     let before = table.caster_revision;
     record.bounds = Aabb3d::new(Vec3::ZERO, Vec3::new(1.0, 10.0, 0.0));
     edit(&mut world, owner, 0, record);

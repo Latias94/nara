@@ -63,12 +63,14 @@ pub(super) fn declare(
             let material = scene.instances.materials.get(draw.material);
             let masked = shadows::coverage_alpha(material.alpha, draw.route.stock_transmission)
                 == PsoAlphaMode::Mask;
-            let padding =
-                if plan.cascades.is_some() && draw.multi.is_some_and(|m| m.proxy_arguments != 0) {
-                    scene.instances.proxy_padding(draw.entity)
-                } else {
-                    0.0
-                };
+            let padding = if plan.cascades.is_some() && draw.multi.is_some() {
+                scene
+                    .instances
+                    .shadow_proxy(draw.entity)
+                    .map_or(0.0, |proxy| proxy.padding)
+            } else {
+                0.0
+            };
             if (masked || material.custom.is_some())
                 && view.visibility.includes(draw)
                 && shadows::casts_shadow(scene, draw)
