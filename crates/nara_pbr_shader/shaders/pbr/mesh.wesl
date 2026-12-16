@@ -159,7 +159,7 @@ fn evaluate_lighting_hook(input: Varyings, raw_uv: vec4f, surface: SurfaceOverri
     return lighting_custom(LightingCustomInput(
         input.world, surface.world_normal, v, raw_uv.xy, raw_uv.zw, surface.base_color.rgb,
         surface.base_color.a, shaded, surface.roughness, surface.metallic, surface.ao, surface.emissive, uv,
-        view.globals.wind_motion.z, draws[input.draw_index].custom, hook_screen,
+        view.globals.wind_motion.z, input.instance_custom, input.instance_color, hook_screen,
     ));
 }
 
@@ -285,7 +285,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         @if(INDIRECT_LIGHT_HOOK) {
             let indirect = indirect_light_custom(IndirectLightingInput(
                 diffuse_irradiance, specular_radiance, ao, screen, n, v, base, metal, rough,
-                draw.custom, view.globals.wind_motion.z, diffuse_light * ao, specular_light * ao,
+                input.instance_custom, input.instance_color, view.globals.wind_motion.z, diffuse_light * ao, specular_light * ao,
             ));
             var outgoing = (indirect.diffuse + indirect.specular) * sheen_scale;
         }
@@ -435,7 +435,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
                 let direct = direct_light_custom(DirectLightingInput(
                     input.world, n, geometric, v, direction, light.radiance * incident_weight * cookie,
                     shadow, light.kind, base, metal, rough, ao, raw_uv.xy, raw_uv.zw, input.color,
-                    view.globals.wind_motion.z, draw.custom, direct_diffuse, direct_specular,
+                    view.globals.wind_motion.z, input.instance_custom, input.instance_color, direct_diffuse, direct_specular,
                 ));
                 outgoing += direct.diffuse + direct.specular;
             }

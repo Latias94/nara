@@ -1,5 +1,5 @@
 import package::core::math::{unit};
-import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SPOT, SurfaceData, UvRows, USE_VERTEX_COLORS, base_image, base_sampler, draws, view};
+import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SPOT, SurfaceData, UvRows, USE_VERTEX_COLORS, base_image, base_sampler, view};
 @if(PBR_LIT) import package::pbr::area_light::{AREA, area_light_center};
 @if(PBR_LIT) import package::pbr::bindings::{
     emissive_image, emissive_sampler, metal_rough_image, metal_rough_sampler,
@@ -26,7 +26,7 @@ fn base_color(input: Varyings, surface: SurfaceData, g: MaterialGradients) -> ve
         sampled = vec4f(straight, sampled.a);
     }
     let vertex_color = select(vec4f(1.0), input.color, (surface.flags.w & USE_VERTEX_COLORS) != 0u);
-    return sampled * surface.base_color * draws[input.draw_index].instance_color * vertex_color;
+    return sampled * surface.base_color * input.instance_color * vertex_color;
 }
 
 struct MaterialGradients {
@@ -188,7 +188,7 @@ fn material_surface(input: Varyings, raw_uv: vec4f, stock: SurfaceData, g: Mater
 
     @if(MATERIAL_HOOKS) var surface = surface_override(SurfaceOverrideInput(
         input.world, normal, geometric, raw_uv.xy, raw_uv.zw, input.color, base, metal, rough, ao, emissive, cutoff, front,
-        view.globals.wind_motion.z, draws[input.draw_index].custom,
+        view.globals.wind_motion.z, input.instance_custom, input.instance_color,
     ));
     @if(!MATERIAL_HOOKS) var surface = SurfaceOverrideOutput(base, normal, metal, rough, ao, emissive, cutoff);
     surface.base_color.a = coverage_value(surface.base_color.a, 0.0);

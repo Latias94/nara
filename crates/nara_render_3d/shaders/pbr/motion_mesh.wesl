@@ -18,6 +18,8 @@ struct nara_motion_varyings {
     @location(4) color: vec4f,
     @location(5) @interpolate(flat) draw_index: u32,
     @location(6) relative: vec3f,
+    @location(9) @interpolate(flat) instance_custom: vec4f,
+    @location(10) @interpolate(flat) instance_color: vec4f,
     @if(MOTION_SAMPLE) @location(7) @interpolate(perspective, sample) current_clip: vec4f,
     @else @location(7) current_clip: vec4f,
     @if(MOTION_SAMPLE) @location(8) @interpolate(perspective, sample) previous_clip: vec4f,
@@ -75,13 +77,24 @@ fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw
     let local_tangent = (pose * vec4f(vertex.tangent.xyz, 0.0)).xyz;
     let wind_motion = nara_motion_view.previous_globals.wind_motion;
     let local_normal = unit(normal, vec3f(0.0));
+    // History follows the submitted palette in binding 20. morph.w holds the submitted slot.
+    var custom = vec4f(0.0);
+    var tint = vec4f(1.0);
+    let history = nara_motion_view.first_instance_and_reset.w;
+    // Ordinary draws can follow the last displaced slot in this view.
+    if history != 0u && history - 1u + draw.morph.w / 2u < arrayLength(&nara_motion_joints) {
+        let pair = nara_motion_joints[history - 1u + draw.morph.w / 2u];
+        let column = (draw.morph.w % 2u) * 2u;
+        custom = pair[column];
+        tint = pair[column + 1u];
+    }
     let displaced = vertex_displace(VertexDisplaceInput(
         local.xyz, local_normal, vec4f(unit(local_tangent, vec3f(0.0)), vertex.tangent.w * skin_sign),
         relative + material_origin,
         unit((draw.local_from_world_rows * normal).xyz, vec3f(0.0)),
         vec4f(unit(tangent, vec3f(0.0)), vertex.tangent.w * model_sign * skin_sign),
         vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw.morph.w,
-        draw.custom, wind_motion.z, nara_motion_view.previous_globals.wind, wind_motion,
+        custom, tint, wind_motion.z, nara_motion_view.previous_globals.wind, wind_motion,
         nara_motion_view.previous_globals.wind_tile.xy + relative.xz / max(wind_motion.y, 0.001),
         select(vec4f(local_normal, 1.0), aux.normal_thickness, has_aux),
         aux.motion_accumulation, aux.cluster_flags,
@@ -118,7 +131,7 @@ fn nara_motion_vertex(base: Vertex, vertex_index: u32, draw_slot: u32, instance:
     }
     return nara_motion_varyings(
         current.position, current.world, current.normal, current.tangent, current.uv,
-        current.color, current.draw_index, current.relative,
+        current.color, current.draw_index, current.relative, current.instance_custom, current.instance_color,
         nara_motion_view.current_clip * vec4f(current.relative, 1.0),
         previous_clip,
     );
@@ -126,7 +139,7 @@ fn nara_motion_vertex(base: Vertex, vertex_index: u32, draw_slot: u32, instance:
 
 fn nara_motion_coverage(input: nara_motion_varyings) -> Varyings {
     return Varyings(input.position, input.world, input.normal, input.tangent, input.uv,
-        input.color, input.draw_index, input.relative);
+        input.color, input.draw_index, input.relative, input.instance_custom, input.instance_color);
 }
 
 fn nara_motion_velocity(input: nara_motion_varyings) -> vec2f {

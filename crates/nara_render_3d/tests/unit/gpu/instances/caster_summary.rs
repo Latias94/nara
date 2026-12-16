@@ -36,7 +36,7 @@ fn edit(world: &mut World, owner: Entity, ordinal: usize, record: MultiMesh3dIns
 
 #[track_caller]
 fn work(table: &InstanceTable, visits: usize, chunks: usize) {
-    assert_eq!(table.multi.work.visited_bounds_count, visits);
+    assert_eq!(table.multi.work.visited_bounds, visits);
     assert_eq!(table.multi.work.rebuilt_chunks, chunks);
 }
 
@@ -121,7 +121,7 @@ fn fifty_thousand_appearance_movement_and_maximum_shrink() {
     record.color = Vec4::splat(0.5);
     record.custom = Vec4::X;
     edit(&mut world, owner, 251, record);
-    assert_eq!(refresh(&mut table, &world), [251]);
+    refresh(&mut table, &world).assert_slots(&[], &[251]);
     work(&table, 0, 0);
     assert_eq!(table.caster_revision, revision);
     assert_eq!(bits(buckets(&table, owner)), initial);
@@ -158,6 +158,106 @@ fn fifty_thousand_appearance_movement_and_maximum_shrink() {
     refresh(&mut table, &world);
     work(&table, 256 + 80, 2);
     check_full(&table, owner, 0.0, None);
+}
+
+#[test]
+fn multi_mesh_appearance_tracks_scattered_dense_slots_and_pending_edits() {
+    let mut world = World::new();
+    let prefix = world
+        .spawn(Mesh3d::from_mesh(triangle(MeshAttributes::default())))
+        .id();
+    let owner = world.spawn(forest(600)).id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    world.despawn(prefix);
+    refresh(&mut table, &world);
+    // Swap removal placed the last ordinal at the beginning of the dense table.
+    assert_eq!(table.order[599], 0);
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .instances
+        .set_color_ranges(&[(599, &[Vec4::X]), (0, &[Vec4::Y])])
+        .unwrap();
+    table.begin_extraction();
+    assert!(table.sync(&world, &LodViews::default()));
+    assert_eq!(table.dirty_appearances, [0, 1]);
+    assert!(table.dirty.is_empty());
+    assert_eq!(table.multi.work.appearance_only_slots, 2);
+    work(&table, 0, 0);
+
+    // Re-extract before upload. A mixed edit must preserve pending writes exactly once.
+    edit(
+        &mut world,
+        owner,
+        0,
+        MultiMesh3dInstance {
+            color: Vec4::Z,
+            ..at(1.0, 0.0)
+        },
+    );
+    table.begin_extraction();
+    assert!(table.sync(&world, &LodViews::default()));
+    assert_eq!(table.multi.work.geometry_slots, 1);
+    assert_eq!(table.multi.work.appearance_only_slots, 0);
+    assert_eq!(table.dirty_appearances, [0, 1]);
+    assert_eq!(table.dirty, BTreeSet::from([1]));
+    assert_eq!(table.appearances[0].instance_color, Vec4::X.to_array());
+    assert_eq!(table.appearances[1].instance_color, Vec4::Z.to_array());
+    work(&table, 256, 1);
+}
+
+#[test]
+fn appearance_signed_zero_invalidates_custom_coverage_and_survives_swap_remove() {
+    let mut world = World::new();
+    let material = Material3d::from_wgsl(
+        "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            return VertexDisplacement(input.instance_color.xyz, input.world_normal, input.world_tangent);
+        }",
+    ).unwrap();
+    let positive = Vec4::W;
+    let negative = positive.with_x(-0.0);
+    let mut multi = forest(1);
+    multi.instances.set_colors(0, &[positive]).unwrap();
+    let first = world.spawn((multi.clone(), material.clone())).id();
+    let last = world.spawn((multi, material)).id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world).assert_slots(&[0, 1], &[0, 1]);
+    for color in [negative, positive, negative] {
+        let before = table.caster_revision;
+        if color.x.is_sign_negative() {
+            world
+                .get_mut::<MultiMesh3d>(last)
+                .unwrap()
+                .instances
+                .set_colors(0, &[color])
+                .unwrap();
+        } else {
+            edit(
+                &mut world,
+                last,
+                0,
+                MultiMesh3dInstance {
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        refresh(&mut table, &world).assert_slots(&[], &[1]);
+        work(&table, 0, 0);
+        assert_ne!(table.caster_revision, before);
+        assert_eq!(
+            table.appearances[1].instance_color[0].to_bits(),
+            color.x.to_bits()
+        );
+    }
+    world.despawn(first);
+    refresh(&mut table, &world).assert_slots(&[], &[0]);
+    assert_eq!(table.draws[0].entity, last);
+    assert_eq!(
+        table.appearances[0].instance_color[0].to_bits(),
+        (-0.0_f32).to_bits()
+    );
 }
 
 #[test]
@@ -266,13 +366,18 @@ fn coverage_texture_refresh_invalidates_shadows_with_or_without_rgb_edits() {
                     },
                 );
             }
-            refresh(&mut table, &world);
+            refresh(&mut table, &world).assert_slots(&[], if rgb { &[0] } else { &[] });
+            assert_eq!(table.multi.work.appearance_only_slots, usize::from(rgb));
+            assert_eq!(
+                table.appearances[table.order[0]].instance_color,
+                if rgb { [0.5, 0.5, 0.5, 1.0] } else { [1.0; 4] }
+            );
             assert_eq!(
                 table.caster_revision != before,
                 expected,
                 "height={height}, transmission={transmission}, rgb={rgb}"
             );
-            assert_eq!(table.extracted, usize::from(rgb));
+            assert_eq!(table.extracted, 0);
             work(&table, 0, 0);
         }
     }

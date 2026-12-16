@@ -339,7 +339,8 @@ pub enum ShaderCompileError {
 /// Compiles an authored WGSL material against hook ABI v1 and the stock mesh and coverage passes.
 ///
 /// `vertex_displace` runs on morphed, skinned, world-transformed vertices in the camera and
-/// shadow passes. Its `instance_index` identifies the same draw across those passes.
+/// shadow passes. All hooks receive the unmodified per-instance tint and custom values
+/// as instance_color and instance_custom. Its `instance_index` identifies the same draw across those passes.
 /// It returns `VertexDisplacement(world_offset, world_normal, world_tangent)`. The offset uses
 /// world axes in meters and is applied before the camera-relative projection. It can read shared
 /// vertex geometry, `world_wind_noise` with `world_wind_sampler` at `input.wind_uv`, and custom

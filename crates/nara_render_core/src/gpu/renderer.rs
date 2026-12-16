@@ -409,6 +409,15 @@ impl Renderer {
         &self.context
     }
 
+    /// Returns None when the backend does not report suballocations.
+    pub fn residency_snapshot(&self) -> Option<super::GpuResidencySnapshot> {
+        let report = self.context.device().generate_allocator_report()?;
+        Some(super::GpuResidencySnapshot {
+            active_bytes: report.total_allocated_bytes,
+            reserved_bytes: report.total_reserved_bytes,
+        })
+    }
+
     pub fn texture_cache_stats(&self) -> TextureCacheStats {
         self.resources.textures.stats()
     }

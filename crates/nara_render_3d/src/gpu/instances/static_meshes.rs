@@ -201,7 +201,7 @@ impl StaticMeshes {
                 && self.origin == origin
                 && collect_changes(&mut self.material, world, since, now, cache)
                 && Self::collect_values(&mut self.instance, cache, world, |_, value, order| {
-                    value.0.to_array().map(f32::to_bits) != table.data[table.order[order]].custom
+                    value.0.to_array().map(f32::to_bits) != table.appearances[table.order[order]].custom
                 }, since, now)
                 // Resolve live slots and last-good routing before any table edits.
                 && Self::collect_values(shader, cache, world, |entity, authored, order| {

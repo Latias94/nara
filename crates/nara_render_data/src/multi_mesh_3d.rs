@@ -39,7 +39,7 @@ pub struct MultiMesh3dInstance {
 impl PartialEq for MultiMesh3dInstance {
     fn eq(&self, other: &Self) -> bool {
         self.transform == other.transform
-            && self.color == other.color
+            && self.color.to_array().map(f32::to_bits) == other.color.to_array().map(f32::to_bits)
             && self.bounds == other.bounds
             && self.custom.to_array().map(f32::to_bits) == other.custom.to_array().map(f32::to_bits)
     }
@@ -73,6 +73,8 @@ pub struct MultiMesh3dInstances {
     records: Arc<[MultiMesh3dInstance]>,
     revision: u64,
     history: DirtyRevisionHistory,
+    geometry_revision: u64,
+    geometry_history: DirtyRevisionHistory,
 }
 
 impl PartialEq for MultiMesh3dInstances {
@@ -89,10 +91,12 @@ impl MultiMesh3dInstances {
         for (index, record) in records.iter().enumerate() {
             validate(index, None, record)?;
         }
+        let revision = next_revision()?;
         Ok(Self {
             records,
-            revision: next_revision()?,
-            history: DirtyRevisionHistory::default(),
+            revision,
+            geometry_revision: revision,
+            ..Self::default()
         })
     }
 
@@ -121,18 +125,128 @@ impl MultiMesh3dInstances {
         &mut self,
         edits: &[(usize, &[MultiMesh3dInstance])],
     ) -> Result<(), MultiMesh3dInstancesError> {
+        let mut geometry = Vec::new();
         let spans = plan_edits(
             &self.records,
             edits,
             MultiMesh3dInstancesError::OutOfRange,
             |index, old, record| validate(index, Some(old), record),
-            |_, _, _| {},
+            |index, old, new| {
+                if old.transform != new.transform || old.bounds != new.bounds {
+                    extend_span(&mut geometry, index);
+                }
+            },
         )?;
         if spans.is_empty() {
             return Ok(());
         }
         let revision = next_revision()?;
         apply_edits(&mut self.records, edits, &spans);
+        if !geometry.is_empty() {
+            self.geometry_history
+                .record(self.geometry_revision, geometry);
+            self.geometry_revision = revision;
+        }
+        self.history.record(self.revision, spans);
+        self.revision = revision;
+        Ok(())
+    }
+
+    /// Tracks transforms and local bounds independently of appearance changes.
+    #[must_use]
+    pub const fn geometry_revision(&self) -> u64 {
+        self.geometry_revision
+    }
+
+    /// Uses a previous geometry revision. Unrelated or expired histories require a full refresh.
+    #[must_use]
+    pub fn geometry_spans_since(&self, revision: u64) -> Vec<Range<usize>> {
+        self.geometry_history
+            .spans(revision, self.geometry_revision, self.records.len())
+    }
+
+    pub fn set_colors(
+        &mut self,
+        first: usize,
+        colors: &[Vec4],
+    ) -> Result<(), MultiMesh3dInstancesError> {
+        self.set_color_ranges(&[(first, colors)])
+    }
+
+    /// Atomically updates finite tints. Later entries win overlaps.
+    pub fn set_color_ranges(
+        &mut self,
+        edits: &[(usize, &[Vec4])],
+    ) -> Result<(), MultiMesh3dInstancesError> {
+        self.edit_field(edits, |v| v, |r| r.color, |r, v| r.color = v)
+    }
+
+    /// Updates custom float bit patterns atomically. All lanes must decode to finite floats.
+    pub fn set_custom_ranges(
+        &mut self,
+        edits: &[(usize, &[[u32; 4]])],
+    ) -> Result<(), MultiMesh3dInstancesError> {
+        self.edit_field(
+            edits,
+            |bits| Vec4::from_array(bits.map(f32::from_bits)),
+            |r| r.custom,
+            |r, v| r.custom = v,
+        )
+    }
+
+    fn edit_field<T: Copy>(
+        &mut self,
+        edits: &[(usize, &[T])],
+        decode: impl Fn(T) -> Vec4,
+        read: impl Fn(&MultiMesh3dInstance) -> Vec4,
+        write: impl Fn(&mut MultiMesh3dInstance, Vec4),
+    ) -> Result<(), MultiMesh3dInstancesError> {
+        use MultiMesh3dInstancesError::{InvalidInstance, OutOfRange};
+        let mut end = 0;
+        let mut ordered = true;
+        for &(first, values) in edits {
+            ordered &= first >= end;
+            end = first
+                .checked_add(values.len())
+                .filter(|&i| i <= self.records.len())
+                .ok_or(OutOfRange)?;
+            if let Some(i) = values.iter().position(|&v| !decode(v).is_finite()) {
+                return Err(InvalidInstance(first + i));
+            }
+        }
+        // Stream ordered edits directly. Resolve overlaps before comparing or taking a COW copy.
+        let values = edits
+            .iter()
+            .flat_map(|&(first, values)| (first..).zip(values.iter().copied().map(&decode)));
+        if ordered {
+            return self.apply_field(values, read, write);
+        }
+        let final_values: std::collections::BTreeMap<_, _> = values.collect();
+        self.apply_field(final_values.iter().map(|(&i, &v)| (i, v)), read, write)
+    }
+
+    fn apply_field(
+        &mut self,
+        changes: impl Iterator<Item = (usize, Vec4)> + Clone,
+        read: impl Fn(&MultiMesh3dInstance) -> Vec4,
+        write: impl Fn(&mut MultiMesh3dInstance, Vec4),
+    ) -> Result<(), MultiMesh3dInstancesError> {
+        let mut spans = Vec::new();
+        for (index, value) in changes.clone() {
+            if read(&self.records[index]).to_array().map(f32::to_bits)
+                != value.to_array().map(f32::to_bits)
+            {
+                extend_span(&mut spans, index);
+            }
+        }
+        if spans.is_empty() {
+            return Ok(());
+        }
+        let revision = next_revision()?;
+        let records = Arc::make_mut(&mut self.records);
+        for (index, value) in changes {
+            write(&mut records[index], value);
+        }
         self.history.record(self.revision, spans);
         self.revision = revision;
         Ok(())
@@ -152,6 +266,16 @@ impl MultiMesh3dInstances {
     pub fn dirty_spans_since(&self, revision: u64) -> Vec<Range<usize>> {
         self.history
             .spans(revision, self.revision, self.records.len())
+    }
+}
+
+fn extend_span(spans: &mut Vec<Range<usize>>, index: usize) {
+    if let Some(last) = spans.last_mut()
+        && last.end == index
+    {
+        last.end += 1;
+    } else {
+        spans.push(index..index + 1);
     }
 }
 
@@ -411,6 +535,61 @@ mod tests {
 
     thread_local! {
         pub(super) static TRANSFORM_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn appearance_ranges_are_atomic_bit_exact_and_independent_of_geometry() {
+        let base = MultiMesh3dInstance::default();
+        let mut data = MultiMesh3dInstances::new(vec![base; 5]).unwrap();
+        let original = data.clone();
+        let geometry = data.geometry_revision();
+        let negative_zero = [0x8000_0000, 0, 0, 0];
+        assert_eq!(
+            data.set_colors(usize::MAX, &[Vec4::X]),
+            Err(MultiMesh3dInstancesError::OutOfRange)
+        );
+        assert_eq!(
+            data.set_color_ranges(&[(0, &[Vec4::X, Vec4::NAN]), (1, &[Vec4::Y])]),
+            Err(MultiMesh3dInstancesError::InvalidInstance(1))
+        );
+        assert_eq!(
+            data.set_custom_ranges(&[(3, &[[f32::INFINITY.to_bits(); 4]])]),
+            Err(MultiMesh3dInstancesError::InvalidInstance(3))
+        );
+        data.set_color_ranges(&[(1, &[Vec4::X]), (1, &[Vec4::ONE])])
+            .unwrap();
+        assert_eq!(data.revision(), original.revision());
+        assert!(std::ptr::eq(data.as_slice(), original.as_slice()));
+        data.set_color_ranges(&[(4, &[Vec4::X]), (0, &[Vec4::Y, Vec4::Y]), (1, &[Vec4::ONE])])
+            .unwrap();
+        data.set_custom_ranges(&[(1, &[negative_zero])]).unwrap();
+        assert_eq!(data.as_slice()[1].custom.x.to_bits(), negative_zero[0]);
+        assert_eq!(data.dirty_spans_since(original.revision()), [0..2, 4..5]);
+        assert_eq!(data.geometry_revision(), geometry);
+        assert_eq!(original.as_slice(), &[base; 5]);
+        let moved = MultiMesh3dInstance {
+            transform: Affine3A::from_translation(nara_core::Vec3::X),
+            ..base
+        };
+        let bounded = MultiMesh3dInstance {
+            bounds: Aabb3d::new(nara_core::Vec3::ZERO, nara_core::Vec3::ONE),
+            ..base
+        };
+        data.set_ranges(&[(0, &[moved, moved, bounded]), (0, &[base])])
+            .unwrap();
+        assert_eq!(
+            data.geometry_spans_since(geometry).as_slice(),
+            std::slice::from_ref(&(1..3))
+        );
+        let next = data.geometry_revision();
+        for i in 0..40 {
+            data.set_colors(2, &[Vec4::splat(i as f32)]).unwrap();
+        }
+        assert!(data.geometry_spans_since(next).is_empty());
+        assert_eq!(
+            data.geometry_spans_since(geometry).as_slice(),
+            std::slice::from_ref(&(1..3))
+        );
     }
 
     #[test]

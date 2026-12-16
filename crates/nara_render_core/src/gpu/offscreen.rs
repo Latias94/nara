@@ -404,6 +404,10 @@ impl OffscreenRunner {
         &self.renderer
     }
 
+    pub fn residency_snapshot(&self) -> Option<super::GpuResidencySnapshot> {
+        self.renderer.residency_snapshot()
+    }
+
     pub fn renderer_mut(&mut self) -> &mut Renderer {
         &mut self.renderer
     }

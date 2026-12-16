@@ -44,6 +44,7 @@ pub(super) struct MultiExtractor {
 struct CachedHost {
     fingerprint: Fingerprint,
     revision: u64,
+    geometry_revision: u64,
     // The order slice is the stable ordinal -> dense slot mapping. Compaction repairs
     // it in place. A shifted prefix or a rejected transform forces a full rebuild.
     start: Option<usize>,
@@ -60,6 +61,7 @@ struct Fingerprint {
     levels: [Option<ResolvedLod>; 2],
     proxy: Option<MeshKey>,
     transform: Affine3A,
+    deformation: Option<Deformation>,
     layers: RenderLayers,
     padding: f32,
     history: (usize, usize, u64),
@@ -241,6 +243,15 @@ impl MultiExtractor {
                 levels,
                 proxy,
                 transform: world_from_host,
+                // Palettes and weights are streamed per host. Only their draw offsets,
+                // winding and conservative bounds affect the per-instance records.
+                deformation: deformation.map(|mut pose| {
+                    // MorphFrame::finish relocates the weight region when mesh membership changes.
+                    if pose.morph[2] != 0 {
+                        pose.morph[1] = table.morph.weight_index(pose.morph[1]) as u32;
+                    }
+                    pose
+                }),
                 layers,
                 padding,
                 history,
@@ -248,8 +259,7 @@ impl MultiExtractor {
             };
             let start = table.live;
             let mut compatible = self.hosts.remove(&entity.id()).filter(|cached| {
-                deformation.is_none()
-                    && cached.start == Some(start)
+                cached.start == Some(start)
                     && cached.count == records.len()
                     && cached.fingerprint == fingerprint
             });
@@ -257,6 +267,20 @@ impl MultiExtractor {
                 || std::iter::once(0..records.len()).collect(),
                 |cached| multi.instances.dirty_spans_since(cached.revision),
             );
+            let geometry = compatible
+                .as_ref()
+                .map(|cached| {
+                    multi
+                        .instances
+                        .geometry_spans_since(cached.geometry_revision)
+                })
+                .unwrap_or_default();
+            let mut geometry = geometry.as_slice();
+            let coverage = compatible
+                .as_ref()
+                .filter(|_| !dirty_spans.is_empty())
+                .map(|_| Coverage::for_host(table, start))
+                .unwrap_or(Coverage::None);
             let mut dirty_chunks = Vec::new();
             let host = Mat4::from(world_from_host).as_dmat4();
             let host_origin = host.w_axis.truncate();
@@ -274,6 +298,27 @@ impl MultiExtractor {
                         break;
                     }
                     let record = &records[ordinal];
+                    if compatible.is_some() {
+                        while geometry.first().is_some_and(|span| span.end <= ordinal) {
+                            geometry = &geometry[1..];
+                        }
+                        let slot = table.order[table.live];
+                        let appearance = super::DrawAppearance::new(record.custom, record.color);
+                        let old = table.appearances[slot];
+                        table.caster_changed |= match coverage {
+                            Coverage::None => false,
+                            Coverage::Mask => old.instance_color[3] != record.color.w,
+                            Coverage::Custom => old != appearance,
+                        };
+                        if geometry.first().is_none_or(|span| ordinal < span.start) {
+                            self.work.appearance_only_slots +=
+                                usize::from(table.update_appearance(slot, appearance));
+                            table.live += 1;
+                            ordinal += 1;
+                            continue;
+                        }
+                    }
+                    self.work.geometry_slots += 1;
                     let offset = host.transform_vector3(record.transform.translation.as_dvec3());
                     // Keep the rounding residual until projection subtracts its origin.
                     let high = (host_origin + offset).as_vec3();
@@ -283,10 +328,7 @@ impl MultiExtractor {
                         translation: high.into(),
                     };
                     let order = table.live;
-                    let prior = compatible.as_ref().map(|_| {
-                        table.caster_changed |= coverage_changed(table, order, record);
-                        caster_geometry(table, order)
-                    });
+                    let prior = compatible.as_ref().map(|_| caster_geometry(table, order));
                     table.extract_draw(
                         world,
                         DrawSource {
@@ -372,6 +414,7 @@ impl MultiExtractor {
                 CachedHost {
                     fingerprint,
                     revision: multi.instances.revision(),
+                    geometry_revision: multi.instances.geometry_revision(),
                     start: stable.then_some(start),
                     count: table.live - start,
                     proxy_arguments,
@@ -387,22 +430,29 @@ impl MultiExtractor {
 
 // A compatible host retains its material. Stock masks (including transmission)
 // read alpha, while custom hooks can also displace vertices or override coverage.
-fn coverage_changed(table: &InstanceTable, order: usize, record: &MultiMesh3dInstance) -> bool {
-    use crate::gpu::shadows;
-    let slot = table.order[order];
-    let draw = &table.draws[slot];
-    let material = table.materials.get(draw.material);
-    if !shadows::caster_geometry(draw) || material.alpha.blend().is_some() {
-        return false;
+enum Coverage {
+    None,
+    Mask,
+    Custom,
+}
+
+impl Coverage {
+    fn for_host(table: &InstanceTable, start: usize) -> Self {
+        use crate::gpu::shadows;
+        let draw = &table.draws[table.order[start]];
+        let material = table.materials.get(draw.material);
+        if !shadows::caster_geometry(draw) || material.alpha.blend().is_some() {
+            Self::None
+        } else if material.custom.is_some() {
+            Self::Custom
+        } else if shadows::coverage_alpha(material.alpha, draw.route.stock_transmission)
+            == nara_pbr_shader::PsoAlphaMode::Mask
+        {
+            Self::Mask
+        } else {
+            Self::None
+        }
     }
-    let data = &table.data[slot];
-    if material.custom.is_some() {
-        return data.custom != record.custom.to_array().map(f32::to_bits)
-            || data.instance_color != record.color.to_array();
-    }
-    shadows::coverage_alpha(material.alpha, draw.route.stock_transmission)
-        == nara_pbr_shader::PsoAlphaMode::Mask
-        && data.instance_color[3] != record.color.w
 }
 
 // All per-slot inputs to the spatial summary. Mesh, proxy and margin are in the fingerprint.
@@ -425,13 +475,7 @@ const CASTER_CHUNK_SIZE: usize = 256;
 const GRID: usize = 8;
 type Cells = [Option<Aabb3d>; GRID * GRID];
 
-#[derive(Default)]
-pub(super) struct SpatialWork {
-    #[cfg(test)]
-    pub(super) visited_bounds_count: usize,
-    #[cfg(test)]
-    pub(super) rebuilt_chunks: usize,
-}
+type SpatialWork = super::MultiMesh3dUpdateMetrics;
 
 impl SpatialWork {
     fn bounds<'a>(
@@ -439,10 +483,7 @@ impl SpatialWork {
         table: &'a InstanceTable,
         slots: &'a [usize],
     ) -> impl Iterator<Item = (usize, Aabb3d)> + 'a {
-        #[cfg(test)]
-        {
-            self.visited_bounds_count += slots.len();
-        }
+        self.visited_bounds += slots.len();
         slots
             .iter()
             .filter_map(|&slot| Some((slot, table.draws[slot].bounds?)))
@@ -519,10 +560,7 @@ impl CasterChunk {
         domain: Option<GridDomain>,
         work: &mut SpatialWork,
     ) {
-        #[cfg(test)]
-        {
-            work.rebuilt_chunks += 1;
-        }
+        work.rebuilt_chunks += 1;
         self.overall = None;
         self.proxy_expansion = 0.0;
         let mut cells = [None; GRID * GRID];

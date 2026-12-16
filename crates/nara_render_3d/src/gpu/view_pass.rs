@@ -99,6 +99,11 @@ impl TargetCaptures {
 }
 
 impl Gpu3dPass {
+    fn reset_update_metrics(&mut self) {
+        *self.scene.instances.metrics() = Default::default();
+        self.motion.pose_upload_bytes = 0;
+    }
+
     fn retire_target(
         &mut self,
         world: &World,
@@ -197,6 +202,8 @@ impl Gpu3dPass {
                 && gpu.instances.release_resident()
             {
                 gpu.clear_instance_bindings();
+                // The old instance table still held mesh keys during the initial prune.
+                self.driven.pool.prune(self.frame);
                 self.draws = ViewDraws::default();
                 self.upload_bytes = Vec::new();
             }
@@ -318,6 +325,7 @@ impl RenderViewPass for Gpu3dPass {
         complete: bool,
     ) {
         self.gi.pending.clear();
+        self.reset_update_metrics();
         self.gi.prune_dead(world);
         for feature in self.submission_features_mut() {
             feature.begin_frame_extraction(world, frames, complete);
@@ -404,6 +412,7 @@ impl RenderViewPass for Gpu3dPass {
         self.frame = self.frame.saturating_add(1);
         let inspected = std::mem::take(&mut self.extraction_started);
         if !inspected {
+            self.reset_update_metrics();
             self.target_captures.clear();
             self.lod_views.capture(world, frames, false);
             self.scene.instances.begin_extraction();
@@ -463,6 +472,10 @@ impl RenderViewPass for Gpu3dPass {
         // Successful targets publish their observations after frame extraction finishes.
         if !submitted {
             self.gi.pending.clear();
+            // Target validation can reject a plan after inspecting its draws, before begin_frame.
+            if self.extraction_started {
+                self.reset_update_metrics();
+            }
         }
         self.extraction_started = false;
         self.view_jitters.lock().finish_retirements(submitted);

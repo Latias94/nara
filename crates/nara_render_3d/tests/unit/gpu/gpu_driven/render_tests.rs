@@ -49,6 +49,9 @@ impl GpuDriven {
     }
 }
 
+#[path = "appearance.rs"]
+mod appearance;
+
 const PROJECTION: Projection3d = Projection3d::Orthographic {
     viewport_height: 6.0,
     near: 0.1,
@@ -150,7 +153,7 @@ fn multi_mesh_compacts_frustum_and_hiz_per_instance_and_uploads_only_dirty_recor
     assert_eq!(output.report.work.dirty_draw_slots, 1);
     assert_eq!(
         output.report.work.draw_data_uploaded_bytes as usize,
-        size_of::<crate::gpu::instances::DrawData>()
+        size_of::<crate::gpu::instances::DrawAppearance>()
     );
     let pixels = probe.pixels(&readback, &output, image);
     assert_pixel(&pixels, turned, cyan, [255, 0, 255]);

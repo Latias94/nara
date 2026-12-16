@@ -34,7 +34,7 @@ use super::{
 mod geometry;
 mod instance_buffer;
 pub(super) use geometry::GeometryBindings;
-pub(super) use instance_buffer::InstanceBuffer;
+pub(super) use instance_buffer::{InstanceBuffer, InstanceStreams};
 
 #[path = "probe_capture.rs"]
 pub(super) mod probe_capture;
@@ -221,7 +221,7 @@ impl FrameData {
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
         (draws, geometry, wind, extensions): (
-            &wgpu::Buffer,
+            &InstanceStreams,
             &mut GeometryBindings,
             crate::WindField3d,
             impl Fn(&nara_render_core::ExtractedView) -> Option<&'a crate::ViewMetadata>,
