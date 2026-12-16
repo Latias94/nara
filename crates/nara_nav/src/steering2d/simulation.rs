@@ -8,11 +8,10 @@ use nara_ecs::{
     bevy_ecs::{entity_disabling::Disabled, query::Allow},
 };
 use nara_scene::{EntityIdentity, EntityOrderKey, spatial::Transform2d};
-use rstar::RTree;
 
 use crate::{
     MotionMode, NavAreaMask, NavMesh2dQuery, RepathBudget, nonnegative,
-    orca::{Body, Intent, OrcaScratch},
+    orca::{Body, Crowd, Intent, OrcaScratch},
 };
 
 use super::{NavAgent2d, NavObstacle2d, Travel};
@@ -107,9 +106,12 @@ struct Motion {
 
 struct MovingAgent {
     entity: Entity,
-    pose: Pose,
+    from: DVec2,
+    depth: usize,
+    speed: f64,
+    velocity: DVec2,
     travel: Travel,
-    body: Option<Body>,
+    body: Option<usize>,
 }
 
 /// Position history and remaining replans for a fixed-step XY navigation snapshot.
@@ -123,7 +125,11 @@ pub struct NavSteeringState2d {
 pub(crate) struct Scratch {
     current: HashMap<Entity, Vec2>,
     poses: PoseCache,
-    entities: Vec<Entity>,
+    entities: Vec<(crate::repath::Priority, (EntityOrderKey, Entity))>,
+    crowd: Crowd,
+    moving: Vec<MovingAgent>,
+    motions: Vec<Motion>,
+    staged: Vec<(Entity, Transform2d)>,
     orca: OrcaScratch,
 }
 
@@ -134,8 +140,14 @@ pub(crate) fn update(
     mut agents: Query<(Entity, &mut NavAgent2d), With<Transform2d>>,
     obstacles: Query<(Entity, &NavObstacle2d), With<Transform2d>>,
     mut state: ResMut<NavSteeringState2d>,
-    (mut scratch, identities): (Local<Scratch>, Query<&EntityIdentity>),
+    (mut scratch, identities, mut metrics): (
+        Local<Scratch>,
+        Query<&EntityIdentity>,
+        ResMut<crate::NavStepMetrics2d>,
+    ),
 ) {
+    *metrics = Default::default();
+    let mut clock = crate::metrics::PhaseClock::start();
     let dt = time.delta().as_secs_f64();
     if dt == 0.0 {
         return;
@@ -145,9 +157,15 @@ pub(crate) fn update(
         current,
         poses: cache,
         entities,
+        crowd,
+        moving,
+        motions,
+        staged,
         orca,
     } = &mut *scratch;
     budget.begin_tick(time.tick(), latch.at(time.tick(), repath.as_deref()));
+    orca.tested = 0;
+    let initial = budget.attempts.min(budget.config.searches_per_tick);
     current.clear();
     cache.entries.clear();
     // Keep measuring idle poses for next tick's avoidance and rollback history.
@@ -156,8 +174,10 @@ pub(crate) fn update(
             && agent.motion_mode != MotionMode::Manual
             && (agent.target.is_some() || agent.has_path())
     });
-    let mut crowd = Vec::new();
-    let mut moving = Vec::new();
+    crowd.bodies.clear();
+    moving.clear();
+    motions.clear();
+    staged.clear();
     let mut filter = nav.filter().clone();
     let default_mask = filter.area_mask.0;
     let order = |entity| {
@@ -179,7 +199,7 @@ pub(crate) fn update(
                 if !active {
                     continue;
                 }
-                crowd.push(Body {
+                crowd.bodies.push(Body {
                     entity,
                     order: order(entity).0,
                     position: position.as_dvec2(),
@@ -202,10 +222,11 @@ pub(crate) fn update(
                 {
                     let position = pose.affine.translation;
                     current.insert(entity, position);
-                    if let Some((applied, _)) = agent.motion_remainder
+                    if agent.motion_mode != MotionMode::Manual
+                        && let Some((applied, _)) = agent.motion_remainder
                         && (agent.motion_mode != MotionMode::Transform
                             || applied != position
-                            || !previous.contains_key(&entity))
+                            || (!previous.contains_key(&entity) && agent.resumed.is_none()))
                     {
                         agent.motion_remainder = None;
                     }
@@ -216,12 +237,18 @@ pub(crate) fn update(
                 .history
                 .retain(|entity, _| current.contains_key(entity));
             std::mem::swap(previous, current);
+            metrics.repath_queue_us = clock.lap();
             return;
         }
         entities.clear();
-        entities.extend(agents.iter().map(|(entity, _)| entity));
-        entities.sort_unstable_by_key(|&entity| (budget.priority(entity), order(entity)));
-        let mut ordered = agents.iter_many_mut(entities.iter().copied());
+        entities.extend(
+            agents
+                .iter()
+                .map(|(entity, _)| (budget.priority(entity), order(entity))),
+        );
+        entities.sort_unstable();
+        metrics.repath_queue_us = clock.lap();
+        let mut ordered = agents.iter_many_mut(entities.iter().map(|&(_, (_, entity))| entity));
         while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {
             let Some(pose) = agent
                 .enabled
@@ -231,11 +258,14 @@ pub(crate) fn update(
                 stop_steering(&mut agent);
                 continue;
             };
-            let position = pose.affine.translation;
+            let position = agent.restored_position(pose.affine.translation, &nav);
             current.insert(entity, position);
             let move_transform = agent.motion_mode == MotionMode::Transform;
-            if let Some((applied, _)) = agent.motion_remainder
-                && (!move_transform || applied != position || !previous.contains_key(&entity))
+            if agent.motion_mode != MotionMode::Manual
+                && let Some((applied, _)) = agent.motion_remainder
+                && (!move_transform
+                    || applied != position
+                    || (!previous.contains_key(&entity) && agent.resumed.is_none()))
             {
                 agent.motion_remainder = None;
             }
@@ -273,11 +303,18 @@ pub(crate) fn update(
                         time_horizon: nonnegative(agent.time_horizon),
                     }),
             });
-            crowd.extend(body);
+            let body = body.map(|body| {
+                let index = crowd.bodies.len();
+                crowd.bodies.push(body);
+                index
+            });
             if let Some(travel) = travel {
                 moving.push(MovingAgent {
                     entity,
-                    pose,
+                    from: agent.precise_position(position),
+                    depth: pose.depth,
+                    speed: nonnegative(agent.speed),
+                    velocity: DVec2::ZERO,
                     travel,
                     body,
                 });
@@ -290,34 +327,43 @@ pub(crate) fn update(
         .history
         .retain(|entity, _| current.contains_key(entity));
     std::mem::swap(previous, current);
+    metrics.path_planning_us = clock.lap();
+    metrics.active_agents = moving.len();
+    metrics.searches_performed = budget.attempts.min(budget.config.searches_per_tick) - initial;
     if moving.is_empty() {
         return;
     }
-    let crowd = RTree::bulk_load(crowd);
-    let mut motions = Vec::new();
-    for MovingAgent {
-        entity,
-        pose,
-        travel,
-        body,
-    } in moving
-    {
-        let Ok((_, mut agent)) = agents.get_mut(entity) else {
-            continue;
-        };
-        let from = agent.precise_position(pose.affine.translation);
-        let speed = nonnegative(agent.speed);
-        let velocity = body.map_or(travel.preferred, |body| {
+    crowd.rebuild();
+    metrics.spatial_index_us = clock.lap();
+    for frame in moving.iter_mut() {
+        let travel = frame.travel;
+        frame.velocity = frame.body.map_or(travel.preferred, |body| {
             orca.solve(
-                body,
+                crowd.bodies[body],
                 travel.preferred,
-                (speed, travel.distance / dt),
+                (frame.speed, travel.distance / dt),
                 dt,
-                &crowd,
+                crowd,
                 #[cfg(feature = "3d")]
                 None,
             )
         });
+    }
+    metrics.avoidance_us = clock.lap();
+    metrics.avoidance_neighbors_tested = orca.tested;
+    for MovingAgent {
+        entity,
+        from,
+        depth,
+        travel,
+        velocity,
+        ..
+    } in moving.drain(..)
+    {
+        let Ok((_, mut agent)) = agents.get_mut(entity) else {
+            continue;
+        };
+
         let goal = from + velocity * dt;
         filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
         let (to, clamped) = if travel.approach || travel.crossing {
@@ -333,7 +379,7 @@ pub(crate) fn update(
                 entity,
                 to,
                 clamped,
-                depth: pose.depth,
+                depth,
             });
         } else {
             agent.velocity = measured_velocity(from, to.as_vec2().as_dvec2(), dt);
@@ -343,11 +389,11 @@ pub(crate) fn update(
     // Solve from one snapshot. Convert world-space destinations using final parent poses,
     // including ancestors separated by entities without local transforms.
     motions.sort_unstable_by_key(|motion| (motion.depth, order(motion.entity)));
-    let mut staged = Vec::new();
+
     {
         let poses = transforms.p0();
         cache.entries.clear();
-        for motion in motions {
+        for motion in motions.drain(..) {
             let result = cache.parent(motion.entity, &poses).and_then(|parent| {
                 let (local, _) = poses.get(motion.entity).ok()?;
                 let local = local?.with_translation(
@@ -366,6 +412,7 @@ pub(crate) fn update(
                 if let Some(retreat) = &mut agent.retreat {
                     retreat.last_position = applied;
                 }
+                agent.commit_link_motion(motion.to, false);
                 agent.consume_waypoints(motion.to);
                 agent.motion_remainder = (!motion.clamped && agent.has_path())
                     .then_some((applied, motion.to - applied.as_dvec2()));
@@ -376,11 +423,12 @@ pub(crate) fn update(
         }
     }
     let mut transforms = transforms.p1();
-    for (entity, pose) in staged {
+    for (entity, pose) in staged.drain(..) {
         if let Ok(mut transform) = transforms.get_mut(entity) {
             transform.set_if_neq(pose);
         }
     }
+    metrics.motion_commit_us = clock.lap();
 }
 
 fn observed_velocity(
@@ -404,7 +452,7 @@ fn measured_velocity(from: DVec2, to: DVec2, dt: f64) -> Vec2 {
 }
 
 fn stop_steering(agent: &mut Mut<'_, NavAgent2d>) {
-    if agent.motion_remainder.is_some() {
+    if agent.motion_mode != MotionMode::Manual && agent.motion_remainder.is_some() {
         agent.motion_remainder = None;
     }
     if agent.velocity != Vec2::ZERO || agent.desired_velocity != Vec2::ZERO {

@@ -104,6 +104,10 @@ pub struct NavAgent3d {
     /// Maximum 3D snap distance when binding a target or finding the current surface.
     pub max_snap_distance: f32,
     path: Option<NavPath3d>,
+    current_face: Option<u32>,
+    // Set only by a committed step, a confirmed external pose or a saved crossing.
+    committed_progress: Option<f32>,
+    resumed: Option<Box<crate::traversal::Resumed<Vec3, DVec3>>>,
     next: usize,
     target: Option<DVec3>,
     plan: Option<PlanStamp>,
@@ -149,6 +153,16 @@ struct TiledPlan {
     waiting_for_surface: bool,
 }
 
+crate::traversal::traversal!(
+    NavAgent3d,
+    Vec3,
+    DVec3,
+    as_dvec3,
+    as_vec3,
+    ActiveOffMeshLink3d,
+    NavMesh3dQuery
+);
+
 impl Default for NavAgent3d {
     fn default() -> Self {
         Self {
@@ -167,6 +181,9 @@ impl Default for NavAgent3d {
             time_horizon: 2.0,
             max_snap_distance: 0.5,
             path: None,
+            current_face: None,
+            committed_progress: None,
+            resumed: None,
             next: 0,
             target: None,
             plan: None,
@@ -189,6 +206,12 @@ impl NavAgent3d {
             let precise = applied.as_dvec3() + *remainder + delta.as_dvec3();
             *applied += delta;
             *remainder = precise - applied.as_dvec3();
+        }
+        if let Some(active) = &mut self.resumed {
+            active.start += delta.as_dvec3();
+            active.end += delta.as_dvec3();
+            active.link.start = active.start.as_vec3();
+            active.link.end = active.end.as_vec3();
         }
         if let Some(target) = &mut self.target {
             *target += delta.as_dvec3();
@@ -215,6 +238,7 @@ impl NavAgent3d {
     /// Installs a path and clears the destination. Fixed steering uses the active mesh.
     pub fn follow_path(&mut self, path: NavPath3d) {
         self.stop();
+        self.current_face = path.first_face();
         self.path = Some(path);
     }
 
@@ -279,7 +303,7 @@ impl NavAgent3d {
     #[must_use]
     pub fn path_status(&self) -> NavPathStatus {
         use NavPathStatus::*;
-        if self.target.is_some() && self.path.is_none() {
+        if self.target.is_some() && self.path.is_none() && self.resumed.is_none() {
             match &self.plan {
                 None => return Pending,
                 Some(PlanStamp::Standalone(plan)) if plan.waiting_for_surface => {
@@ -340,6 +364,9 @@ impl NavAgent3d {
         self.path = None;
         self.corridor = CorridorCursor::default();
         self.external_step = None;
+        self.current_face = None;
+        self.committed_progress = None;
+        self.resumed = None;
         self.next = 0;
         self.partial = false;
         self.unreachable = false;
@@ -354,11 +381,33 @@ impl NavAgent3d {
                 .map_or(DVec3::ZERO, |(_, remainder)| remainder)
     }
 
+    fn link_segment(&self) -> Option<(DVec3, DVec3)> {
+        Some((self.link_entry()?, self.next_waypoint()?))
+    }
+
+    fn entry_tolerance(&self, start: DVec3) -> f64 {
+        (start.abs().max_element() * f64::from(f32::EPSILON) * 2.).max(0.0001)
+    }
+
     fn next_waypoint(&self) -> Option<DVec3> {
+        if let Some(r) = &self.resumed {
+            return Some(r.end);
+        }
         self.path.as_ref()?.waypoint(self.next)
     }
 
+    fn distance_after_exit(&self, end: Vec3) -> f64 {
+        if let Some(active) = &self.resumed {
+            return active.after_exit;
+        }
+        self.route_distance(self.next_waypoint().unwrap_or(end.as_dvec3()))
+    }
+
     fn route_distance(&self, position: DVec3) -> f64 {
+        if let Some(r) = &self.resumed {
+            let end = r.end;
+            return position.distance(end) + r.after_exit;
+        }
         self.path
             .as_ref()
             .map_or(0.0, |path| path.route_distance(self.next, position))
@@ -367,18 +416,34 @@ impl NavAgent3d {
     /// Waypoints still to be reached, including the current target waypoint.
     #[must_use]
     pub fn remaining(&self) -> &[Vec3] {
+        if let Some(resumed) = &self.resumed {
+            return std::slice::from_ref(&resumed.link.end);
+        }
         self.path
             .as_ref()
             .map_or(&[], |path| &path.points()[self.next..])
     }
 
     /// Advances by at most `distance` scene units, following turns even when a step spans
-    /// several waypoints. The caller applies the result to its transform or motion controller.
+    /// several waypoints. This cursor-only variant ignores live link policy. Use
+    /// [Self::advance_with_query] for dynamic links. The caller applies the result.
     #[must_use]
     pub fn advance(&mut self, position: Vec3, distance: f32) -> Vec3 {
-        self.follow(position, distance, None)
+        self.follow(position, distance, None, None)
     }
 
+    /// Stop at the first unavailable link. Only committed crossings may drain.
+    #[must_use]
+    pub fn advance_with_query(
+        &mut self,
+        query: &crate::NavMesh3dQuery,
+        position: Vec3,
+        distance: f32,
+    ) -> Vec3 {
+        self.follow(position, distance, None, Some(query))
+    }
+
+    /// Ignores live policy. Use [Self::advance_xz_with_query] for dynamic links.
     /// Advances in XZ, leaving the caller's ground height to its physics controller. At a
     /// waypoint, waits for the ground to come within `vertical_tolerance` before moving on.
     #[must_use]
@@ -386,16 +451,43 @@ impl NavAgent3d {
         if !vertical_tolerance.is_finite() || vertical_tolerance < 0.0 {
             return position;
         }
-        self.follow(position, distance, Some(vertical_tolerance))
+        self.follow(position, distance, Some(vertical_tolerance), None)
     }
 
-    fn follow(&mut self, position: Vec3, distance: f32, vertical_tolerance: Option<f32>) -> Vec3 {
+    /// Ground-controlled advance with live admission checks at each crossing.
+    #[must_use]
+    pub fn advance_xz_with_query(
+        &mut self,
+        query: &crate::NavMesh3dQuery,
+        position: Vec3,
+        distance: f32,
+        vertical_tolerance: f32,
+    ) -> Vec3 {
+        if !vertical_tolerance.is_finite() || vertical_tolerance < 0. {
+            return position;
+        }
+        self.follow(position, distance, Some(vertical_tolerance), Some(query))
+    }
+
+    fn follow(
+        &mut self,
+        position: Vec3,
+        distance: f32,
+        vertical_tolerance: Option<f32>,
+        query: Option<&crate::NavMesh3dQuery>,
+    ) -> Vec3 {
         if !position.is_finite() || !distance.is_finite() || distance <= 0.0 {
             return position;
         }
         let mut distance = f64::from(distance);
+        let resumed = self.resumed.is_some();
         let mut position = self.precise_position(position);
         while let Some(target) = self.next_waypoint() {
+            if let Some(query) = query
+                && !self.permits_link_step(query)
+            {
+                break;
+            }
             let waypoint = if vertical_tolerance.is_some() {
                 target.with_y(position.y)
             } else {
@@ -404,7 +496,10 @@ impl NavAgent3d {
             let offset = waypoint - position;
             let remaining = offset.length();
             if distance < remaining {
-                position += offset * (distance / remaining);
+                if distance > 0. {
+                    position += offset * (distance / remaining);
+                    self.commit_link_motion(position, false);
+                }
                 break;
             }
             position = waypoint;
@@ -416,13 +511,18 @@ impl NavAgent3d {
             if self.next == 0 {
                 self.retreat = None;
             }
+            if self.resumed.is_some() {
+                self.reset_route();
+                break;
+            }
+            self.committed_progress = None;
             self.next += 1;
             distance -= remaining;
         }
+
         let applied = position.as_vec3();
-        self.motion_remainder = self
-            .has_path()
-            .then_some((applied, position - applied.as_dvec3()));
+        self.motion_remainder =
+            (resumed || self.has_path()).then_some((applied, position - applied.as_dvec3()));
         applied
     }
 }

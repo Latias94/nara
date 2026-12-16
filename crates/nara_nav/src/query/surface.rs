@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::Vec3;
-use rstar::AABB;
+use rstar::{AABB, RTreeObject};
 
 use super::{
     NavMesh3dQuery, NavQueryFilter, Projection, SurfaceIndex, SurfaceQuery, SurfaceTriangle,
@@ -179,11 +179,35 @@ impl NavMesh3dQuery {
         start: DVec3,
         end: DVec2,
         filter: &NavQueryFilter,
+        current_face: &mut Option<u32>,
     ) -> Option<(DVec3, bool)> {
         let surface = self.surface.as_ref()?;
-        let origin = surface.vertical_projection(start, filter)?;
+        // Only an exact, walkable hit can skip projection. On coincident floors an
+        // earlier face wins ties, so fall back unless the hinted face has priority.
+        let source = start - self.source_to_local;
+        let origin = current_face
+            .filter(|&id| {
+                if id as usize >= surface.areas.len() || !surface.walkable(id, filter) {
+                    return false;
+                }
+                let face = surface.triangle(id);
+                // The projection may admit a lower-index neighbor within the
+                // published pose's rounding box, even on this side of the seam.
+                let margin = horizontal_rounding(start.xz());
+                face.sides()
+                    .iter()
+                    .all(|&(a, e)| e.perp_dot(source.xz() - a) > e.perp().abs().dot(margin))
+                    && face.surface_point(source.xz()) == source
+                    && surface.asset.surface_index().interior_has_priority(&face)
+            })
+            .map(|triangle| Projection {
+                position: source,
+                triangle,
+            })
+            .or_else(|| surface.vertical_projection(start, filter))?;
         surface.walkable(origin.triangle, filter).then(|| {
             let (fraction, hit) = surface.trace(origin, end - self.source_to_local.xz(), filter);
+            *current_face = Some(hit.triangle);
             (hit.position + self.source_to_local, fraction < 1.0)
         })
     }
@@ -243,6 +267,23 @@ impl SurfaceQuery {
 }
 
 impl SurfaceIndex {
+    // Cache a conservative proof once per visited triangle. An earlier face sharing
+    // only a boundary cannot tie at a strictly interior point. Ambiguous overlaps
+    // (including stacked floors) keep the full nearest-height and face-ID ranking.
+    fn interior_has_priority(&self, face: &SurfaceTriangle) -> bool {
+        *self.1[face.index as usize].get_or_init(|| {
+            self.0
+                .locate_in_envelope_intersecting(face.envelope())
+                .all(|other| {
+                    other.index >= face.index
+                        || face
+                            .sides()
+                            .iter()
+                            .any(|&(a, e)| other.xz().iter().all(|&p| e.perp_dot(p - a) <= 0.))
+                })
+        })
+    }
+
     pub(crate) fn vertical_projection(
         &self,
         point: DVec3,
@@ -285,6 +326,20 @@ impl SurfaceQuery {
         let origin = start.position.xz();
         let tolerance = 64.0 * f64::EPSILON * origin.abs().max(end.abs()).max_element().max(1.0);
         let mut furthest = (0.0, start);
+        let face = self.triangle(start.triangle);
+        if face
+            .sides()
+            .into_iter()
+            .all(|(a, edge)| signed_distance(a, edge, end) >= -tolerance)
+        {
+            return (
+                1.,
+                Projection {
+                    position: face.surface_point(origin.lerp(end, 1.)),
+                    triangle: start.triangle,
+                },
+            );
+        }
         let mut pending = vec![(0.0, start.triangle)];
         let mut visited = HashSet::new();
         while let Some((entry, id)) = pending.pop() {

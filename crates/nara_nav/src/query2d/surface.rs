@@ -417,6 +417,13 @@ fn trace(
     let direction = end - origin;
     let axis = usize::from(direction.y.abs() > direction.x.abs());
     let along = |point: DVec2| point[axis] * direction[axis].signum();
+    if Triangle::new(mesh, start.triangle)
+        .sides()
+        .iter()
+        .all(|&[a, b]| orient(a, b, end) >= 0.)
+    {
+        return None;
+    }
     let mut pending = vec![start.triangle];
     let mut visited = HashSet::new();
     let mut furthest = (0.0, start);

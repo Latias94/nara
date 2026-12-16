@@ -384,3 +384,31 @@ fn shared_ramp_preserves_exact_endpoint_height_and_steering_uses_remaining_dista
     assert_eq!(agent.advance(first, 10.0), goal);
     assert!(agent.remaining().is_empty());
 }
+
+#[test]
+fn hinted_face_matches_vertical_projection_in_seam_rounding_band() {
+    let mesh = NavMesh3dAsset::new(
+        vec![
+            Vec3::ZERO,
+            Vec3::X * 4.,
+            Vec3::new(4., 0., 4.),
+            Vec3::Z * 4.,
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let nav = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
+    for offset in [0., f64::EPSILON, 1e-9, 1e-7, -1e-8] {
+        let start = DVec3::new(1., 0., 1. + offset);
+        let mut reference = None;
+        let expected = nav.constrain_step(start, DVec2::new(1., 2.), nav.filter(), &mut reference);
+        for id in [0, 1] {
+            let mut hint = Some(id);
+            assert_eq!(
+                nav.constrain_step(start, DVec2::new(1., 2.), nav.filter(), &mut hint),
+                expected
+            );
+            assert_eq!(hint, reference);
+        }
+    }
+}

@@ -50,20 +50,46 @@ impl NavAgent3d {
         if self.motion_mode == MotionMode::Velocity
             && (self.link_entry().is_some() || self.retreat.is_some())
         {
+            self.commit_link_motion(position.as_dvec3(), true);
             self.consume_waypoints(position.as_dvec3());
         }
-        if let Some(target) = self.target {
+        if let Some(active) = &mut self.resumed {
+            let allowed = tiled.is_none() && Self::bind_crossing(active, nav, filter) == Ok(true);
+            if !allowed {
+                if !active.bound || self.target.is_none() {
+                    self.stop();
+                    self.invalidated = true;
+                    return None;
+                }
+                if self.committed_progress.is_some() {
+                    self.retreat = Some(Retreat {
+                        anchor: active.start,
+                        last_position: position.as_dvec3(),
+                    });
+                }
+                self.reset_route();
+            }
+        }
+        if self.resumed.is_none()
+            && let Some(target) = self.target
+        {
             if let Some(tiled) = tiled {
                 self.update_tiled_plan(tiled, filter, position, target, budget);
             } else {
                 self.update_plan(nav, filter, position, target, budget);
             }
-        } else {
+        } else if self.resumed.is_none() {
             let path = self.path.as_ref()?;
             let open = if let Some(tiled) = tiled {
                 tiled.remaining_is_open(path, self.corridor, filter)
             } else {
-                nav.route_is_open(path, self.next, self.precise_position(position), filter)
+                nav.route_is_open(
+                    path,
+                    self.committed_progress.is_some(),
+                    self.next,
+                    self.precise_position(position),
+                    filter,
+                )
             };
             if !open {
                 self.invalidated = true;
@@ -78,6 +104,10 @@ impl NavAgent3d {
             retreat.last_position = position;
         }
         self.consume_waypoints(position);
+        if self.resumed.is_none() && self.link_entry().is_some() && !self.permits_link_step(nav) {
+            self.invalidated = true;
+            return None;
+        }
         let target = self.next_waypoint()?;
         let speed = nonnegative(self.speed);
         if speed == 0.0 {
@@ -136,7 +166,10 @@ impl NavAgent3d {
         })
     }
 
-    fn link_entry(&self) -> Option<DVec3> {
+    pub(super) fn link_entry(&self) -> Option<DVec3> {
+        if let Some(resumed) = &self.resumed {
+            return Some(resumed.start);
+        }
         let path = self.path.as_ref()?;
         path.waypoint(path.active_link(self.next)?.start_index)
     }
@@ -164,6 +197,7 @@ impl NavAgent3d {
         if let Some(retreat) = &mut self.retreat {
             retreat.last_position = to;
         }
+        self.commit_link_motion(to, false);
         self.consume_waypoints(to);
     }
 
@@ -186,6 +220,11 @@ impl NavAgent3d {
             if self.next == 0 {
                 self.retreat = None;
             }
+            if self.resumed.is_some() {
+                self.reset_route();
+                break;
+            }
+            self.committed_progress = None;
             self.next += 1;
         }
     }
@@ -234,21 +273,26 @@ impl NavAgent3d {
         let (previous, waiting) = self.previous_request();
         let changed =
             revised || carve_changed || previous.is_some_and(|p| p.area_mask != policy.area_mask);
-        let crossing = self
-            .link_entry()
-            .filter(|&entry| !waypoint_reached(entry, position));
+        let crossing = self.committed_progress.and_then(|_| self.link_entry());
         let check_snap = policy.requires_snap_check(previous);
         let invalid = check_snap && self.outside_snap(position, goal)
             || self.path.as_ref().is_some_and(|path| {
                 if changed {
                     !nav.route_is_open(
                         path,
+                        self.committed_progress.is_some(),
                         self.next,
                         self.retreat.map_or(position, |r| r.anchor),
                         filter,
                     )
                 } else {
-                    removed && !nav.remaining_links_open(path, self.next, filter)
+                    (removed || nav.has_restrictions())
+                        && !nav.remaining_links_open(
+                            path,
+                            self.committed_progress.is_some(),
+                            self.next,
+                            filter,
+                        )
                 }
             });
         let replan = budget
@@ -296,6 +340,7 @@ impl NavAgent3d {
             {
                 if !result.is_partial || self.partial || !can_keep {
                     self.reset_route();
+                    self.current_face = result.path.first_face();
                     self.path = Some(result.path);
                     self.partial = result.is_partial;
                 }
@@ -365,10 +410,7 @@ impl NavAgent3d {
                     .as_ref()
                     .is_some_and(|path| !nav.remaining_is_open(path, self.corridor, filter));
         if invalid {
-            if let Some(anchor) = self
-                .link_entry()
-                .filter(|&entry| !waypoint_reached(entry, position))
-            {
+            if let Some(anchor) = self.committed_progress.and_then(|_| self.link_entry()) {
                 self.retreat = Some(Retreat {
                     anchor,
                     last_position: position,
@@ -540,13 +582,38 @@ mod tests {
             Travel::Link
         );
         let mid = agent.advance(start, 8.);
+        let mut saved = NavAgent3d::autonomous(bridge(1.).end).with_max_snap_distance(0.01);
+        saved
+            .resume_off_mesh_link_snapshot_on_query(&nav, agent.off_mesh_link_snapshot().unwrap())
+            .unwrap();
         let delta = Vec3::X * 100_000_000.;
         agent.translate_origin(delta);
+        saved.translate_origin(delta);
         nav.set_source_to_local(delta.as_dvec3());
+        let exit = bridge(1.).end.as_dvec3() + delta.as_dvec3();
+        let snapshot = saved.off_mesh_link_snapshot().unwrap();
+        let mut landing = NavAgent3d::default();
+        let pose = landing
+            .resume_off_mesh_link_on_query(&nav, snapshot.link)
+            .unwrap();
+        assert_eq!(landing.precise_position(pose), snapshot.position);
+        landing
+            .resume_off_mesh_link_snapshot_on_query(&nav, snapshot)
+            .unwrap();
+        assert_eq!(landing.off_mesh_link_snapshot(), Some(snapshot));
+        let next = landing.advance_with_query(&nav, mid + delta, 4.);
+        assert_eq!(landing.active_off_mesh_link().unwrap().progress, 0.75);
+        assert_eq!(landing.next_waypoint(), Some(exit));
+        let end = landing.advance_with_query(&nav, next, 4.);
+        assert_eq!(landing.precise_position(end), exit);
+        assert!(landing.active_off_mesh_link().is_none());
         assert!(nav.remove_off_mesh_link(direct));
         let anchor = start.as_dvec3() + delta.as_dvec3();
         assert!(!nav.can_project_start(anchor.as_vec3().as_dvec3(), 0.01, nav.filter()));
         budget.begin_tick(2, Default::default());
+        let restored_retreat = prepare(&mut saved, &nav, mid + delta, &mut budget).unwrap();
+        assert_eq!(restored_retreat.target, anchor);
+        assert_eq!(saved.retreat.unwrap().anchor, anchor);
         let retreat = prepare(&mut agent, &nav, mid + delta, &mut budget).unwrap();
         assert_eq!(agent.path_status(), NavPathStatus::Following);
         assert_eq!(retreat.target, anchor);

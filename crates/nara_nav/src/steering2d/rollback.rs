@@ -53,6 +53,26 @@ impl NavAgent2d {
             digest.push_bool(value);
         }
         digest.push_u64(self.next as u64);
+        optional(digest, self.committed_progress, CanonicalDigest::push_f32)?;
+        optional(digest, self.resumed.as_deref(), |digest, resume| {
+            let link = resume.link;
+            digest.push_bool(resume.bound);
+            digest.push_bool(resume.pending_pose);
+            dvec2(digest, resume.start)?;
+            dvec2(digest, resume.end)?;
+            digest.push_f64(resume.after_exit)?;
+            digest.push_u64(
+                query
+                    .and_then(|q| q.link_ordinal(link.id))
+                    .map_or(u64::MAX, |n| n as u64),
+            );
+            digest.push_vec2(link.start)?;
+            digest.push_vec2(link.end)?;
+            digest.push_f32(link.progress)?;
+            digest.push_u32(link.tag);
+            digest.push_u8(link.area.0);
+            Ok(())
+        })?;
         digest.push_vec2(self.velocity)?;
         digest.push_vec2(self.desired_velocity)?;
         optional(digest, self.target, CanonicalDigest::push_vec2)?;

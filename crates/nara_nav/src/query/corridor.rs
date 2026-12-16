@@ -14,6 +14,7 @@ use super::{
 #[derive(Debug, Default)]
 #[cfg_attr(feature = "rollback", derive(Clone))]
 pub(super) struct OffMeshLinks {
+    pub(super) policies: HashMap<OffMeshLinkId, crate::OffMeshLinkPolicy>,
     outgoing: HashMap<u32, Vec<DirectedLink>>,
     pub(super) entries: HashMap<OffMeshLinkId, ResolvedLink>,
     budget: LinkBudget<3>,
@@ -67,6 +68,7 @@ impl OffMeshLinks {
         let Some(link) = self.entries.remove(&id) else {
             return false;
         };
+        self.policies.remove(&id);
         self.budget.remove(link.key(), link.incident_faces());
         let key = declaration_key(link.local_declaration(source_to_local));
         if let std::collections::hash_map::Entry::Occupied(mut count) =
@@ -108,7 +110,12 @@ impl OffMeshLinks {
     }
 
     pub(super) fn links_from(&self, triangle: u32) -> impl Iterator<Item = DirectedLink> + '_ {
-        self.outgoing.get(&triangle).into_iter().flatten().copied()
+        self.outgoing
+            .get(&triangle)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|key| !self.policies.contains_key(&key.id))
     }
 }
 

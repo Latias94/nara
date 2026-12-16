@@ -149,6 +149,23 @@ impl OffMeshLink3d {
     }
 }
 
+/// Admission policy for both directions of an off-mesh link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OffMeshLinkPolicy {
+    #[default]
+    Open,
+    /// Refuse new routes and entries while allowing committed crossings to land.
+    DrainOnly,
+    /// Interrupt crossings using the same safe retreat as a removed link.
+    Closed,
+}
+
+impl OffMeshLinkPolicy {
+    pub(crate) fn permits(self, active: bool) -> bool {
+        self == Self::Open || (self == Self::DrainOnly && active)
+    }
+}
+
 /// Process-local handle to a link. IDs are unique across queries and mesh replacements.
 /// Within a query they sort by registration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -178,6 +195,14 @@ pub enum NavQueryError {
     InvalidCost,
     #[error("both navigation link endpoints must be finite and within snap distance of the mesh")]
     InvalidLinkEndpoints,
+    #[error("off-mesh progress must be finite and within 0..=1")]
+    InvalidLinkProgress,
+    #[error("the saved position disagrees with the directed link and progress")]
+    InvalidLinkPosition,
+    #[error("no unique off-mesh link matches the saved direction, tag and area")]
+    UnmatchedLink,
+    #[error("the off-mesh link is unavailable under the current policy or filter")]
+    LinkUnavailable,
     #[error("the off-mesh link duplicates a resolved crossing")]
     DuplicateLink,
     #[error(

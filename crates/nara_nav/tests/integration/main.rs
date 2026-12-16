@@ -1,5 +1,7 @@
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod crossings;
+#[cfg(feature = "3d")]
+mod crowd;
 #[cfg(feature = "bake-3d")]
 mod heightfield_bake;
 #[cfg(all(feature = "2d", feature = "3d"))]

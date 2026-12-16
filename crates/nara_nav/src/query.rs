@@ -6,6 +6,7 @@ use nara_ecs::Resource;
 use nara_scene::WorldOriginOffset3d;
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
+use crate::OffMeshLinkPolicy;
 use crate::{
     NavAreaId, NavAreaMask, NavBinding, NavMesh3dAsset, NavMeshError, NavReachability,
     asset::LinkKey,
@@ -52,6 +53,10 @@ impl NavPath3d {
     #[must_use]
     pub fn points(&self) -> &[Vec3] {
         &self.points
+    }
+
+    pub(crate) fn first_face(&self) -> Option<u32> {
+        self.triangles.first().copied()
     }
 
     pub(crate) fn waypoint(&self, index: usize) -> Option<DVec3> {
@@ -121,6 +126,7 @@ impl NavPath3d {
 pub struct NavPathLink3d {
     pub id: OffMeshLinkId,
     pub tag: u32,
+    pub area: crate::NavAreaId,
     /// Index of the entry waypoint in [`NavPath3d::points`]. The exit is the next waypoint.
     pub start_index: usize,
 }
@@ -189,6 +195,98 @@ impl NavMesh3dQuery {
 
     pub(crate) fn source_to_local(&self) -> DVec3 {
         self.source_to_local
+    }
+
+    pub(crate) fn resolve_crossing(
+        &self,
+        saved: &crate::ActiveOffMeshLink3d,
+        bound: bool,
+        filter: &NavQueryFilter,
+    ) -> Option<crate::traversal::Binding<DVec3>> {
+        let surface = self.surface.as_ref()?;
+        let entry = |id: &OffMeshLinkId| surface.links.entries.get(id);
+        let ids = surface.links.entries.keys();
+        let matches = |id: &OffMeshLinkId| {
+            entry(id).is_some_and(|link| {
+                let declaration = link.declaration.link;
+                let point = |p: DVec3| (p + self.source_to_local).as_vec3();
+                saved.matches(
+                    point(link.start.position),
+                    point(link.end.position),
+                    declaration.bidirectional,
+                    declaration.tag,
+                    declaration.area,
+                )
+            })
+        };
+        let id = saved.resolve_id(bound, entry(&saved.id).is_some(), ids.copied(), matches)?;
+        let link = entry(&id)?;
+        // A compact record cannot distinguish the two directions if both
+        // endpoints round to the same public coordinate after a rebase.
+        if !bound && saved.start == saved.end && link.declaration.link.bidirectional {
+            return None;
+        }
+        let point = |p: DVec3| p + self.source_to_local;
+        let mut anchors = [point(link.start.position), point(link.end.position)];
+        if anchors[0].as_vec3() != saved.start {
+            anchors.reverse();
+        }
+        let allowed = filter.area_mask.contains(saved.area)
+            && [&link.start, &link.end]
+                .into_iter()
+                .all(|anchor| surface.walkable(anchor.triangle, filter));
+        Some(crate::traversal::Binding {
+            id,
+            anchors,
+            allowed,
+        })
+    }
+
+    /// Handles in registration order, including closed links. Use this to pair cooked
+    /// declarations with fresh handles before restoring policy and agent records.
+    #[must_use]
+    pub fn off_mesh_link_ids(&self) -> Vec<OffMeshLinkId> {
+        let mut ids: Vec<_> = self
+            .surface
+            .iter()
+            .flat_map(|s| s.links.entries.keys().copied())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Current policy for this query's handle, including links unavailable to planning.
+    #[must_use]
+    pub fn off_mesh_link_policy(&self, id: OffMeshLinkId) -> Option<OffMeshLinkPolicy> {
+        let links = &self.surface.as_ref()?.links;
+        links
+            .entries
+            .contains_key(&id)
+            .then(|| links.policies.get(&id).copied().unwrap_or_default())
+    }
+
+    /// Returns false for an unknown handle. Reopening can improve previously partial routes.
+    pub fn set_off_mesh_link_policy(
+        &mut self,
+        id: OffMeshLinkId,
+        policy: OffMeshLinkPolicy,
+    ) -> bool {
+        let Some(old) = self.off_mesh_link_policy(id) else {
+            return false;
+        };
+        if old != policy {
+            let Some(surface) = self.surface.as_mut() else {
+                return false;
+            };
+            let policies = &mut surface.links.policies;
+            if policy == OffMeshLinkPolicy::Open {
+                policies.remove(&id);
+                self.revision = Arc::new(());
+            } else {
+                policies.insert(id, policy);
+            }
+        }
+        true
     }
 
     pub fn new(asset: Arc<NavMesh3dAsset>) -> Result<Self, NavMeshError> {
@@ -447,9 +545,16 @@ impl NavMesh3dQuery {
         })
     }
 
+    pub(crate) fn has_restrictions(&self) -> bool {
+        self.surface
+            .as_ref()
+            .is_some_and(|s| !s.links.policies.is_empty())
+    }
+
     pub(crate) fn remaining_links_open(
         &self,
         path: &NavPath3d,
+        active: bool,
         next: usize,
         filter: &NavQueryFilter,
     ) -> bool {
@@ -459,6 +564,15 @@ impl NavMesh3dQuery {
             .all(|marker| {
                 self.surface
                     .as_ref()
+                    .filter(|surface| {
+                        // Defer restrictions on later spans until the current landing.
+                        (active && marker.start_index + 1 > next)
+                            || surface
+                                .links
+                                .policies
+                                .get(&marker.id)
+                                .is_none_or(|policy| policy.permits(active))
+                    })
                     .and_then(|surface| surface.links.link(marker.id))
                     .is_some_and(|link| filter.area_mask.contains(link.area))
             })
@@ -467,6 +581,7 @@ impl NavMesh3dQuery {
     pub(crate) fn route_is_open(
         &self,
         path: &NavPath3d,
+        active: bool,
         next: usize,
         position: DVec3,
         filter: &NavQueryFilter,
@@ -504,7 +619,7 @@ impl NavMesh3dQuery {
         path.triangles[first..]
             .iter()
             .all(|&id| surface.walkable(id, filter))
-            && self.remaining_links_open(path, next, filter)
+            && self.remaining_links_open(path, active, next, filter)
     }
 }
 
@@ -575,6 +690,7 @@ impl SurfaceQuery {
                     links.push(NavPathLink3d {
                         id: key.id,
                         tag: link.tag,
+                        area: link.area,
                         start_index: points.len() - 1,
                     });
                     points.push(to.position);
@@ -689,15 +805,20 @@ impl ResolvedLink {
 }
 
 #[derive(Debug)]
-pub(crate) struct SurfaceIndex(RTree<SurfaceTriangle>);
+pub(crate) struct SurfaceIndex(RTree<SurfaceTriangle>, Box<[std::sync::OnceLock<bool>]>);
 
 impl SurfaceIndex {
     pub(crate) fn new(asset: &NavMesh3dAsset) -> Self {
-        Self(RTree::bulk_load(
-            (0..asset.triangles().len() as u32)
-                .map(|index| SurfaceTriangle::new(asset, index))
+        Self(
+            RTree::bulk_load(
+                (0..asset.triangles().len() as u32)
+                    .map(|index| SurfaceTriangle::new(asset, index))
+                    .collect(),
+            ),
+            (0..asset.triangles().len())
+                .map(|_| Default::default())
                 .collect(),
-        ))
+        )
     }
 
     // A preference returns None to skip a face, or a rank for equal-distance projections.

@@ -10,6 +10,12 @@ use crate::{
 use super::*;
 
 impl NavMesh3dQuery {
+    pub(crate) fn link_ordinal(&self, id: OffMeshLinkId) -> Option<usize> {
+        let entries = &self.surface.as_ref()?.links.entries;
+        entries
+            .contains_key(&id)
+            .then(|| entries.keys().filter(|&&key| key < id).count())
+    }
     pub(crate) fn resolve_binding(world: &mut World) {
         if world.contains_resource::<Self>() {
             world.resource_scope(|world, mut query: Mut<Self>| {
@@ -24,7 +30,9 @@ impl NavMesh3dQuery {
     }
 
     pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
-        self.binding == other.binding
+        self.surface.as_ref().map(|s| &s.links.policies)
+            == other.surface.as_ref().map(|s| &s.links.policies)
+            && self.binding == other.binding
             && self.source_to_local == other.source_to_local
             && Arc::ptr_eq(&self.revision, &other.revision)
             && Arc::ptr_eq(&self.removal_revision.token, &other.removal_revision.token)
@@ -50,7 +58,8 @@ impl NavMesh3dQuery {
             let mut links: Vec<_> = surface.links.entries.iter().collect();
             links.sort_unstable_by_key(|row| *row.0);
             digest.push_u64(links.len() as u64);
-            for (_, link) in links {
+            for (id, link) in links {
+                digest.push_u8(surface.links.policies.get(id).copied().unwrap_or_default() as u8);
                 let declaration = link.declaration.link;
                 digest.push_u32(declaration.tag);
                 digest.push_u8(declaration.area.0);
@@ -105,6 +114,7 @@ impl NavPath3d {
         for link in &self.links {
             digest.push_u64(link.start_index as u64);
             digest.push_u32(link.tag);
+            digest.push_u8(link.area.0);
             let index = surface.and_then(|surface| {
                 let entries = &surface.links.entries;
                 entries

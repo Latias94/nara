@@ -10,7 +10,7 @@ use rstar::{AABB, RTree};
 use crate::{
     MotionMode, NavAreaMask, NavMesh3dQuery, NavTileObstacle, RepathBudget, TiledNavMesh3d,
     nonnegative,
-    orca::{Body, Intent, OrcaScratch, ShapeBody},
+    orca::{Body, Crowd, Intent, OrcaScratch, ShapeBody},
     origin::ObstacleOrigins,
     query::Carve,
     tiled::{
@@ -38,8 +38,10 @@ struct AgentFrame {
     entity: Entity,
     position: DVec3,
     depth: usize,
+    speed: f64,
+    solved: (DVec3, Option<f64>),
     steering: Steering,
-    body: Option<Body>,
+    body: Option<usize>,
 }
 
 struct Motion {
@@ -63,8 +65,12 @@ pub struct NavSteeringState3d {
 pub(crate) struct SteeringScratch {
     current: HashMap<Entity, Vec3>,
     poses: PoseCache,
-    entities: Vec<Entity>,
-    orca: OrcaScratch,
+    entities: Vec<(crate::repath::Priority, (EntityOrderKey, Entity))>,
+    crowd: Crowd,
+    moving: Vec<AgentFrame>,
+    motions: Vec<Motion>,
+    staged: Vec<(Entity, Transform3d)>,
+    orca: Vec<OrcaScratch>,
 }
 
 impl NavSteeringState3d {
@@ -87,8 +93,14 @@ pub(crate) fn update(
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent3d), With<Transform3d>>,
     obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
-    (mut state, mut scratch): (ResMut<NavSteeringState3d>, Local<SteeringScratch>),
+    (mut state, mut scratch, mut metrics): (
+        ResMut<NavSteeringState3d>,
+        Local<SteeringScratch>,
+        ResMut<crate::NavStepMetrics3d>,
+    ),
 ) {
+    *metrics = Default::default();
+    let mut clock = crate::metrics::PhaseClock::start();
     let dt = time.delta().as_secs_f64();
     if dt <= 0.0 {
         return;
@@ -98,9 +110,15 @@ pub(crate) fn update(
         current,
         poses: cache,
         entities,
+        crowd,
+        moving,
+        motions,
+        staged,
         orca,
     } = &mut *scratch;
     budget.begin_tick(time.tick(), latch.at(time.tick(), repath.as_deref()));
+
+    let initial = budget.attempts.min(budget.config.searches_per_tick);
     current.clear();
     // Keep measuring idle poses for next tick's avoidance and rollback history.
     let active = agents.iter().any(|(_, agent)| {
@@ -108,8 +126,10 @@ pub(crate) fn update(
             && agent.motion_mode != MotionMode::Manual
             && (agent.target.is_some() || agent.has_path())
     });
-    let mut crowd = Vec::new();
-    let mut moving = Vec::new();
+    crowd.bodies.clear();
+    moving.clear();
+    motions.clear();
+    staged.clear();
     let mut shapes = Vec::new();
     let tiled = tiled.as_deref().filter(|grid| grid.tile_count() != 0);
     let mut filter = tiled
@@ -131,7 +151,7 @@ pub(crate) fn update(
             if !obstacle.enabled {
                 continue;
             }
-            let Some(pose) = cache.resolve(entity, &poses) else {
+            let Some(pose) = cache.agent_pose(entity, &poses) else {
                 continue;
             };
             let Some(shape) = NavTileObstacle::new(entity, *obstacle, pose.affine) else {
@@ -158,7 +178,7 @@ pub(crate) fn update(
                 let (radius, half_height) = world_shape.cylinder_bounds();
                 if active && tiled.is_none() {
                     let center = position.as_dvec3();
-                    crowd.push(Body {
+                    crowd.bodies.push(Body {
                         entity,
                         order: order(entity).0,
                         position: center.xz(),
@@ -197,7 +217,7 @@ pub(crate) fn update(
         if !active {
             for (entity, mut agent) in &mut agents {
                 if agent.enabled
-                    && let Some(pose) = cache.resolve(entity, &poses)
+                    && let Some(pose) = cache.agent_pose(entity, &poses)
                 {
                     let position = Vec3::from(pose.affine.translation);
                     current.insert(entity, position);
@@ -205,7 +225,7 @@ pub(crate) fn update(
                         && let Some((applied, _)) = agent.motion_remainder
                         && (agent.motion_mode != MotionMode::Transform
                             || applied != position
-                            || !previous.contains_key(&entity))
+                            || (!previous.contains_key(&entity) && agent.resumed.is_none()))
                     {
                         agent.motion_remainder = None;
                     }
@@ -216,27 +236,35 @@ pub(crate) fn update(
                 .history
                 .retain(|entity, _| current.contains_key(entity));
             std::mem::swap(previous, current);
+            metrics.repath_queue_us = clock.lap();
             return;
         }
         entities.clear();
-        entities.extend(agents.iter().map(|(entity, _)| entity));
-        entities.sort_unstable_by_key(|&entity| (budget.priority(entity), order(entity)));
-        let mut ordered = agents.iter_many_mut(entities.iter().copied());
+        entities.extend(
+            agents
+                .iter()
+                .map(|(entity, _)| (budget.priority(entity), order(entity))),
+        );
+        entities.sort_unstable();
+        metrics.repath_queue_us = clock.lap();
+        let mut ordered = agents.iter_many_mut(entities.iter().map(|&(_, (_, entity))| entity));
         while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {
             let placement = agent
                 .enabled
-                .then(|| cache.resolve(entity, &poses))
+                .then(|| cache.agent_pose(entity, &poses))
                 .flatten();
             let Some(world) = placement else {
                 zero_velocity(&mut agent);
                 continue;
             };
-            let position = Vec3::from(world.affine.translation);
+            let position = agent.restored_position(Vec3::from(world.affine.translation), &nav);
             current.insert(entity, position);
             let move_transform = agent.motion_mode == MotionMode::Transform;
             if agent.motion_mode != MotionMode::Manual
                 && let Some((applied, _)) = agent.motion_remainder
-                && (!move_transform || applied != position || !previous.contains_key(&entity))
+                && (!move_transform
+                    || applied != position
+                    || (!previous.contains_key(&entity) && agent.resumed.is_none()))
             {
                 agent.motion_remainder = None;
             }
@@ -244,6 +272,7 @@ pub(crate) fn update(
             let can_move = agent.motion_mode != MotionMode::Manual
                 && (agent.target.is_some() || agent.has_path())
                 && (!move_transform
+                    || world.depth == 1
                     || cache
                         .parent(entity, &poses)
                         .and_then(|parent| pose::inverse(parent.affine))
@@ -286,12 +315,18 @@ pub(crate) fn update(
                         }),
                 }
             });
-            crowd.extend(body);
+            let body = body.map(|body| {
+                let index = crowd.bodies.len();
+                crowd.bodies.push(body);
+                index
+            });
             if let Some(steering) = steering {
                 moving.push(AgentFrame {
                     entity,
                     position: precise_position,
                     depth: world.depth,
+                    speed: nonnegative(agent.speed),
+                    solved: (DVec3::ZERO, None),
                     steering,
                     body,
                 });
@@ -304,19 +339,23 @@ pub(crate) fn update(
         .history
         .retain(|entity, _| current.contains_key(entity));
     std::mem::swap(previous, current);
+    metrics.path_planning_us = clock.lap();
+    metrics.active_agents = moving.len();
+    metrics.searches_performed = budget.attempts.min(budget.config.searches_per_tick) - initial;
     if moving.is_empty() {
         return;
     }
-    let crowd = RTree::bulk_load(crowd);
+    crowd.rebuild();
     let shapes = tiled.map(|_| RTree::bulk_load(shapes));
-    let mut motions = Vec::new();
-    for frame in moving {
+    metrics.spatial_index_us = clock.lap();
+    metrics.avoidance_neighbors_tested = solve_crowd(moving, dt, crowd, shapes.as_ref(), orca);
+    metrics.avoidance_us = clock.lap();
+    for frame in moving.iter() {
         let Ok((entity, mut agent)) = agents.get_mut(frame.entity) else {
             continue;
         };
         filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
-        let speed = nonnegative(agent.speed);
-        let (destination, corridor) = destination(&frame, speed, dt, &crowd, shapes.as_ref(), orca);
+        let (destination, corridor) = frame.solved;
         let (destination, corridor, clamped) = if let Some(step) = corridor {
             if let Some(tiled) = tiled {
                 let constrained = agent.path.as_ref().and_then(|path| {
@@ -340,7 +379,12 @@ pub(crate) fn update(
                 (position, Some(cursor), clamped)
             } else {
                 let (position, clamped) = nav
-                    .constrain_step(frame.position, destination.xz(), &filter)
+                    .constrain_step(
+                        frame.position,
+                        destination.xz(),
+                        &filter,
+                        &mut agent.current_face,
+                    )
                     .unwrap_or((frame.position, true));
                 (position, None, clamped)
             }
@@ -377,12 +421,13 @@ pub(crate) fn update(
 
     // Every agent solves from the same snapshot. Convert destinations to local space using
     // the final parent pose, staging ancestors before descendants.
+    let roots_only = motions.iter().all(|motion| motion.depth == 1);
     motions.sort_unstable_by_key(|motion| (motion.depth, order(motion.entity)));
-    let mut staged = Vec::new();
+
     {
         let poses = transforms.p0();
         cache.clear();
-        for motion in motions {
+        for motion in motions.drain(..) {
             let result = cache.parent(motion.entity, &poses).and_then(|parent| {
                 let (local, _) = poses.get(motion.entity).ok()?;
                 let local = pose::local_motion(
@@ -398,14 +443,22 @@ pub(crate) fn update(
                 continue;
             };
             if let Some((parent, local)) = result {
-                let Some(applied) = cache.stage(motion.entity, parent, &local) else {
+                let applied = if roots_only {
+                    Some(local.translation)
+                } else {
+                    cache.stage(motion.entity, parent, &local)
+                };
+                let Some(applied) = applied else {
                     agent.velocity = Vec3::ZERO;
                     agent.motion_remainder = None;
                     continue;
                 };
                 staged.push((motion.entity, local));
+                // A resumed landing has no route until the next budgeted search.
+                // Retain its exact start projection across large world rebases.
+                let resumed = agent.resumed.is_some();
                 agent.commit_travel(motion.to, motion.corridor);
-                agent.motion_remainder = (!motion.clamped && agent.has_path())
+                agent.motion_remainder = (!motion.clamped && (resumed || agent.has_path()))
                     .then_some((applied, motion.to - applied.as_dvec3()));
             } else {
                 agent.velocity = Vec3::ZERO;
@@ -414,18 +467,62 @@ pub(crate) fn update(
         }
     }
     let mut transforms = transforms.p1();
-    for (entity, pose) in staged {
+    for (entity, pose) in staged.drain(..) {
         if let Ok(mut transform) = transforms.get_mut(entity) {
             transform.set_if_neq(pose);
         }
     }
+    metrics.motion_commit_us = clock.lap();
+}
+
+// Workers only read the frozen snapshot. Every output belongs to one frame, and all
+// ECS effects (including parent-before-child conversion) remain in canonical order.
+fn solve_crowd(
+    frames: &mut [AgentFrame],
+    dt: f64,
+    crowd: &Crowd,
+    shapes: Option<&RTree<ShapeBody>>,
+    scratch: &mut Vec<OrcaScratch>,
+) -> usize {
+    let solve = |chunk: &mut [AgentFrame], orca: &mut OrcaScratch| {
+        orca.tested = 0;
+        for frame in chunk {
+            frame.solved = destination(frame, frame.speed, dt, crowd, shapes, orca);
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if frames.len() >= 512
+        && let Some(pool) = nara_app::tasks::ComputeTaskPool::try_get()
+        && pool.thread_num() > 1
+    {
+        let count = pool.thread_num().max(1).min(frames.len().div_ceil(128));
+        let batch = frames.len().div_ceil(count);
+        if scratch.len() < count {
+            scratch.resize_with(count, Default::default);
+        }
+        pool.scope(|scope| {
+            for (chunk, worker) in frames.chunks_mut(batch).zip(scratch.iter_mut()) {
+                scope.spawn(async move { solve(chunk, worker) });
+            }
+        });
+        return scratch
+            .iter()
+            .take(frames.len().div_ceil(batch))
+            .map(|w| w.tested)
+            .sum();
+    }
+    if scratch.is_empty() {
+        scratch.push(Default::default());
+    }
+    solve(frames, &mut scratch[0]);
+    scratch[0].tested
 }
 
 fn destination(
     frame: &AgentFrame,
     speed: f64,
     dt: f64,
-    crowd: &RTree<Body>,
+    crowd: &Crowd,
     shapes: Option<&RTree<ShapeBody>>,
     orca: &mut OrcaScratch,
 ) -> (DVec3, Option<f64>) {
@@ -437,7 +534,14 @@ fn destination(
     let preferred = steering.preferred.xz();
     let waypoint_speed = (steering.target - start).xz().length() / dt;
     let velocity = frame.body.map_or(preferred, |body| {
-        orca.solve(body, preferred, (speed, waypoint_speed), dt, crowd, shapes)
+        orca.solve(
+            crowd.bodies[body],
+            preferred,
+            (speed, waypoint_speed),
+            dt,
+            crowd,
+            shapes,
+        )
     });
     let step = velocity * dt;
     let end = start.xz() + step;

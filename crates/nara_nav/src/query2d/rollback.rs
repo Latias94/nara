@@ -6,6 +6,9 @@ use crate::rollback::DigestResult;
 use super::*;
 
 impl NavMesh2dQuery {
+    pub(crate) fn link_ordinal(&self, id: OffMeshLinkId) -> Option<usize> {
+        self.links.get(&id).copied()
+    }
     pub(crate) fn resolve_binding(world: &mut World) {
         if world.contains_resource::<Self>() {
             world.resource_scope(|world, mut query: nara_ecs::Mut<Self>| {
@@ -20,7 +23,8 @@ impl NavMesh2dQuery {
     }
 
     pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.generation, &other.generation)
+        self.policies == other.policies
+            && Arc::ptr_eq(&self.generation, &other.generation)
             && Arc::ptr_eq(&self.filter_revision, &other.filter_revision)
             && self.binding == other.binding
     }
@@ -35,6 +39,13 @@ impl NavMesh2dQuery {
                 digest.finish()
             });
             digest.push_bytes(hash);
+            let mut policies = vec![OffMeshLinkPolicy::Open; self.links.len()];
+            for (id, &policy) in &self.policies {
+                policies[self.links[id]] = policy;
+            }
+            for policy in policies {
+                digest.push_u8(policy as u8);
+            }
         }
         Ok(())
     }
@@ -60,6 +71,7 @@ impl NavPath2d {
         for link in &self.links {
             digest.push_u64(link.start_index as u64);
             digest.push_u32(link.tag);
+            digest.push_u8(link.area.0);
             // IDs are assigned process-wide. Within a mesh, the authored link index is stable.
             if let Some(query) = current {
                 digest.push_u64(query.links.get(&link.id).map_or(u64::MAX, |&id| id as u64));

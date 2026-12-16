@@ -5,6 +5,7 @@ use nara_asset::{AssetProductRef, AssetServer, Assets, Handle};
 use nara_core::Vec2;
 use nara_ecs::{DetectChangesMut, Res, ResMut, Resource};
 
+use crate::OffMeshLinkPolicy;
 use crate::{
     NavBinding, NavBindingTarget, NavMesh2dAsset, NavMeshError, NavQueryFilter, NavReachability,
     OffMeshLinkId,
@@ -33,6 +34,13 @@ impl PartialEq for NavPath2d {
 }
 
 impl NavPath2d {
+    pub(crate) fn active_link(&self, next: usize) -> Option<&NavPathLink2d> {
+        let index = self
+            .links
+            .binary_search_by_key(&next.checked_sub(1)?, |link| link.start_index)
+            .ok()?;
+        self.links.get(index)
+    }
     #[must_use]
     pub fn points(&self) -> &[Vec2] {
         &self.points
@@ -48,6 +56,7 @@ impl NavPath2d {
 pub struct NavPathLink2d {
     pub id: OffMeshLinkId,
     pub tag: u32,
+    pub area: crate::NavAreaId,
     /// Index of the entry waypoint. The exit is the next waypoint.
     pub start_index: usize,
 }
@@ -66,6 +75,7 @@ pub struct NavMesh2dQuery {
     mesh: Option<Arc<NavMesh2dAsset>>,
     links: Arc<HashMap<OffMeshLinkId, usize>>,
     outgoing: Arc<HashMap<u32, Vec<DirectedLink>>>,
+    policies: HashMap<OffMeshLinkId, OffMeshLinkPolicy>,
     link_bound: f64,
     generation: Arc<()>,
     filter: NavQueryFilter,
@@ -76,6 +86,91 @@ pub struct NavMesh2dQuery {
 }
 
 impl NavMesh2dQuery {
+    pub(crate) fn resolve_crossing(
+        &self,
+        saved: &crate::ActiveOffMeshLink2d,
+        bound: bool,
+        filter: &NavQueryFilter,
+    ) -> Option<crate::traversal::Binding<DVec2>> {
+        let mesh = self.mesh()?;
+        let entry = |id: &OffMeshLinkId| {
+            self.links
+                .get(id)
+                .map(|&index| &mesh.resolved_links()[index])
+        };
+        let ids = self.links.keys();
+        let matches = |id: &OffMeshLinkId| {
+            entry(id).is_some_and(|link| {
+                let declaration = link.declaration;
+                let point = |p: DVec2| p.as_vec2();
+                saved.matches(
+                    point(link.start.position),
+                    point(link.end.position),
+                    declaration.bidirectional,
+                    declaration.tag,
+                    declaration.area,
+                )
+            })
+        };
+        let id = saved.resolve_id(bound, entry(&saved.id).is_some(), ids.copied(), matches)?;
+        let link = entry(&id)?;
+        let point = |p: DVec2| p.as_vec2().as_dvec2();
+        let mut anchors = [point(link.start.position), point(link.end.position)];
+        if anchors[0].as_vec2() != saved.start {
+            anchors.reverse();
+        }
+        let allowed = filter.area_mask.contains(saved.area)
+            && [&link.start, &link.end].into_iter().all(|anchor| {
+                anchor
+                    .faces
+                    .iter()
+                    .any(|&face| walkable(mesh, face, filter))
+            });
+        Some(crate::traversal::Binding {
+            id,
+            anchors,
+            allowed,
+        })
+    }
+
+    /// Handles in registration order, including closed links. Use this to pair cooked
+    /// declarations with fresh handles before restoring policy and agent records.
+    #[must_use]
+    pub fn off_mesh_link_ids(&self) -> Vec<OffMeshLinkId> {
+        let mut ids: Vec<_> = self.links.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Current policy for this query's handle, including links unavailable to planning.
+    #[must_use]
+    pub fn off_mesh_link_policy(&self, id: OffMeshLinkId) -> Option<OffMeshLinkPolicy> {
+        self.links
+            .contains_key(&id)
+            .then(|| self.policies.get(&id).copied().unwrap_or_default())
+    }
+
+    /// Returns false for an unknown handle. Reopening can improve previously partial routes.
+    pub fn set_off_mesh_link_policy(
+        &mut self,
+        id: OffMeshLinkId,
+        policy: OffMeshLinkPolicy,
+    ) -> bool {
+        let Some(old) = self.off_mesh_link_policy(id) else {
+            return false;
+        };
+        if old != policy {
+            let policies = &mut self.policies;
+            if policy == OffMeshLinkPolicy::Open {
+                policies.remove(&id);
+                self.filter_revision = Arc::new(());
+            } else {
+                policies.insert(id, policy);
+            }
+        }
+        true
+    }
+
     pub fn new(mesh: Arc<NavMesh2dAsset>) -> Result<Self, NavMeshError> {
         if mesh.triangle_areas().len() != mesh.triangles().len() {
             return Err(NavMeshError::InvalidAreaCount);
@@ -335,6 +430,9 @@ impl NavMesh2dQuery {
                     }
                 }
                 for &key in self.outgoing.get(&triangle).into_iter().flatten() {
+                    if self.policies.contains_key(&key.id) {
+                        continue;
+                    }
                     let (link, from, to) = self.crossing(mesh, key);
                     let area = link.declaration.area;
                     if filter.area_mask.contains(area) {
@@ -363,6 +461,20 @@ impl NavMesh2dQuery {
         Arc::ptr_eq(&self.generation, &path.generation)
     }
 
+    pub(crate) fn remaining_links_open(&self, path: &NavPath2d, next: usize, active: bool) -> bool {
+        self.policies.is_empty()
+            || path
+                .links
+                .iter()
+                // A later restriction can be repaired safely after the current landing.
+                .filter(|m| m.start_index + 1 >= next && (!active || m.start_index + 1 == next))
+                .all(|m| {
+                    self.policies
+                        .get(&m.id)
+                        .is_none_or(|policy| policy.permits(active && m.start_index + 1 == next))
+                })
+    }
+
     pub(crate) fn remaining_is_open(
         &self,
         path: &NavPath2d,
@@ -373,6 +485,7 @@ impl NavMesh2dQuery {
         let Some(mesh) = self.mesh().filter(|_| self.is_path_current(path)) else {
             return false;
         };
+
         if next >= path.points.len() {
             return true;
         }
@@ -462,6 +575,7 @@ impl NavMesh2dQuery {
                     path.links.push(NavPathLink2d {
                         id: key.id,
                         tag: link.declaration.tag,
+                        area: link.declaration.area,
                         start_index: path.points.len() - 1,
                     });
                     path.points.push(to.position.as_vec2());
