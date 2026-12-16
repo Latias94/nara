@@ -14,7 +14,7 @@ use crate::tiled::query::{CorridorCursor, SearchWatch};
 
 use super::{NavAgent3d, PlanStamp, StandalonePlan, TiledPlan};
 
-const WAYPOINT_TOLERANCE: f64 = 0.0001;
+use crate::traversal::WAYPOINT_TOLERANCE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Travel {

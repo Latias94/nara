@@ -919,3 +919,47 @@ fn resume_endpoints_are_uncommitted_or_landed_in_both_motion_modes() {
         }
     }
 }
+
+#[test]
+fn resume_accepts_oblique_waypoint_entry_residual_and_rejects_excess_drift() {
+    use glam::DVec3;
+    use nara_nav::{ActiveOffMeshLink3d, NavQueryError, OffMeshLinkSnapshot};
+
+    let run = Crossing::new(MotionMode::Transform);
+    let start = Vec3::new(-14., 0., 0.);
+    let end = Vec3::new(14., 0., 0.);
+    let make = |progress, position| OffMeshLinkSnapshot {
+        link: ActiveOffMeshLink3d {
+            id: run.bridges[0],
+            start,
+            end,
+            progress,
+            tag: 0,
+            area: NavAreaId::default(),
+        },
+        position,
+        velocity: Vec3::new(4., 0., 0.),
+        after_exit: 10.,
+    };
+    let mut agent = NavAgent3d::default();
+    // Exact residual observed when entering from within the 1e-4 waypoint arrival epsilon.
+    let valid = make(
+        0.365_357_04,
+        DVec3::new(-3.770_002_952_061_936_3, 0., 0.000_025_209_015_497_088_935),
+    );
+    assert!(agent.resume_off_mesh_link_snapshot(valid).is_ok());
+
+    // Lateral drift well outside the shrinking waypoint envelope is still rejected.
+    let too_far = make(0.5, DVec3::new(0., 0., 0.001));
+    assert_eq!(
+        agent.resume_off_mesh_link_snapshot(too_far),
+        Err(NavQueryError::InvalidLinkPosition)
+    );
+
+    // At landing (progress == 1.0), entry slack has shrunk to zero.
+    let landed_off_axis = make(1., DVec3::new(14., 0., 0.0001));
+    assert_eq!(
+        agent.resume_off_mesh_link_snapshot(landed_off_axis),
+        Err(NavQueryError::InvalidLinkPosition)
+    );
+}

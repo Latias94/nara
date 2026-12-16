@@ -1,5 +1,8 @@
 use crate::{NavAreaId, NavQueryError, OffMeshLinkId};
 
+/// Distance within which steering consumes a waypoint, including a link entry anchor.
+pub(crate) const WAYPOINT_TOLERANCE: f64 = 0.0001;
+
 /// Directed, projected link anchors and the fraction already traversed. IDs are local
 /// to a query. A fresh query can rebind a unique matching direction, tag and area.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -208,12 +211,27 @@ macro_rules! traversal {
                 }
                 span.after_exit = after_exit;
                 // Compare each axis separately so a large world X cannot hide a bad Y.
-                // Allow rounding in the published endpoints and normalized fraction,
-                // but never let that uncertainty cover a substantial part of the span.
+                // Allow rounding in the published endpoints and normalized fraction, plus
+                // the waypoint-arrival offset carried from an oblique link entry toward end.
+                let span_delta = span.end - span.start;
+                let span_len = span_delta.length();
+                let remaining = (1. - f64::from(link.progress)).clamp(0., 1.);
                 let scale = span.start.abs().max(span.end.abs()).max($precise::ONE);
-                let tolerance = (scale * (2. * f64::from(f32::EPSILON)))
-                    .min($precise::splat(span.start.distance(span.end) * 1e-3))
-                    + (span.end - span.start).abs() * f64::from(f32::EPSILON);
+                let rounding = (scale * (2. * f64::from(f32::EPSILON)))
+                    .min($precise::splat(span_len * 1e-3))
+                    + span_delta.abs() * f64::from(f32::EPSILON);
+                let entry_slack = if link.progress < 1. {
+                    let ratio = $crate::traversal::WAYPOINT_TOLERANCE / span_len;
+                    let factor = if ratio >= 1. {
+                        1.
+                    } else {
+                        (remaining / (1. - ratio)).min(1.)
+                    };
+                    $crate::traversal::WAYPOINT_TOLERANCE * factor
+                } else {
+                    0.
+                };
+                let tolerance = rounding + $precise::splat(entry_slack);
                 if (position - expected).abs().cmpgt(tolerance).any() {
                     return Err($crate::NavQueryError::InvalidLinkPosition);
                 }

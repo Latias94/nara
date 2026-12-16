@@ -386,7 +386,8 @@ impl NavAgent3d {
     }
 
     fn entry_tolerance(&self, start: DVec3) -> f64 {
-        (start.abs().max_element() * f64::from(f32::EPSILON) * 2.).max(0.0001)
+        (start.abs().max_element() * f64::from(f32::EPSILON) * 2.)
+            .max(crate::traversal::WAYPOINT_TOLERANCE)
     }
 
     fn next_waypoint(&self) -> Option<DVec3> {
