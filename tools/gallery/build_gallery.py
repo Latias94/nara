@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -40,9 +41,9 @@ def _collect(entry: Entry, output: Path, captures: Path, web_demos: Path) -> dic
         images.append({"url": url, "caption": _caption(entry, name), "primary": name == entry.primary_capture})
     demo = None
     source = web_demos / entry.slug if web_demos else None
-    if entry.web_export and source and source.exists():
+    if entry.web_export and source and (source.exists() or source.is_symlink()):
         try:
-            validate_web_bundle(source)
+            validate_web_bundle(source, kind=entry.export_kind)
         except (OSError, ValueError) as error:
             raise ValueError(f"{entry.slug}: incomplete Web export: {error}") from error
         shutil.copytree(source, output / "demos" / entry.slug)
@@ -53,6 +54,8 @@ def _collect(entry: Entry, output: Path, captures: Path, web_demos: Path) -> dic
         "command": "\n".join(filter(None, [entry.prepare, entry.run])),
         "images": images, "capture_size": entry.capture_size,
         "web_export": entry.web_export, "web_demo": demo,
+        "controls": entry.controls, "source": entry.source,
+        "web_kind": entry.export_kind, "web_group": entry.web_group,
     }
 
 
@@ -60,52 +63,93 @@ def _image_link(item: dict, image: dict, *, feature: bool = False) -> str:
     width, height = item["capture_size"]
     label = escape(image["caption"])
     url = image["url"]
-    title = escape(item["title"])
     loading = "eager" if feature else "lazy"
-    detail = f'<span class="feature-caption">{title}<span aria-hidden="true">↗</span></span>' if feature else ""
     return (f'<a class="capture" href="{url}" data-preview="example-{item["slug"]}" aria-label="Open {label}">'
-            f'<img src="{url}" alt="{label}" width="{width}" height="{height}" loading="{loading}">'
-            f"{detail}</a>")
+            f'<img src="{url}" alt="{label}" width="{width}" height="{height}" loading="{loading}"></a>')
 
 
-def _card(item: dict) -> str:
+def _landscape() -> str:
+    # A wireframe landscape for builds without the optional capture artifacts.
+    lines = ''.join(f'<path d="M0 {190+i*5} Q230 {45+i*13} 420 {198+i*5} T740 {155+i*7} '
+                    f'T1080 {107+i*8} T1440 {189+i*4}"/>' for i in range(36))
+    return f"""<svg class="landscape" viewBox="0 0 1200 360" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
+      <circle cx="860" cy="148" r="88" fill="currentColor"/>
+      <g fill="none" stroke="currentColor" opacity=".65">{lines}</g></svg>"""
+
+
+def _card(item: dict, commit: str) -> str:
+    slug = item["slug"]
     images = item["images"]
-    primary = next((image for image in images if image["primary"]), images[0] if images else None)
-    media = _image_link(item, primary) if primary else ""
-    secondary = [_image_link(item, image) for image in images if image != primary]
-    strip = f'<div class="capture-strip">{"".join(secondary)}</div>' if secondary else ""
-    play = f'<a class="launch" href="{item["web_demo"]}">Launch WebGPU demo <span aria-hidden="true">↗</span></a>' if item["web_demo"] else ""
-    if not play and item["web_export"]:
-        play = '<p>Supports WebGPU export; no playable demo in this build.</p>'
-    return f"""<article class="card" id="example-{item['slug']}" data-card data-slug="{item['slug']}"
+    demo = item["web_demo"]
+    media = _image_link(item, images[0]) if images else '<div class="placeholder">No capture</div>'
+    strip = ''.join(_image_link(item, image) for image in images[1:])
+    badge = '<span class="live">WebGPU</span>' if demo else ''
+    source = item["source"]
+    source_url = ""
+    if source:
+        kind = "tree" if (REPO / source).is_dir() else "blob"
+        source_url = f"{SOURCE_URL}/{kind}/{commit}/{quote(source)}"
+    action = (f'<a class="launch" data-route="{slug}" href="{demo}">Run in Gallery →</a>' if demo else
+              f'<a class="launch enhanced" data-route="{slug}" href="#example-{slug}">View example →</a>')
+    return f"""<article class="card" id="example-{slug}" data-card data-slug="{slug}"
          data-category="{escape(item['category'])}" data-web-export="{str(item['web_export']).lower()}"
-         data-web-demo="{str(bool(item['web_demo'])).lower()}">
-  {media}
+         data-web-demo="{str(bool(demo)).lower()}" data-kind="{item['web_kind']}"
+         data-size="{' / '.join(map(str, item['capture_size']))}" data-controls="{escape(item['controls'])}"
+         data-source="{escape(source_url)}" data-features="{escape(' '.join(item['features']))}">
+  <div class="cover">{media}{badge}</div>
   <div class="card-content">
-    <p class="category">{escape(item['category'])}</p>
+    <span class="category">{escape(item['category'])}</span>
     <h3>{escape(item['title'])}</h3>
     <p>{escape(item['description'])}</p>
-    {strip}
-    {play}
+    <div class="capture-strip">{strip}</div>
+    {action}
     <details>
       <summary>Cargo command</summary>
       <pre><code>{escape(item['command'])}</code></pre>
-      <button type="button" data-copy hidden>Copy command</button>
+      <button type="button" data-copy class="enhanced">Copy command</button>
     </details>
   </div>
 </article>"""
 
 
+def _group(category: str, items: list[dict]) -> str:
+    links = []
+    for item in items:
+        if item["category"] == category:
+            slug = item["slug"]
+            dot = '<span class="dot" aria-label="Playable WebGPU"></span>' if item["web_demo"] else ''
+            links.append(f'<a href="#example-{slug}" data-route="{slug}">{escape(item["title"])}{dot}</a>')
+    return f'<section class="group"><h2>{escape(category)}</h2>{"".join(links)}</section>'
+
+
+def _hero(items: list[dict]) -> str:
+    scenes = {item["slug"]: item for item in items if item["images"]}
+    featured = scenes.get("ghibli_seasons") or scenes.get("render_foundry") or next(iter(scenes.values()), None)
+    media = _image_link(featured, featured["images"][0], feature=True) if featured else _landscape()
+    title = escape(featured["title"]) if featured else "Nara examples"
+    eyebrow = "Featured scene" if featured else "Nara Engine"
+    action = '<a class="primary" href="#examples">Browse examples ↓</a>'
+    if featured and featured["web_demo"]:
+        action = (f'<a class="primary" data-route="{featured["slug"]}" href="{featured["web_demo"]}">'
+                  'Launch flagship WebGPU demo →</a>')
+    return f"""<section class="hero" aria-labelledby="page-title">
+      {media}
+      <div><span class="category">{eyebrow}</span>
+        <h1 id="page-title">{title}</h1>
+        <p>Explore Nara’s rendering, physics and UI through playable WebGPU demos and captured scenes.</p>
+        {action}
+      </div>
+    </section>"""
+
+
 def _page(items: list[dict], commit: str) -> str:
-    featured = next((item for item in items if item["slug"] == "render_foundry" and item["images"]), None)
-    if featured is None:
-        featured = next((item for item in items if item["images"]), None)
-    image = _image_link(featured, featured["images"][0], feature=True) if featured else ""
-    tabs = "\n".join(f'<button type="button" aria-pressed="{str(category == "All").lower()}" '
-                     f'data-filter="{escape(category)}">'
-                     f'{"Playable WebGPU" if category == "WebGPU" else escape(category)}</button>'
-                     for category in ("All", *CATEGORIES))
-    cards = "\n".join(map(_card, items))
+    categories = [category for category in CATEGORIES if any(item["category"] == category for item in items)]
+    groups = "\n".join(_group(category, items) for category in categories)
+    tabs = "\n".join(f'<button aria-pressed="{str(category == "All").lower()}" '
+                     f'data-filter="{escape(category)}">{escape(category)}</button>'
+                     for category in ("All", *categories))
+    cards = "\n".join(_card(item, commit) for item in items)
+    playable = sum(bool(item["web_demo"]) for item in items)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -116,47 +160,82 @@ def _page(items: list[dict], commit: str) -> str:
   <link rel="stylesheet" href="gallery.css">
   <script src="gallery.js" defer></script>
 </head>
-<body>
-  <a class="skip" href="#examples">Skip to examples</a>
-  <header class="topbar layout">
-    <a class="wordmark" href="./" aria-label="Nara gallery home">NARA</a>
+<body id="overview">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="topbar">
+    <a class="wordmark" href="#overview" aria-label="Nara gallery home">
+      <svg aria-hidden="true" width="32" height="26" viewBox="0 0 32 26" fill="currentColor">
+        <path d="M0 25 11 1h5l6 13 5-13h5L22 25h-2L13.5 10 7 25z"/></svg>NARA</a>
+    <span class="badge">Examples</span>
+    <button id="menu" class="enhanced" aria-expanded="false" aria-controls="sidebar">☰ Examples</button>
+    <span id="count" role="status">{len(items)} examples · {playable} WebGPU</span>
     <nav aria-label="Gallery">
-      <a href="{SOURCE_URL}">Source on GitHub</a>
-      <button type="button" id="theme" hidden>Change theme</button>
+      <a href="#overview">Overview</a>
+      <a href="{SOURCE_URL}">GitHub ↗</a>
+      <button id="theme" class="enhanced">Light</button>
     </nav>
   </header>
-  <main class="layout" id="examples">
-    <section class="hero" aria-labelledby="page-title">
-      <div>
-        <h1 id="page-title">Nara Example Gallery</h1>
-        <p>Explore rendered scenes, run the examples with Cargo, or play an available WebGPU demo in your browser.</p>
+  <div id="shade" hidden></div>
+  <aside id="sidebar" aria-label="Examples">
+    <div class="tools enhanced">
+      <label class="search">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <circle cx="8" cy="8" r="6"/><path d="m13 13 5 5"/></svg>
+        <input id="search" type="search" aria-label="Search examples" placeholder="Search examples" autocomplete="off">
+        <kbd>/</kbd>
+      </label>
+      <div class="quick" role="group" aria-label="Availability">
+        <button data-mode="all" aria-pressed="true">All</button>
+        <button data-mode="playable" aria-pressed="false">Playable WebGPU</button>
       </div>
-      {image}
-    </section>
-    <section class="catalog" aria-labelledby="catalog-title">
-      <div class="catalog-heading">
+    </div>
+    <nav aria-label="Example categories">
+      <a href="#overview" aria-current="page"><span aria-hidden="true">▦</span> Overview</a>
+      {groups}
+      <p id="no-links" hidden>No matching examples.</p>
+    </nav>
+  </aside>
+  <main id="main" tabindex="-1">
+    <div id="overview-view">
+      {_hero(items)}
+      <section id="examples" aria-labelledby="catalog-title">
         <h2 id="catalog-title">Browse examples</h2>
-        <label class="search" hidden><span class="visually-hidden">Search examples</span>
-          <input id="search" type="search" placeholder="Search examples" autocomplete="off">
-        </label>
+        <div class="filters enhanced" role="group" aria-label="Filter by category">{tabs}</div>
+        <p id="empty" role="status" hidden>No examples match your filters.</p>
+        <div class="grid">{cards}</div>
+      </section>
+    </div>
+    <section id="stage" aria-labelledby="stage-title" hidden>
+      <div class="row"><div><a href="#overview">Overview</a> / <span id="breadcrumb"></span></div>
+        <nav aria-label="Switch example"><a id="prev">← Prev</a><a id="next">Next →</a></nav></div>
+      <div class="row stage-header">
+        <h2 id="stage-title" tabindex="-1"></h2><span id="status"></span>
+        <div class="actions">
+          <button id="reload">Reload</button><button id="fullscreen">Fullscreen</button>
+          <a id="standalone" target="_blank" rel="noopener">Open standalone ↗</a>
+        </div>
       </div>
-      <div class="filters" role="group" aria-label="Filter examples" hidden>
-        {tabs}
+      <p id="notice" role="status" hidden></p>
+      <div class="stage-viewport">
+        <div id="poster"></div>
+        <div id="loading" role="status" hidden>Starting WebGPU demo…</div>
       </div>
-      <p id="empty" role="status" hidden>No examples match your filters.</p>
-      <div class="grid">
-        {cards}
-      </div>
+      <div id="controls" hidden><strong>Controls</strong> <kbd></kbd></div>
+      <p id="description"></p>
+      <div class="row"><div id="features"></div><a id="source">View source on GitHub ↗</a></div>
+      <section id="captures"><h3>Captures</h3><div class="capture-strip"></div></section>
+      <section id="local"><div class="row"><h3>Run locally</h3><button data-copy>Copy command</button></div>
+        <pre><code></code></pre></section>
     </section>
+    <footer><a href="manifest.json">Gallery data (JSON)</a> ·
+      Source commit <a href="{SOURCE_URL}/commit/{commit}"><code>{commit[:12]}</code></a>
+    </footer>
   </main>
-  <footer class="layout"><a href="manifest.json">Gallery data (JSON)</a> ·
-    Source commit <a href="{SOURCE_URL}/commit/{commit}"><code>{commit[:12]}</code></a>
-  </footer>
   <dialog id="preview" aria-labelledby="preview-caption">
     <div class="preview-controls">
-      <button type="button" id="preview-prev" aria-label="Previous screenshot">←</button>
-      <button type="button" id="preview-next" aria-label="Next screenshot">→</button>
-      <button type="button" id="preview-close" autofocus>Close</button>
+      <button id="preview-prev" aria-label="Previous screenshot">←</button>
+      <button id="preview-next" aria-label="Next screenshot">→</button>
+      <button id="preview-close" autofocus>Close</button>
     </div>
     <figure><img alt="" id="preview-image"><figcaption id="preview-caption"></figcaption></figure>
   </dialog>

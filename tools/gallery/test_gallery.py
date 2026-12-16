@@ -3,16 +3,21 @@ from dataclasses import replace
 from html.parser import HTMLParser
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import zlib
 
 from tools.ci.cargo_commands import REPO
+from tools.gallery import capture_showcases, export_first_game, export_web_demos as exporter
+from tools.gallery.web_bundle import validate_web_bundle
 from tools.gallery.build_gallery import build
 from tools.gallery.check_screenshots import (
     GALLERY_BASELINE, PNG_SIGNATURE, Limits, check_captures, compare_paths, load_baseline, read_png,
@@ -147,6 +152,255 @@ required-features = ["required"]
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
         return bundle, pack
+
+    def test_extended_manifest_and_target_validation(self):
+        self.repository()
+        self.manifest.write_text(MANIFEST + '''controls = "WASD · Move"
+source = "examples/fixture.rs"
+web_kind = "example"
+web_features = ["dev"]
+web_group = "examples-3d-dev"
+capture_cmd = "cargo test --locked -- --exact {output_dir}"
+''', encoding="utf-8")
+        entry, = read_entries(self.manifest)
+        self.assertEqual(entry.controls, "WASD · Move")
+        self.assertEqual(entry.web_group, "examples-3d-dev")
+        validate_targets([entry, replace(entry, source="examples", run=entry.run + " -- --play")], self.root)
+        for change, diagnostic in (
+            ({"web_features": []}, "missing required features"),
+            ({"web_features": ["lost"]}, "unknown Cargo feature"),
+            ({"capture_cmd": "cargo test -- --locked"}, "locked Cargo"),
+            ({"capture_cmd": "cargo build --locked"}, "locked Cargo"),
+            ({"capture_cmd": "cargo test --locked --test missing"}, "unknown Cargo test"),
+            ({"capture_cmd": "cargo run --locked {output_dir}"}, "after --"),
+            ({"capture_cmd": "", "run": entry.run + " -- --play"}, "no runtime arguments"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, diagnostic):
+                validate_targets([replace(entry, **change)], self.root)
+
+    def test_manifest_extension_schema(self):
+        entry, = read_entries(self.manifest)
+        self.assertEqual(entry.web_features, [])
+        self.assertEqual(entry.export_kind, "project")
+        for fields in (
+            {"web_kind": "other"}, {"web_kind": "project", "web_export": False},
+            {"web_features": ["dev"]}, {"web_kind": "example", "web_features": ["dev", "dev"]},
+            {"web_kind": "example", "web_features": ["dev/feature"]}, {"web_features": "dev"},
+            {"web_kind": "example", "web_project": "reference-game"}, {"web_group": "two words"},
+            {"controls": "line\nbreak"}, {"source": 1}, {"automated": False, "capture_cmd": "cargo test --locked"},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                text = MANIFEST
+                for key, value in fields.items():
+                    text = text.replace(f"{key} = true\n", "") + f"{key} = {json.dumps(value)}\n"
+                self.manifest.write_text(text, encoding="utf-8")
+                read_entries(self.manifest)
+
+    def test_source_and_project_paths(self):
+        self.repository()
+        self.manifest.write_text(MANIFEST + 'web_project = "game"\n', encoding="utf-8")
+        entry, = read_entries(self.manifest)
+        game = self.root / "game"
+        game.mkdir()
+        for name in ("nara.toml", "Cargo.toml"):
+            with self.assertRaisesRegex(ValueError, name):
+                validate_targets([entry], self.root)
+            (game / name).touch()
+        validate_targets([entry, replace(entry, web_project="fixture:first_game")], self.root)
+        for value in ("../game", "game/../game", game.as_posix(), "C:/game", "missing", "fixture:other"):
+            for field in ("web_project", "source"):
+                with self.subTest(value=value, field=field), self.assertRaisesRegex(ValueError, field):
+                    validate_targets([replace(entry, **{field: value})], self.root)
+
+    def test_escaping_symlinks(self):
+        self.repository()
+        entry, = read_entries(self.manifest)
+        bundle, _ = self.web_export()
+        with TemporaryDirectory() as outside:
+            try:
+                (self.root / "escape").symlink_to(outside, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"symlinks unavailable: {error}")
+            for field in ("source", "web_project"):
+                with self.assertRaisesRegex(ValueError, field):
+                    validate_targets([replace(entry, **{field: "escape"})], self.root)
+            (bundle / "link").symlink_to(bundle / "style.css")
+            for kind in ("project", "example"):
+                with self.assertRaisesRegex(ValueError, "symlink"):
+                    validate_web_bundle(bundle, kind=kind)
+
+    def test_bundle_kinds_and_recursive_imports(self):
+        bundle, pack = self.web_export()
+        validate_web_bundle(bundle)
+        for kind in ("project", "example"):
+            for name, content, diagnostic in (
+                ("game_bg.wasm", b"not wasm!", "WebAssembly"),
+                ("game_bg.wasm", b"\0asm\x01\0\0\0", "WebAssembly"),
+                ("boot.js", None, "missing file"),
+                ("style.css", b"", "empty file"),
+                ("index.html", b'<script src="./boot.js"></script>', "as a module"),
+                ("snippets/helpers.js", b"export * from '../../outside.js';", "escapes"),
+                ("snippets/helpers.js", b"import('./missing.js');", "missing file"),
+                ("snippets/helpers.js", b"import '/outside.js';", "relative module"),
+                ("snippets/helpers.js", b"import('https://example.invalid/code.js');", "relative module"),
+            ):
+                with self.subTest(kind=kind, name=name, content=content):
+                    path = bundle / name
+                    original = path.read_bytes()
+                    if content is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(content)
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        validate_web_bundle(bundle, kind=kind)
+                    path.write_bytes(original)
+        for name in (pack, "assets.manifest", "manifest.json"):
+            (bundle / name).unlink()
+        validate_web_bundle(bundle, kind="example")
+        with self.assertRaisesRegex(ValueError, "assets.manifest"):
+            validate_web_bundle(bundle)
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            validate_web_bundle(bundle, kind="bogus")
+
+    def test_stage_metadata_and_progressive_links(self):
+        self.capture_set()
+        bundle, pack = self.web_export()
+        for name in (pack, "assets.manifest", "manifest.json"):
+            (bundle / name).unlink()
+        entry, = read_entries(self.manifest)
+        entry = replace(entry, web_kind="example", controls='A & D <move> "jump"',
+                        source='examples/a&b #1.rs', web_group="examples-3d-dev")
+        site = self.root / "site"
+        build([entry], site, self.captures, bundle.parent, require_web_demos=True)
+        html = (site / "index.html").read_text(encoding="utf-8")
+        links = Links()
+        links.feed(html)
+        self.assertTrue({"sidebar", "overview-view", "stage", "stage-title", "prev", "next", "reload",
+                         "fullscreen", "standalone", "controls", "source", "preview", "example-fixture"} <= set(links.ids))
+        self.assertIn('class="stage-viewport"', html)
+        self.assertIn('href="#example-fixture" data-route="fixture"', html)
+        self.assertIn('href="demos/fixture/index.html">Run in Gallery', html)
+        self.assertIn('A &amp; D &lt;move&gt; &quot;jump&quot;', html)
+        self.assertIn('examples/a%26b%20%231.rs', html)
+        self.assertEqual(html.count('class="group"'), 1)
+        self.assertNotIn('data-filter="2D"', html)
+        self.assertIn('data-filter="3D &amp; PBR"', html)
+        data, = json.loads((site / "manifest.json").read_text(encoding="utf-8"))["examples"]
+        for field in ("controls", "source", "web_kind", "web_group"):
+            self.assertEqual(data[field], getattr(entry, field))
+        for path in (site / "gallery.css", site / "gallery.js", *exporter.SHELL.iterdir()):
+            self.assertNotRegex(path.read_text(encoding="utf-8"), r"https?://")
+
+    @unittest.skipUnless(shutil.which("node"), "Node is unavailable")
+    def test_javascript_syntax(self):
+        for path in (exporter.SHELL / "boot.js", exporter.SHELL.parent / "gallery.js"):
+            subprocess.run(["node", "--check", str(path)], check=True)
+
+    def test_capture_commands_and_prepare_preserve_runtime_arguments(self):
+        entry, = read_entries(self.manifest)
+        output = self.root / "captures with spaces"
+        destination = str(output / entry.slug)
+        with patch.object(subprocess, "run") as run:
+            capture_showcases.capture(replace(entry, prepare="cargo run --locked -- cook game --trusted",
+                                              capture_cmd="cargo test --locked -- --dir={output_dir}"), output)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0].args[0][-3:], ["cook", "game", "--trusted"])
+            self.assertEqual(run.call_args.args[0], ["cargo", "test", "--locked", "--", "--dir=" + destination])
+            self.assertEqual(run.call_args.kwargs["env"]["NARA_GALLERY_OUTPUT_DIR"], destination)
+            run.reset_mock()
+            capture_showcases.capture(entry, output)
+            self.assertEqual(run.call_args_list[0].args[0][-2:], ["--", "--help"])
+            self.assertEqual(run.call_args.args[0][-3:], ["--verify", "--output-dir", destination])
+
+    def test_demo_selection_and_project_lock(self):
+        entry, = read_entries(self.manifest)
+        other = replace(entry, slug="other", web_group="projects")
+        entries = [entry, other, replace(entry, slug="native", web_export=False)]
+        self.assertEqual(exporter.select_demos(entries, group="projects"), [other])
+        self.assertEqual(exporter.select_demos(entries, ["other", "fixture", "other"]), [entry, other])
+        with self.assertRaises(ValueError):
+            exporter.select_demos(entries, ["native"])
+        lock = self.root / "Cargo.lock"
+        lock.write_bytes(b"pinned")
+        with patch.object(subprocess, "run", side_effect=lambda *a, **kw: lock.write_bytes(b"changed")):
+            with self.assertRaisesRegex(ValueError, "Cargo.lock"):
+                exporter._export_project(Path("nara"), self.root, self.root / "demo")
+
+    def test_standalone_export_and_atomic_failure(self):
+        entry, = read_entries(self.manifest)
+        entry = replace(entry, web_kind="example", web_features=["dev", "required"])
+        output = self.root / "demos/fixture"
+        target = self.root / "target"
+        bundle, _ = self.web_export()
+
+        def build_tool(args, **kwargs):
+            if args[0] == "wasm-bindgen":
+                staging = Path(args[args.index("--out-dir") + 1])
+                (staging / "game.js").write_text("export function nara_example_start() {}", encoding="utf-8")
+                shutil.copyfile(bundle / "game_bg.wasm", staging / "game_bg.wasm")
+
+        with patch.dict(os.environ, CARGO_TARGET_DIR=str(target)), patch.object(shutil, "which", return_value="opt"), \
+                patch.object(subprocess, "run", side_effect=build_tool) as run:
+            exporter.export(entry, None, self.root, output)
+            cargo, bindgen, optimizer = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(cargo, ["cargo", "+1.100.0", "build", "--locked", "--target", "wasm32-unknown-unknown",
+                                     "--profile", "wasm-release", "--example", "fixture", "--no-default-features",
+                                     "--features", "dev,required"])
+            self.assertEqual(Path(bindgen[1]), target / "wasm32-unknown-unknown/wasm-release/examples/fixture.wasm")
+            self.assertEqual(optimizer[:2], ["opt", "-Os"])
+            self.assertIn('aria-label="A &lt; B &amp; C"', (output / "index.html").read_text(encoding="utf-8"))
+            (bundle / "game_bg.wasm").write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "WebAssembly"):
+                exporter.export(entry, None, self.root, output)
+            validate_web_bundle(output, kind="example")
+            self.assertEqual(list(output.parent.iterdir()), [output])
+
+    def test_first_game_wrapper_and_direct_project_export(self):
+        bundle, _ = self.web_export()
+        output = self.root / "out/first_game"
+        cli = self.root / "nara"
+
+        def fake_cli(args, **kwargs):
+            if args[0] == str(cli):
+                self.assertEqual(args[1], "export")
+                self.assertEqual(args[3:6], ["--target", "web", "--out"])
+                self.assertEqual(args[-1], "--trusted")
+                self.assertIn("Nara First Game", (Path(args[2]) / "nara.toml").read_text(encoding="utf-8"))
+                shutil.copytree(bundle, args[6])
+
+        with patch.object(subprocess, "run", side_effect=fake_cli) as run:
+            export_first_game.export(cli, self.root / "scratch", output)
+            self.assertEqual(run.call_count, 3)
+            tree = ["cargo", "+1.100.0", "tree", "--target", "wasm32-unknown-unknown", "--prefix", "none"]
+            self.assertEqual(run.call_args_list[0].args[0], tree)
+            self.assertEqual(run.call_args_list[1].args[0], tree + ["--locked"])
+            validate_web_bundle(output)
+            self.assertFalse(any((self.root / "scratch").iterdir()))
+
+            project = self.root / "reference-game"
+            project.mkdir()
+            (project / "nara.toml").write_text('name = "Nara First Game"', encoding="utf-8")
+            (project / "Cargo.toml").touch()
+            (project / "Cargo.lock").write_bytes(b"pinned")
+            entry, = read_entries(self.manifest)
+            with patch.object(exporter, "REPO", self.root):
+                exporter.export(replace(entry, web_project="reference-game"), cli, self.root, output)
+                self.assertEqual(Path(run.call_args.args[0][2]), project)
+                implicit = replace(entry, run="cargo run --locked --manifest-path reference-game/Cargo.toml --bin game")
+                self.assertEqual(exporter.project_directory(implicit, self.root), project)
+            validate_web_bundle(output)
+
+    def test_capture_cli_orders_repeated_selection_and_all(self):
+        entry, = read_entries(self.manifest)
+        entries = [entry, replace(entry, slug="second"), replace(entry, slug="third")]
+        for selection, expected in (([], entries), (["--all"], entries),
+                                    (["--showcase", "third", "--showcase", "fixture"], entries[::2])):
+            with patch.object(sys, "argv", ["capture", "--out", str(self.captures), *selection]), \
+                    patch.object(capture_showcases, "read_entries", return_value=entries), \
+                    patch.object(capture_showcases, "validate_targets"), \
+                    patch.object(capture_showcases, "capture") as run, contextlib.redirect_stdout(StringIO()):
+                self.assertEqual(capture_showcases.main(), 0)
+                self.assertEqual([call.args[0] for call in run.call_args_list], expected)
 
     def test_manifest_validates_feature_alias_and_real_example(self):
         self.repository()
