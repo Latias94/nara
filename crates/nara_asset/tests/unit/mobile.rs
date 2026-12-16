@@ -207,7 +207,7 @@ fn etc2_overflow_selects_t_h_and_planar_modes() {
     }
 }
 
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 #[test]
 fn nimg_v1_mobile_directory_round_trips_and_rejects_bad_ranges() {
     use crate::image::{NimgCompression, NimgEncodeOptions};

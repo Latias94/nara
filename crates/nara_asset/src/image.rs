@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc};
 
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 mod cooked;
 mod mobile;
 pub use mobile::{decode_block_compressed_to_rgba8, decode_mobile_block_rgba8};
@@ -19,7 +19,7 @@ mod runtime_loader;
 #[cfg(all(feature = "authoring", any(feature = "image-import", feature = "cook")))]
 mod source_import;
 
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 pub use cooked::{
     CookedImageError, CookedImageHeader, CookedImageMip, NimgCompression, NimgEncodeOptions,
     NimgPayloadCodec,

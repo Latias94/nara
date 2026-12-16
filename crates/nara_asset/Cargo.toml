@@ -17,15 +17,13 @@ nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
 ron = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 zstd = { version = "0.14", default-features = false, optional = true }
-
-[target.'cfg(target_family = "wasm")'.dependencies]
-ruzstd = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
@@ -37,7 +35,6 @@ notify = { workspace = true, optional = true }
 [dev-dependencies]
 postcard = { workspace = true, features = ["use-std"] }
 ron.workspace = true
-ruzstd.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
@@ -53,7 +50,8 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 default = []
 authoring = ["serde", "dep:ron", "nara_core/native-fs"]
 cook = ["cooked", "heightfield-import", "mip-bake"]
-cooked = ["dep:js-sys", "dep:lz4_flex", "dep:ruzstd", "dep:wasm-bindgen", "dep:zstd"]
+cooked = ["cooked-portable", "dep:zstd"]
+cooked-portable = ["dep:js-sys", "dep:lz4_flex", "dep:ruzstd", "dep:wasm-bindgen"]
 heightfield-import = ["authoring", "dep:image"]
 hot-reload = ["image-import", "dep:notify"]
 image-import = ["runtime", "dep:image"]

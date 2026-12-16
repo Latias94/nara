@@ -4,7 +4,7 @@ use crate::{AssetProductRef, zstd_frame};
 
 use super::{NpakError, resize_bytes};
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "cooked"))]
 pub(super) fn decode(
     encoded: &[u8],
     expected: usize,
@@ -19,7 +19,7 @@ pub(super) fn decode(
     Ok(decoded)
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", not(feature = "cooked")))]
 pub(super) use portable::decode;
 
 fn frame_window(
@@ -59,7 +59,7 @@ pub(super) fn staged_workspace(
     Ok(workspace.max(expected))
 }
 
-#[cfg(any(target_family = "wasm", test))]
+#[cfg(any(target_family = "wasm", not(feature = "cooked"), test))]
 mod portable {
     use super::*;
 

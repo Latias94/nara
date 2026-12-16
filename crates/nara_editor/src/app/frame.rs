@@ -48,12 +48,16 @@ impl EditorApp {
         set_value(
             store,
             "nara.scene.menus",
-            menu_bar_items(self.workspace.as_ref()),
+            menu_bar_items(
+                self.workspace.as_ref(),
+                self.viewport.can_cycle_shading_3d(),
+            ),
         );
         let rows = palette_items(
             &mut self.palette_index,
             get_str(store, "nara.palette.query").unwrap_or(""),
             self.workspace.as_ref(),
+            self.viewport.can_cycle_shading_3d(),
         );
         set_value(store, "nara.palette.rows", rows);
 
@@ -90,13 +94,9 @@ impl EditorApp {
                 UiValue::U64(tool_to_id(self.viewport.tool)),
             );
             let badge = if ws.status.is_playing() {
-                format!(
-                    "PLAYING · {} · {}",
-                    self.viewport.mode.label(),
-                    ws.status.label()
-                )
+                format!("PLAYING · {}", ws.status.label())
             } else {
-                format!("{} · {:?}", self.viewport.mode.label(), self.viewport.tool)
+                format!("{:?}", self.viewport.tool)
             };
             set_str(store, "nara.scene.hud_badge", badge);
             set_str(
@@ -110,6 +110,9 @@ impl EditorApp {
             } else {
                 ws.delivery_summary()
             };
+            if let Some(issue) = ws.preview_assets().diagnostics().next() {
+                status.push_str(&format!(" · {issue}"));
+            }
             let proposals = ws.documents.queued_proposals().len();
             if proposals != 0 {
                 use std::fmt::Write as _;

@@ -6,6 +6,7 @@ use super::in_unit_interval;
 
 /// The lighting model authored for a 3D material.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
 pub enum ShadingModel3d {
     #[default]
     Pbr,
@@ -13,6 +14,7 @@ pub enum ShadingModel3d {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
 pub enum TextureUvSet {
     #[default]
     Uv0,
@@ -30,6 +32,8 @@ pub enum TextureUvSet {
 /// v' = -sin(r) * sx * u + cos(r) * sy * v + oy
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", serde(default, deny_unknown_fields))]
 pub struct UvTransform2d {
     pub offset: Vec2,
     pub scale: Vec2,
@@ -67,12 +71,25 @@ impl Default for UvTransform2d {
 
 /// A texture binding and its sampling parameters for a mesh UV stream.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", serde(deny_unknown_fields))]
 pub struct TextureBinding3d {
+    #[cfg_attr(feature = "authoring", serde(deserialize_with = "image_product"))]
     pub texture: TextureRef,
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub sampler: SamplerDescriptor,
     /// The effective mesh UV stream, including any authored UV set override.
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub uv_set: TextureUvSet,
+    #[cfg_attr(feature = "authoring", serde(default))]
     pub uv_transform: UvTransform2d,
+}
+
+#[cfg(feature = "authoring")]
+fn image_product<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<TextureRef, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(TextureRef::product)
 }
 
 impl From<TextureRef> for TextureBinding3d {
@@ -94,6 +111,8 @@ impl From<TextureRef> for Option<TextureBinding3d> {
 
 /// The shading model, factors, and texture inputs of a 3D material.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", serde(default, deny_unknown_fields))]
 pub struct Material3dDescriptor {
     pub shading_model: ShadingModel3d,
     pub base_color: Color,

@@ -28,6 +28,7 @@ impl EditorApp {
             && let Some(InputEvent::KeyDown { stroke, .. }) = event
             && stroke.modifiers == Modifiers::default()
             && let Some(command) = viewport_shortcut(id, &stroke.key)
+            && (command != CMD_SHADING_3D || self.viewport.can_cycle_shading_3d())
         {
             mutated |= self.execute_command(command, &mut commands);
             response.consumed = true;

@@ -271,7 +271,18 @@ fn prepare_with_retries(request: &ReloadRequest, stop: &AtomicBool) -> Result<Pr
     loop {
         let attempt = prepare_once(request);
         match attempt {
-            Ok(prepared) => return Ok(prepared),
+            Ok(prepared) => {
+                // Model errors carry a usable last-good preview. Retry sharing violations
+                // within the same budget, then publish that preview with its diagnostic.
+                if prepared.assets.needs_retry()
+                    && !stop.load(Ordering::Relaxed)
+                    && let Some(delay) = delays.next()
+                {
+                    thread::sleep(delay);
+                    continue;
+                }
+                return Ok(prepared);
+            }
             Err(error) if is_transient_reload_error(error.as_ref()) => {
                 let Some(delay) = delays.next() else {
                     return Err(error);
@@ -334,10 +345,12 @@ fn prepare_once(request: &ReloadRequest) -> Result<PreparedReload> {
         None
     };
     let source = DirAssetSource::new(project.directory())?;
-    let assets = PreviewAssets::load(
+    let root = nara_asset::AssetSourcePath::new(project.manifest().paths.assets.as_str())?;
+    let assets = PreviewAssets::load_scoped(
         preview.as_ref().unwrap_or(active).preview_scene(),
         &source,
         project.asset_database(),
+        nara_asset::AssetPathScope::under(root),
         &request.assets,
     )?;
     Ok(PreparedReload {

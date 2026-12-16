@@ -1,6 +1,88 @@
 use super::*;
 
 #[test]
+fn pipelined_requests_keep_executor_order() {
+    const BURST: usize = 64;
+    const { assert!(REQUEST_QUEUE_CAPACITY >= BURST) };
+    let input: String = (0..BURST)
+        .map(|id| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":"ping"})))
+        .collect();
+    let mut output = Vec::new();
+    serve_io(
+        Path::new("."),
+        &McpOptions::default(),
+        None,
+        io::Cursor::new(input),
+        &mut output,
+    )
+    .unwrap();
+    let mut replies = std::str::from_utf8(&output).unwrap().lines();
+    for id in 0..BURST {
+        let reply: Value = serde_json::from_str(replies.next().unwrap()).unwrap();
+        assert_eq!(reply, json!({"jsonrpc":"2.0","id":id,"result":{}}));
+    }
+    assert_eq!(replies.next(), None);
+}
+
+#[test]
+fn mcp_dual_queue_saturation_preserves_accepted_replies() {
+    struct Input(io::Cursor<String>, mpsc::Sender<()>);
+    impl io::Read for Input {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Drop for Input {
+        fn drop(&mut self) {
+            let _ = self.1.send(());
+        }
+    }
+    struct Output(Option<mpsc::Receiver<()>>, Vec<u8>);
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            // Hold the first write until the reader exhausts both bounded queues.
+            if let Some(done) = self.0.take() {
+                done.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            self.1.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let (done, wait) = mpsc::channel();
+    let input = (0..REQUEST_QUEUE_CAPACITY + REPLY_QUEUE_CAPACITY + 4)
+        .map(|id| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":"ping"})))
+        .collect();
+    let mut output = Output(Some(wait), Vec::new());
+    let error = serve_io(
+        Path::new("."),
+        &McpOptions::default(),
+        None,
+        BufReader::new(Input(io::Cursor::new(input), done)),
+        &mut output,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let mut replies: Vec<Value> = serde_json::Deserializer::from_slice(&output.1)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    replies.sort_by_key(|r| r["id"].as_u64().unwrap());
+    // The first 64 calls are always accepted. Later calls can alternate between
+    // acceptance and rejection, but only the final unqueueable rejection is lost.
+    assert!(replies.len() >= REQUEST_QUEUE_CAPACITY + REPLY_QUEUE_CAPACITY);
+    for (id, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["id"], id);
+        if id < REQUEST_QUEUE_CAPACITY || reply.get("result").is_some() {
+            assert_eq!(reply["result"], json!({}));
+        } else {
+            assert_eq!(reply["error"]["code"], -32001);
+        }
+    }
+}
+
+#[test]
 fn cancellation_notification_targets_the_matching_request() {
     let (send, receive) = mpsc::sync_channel(4);
     let input = std::io::Cursor::new(b"\

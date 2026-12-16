@@ -107,7 +107,7 @@ pub use runtime::{
     AssetResidency, GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
     RuntimeAssetSource,
 };
-#[cfg(all(feature = "runtime", feature = "cooked"))]
+#[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 pub use runtime::{
     RuntimeAssetRequest, SegmentBudgetConfig, SegmentBudgetLease, SegmentCancellation,
     SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport,

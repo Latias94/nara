@@ -8,12 +8,12 @@ use uuid::Uuid;
 use crate::{AssetProductRef, NpakEntryKind};
 
 mod attachments;
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 mod cooked;
 pub mod glb_export;
 mod material;
 mod mesh;
-#[cfg(all(feature = "runtime", feature = "cooked"))]
+#[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 mod runtime_loader;
 mod skeleton;
 
@@ -21,7 +21,7 @@ pub use crate::AlphaMode;
 pub use attachments::{
     ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind, ModelLocalAxes,
 };
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 pub use cooked::CookedModelAssetError;
 #[cfg(not(target_family = "wasm"))]
 pub use glb_export::write_glb_file;
@@ -37,7 +37,7 @@ pub use mesh::{
     AuxVertexStream3d, Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshAuxVertex,
     MeshMorphTarget, MeshTopology, MorphDelta3d, SubMeshRange, VertexSkin,
 };
-#[cfg(all(feature = "runtime", feature = "cooked"))]
+#[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 pub use runtime_loader::{
     Material3dAssetLoader, MeshAssetLoader, ModelAssetLoader, ModelAssetLoaderError,
     SkeletonAssetLoader, register_model_asset_loaders,

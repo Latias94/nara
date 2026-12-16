@@ -1,5 +1,10 @@
 use std::io;
 
+// Cargo features are additive. Native `cooked` inherits the portable codec even
+// though only the interoperability tests exercise it in this configuration.
+#[cfg(all(feature = "cooked", not(target_family = "wasm"), not(test)))]
+use ruzstd as _;
+
 pub(crate) struct Header {
     pub(crate) content_size: Option<u64>,
     pub(crate) window: u64,
@@ -53,7 +58,7 @@ pub(crate) fn header(encoded: &[u8]) -> io::Result<Header> {
     })
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "cooked"))]
 pub(crate) fn decode_native(encoded: &[u8], output: &mut [u8]) -> io::Result<usize> {
     use zstd::zstd_safe;
 
@@ -65,7 +70,7 @@ pub(crate) fn decode_native(encoded: &[u8], output: &mut [u8]) -> io::Result<usi
     zstd_safe::decompress(output, encoded).map_err(error)
 }
 
-#[cfg(any(target_family = "wasm", test))]
+#[cfg(any(target_family = "wasm", not(feature = "cooked"), test))]
 pub(crate) fn decode_portable(encoded: &[u8], output: &mut [u8], window: u64) -> io::Result<usize> {
     use ruzstd::decoding::StreamingDecoder;
     use std::io::Read;

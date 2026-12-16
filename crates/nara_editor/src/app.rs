@@ -521,7 +521,7 @@ impl HostApp for EditorApp {
 }
 
 pub(crate) fn seed_scene_store(store: &mut DataStore) {
-    set_value(store, "nara.scene.menus", menu_bar_items(None));
+    set_value(store, "nara.scene.menus", menu_bar_items(None, false));
     set_value(store, "nara.scene.tools", toolbar_items(None, true, true));
     set_value(store, "nara.scene.active_tool", UiValue::U64(TOOL_MOVE));
     set_value(store, "nara.scene.tabs", list([]));
@@ -535,7 +535,7 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_value(
         store,
         "nara.palette.rows",
-        palette_items(&mut Default::default(), "", None),
+        palette_items(&mut Default::default(), "", None, false),
     );
     set_bool(store, "nara.close.open", false);
     set_str(store, "nara.close.title", "");

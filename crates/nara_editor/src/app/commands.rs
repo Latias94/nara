@@ -15,6 +15,7 @@ impl EditorApp {
                         | Command::Scale
                         | Command::Brush
                         | Command::ToggleMode
+                        | Command::CycleShading3d
                         | Command::ToggleProjection
                         | Command::ToggleSpace
                         | Command::CreateEntity
@@ -86,6 +87,7 @@ impl EditorApp {
                 self.viewport.toggle_mode();
                 changed = true;
             }
+            Command::CycleShading3d => changed = self.viewport.cycle_shading_3d(),
             Command::ToggleProjection => changed = self.viewport.toggle_projection(),
             Command::ToggleSpace => changed = self.viewport.toggle_space(),
             Command::ToggleGrid => {

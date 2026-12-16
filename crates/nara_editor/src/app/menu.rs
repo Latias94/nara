@@ -37,6 +37,7 @@ actions! {
     TOOL_BRUSH: Brush = 105, "View", "Brush", "Brush", ["B"], "";
     CMD_FRAME: Frame = 6, "View", "Frame Selection", "Frame", ["F"], "";
     CMD_TOGGLE_MODE: ToggleMode = 28, "View", "Toggle 2D / 3D", "2D / 3D", [], "";
+    CMD_SHADING_3D: CycleShading3d = 31, "View", "Cycle 3D Shading", "", ["V"], "";
     CMD_PROJECTION: ToggleProjection = 29, "View", "Perspective / Orthographic", "", ["P"], "";
     CMD_GIZMO_SPACE: ToggleSpace = 30, "View", "World / Local Gizmo", "", ["L"], "";
     CMD_TOGGLE_GRID: ToggleGrid = 7, "View", "Toggle Grid", "Grid", [], "";
@@ -150,7 +151,7 @@ pub(super) fn viewport_shortcut(surface: SurfaceId, key: &KeyCode) -> Option<u64
 }
 
 const GROUPS: [&str; 4] = ["File", "Edit", "View", "Project"];
-pub(super) fn menu_bar_items(ws: Option<&Workspace>) -> UiValue {
+pub(super) fn menu_bar_items(ws: Option<&Workspace>, shading_enabled: bool) -> UiValue {
     list(GROUPS.iter().enumerate().map(|(index, group)| {
         menu_item(
             index as u64 + 1,
@@ -158,7 +159,14 @@ pub(super) fn menu_bar_items(ws: Option<&Workspace>) -> UiValue {
             ACTIONS
                 .iter()
                 .filter(|a| a.group == *group)
-                .map(|a| menu_entry(a.id, a.label, a.shortcut(), !a.enabled(ws)))
+                .map(|a| {
+                    menu_entry(
+                        a.id,
+                        a.label,
+                        a.shortcut(),
+                        !a.enabled(ws) || (a.id == CMD_SHADING_3D && !shading_enabled),
+                    )
+                })
                 .collect(),
         )
     }))
@@ -179,6 +187,7 @@ pub(super) fn palette_items(
     index: &mut nara_editor_core::actions::CommandPaletteIndex,
     query: &str,
     ws: Option<&Workspace>,
+    shading_enabled: bool,
 ) -> UiValue {
     // ACTIONS is a static registry for the lifetime of the shell.
     let matches = index.search(
@@ -196,7 +205,10 @@ pub(super) fn palette_items(
         obj([
             ("id", UiValue::U64(a.id)),
             ("label", format!("{} · {}", a.group, a.label).into()),
-            ("disabled", UiValue::Bool(!a.enabled(ws))),
+            (
+                "disabled",
+                UiValue::Bool(!a.enabled(ws) || (a.id == CMD_SHADING_3D && !shading_enabled)),
+            ),
             ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
         ])
     }))
@@ -282,7 +294,7 @@ mod tests {
     fn descriptors_cover_both_directions_of_every_command_surface() {
         let all: BTreeSet<_> = ACTIONS.iter().map(|a| a.id).collect();
         assert_eq!(all.len(), ACTIONS.len());
-        let menu = menu_bar_items(None);
+        let menu = menu_bar_items(None, false);
         let menu_ids: BTreeSet<_> = menu
             .as_list()
             .unwrap()
@@ -290,7 +302,10 @@ mod tests {
             .flat_map(|group| ids(group.as_object().unwrap().get("items").unwrap()))
             .collect();
         assert_eq!(all, menu_ids);
-        assert_eq!(all, ids(&palette_items(&mut Default::default(), "", None)));
+        assert_eq!(
+            all,
+            ids(&palette_items(&mut Default::default(), "", None, false))
+        );
         assert_eq!(
             ids(&toolbar_items(None, true, false)),
             ACTIONS
@@ -327,7 +342,7 @@ mod tests {
         );
         let (_copy, mut ws) = crate::workspace::fixture();
         let undo_disabled = |ws: &Workspace| {
-            palette_items(&mut Default::default(), "undo", Some(ws))
+            palette_items(&mut Default::default(), "undo", Some(ws), false)
                 .as_list()
                 .unwrap()[0]
                 .as_object()

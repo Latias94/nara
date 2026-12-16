@@ -86,12 +86,16 @@ pub fn serve_io(
                 rejected
                     .try_send(Reply::Rejected(id, error))
                     .map_err(|error| {
-                        reader_shutdown.store(true, Ordering::Relaxed);
                         match error {
                             mpsc::TrySendError::Full(_) => {
+                                // Stop reading and drop the request sender. The executor
+                                // still owes replies for all previously accepted calls.
                                 io::Error::new(io::ErrorKind::WouldBlock, "MCP reply queue is full")
                             }
-                            mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
+                            mpsc::TrySendError::Disconnected(_) => {
+                                reader_shutdown.store(true, Ordering::Relaxed);
+                                io::ErrorKind::BrokenPipe.into()
+                            }
                         }
                     })
             })
@@ -158,7 +162,9 @@ pub fn serve_io(
         .map_err(|_| io::Error::other("MCP input reader panicked"))?
 }
 
-const REQUEST_QUEUE_CAPACITY: usize = 16;
+// Keep ordinary pipelined bursts in executor order even if the reader runs first.
+// Both queues stay bounded, with overload and cancellation handled by the reader.
+const REQUEST_QUEUE_CAPACITY: usize = 64;
 const REPLY_QUEUE_CAPACITY: usize = 64;
 
 struct ShutdownOnDrop(Arc<AtomicBool>);

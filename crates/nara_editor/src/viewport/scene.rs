@@ -8,12 +8,12 @@ use nara_app::{App, RealTime, RuntimeInstance};
 #[cfg(test)]
 use nara_asset::ProjectAssetDatabase;
 use nara_asset::{
-    AssetEvents, AssetPlugin, AssetStates, Assets, Handle, allocate_anonymous_handle,
+    AssetBatch, AssetPlugin, AssetProductRef, Assets, Handle, allocate_anonymous_handle,
 };
 #[cfg(test)]
 use nara_core::vfs::DirAssetSource;
 use nara_core::{Aabb3d, Affine2, Affine3A, AssetId, Color, EntityUuid, Vec2, Vec3};
-use nara_ecs::{Component, Entity, EntityWorldMut, Mut, World};
+use nara_ecs::{Component, Entity, EntityWorldMut, World};
 use nara_editor_core::viewport::{LocalBounds2D, PickCandidate2D, ViewportCamera2D};
 use nara_editor_core::{SceneChangeSet, viewport3d::ViewportCamera3D};
 use nara_editor_gizmo::{
@@ -24,17 +24,14 @@ use nara_render_2d::{
     Camera2d, Camera2dPlugin,
     material::Material2dBinding,
     sprite::Sprite,
-    sprite_render::{
-        SpriteRenderPlugin, SpriteRenderStats,
-        batching::{QueuedSpriteItems, SpriteBatches},
-    },
+    sprite_render::{SpriteRenderPlugin, SpriteRenderStats, batching::QueuedSpriteItems},
 };
+use nara_render_3d::{Camera3d, CameraShading3d, Render3dCorePlugin};
 use nara_render_core::{
-    Extent2d, ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin,
-    RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewMapping3d, ViewportRect,
-    build_image_render_frame_packet,
+    Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
+    ViewMapping2d, ViewportRect, build_image_render_frame_packet,
     gpu::RenderInput,
-    image::{ImageAsset, ImagePreparePlugin},
+    image::{ImageAsset, ImagePlugin, ImagePreparePlugin},
 };
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SceneEntity, SpriteSource},
@@ -43,12 +40,17 @@ use nara_scene::{
     },
 };
 use nara_scene::{
-    components::{Collider3dSource, DirectionalLight, PointLight, SpotLight},
+    components::{
+        AmbientLight, Collider3dSource, DirectionalLight, ModelScene3dSource, PointLight,
+        SkyboxSource, SpotLight,
+    },
     spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d},
 };
 
 use super::{PreviewAssets, ViewportError};
 
+mod shaded;
+use shaded::ShadedScene;
 #[cfg(test)]
 mod tests;
 
@@ -58,8 +60,7 @@ struct PreviewEntity(EntityUuid);
 pub(crate) struct PreviewScene {
     runtime: RuntimeInstance,
     camera: Entity,
-    view_3d: RenderViewId,
-    bounds_3d: BTreeMap<EntityUuid, SpatialMarker>,
+    shaded: ShadedScene,
     target: Handle<RenderImage2d>,
     projection: Option<(ViewportCamera2D, Extent2d)>,
     document: Option<SceneDocument>,
@@ -80,12 +81,14 @@ impl PreviewScene {
         let mut app = App::new();
         app.add_plugins((
             AssetPlugin,
+            ImagePlugin,
             SpatialPlugin,
             Spatial3dPlugin,
             RenderPlugin::default(),
             Camera2dPlugin,
             ImagePreparePlugin,
             SpriteRenderPlugin,
+            Render3dCorePlugin,
         ))?;
         let target = RenderImage2d::allocate_handle()?;
         let camera = app
@@ -99,11 +102,11 @@ impl PreviewScene {
                 Transform2d::IDENTITY,
             ))
             .id();
+        let shaded = ShadedScene::new(app.world_mut()?, target)?;
         Ok(Self {
             runtime: RuntimeInstance::start(app)?,
             camera,
-            view_3d: RenderViewId::try_acquire().ok_or(ViewportError::InvalidCamera)?,
-            bounds_3d: Default::default(),
+            shaded,
             target,
             projection: None,
             document: None,
@@ -143,7 +146,7 @@ impl PreviewScene {
         if !same_document {
             document.validate()?;
         }
-        let rows = document
+        let mut rows = document
             .entities
             .iter()
             .map(SceneRow::read)
@@ -154,27 +157,37 @@ impl PreviewScene {
         let mut pending = Vec::new();
         if let Some(assets) = assets {
             let installed = self.runtime.world().resource::<Assets<ImageAsset>>();
-            for sprite in rows.iter().filter_map(|row| row.sprite.as_ref()) {
-                if let Some(id) = sprite.image
-                    && let Entry::Vacant(entry) = images.entry(id)
+            for row in &rows {
+                let sprite = row.sprite.as_ref();
+                let sky = row
+                    .sky
+                    .and_then(|sky| sky.image)
+                    .filter(|key| key.is_primary())
+                    .map(|key| key.source_id())
+                    .filter(|id| assets.images.contains_key(id));
+                for id in sprite
+                    .and_then(|sprite| sprite.image)
+                    .into_iter()
+                    .chain(sky)
                 {
-                    let prepared = assets
-                        .images
-                        .get(&id)
-                        .ok_or(ViewportError::UnpreparedAsset(id))?;
-                    let handle = match self.images.get(&id).filter(|_| same_root) {
-                        Some(cached) => cached.handle,
-                        None => allocate_anonymous_handle()?,
-                    };
-                    if installed
-                        .get(handle)
-                        .is_none_or(|previous| previous.content_hash() != prepared.content_hash())
-                    {
-                        pending.push((handle, prepared.clone()));
+                    if let Entry::Vacant(entry) = images.entry(id) {
+                        let prepared = assets
+                            .images
+                            .get(&id)
+                            .ok_or(ViewportError::UnpreparedAsset(id))?;
+                        let handle = match self.images.get(&id).filter(|_| same_root) {
+                            Some(cached) => cached.handle,
+                            None => allocate_anonymous_handle()?,
+                        };
+                        if installed.get(handle).is_none_or(|previous| {
+                            previous.content_hash() != prepared.content_hash()
+                        }) {
+                            pending.push((handle, prepared.clone()));
+                        }
+                        entry.insert(PreviewImage { handle });
                     }
-                    entry.insert(PreviewImage { handle });
                 }
-                if let Some(id) = sprite.material
+                if let Some(id) = sprite.and_then(|sprite| sprite.material)
                     && let Entry::Vacant(entry) = materials.entry(id)
                 {
                     let binding = assets
@@ -199,11 +212,28 @@ impl PreviewScene {
             || !pending.is_empty()
             || !retired.is_empty()
             || self.materials != materials
+            || self.shaded.models_changed(assets)
         {
+            self.shaded
+                .prepare_rows(self.world(), &self.entities, assets, &mut rows)?;
+            let mut batch = AssetBatch::default();
+            for (handle, value) in pending {
+                batch.stage(handle, Some(value));
+            }
+            for handle in retired {
+                batch.stage(handle, None);
+            }
+            let catalogue = self
+                .shaded
+                .stage_products(self.world(), assets, &mut batch)?;
             self.runtime
                 .with_driver_scope(|scope| {
                     scope.with_world_mut(|world| {
-                        publish_images(world, pending, retired)?;
+                        batch.commit(world)?;
+                        if let Some(server) = catalogue {
+                            world.insert_resource(server);
+                            self.shaded.adopt_products(assets);
+                        }
                         let live: HashSet<_> = rows.iter().map(|row| row.id).collect();
                         let removed: Vec<_> = self
                             .entities
@@ -218,13 +248,13 @@ impl PreviewScene {
                             &images,
                             &materials,
                             &removed,
-                            &mut self.bounds_3d,
+                            &mut self.shaded,
                         );
                         Ok::<(), ViewportError>(())
                     })
                 })?
                 .output?;
-            self.runtime.drive(Duration::ZERO)?;
+            self.propagate_scene()?;
         }
         self.images = images;
         self.materials = materials;
@@ -245,7 +275,10 @@ impl PreviewScene {
         assets: &PreviewAssets,
         changes: &SceneChangeSet,
     ) -> Result<(), ViewportError> {
-        if changes.structural_reset || self.asset_root != assets.root {
+        if changes.structural_reset
+            || self.asset_root != assets.root
+            || self.shaded.models_changed(Some(assets))
+        {
             return self.install_document(document, Some(assets));
         }
         let mut rows = Vec::with_capacity(changes.added.len() + changes.updated.len());
@@ -270,7 +303,8 @@ impl PreviewScene {
             rows.push(row);
         }
         if !rows.is_empty() || !changes.removed.is_empty() {
-            self.document = None;
+            self.shaded
+                .prepare_rows(self.world(), &self.entities, Some(assets), &mut rows)?;
             self.runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
                     apply_rows(
@@ -280,43 +314,61 @@ impl PreviewScene {
                         &self.images,
                         &self.materials,
                         &changes.removed,
-                        &mut self.bounds_3d,
-                    );
+                        &mut self.shaded,
+                    )
                 })
             })?;
-            self.runtime.drive(Duration::ZERO)?;
+            self.document = None;
+            self.propagate_scene()?;
         }
         Ok(())
     }
 
+    fn propagate_scene(&mut self) -> Result<(), ViewportError> {
+        self.runtime.drive(Duration::ZERO)?;
+        self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| self.shaded.update_studio(world, &self.entities))
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn missing_models(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
+        self.shaded.missing_models.values().copied()
+    }
+
+    pub(super) fn selected_3d(&self, id: EntityUuid) -> bool {
+        self.shaded.selected.contains(&id)
+    }
+
     pub(crate) fn render_input_3d(
-        &self,
+        &mut self,
         camera: ViewportCamera3D,
         extent: Extent2d,
+        shading: CameraShading3d,
+        selection: &[EntityUuid],
     ) -> Result<RenderInput, ViewportError> {
-        let world = self.runtime.world();
-        let mapping = camera
-            .world_to_clip_matrix()
-            .and_then(ViewMapping3d::new)
-            .ok_or(ViewportError::InvalidCamera)?;
-        let mut views = ExtractedViews::default();
-        views.push(ExtractedView {
-            id: self.view_3d,
-            camera_entity: self.camera,
-            target: RenderTarget::Image(self.target),
-            viewport: ViewportRect::from_extent(extent).ok_or(ViewportError::InvalidExtent)?,
-            mapping: mapping.into(),
-            order: 0,
-            load: ViewLoadOp::Clear(Color::rgb(0.018, 0.024, 0.035)),
-        });
-        let packet = build_image_render_frame_packet(
-            self.runtime.generation().into(),
-            world.resource::<RealTime>().frame,
-            &views,
-            RenderImagePacket::new(self.target, extent)?,
-        )?
-        .ok_or(ViewportError::MissingCamera)?;
-        Ok(RenderInput::capture(world, packet))
+        self.runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    world
+                        .entity_mut(self.camera)
+                        .get_mut::<Camera2d>()
+                        .ok_or(ViewportError::MissingCamera)?
+                        .enabled = false;
+                    self.shaded.prepare_view(
+                        world,
+                        camera,
+                        extent,
+                        shading,
+                        selection,
+                        &self.entities,
+                    )
+                })
+            })?
+            .output?;
+        self.projection = None;
+        self.runtime.drive(Duration::ZERO)?;
+        self.capture(extent)
     }
 
     pub(crate) fn world_3d(&self, id: EntityUuid) -> Option<Affine3A> {
@@ -326,7 +378,7 @@ impl PreviewScene {
             .map(GlobalTransform3d::affine)
     }
     pub(super) fn marker(&self, id: EntityUuid) -> Option<SpatialMarker> {
-        self.bounds_3d.get(&id).copied()
+        self.shaded.markers.get(&id).copied()
     }
 
     pub(super) fn visible_pose(&self, id: EntityUuid) -> Option<Affine3A> {
@@ -342,12 +394,13 @@ impl PreviewScene {
     }
 
     pub(crate) fn has_3d(&self) -> bool {
-        !self.bounds_3d.is_empty()
+        !self.shaded.markers.is_empty()
     }
     pub(super) fn visible_3d(
         &self,
     ) -> impl Iterator<Item = (EntityUuid, SpatialMarker, Affine3A)> + '_ {
-        self.bounds_3d
+        self.shaded
+            .markers
             .iter()
             .filter_map(|(&id, &bounds)| Some((id, bounds, self.visible_pose(id)?)))
     }
@@ -362,12 +415,18 @@ impl PreviewScene {
             self.runtime
                 .with_driver_scope(|scope| {
                     scope.with_world_mut(|world| {
+                        world
+                            .entity_mut(self.shaded.camera)
+                            .get_mut::<Camera3d>()
+                            .ok_or(ViewportError::MissingCamera)?
+                            .enabled = false;
                         let mut entity = world
                             .get_entity_mut(self.camera)
                             .map_err(|_| ViewportError::MissingCamera)?;
                         let mut camera = entity
                             .get_mut::<Camera2d>()
                             .ok_or(ViewportError::MissingCamera)?;
+                        camera.enabled = true;
                         camera.viewport = Some(viewport);
                         camera.viewport_height = viewport_height;
                         entity.insert(transform);
@@ -378,6 +437,10 @@ impl PreviewScene {
             self.runtime.drive(Duration::ZERO)?;
             self.projection = Some((camera, extent));
         }
+        self.capture(extent)
+    }
+
+    fn capture(&self, extent: Extent2d) -> Result<RenderInput, ViewportError> {
         let world = self.runtime.world();
         let packet = build_image_render_frame_packet(
             self.runtime.generation().into(),
@@ -389,8 +452,8 @@ impl PreviewScene {
         Ok(RenderInput::capture(world, packet))
     }
 
-    pub(crate) fn sprite_batches(&self) -> SpriteBatches {
-        self.runtime.world().resource::<SpriteBatches>().clone()
+    pub(crate) fn world(&self) -> &World {
+        self.runtime.world()
     }
 
     pub(crate) fn extraction(&self) -> SpriteRenderStats {
@@ -467,24 +530,30 @@ pub(super) fn is_3d(entity: &SceneEntity) -> bool {
     })
 }
 
-/// Compact geometry shared by picking, selection framing and the wireframe preview.
+/// Compact geometry shared by picking, selection framing and the shaded preview.
 #[derive(Clone, Copy)]
 pub(super) struct SpatialMarker {
     pub(super) bounds: Aabb3d,
     pub(super) collider: Option<ColliderOverlay3d>,
     light: Option<LightOverlay3d>,
+    pub(super) empty: bool,
 }
 
 impl SpatialMarker {
-    fn read(entity: &SceneEntity) -> Result<Self, ViewportError> {
-        let light = if let Some(light) = typed::<DirectionalLight>(entity)? {
+    fn read(
+        entity: &SceneEntity,
+        directional: Option<DirectionalLight>,
+        spot: Option<SpotLight>,
+        point: Option<PointLight>,
+    ) -> Result<Self, ViewportError> {
+        let light = if let Some(light) = directional {
             Some(LightOverlay3d::Directional {
                 position: Vec3::ZERO,
                 direction: Vec3::NEG_Z,
                 length: 1.,
                 color: light.color,
             })
-        } else if let Some(light) = typed::<SpotLight>(entity)? {
+        } else if let Some(light) = spot {
             Some(LightOverlay3d::Spot {
                 position: Vec3::ZERO,
                 direction: Vec3::NEG_Z,
@@ -494,7 +563,7 @@ impl SpatialMarker {
                 color: light.color,
             })
         } else {
-            typed::<PointLight>(entity)?.map(|light| LightOverlay3d::Point {
+            point.map(|light| LightOverlay3d::Point {
                 position: Vec3::ZERO,
                 range: light.range,
                 color: light.color,
@@ -517,6 +586,7 @@ impl SpatialMarker {
                 return Ok(Self {
                     bounds: bounds.ok_or(ViewportError::InvalidExtent)?,
                     collider: None,
+                    empty: false,
                     light,
                 });
             }
@@ -525,6 +595,12 @@ impl SpatialMarker {
             let radius = c.radius;
             let half_height = c.half_height;
             match c.shape.as_str() {
+                // Product-backed shapes have no authored dimensions. Use the same
+                // unit proxy for drawing, picking and framing until geometry is available.
+                "mesh_bounds" | "mesh_trimesh" | "convex_hull_set" => {
+                    half = Vec3::splat(0.5);
+                    ColliderOverlay3d::Box { half_extents: half }
+                }
                 "sphere" => {
                     half = Vec3::splat(radius);
                     ColliderOverlay3d::Sphere { radius }
@@ -554,6 +630,7 @@ impl SpatialMarker {
         Ok(Self {
             bounds,
             collider,
+            empty: false,
             light,
         })
     }
@@ -601,7 +678,15 @@ struct SceneRow {
     parent: Option<EntityUuid>,
     transform: Transform2d,
     spatial: Transform3d,
+    model: Option<ModelScene3dSource>,
+    directional: Option<DirectionalLight>,
+    point: Option<PointLight>,
+    spot: Option<SpotLight>,
+    ambient: Option<AmbientLight>,
+    sky: Option<SkyboxSource>,
+    gradient: Option<nara_render_3d::ProceduralSky>,
     bounds: Option<SpatialMarker>,
+    proxy: Option<(shaded::Proxy, nara_render_3d::Mesh3d)>,
     visibility: Visibility,
     sprite: Option<SpriteSource>,
     collider: Option<ColliderSource>,
@@ -609,12 +694,23 @@ struct SceneRow {
 
 impl SceneRow {
     fn read(entity: &SceneEntity) -> Result<Self, ViewportError> {
+        let directional = typed(entity)?;
+        let spot = typed(entity)?;
+        let point = typed(entity)?;
         Ok(Self {
             id: entity.id,
             parent: entity.parent,
+            model: typed(entity)?,
+            directional,
+            point,
+            spot,
+            ambient: typed(entity)?,
+            sky: typed(entity)?,
+            gradient: typed(entity)?,
             spatial: typed::<Transform3d>(entity)?.unwrap_or_default(),
+            proxy: None,
             bounds: is_3d(entity)
-                .then(|| SpatialMarker::read(entity))
+                .then(|| SpatialMarker::read(entity, directional, spot, point))
                 .transpose()?,
             transform: typed::<Transform2d>(entity)?.unwrap_or_default(),
             visibility: typed::<Visibility>(entity)?.unwrap_or_default(),
@@ -654,7 +750,7 @@ fn apply_rows(
     images: &HashMap<AssetId, PreviewImage>,
     materials: &HashMap<AssetId, Material2dBinding>,
     removed: &[EntityUuid],
-    bounds: &mut BTreeMap<EntityUuid, SpatialMarker>,
+    shaded: &mut ShadedScene,
 ) {
     for row in &rows {
         entities.entry(row.id).or_insert_with(|| {
@@ -672,20 +768,17 @@ fn apply_rows(
         }
     }
     for id in removed {
-        bounds.remove(id);
+        shaded.remove(id);
         if let Some(entity) = entities.remove(id)
             && let Ok(entity) = world.get_entity_mut(entity)
         {
             entity.despawn();
         }
     }
-    for row in rows {
-        let mut entity = world.entity_mut(entities[&row.id]);
-        if let Some(local) = row.bounds {
-            bounds.insert(row.id, local);
-        } else {
-            bounds.remove(&row.id);
-        }
+    for mut row in rows {
+        let id = entities[&row.id];
+        shaded.apply(world, id, &mut row, images);
+        let mut entity = world.entity_mut(id);
         if entity.get::<Transform3d>() != Some(&row.spatial) {
             entity.insert(row.spatial);
         }
@@ -718,28 +811,6 @@ fn set_optional<T: Component + PartialEq>(entity: &mut EntityWorldMut<'_>, value
             entity.remove::<T>();
         }
     }
-}
-
-fn publish_images(
-    world: &mut World,
-    pending: Vec<(Handle<ImageAsset>, ImageAsset)>,
-    retired: Vec<Handle<ImageAsset>>,
-) -> Result<(), ViewportError> {
-    if pending.is_empty() && retired.is_empty() {
-        return Ok(());
-    }
-    world.resource_scope(|world, mut assets: Mut<Assets<ImageAsset>>| {
-        world.resource_scope(|world, mut states: Mut<AssetStates>| {
-            let mut events = world.resource_mut::<AssetEvents>();
-            for (handle, image) in pending {
-                assets.commit_loaded(handle, image, &mut states, &mut events)?;
-            }
-            for handle in retired {
-                assets.remove_with_state(handle, &mut states, &mut events)?;
-            }
-            Ok(())
-        })
-    })
 }
 
 fn camera_geometry(

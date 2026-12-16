@@ -7,10 +7,10 @@ use nara_asset::{
     model::*,
 };
 
-#[cfg(feature = "cooked")]
+#[cfg(feature = "cooked-portable")]
 #[path = "../support/model_assets/cooked.rs"]
 mod cooked;
-#[cfg(all(feature = "runtime", feature = "cooked"))]
+#[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 #[path = "../support/model_assets/runtime.rs"]
 mod runtime;
 

@@ -2,10 +2,12 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     io::{self, Read as _},
     path::PathBuf,
+    sync::Arc,
 };
 
 use nara_asset::{
-    AssetRecord, AssetSourceKind, AssetSourcePath, ProjectAssetDatabase,
+    AssetPathScope, AssetProductRef, AssetRecord, AssetSourceKind, AssetSourcePath,
+    ProjectAssetDatabase,
     image::{ImageAsset, ImageColorSpace, ImageContentHash, MAX_PNG_BYTES, decode_png_source},
 };
 use nara_core::{
@@ -14,8 +16,12 @@ use nara_core::{
 };
 use nara_render_2d::material::{Material2dBinding, SpriteMaterialAsset};
 use nara_scene::authoring::{SceneDocument, SpriteSource};
+use nara_scene::components::{ModelScene3dSource, SkyboxSource};
 
 use super::{ViewportError, ViewportImageDecodeError, ViewportMaterialError, scene::typed};
+
+mod model;
+pub(super) use model::{PreparedModel, Surfaces};
 
 pub(crate) fn supports_image(path: &str) -> bool {
     use nara_asset::{IMAGE_IMPORTER, SuffixClassification, classify_authoring_filename};
@@ -34,6 +40,9 @@ const MAX_SHADER_BYTES: u64 = 1024 * 1024;
 /// Immutable preview inputs resolved against one project index and prepared without a GPU.
 #[derive(Clone, Default)]
 pub struct PreviewAssets {
+    pub(super) surfaces: Surfaces,
+    pub(super) models: HashMap<AssetProductRef, Arc<PreparedModel>>,
+    pub(super) errors: std::collections::BTreeMap<AssetProductRef, Arc<ViewportError>>,
     pub(crate) root: Option<PathBuf>,
     pub(crate) images: HashMap<AssetId, ImageAsset>,
     pub(crate) materials: HashMap<AssetId, PreparedMaterial>,
@@ -54,12 +63,74 @@ impl PreviewAssets {
         database: &ProjectAssetDatabase,
         previous: &Self,
     ) -> Result<Self, ViewportError> {
+        let paths = if source.root().join("nara.toml").is_file() {
+            nara_project::workflow::read_project_paths(source.root())
+                .map_err(|error| ViewportError::AssetRoot(error.to_string()))?
+        } else {
+            nara_project::ProjectPaths::default()
+        };
+        let root = AssetSourcePath::new(paths.assets)
+            .map_err(|error| ViewportError::AssetRoot(error.to_string()))?;
+        Self::load_scoped(
+            document,
+            source,
+            database,
+            AssetPathScope::under(root),
+            previous,
+        )
+    }
+
+    pub(crate) fn load_scoped(
+        document: &SceneDocument,
+        source: &DirAssetSource,
+        database: &ProjectAssetDatabase,
+        scope: AssetPathScope,
+        previous: &Self,
+    ) -> Result<Self, ViewportError> {
         let mut assets = Self {
             root: Some(source.root().to_path_buf()),
             ..Self::default()
         };
         let same_root = previous.root == assets.root;
+        let mut overrides = Vec::new();
+        let mut sky_products = Vec::new();
         for row in &document.entities {
+            if let Some(model) = typed::<ModelScene3dSource>(row)? {
+                let key = model.model;
+                overrides.extend(model.material);
+                if !assets.models.contains_key(&key) && !assets.errors.contains_key(&key) {
+                    let cached = previous.models.get(&key).filter(|_| same_root);
+                    match PreparedModel::load(key, source, database, &scope, cached) {
+                        Ok(prepared) => {
+                            assets.models.insert(key, prepared);
+                        }
+                        Err(source) => {
+                            assets
+                                .errors
+                                .insert(key, Arc::new(ViewportError::Model { model: key, source }));
+                            if let Some(previous) = cached {
+                                assets.models.insert(key, previous.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let sky_image = typed::<SkyboxSource>(row)?.and_then(|sky| sky.image);
+            sky_products.extend(sky_image.filter(|key| !key.is_primary()));
+            if let Some(key) = sky_image.filter(|key| key.is_primary())
+                && let Entry::Vacant(entry) = assets.images.entry(key.source_id())
+            {
+                match image_record(database, key.source_id())
+                    .and_then(|record| read_png(source, record))
+                {
+                    Ok(image) => {
+                        entry.insert(image);
+                    }
+                    Err(error) => {
+                        assets.errors.insert(key, Arc::new(error));
+                    }
+                }
+            }
             let Some(sprite) = typed::<SpriteSource>(row)? else {
                 continue;
             };
@@ -109,7 +180,43 @@ impl PreviewAssets {
                 });
             }
         }
+        assets.resolve_surfaces(
+            source,
+            database,
+            &scope,
+            same_root.then_some(previous),
+            overrides,
+            sky_products,
+        );
         Ok(assets)
+    }
+
+    pub fn diagnostics(&self) -> impl Iterator<Item = &ViewportError> {
+        self.errors.values().map(Arc::as_ref)
+    }
+
+    pub(crate) fn needs_retry(&self) -> bool {
+        self.diagnostics().any(|error| {
+            if nara_asset::watch::is_transient_reload_error(error) {
+                return true;
+            }
+            let ViewportError::Model { source, .. } = error else {
+                return false;
+            };
+            source
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<io::Error>())
+                .any(|error| {
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::NotFound
+                            | io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::TimedOut
+                    )
+                })
+        })
     }
 
     pub fn image_hash(&self, id: AssetId) -> Option<ImageContentHash> {
@@ -123,6 +230,22 @@ impl PreviewAssets {
     /// Compares rendered inputs. A source move with identical content does not require a draw.
     pub fn same_content(&self, other: &Self) -> bool {
         self.root == other.root
+            && self.surfaces.same_content(&other.surfaces)
+            && self.models.len() == other.models.len()
+            && self.models.iter().all(|(key, model)| {
+                other
+                    .models
+                    .get(key)
+                    .is_some_and(|other| Arc::ptr_eq(model, other))
+            })
+            && self
+                .errors
+                .iter()
+                .map(|(key, error)| (key, error.to_string()))
+                .eq(other
+                    .errors
+                    .iter()
+                    .map(|(key, error)| (key, error.to_string())))
             && self.images.len() == other.images.len()
             && self.materials.len() == other.materials.len()
             && self

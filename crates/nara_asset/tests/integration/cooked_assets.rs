@@ -550,6 +550,7 @@ fn zstd_payloads_require_the_declared_output_size_and_a_single_frame() {
     ));
 }
 
+#[cfg(feature = "cooked")]
 #[test]
 fn zstd_frames_without_a_content_size_are_rejected() {
     use std::io::Write;
