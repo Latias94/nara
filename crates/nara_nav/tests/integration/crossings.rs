@@ -244,3 +244,412 @@ fn teleport_to_valid_ground_releases_an_unprojectable_retreat_anchor() {
     run.step(30);
     run.check(NavPathStatus::Arrived);
 }
+
+use nara_nav::{NavRepathConfig, NavStepMetrics2d, NavStepMetrics3d, OffMeshLinkPolicy::*};
+
+impl Crossing {
+    fn direct_2d(&self) -> OffMeshLinkId {
+        let q = self.app.world().resource::<NavMesh2dQuery>();
+        q.find_path(ENTRY, GOAL, q.filter()).unwrap().links()[0].id
+    }
+    fn policy(&mut self, flat: OffMeshLinkId, p: nara_nav::OffMeshLinkPolicy) {
+        let w = self.app.world_mut().unwrap();
+        assert!(
+            w.resource_mut::<NavMesh2dQuery>()
+                .set_off_mesh_link_policy(flat, p)
+        );
+        assert!(
+            w.resource_mut::<NavMesh3dQuery>()
+                .set_off_mesh_link_policy(self.bridges[0], p)
+        );
+        assert_eq!(
+            w.resource::<NavMesh2dQuery>().off_mesh_link_policy(flat),
+            Some(p)
+        );
+        assert_eq!(
+            w.resource::<NavMesh3dQuery>()
+                .off_mesh_link_policy(self.bridges[0]),
+            Some(p)
+        );
+    }
+    fn positions(&self, id: Entity) -> (Vec2, Vec3) {
+        let world = self.app.world();
+        (
+            world.get::<Transform2d>(id).unwrap().translation,
+            world.get::<Transform3d>(id).unwrap().translation,
+        )
+    }
+}
+
+#[test]
+fn drain_admits_only_committed_crossings_and_preserves_local_traffic() {
+    let mut run = Crossing::new(MotionMode::Transform);
+    let flat = run.direct_2d();
+    let w = run.app.world_mut().unwrap();
+    assert!(
+        !w.resource_mut::<NavMesh3dQuery>()
+            .set_off_mesh_link_policy(flat, Closed)
+    );
+    assert!(
+        !w.resource_mut::<NavMesh2dQuery>()
+            .set_off_mesh_link_policy(run.bridges[0], Closed)
+    );
+    let [local, a, b] = [Vec2::new(2.8, 1.), GOAL, GOAL].map(|goal| {
+        let start = Vec2::new(0.2, 1.);
+        w.spawn((
+            Transform2d::from_translation(start),
+            Transform3d::from_translation(xyz(start)),
+            NavAgent2d::autonomous(goal)
+                .with_radius(0.)
+                .with_speed(1.)
+                .with_arrival_distance(0.),
+            NavAgent3d::autonomous(xyz(goal))
+                .with_radius(0.)
+                .with_speed(1.),
+        ))
+        .id()
+    });
+    run.step(15);
+    let link = run.agents().1.active_off_mesh_link().unwrap();
+    assert_eq!(
+        (link.id, link.start, link.end, link.tag, link.area),
+        (run.bridges[0], xyz(ENTRY), xyz(LANDING), 1, NavAreaId(1))
+    );
+    assert!((link.progress - 0.25).abs() < 1e-5);
+    assert_eq!(run.agents().0.active_off_mesh_link().unwrap().id, flat);
+    run.app
+        .world_mut()
+        .unwrap()
+        .insert_resource(NavRepathConfig::new(1));
+    run.policy(flat, DrainOnly);
+    assert_ne!(run.direct_2d(), flat);
+    let q = run.app.world().resource::<NavMesh3dQuery>();
+    assert_eq!(
+        q.find_path(xyz(ENTRY), xyz(GOAL), 0.1).unwrap().links()[0].id,
+        run.bridges[1]
+    );
+    for tick in 0..46 {
+        let before = run.positions(local);
+        let active = run.positions(run.agent);
+        run.step(1);
+        let next = run.positions(local);
+        let now = run.positions(run.agent);
+        assert!(next.0.x > before.0.x && next.1.x > before.1.x);
+        assert!(now.0.x > active.0.x && now.1.x > active.1.x);
+        let world = run.app.world();
+        let searches = usize::from(tick < 2);
+        assert_eq!(
+            world.resource::<NavStepMetrics2d>().searches_performed,
+            searches
+        );
+        assert_eq!(
+            world.resource::<NavStepMetrics3d>().searches_performed,
+            searches
+        );
+        if tick == 1 {
+            for id in [a, b] {
+                assert!(
+                    world
+                        .get::<NavAgent2d>(id)
+                        .unwrap()
+                        .remaining()
+                        .contains(&(ENTRY + 2. * Vec2::Y))
+                );
+                assert!(
+                    world
+                        .get::<NavAgent3d>(id)
+                        .unwrap()
+                        .remaining()
+                        .contains(&xyz(ENTRY + 2. * Vec2::Y))
+                );
+            }
+        }
+    }
+    assert!(run.agents().0.active_off_mesh_link().is_none());
+    assert!(run.agents().1.active_off_mesh_link().is_none());
+    run.policy(flat, Closed);
+    run.step(1);
+    assert_ne!(run.direct_2d(), flat);
+    run.policy(flat, Open);
+    assert_eq!(run.direct_2d(), flat);
+    assert_eq!(
+        run.app
+            .world()
+            .resource::<NavMesh3dQuery>()
+            .find_path(xyz(ENTRY), xyz(GOAL), 0.)
+            .unwrap()
+            .links()[0]
+            .id,
+        run.bridges[0]
+    );
+}
+
+#[test]
+fn drain_rejects_a_velocity_controller_still_at_takeoff() {
+    let mut run = Crossing::new(MotionMode::Velocity);
+    let id = run.direct_2d();
+    run.step(1);
+    assert_eq!(run.agents().0.active_off_mesh_link(), None);
+    assert_eq!(run.agents().1.active_off_mesh_link(), None);
+    run.policy(id, DrainOnly);
+    run.step(1);
+    assert!(run.agents().0.remaining().contains(&(ENTRY + 2. * Vec2::Y)));
+    assert!(
+        run.agents()
+            .1
+            .remaining()
+            .contains(&xyz(ENTRY + 2. * Vec2::Y))
+    );
+}
+
+#[test]
+fn closed_interrupts_a_live_crossing_and_retreats_to_the_entry() {
+    let mut run = Crossing::new(MotionMode::Transform);
+    let id = run.direct_2d();
+    run.step(25);
+    run.policy(id, Closed);
+    run.step(1);
+    let (a, b) = run.agents();
+    assert!(a.active_off_mesh_link().is_none() && b.active_off_mesh_link().is_none());
+    assert!(a.velocity().x < 0. && b.velocity().x < 0.);
+}
+
+#[test]
+fn fresh_app_rebinds_saved_direction_and_matches_uninterrupted_motion() {
+    for precise in [false, true] {
+        let mut live = Crossing::new(MotionMode::Transform);
+        let mut loaded = Crossing::new(MotionMode::Transform);
+        for run in [&mut live, &mut loaded] {
+            if precise {
+                let world = run.app.world_mut().unwrap();
+                world.get_mut::<NavAgent2d>(run.agent).unwrap().acceleration = 9.;
+                world.get_mut::<NavAgent3d>(run.agent).unwrap().acceleration = 9.;
+            }
+        }
+        live.step(23);
+        let (a, b) = live.agents();
+        let flat = a.active_off_mesh_link().unwrap();
+        let spatial = b.active_off_mesh_link().unwrap();
+        let new_id = loaded.direct_2d();
+        loaded.policy(new_id, DrainOnly);
+        let w = loaded.app.world_mut().unwrap();
+        let mut x = w.get_mut::<NavAgent2d>(loaded.agent).unwrap();
+        let from = if precise {
+            x.resume_off_mesh_link_snapshot(a.off_mesh_link_snapshot().unwrap())
+        } else {
+            x.resume_off_mesh_link(flat)
+        }
+        .unwrap();
+        assert_eq!(x.active_off_mesh_link(), Some(flat));
+        for progress in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+            let mut bad = flat;
+            bad.progress = progress;
+            assert!(x.resume_off_mesh_link(bad).is_err());
+            assert_eq!(x.active_off_mesh_link(), Some(flat));
+        }
+        let mut y = w.get_mut::<NavAgent3d>(loaded.agent).unwrap();
+        let from3 = if precise {
+            y.resume_off_mesh_link_snapshot(b.off_mesh_link_snapshot().unwrap())
+        } else {
+            y.resume_off_mesh_link(spatial)
+        }
+        .unwrap();
+        let mut bad = spatial;
+        bad.progress = f32::NAN;
+        assert!(y.resume_off_mesh_link(bad).is_err());
+        w.get_mut::<Transform2d>(loaded.agent).unwrap().translation = from;
+        w.get_mut::<Transform3d>(loaded.agent).unwrap().translation = from3;
+        for tick in 0..100 {
+            live.step(1);
+            loaded.step(1);
+            let expected = live.positions(live.agent);
+            let actual = loaded.positions(loaded.agent);
+            if precise {
+                assert_eq!(actual, expected);
+            } else {
+                assert!(
+                    actual.0.distance(expected.0) < 2e-6 && actual.1.distance(expected.1) < 2e-6
+                );
+            }
+            if tick == 0 {
+                assert_eq!(loaded.agents().0.active_off_mesh_link().unwrap().id, new_id);
+                assert_eq!(
+                    loaded.agents().1.active_off_mesh_link().unwrap().id,
+                    loaded.bridges[0]
+                );
+            }
+        }
+        loaded.check(NavPathStatus::Arrived);
+    }
+}
+
+#[cfg(feature = "rollback")]
+#[test]
+fn checkpoints_preserve_policy_and_crossing_but_ignore_metrics() {
+    use nara_input::replay::CanonicalDigest;
+    use nara_nav::rollback::{NavCheckpoint2d, NavCheckpoint3d};
+    fn digest(run: &Crossing) -> [u8; 32] {
+        let world = run.app.world();
+        let mut d = CanonicalDigest::new("nav.crossing");
+        NavCheckpoint2d::write_digest(world, |_| Some(0), &mut d).unwrap();
+        NavCheckpoint3d::write_digest(world, |_| Some(0), &mut d).unwrap();
+        let (a, b) = run.agents();
+        a.write_checkpoint_digest(world.get_resource(), &mut d)
+            .unwrap();
+        b.write_checkpoint_digest(world.get_resource(), world.get_resource(), &mut d)
+            .unwrap();
+        d.finish()
+    }
+    for policy in [DrainOnly, Closed] {
+        let mut run = Crossing::new(MotionMode::Transform);
+        let id = run.direct_2d();
+        run.step(20);
+        run.policy(id, policy);
+        let saved = digest(&run);
+        let clock = run.app.capture_fixed_clock().unwrap();
+        let world = run.app.world();
+        let xy = NavCheckpoint2d::capture(world, |_| true);
+        let spatial = NavCheckpoint3d::capture(world, |_| true);
+        let row = (
+            *world.get::<Transform2d>(run.agent).unwrap(),
+            *world.get::<Transform3d>(run.agent).unwrap(),
+            run.agents().0.clone(),
+            run.agents().1.clone(),
+        );
+        run.policy(id, if policy == Closed { DrainOnly } else { Closed });
+        assert_ne!(digest(&run), saved);
+        run.policy(id, policy);
+        let replay = |run: &mut Crossing| {
+            (0..50)
+                .map(|_| {
+                    run.step(1);
+                    (digest(run), run.positions(run.agent))
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = replay(&mut run);
+        run.policy(id, Open);
+        run.app.restore_fixed_clock(clock).unwrap();
+        let world = run.app.world_mut().unwrap();
+        xy.restore(world);
+        spatial.restore(world);
+        world.entity_mut(run.agent).insert(row);
+        world.resource_mut::<NavStepMetrics2d>().avoidance_us = u64::MAX;
+        world.resource_mut::<NavStepMetrics3d>().searches_performed = usize::MAX;
+        assert_eq!(digest(&run), saved);
+        assert_eq!(replay(&mut run), expected);
+        let mut other = Crossing::new(MotionMode::Transform);
+        let other_id = other.direct_2d();
+        other.step(20);
+        other.policy(other_id, policy);
+        assert_eq!(digest(&other), saved);
+    }
+}
+
+#[test]
+fn a_later_draining_span_cannot_pull_an_agent_off_its_current_span() {
+    let mut run = Crossing::new(MotionMode::Transform);
+    let vertices: Vec<_> = [0., 7., 14.]
+        .into_iter()
+        .flat_map(|x| {
+            [
+                Vec2::new(x, 0.),
+                Vec2::new(x + 3., 0.),
+                Vec2::new(x + 3., 4.),
+                Vec2::new(x, 4.),
+            ]
+        })
+        .collect();
+    let faces = vec![
+        [0, 1, 2],
+        [0, 2, 3],
+        [4, 5, 6],
+        [4, 6, 7],
+        [8, 9, 10],
+        [8, 10, 11],
+    ];
+    let links = [0., 7.].map(|x| OffMeshLink2d {
+        start: ENTRY + Vec2::X * x,
+        end: LANDING + Vec2::X * x,
+        bidirectional: true,
+        tag: 0,
+        area: NavAreaId(0),
+        cost_multiplier: 1.,
+        max_snap_distance: 0.,
+    });
+    let xy = NavMesh2dAsset::new(vertices.clone(), faces.clone())
+        .unwrap()
+        .with_navigation(vec![NavAreaId(0); 6], [1.; 64], links.to_vec())
+        .unwrap();
+    let mesh = NavMesh3dAsset::new(vertices.into_iter().map(xyz).collect(), faces).unwrap();
+    let mut spatial = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
+    for link in links {
+        spatial
+            .add_off_mesh_link(
+                OffMeshLink3d {
+                    start: xyz(link.start),
+                    end: xyz(link.end),
+                    bidirectional: true,
+                    area: link.area,
+                    tag: 0,
+                    cost_multiplier: 1.,
+                },
+                0.,
+            )
+            .unwrap();
+    }
+    let mut flat = NavMesh2dQuery::new(Arc::new(xy)).unwrap();
+    // Travel both links in reverse, making registration order differ from traversal order.
+    let later = flat.off_mesh_link_ids()[0];
+    run.bridges[0] = spatial.off_mesh_link_ids()[0];
+    let w = run.app.world_mut().unwrap();
+    assert!(flat.set_off_mesh_link_policy(later, Open));
+    w.insert_resource(flat);
+    w.insert_resource(spatial);
+    w.get_mut::<NavAgent2d>(run.agent)
+        .unwrap()
+        .set_destination(ENTRY);
+    w.get_mut::<NavAgent3d>(run.agent)
+        .unwrap()
+        .set_destination(xyz(ENTRY));
+    run.teleport(links[1].end);
+    run.step(20);
+    run.policy(later, DrainOnly);
+    run.step(1);
+    assert_eq!(
+        run.agents().0.active_off_mesh_link().unwrap().start,
+        links[1].end
+    );
+    assert_eq!(
+        run.agents().1.active_off_mesh_link().unwrap().end,
+        xyz(links[1].start)
+    );
+    run.step(45);
+    run.check(NavPathStatus::Partial);
+    assert!(run.positions(run.agent).0.x >= 7. && run.positions(run.agent).1.x >= 7.);
+    run.policy(later, Open);
+    run.step(110);
+    run.check(NavPathStatus::Arrived);
+}
+
+#[test]
+fn resume_rejects_closed_links_on_a_new_query() {
+    let mut run = Crossing::new(MotionMode::Transform);
+    run.step(20);
+    let mut load = Crossing::new(MotionMode::Transform);
+    let flat = load.direct_2d();
+    load.policy(flat, Closed);
+    let w = load.app.world_mut().unwrap();
+    w.get_mut::<NavAgent2d>(load.agent)
+        .unwrap()
+        .resume_off_mesh_link(run.agents().0.active_off_mesh_link().unwrap())
+        .unwrap();
+    w.get_mut::<NavAgent3d>(load.agent)
+        .unwrap()
+        .resume_off_mesh_link(run.agents().1.active_off_mesh_link().unwrap())
+        .unwrap();
+    load.step(1);
+    assert!(load.agents().0.active_off_mesh_link().is_none());
+    assert!(load.agents().1.active_off_mesh_link().is_none());
+    assert!(load.agents().0.velocity().x < 0. && load.agents().1.velocity().x < 0.);
+}

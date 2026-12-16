@@ -13,6 +13,12 @@ pub mod bake;
 #[cfg(all(feature = "3d", feature = "debug-draw"))]
 pub mod debug_draw;
 mod filter;
+mod metrics;
+pub use metrics::NavStepMetrics;
+#[cfg(feature = "3d")]
+pub type NavStepMetrics3d = NavStepMetrics<3>;
+#[cfg(feature = "2d")]
+pub type NavStepMetrics2d = NavStepMetrics<2>;
 mod orca;
 #[cfg(feature = "3d")]
 mod origin;
@@ -24,6 +30,8 @@ mod repath;
 #[cfg(feature = "rollback")]
 pub mod rollback;
 mod search;
+mod traversal;
+pub use traversal::{ActiveOffMeshLink, OffMeshLinkSnapshot};
 #[cfg(feature = "3d")]
 mod steering;
 #[cfg(feature = "2d")]
@@ -45,6 +53,7 @@ pub use bake::RerecastTileBaker;
 pub use filter::OffMeshLink3d;
 pub use filter::{
     NavAreaId, NavAreaMask, NavQueryError, NavQueryFilter, NavReachability, OffMeshLinkId,
+    OffMeshLinkPolicy,
 };
 #[cfg(feature = "3d")]
 pub use query::{
@@ -55,9 +64,13 @@ pub use query2d::{
     NavMesh2dQuery, NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d, NavRaycastOutcome2d,
 };
 #[cfg(feature = "3d")]
-pub use steering::{Nav3dUpdateSet, NavAgent3d, NavObstacle3d, NavSteeringState3d};
+pub use steering::{
+    ActiveOffMeshLink3d, Nav3dUpdateSet, NavAgent3d, NavObstacle3d, NavSteeringState3d,
+};
 #[cfg(feature = "2d")]
-pub use steering2d::{Nav2dUpdateSet, NavAgent2d, NavObstacle2d, NavSteeringState2d};
+pub use steering2d::{
+    ActiveOffMeshLink2d, Nav2dUpdateSet, NavAgent2d, NavObstacle2d, NavSteeringState2d,
+};
 #[cfg(feature = "3d")]
 pub use tiled::{
     DirtyNavTiles, NavMeshTile3d, NavObstacleShape3d, NavTileBakeError, NavTileBakeFocus,
@@ -73,23 +86,24 @@ pub mod prelude {
     pub use crate::bake::{
         NavAreaPolygon2d, NavBake2dError, NavBake2dInput, NavBake2dSettings, bake_nav_mesh_2d,
     };
+    #[cfg(feature = "2d")]
+    pub use crate::{
+        ActiveOffMeshLink2d, Nav2dPlugin, Nav2dUpdateSet, NavAgent2d, NavMesh2dAsset,
+        NavMesh2dQuery, NavObstacle2d, NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d,
+        NavRaycastOutcome2d, NavStepMetrics2d, OffMeshLink2d,
+    };
     #[cfg(feature = "3d")]
     pub use crate::{
-        DirtyNavTiles, Nav3dPlugin, Nav3dUpdateSet, NavAgent3d, NavMesh3dAsset, NavMesh3dQuery,
-        NavMeshTile3d, NavObstacle3d, NavObstacleShape3d, NavPath3d, NavPath3dResult,
-        NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d, NavTileBaker, NavTileConfig,
-        NavTileCoord, OffMeshLink3d, TiledNavMesh3d, TiledNavMesh3dPlugin,
-        TiledNavMeshBakeSettings,
+        ActiveOffMeshLink3d, DirtyNavTiles, Nav3dPlugin, Nav3dUpdateSet, NavAgent3d,
+        NavMesh3dAsset, NavMesh3dQuery, NavMeshTile3d, NavObstacle3d, NavObstacleShape3d,
+        NavPath3d, NavPath3dResult, NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
+        NavStepMetrics3d, NavTileBaker, NavTileConfig, NavTileCoord, OffMeshLink3d, TiledNavMesh3d,
+        TiledNavMesh3dPlugin, TiledNavMeshBakeSettings,
     };
     pub use crate::{
         MotionMode, NavAreaId, NavAreaMask, NavMeshError, NavPathStatus, NavQueryError,
-        NavQueryFilter, NavReachability, NavRepathConfig, OffMeshLinkId,
-    };
-    #[cfg(feature = "2d")]
-    pub use crate::{
-        Nav2dPlugin, Nav2dUpdateSet, NavAgent2d, NavMesh2dAsset, NavMesh2dQuery, NavObstacle2d,
-        NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d, NavRaycastOutcome2d,
-        OffMeshLink2d,
+        NavQueryFilter, NavReachability, NavRepathConfig, OffMeshLinkId, OffMeshLinkPolicy,
+        OffMeshLinkSnapshot,
     };
     #[cfg(feature = "bake-3d")]
     pub use crate::{
@@ -176,6 +190,7 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
         .build_system(steering::update);
     app.init_resource::<NavRepathConfig>()?
         .init_resource::<repath::RepathLatch>()?
+        .init_resource::<NavStepMetrics3d>()?
         .init_resource::<NavSteeringState3d>()?
         .insert_resource(Nav3dRollbackGuard)?
         .init_resource::<origin::ObstacleOrigins>()?
@@ -254,6 +269,7 @@ impl Plugin for Nav2dPlugin {
             .init_resource::<NavMesh2dQuery>()?
             .init_resource::<NavRepathConfig>()?
             .init_resource::<repath::RepathLatch>()?
+            .init_resource::<NavStepMetrics2d>()?
             .init_resource::<NavSteeringState2d>()?
             .insert_resource(Nav2dRollbackGuard)?
             .configure_sets(

@@ -81,6 +81,20 @@ impl PoseCache {
         result
     }
 
+    // Most crowds consist of roots. They need neither a hierarchy walk nor cache entries.
+    pub(super) fn agent_pose(
+        &mut self,
+        entity: Entity,
+        poses: &PoseQuery<'_, '_>,
+    ) -> Option<WorldPose> {
+        let (local, parent) = poses.get(entity).ok()?;
+        if parent.is_none() {
+            combine(entity, WorldPose::default(), local)
+        } else {
+            self.resolve(entity, poses)
+        }
+    }
+
     pub(super) fn parent(
         &mut self,
         entity: Entity,

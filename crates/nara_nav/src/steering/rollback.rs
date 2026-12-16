@@ -65,6 +65,27 @@ impl NavAgent3d {
             digest.push_bool(value);
         }
         digest.push_u64(self.next as u64);
+        optional(digest, self.current_face, |digest, id| {
+            digest.push_u32(id);
+            Ok(())
+        })?;
+        digest.push_f32(self.progress)?;
+        optional(digest, self.resumed.as_deref(), |digest, resume| {
+            let link = resume.link;
+            digest.push_bool(resume.bound);
+            digest.push_f64(resume.after_exit)?;
+            digest.push_u64(
+                query
+                    .and_then(|q| q.link_ordinal(link.id))
+                    .map_or(u64::MAX, |n| n as u64),
+            );
+            digest.push_vec3(link.start)?;
+            digest.push_vec3(link.end)?;
+            digest.push_f32(link.progress)?;
+            digest.push_u32(link.tag);
+            digest.push_u8(link.area.0);
+            Ok(())
+        })?;
         digest.push_vec3(self.velocity)?;
         digest.push_vec3(self.desired_velocity)?;
         optional(digest, self.target, dvec3)?;

@@ -1,4 +1,5 @@
-use std::{cmp::Reverse, ops::ControlFlow};
+#[cfg(feature = "3d")]
+use std::ops::ControlFlow;
 
 use glam::DVec2;
 use nara_ecs::Entity;
@@ -26,6 +27,112 @@ pub(crate) struct Body {
     pub(crate) height_span: Option<[f64; 2]>,
     /// Passive bodies, including obstacles, leave the full correction to the active agent.
     pub(crate) intent: Option<Intent>,
+}
+
+// One center per body. Cell width covers both the maximum search distance and any
+// overlapping pair. Search nine cells, verify hash collisions, then apply the exact
+// radius test. Never truncate valid ORCA constraints in a dense cell.
+#[derive(Default)]
+pub(crate) struct Crowd {
+    pub bodies: Vec<Body>,
+    width: f64,
+    heads: Vec<usize>,
+    cells: Vec<Cell>,
+    ordered: Vec<usize>,
+}
+
+struct Cell {
+    xy: [i64; 2],
+    next: usize,
+}
+
+impl Crowd {
+    fn cell(&self, position: DVec2) -> [i64; 2] {
+        (position / self.width).floor().to_array().map(|x| x as i64)
+    }
+
+    fn bucket(&self, [x, y]: [i64; 2]) -> usize {
+        let hash = (x as u64)
+            .wrapping_mul(0x9e3779b97f4a7c15)
+            .wrapping_add((y as u64).wrapping_mul(0xd6e8feb86659fd93));
+        (hash ^ (hash >> 32)) as usize & (self.heads.len() - 1)
+    }
+
+    pub fn rebuild(&mut self) {
+        self.width = self.bodies.iter().fold(f64::MIN_POSITIVE, |w, b| {
+            w.max(2.0 * b.radius)
+                .max(b.intent.map_or(0., |i| i.neighbor_distance))
+        });
+        self.heads.clear();
+        self.heads
+            .resize(self.bodies.len().next_power_of_two(), usize::MAX);
+        self.cells.clear();
+        self.ordered.clear();
+        self.ordered.extend(0..self.bodies.len());
+        let key = |i: usize| {
+            let b = &self.bodies[i];
+            (b.order, b.entity, b.intent.is_some())
+        };
+        self.ordered.sort_unstable_by_key(|&i| key(i));
+        if self.ordered.windows(2).any(|w| key(w[0]) == key(w[1])) {
+            // An entity can be both a passive agent and an obstacle. Only in this case
+            // does the historical tree's leaf order break ties. Rank it once per step.
+            let tree = RTree::bulk_load(
+                self.bodies
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| IndexedBody(i, b.envelope()))
+                    .collect(),
+            );
+            self.ordered.clear();
+            self.ordered.extend(
+                tree.locate_in_envelope_intersecting(AABB::from_corners(
+                    [f64::MIN; 2],
+                    [f64::MAX; 2],
+                ))
+                .map(|b| b.0),
+            );
+            self.ordered.sort_by_key(|&i| key(i));
+        }
+        for &id in &self.ordered {
+            let xy = self.cell(self.bodies[id].position);
+            let bucket = self.bucket(xy);
+            let next = std::mem::replace(&mut self.heads[bucket], self.cells.len());
+            self.cells.push(Cell { xy, next });
+        }
+    }
+
+    fn candidates(&self, position: DVec2, range: f64, mut visit: impl FnMut(usize, &Body)) {
+        // An external solver can query the snapshot with a larger range than its members.
+        if range > self.width {
+            for (rank, &id) in self.ordered.iter().enumerate() {
+                visit(rank, &self.bodies[id]);
+            }
+            return;
+        }
+        let [x, y] = self.cell(position);
+        for a in x.saturating_sub(1)..=x.saturating_add(1) {
+            for b in y.saturating_sub(1)..=y.saturating_add(1) {
+                let xy = [a, b];
+                let mut i = self.heads[self.bucket(xy)];
+                while i != usize::MAX {
+                    let cell = &self.cells[i];
+                    if cell.xy == xy {
+                        visit(i, &self.bodies[self.ordered[i]]);
+                    }
+                    i = cell.next;
+                }
+            }
+        }
+    }
+}
+
+struct IndexedBody(usize, AABB<[f64; 2]>);
+impl RTreeObject for IndexedBody {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        self.1
+    }
 }
 
 impl RTreeObject for Body {
@@ -63,7 +170,8 @@ impl RTreeObject for ShapeBody {
 
 #[derive(Default)]
 pub(crate) struct OrcaScratch {
-    neighbors: Vec<(usize, Body)>,
+    pub tested: usize,
+    neighbors: Vec<usize>,
     #[cfg(feature = "3d")]
     nearby: Vec<ShapeBody>,
     lines: Vec<Line>,
@@ -78,46 +186,44 @@ impl OrcaScratch {
         preferred: DVec2,
         (speed, waypoint_speed): (f64, f64),
         dt: f64,
-        crowd: &RTree<Body>,
+        crowd: &Crowd,
         #[cfg(feature = "3d")] shapes: Option<&RTree<ShapeBody>>,
     ) -> DVec2 {
         let Some(intent) = body.intent else {
             return preferred;
         };
+        #[cfg(feature = "3d")]
         let envelope = search_envelope(body.position, intent.neighbor_distance.max(body.radius));
         let neighbors = &mut self.neighbors;
         neighbors.clear();
-        let _: ControlFlow<()> = crowd.locate_in_envelope_intersecting_int(envelope, |other| {
-            if other.entity != body.entity
-                && body.height_span.zip(other.height_span).is_none_or(
-                    |([base, top], [other_base, other_top])| base < other_top && other_base < top,
-                )
-                && body.position.distance_squared(other.position)
-                    <= intent
-                        .neighbor_distance
-                        .max(body.radius + other.radius)
-                        .powi(2)
-            {
-                neighbors.push((neighbors.len(), *other));
-            }
-            ControlFlow::Continue(())
-        });
-        // A single world snapshot and stable constraint ordering keep pair updates reciprocal.
-        // The old stack traversal visited leaves in reverse, which breaks ties for entities
-        // that participate as both a passive agent and an obstacle.
-        neighbors.sort_unstable_by_key(|(index, other)| {
-            (
-                other.order,
-                other.entity,
-                other.intent.is_some(),
-                Reverse(*index),
-            )
-        });
+        crowd.candidates(
+            body.position,
+            intent.neighbor_distance.max(2. * body.radius),
+            |rank, other| {
+                self.tested += usize::from(other.entity != body.entity);
+                if other.entity != body.entity
+                    && body.height_span.zip(other.height_span).is_none_or(
+                        |([base, top], [other_base, other_top])| {
+                            base < other_top && other_base < top
+                        },
+                    )
+                    && body.position.distance_squared(other.position)
+                        <= intent
+                            .neighbor_distance
+                            .max(body.radius + other.radius)
+                            .powi(2)
+                {
+                    neighbors.push(rank);
+                }
+            },
+        );
+        neighbors.sort_unstable();
         let lines = &mut self.lines;
         lines.clear();
         let mut passing_bias = 0.0_f64;
         let forward = intent.desired.normalize_or_zero();
-        for &(_, other) in neighbors.iter() {
+        for &rank in neighbors.iter() {
+            let other = &crowd.bodies[crowd.ordered[rank]];
             let separation = other.position - body.position;
             let distance = separation.length();
             let radius = body.radius + other.radius;
@@ -414,6 +520,82 @@ mod tests {
     use nara_ecs::World;
 
     #[test]
+    fn grid_matches_full_scan_across_cell_edges_and_reuses_storage() {
+        let mut world = World::new();
+        let mut grid = Crowd::default();
+        for i in 0..260 {
+            let entity = world.spawn_empty().id();
+            let mut position = DVec2::new(
+                f64::from((i * 17) % 37) - 18.,
+                f64::from((i * 31) % 23) - 11.,
+            );
+            if i >= 258 {
+                position = DVec2::splat(f64::from(f32::MAX));
+            }
+            grid.bodies.push(Body {
+                entity,
+                order: EntityOrderKey::Runtime(entity),
+                position,
+                velocity: DVec2::ZERO,
+                radius: if i % 8 == 0 { 2. } else { 0.25 },
+                height_span: Some([f64::from(i % 3), f64::from(i % 3) + 1.5]),
+                intent: Some(Intent {
+                    desired: DVec2::X,
+                    priority: 1,
+                    neighbor_distance: f64::from(i % 5),
+                    time_horizon: 1.,
+                }),
+            });
+        }
+        grid.bodies.reverse();
+        grid.rebuild();
+        let capacity = |g: &Crowd| (g.heads.capacity(), g.cells.capacity(), g.ordered.capacity());
+        let initial = capacity(&grid);
+        let mut solver = OrcaScratch::default();
+        for &body in &grid.bodies {
+            solver.solve(
+                body,
+                DVec2::X,
+                (1., 1.),
+                0.01,
+                &grid,
+                #[cfg(feature = "3d")]
+                None,
+            );
+            let mut expected: Vec<_> = grid
+                .bodies
+                .iter()
+                .filter(|other| {
+                    let [a, b] = body.height_span.unwrap();
+                    let [x, y] = other.height_span.unwrap();
+                    body.entity != other.entity
+                        && a < y
+                        && x < b
+                        && body.position.distance(other.position)
+                            <= body
+                                .intent
+                                .unwrap()
+                                .neighbor_distance
+                                .max(body.radius + other.radius)
+                })
+                .map(|other| other.entity)
+                .collect();
+            expected.sort_unstable();
+            assert!(
+                solver
+                    .neighbors
+                    .iter()
+                    .map(|&i| grid.bodies[grid.ordered[i]].entity)
+                    .eq(expected)
+            );
+        }
+        for _ in 0..8 {
+            grid.rebuild();
+            assert_eq!(capacity(&grid), initial);
+        }
+    }
+
+    #[test]
     fn scratch_preserves_iterator_order_for_equal_neighbor_keys() {
         let mut world = World::new();
         let agent = world.spawn_empty().id();
@@ -431,22 +613,26 @@ mod tests {
                 time_horizon: 1.0,
             }),
         };
-        let crowd = RTree::bulk_load(
-            (0..8)
-                .flat_map(|index| {
-                    let entity = world.spawn_empty().id();
-                    [-1.0, 1.0].map(move |side| Body {
-                        entity,
-                        order: EntityOrderKey::Runtime(entity),
-                        position: DVec2::new(0.5 + f64::from(index) * 0.125, side),
-                        intent: None,
-                        ..body
-                    })
+        let bodies: Vec<_> = (0..8)
+            .flat_map(|index| {
+                let entity = world.spawn_empty().id();
+                [-1.0, 1.0].map(move |side| Body {
+                    entity,
+                    order: EntityOrderKey::Runtime(entity),
+                    position: DVec2::new(0.5 + f64::from(index) * 0.125, side),
+                    intent: None,
+                    ..body
                 })
-                .collect(),
-        );
+            })
+            .collect();
+        let tree = RTree::bulk_load(bodies.clone());
+        let mut crowd = Crowd {
+            bodies,
+            ..Default::default()
+        };
+        crowd.rebuild();
         let envelope = search_envelope(body.position, 32.0);
-        let mut expected: Vec<_> = crowd.locate_in_envelope_intersecting(envelope).collect();
+        let mut expected: Vec<_> = tree.locate_in_envelope_intersecting(envelope).collect();
         expected.sort_by_key(|other| (other.order, other.entity, other.intent.is_some()));
         let mut scratch = OrcaScratch::default();
         let mut solve = || {
@@ -466,7 +652,10 @@ mod tests {
             scratch
                 .neighbors
                 .iter()
-                .map(|(_, other)| (other.entity, other.position))
+                .map(|&rank| {
+                    let other = &crowd.bodies[crowd.ordered[rank]];
+                    (other.entity, other.position)
+                })
                 .eq(expected.iter().map(|other| (other.entity, other.position)))
         );
     }

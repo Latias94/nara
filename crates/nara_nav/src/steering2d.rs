@@ -75,6 +75,8 @@ pub struct NavAgent2d {
     pub time_horizon: f32,
     pub avoidance_priority: u8,
     path: Option<NavPath2d>,
+    progress: f32,
+    resumed: Option<Box<crate::traversal::Resumed<Vec2>>>,
     next: usize,
     target: Option<Vec2>,
     plan: Option<Plan>,
@@ -105,6 +107,15 @@ struct Travel {
     crossing: bool,
 }
 
+crate::traversal::traversal!(
+    NavAgent2d,
+    Vec2,
+    DVec2,
+    as_dvec2,
+    as_vec2,
+    ActiveOffMeshLink2d
+);
+
 impl Default for NavAgent2d {
     fn default() -> Self {
         Self {
@@ -121,6 +132,8 @@ impl Default for NavAgent2d {
             time_horizon: 2.0,
             avoidance_priority: 50,
             path: None,
+            progress: 0.,
+            resumed: None,
             next: 0,
             target: None,
             plan: None,
@@ -206,7 +219,7 @@ impl NavAgent2d {
     #[must_use]
     pub fn path_status(&self) -> NavPathStatus {
         use NavPathStatus::*;
-        if self.target.is_some() && self.path.is_none() {
+        if self.target.is_some() && self.path.is_none() && self.resumed.is_none() {
             match &self.plan {
                 None => return Pending,
                 Some(plan) if plan.waiting_for_surface => return WaitingForSurface,
@@ -240,6 +253,9 @@ impl NavAgent2d {
 
     #[must_use]
     pub fn remaining(&self) -> &[Vec2] {
+        if let Some(resumed) = &self.resumed {
+            return std::slice::from_ref(&resumed.link.end);
+        }
         self.path
             .as_ref()
             .map_or(&[], |path| &path.points()[self.next..])
@@ -256,6 +272,12 @@ impl NavAgent2d {
             .0 as f32
     }
 
+    fn distance_after_exit(&self, end: Vec2) -> f64 {
+        self.resumed
+            .as_ref()
+            .map_or_else(|| f64::from(self.remaining_distance(end)), |r| r.after_exit)
+    }
+
     /// Advances the cursor by up to `distance` units. The caller applies the returned position.
     #[must_use]
     pub fn advance(&mut self, mut position: Vec2, distance: f32) -> Vec2 {
@@ -267,15 +289,22 @@ impl NavAgent2d {
             let offset = waypoint.as_dvec2() - position.as_dvec2();
             let distance = offset.length();
             if distance > budget {
-                return (position.as_dvec2() + offset * (budget / distance)).as_vec2();
+                let next = position.as_dvec2() + offset * (budget / distance);
+                self.track_progress(next);
+                return next.as_vec2();
             }
             budget -= distance;
             if self.next == 0 {
                 self.retreat = None;
             }
-            self.next += 1;
             position = waypoint;
+            if self.resumed.is_some() {
+                self.reset_route();
+                break;
+            }
+            self.next += 1;
         }
+        self.track_progress(position.as_dvec2());
         position
     }
 
@@ -323,18 +352,21 @@ impl NavAgent2d {
 
     fn reset_route(&mut self) {
         self.path = None;
+        self.progress = 0.;
+        self.resumed = None;
         self.next = 0;
         self.partial = false;
         self.invalidated = false;
     }
 
     fn link_entry(&self) -> Option<Vec2> {
-        let index = self.next.checked_sub(1)?;
+        if let Some(resumed) = &self.resumed {
+            return Some(resumed.link.start);
+        }
         let path = self.path.as_ref()?;
-        path.links()
-            .binary_search_by_key(&index, |link| link.start_index)
-            .ok()?;
-        path.points().get(index).copied()
+        path.points()
+            .get(path.active_link(self.next)?.start_index)
+            .copied()
     }
 
     fn consume_waypoints(&mut self, position: DVec2) {
@@ -356,8 +388,13 @@ impl NavAgent2d {
             if self.next == 0 {
                 self.retreat = None;
             }
+            if self.resumed.is_some() {
+                self.reset_route();
+                break;
+            }
             self.next += 1;
         }
+        self.track_progress(position);
     }
 
     fn policy(&self) -> RepathPolicy {
@@ -387,6 +424,7 @@ impl NavAgent2d {
         let crossing = self.link_entry().filter(|&entry| entry != position);
         let invalid = self.path.as_ref().is_some_and(|path| {
             surface_changed
+                || !nav.remaining_links_open(path, self.next, self.progress > 0.)
                 || (check_snap
                     && ((!self.partial
                         && path
@@ -415,7 +453,7 @@ impl NavAgent2d {
                 },
             )
             .is_some();
-        if replan || revised {
+        if replan || revised || invalid {
             if invalid {
                 if let Some(anchor) = crossing {
                     self.retreat = Some(Retreat {
@@ -480,7 +518,21 @@ impl NavAgent2d {
         {
             self.consume_waypoints(position.as_dvec2());
         }
-        if let Some(target) = self.target {
+        if let Some(active) = &mut self.resumed {
+            if let Some(id) = nav.resolve_crossing(&active.link, active.bound, filter) {
+                active.link.id = id;
+                active.bound = true;
+            } else {
+                self.retreat = Some(Retreat {
+                    anchor: active.link.start,
+                    last_position: position,
+                });
+                self.reset_route();
+            }
+        }
+        if self.resumed.is_none()
+            && let Some(target) = self.target
+        {
             self.refresh_plan(nav, filter, position, target, budget);
         }
         if self.has_path()
@@ -489,9 +541,10 @@ impl NavAgent2d {
             retreat.last_position = position;
         }
         let position = self.precise_position(position);
-        if self.target.is_none() {
+        if self.target.is_none() && self.resumed.is_none() {
             let path = self.path.as_ref()?;
             if !nav.is_path_current(path)
+                || !nav.remaining_links_open(path, self.next, self.progress > 0.)
                 || self.next == 0
                     && path.points()[0].as_dvec2().distance(position)
                         > nonnegative(self.max_snap_distance)

@@ -52,18 +52,40 @@ impl NavAgent3d {
         {
             self.consume_waypoints(position.as_dvec3());
         }
-        if let Some(target) = self.target {
+        if let Some(active) = &mut self.resumed {
+            if tiled.is_none()
+                && let Some(id) = nav.resolve_crossing(&active.link, active.bound, filter)
+            {
+                active.link.id = id;
+                active.bound = true;
+            } else {
+                self.retreat = Some(Retreat {
+                    anchor: active.link.start.as_dvec3(),
+                    last_position: position.as_dvec3(),
+                });
+                self.reset_route();
+            }
+        }
+        if self.resumed.is_none()
+            && let Some(target) = self.target
+        {
             if let Some(tiled) = tiled {
                 self.update_tiled_plan(tiled, filter, position, target, budget);
             } else {
                 self.update_plan(nav, filter, position, target, budget);
             }
-        } else {
+        } else if self.resumed.is_none() {
             let path = self.path.as_ref()?;
             let open = if let Some(tiled) = tiled {
                 tiled.remaining_is_open(path, self.corridor, filter)
             } else {
-                nav.route_is_open(path, self.next, self.precise_position(position), filter)
+                nav.route_is_open(
+                    path,
+                    self.progress > 0.,
+                    self.next,
+                    self.precise_position(position),
+                    filter,
+                )
             };
             if !open {
                 self.invalidated = true;
@@ -136,7 +158,10 @@ impl NavAgent3d {
         })
     }
 
-    fn link_entry(&self) -> Option<DVec3> {
+    pub(super) fn link_entry(&self) -> Option<DVec3> {
+        if let Some(resumed) = &self.resumed {
+            return Some(resumed.link.start.as_dvec3());
+        }
         let path = self.path.as_ref()?;
         path.waypoint(path.active_link(self.next)?.start_index)
     }
@@ -186,8 +211,13 @@ impl NavAgent3d {
             if self.next == 0 {
                 self.retreat = None;
             }
+            if self.resumed.is_some() {
+                self.reset_route();
+                break;
+            }
             self.next += 1;
         }
+        self.track_progress(position);
     }
 
     fn policy(&self) -> RepathPolicy {
@@ -243,12 +273,14 @@ impl NavAgent3d {
                 if changed {
                     !nav.route_is_open(
                         path,
+                        self.progress > 0.,
                         self.next,
                         self.retreat.map_or(position, |r| r.anchor),
                         filter,
                     )
                 } else {
-                    removed && !nav.remaining_links_open(path, self.next, filter)
+                    (removed || nav.has_restrictions())
+                        && !nav.remaining_links_open(path, self.progress > 0., self.next, filter)
                 }
             });
         let replan = budget
@@ -296,6 +328,7 @@ impl NavAgent3d {
             {
                 if !result.is_partial || self.partial || !can_keep {
                     self.reset_route();
+                    self.current_face = result.path.first_face();
                     self.path = Some(result.path);
                     self.partial = result.is_partial;
                 }

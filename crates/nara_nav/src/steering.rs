@@ -104,6 +104,9 @@ pub struct NavAgent3d {
     /// Maximum 3D snap distance when binding a target or finding the current surface.
     pub max_snap_distance: f32,
     path: Option<NavPath3d>,
+    current_face: Option<u32>,
+    progress: f32,
+    resumed: Option<Box<crate::traversal::Resumed<Vec3>>>,
     next: usize,
     target: Option<DVec3>,
     plan: Option<PlanStamp>,
@@ -149,6 +152,15 @@ struct TiledPlan {
     waiting_for_surface: bool,
 }
 
+crate::traversal::traversal!(
+    NavAgent3d,
+    Vec3,
+    DVec3,
+    as_dvec3,
+    as_vec3,
+    ActiveOffMeshLink3d
+);
+
 impl Default for NavAgent3d {
     fn default() -> Self {
         Self {
@@ -167,6 +179,9 @@ impl Default for NavAgent3d {
             time_horizon: 2.0,
             max_snap_distance: 0.5,
             path: None,
+            current_face: None,
+            progress: 0.,
+            resumed: None,
             next: 0,
             target: None,
             plan: None,
@@ -189,6 +204,10 @@ impl NavAgent3d {
             let precise = applied.as_dvec3() + *remainder + delta.as_dvec3();
             *applied += delta;
             *remainder = precise - applied.as_dvec3();
+        }
+        if let Some(active) = &mut self.resumed {
+            active.link.start += delta;
+            active.link.end += delta;
         }
         if let Some(target) = &mut self.target {
             *target += delta.as_dvec3();
@@ -215,6 +234,7 @@ impl NavAgent3d {
     /// Installs a path and clears the destination. Fixed steering uses the active mesh.
     pub fn follow_path(&mut self, path: NavPath3d) {
         self.stop();
+        self.current_face = path.first_face();
         self.path = Some(path);
     }
 
@@ -279,7 +299,7 @@ impl NavAgent3d {
     #[must_use]
     pub fn path_status(&self) -> NavPathStatus {
         use NavPathStatus::*;
-        if self.target.is_some() && self.path.is_none() {
+        if self.target.is_some() && self.path.is_none() && self.resumed.is_none() {
             match &self.plan {
                 None => return Pending,
                 Some(PlanStamp::Standalone(plan)) if plan.waiting_for_surface => {
@@ -340,6 +360,9 @@ impl NavAgent3d {
         self.path = None;
         self.corridor = CorridorCursor::default();
         self.external_step = None;
+        self.current_face = None;
+        self.progress = 0.;
+        self.resumed = None;
         self.next = 0;
         self.partial = false;
         self.unreachable = false;
@@ -355,10 +378,21 @@ impl NavAgent3d {
     }
 
     fn next_waypoint(&self) -> Option<DVec3> {
+        if let Some(r) = &self.resumed {
+            return Some(r.link.end.as_dvec3());
+        }
         self.path.as_ref()?.waypoint(self.next)
     }
 
+    fn distance_after_exit(&self, end: Vec3) -> f64 {
+        self.route_distance(end.as_dvec3())
+    }
+
     fn route_distance(&self, position: DVec3) -> f64 {
+        if let Some(r) = &self.resumed {
+            let end = r.link.end.as_dvec3();
+            return position.distance(end) + r.after_exit;
+        }
         self.path
             .as_ref()
             .map_or(0.0, |path| path.route_distance(self.next, position))
@@ -367,6 +401,9 @@ impl NavAgent3d {
     /// Waypoints still to be reached, including the current target waypoint.
     #[must_use]
     pub fn remaining(&self) -> &[Vec3] {
+        if let Some(resumed) = &self.resumed {
+            return std::slice::from_ref(&resumed.link.end);
+        }
         self.path
             .as_ref()
             .map_or(&[], |path| &path.points()[self.next..])
@@ -416,9 +453,14 @@ impl NavAgent3d {
             if self.next == 0 {
                 self.retreat = None;
             }
+            if self.resumed.is_some() {
+                self.reset_route();
+                break;
+            }
             self.next += 1;
             distance -= remaining;
         }
+        self.track_progress(position);
         let applied = position.as_vec3();
         self.motion_remainder = self
             .has_path()
