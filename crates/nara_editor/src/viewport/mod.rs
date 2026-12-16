@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::{io, path::Path};
 
 use crate::workspace::{PreviewStamp, Workspace};
-use fret_core::input::{CursorIcon, InputDeviceId, PointerCapture, PointerId};
+use fret_core::input::{CaptureRequest, CursorIcon, InputDeviceId, PointerCapture, PointerId};
 use fret_core::{
     InputEvent, InputResponse, KeyCode, NodeId, PointerButton, TextureResolution, UiTree,
 };
@@ -884,15 +884,15 @@ impl EditorViewport {
                             && self.mode == ViewportMode::ThreeD
                             && tree.input_modifiers().alt)) =>
             {
-                if tree.capture_pointer_for_device(
-                    device,
-                    PointerCapture {
+                if tree.capture_pointer(
+                    CaptureRequest::pointer(PointerCapture {
                         id: *id,
                         button: *button,
                         target: viewport_node,
                         pointer_lock: false,
                         cancel_on_escape: true,
-                    },
+                    })
+                    .with_device(device),
                 ) {
                     if self.mode == ViewportMode::ThreeD {
                         self.cancel_initial_frame();
@@ -959,15 +959,15 @@ impl EditorViewport {
                         Start::Miss => None,
                     };
                     if let Some(action) = action {
-                        if tree.capture_pointer_for_device(
-                            response.pointer_device,
-                            PointerCapture {
+                        if tree.capture_pointer(
+                            CaptureRequest::pointer(PointerCapture {
                                 id: *id,
                                 button: PointerButton::Primary,
                                 target: viewport_node,
                                 pointer_lock: false,
                                 cancel_on_escape: true,
-                            },
+                            })
+                            .with_device(response.pointer_device),
                         ) {
                             self.drag = Some(ActiveDrag {
                                 device,

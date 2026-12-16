@@ -16,7 +16,7 @@ the games need to stay usable independently of the editor shell.
 - `nara_ui` mounts retained `UiDocument` state on the game thread. Fret owns layout, text,
   interaction, and paint. Nara owns ECS bindings, asset loading and Cook, input, IME, and render
   integration. `presentation-ui` links `fret-base`, `fret-core`, `fret-data`, `fret-render`, and
-  `fret-wgpu` at `9908b7e77b9bab91c51c13b6e707d6878d4bacb2`. Shipping uses the hostless
+  `fret-wgpu` at `60ca608fe3e3b53b0a5b9c8034bf4532b96d663d`. Shipping uses the hostless
   `.fretb` runtime with zero `fret-host`, `fret-compiler`, or `fret-syntax` dependencies.
   `ui-source` enables in-process source editing in `dev-2d` and `dev-3d`. `ui-authoring`
   adds the Cook and project-watch importers.

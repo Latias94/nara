@@ -20,7 +20,7 @@ export theme nara_dark for StudioTokens {
         primary = #EDF0F6
         secondary = #B0B7C6
         muted = #8891A5
-        disabled = #5B6375
+        disabled = #727E93
     }
     accent {
         primary = #2D8CFF
@@ -33,10 +33,17 @@ export theme nara_dark for StudioTokens {
         hairline = #262C38
         subtle = #2E3545
         separator = #373F52
-        default = #404A60
-        control = #55617B
+        default = #384257
+        control = #444F65
         strong = #7886A6
         focus = #63B3FF
+    }
+    axis {
+        w {
+            base = #EFB34E
+            ink = #FFCA71
+            fill = #EFB34E33
+        }
     }
     override {
         bar = #5CE1D8
@@ -73,6 +80,13 @@ export theme nara_play for StudioTokens {
         control = #52846E
         strong = #6FA88F
         focus = #64E6A2
+    }
+    axis {
+        w {
+            base = #EFB34E
+            ink = #FFCA71
+            fill = #EFB34E33
+        }
     }
     override {
         bar = #F5C361

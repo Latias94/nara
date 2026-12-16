@@ -152,7 +152,11 @@ impl ConsolePanel {
         set_str(
             store,
             "nara.console.count",
-            format!("{} entries", entries.len()),
+            if entries.len() == 1 {
+                "1 entry".to_owned()
+            } else {
+                format!("{} entries", entries.len())
+            },
         );
         set_value(
             store,

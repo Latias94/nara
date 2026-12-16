@@ -10,6 +10,25 @@ impl EditorApp {
         let mut commands = Vec::new();
         let mut mutated = false;
 
+        if id == HIERARCHY
+            && let Some(InputEvent::PointerDown {
+                point,
+                button: fret_core::PointerButton::Secondary,
+                ..
+            }) = event
+        {
+            set_value(
+                &mut ui.store,
+                "nara.hierarchy.context_x",
+                UiValue::F64(point[0].into()),
+            );
+            set_value(
+                &mut ui.store,
+                "nara.hierarchy.context_y",
+                UiValue::F64(point[1].into()),
+            );
+        }
+
         // Escape cancels pending Inspector drafts when focused on Inspector
         if id == INSPECTOR
             && matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape)
@@ -328,14 +347,6 @@ impl EditorApp {
                                 mutated |= self.inspector_panel.nudge_number(row_id, 1.0, ws);
                             }
                         }
-                        "nara.inspector.cycle_option" => {
-                            if let (Some(row_id), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                mutated |= self.inspector_panel.cycle_enum(row_id, ws);
-                            }
-                        }
                         "nara.inspector.assign_asset" => {
                             if let (Some(row_id), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_str),
@@ -488,6 +499,15 @@ impl EditorApp {
                     channel: None,
                     ..
                 } => {
+                    if id == INSPECTOR
+                        && let Some(name) = ui.store.resolve_path(*path).map(ToOwned::to_owned)
+                        && let Some(ws) = &mut self.workspace
+                        && self
+                            .inspector_panel
+                            .commit_control(&mut ui.store, ws, &name, mode)
+                    {
+                        mutated = true;
+                    }
                     let value = match mode {
                         EditMode::Absolute(value) => Some(value.clone()),
                         EditMode::RelativeDelta(_) | EditMode::ScaleRatio(_) => ui

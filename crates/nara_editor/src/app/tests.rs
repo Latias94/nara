@@ -69,26 +69,14 @@ impl Workbench {
 
     fn dispatch(&mut self, event: InputEvent) -> InputResponse {
         let input = self.frame_input();
-        self.scene
-            .prepare_input_layout(SCENE, &event, input, &mut self.text, &mut self.app)
-            .unwrap();
-        let mut response = self.scene.controls.dispatch_for_pointer(
-            &mut self.scene.tree,
-            &mut self.scene.store,
-            self.scene.root,
-            event.clone(),
-            Default::default(),
-            (None, None),
-        );
-        self.scene.settle_input_with_app(
+        dispatch_pane(
             &mut self.app,
-            &mut ClipboardService::default(),
-            (HostWindowId::PRIMARY, SCENE),
-            Some(&event),
-            &mut response,
+            &mut self.scene,
             &mut self.text,
-        );
-        response
+            SCENE,
+            input,
+            event,
+        )
     }
 
     fn click(&mut self, key: &str) {
@@ -146,6 +134,174 @@ impl Workbench {
         self.dispatch(InputEvent::KeyUp { stroke });
         self.frame();
     }
+}
+
+fn dispatch_pane(
+    app: &mut EditorApp,
+    surface: &mut HostedSurface,
+    text: &mut TextLayoutCache,
+    id: SurfaceId,
+    input: SurfaceFrameInput,
+    event: InputEvent,
+) -> InputResponse {
+    surface
+        .prepare_input_layout(id, &event, input, text, app)
+        .unwrap();
+    let mut response = surface.controls.dispatch_for_pointer(
+        &mut surface.tree,
+        &mut surface.store,
+        surface.root,
+        event.clone(),
+        Default::default(),
+        (None, None),
+    );
+    surface.settle_input_with_app(
+        app,
+        &mut ClipboardService::default(),
+        (HostWindowId::PRIMARY, id),
+        Some(&event),
+        &mut response,
+        text,
+    );
+    response
+}
+
+fn click_pane(
+    app: &mut EditorApp,
+    surface: &mut HostedSurface,
+    text: &mut TextLayoutCache,
+    id: SurfaceId,
+    key: &str,
+    button: PointerButton,
+) {
+    let input = SurfaceFrameInput::new(surface.root, ViewportMetrics::new([376., 868.]), 1., 0.);
+    surface.step_with_app(id, input, text, app).unwrap();
+    let node = find_key(surface, key).unwrap();
+    let b = surface.tree.bounds(node).unwrap();
+    let point = [b.x + b.width * 0.5, b.y + b.height * 0.5];
+    for event in [
+        InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            point,
+            button,
+        },
+        InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            point,
+            button,
+        },
+    ] {
+        dispatch_pane(app, surface, text, id, input, event);
+    }
+    surface.step_with_app(id, input, text, app).unwrap();
+}
+
+#[test]
+fn mounted_outliner_and_inspector_route_pointer_actions() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut text = editor_text_cache(false);
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::empty();
+        let (mut app, mut panes) = EditorApp::build(
+            compile_editor_blueprint().unwrap(),
+            &mut text,
+            wgpu::Instance::new(descriptor),
+            Arc::default(),
+            Some(project.path()),
+            ProjectTrust::Untrusted,
+            None,
+        )
+        .unwrap();
+        click_pane(
+            &mut app,
+            &mut panes.hierarchy,
+            &mut text,
+            HIERARCHY,
+            "entity-row",
+            PointerButton::Primary,
+        );
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session()
+                .selection()
+                .entities()
+                .len(),
+            1
+        );
+        click_pane(
+            &mut app,
+            &mut panes.hierarchy,
+            &mut text,
+            HIERARCHY,
+            "entity-row",
+            PointerButton::Secondary,
+        );
+        let menu = find_key(&panes.hierarchy, "context_panel").unwrap();
+        let bounds = panes.hierarchy.tree.bounds(menu).unwrap();
+        assert!(bounds.width > 100. && bounds.height > 40., "{bounds:?}");
+        let ws = app.workspace.as_mut().unwrap();
+        let light = ws
+            .session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|e| e.name == "Skylight")
+            .unwrap()
+            .id;
+        ws.select([light]);
+        app.inspector_panel
+            .sync(&mut panes.inspector.store, ws, false, true);
+        let before = ws.session().stamp();
+        click_pane(
+            &mut app,
+            &mut panes.inspector,
+            &mut text,
+            INSPECTOR,
+            "inspector-check",
+            PointerButton::Primary,
+        );
+        let ws = app.workspace.as_mut().unwrap();
+        assert_ne!(ws.session().stamp(), before);
+        assert!(ws.undo());
+        app.inspector_panel
+            .sync(&mut panes.inspector.store, ws, false, true);
+        click_pane(
+            &mut app,
+            &mut panes.inspector,
+            &mut text,
+            INSPECTOR,
+            "inspector-swatch",
+            PointerButton::Primary,
+        );
+        let hex = find_key(&panes.inspector, "picker-hex").unwrap();
+        assert!(panes.inspector.tree.bounds(hex).unwrap().width > 50.);
+        let ws = app.workspace.as_mut().unwrap();
+        let station = ws
+            .session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|e| e.name == "Maintenance station")
+            .unwrap()
+            .id;
+        ws.select([station]);
+        app.inspector_panel
+            .sync(&mut panes.inspector.store, ws, false, true);
+        click_pane(
+            &mut app,
+            &mut panes.inspector,
+            &mut text,
+            INSPECTOR,
+            "inspector-enum",
+            PointerButton::Primary,
+        );
+        let option = find_key(&panes.inspector, "enum-option").unwrap();
+        assert!(panes.inspector.tree.bounds(option).unwrap().width > 60.);
+    })
+    .unwrap();
 }
 
 #[test]
@@ -516,6 +672,17 @@ fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
                 let point = app.viewport.camera_3d.world_to_panel(position).unwrap().0;
                 assert_eq!(app.viewport.pick_3d(point), Some(target.id));
                 assert!(ws.select([target.id]));
+            } else {
+                let ws = app.workspace.as_mut().unwrap();
+                let courier = ws
+                    .session()
+                    .preview_scene()
+                    .entities
+                    .iter()
+                    .find(|e| e.name == "Courier")
+                    .unwrap()
+                    .id;
+                assert!(ws.select([courier]));
             }
             while mode == ViewportMode::TwoD
                 && app.viewport.stats().extraction.extracted_sprites <= 16
@@ -543,12 +710,39 @@ fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
             }
             assert!(app.viewport.last_error.is_none());
             if let Some(root) = std::env::var_os("NARA_EDITOR_CAPTURE_DIR") {
-                let dir = PathBuf::from(root).join(mode.label());
+                let dir = PathBuf::from(root).join(mode.label().to_ascii_lowercase());
                 app.viewport
                     .save_viewport_png(&dir.join("viewport.png"))
                     .unwrap();
-                app.capture_scene_surface_png(scene, &mut gpu, &text, &dir.join("workbench.png"))
-                    .unwrap();
+                app.capture_workbench_composite_png(
+                    &mut panes,
+                    &mut gpu,
+                    &mut text,
+                    ASSETS,
+                    &dir.join("workbench_composite.png"),
+                )
+                .unwrap();
+                if mode == ViewportMode::ThreeD {
+                    // Include the light controls alongside the collider inspector.
+                    let ws = app.workspace.as_mut().unwrap();
+                    let light = ws
+                        .session()
+                        .preview_scene()
+                        .entities
+                        .iter()
+                        .find(|e| e.name == "Gate floodlight")
+                        .unwrap()
+                        .id;
+                    assert!(ws.select([light]));
+                }
+                app.capture_workbench_composite_png(
+                    &mut panes,
+                    &mut gpu,
+                    &mut text,
+                    CONSOLE,
+                    &dir.join("workbench_console.png"),
+                )
+                .unwrap();
             }
         }
     })

@@ -104,7 +104,8 @@ impl FieldTarget {
             *field == self.field.as_ref()
                 && field.has_capability(ComponentCapability::Inspect)
                 && field.has_capability(ComponentCapability::Edit)
-                && value_draft::supported(field.shape())
+                && (value_draft::supported(field.shape())
+                    || matches!(field.shape(), ComponentValueShape::Enum { .. }))
         })
     }
 

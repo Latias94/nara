@@ -86,7 +86,7 @@ impl AssetsPanel {
         set_str(
             store,
             "nara.assets.delivery_summary",
-            workspace.delivery_summary(),
+            format!("{} assets", workspace.assets.entries().len()),
         );
 
         let mut breadcrumbs = vec![obj([("id", UiValue::U64(0)), ("label", "Assets".into())])];
@@ -163,6 +163,15 @@ impl AssetsPanel {
                 ("id", UiValue::U64(key)),
                 ("label", file_label.into()),
                 ("kind", kind_label.into()),
+                (
+                    "icon",
+                    if kind_label.to_ascii_lowercase().contains("shader") {
+                        "Shader"
+                    } else {
+                        kind_label
+                    }
+                    .into(),
+                ),
                 ("path", path_str.into()),
                 ("selected", UiValue::Bool(selected)),
                 ("can_open", UiValue::Bool(can_open)),

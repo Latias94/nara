@@ -3,7 +3,7 @@ use nara_reflect::ComponentValue;
 
 const CHANNELS: [&str; 4] = ["r", "g", "b", "a"];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ColorSeed(Option<[f64; 4]>);
 
 impl ColorSeed {
@@ -11,6 +11,8 @@ impl ColorSeed {
         mut values: impl Iterator<Item = &'a ComponentValue>,
         shared: Option<&ComponentValue>,
     ) -> Option<Self> {
+        let first = values.next()?;
+        unit_channels(first)?;
         values
             .all(|value| unit_channels(value).is_some())
             .then(|| Self(shared.and_then(unit_channels)))
@@ -97,6 +99,9 @@ fn parse_hex_srgb(hex: &str) -> Result<[f32; 4], String> {
             .map(|v| f32::from(v) / 255.0)
             .map_err(|_| "Invalid hex color byte".to_owned())
     };
+    if !hex.is_ascii() {
+        return Err("Use hexadecimal digits".into());
+    }
     match hex.len() {
         6 => Ok([
             parse_byte(&hex[0..2])?,
@@ -139,3 +144,59 @@ fn decode_srgb(value: f64) -> f64 {
         ((value + 0.055) / 1.055).powf(2.4)
     }
 }
+
+impl ColorSeed {
+    fn channels(self) -> [f64; 7] {
+        let [r, g, b, a] = self.0.unwrap_or([0.5, 0.5, 0.5, 1.]);
+        let [r, g, b] = [r, g, b].map(|v| f64::from(encode_srgb(v)));
+        let v = r.max(g).max(b);
+        let delta = v - r.min(g).min(b);
+        let hue = if delta == 0. {
+            0.
+        } else if v == r {
+            ((g - b) / delta).rem_euclid(6.)
+        } else if v == g {
+            (b - r) / delta + 2.
+        } else {
+            (r - g) / delta + 4.
+        };
+        [
+            hue * 60.,
+            if v == 0. { 0. } else { delta / v },
+            v,
+            r,
+            g,
+            b,
+            a,
+        ]
+    }
+
+    pub(super) fn ports(self) -> [(&'static str, fret_core::UiValue); 7] {
+        let channels = self.channels();
+        std::array::from_fn(|i| (PORTS[i], fret_core::UiValue::F64(channels[i])))
+    }
+
+    pub(super) fn change(
+        self,
+        channel: &str,
+        next: impl FnOnce(f64) -> Result<f64, String>,
+    ) -> Result<ComponentValue, String> {
+        let mut values = self.channels();
+        let i = PORTS
+            .iter()
+            .position(|&p| p == channel)
+            .ok_or("Unknown color channel")?;
+        values[i] = next(values[i])?.clamp(0., if i == 0 { 360. } else { 1. });
+        let [h, s, v, r, g, b, a] = values;
+        let rgb = if i < 3 {
+            [5., 3., 1.].map(|n| {
+                let k = (n + h / 60.).rem_euclid(6.);
+                v - v * s * k.min(4. - k).clamp(0., 1.)
+            })
+        } else {
+            [r, g, b]
+        };
+        self.value([rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, a as f32])
+    }
+}
+const PORTS: [&str; 7] = ["hue", "saturation", "tone", "red", "green", "blue", "alpha"];

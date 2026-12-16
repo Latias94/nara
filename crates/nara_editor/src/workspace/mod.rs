@@ -210,7 +210,7 @@ impl Workspace {
         )?;
         console.line(
             DiagnosticSeverity::Info,
-            format!("Opened project '{}'", project.directory().display()),
+            format!("Opened {}", project.manifest().project.name),
         );
 
         let mut documents = DocumentWorkspace::new();
@@ -302,12 +302,7 @@ impl Workspace {
     }
 
     pub fn project_name(&self) -> String {
-        self.project
-            .directory()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("Nara Project")
-            .to_owned()
+        self.project.manifest().project.name.clone()
     }
 
     pub fn delivery_summary(&self) -> String {

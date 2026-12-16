@@ -65,7 +65,6 @@ action inspector_commit_name() = "nara.inspector.commit_name"
 action inspector_apply_drafts() = "nara.inspector.apply_drafts"
 action inspector_cancel_drafts() = "nara.inspector.cancel_drafts"
 action inspector_assign_asset(String) = "nara.inspector.assign_asset"
-action inspector_cycle_option(String) = "nara.inspector.cycle_option"
 action inspector_float_toggle() = "nara.inspector.float_toggle"
 action inspector_pin_toggle() = "nara.inspector.pin_toggle"
 
@@ -91,6 +90,7 @@ struct DocumentTabItem {
 struct HierarchyRowItem {
     id: RowKey
     label: String
+    icon: String
     badge: String
     indent_px: Number
     has_children: Bool
@@ -117,6 +117,21 @@ struct InspectorRowItem {
     has_live_diff: Bool
     live_diff_text: String
     swatch_color: Color
+    number: Number?
+    integer: Bool
+    x: Number?
+    y: Number?
+    z: Number?
+    w_axis: Number?
+    choice: String?
+    options: List<String>
+    hue: Number?
+    saturation: Number?
+    tone: Number?
+    red: Number?
+    green: Number?
+    blue: Number?
+    alpha: Number?
 }
 
 struct AddComponentOption {
@@ -129,6 +144,7 @@ struct AssetTileItem {
     label: String
     kind: String
     path: String
+    icon: String
     selected: Bool
     can_open: Bool
     can_place: Bool
@@ -155,11 +171,13 @@ extern readonly editor_menus: List<studio::MenuItem> = "nara.scene.menus"
 extern readonly editor_tools: List<studio::ToolItem> = "nara.scene.tools"
 extern readonly editor_active_tool: RowKey? = "nara.scene.active_tool"
 extern readonly editor_tabs: List<DocumentTabItem> = "nara.scene.tabs"
+extern readonly scene_mode: String = "nara.scene.mode"
+extern readonly scene_shading: String = "nara.scene.shading"
+extern readonly scene_can_shade: Bool = "nara.scene.can_shade"
 extern readonly scene_hud_badge: String = "nara.scene.hud_badge"
 extern readonly scene_hud_camera: String = "nara.scene.hud_camera"
 extern readonly status_text: String = "nara.status.text"
 extern readonly status_metric: String = "nara.status.metric"
-extern readonly status_frame: Number? = "nara.status.frame"
 extern readonly palette_open: Bool = "nara.palette.open"
 extern palette_query: String = "nara.palette.query"
 extern readonly palette_rows: List<studio::CommandItem> = "nara.palette.rows"
@@ -189,6 +207,8 @@ extern readonly prefab_modal_detail: String = "nara.prefab.detail"
 extern readonly prefab_modal_blocked: Bool = "nara.prefab.blocked"
 
 // ---- Hierarchy Bindings ----
+extern readonly context_x: Number = "nara.hierarchy.context_x"
+extern readonly context_y: Number = "nara.hierarchy.context_y"
 extern readonly hierarchy_more: Bool = "nara.hierarchy.more"
 extern readonly hierarchy_back: Bool = "nara.hierarchy.back"
 extern hierarchy_query: String = "nara.hierarchy.query"
@@ -206,6 +226,7 @@ extern readonly inspector_floating_label: String = "nara.inspector.floating_labe
 extern readonly inspector_draft_count: Int = "nara.inspector.draft_count"
 extern readonly inspector_notice: String = "nara.inspector.notice"
 extern inspector_rows: List<InspectorRowItem> = "nara.inspector.rows"
+extern inspector_search: String = "nara.inspector.search"
 extern readonly inspector_add_options: List<AddComponentOption> = "nara.inspector.add_options"
 
 // ---- Assets Bindings ----
@@ -331,6 +352,30 @@ skin TabChipSkin(active: Bool = false) {
     when .hover && !active { bg: $Studio.surface.hover }
 }
 
+skin ToolSkin(active: Bool = false) {
+    ...TabChipSkin(active: active)
+    pad_x: 8dp
+    when !active { border_color: #0000 }
+    when .disabled { color: $Studio.text.disabled }
+}
+
+skin CheckSkin(checked: Bool) {
+    w: 16dp
+    h: 16dp
+    align_x: .center
+    align_y: .center
+    radius: 3dp
+    border: { width: 1px, color: $Studio.border.strong }
+    bg: $Studio.surface.input
+    when checked {
+        bg: $Studio.accent.subtle
+        border_color: $Studio.accent.primary
+    }
+    when .hover && !.disabled { border_color: $Studio.accent.text }
+    when .disabled { border_color: $Studio.border.subtle }
+    when .focus_visible { outline: { width: 1px, offset: 1px, color: $Studio.border.focus } }
+}
+
 skin ListRowSkin(selected: Bool = false) {
     w: .fill
     h: clamp(22dp, .fit, 34dp)
@@ -388,7 +433,7 @@ export component ScenePane() {
                 if !project_trusted {
                     button(key: "trust-btn", skin: ActionButtonSkin(accent: true), a11y_label: "Trust Project") {
                         on click => emit editor_trust()
-                        text("Trust Project", selectable: false)
+                        text("Trust", selectable: false)
                     }
                 }
                 row(gap: $Studio.space.xs, align_y: .center) {
@@ -420,7 +465,7 @@ export component ScenePane() {
                         a11y_label: "Step one fixed tick",
                     ) {
                         on click => emit editor_step()
-                        text("Step", selectable: false)
+                        Icon(glyph: $Icons.arrow_right, size: 12dp, color: null, a11y: .decorative)
                     }
                     button(
                         key: "stop-btn",
@@ -474,7 +519,6 @@ export component ScenePane() {
                         row(key: "palette-open", skin: ActionButtonSkin(), a11y_label: "Command Palette") as part trigger {
                             on click => emit editor_palette_open()
                             Icon(glyph: $Icons.search, size: 12dp, color: null, a11y: .decorative)
-                            text("Commands", selectable: false)
                         }
                     }
                 }
@@ -491,13 +535,54 @@ export component ScenePane() {
                     }
                 }
                 spacer(1fr)
-                studio::ToolStrip(
-                    label: "Scene tools",
-                    tools: editor_tools,
-                    active_key: editor_active_tool,
-                    w: .fit,
-                ) {
-                    on activate(key) => emit editor_toolbar_command(key)
+                for item in editor_tools key item.id {
+                    if item.id == 28u64 {
+                        button(skin: TabChipSkin(active: true), disabled: item.disabled, a11y_label: "Toggle 2D / 3D") {
+                            on click => emit editor_toolbar_command(item.id)
+                            text(scene_mode, font_weight: 600, selectable: false)
+                        }
+                        if scene_mode == "3D" {
+                            button(skin: TabChipSkin(), radius: $Studio.radius.pill, disabled: !scene_can_shade, a11y_label: "Cycle shading mode") {
+                                on click => emit editor_toolbar_command(31u64)
+                                row(align_y: .center, gap: 4dp, hit: .none) {
+                                    Icon(glyph: $Icons.material, size: 13dp, color: null, a11y: .decorative)
+                                    text(scene_shading, selectable: false)
+                                    Icon(glyph: $Icons.refresh, size: 10dp, color: $Studio.text.secondary, a11y: .decorative)
+                                }
+                            }
+                        }
+                    } else if item.checked != null {
+                        button(skin: TabChipSkin(active: item.checked == true), disabled: item.disabled, a11y_label: item.label) {
+                            on click => emit editor_toolbar_command(item.id)
+                            text(item.label, selectable: false)
+                        }
+                    }
+                }
+            }
+            row(skin: BarSkin) {
+                for item in editor_tools key item.id {
+                    if item.id == 1u64 || item.id == 2u64 || item.id == 3u64 {
+                        button(skin: ToolSkin(), disabled: item.disabled, a11y_label: item.label) {
+                            on click => emit editor_toolbar_command(item.id)
+                            row(align_y: .center, gap: 4dp, hit: .none) {
+                                if item.id == 1u64 {
+                                    Icon(glyph: $Icons.file, size: 13dp, color: null, a11y: .decorative)
+                                    text("Save", selectable: false)
+                                } else {
+                                    Icon(glyph: item.id == 2u64 ? $Icons.undo : $Icons.redo, size: 14dp, color: null, a11y: .decorative)
+                                }
+                            }
+                        }
+                    } else if let key_hint = item.shortcut {
+                        button(skin: ToolSkin(active: item.id == editor_active_tool), disabled: item.disabled, a11y_label: item.label) {
+                            on click => emit editor_toolbar_command(item.id)
+                            row(align_y: .center, gap: 4dp, hit: .none) {
+                                Icon(glyph: item.id == 101u64 ? $Icons.keyframe : (item.id == 102u64 ? $Icons.arrow_right : (item.id == 103u64 ? $Icons.refresh : (item.id == 104u64 ? $Icons.external_link : (item.id == 105u64 ? $Icons.edit : $Icons.camera)))), size: 12dp, color: null, a11y: .decorative)
+                                text(item.label, font_size: $Studio.font.size_sm, selectable: false)
+                                text(key_hint, font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -546,7 +631,6 @@ export component ScenePane() {
             studio::StatusBar(
                 label: status_text,
                 metric: status_metric,
-                frame: status_frame,
                 tone: play_active ? .Success : .Info,
             )
         }
@@ -749,6 +833,7 @@ export component ScenePane() {
 
 // ---- 2. Hierarchy Outliner Pane ----
 export component HierarchyPane() {
+    state context_open: Bool = false
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         row(skin: BarSkin) {
@@ -764,19 +849,21 @@ export component HierarchyPane() {
                 Icon(glyph: $Icons.trash, size: 12dp, color: null, a11y: .decorative)
             }
         }
-        row(skin: SubBarSkin) {
-            text(hierarchy_summary, key: "hierarchy-count", truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
-            spacer(1fr)
-            if hierarchy_back {
-                button(key: "hierarchy-prev", skin: ActionButtonSkin(), a11y_label: "Previous page") {
-                    on click => emit hierarchy_page("back")
-                    text("Prev", selectable: false)
+        if hierarchy_back || hierarchy_more {
+            row(skin: SubBarSkin) {
+                text(hierarchy_summary, key: "hierarchy-count", truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
+                spacer(1fr)
+                if hierarchy_back {
+                    button(key: "hierarchy-prev", skin: ActionButtonSkin(), a11y_label: "Previous page") {
+                        on click => emit hierarchy_page("back")
+                        text("Prev", selectable: false)
+                    }
                 }
-            }
-            if hierarchy_more {
-                button(key: "hierarchy-next", skin: ActionButtonSkin(), a11y_label: "Next page") {
-                    on click => emit hierarchy_page("more")
-                    text("Next", selectable: false)
+                if hierarchy_more {
+                    button(key: "hierarchy-next", skin: ActionButtonSkin(), a11y_label: "Next page") {
+                        on click => emit hierarchy_page("more")
+                        text("Next", selectable: false)
+                    }
                 }
             }
         }
@@ -785,7 +872,7 @@ export component HierarchyPane() {
                 key: "hierarchy-search",
                 skin: SmallInputSkin,
                 value <=> hierarchy_query using .change,
-                placeholder: "Filter entities or components…",
+                placeholder: "Filter hierarchy…",
                 a11y_label: "Search hierarchy",
             )
             button(
@@ -806,39 +893,69 @@ export component HierarchyPane() {
         scroll_view(key: "hierarchy-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
             col(w: .fill, pad: $Studio.space.xs, gap: 1px) {
                 for row_item in hierarchy_rows key row_item.id {
-                    row(
-                        skin: ListRowSkin(selected: row_item.selected),
-                        pad_start: 6dp + 1px * row_item.indent_px,
-                        a11y_label: row_item.label,
-                    ) {
-                        on click => emit hierarchy_select(row_item.id)
-                        if row_item.has_children {
-                            button(w: 18dp, h: 18dp, align_x: .center, align_y: .center, a11y_label: "Toggle fold") {
-                                on click => emit hierarchy_toggle_fold(row_item.id)
-                                Icon(
-                                    glyph: row_item.collapsed ? $Icons.chevron_right : $Icons.chevron_down,
-                                    size: 11dp,
-                                    color: $Studio.text.secondary,
-                                    a11y: .decorative,
-                                )
+                    stack(w: .fill, h: .fit) {
+                        studio::OutlinerRow(
+                            row_key: row_item.id, label: row_item.label, selected: row_item.selected,
+                            compact: false, branch: row_item.has_children, expanded: !row_item.collapsed,
+                            indent: 1dp * row_item.indent_px,
+                            glyph: row_item.icon == "camera" ? $Icons.camera : (row_item.icon == "light" ? $Icons.light : (row_item.icon == "mesh" ? $Icons.mesh : (row_item.icon == "prefab" ? $Icons.layers : (row_item.icon == "sprite" ? $Icons.texture : $Icons.keyframe)))),
+                        ) {
+                            on expand(key) => emit hierarchy_toggle_fold(key)
+                            fill accessories {
+                                if row_item.badge != "" {
+                                    text(row_item.badge, font_size: $Studio.font.size_2xs, color: $Studio.override.bar, selectable: false)
+                                }
                             }
-                        } else {
-                            spacer(18dp)
                         }
-                        text(
-                            row_item.label,
-                            w: 1fr,
-                            truncate: true,
-                            color: row_item.inherited ? $Studio.override.bar : $Studio.text.primary,
-                            selectable: false,
-                        )
-                        if row_item.badge != "" {
-                            text(
-                                row_item.badge,
-                                font_size: $Studio.font.size_2xs,
-                                color: $Studio.text.muted,
-                                selectable: false,
-                            )
+                        // OutlinerRow owns its disclosure and consumes hits on its body.
+                        // Leave the disclosure exposed for independent fold operations.
+                        row(w: .fill, h: .fill, hit: .passthrough) {
+                            if row_item.has_children {
+                                frame(w: 1dp * row_item.indent_px + 2px + 2 * $Studio.space.sm + ($env.pointer_coarse ? 44dp : 20dp), hit: .none)
+                            }
+                            row(key: "entity-row", w: 1fr, h: .fill, hit: .opaque, a11y_label: row_item.label) {
+                                when .hover { bg: #FFFFFF0A }
+                                on click => emit hierarchy_select(row_item.id)
+                                on context_menu => {
+                                    if !row_item.selected { emit hierarchy_select(row_item.id) }
+                                    set context_open = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        studio::ContextMenu(
+            label: "Entity actions", show_trigger: false, open <=> context_open, placement_point: (context_x, context_y),
+            items: [
+                { id: 4u64, label: "Create Entity" },
+                { id: 6u64, label: "Frame Selection", shortcut: "F" },
+                { id: 5u64, label: "Delete", destructive: true, shortcut: "Delete" },
+            ],
+        ) {
+            on dismiss => set context_open = false
+            on select(key) => {
+                set context_open = false
+                emit editor_menu_command(key)
+            }
+        }
+    }
+}
+
+component EnumSelect(label: String, options: List<String>, inout choice: String?, locked: Bool) wraps headless::Select {
+    col(w: 1fr, value <=>? choice, disabled: locked, a11y_label: label, close_on_select: true) {
+        row(key: "inspector-enum", skin: SmallInputSkin, align_y: .center, placeholder: "Mixed", disabled: locked, a11y_label: label) as part trigger {
+            text("Mixed", w: 1fr, truncate: true, selectable: false) as part value_label
+            Icon(glyph: $Icons.chevron_down, size: 12dp, color: $Studio.text.secondary, a11y: .decorative)
+        }
+        col(w: min(220dp, 100vw), skin: ModalCardSkin, pad: 4dp, gap: 0dp) as part content {
+            scroll_view(w: .fill, h: clamp(0dp, .fit, 240dp), axis: .y, overscroll: .contain) {
+                col(w: .fill) {
+                    for option in options key option {
+                        row(key: "enum-option", skin: ListRowSkin(selected: is_provided(choice) && choice == option), item_key: option, a11y_label: option, hit: .opaque) as part option {
+                            text(option, w: 1fr, truncate: true, selectable: false) as part option_label
+                            if is_provided(choice) && choice == option { Icon(glyph: $Icons.check, size: 13dp, color: $Studio.accent.text, a11y: .decorative) }
                         }
                     }
                 }
@@ -847,8 +964,50 @@ export component HierarchyPane() {
     }
 }
 
+component ColorEditor(
+    label: String, locked: Bool, mixed: Bool, view: studio::ColorPickerView,
+    inout hue: Number?, inout saturation: Number?, inout tone: Number?,
+    inout red: Number?, inout green: Number?, inout blue: Number?, inout alpha: Number?,
+    inout hex: String,
+) wraps headless::Popover {
+    event submit()
+    col(w: 1fr) {
+        row(key: "inspector-swatch", w: 1fr, skin: TabChipSkin(), gap: 6dp, disabled: locked, a11y_label: label) as part trigger {
+            frame(w: 24dp, h: 14dp, radius: 2dp, bg: view.linear ?? #0000, border: { width: 1px, color: $Studio.border.strong })
+            text(mixed ? "Mixed" : view.hex, w: 1fr, font_family: $Studio.font.mono, font_numeric: .tabular, truncate: true, selectable: false)
+            Icon(glyph: $Icons.chevron_down, size: 12dp, color: $Studio.text.secondary, a11y: .decorative)
+        }
+        col(skin: ModalCardSkin, w: min(336dp, 100vw), pad: 10dp, gap: 8dp) as part content {
+            text(label, font_weight: 600, selectable: false)
+            frame(w: 1fr, h: 30dp, radius: 3dp, bg: view.linear ?? #0000)
+            row(w: 1fr, gap: 3dp) {
+                studio::ScrubNumber(label: "H", value <=>? hue, min: 0.0, max: 360.0, drag_speed: 1.0, precision: 0, read_only: locked)
+                studio::ScrubNumber(label: "S", value <=>? saturation, min: 0.0, max: 1.0, read_only: locked)
+                studio::ScrubNumber(label: "V", value <=>? tone, min: 0.0, max: 1.0, read_only: locked)
+            }
+            row(w: 1fr, gap: 3dp) {
+                studio::ScrubNumber(label: "R", axis: .X, value <=>? red, min: 0.0, max: 1.0, read_only: locked)
+                studio::ScrubNumber(label: "G", axis: .Y, value <=>? green, min: 0.0, max: 1.0, read_only: locked)
+                studio::ScrubNumber(label: "B", axis: .Z, value <=>? blue, min: 0.0, max: 1.0, read_only: locked)
+                studio::ScrubNumber(label: "A", axis: .W, value <=>? alpha, min: 0.0, max: 1.0, read_only: locked)
+            }
+            row(w: 1fr, align_y: .center, gap: 6dp) {
+                text("Hex", color: $Studio.text.secondary, selectable: false)
+                text_input(key: "picker-hex", skin: SmallInputSkin, value <=>? hex using .change, font_family: $Studio.font.mono, font_numeric: .tabular, readonly: locked, a11y_label: "Hex color") {
+                    on submit => emit self::submit()
+                }
+                button(skin: ActionButtonSkin(), disabled: locked, a11y_label: "Apply color") {
+                    on click => emit self::submit()
+                    Icon(glyph: $Icons.check, size: 12dp, color: null, a11y: .decorative)
+                }
+            }
+        }
+    }
+}
+
 // ---- 3. Schema-Driven Inspector Pane ----
 export component InspectorPane() {
+    state adding: Bool = false
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         row(skin: BarSkin) {
@@ -944,7 +1103,8 @@ export component InspectorPane() {
                     if item.role == "section" {
                         row(
                             w: .fill,
-                            h: 26dp,
+                            h: 28dp,
+                            border: { width: 1px, color: $Studio.border.subtle },
                             pad_x: $Studio.space.sm,
                             gap: $Studio.space.xs,
                             align_y: .center,
@@ -953,13 +1113,15 @@ export component InspectorPane() {
                         ) {
                             button(w: 1fr, h: .fill, align_x: .start, align_y: .center, gap: $Studio.space.xs, a11y_label: item.label) {
                                 on click => emit inspector_toggle_section(item.id)
-                                Icon(
-                                    glyph: item.expanded ? $Icons.chevron_down : $Icons.chevron_right,
-                                    size: 12dp,
-                                    color: $Studio.text.secondary,
-                                    a11y: .decorative,
-                                )
-                                text(item.label, font_weight: 600, truncate: true, selectable: false)
+                                row(w: 1fr, align_y: .center, gap: 6dp, hit: .none) {
+                                    Icon(
+                                        glyph: item.expanded ? $Icons.chevron_down : $Icons.chevron_right,
+                                        size: 12dp,
+                                        color: $Studio.text.secondary,
+                                        a11y: .decorative,
+                                    )
+                                    text(item.label, font_weight: 600, truncate: true, selectable: false)
+                                }
                             }
                             if item.subtitle != "" {
                                 text(item.subtitle, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
@@ -973,107 +1135,108 @@ export component InspectorPane() {
                         }
                     } else {
                         col(w: .fill, gap: 2px) {
-                            studio::PropertyRow(
-                                label: item.label,
-                                overridden: item.overridden,
-                                modified: item.overridden || item.has_live_diff,
-                                read_only: item.read_only,
-                                reason: item.reason,
-                                mixed: item.mixed,
-                                can_reset: item.overridden,
-                            ) {
-                                on reset => emit inspector_revert_field(item.id)
-                                fill control {
-                                    row(w: .fill, align_y: .center, gap: $Studio.space.xs) {
-                                        if item.kind == "bool" {
-                                            button(
-                                                skin: ActionButtonSkin(accent: item.bool_value && !item.mixed),
-                                                disabled: item.read_only,
-                                                a11y_label: item.label,
-                                            ) {
-                                                on click => emit inspector_toggle_bool(item.id)
-                                                text(item.mixed ? "Mixed" : (item.bool_value ? "True" : "False"), selectable: false)
-                                            }
-                                        } else if item.kind == "number" {
-                                            button(skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: "Decrease") {
-                                                on click => emit inspector_nudge_dec(item.id)
-                                                text("−", selectable: false)
-                                            }
-                                            text_input(
-                                                skin: SmallInputSkin,
-                                                font_family: $Studio.font.mono,
-                                                font_numeric: .tabular,
-                                                value <=> inspector_rows[index].value_text using .change,
-                                                placeholder: item.mixed ? "Mixed" : "",
-                                                readonly: item.read_only,
-                                                a11y_label: item.label,
-                                            ) {
-                                                on submit => emit inspector_submit_field(item.id)
-                                            }
-                                            button(skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: "Increase") {
-                                                on click => emit inspector_nudge_inc(item.id)
-                                                text("+", selectable: false)
-                                            }
-                                        } else if item.kind == "color" {
-                                            frame(
-                                                w: 22dp,
-                                                h: 22dp,
-                                                bg: item.swatch_color,
-                                                border: { width: 1px, color: $Studio.border.strong },
-                                                radius: $Studio.radius.xs,
-                                            )
-                                            text_input(
-                                                skin: SmallInputSkin,
-                                                font_family: $Studio.font.mono,
-                                                font_numeric: .tabular,
-                                                value <=> inspector_rows[index].value_text using .change,
-                                                placeholder: item.mixed ? "Mixed" : "#RRGGBBAA",
-                                                readonly: item.read_only,
-                                                a11y_label: item.label,
-                                            ) {
-                                                on submit => emit inspector_submit_field(item.id)
-                                            }
-                                        } else if item.kind == "enum" {
-                                            button(skin: ActionButtonSkin(), disabled: item.read_only, w: 1fr, a11y_label: item.label) {
-                                                on click => emit inspector_cycle_option(item.id)
-                                                text(item.mixed ? "Mixed" : item.value_text, truncate: true, selectable: false)
-                                            }
-                                        } else if item.kind == "asset" {
-                                            text(
-                                                item.mixed ? "Mixed" : item.value_text,
-                                                w: 1fr,
-                                                truncate: true,
-                                                font_family: $Studio.font.mono,
-                                                font_size: $Studio.font.size_sm,
-                                                color: $Studio.text.secondary,
-                                                selectable: false,
-                                            )
-                                            button(skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: "Use selected asset") {
-                                                on click => emit inspector_assign_asset(item.id)
-                                                text("Use", selectable: false)
-                                            }
-                                        } else {
-                                            text_input(
-                                                skin: SmallInputSkin,
-                                                value <=> inspector_rows[index].value_text using .change,
-                                                placeholder: item.mixed ? "Mixed" : "",
-                                                readonly: item.read_only,
-                                                a11y_label: item.label,
-                                            ) {
-                                                on submit => emit inspector_submit_field(item.id)
+                            if item.kind == "vec2" {
+                                studio::Vec2Row(
+                                    label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y,
+                                    overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
+                                ) {
+                                    on reset => emit inspector_revert_field(item.id)
+                                }
+                            } else if item.kind == "vec3" {
+                                studio::Vec3Row(
+                                    label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y, z <=> inspector_rows[index].z,
+                                    overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
+                                ) {
+                                    on reset => emit inspector_revert_field(item.id)
+                                }
+                            } else if item.kind == "vec4" {
+                                studio::Vec4Row(
+                                    label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y, z <=> inspector_rows[index].z, w_axis <=> inspector_rows[index].w_axis,
+                                    overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
+                                ) {
+                                    on reset => emit inspector_revert_field(item.id)
+                                }
+                            } else {
+                                studio::PropertyRow(
+                                    label: item.label,
+                                    overridden: item.overridden,
+                                    modified: item.overridden || item.has_live_diff,
+                                    read_only: item.read_only,
+                                    reason: item.reason,
+                                    mixed: item.mixed,
+                                    can_reset: item.overridden,
+                                ) {
+                                    on reset => emit inspector_revert_field(item.id)
+                                    fill control {
+                                        row(w: .fill, align_y: .center, gap: $Studio.space.xs) {
+                                            if item.kind == "bool" {
+                                                button(key: "inspector-check", skin: CheckSkin(checked: item.bool_value || item.mixed), disabled: item.read_only, a11y_label: item.label) {
+                                                    on click => emit inspector_toggle_bool(item.id)
+                                                    if item.mixed || item.bool_value {
+                                                        Icon(glyph: item.mixed ? $Icons.minus : $Icons.check, size: 14dp, color: $Studio.accent.text, a11y: .decorative)
+                                                    }
+                                                }
+                                            } else if item.kind == "number" {
+                                                studio::ScrubNumber(
+                                                    value <=> inspector_rows[index].number,
+                                                    accessible_name: item.label, placeholder: item.mixed ? "Mixed" : "—",
+                                                    precision: item.integer ? 0 : 3, drag_speed: item.integer ? 1.0 : 0.01,
+                                                    read_only: item.read_only, reason: item.reason,
+                                                )
+                                            } else if item.kind == "color" {
+                                                ColorEditor(
+                                                    label: item.label, locked: item.read_only, mixed: item.mixed,
+                                                    view: { linear: item.swatch_color, hex: item.value_text, hue: item.hue ?? 0.0, saturation: item.saturation ?? 0.0, tone: item.tone ?? 0.0, red: item.red ?? 0.0, green: item.green ?? 0.0, blue: item.blue ?? 0.0, alpha: item.alpha ?? 0.0 },
+                                                    hue <=> inspector_rows[index].hue, saturation <=> inspector_rows[index].saturation, tone <=> inspector_rows[index].tone,
+                                                    red <=> inspector_rows[index].red, green <=> inspector_rows[index].green, blue <=> inspector_rows[index].blue, alpha <=> inspector_rows[index].alpha,
+                                                    hex <=> inspector_rows[index].value_text,
+                                                ) {
+                                                    on submit => emit inspector_submit_field(item.id)
+                                                }
+                                            } else if item.kind == "enum" {
+                                                EnumSelect(label: item.label, locked: item.read_only, options: item.options, choice <=> inspector_rows[index].choice)
+                                            } else if item.kind == "asset" {
+                                                text(
+                                                    item.mixed ? "Mixed" : item.value_text,
+                                                    w: 1fr,
+                                                    truncate: true,
+                                                    font_family: $Studio.font.mono,
+                                                    font_size: $Studio.font.size_sm,
+                                                    color: $Studio.text.secondary,
+                                                    selectable: false,
+                                                )
+                                                button(skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: "Use selected asset") {
+                                                    on click => emit inspector_assign_asset(item.id)
+                                                    text("Use", selectable: false)
+                                                }
+                                            } else {
+                                                text_input(
+                                                    skin: SmallInputSkin,
+                                                    value <=> inspector_rows[index].value_text using .change,
+                                                    placeholder: item.mixed ? "Mixed" : "",
+                                                    readonly: item.read_only,
+                                                    a11y_label: item.label,
+                                                ) {
+                                                    on submit => emit inspector_submit_field(item.id)
+                                                }
                                             }
                                         }
-                                        if item.can_apply_prefab {
-                                            button(skin: ActionButtonSkin(), a11y_label: "Apply to Prefab") {
-                                                on click => emit inspector_apply_prefab(item.id)
-                                                text("Apply", selectable: false)
-                                            }
+                                    }
+                                }
+                            }
+                            if item.can_apply_prefab || item.has_live_diff {
+                                row(w: 1fr, align_y: .center, gap: 4dp) {
+                                    spacer(1fr)
+                                    if item.can_apply_prefab {
+                                        button(skin: ActionButtonSkin(), a11y_label: "Apply to Prefab") {
+                                            on click => emit inspector_apply_prefab(item.id)
+                                            text("Apply to Prefab", selectable: false)
                                         }
-                                        if item.has_live_diff {
-                                            button(skin: ActionButtonSkin(accent: true), a11y_label: "Keep Live Value") {
-                                                on click => emit editor_keep_live_field(item.id)
-                                                text("K", selectable: false)
-                                            }
+                                    }
+                                    if item.has_live_diff {
+                                        button(skin: ActionButtonSkin(accent: true), a11y_label: "Keep Live Value") {
+                                            on click => emit editor_keep_live_field(item.id)
+                                            text("K", selectable: false)
                                         }
                                     }
                                 }
@@ -1091,21 +1254,24 @@ export component InspectorPane() {
                         }
                     }
                 }
-                if len(inspector_add_options) > 0 {
-                    col(
-                        w: .fill,
-                        pad_top: $Studio.space.md,
-                        gap: $Studio.space.xs,
-                        border_top_width: 1px,
-                        border_top_color: $Studio.border.subtle,
-                    ) {
-                        text("Add Component", font_size: $Studio.font.size_sm, font_weight: 600, color: $Studio.text.secondary, selectable: false)
-                        flow(w: .fill, wrap: true, gap: $Studio.space.xs) {
-                            for option in inspector_add_options key option.id {
-                                button(skin: ActionButtonSkin(), a11y_label: f"Add {option.label}") {
-                                    on click => emit inspector_add_component(option.id)
-                                    text(f"+ {option.label}", selectable: false)
+                if len(inspector_add_options) > 0 || inspector_search != "" {
+                    button(key: "add-component", skin: ActionButtonSkin(), w: .fill, a11y_label: "Add Component") {
+                        on click => set adding = !adding
+                        row(align_y: .center, gap: 4dp, hit: .none) {
+                            Icon(glyph: adding ? $Icons.chevron_down : $Icons.plus, size: 12dp, color: null, a11y: .decorative)
+                            text("Add Component", font_weight: 600, selectable: false)
+                        }
+                    }
+                    if adding {
+                        text_input(key: "component-search", skin: SmallInputSkin, w: .fill, value <=> inspector_search using .change, placeholder: "Find a component…", a11y_label: "Search components")
+                        if len(inspector_add_options) == 0 { text("No matching components", color: $Studio.text.muted, selectable: false) }
+                        for option in inspector_add_options key option.id {
+                            row(skin: ListRowSkin(), a11y_label: f"Add {option.label}") {
+                                on click => {
+                                    emit inspector_add_component(option.id)
+                                    set adding = false
                                 }
+                                text(option.label, truncate: true, selectable: false)
                             }
                         }
                     }
@@ -1121,11 +1287,11 @@ export component AssetsPane() {
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         row(skin: BarSkin) {
             Icon(glyph: $Icons.folder, size: 14dp, color: $Studio.text.secondary, a11y: .decorative)
-            text("Assets", font_weight: 600, selectable: false)
             studio::Breadcrumb(items: assets_breadcrumbs, w: .fit) {
                 on select(key) => emit assets_folder(key)
             }
-            spacer(1fr)
+            text(assets_delivery_summary, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+            text(assets_selected_label, w: 1fr, truncate: true, font_size: $Studio.font.size_2xs, color: $Studio.text.secondary, selectable: false)
             text_input(
                 key: "assets-search",
                 w: clamp(110dp, 24%, 220dp),
@@ -1151,27 +1317,14 @@ export component AssetsPane() {
                 Icon(glyph: $Icons.refresh, size: 12dp, color: null, a11y: .decorative)
             }
         }
-        if assets_delivery_summary != "" {
-            row(skin: SubBarSkin) {
-                text(
-                    assets_delivery_summary,
-                    w: 1fr,
-                    font_family: $Studio.font.mono,
-                    font_size: $Studio.font.size_2xs,
-                    color: $Studio.text.muted,
-                    truncate: true,
-                    selectable: true,
-                )
-                text(assets_selected_label, font_size: $Studio.font.size_2xs, color: $Studio.text.secondary, selectable: false)
-            }
-        }
         scroll_view(key: "assets-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
             flow(w: .fill, wrap: true, pad: $Studio.space.sm, gap: $Studio.space.sm) {
                 for asset in assets_tiles key asset.id {
                     studio::AssetTile(
-                        asset_key: asset.id,
+                        asset_key: asset.id, w: 124dp, h: 88dp,
                         label: asset.label,
                         kind_label: asset.kind,
+                        glyph: asset.icon == "Scene" ? $Icons.scene : (asset.icon == "Prefab" ? $Icons.layers : (asset.icon == "Model" ? $Icons.mesh : (asset.icon == "Image" ? $Icons.texture : (asset.icon == "Audio" ? $Icons.play : (asset.icon == "Material" ? $Icons.material : (asset.icon == "Shader" ? $Icons.terminal : (asset.icon == "UI" ? $Icons.sliders : $Icons.file))))))),
                         selected: asset.selected,
                         draggable: true,
                         drag_kind: assets_drag_kind,

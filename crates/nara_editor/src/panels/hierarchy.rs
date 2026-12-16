@@ -54,6 +54,8 @@ impl Default for HierarchyPanel {
 
 impl HierarchyPanel {
     pub fn seed(store: &mut DataStore) {
+        set_value(store, "nara.hierarchy.context_x", UiValue::F64(0.));
+        set_value(store, "nara.hierarchy.context_y", UiValue::F64(0.));
         set_bool(store, "nara.hierarchy.more", false);
         set_bool(store, "nara.hierarchy.back", false);
         set_str(store, "nara.hierarchy.query", "");
@@ -169,10 +171,43 @@ impl HierarchyPanel {
                         self.ordered_entities.push(item.entity);
                         let inherited = workspace.session().is_inherited_entity(item.entity);
                         let selected = selection.contains(&item.entity);
-                        let badge = if inherited { "Prefab" } else { "" };
+                        let entities = &workspace.session().preview_scene().entities;
+                        let authored = &workspace.session().document().scene().entities;
+                        let instance = inherited
+                            || authored
+                                .binary_search_by_key(&item.entity, |row| row.id)
+                                .is_ok_and(|i| authored[i].prefab.is_some());
+                        let icon = if instance {
+                            "prefab"
+                        } else if let Ok(index) =
+                            entities.binary_search_by_key(&item.entity, |row| row.id)
+                        {
+                            entities[index]
+                                .components
+                                .keys()
+                                .find_map(|key| {
+                                    let name = key.as_str();
+                                    if name.contains("Camera") {
+                                        Some("camera")
+                                    } else if name.contains("Light") {
+                                        Some("light")
+                                    } else if name.contains("Mesh") || name.contains("Model") {
+                                        Some("mesh")
+                                    } else if name.contains("Sprite") {
+                                        Some("sprite")
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or("entity")
+                        } else {
+                            "entity"
+                        };
+                        let badge = if instance { "Prefab" } else { "" };
                         rows.push(obj([
                             ("id", UiValue::U64(row_id)),
                             ("label", item.name.into()),
+                            ("icon", icon.into()),
                             ("badge", badge.into()),
                             ("indent_px", UiValue::F64((item.depth as f64) * 14.0)),
                             ("has_children", UiValue::Bool(item.has_children)),
@@ -195,6 +230,7 @@ impl HierarchyPanel {
                             ("id", UiValue::U64(row_id)),
                             ("label", item.name.as_str().into()),
                             ("badge", badge.into()),
+                            ("icon", "prefab".into()),
                             ("indent_px", UiValue::F64(0.0)),
                             ("has_children", UiValue::Bool(false)),
                             ("collapsed", UiValue::Bool(false)),
@@ -207,6 +243,7 @@ impl HierarchyPanel {
                             ("id", UiValue::U64(row_id)),
                             ("label", item.name.as_str().into()),
                             ("badge", "Live".into()),
+                            ("icon", "entity".into()),
                             ("indent_px", UiValue::F64(0.0)),
                             ("has_children", UiValue::Bool(false)),
                             ("collapsed", UiValue::Bool(false)),
