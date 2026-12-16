@@ -6,9 +6,7 @@ use std::{
 
 use glam::{DVec2, DVec3};
 use nara_core::{Mat4, RenderLayerMask, Vec3};
-use nara_ecs::Entity;
-
-use nara_asset::RuntimeAssetSource;
+use nara_ecs::{Entity, bevy_ecs::world::WorldId};
 
 use crate::{RenderFrameSourceGeneration, RenderTarget, RenderViewId};
 
@@ -23,7 +21,8 @@ use crate::gpu::{
 use super::fields::SubmissionFields;
 
 const HISTORY_IDLE_FRAMES: u64 = 4;
-const MAX_HISTORY_PAIRS: usize = 64;
+const SAFETY_MAX_HISTORY_PAIRS: usize = 1024;
+pub(super) const ACTIVE_ASSET_CEILING: usize = 16_384;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct HistoryGroup {
@@ -32,9 +31,6 @@ pub(in crate::gpu) struct HistoryGroup {
 }
 
 fn frame_texture_cache(_backend: wgpu::Backend) -> TextureCache {
-    // Transient render targets scale dynamically with viewports, effects, and in-flight frames
-    // (matching Bevy/Godot), governed by idle_texture_budget_bytes, 3-frame idle eviction,
-    // and optional RenderMemoryBudget::max_active_textures.
     TextureCache::default()
 }
 
@@ -204,10 +200,12 @@ impl TemporalSample {
     }
 }
 
+type HistoryPlan = HashMap<PersistentTextureKey, PooledTextureDescriptor>;
+
 /// GPU resources reused by all passes on a renderer.
 pub struct GpuFrameResources {
     pub(in crate::gpu) uploads: FrameRingBuffer,
-    pub(super) images: GpuImageCache,
+    pub(in crate::gpu) images: GpuImageCache,
     pub(super) samplers: SamplerCache,
     pub(super) meshes: Option<GpuMeshCache<MeshKey>>,
     pub(super) mesh_vertices: Vec<Vertex>,
@@ -219,13 +217,16 @@ pub struct GpuFrameResources {
     pub(in crate::gpu) submission_fields: SubmissionFields,
     transients: Vec<Arc<TextureLease>>,
     retained: Vec<Box<dyn Send + Sync>>,
+    history_world: Option<WorldId>,
     committed_frames: u64,
     // (last global commit, number of commits on this destination).
     target_commits: HashMap<RenderTarget, (u64, u64)>,
     staged_targets: HashSet<RenderTarget>,
     persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     pending_persistent: HashMap<PersistentTextureKey, PersistentTextures>,
-    planned_history: HashMap<PersistentTextureKey, PooledTextureDescriptor>,
+    planned_history: HistoryPlan,
+    history_scratch: HistoryPlan,
+    staged_pairs: Vec<(PersistentTextureKey, PersistentTextures)>,
     skipped_history: HashSet<PersistentTextureKey>,
     temporal: HashMap<RenderViewId, TemporalState>,
     pending_temporal: HashMap<RenderViewId, TemporalState>,
@@ -237,7 +238,8 @@ impl GpuFrameResources {
     pub fn new(context: &GpuContext) -> Self {
         let resources = Self {
             uploads: FrameRingBuffer::default(),
-            images: GpuImageCache::new(context, "nara_sampled_image", 1024),
+            images: GpuImageCache::new(context, "nara_sampled_image", 1024)
+                .with_dynamic_ceiling(ACTIVE_ASSET_CEILING),
             samplers: SamplerCache::new(context.device()),
             meshes: None,
             mesh_vertices: Vec::new(),
@@ -245,16 +247,19 @@ impl GpuFrameResources {
             frame: 0,
             view_frame_context_3d: HashMap::new(),
             textures: frame_texture_cache(context.adapter().get_info().backend),
-            persistent_textures: TextureCache::with_max_active(2 * MAX_HISTORY_PAIRS),
+            persistent_textures: TextureCache::with_max_active(2 * SAFETY_MAX_HISTORY_PAIRS),
             submission_fields: SubmissionFields::default(),
             transients: Vec::new(),
             retained: Vec::new(),
+            history_world: None,
             committed_frames: 0,
             target_commits: HashMap::new(),
             staged_targets: HashSet::new(),
             persistent: HashMap::new(),
             pending_persistent: HashMap::new(),
             planned_history: HashMap::new(),
+            history_scratch: HashMap::new(),
+            staged_pairs: Vec::new(),
             skipped_history: HashSet::new(),
             temporal: HashMap::new(),
             pending_temporal: HashMap::new(),
@@ -316,8 +321,15 @@ impl GpuFrameResources {
             .retain(|_, state| !target(state.sample.target));
     }
 
-    pub(in crate::gpu) fn set_asset_source(&mut self, source: Option<&RuntimeAssetSource>) {
-        self.images.set_asset_source(source);
+    pub(in crate::gpu) fn scope_history(&mut self, world: WorldId) {
+        if self
+            .history_world
+            .replace(world)
+            .is_some_and(|id| id != world)
+        {
+            self.retire_history(|_| true);
+            self.in_flight_history.clear();
+        }
     }
 
     pub(in crate::gpu) fn discard_caches(&mut self) {
@@ -329,15 +341,14 @@ impl GpuFrameResources {
         self.uploads = FrameRingBuffer::default();
         self.textures.reset();
         self.persistent_textures.reset();
-        self.persistent.clear();
+        self.retire_history(|_| true);
+        // Recoverable recording errors must preserve committed world fields.
         self.pending_persistent.clear();
-        self.temporal.clear();
         self.pending_temporal.clear();
         self.in_flight_history.clear();
         self.view_exposure.clear();
         self.staged_targets.clear();
         self.view_frame_context_3d.clear();
-        self.target_commits.clear();
         self.committed_frames = 0;
     }
 
@@ -371,19 +382,6 @@ impl GpuFrameResources {
         }
     }
 
-    pub(in crate::gpu) fn recording_upload_staging(
-        &self,
-    ) -> impl Iterator<Item = &crate::gpu::GpuMapBuffer> {
-        self.uploads.recording_staging()
-    }
-
-    pub(in crate::gpu) fn finish_upload_maps(
-        &mut self,
-        maps: crate::gpu::device::StagingMapResults,
-    ) {
-        self.uploads.finish_mapped(maps);
-    }
-
     pub(in crate::gpu) fn end_frame(
         &mut self,
         context: &GpuContext,
@@ -404,6 +402,7 @@ impl GpuFrameResources {
         self.finish_history(submission);
         if submission.is_some() {
             self.textures.advance_frame();
+            self.persistent_textures.advance_frame();
         }
         self.planned_history.clear();
         self.skipped_history.clear();
@@ -488,44 +487,33 @@ impl GpuFrameResources {
         self.settle_in_flight_history();
         self.planned_history.clear();
         self.skipped_history.clear();
-        for group in groups.clone().filter(|group| !group.optional) {
-            for &(key, descriptor) in &group.requests {
-                let descriptor = descriptor.normalized();
-                descriptor.validate_on(gpu)?;
-                if self
-                    .planned_history
-                    .insert(key, descriptor)
-                    .is_some_and(|previous| previous != descriptor)
-                {
+        let add = |plan: &mut HistoryPlan, group: &HistoryGroup| {
+            let mut valid = true;
+            for &(key, desc) in &group.requests {
+                let desc = desc.normalized();
+                if plan.insert(key, desc).is_some_and(|old| old != desc) {
                     return Err(WgpuRenderError::InvalidTarget(
                         "conflicting graph history descriptors",
                     ));
                 }
+                if group.optional {
+                    valid &= desc.validate_on(gpu).is_ok();
+                } else {
+                    desc.validate_on(gpu)?;
+                }
             }
+            Ok(valid)
+        };
+        for group in groups.clone().filter(|g| !g.optional) {
+            add(&mut self.planned_history, group)?;
         }
-        Self::check_history_capacity(self.planned_history.len())?;
-        self.check_history_pressure(&self.planned_history)?;
-        for group in groups.filter(|group| group.optional) {
-            let mut candidate = self.planned_history.clone();
-            for &(key, descriptor) in &group.requests {
-                let descriptor = descriptor.normalized();
-                if candidate
-                    .insert(key, descriptor)
-                    .is_some_and(|previous| previous != descriptor)
-                {
-                    return Err(WgpuRenderError::InvalidTarget(
-                        "conflicting graph history descriptors",
-                    ));
-                }
-            }
-            if Self::check_history_capacity(candidate.len()).is_ok()
-                && group
-                    .requests
-                    .iter()
-                    .all(|(_, desc)| desc.normalized().validate_on(gpu).is_ok())
-                && self.check_history_pressure(&candidate).is_ok()
+        self.history_pressure(&self.planned_history)?;
+        for group in groups.filter(|g| g.optional) {
+            self.history_scratch.clone_from(&self.planned_history);
+            if add(&mut self.history_scratch, group)?
+                && self.history_pressure(&self.history_scratch).is_ok()
             {
-                self.planned_history = candidate;
+                std::mem::swap(&mut self.planned_history, &mut self.history_scratch);
             } else {
                 self.skipped_history
                     .extend(group.requests.iter().map(|(key, _)| *key));
@@ -536,35 +524,30 @@ impl GpuFrameResources {
         Ok(())
     }
 
-    fn check_history_capacity(pairs: usize) -> Result<(), WgpuRenderError> {
-        if pairs > MAX_HISTORY_PAIRS {
+    // Only rank eviction candidates under pressure. Leases still held by a submission
+    // cannot fund another pair, even if its view has disappeared.
+    fn history_pressure(
+        &self,
+        plan: &HistoryPlan,
+    ) -> Result<(usize, Vec<PersistentTextureKey>), WgpuRenderError> {
+        if plan.len() > SAFETY_MAX_HISTORY_PAIRS {
             return Err(WgpuRenderError::Capacity(
                 "render submission history texture pairs",
             ));
         }
-        Ok(())
-    }
-
-    fn history_slots_needed(
-        &self,
-        requests: &HashMap<PersistentTextureKey, PooledTextureDescriptor>,
-    ) -> usize {
-        2 * requests
+        let needed = 2 * plan
             .iter()
-            .filter(|(key, descriptor)| {
+            .filter(|&(key, desc)| {
                 !self.pending_persistent.contains_key(key)
                     && self
                         .persistent
                         .get(key)
-                        .is_none_or(|entry| entry.textures[0].descriptor() != **descriptor)
+                        .is_none_or(|e| e.textures[0].descriptor() != *desc)
             })
-            .count()
-    }
-
-    fn history_victims(
-        &self,
-        requests: &HashMap<PersistentTextureKey, PooledTextureDescriptor>,
-    ) -> Vec<PersistentTextureKey> {
+            .count();
+        if self.persistent_textures.check_available(needed).is_ok() {
+            return Ok((needed, Vec::new()));
+        }
         let frontier = self
             .in_flight_history
             .front()
@@ -572,32 +555,29 @@ impl GpuFrameResources {
         let mut victims: Vec<_> = self
             .persistent
             .iter()
-            .filter(|(key, entry)| {
-                !self.pending_persistent.contains_key(key)
+            .filter_map(|(&key, entry)| {
+                let requested = plan.get(&key);
+                (!self.pending_persistent.contains_key(&key)
                     && entry
                         .textures
                         .iter()
                         .all(|lease| Arc::strong_count(lease) == 1)
                     && frontier.is_none_or(|sequence| entry.last_written < sequence)
-                    && requests
-                        .get(key)
-                        .is_none_or(|descriptor| entry.textures[0].descriptor() != *descriptor)
+                    && requested != Some(&entry.textures[0].descriptor()))
+                .then_some(key)
             })
-            .map(|(&key, entry)| (key, entry.last_written))
             .collect();
-        victims.sort_by_key(|(key, written)| {
-            (!requests.contains_key(key), *written, key.view, key.slot)
-        });
-        victims.into_iter().map(|(key, _)| key).collect()
-    }
-
-    fn check_history_pressure(
-        &self,
-        requests: &HashMap<PersistentTextureKey, PooledTextureDescriptor>,
-    ) -> Result<(), WgpuRenderError> {
-        let needed = self.history_slots_needed(requests);
         self.persistent_textures
-            .check_available(needed.saturating_sub(2 * self.history_victims(requests).len()))
+            .check_available(needed.saturating_sub(2 * victims.len()))?;
+        victims.sort_unstable_by_key(|k| {
+            (
+                !plan.contains_key(k),
+                self.persistent[k].last_written,
+                k.view,
+                k.slot,
+            )
+        });
+        Ok((needed, victims))
     }
 
     pub(super) fn prepare_history_group(
@@ -607,7 +587,8 @@ impl GpuFrameResources {
         requests: &[(PersistentTextureKey, PooledTextureDescriptor, bool)],
     ) -> Result<(), WgpuRenderError> {
         self.settle_in_flight_history();
-        let mut combined = self.planned_history.clone();
+        let mut combined = std::mem::take(&mut self.history_scratch);
+        combined.clone_from(&self.planned_history);
         combined.extend(
             self.pending_persistent
                 .iter()
@@ -632,11 +613,9 @@ impl GpuFrameResources {
                 ));
             }
         }
-        Self::check_history_capacity(combined.len())?;
-        // Check the whole group and protect history for the remaining planned views.
-        self.check_history_pressure(&combined)?;
-        let needed = self.history_slots_needed(&combined);
-        for key in self.history_victims(&combined) {
+        let (needed, victims) = self.history_pressure(&combined)?;
+        self.history_scratch = combined;
+        for key in victims {
             if self.persistent_textures.check_available(needed).is_ok() {
                 break;
             }
@@ -646,7 +625,7 @@ impl GpuFrameResources {
                 .discard();
         }
         self.persistent_textures.check_available(needed)?;
-        let mut staged = Vec::with_capacity(requests.len());
+        let mut staged = std::mem::take(&mut self.staged_pairs);
         for &(key, descriptor, reset) in requests {
             if self.pending_persistent.contains_key(&key)
                 || staged.iter().any(|(existing, _)| *existing == key)
@@ -680,7 +659,8 @@ impl GpuFrameResources {
             entry.written = false;
             staged.push((key, entry));
         }
-        self.pending_persistent.extend(staged);
+        self.pending_persistent.extend(staged.drain(..));
+        self.staged_pairs = staged;
         Ok(())
     }
 
@@ -800,21 +780,17 @@ impl GpuFrameResources {
         let mut slots = Vec::with_capacity(descriptors.len());
         for descriptor in descriptors {
             let descriptor = descriptor.normalized();
-            let reusable = descriptor
-                .can_alias()
-                .then(|| {
-                    self.transients.iter().find(|lease| {
-                        Arc::strong_count(lease) == 1 && lease.descriptor() == descriptor
-                    })
-                })
-                .flatten();
-            let lease = if let Some(lease) = reusable {
-                Arc::clone(lease)
-            } else {
-                let lease = self.textures.acquire(gpu, descriptor, work)?;
-                self.transients.push(Arc::clone(&lease));
-                lease
-            };
+            if descriptor.can_alias()
+                && let Some(lease) = self
+                    .transients
+                    .iter()
+                    .find(|lease| Arc::strong_count(lease) == 1 && lease.descriptor() == descriptor)
+            {
+                slots.push(Arc::clone(lease));
+                continue;
+            }
+            let lease = self.textures.acquire(gpu, descriptor, work)?;
+            self.transients.push(Arc::clone(&lease));
             slots.push(lease);
         }
         Ok(slots)

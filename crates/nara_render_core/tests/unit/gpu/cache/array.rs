@@ -182,7 +182,7 @@ mod native {
                 expanded.texture().format(),
                 image_format(format, ImageColorSpace::Linear, false)
             );
-            assert!(cache.pending_arrays.is_empty());
+            assert!(cache.pending.is_empty());
 
             let mut native_cache = GpuImageCache::new(&native, "array BC native test", 1);
             let mut native_work = WgpuNativeWorkStats::default();
@@ -239,7 +239,7 @@ mod native {
             request(&mut cache, &mut work, 1),
             Err(WgpuRenderError::TargetsBusy)
         ));
-        let cursor = &cache.pending_arrays.values().next().unwrap().progress;
+        let cursor = &cache.pending.values().next().unwrap().progress;
         assert_eq!((cursor.layer, cursor.level, cursor.row), (1, 0, 2));
         let occupied = backend.reserve_gpu_staging(row).unwrap();
         cache.advance_previous_frame(&mut work);

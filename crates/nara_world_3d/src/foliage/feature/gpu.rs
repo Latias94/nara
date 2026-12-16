@@ -14,7 +14,7 @@ use nara_render_core::{
 use crate::{
     Heightfield3dAsset,
     clipmap::{MAX_RINGS, ring_transforms},
-    foliage::{MAX_BLADES, effective_spacing},
+    foliage::{BLADE_SIZE, CULL_LANES, FoliageLimits, GROUP_SCAN_SIZE, effective_spacing},
     gpu::{
         Surface, ViewUniform, buffer_layout, finite, immutable_buffer, padded_mat3, rgb,
         sampler_entry, sampler_layout, texture_entry, texture_layout,
@@ -32,10 +32,27 @@ use crate::shader::builtin::{
 const _: () = assert!(
     FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE[0] == FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE[0]
 );
-const GROUP_SCAN_SIZE: u64 = 16;
+const _: () = assert!(FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE[0] == CULL_LANES);
 const RESIZE_DELAY: u64 = 60;
-const BLADE_SIZE: u64 = 48;
 const INDIRECT_INITIAL: [u32; 4] = [7, 0, 0, 0];
+
+fn device_limits(limits: &wgpu::Limits) -> FoliageLimits {
+    // cs_scan uses one group with a shared u32 per lane. cs_count uses two mask words.
+    let scan = FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE[0];
+    let lanes = scan.max(CULL_LANES);
+    if limits.max_compute_workgroup_size_x < lanes
+        || limits.max_compute_invocations_per_workgroup < lanes
+        || limits.max_compute_workgroup_storage_size < (4 * scan).max(8)
+    {
+        return FoliageLimits::new(0, 0);
+    }
+    FoliageLimits::new(
+        limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size),
+        limits.max_compute_workgroups_per_dimension,
+    )
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -72,8 +89,8 @@ impl FoliageUniform {
         view: &RenderFeature3dView<'_>,
         distance: f32,
         elapsed: f64,
-        (device_capacity, wind_field, light_mask): (
-            u32,
+        (limits, wind_field, light_mask): (
+            FoliageLimits,
             &nara_render_3d::WindField3d,
             Option<nara_render_3d::ProjectedLightMask>,
         ),
@@ -82,8 +99,10 @@ impl FoliageUniform {
         let splats = &field.heightfield;
         let terrain = clipmap.map_or(splats, |clipmap| &clipmap.heightfield);
         // Keep the same cell lattice across the main, reflection and shadow passes.
-        // At most 1024 cells per axis, including the partial cells at both ends.
-        let spacing = effective_spacing(&field.settings, distance);
+        if limits.blades == 0 {
+            return None;
+        }
+        let spacing = effective_spacing(&field.settings, distance, limits);
         let camera = view.raster_origin();
         let world_camera = view.temporal.world_position_f64(camera);
         let transform = surface.world_from_local;
@@ -245,11 +264,7 @@ impl FoliageUniform {
                 finite(field.settings.blade_width, 0.07).clamp(0.002, 16.0),
                 minimum_height,
                 finite(field.settings.blade_height_max, 0.85).clamp(minimum_height, 64.0),
-                field
-                    .settings
-                    .max_blades
-                    .min(MAX_BLADES)
-                    .min(device_capacity) as f32,
+                limits.field_capacity(&field.settings, distance, spacing) as f32,
             ],
             wind: [
                 direction.x,
@@ -750,12 +765,8 @@ impl FoliageGpu {
         });
     }
 
-    pub(super) fn blade_limit(device: &wgpu::Device) -> u32 {
-        let limits = device.limits();
-        let bytes = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
-        (bytes / BLADE_SIZE).min(u64::from(MAX_BLADES)) as u32
+    pub(super) fn blade_limit(device: &wgpu::Device) -> FoliageLimits {
+        device_limits(&device.limits())
     }
 
     pub(super) fn begin_submission(&mut self) {
@@ -844,10 +855,11 @@ impl FoliageGpu {
         let splat_key = self.cache_heightfield(gpu, splats)?;
         let keys = [height_key, splat_key];
         let workgroups = uniform.workgroups();
-        let max_workgroups =
-            dispatch::dispatch_workgroups_1d(1024 * 1024, FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE)
-                [0]
-            .max(workgroups);
+        let side = Self::blade_limit(gpu.device()).square_side();
+        let max_workgroups = (side * side).div_ceil(CULL_LANES);
+        if workgroups > max_workgroups {
+            return Err(WgpuRenderError::Capacity("nara_foliage3d_scan"));
+        }
         if self
             .scratch
             .as_ref()

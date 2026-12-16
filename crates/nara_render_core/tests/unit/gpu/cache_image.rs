@@ -594,13 +594,25 @@ fn abandoned_upload_yields_the_only_pending_slot_to_a_new_image() {
         cache.view(&gpu, &mut work, &a, 1),
         Err(WgpuRenderError::TargetsBusy)
     ));
-    assert!(cache.pending.contains_key(&a.content_hash()));
+    assert!(
+        cache
+            .pending
+            .contains_key(&UploadKey::Image(a.content_hash()))
+    );
     assert!(matches!(
         cache.view(&gpu, &mut work, &b, 2),
         Err(WgpuRenderError::TargetsBusy)
     ));
-    assert!(!cache.pending.contains_key(&a.content_hash()));
-    assert!(cache.pending.contains_key(&b.content_hash()));
+    assert!(
+        !cache
+            .pending
+            .contains_key(&UploadKey::Image(a.content_hash()))
+    );
+    assert!(
+        cache
+            .pending
+            .contains_key(&UploadKey::Image(b.content_hash()))
+    );
     assert!(cache.view(&gpu, &mut work, &b, 3).is_ok());
     assert!(cache.resident_view(Some(a.content_hash())).is_none());
     gpu.queue().submit([]);
@@ -672,7 +684,11 @@ fn check_sibling(gpu: GpuContext, inject: bool) {
     }
 
     let mut renderer = Renderer::new(gpu.clone());
-    let world = World::new();
+    let mut world = World::new();
+    world.insert_resource(crate::gpu::RenderMemoryBudget {
+        staging_bytes_per_frame: Some(4 * 1024 * 1024),
+        ..Default::default()
+    });
     let size = WindowResolution::new(4, 4);
     let windows = [WindowId::PRIMARY, WindowId::new(2)].map(|id| Window {
         id,
@@ -851,4 +867,40 @@ fn mobile_upload_selects_only_enabled_formats_and_preserves_color_space() {
         assert_eq!(upload_format(&image, F::all() - features), fallback);
         assert_eq!(upload_format(&make(side - 1), features), fallback);
     }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter without BC enabled"]
+fn fallback_cache_retries_past_soft_capacity_without_restarting_uploads() {
+    let gpu = no_bc_gpu();
+    let mut cache =
+        GpuImageCache::new(&gpu, "fallback working set", 1024).with_dynamic_ceiling(16_384);
+    assert_eq!(cache.staging_bytes_per_frame, 16 << 20);
+    cache.set_staging_budget(Some(1201 * bc::ROW_ALIGNMENT));
+    let images: Vec<_> = (0..1201u64)
+        .map(|id| {
+            ImageAsset::new(
+                ImageExtent::new(4, 4),
+                ImageFormat::Bc4,
+                ImageColorSpace::Linear,
+                id.to_le_bytes().to_vec(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut work = WgpuNativeWorkStats::default();
+    for frame in 1..=5 {
+        cache.retain(|_, used| frame - used <= 3);
+        let result = images
+            .iter()
+            .try_for_each(|image| cache.view(&gpu, &mut work, image, frame).map(drop));
+        if frame < 4 {
+            assert!(matches!(result, Err(WgpuRenderError::TargetsBusy)));
+        } else {
+            result.unwrap();
+        }
+        gpu.queue().submit([]);
+    }
+    assert_eq!(work.created_texture_calls, 1201);
+    assert_eq!(cache.images.entries.len(), 1201);
 }

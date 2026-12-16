@@ -214,12 +214,13 @@ impl Harness {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
-fn history_capacity_admits_63_and_64_pairs_and_rejects_65_before_recording() {
-    let slots = (0..65)
+fn history_capacity_grows_through_1024_pairs_and_rejects_1025_before_recording() {
+    let slots = (0..1025)
         .map(|index| Box::leak(format!("test.history.{index}").into_boxed_str()) as &str)
         .collect::<Vec<_>>();
     let mut harness = Harness::new(1, slots[..63].to_vec());
-    for count in [63, 64, 65] {
+    let mut previous = 0;
+    for count in [63, 64, 65, 96, 1024, 1025] {
         harness
             .renderer
             .passes_mut()
@@ -228,7 +229,7 @@ fn history_capacity_admits_63_and_64_pairs_and_rejects_65_before_recording() {
             .requests = slots[..count].to_vec();
         harness.records.borrow_mut().clear();
         let result = harness.render(count as u64);
-        if count == 65 {
+        if count == 1025 {
             assert!(matches!(
                 result,
                 Err(WgpuRenderError::Capacity(
@@ -242,8 +243,9 @@ fn history_capacity_admits_63_and_64_pairs_and_rejects_65_before_recording() {
             assert_eq!(records.len(), count);
             assert_eq!(
                 records.iter().filter(|(_, _, valid)| *valid).count(),
-                if count == 64 { 63 } else { 0 }
+                previous
             );
+            previous = count;
         }
     }
 }

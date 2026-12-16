@@ -70,3 +70,43 @@ fn white_fallback_outlives_asset_eviction_and_checks_the_device_on_hits() {
         assert_ne!(cache.white_view(&gpu, &mut work, 101).unwrap(), white);
     }
 }
+
+#[test]
+fn dynamic_cache_prefers_idle_lru_and_preserves_live_entries_at_the_ceiling() {
+    let mut cache = CacheEntries::new(2);
+    cache.enable_growth(3);
+    for k in 0..3 {
+        cache.get_or_try_create(k, 1, || Ok(k)).unwrap();
+    }
+    assert_eq!(cache.resident(&0, 2), Some(0));
+    cache.get_or_try_create(3, 2, || Ok(3)).unwrap();
+    assert_eq!(cache.get(&1), None);
+    assert_eq!(cache.resident(&2, 2), Some(2));
+    assert!(matches!(
+        cache.get_or_try_create(4, 2, || panic!("ceiling")),
+        Err(WgpuRenderError::Capacity(_))
+    ));
+    for k in [0, 2, 3] {
+        assert_eq!(cache.get(&k), Some(&k));
+    }
+    cache.get_or_try_create(4, 3, || Ok(4)).unwrap();
+    assert_eq!(cache.get(&0), None);
+}
+
+#[test]
+fn dynamic_cache_reranks_idle_entries_after_a_failed_upload() {
+    let mut cache = CacheEntries::new(2);
+    cache.enable_growth(4);
+    for key in 0..2 {
+        cache.get_or_try_create(key, 1, || Ok(key)).unwrap();
+    }
+    assert!(
+        cache
+            .get_or_try_create(2, 2, || Err(WgpuRenderError::TargetsBusy))
+            .is_err()
+    );
+    assert_eq!(cache.get(&0), Some(&0));
+    cache.get_or_try_create(2, 2, || Ok(2)).unwrap();
+    assert_eq!(cache.get(&0), None);
+    assert_eq!(cache.get(&1), Some(&1));
+}

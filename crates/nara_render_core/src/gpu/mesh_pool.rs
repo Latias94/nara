@@ -1,4 +1,5 @@
-use std::{collections::HashMap, mem::size_of, ops::Range};
+use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
+use wgpu::BufferUsages;
 
 use crate::gpu::{RenderPassContext, WgpuRenderError};
 use nara_asset::model::{Indices, MeshAsset};
@@ -10,8 +11,9 @@ const VERTEX_STRIDE: u64 = size_of::<Vertex>() as u64;
 const INDEX_STRIDE: u64 = size_of::<u32>() as u64;
 const PAGE_VERTEX_BYTES: u64 = 4 * 1024 * 1024;
 const PAGE_INDEX_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_PAGES: usize = 16;
-const MAX_BYTES: u64 = 96 * 1024 * 1024;
+const EMPTY_PAGE_GRACE: u64 = 64;
+const DEFAULT_MAX_PAGES: usize = 64;
+const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct PageCapacity {
@@ -33,7 +35,10 @@ impl PageCapacity {
     }
 
     fn page_budget(self, max_pages: usize, max_bytes: u64) -> usize {
-        max_pages.min((max_bytes / self.bytes()) as usize)
+        max_bytes
+            .checked_div(self.bytes())
+            .unwrap_or(0)
+            .min(max_pages as u64) as usize
     }
 
     pub fn fits(self, mesh: &MeshAsset) -> bool {
@@ -92,18 +97,22 @@ struct Allocation {
     index_count: u32,
 }
 
-struct PageSpace {
+struct Page {
     vertices: FreeList,
     indices: FreeList,
     live: usize,
+    empty_since: Option<u64>,
+    buffers: Option<PageBuffers>,
 }
 
-impl PageSpace {
+impl Page {
     fn new(capacity: PageCapacity) -> Self {
         Self {
             vertices: FreeList::new(capacity.vertices),
             indices: FreeList::new(capacity.indices),
             live: 0,
+            empty_since: None,
+            buffers: None,
         }
     }
 
@@ -111,6 +120,7 @@ impl PageSpace {
         let vertex_slot = self.vertices.find(vertices)?;
         let index_slot = self.indices.find(indices)?;
         self.live += 1;
+        self.empty_since = None;
         Some(Allocation {
             page_id,
             base_vertex: self.vertices.take(vertex_slot, vertices),
@@ -127,11 +137,6 @@ impl PageSpace {
             .free(allocation.first_index..allocation.first_index + allocation.index_count);
         self.live -= 1;
     }
-}
-
-struct Page<T> {
-    space: PageSpace,
-    buffers: T,
 }
 
 #[derive(Clone)]
@@ -159,23 +164,19 @@ impl PooledMesh {
 
     pub fn bind(&self, pass: &mut wgpu::RenderPass<'_>, full_page: bool) {
         let a = self.allocation;
-        let vertex = if full_page {
-            self.buffers.vertices.slice(..)
-        } else {
-            self.buffers.vertices.slice(
-                u64::from(a.base_vertex) * VERTEX_STRIDE
-                    ..u64::from(a.base_vertex + a.vertex_count) * VERTEX_STRIDE,
-            )
+        let range = |size, offset: u32, count: u32, stride| {
+            if full_page {
+                0..size
+            } else {
+                u64::from(offset) * stride..u64::from(offset + count) * stride
+            }
         };
-        let index = if full_page {
-            self.buffers.indices.slice(..)
-        } else {
-            self.buffers.indices.slice(
-                u64::from(a.first_index) * INDEX_STRIDE
-                    ..u64::from(a.first_index + a.index_count) * INDEX_STRIDE,
-            )
-        };
-        pass.set_vertex_buffer(0, vertex);
+        let PageBuffers { vertices, indices } = &self.buffers;
+        let v = vertices.size();
+        let i = indices.size();
+        let vertex = range(v, a.base_vertex, a.vertex_count, VERTEX_STRIDE);
+        let index = indices.slice(range(i, a.first_index, a.index_count, INDEX_STRIDE));
+        pass.set_vertex_buffer(0, vertices.slice(vertex));
         pass.set_index_buffer(index, wgpu::IndexFormat::Uint32);
     }
 }
@@ -188,50 +189,69 @@ struct Resident {
 
 #[derive(Default)]
 pub struct MeshPool {
-    pages: Vec<Option<Page<Option<PageBuffers>>>>,
+    pages: Vec<Option<Page>>,
+    page_limit: Option<usize>,
     meshes: HashMap<MeshKey, Resident>,
     indices: Vec<u32>,
 }
 
 impl MeshPool {
+    /// Shrink between submissions, releasing empty pages first without renumbering survivors.
+    pub fn set_budget(&mut self, capacity: PageCapacity, bytes: Option<u64>) {
+        let limit = capacity.page_budget(DEFAULT_MAX_PAGES, bytes.unwrap_or(DEFAULT_MAX_BYTES));
+        if self.page_limit.replace(limit) == Some(limit) {
+            return;
+        }
+        let mut excess = self.pages.iter().flatten().count().saturating_sub(limit);
+        if excess == 0 {
+            return;
+        }
+        for empty_only in [true, false] {
+            for slot in self.pages.iter_mut().rev() {
+                if excess > 0 && slot.as_ref().is_some_and(|p| !empty_only || p.live == 0) {
+                    *slot = None;
+                    excess -= 1;
+                }
+            }
+        }
+        self.meshes
+            .retain(|_, mesh| self.pages[mesh.allocation.page_id].is_some());
+    }
+
     pub fn stats(&self) -> (usize, u64) {
-        self.pages
-            .iter()
-            .flatten()
-            .filter_map(|page| page.buffers.as_ref())
-            .fold((0, 0), |(count, bytes), buffers| {
-                (
-                    count + 1,
-                    bytes + buffers.vertices.size() + buffers.indices.size(),
-                )
-            })
+        let mut stats = (0, 0);
+        let pages = self.pages.iter().flatten();
+        for page in pages.filter_map(|p| p.buffers.as_ref()) {
+            stats.0 += 1;
+            stats.1 += page.vertices.size() + page.indices.size();
+        }
+        stats
     }
 
     pub fn prune(&mut self, frame: u64) {
         // Never recycle a span during recording. Later submissions' queue uploads are
         // ordered after earlier draws from that span, even while those draws are in flight.
         self.meshes.retain(|key, resident| {
-            if frame.saturating_sub(resident.used) <= 3 && std::sync::Arc::strong_count(&key.0) > 1
-            {
+            if frame.saturating_sub(resident.used) <= 3 && Arc::strong_count(&key.0) > 1 {
                 return true;
             }
             let allocation = resident.allocation;
             if let Some(page) = &mut self.pages[allocation.page_id] {
-                page.space.free(allocation);
+                page.free(allocation);
             }
             false
         });
-        for page in &mut self.pages {
-            if page.as_ref().is_some_and(|page| page.space.live == 0) {
-                *page = None;
+        for slot in &mut self.pages {
+            if let Some(page) = slot
+                && page.live == 0
+                && frame.saturating_sub(*page.empty_since.get_or_insert(frame)) >= EMPTY_PAGE_GRACE
+            {
+                *slot = None;
             }
         }
-        self.pages.truncate(
-            self.pages
-                .iter()
-                .rposition(Option::is_some)
-                .map_or(0, |id| id + 1),
-        );
+        while self.pages.last().is_some_and(Option::is_none) {
+            self.pages.pop();
+        }
     }
 
     // Reserve geometry during graph planning, so budget misses can take the direct route.
@@ -251,10 +271,10 @@ impl MeshPool {
         }
         self.meshes.try_reserve(1).map_err(|_| "3D pooled meshes")?;
         let counts = (mesh.positions().len() as u32, mesh.indices().len() as u32);
-        let page_budget = capacity.page_budget(MAX_PAGES, MAX_BYTES);
-        let Some((allocation, _)) =
-            allocate_page(&mut self.pages, capacity, counts, page_budget, || None)?
-        else {
+        let limit = *self
+            .page_limit
+            .get_or_insert_with(|| capacity.page_budget(DEFAULT_MAX_PAGES, DEFAULT_MAX_BYTES));
+        let Some(allocation) = allocate_page(&mut self.pages, capacity, counts, limit)? else {
             return Ok(false);
         };
         self.meshes.insert(
@@ -273,11 +293,7 @@ impl MeshPool {
         let allocation = resident.allocation;
         Some(PooledMesh {
             allocation,
-            buffers: self.pages[allocation.page_id]
-                .as_ref()?
-                .buffers
-                .as_ref()?
-                .clone(),
+            buffers: self.pages[allocation.page_id].as_ref()?.buffers.clone()?,
             local_bounds: key.0.bounds(),
         })
     }
@@ -310,87 +326,62 @@ impl MeshPool {
                 Indices::U32(indices) => indices,
             };
             pack_vertices(mesh, vertices);
-            let buffers = page.buffers.get_or_insert_with(|| PageBuffers {
-                vertices: page_buffer(
-                    context,
-                    "nara_3d_mesh_vertices",
-                    u64::from(capacity.vertices) * VERTEX_STRIDE,
-                    wgpu::BufferUsages::VERTEX,
-                ),
-                indices: page_buffer(
-                    context,
-                    "nara_3d_mesh_indices",
-                    u64::from(capacity.indices) * INDEX_STRIDE,
-                    wgpu::BufferUsages::INDEX,
-                ),
+            let buffers = page.buffers.get_or_insert_with(|| {
+                let mut create = |label, size, usage| {
+                    context.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(label),
+                        size,
+                        usage: usage | BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                };
+                let v = u64::from(capacity.vertices) * VERTEX_STRIDE;
+                let i = u64::from(capacity.indices) * INDEX_STRIDE;
+                PageBuffers {
+                    vertices: create("nara_3d_mesh_vertices", v, BufferUsages::VERTEX),
+                    indices: create("nara_3d_mesh_indices", i, BufferUsages::INDEX),
+                }
             });
-            context.write_buffer(
-                &buffers.vertices,
-                u64::from(allocation.base_vertex) * VERTEX_STRIDE,
-                bytemuck::cast_slice(vertices),
-            );
-            context.write_buffer(
-                &buffers.indices,
-                u64::from(allocation.first_index) * INDEX_STRIDE,
-                bytemuck::cast_slice(indices),
-            );
+            let base = u64::from(allocation.base_vertex) * VERTEX_STRIDE;
+            let first = u64::from(allocation.first_index) * INDEX_STRIDE;
+            context.write_buffer(&buffers.vertices, base, bytemuck::cast_slice(vertices));
+            context.write_buffer(&buffers.indices, first, bytemuck::cast_slice(indices));
             resident.uploaded = true;
         }
         Ok(self.resident(key))
     }
 }
 
-fn allocate_page<T>(
-    pages: &mut Vec<Option<Page<T>>>,
+fn allocate_page(
+    pages: &mut Vec<Option<Page>>,
     capacity: PageCapacity,
     (vertices, indices): (u32, u32),
     max_pages: usize,
-    create: impl FnOnce() -> T,
-) -> Result<Option<(Allocation, &T)>, &'static str> {
-    let existing = pages
-        .iter_mut()
-        .enumerate()
-        .find_map(|(id, page)| page.as_mut()?.space.allocate(id, vertices, indices));
-    let allocation = if let Some(existing) = existing {
-        existing
-    } else {
-        if pages.iter().flatten().count() >= max_pages {
-            return Ok(None);
+) -> Result<Option<Allocation>, &'static str> {
+    for (id, page) in pages.iter_mut().enumerate() {
+        if let Some(page) = page
+            && let Some(a) = page.allocate(id, vertices, indices)
+        {
+            return Ok(Some(a));
         }
-        let id = pages
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or(pages.len());
-        let mut space = PageSpace::new(capacity);
-        let allocation = space
-            .allocate(id, vertices, indices)
-            .ok_or("3D mesh pool page")?;
-        if id == pages.len() {
-            pages.try_reserve(1).map_err(|_| "3D mesh pool pages")?;
-            pages.push(None);
-        }
-        pages[id] = Some(Page {
-            space,
-            buffers: create(),
-        });
-        allocation
-    };
-    let page = pages[allocation.page_id].as_ref().expect("reserved page");
-    Ok(Some((allocation, &page.buffers)))
-}
-
-fn page_buffer(
-    context: &mut RenderPassContext<'_>,
-    label: &str,
-    size: u64,
-    usage: wgpu::BufferUsages,
-) -> wgpu::Buffer {
-    context.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size,
-        usage: usage | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
+    }
+    let id = pages
+        .iter()
+        .position(Option::is_none)
+        .unwrap_or(pages.len());
+    if pages.iter().flatten().count() >= max_pages {
+        return Ok(None);
+    }
+    if id == pages.len() {
+        pages.try_reserve(1).map_err(|_| "3D mesh pool pages")?;
+        pages.push(None);
+    }
+    let mut space = Page::new(capacity);
+    let allocation = space
+        .allocate(id, vertices, indices)
+        .ok_or("3D mesh pool page")?;
+    pages[id] = Some(space);
+    Ok(Some(allocation))
 }
 
 #[cfg(test)]

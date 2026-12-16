@@ -145,6 +145,15 @@ pub struct RenderInput {
 }
 
 impl RenderInput {
+    fn capture_batch(world: &World, frame: &RenderFrame) -> Vec<Self> {
+        frame
+            .packets()
+            .iter()
+            .cloned()
+            .map(|p| Self::capture(world, p))
+            .collect()
+    }
+
     /// Captures post-process settings by camera entity in the packet's view order.
     pub fn capture(world: &World, mut packet: RenderFramePacket) -> Self {
         packet.world_origin_offset = Some(packet.resolve_world_origin(world));
@@ -436,7 +445,10 @@ impl Renderer {
         self.apply_memory_budget(self.memory_budget);
     }
 
-    fn apply_memory_budget(&self, budget: RenderMemoryBudget) {
+    fn apply_memory_budget(&mut self, budget: RenderMemoryBudget) {
+        self.resources
+            .images
+            .set_staging_budget(budget.staging_bytes_per_frame);
         let max_pixels = self.surface_pixels.values().copied().max().unwrap_or(0);
         self.resources
             .set_idle_texture_budget_bytes(budget.for_surfaces(max_pixels));
@@ -445,7 +457,7 @@ impl Renderer {
             .set_max_active(budget.max_active_textures);
     }
 
-    fn refresh_memory_budget(&self, world: &World) {
+    fn refresh_memory_budget(&mut self, world: &World) {
         self.apply_memory_budget(
             world
                 .get_resource::<RenderMemoryBudget>()
@@ -678,7 +690,7 @@ impl Renderer {
     ) -> Result<RenderReport, WgpuRenderError> {
         self.validate_attachment(input, target)?;
         Ok(self
-            .submit(world, &[(input, Some(target))], None, None)?
+            .submit(world, &[(input, Some(JobTarget::Attached(target)))], None)?
             .report)
     }
 
@@ -696,7 +708,7 @@ impl Renderer {
         };
         self.validate_extent(input, image.extent())?;
         let RenderFrameOutput { report, mut images } =
-            self.submit(world, &[(input, None)], None, None)?;
+            self.submit(world, &[(input, None)], None)?;
         let (_, output) = images
             .pop()
             .ok_or(WgpuRenderError::InvalidTarget("missing rendered image"))?;
@@ -711,7 +723,22 @@ impl Renderer {
         frame: &RenderFrame,
         windows: &[(WindowId, RenderTargetView<'_>)],
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        self.render_window_batch(world, frame, windows, None)
+        let inputs = RenderInput::capture_batch(world, frame);
+        let mut jobs = Vec::with_capacity(inputs.len());
+        for input in &inputs {
+            let target = match input.packet.target() {
+                RenderFrameTarget::Image(_) => None,
+                RenderFrameTarget::Window(window) => {
+                    let &(_, target) = windows.iter().find(|(id, _)| *id == window.id).ok_or(
+                        WgpuRenderError::InvalidTarget("missing window attachment for frame"),
+                    )?;
+                    self.validate_attachment(input, target)?;
+                    Some(JobTarget::Attached(target))
+                }
+            };
+            jobs.push((input, target));
+        }
+        self.submit(world, &jobs, Some(frame))
     }
 
     #[cfg(feature = "winit")]
@@ -727,12 +754,7 @@ impl Renderer {
         )
             -> Result<Vec<(WindowId, Extent2d, super::SurfaceFrame<'surface>)>, E>,
     ) -> Result<DesktopSubmission<'surface>, E> {
-        let inputs: Vec<_> = frame
-            .packets()
-            .iter()
-            .cloned()
-            .map(|packet| RenderInput::capture(world, packet))
-            .collect();
+        let inputs = RenderInput::capture_batch(world, frame);
         let mut jobs = Vec::with_capacity(inputs.len());
         for input in &inputs {
             let target = match input.packet.target() {
@@ -768,10 +790,7 @@ impl Renderer {
         let frames: Vec<_> = frame.packets().iter().collect();
         self.passes
             .begin_frame_extraction(&context, world, &frames, true);
-        let inputs: Vec<_> = frames
-            .iter()
-            .map(|f| RenderInput::capture(world, (*f).clone()))
-            .collect();
+        let inputs = RenderInput::capture_batch(world, frame);
         let requirements = self.inspect_requirements(world, inputs.iter());
         let result = self.resolve_frame_image_order(world, frames.iter().copied(), &requirements);
         self.passes.finish_frame_extraction(false);
@@ -781,45 +800,6 @@ impl Renderer {
                 .map(|(index, inputs)| frames[index].clone().with_image_inputs(inputs))
                 .collect()
         }))
-    }
-
-    fn render_window_batch(
-        &mut self,
-        world: &World,
-        frame: &RenderFrame,
-        windows: &[(WindowId, RenderTargetView<'_>)],
-        selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
-    ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        let inputs: Vec<_> = frame
-            .packets()
-            .iter()
-            .cloned()
-            .map(|packet| RenderInput::capture(world, packet))
-            .collect();
-        let mut jobs = Vec::with_capacity(inputs.len());
-        for input in &inputs {
-            let target = match input.packet.target() {
-                RenderFrameTarget::Window(window) => {
-                    let Some(target) = windows
-                        .iter()
-                        .find(|(id, _)| *id == window.id)
-                        .map(|(_, target)| *target)
-                    else {
-                        if selected_images.is_none() {
-                            return Err(WgpuRenderError::InvalidTarget(
-                                "missing window attachment for frame",
-                            ));
-                        }
-                        continue;
-                    };
-                    self.validate_attachment(input, target)?;
-                    Some(target)
-                }
-                RenderFrameTarget::Image(_) => None,
-            };
-            jobs.push((input, target));
-        }
-        self.submit(world, &jobs, Some(frame), selected_images)
     }
 
     fn validate_attachment(
@@ -1071,24 +1051,16 @@ impl Renderer {
     fn submit(
         &mut self,
         world: &World,
-        jobs: &[(&RenderInput, Option<RenderTargetView<'_>>)],
+        jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
         frame: Option<&RenderFrame>,
-        selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        let jobs: Vec<_> = jobs
-            .iter()
-            .map(|&(input, target)| (input, target.map(JobTarget::Attached)))
-            .collect();
-        let (output, ()) = match self.submit_with_acquire(
-            world,
-            &jobs,
-            frame,
-            selected_images,
-            |_owner, _needed| Ok::<_, std::convert::Infallible>(()),
-        ) {
-            Ok(pair) => pair,
-            Err(never) => match never {},
-        };
+        let (output, ()) =
+            match self.submit_with_acquire(world, jobs, frame, None, |_owner, _needed| {
+                Ok::<_, std::convert::Infallible>(())
+            }) {
+                Ok(pair) => pair,
+                Err(never) => match never {},
+            };
         match output {
             Some(result) => result,
             None => Err(WgpuRenderError::InvalidTarget("missing render submission")),
@@ -1318,6 +1290,7 @@ impl Renderer {
                 plans.push(plan);
             }
             self.resources.textures.check_available(leases.count)?;
+            self.resources.scope_history(world.id());
             self.resources.plan_history(
                 context,
                 plans
@@ -1412,6 +1385,7 @@ impl Renderer {
             .filter(|_| profiling.is_some_and(super::GpuProfilerConfig::uses_counters))
             .and_then(|pool| pool.begin(context.epoch()));
         self.resources
+            .images
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());
         self.resources.begin_frame(context.epoch());
         self.resources
@@ -1615,9 +1589,9 @@ impl Renderer {
                 owner,
                 commands,
                 retained,
-                self.resources.recording_upload_staging(),
+                self.resources.uploads.recording_staging(),
             )?;
-            self.resources.finish_upload_maps(staging_maps);
+            self.resources.uploads.finish_mapped(staging_maps);
             for target in &targets {
                 if let Some(index) = target.image_output {
                     images[index]

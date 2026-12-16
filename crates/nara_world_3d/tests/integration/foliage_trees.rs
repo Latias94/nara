@@ -1391,6 +1391,50 @@ mod gpu {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
+    fn grass_scan_draws_above_half_a_million_without_reallocating() {
+        let mut capture = Capture::new(256, 256);
+        let mut world = scene();
+        let field = Arc::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(210.), 1.).unwrap());
+        let mut grass = FoliageField3d::new(field)
+            .with_spacing(0.1)
+            .with_view_distance(100.)
+            .with_lod_distance(99.)
+            .with_max_blades(524_288)
+            .with_cast_shadows(false);
+        grass.settings.wind_strength = 0.;
+        let field = world.spawn(grass).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
+        let image = capture.image();
+        let view = view(
+            image,
+            camera,
+            ViewportRect::from_extent(capture.extent).unwrap(),
+            Vec3::new(0., 12., 0.5),
+            Vec3::ZERO,
+            orthographic(204.),
+        );
+        let (previous, _) = capture.draw(&world, &[image], &[view]);
+        world
+            .get_mut::<FoliageField3d>(field)
+            .unwrap()
+            .settings
+            .max_blades = u32::MAX;
+        let (dense, _) = capture.draw(&world, &[image], &[view]);
+        let (steady, report) = capture.draw(&world, &[image], &[view]);
+        assert!(dense[0].iter().copied().any(green));
+        assert!(
+            previous[0] != dense[0],
+            "the larger scan must emit additional visible blades"
+        );
+        assert!(steady == dense);
+        assert_no_gpu_allocations(&report);
+        save_capture("grass-large-scan", capture.extent, &dense[0]);
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
     fn grass_slots_shrink_and_expire_after_sustained_underuse() {
         let mut capture = Capture::new(96, 64);
         let mut world = scene();

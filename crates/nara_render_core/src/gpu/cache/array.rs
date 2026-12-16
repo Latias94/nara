@@ -1,14 +1,13 @@
-use std::sync::{Arc, atomic::Ordering};
-
 use super::{
-    GpuContext, GpuImageCache, ImageAsset, ImageContentHash, StagedImage, StripProgress,
-    WgpuNativeWorkStats, WgpuRenderError, create_image_texture, make_pending_space, upload_format,
+    GpuContext, GpuImageCache, ImageAsset, ImageContentHash, UploadKey, WgpuNativeWorkStats,
+    WgpuRenderError,
 };
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ImageArrayKey {
     pub(super) first_layer: ImageContentHash,
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
 }
 
 impl ImageArrayKey {
@@ -48,84 +47,11 @@ impl GpuImageCache {
             ));
         }
 
-        let format = upload_format(first, context.device().features());
-        let pitch = self.start_strip_upload(first, format, frame)?;
-        let mut staged = if let Some(staged) = self.pending_arrays.remove(&key) {
-            staged
-        } else {
-            if self.remaining < pitch {
-                return Err(WgpuRenderError::TargetsBusy);
-            }
-            make_pending_space(
-                &mut self.pending_arrays,
-                self.arrays.capacity,
-                frame,
-                |key| key.digest,
-            )?;
-            StagedImage {
-                image: Arc::clone(layers),
-                texture: create_image_texture(
-                    context,
-                    work,
-                    self.label,
-                    first,
-                    format,
-                    layer_count,
-                )?,
-                progress: StripProgress::default(),
-                used_at: frame,
-            }
-        };
-        staged.used_at = frame;
-        let advanced =
-            self.advance_strips(&staged.texture, &staged.image, &mut staged.progress, work);
-        if !advanced? {
-            self.pending_arrays.insert(key, staged);
-            return Err(WgpuRenderError::TargetsBusy);
-        }
-        let texture = staged.texture;
-        self.check_upload_epoch(context)?;
-        self.arrays
-            .get_or_try_create(key, frame, || Ok(array_texture_view(&texture)))
-    }
-
-    pub(super) fn advance_previous_arrays(
-        &mut self,
-        previous: u64,
-        work: &mut WgpuNativeWorkStats,
-    ) {
-        if self.pending_arrays.is_empty() {
-            return;
-        }
-        let mut requested: Vec<_> = self
-            .pending_arrays
-            .iter()
-            .filter_map(|(&key, staged)| (staged.used_at == previous).then_some(key))
-            .collect();
-        requested.sort_unstable_by_key(|key| key.digest);
-        for key in requested {
-            let Some(mut staged) = self.pending_arrays.remove(&key) else {
-                continue;
-            };
-            match self.advance_strips(&staged.texture, &staged.image, &mut staged.progress, work) {
-                Ok(true) if !self.unavailable.load(Ordering::Acquire) => {
-                    let _ = self.arrays.get_or_try_create(key, staged.used_at, || {
-                        Ok(array_texture_view(&staged.texture))
-                    });
-                }
-                Err(WgpuRenderError::DeviceUnavailable) => {
-                    self.clear();
-                    break;
-                }
-                Ok(_) | Err(_) => {
-                    self.pending_arrays.insert(key, staged);
-                }
-            }
-        }
+        self.upload(context, work, UploadKey::Array(key), layers, frame)
     }
 }
 
-fn array_texture_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+pub(super) fn array_texture_view(texture: &wgpu::Texture) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()

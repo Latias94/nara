@@ -1316,3 +1316,30 @@ impl Probe {
         self.renderer.check_errors().unwrap();
     }
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mesh_pool_tracks_world_budget_and_restores_indirect_draws() {
+    use nara_render_core::gpu::RenderMemoryBudget;
+    let mut probe = Probe::new();
+    let image = image_target(161, 129);
+    let mut world = World::new();
+    spawn_occlusion_scene(&mut world);
+    let view = spawn_view(&mut world, image);
+    propagate_scene(&mut world);
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    let readback = ImageReadback::new(&probe.gpu, image.extent());
+    let reference = probe.render_pixels(&world, image, view, &readback);
+    assert!(probe.driven().pool.stats().0 > 0);
+    world.insert_resource(RenderMemoryBudget {
+        mesh_pool_max_bytes: Some(0),
+        ..Default::default()
+    });
+    let direct = probe.render_pixels(&world, image, view, &readback);
+    assert_eq!(probe.driven().pool.stats(), (0, 0));
+    assert_pixel_parity(&reference, &direct, "pool disabled");
+    world.remove_resource::<RenderMemoryBudget>();
+    let restored = probe.render_pixels(&world, image, view, &readback);
+    assert!(probe.driven().pool.stats().0 > 0);
+    assert_pixel_parity(&reference, &restored, "pool restored");
+}

@@ -358,6 +358,8 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
 fn full_history_pool_can_replace_its_last_pending_view() {
     let gpu = shared_gpu(None);
     let mut resources = GpuFrameResources::new(&gpu);
+    // Exercise replacement under full pressure even when the production ceiling changes.
+    resources.persistent_textures = TextureCache::with_max_active(128);
     let keys: [_; 64] = std::array::from_fn(|_| PersistentTextureKey {
         view: RenderViewId::try_acquire().unwrap(),
         slot: "test.full_history",
@@ -802,4 +804,46 @@ fn target_history_resize() {
 #[ignore = "requires a native WGPU adapter"]
 fn target_history_skipped_slot() {
     check_target_history(Change::Skip);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn history_reuses_96_pairs_and_ages_out_removed_views() {
+    let gpu = shared_gpu(None);
+    let mut resources = GpuFrameResources::new(&gpu);
+    let world = nara_ecs::World::new();
+    resources.scope_history(world.id());
+    let keys: [_; 96] = std::array::from_fn(|_| PersistentTextureKey {
+        view: RenderViewId::try_acquire().unwrap(),
+        slot: "test.many",
+        target: RenderTarget::PrimaryWindow,
+    });
+    let desc = PooledTextureDescriptor::target(
+        Extent2d::new(2, 2).unwrap(),
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let mut work = WgpuNativeWorkStats::default();
+    for frame in 0..=3 + HISTORY_IDLE_FRAMES {
+        resources.begin_frame(gpu.epoch());
+        for &key in &keys[..if frame < 3 { 96 } else { 4 }] {
+            let pair = resources
+                .acquire_persistent_texture(&gpu, &mut work, key, desc, false)
+                .unwrap();
+            assert_eq!(pair.history_valid, frame != 0);
+        }
+        assert_eq!(work.created_texture_calls, 192);
+        let owner = gpu.owner().unwrap();
+        let (ticket, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+        resources.end_frame(&gpu, &owner, Some(&ticket), None);
+    }
+    wait_for_history(&gpu, &resources);
+    assert_eq!(resources.persistent_textures.residency().1, 8);
+    resources.scope_history(world.id());
+    assert_eq!(resources.persistent_textures.residency().1, 8);
+    resources.scope_history(nara_ecs::World::new().id());
+    assert_eq!(resources.persistent_textures.residency().1, 0);
+    for _ in 0..64 {
+        resources.persistent_textures.advance_frame();
+    }
+    assert_eq!(resources.persistent_textures.stats().idle, 0);
 }

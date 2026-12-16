@@ -387,15 +387,13 @@ impl TextureCache {
             let mut pool = lock_pool(&self.0);
             pool.frame = pool.frame.saturating_add(1);
             let frame = pool.frame;
-            let mut kept = VecDeque::with_capacity(pool.textures.len());
-            while let Some(texture) = pool.textures.pop_front() {
-                if frame.saturating_sub(texture.last_used_frame) >= IDLE_EVICTION_FRAMES {
-                    retired.push(texture);
-                } else {
-                    kept.push_back(texture);
-                }
+            // Returns append in frame order. Hits remove entries without reordering the rest.
+            while let Some(texture) = pool
+                .textures
+                .pop_front_if(|t| frame.saturating_sub(t.last_used_frame) >= IDLE_EVICTION_FRAMES)
+            {
+                retired.push(texture);
             }
-            pool.textures = kept;
         }
         retire_cached_textures(retired);
     }

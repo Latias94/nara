@@ -205,7 +205,7 @@ impl GpuDrivenConfig {
     }
 }
 
-/// Idle GPU attachment memory and optional active lease cap for transient render textures.
+/// Per-renderer GPU residency and upload budgets, sampled each submission.
 /// An active window surface can raise the idle budget to cover its attachment footprint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Resource)]
 pub struct RenderMemoryBudget {
@@ -214,6 +214,10 @@ pub struct RenderMemoryBudget {
     /// matching Bevy/Godot) scales naturally with viewports and in-flight frames up to the
     /// engine safety limit.
     pub max_active_textures: Option<usize>,
+    /// Padded block fallback bytes per frame (default 16 MiB). Must fit one aligned row.
+    pub staging_bytes_per_frame: Option<usize>,
+    /// Static mesh page budget (default 256 MiB). Zero routes meshes to direct draws.
+    pub mesh_pool_max_bytes: Option<u64>,
 }
 
 impl Default for RenderMemoryBudget {
@@ -221,6 +225,8 @@ impl Default for RenderMemoryBudget {
         Self {
             idle_texture_budget_bytes: Self::DEFAULT_IDLE_BUDGET_BYTES,
             max_active_textures: None,
+            staging_bytes_per_frame: None,
+            mesh_pool_max_bytes: None,
         }
     }
 }
