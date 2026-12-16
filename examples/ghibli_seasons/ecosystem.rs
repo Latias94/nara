@@ -544,6 +544,7 @@ pub fn bind_particle_collision_camera(world: &mut World, camera: Entity) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn reset_particles_for_climate(world: &mut World, climate: &SeasonClimate) {
     let emitters = world.resource::<ValleyEcosystemRig>().emitters;
     for (id, rate) in emitters.into_iter().flatten().zip(rates(climate)) {

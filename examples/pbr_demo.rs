@@ -1,16 +1,18 @@
 //! A metallic-roughness gallery, a cooked model viewer, and offscreen rendering probes.
 
+use nara::prelude::*;
+use std::error::Error;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
-    error::Error,
     ffi::OsStr,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 use nara::{
     asset::model::{MeshAsset, SkeletonAsset, SkeletonJoint, VertexSkin},
     core::Affine3A,
-    prelude::*,
     render_core::{ExtractedViews, ViewDimension, graph::PassId},
     render_wgpu::{
         BloomSettings, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig,
@@ -20,28 +22,38 @@ use nara::{
     render3d::geometry,
 };
 
-#[cfg(feature = "scene-cooked")]
+#[cfg(all(feature = "scene-cooked", not(target_arch = "wasm32")))]
 #[path = "pbr_demo/cooked.rs"]
 mod cooked;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "pbr_demo/ibl_probe.rs"]
 mod ibl_probe;
-#[cfg(feature = "scene-cooked")]
+#[cfg(all(feature = "scene-cooked", not(target_arch = "wasm32")))]
 #[path = "pbr_demo/imported.rs"]
 mod imported;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "pbr_demo/local_light_probe.rs"]
 mod local_light_probe;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "pbr_demo/msaa_probe.rs"]
 mod msaa_probe;
 #[path = "pbr_demo/showcase.rs"]
 mod showcase;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "pbr_demo/skin_probe.rs"]
 mod skin_probe;
-#[cfg(all(feature = "render-2d", feature = "gpu-timestamps"))]
+#[cfg(all(
+    feature = "render-2d",
+    feature = "gpu-timestamps",
+    not(target_arch = "wasm32")
+))]
 #[path = "pbr_demo/stress.rs"]
 mod stress;
 
+#[cfg(not(target_arch = "wasm32"))]
 const DEPTH_PROBE_PASS: PassId = PassId("demo.depth-probe");
 
+#[cfg(not(target_arch = "wasm32"))]
 struct DemoMesh {
     name: String,
     mesh: Arc<MeshAsset>,
@@ -51,6 +63,7 @@ struct DemoMesh {
     animation: Option<[Handle<nara::animation::PropertyAnimationClip>; 2]>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
     let mut arguments = std::env::args_os().skip(1);
@@ -67,6 +80,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("--verify-first-present accepts only the --model option".into());
     }
     match mode {
+        Some("--help" | "-h") => {
+            println!("Usage: pbr_demo [--verify [--output-dir DIR] | --verify-materials | --verify-msaa | --verify-local-shadows | --verify-ibl | --verify-cooked ARCHIVE | --stress]
+       pbr_demo [--verify-first-present] [--model UUID [ARCHIVE]]
+       pbr_demo --verify-model UUID [ARCHIVE]");
+            return Ok(());
+        }
+        Some("--verify") if arguments.len() > 0 => {
+            match (arguments.next(), arguments.next(), arguments.next()) {
+                (Some(flag), Some(dir), None) if flag == "--output-dir" && !dir.is_empty() => {
+                    return showcase::capture(app, std::path::Path::new(&dir));
+                }
+                _ => return Err("expected --verify --output-dir DIR".into()),
+            }
+        }
         Some("--verify-msaa") => return msaa_probe::verify(app),
         Some("--verify-local-shadows") => return local_light_probe::verify(app),
         Some("--verify-ibl") => return ibl_probe::verify(app),
@@ -104,14 +131,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     match mode {
-        None => {
-            let (width, height) = showcase::WINDOW_SIZE;
-            app.add_plugins(
-                DefaultPlugins::new("Nara PBR | Dielectric above metal | Smooth → Rough")
-                    .with_window_size(width, height),
-            )?;
-            showcase::setup(app.world_mut()?, RenderTarget::PrimaryWindow)?;
-        }
+        None => setup_gallery(&mut app)?,
         Some("--model") => {
             #[cfg(feature = "scene-cooked")]
             imported::show(&mut app, arguments)?;
@@ -142,6 +162,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn setup_scene(
     world: &mut World,
     target: RenderTarget,
@@ -222,6 +243,7 @@ fn setup_scene(
     Ok(joint)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn procedural_cube() -> Result<DemoMesh, Box<dyn Error>> {
     let cuboid = geometry::cuboid(Vec3::splat(1.3))?;
     let mut streams = cuboid.attributes().clone();
@@ -259,6 +281,7 @@ fn procedural_cube() -> Result<DemoMesh, Box<dyn Error>> {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify(app: App, model: &DemoMesh) -> Result<(), Box<dyn Error>> {
     let extent = Extent2d::new(256, 144).unwrap();
     let mut builder = offscreen_builder(app, extent, Some(2))?;
@@ -344,6 +367,7 @@ fn verify(app: App, model: &DemoMesh) -> Result<(), Box<dyn Error>> {
     skin_probe::verify(runner.into_renderer()?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn start_with_depth_probe(
     builder: OffscreenRunnerBuilder,
     pass: PassId,
@@ -356,8 +380,10 @@ fn start_with_depth_probe(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct DepthProbe;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl RenderPass for DepthProbe {
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         if context
@@ -378,6 +404,7 @@ impl RenderPass for DepthProbe {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn move_joint(
     runtime: &mut RuntimeInstance,
     joint: Entity,
@@ -401,6 +428,7 @@ fn move_joint(
     Ok(moved)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn offscreen_builder(
     app: App,
     extent: Extent2d,
@@ -416,13 +444,14 @@ fn offscreen_builder(
     )?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn offscreen_config(
     steady_after: Option<u64>,
     device_type: wgpu::DeviceType,
 ) -> OffscreenRunnerConfig {
     let defaults = OffscreenRunnerConfig::default();
     let timeout = if device_type == wgpu::DeviceType::Cpu {
-        Duration::from_secs(60).max(defaults.gpu_timeout)
+        Duration::from_secs(180).max(defaults.gpu_timeout)
     } else {
         defaults.gpu_timeout
     };
@@ -435,6 +464,7 @@ fn offscreen_config(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_pixels(
     runner: &OffscreenRunner,
     output: RenderFrameOutput,
@@ -449,3 +479,27 @@ fn read_pixels(
     let rgba = runner.readback_primary(&output)?;
     Ok(rgba.as_chunks::<4>().0.to_vec())
 }
+
+fn setup_gallery(app: &mut App) -> Result<(), Box<dyn Error>> {
+    let (width, height) = showcase::WINDOW_SIZE;
+    app.add_plugins(
+        DefaultPlugins::new("Nara PBR | Dielectric above metal | Smooth → Rough")
+            .with_window_size(width, height),
+    )?;
+    showcase::setup(app.world_mut()?, RenderTarget::PrimaryWindow)?;
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn interactive() -> Result<(), Box<dyn Error>> {
+    let mut app = App::new();
+    setup_gallery(&mut app)?;
+    app.run()?;
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[path = "common/web_entry.rs"]
+mod web_entry;
+#[cfg(target_arch = "wasm32")]
+web_entry::web_entry!(interactive());

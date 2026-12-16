@@ -6,24 +6,33 @@
 //! 2Retr0/GodotOceanWaves (MIT), dgreenheck/tidewater (MIT), gdquest-demos/godot-shaders (MIT code),
 //! and Ameobea/three-good-godrays (zlib-style notice). No reference code or art is included.
 
+#[cfg(not(target_arch = "wasm32"))]
 mod runner;
 mod scene;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_cli.rs"]
 mod showcase_cli;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_verify.rs"]
 mod showcase_verify;
+#[cfg(not(target_arch = "wasm32"))]
 mod trace;
+#[cfg(not(target_arch = "wasm32"))]
 mod verification;
 
-use std::{error::Error, path::PathBuf};
+use std::error::Error;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 
 use nara::prelude::*;
 
 use scene::{Ocean, Preset};
+#[cfg(not(target_arch = "wasm32"))]
 use showcase_cli::{Mode, Options};
 
 type DemoResult<T = ()> = Result<T, Box<dyn Error>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 const HELP: &str = "\
 archipelago_stress — Tropical Archipelago
 
@@ -52,6 +61,7 @@ Clean-room attribution (conceptual references only):
   three-good-godrays (zlib-style notice).
 ";
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> DemoResult {
     let mut preset = Preset::Noon;
     let mut ocean = Ocean::Fft;
@@ -104,16 +114,24 @@ fn main() -> DemoResult {
         Mode::Bench { extent, frames } => {
             runner::run_bench(extent, u64::from(frames), preset, ocean)
         }
-        Mode::Interactive => {
-            let mut app = App::new();
-            app.add_plugins(
-                DefaultPlugins::new("Nara | Tropical Archipelago")
-                    .with_window_size(1440, 810)
-                    .without_gamepad(),
-            )?;
-            scene::setup(&mut app, RenderTarget::PrimaryWindow, preset, ocean, true)?;
-            app.run()?;
-            Ok(())
-        }
+        Mode::Interactive => interactive(preset, ocean),
     }
 }
+
+fn interactive(preset: Preset, ocean: Ocean) -> Result<(), Box<dyn Error>> {
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins::new("Nara | Tropical Archipelago")
+            .with_window_size(1440, 810)
+            .without_gamepad(),
+    )?;
+    scene::setup(&mut app, RenderTarget::PrimaryWindow, preset, ocean, true)?;
+    app.run()?;
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[path = "../common/web_entry.rs"]
+mod web_entry;
+#[cfg(target_arch = "wasm32")]
+web_entry::web_entry!(interactive(Preset::Noon, Ocean::Fft));

@@ -305,10 +305,24 @@ fn desktop_app(
     if process_owned_gamepad {
         app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;
     }
+    configure_presentation(
+        &mut app,
+        RenderTarget::PrimaryWindow,
+        #[cfg(not(target_arch = "wasm32"))]
+        settings_store,
+    )?;
+    Ok(app)
+}
+
+fn configure_presentation(
+    app: &mut App,
+    target: RenderTarget,
+    #[cfg(not(target_arch = "wasm32"))] settings_store: Option<SaveStore<FileSaveBackend>>,
+) -> Result<(), Box<dyn Error>> {
     app.world_mut()?
         .resource_mut::<AudioMixer>()
         .add_bus(AudioBusId::new(MENU_BUS))?;
-    register_scene_roles(&mut app)?;
+    register_scene_roles(app)?;
     settings::install(
         app.world_mut()?,
         #[cfg(not(target_arch = "wasm32"))]
@@ -325,7 +339,12 @@ fn desktop_app(
     }
     app.add_systems(
         Startup,
-        (hud::setup, fonts::register_hud, hud::update).chain(),
+        (
+            move |world: &mut World| hud::setup(world, target),
+            fonts::register_hud,
+            hud::update,
+        )
+            .chain(),
     )?
     .add_systems(FrameIntent, controls)?
     .add_systems(Update, world::update_fade)?
@@ -366,7 +385,120 @@ fn desktop_app(
     )?;
     #[cfg(not(target_arch = "wasm32"))]
     app.add_systems(CoreStage::TaskUpdate, poll_saves)?;
-    Ok(app)
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn verify_gallery(dir: &Path) -> Result<(), Box<dyn Error>> {
+    use nara::render_wgpu::{OffscreenRunner, OffscreenRunnerConfig, wgpu};
+    use std::time::Duration;
+
+    std::fs::create_dir_all(dir)?;
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
+    let timeout = match gpu.adapter().get_info().device_type {
+        wgpu::DeviceType::Cpu => Duration::from_secs(180),
+        _ => Duration::from_secs(30),
+    };
+    let config = OffscreenRunnerConfig {
+        gpu_timeout: timeout,
+        readback_timeout: timeout,
+        ..Default::default()
+    };
+    let extent = Extent2d::new(1280, 720).unwrap();
+    for (sector, filename) in [
+        (Sector::One, "night_relay.png"),
+        (Sector::Two, "night_relay_sector_2.png"),
+    ] {
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::offscreen())?;
+        let mut builder = OffscreenRunner::builder(gpu.clone(), app, extent, config)?;
+        let target = RenderTarget::Image(builder.primary_image().image());
+        let app = builder.app_mut();
+        configure_presentation(app, target, None)?;
+        app.insert_resource(Campaign {
+            sector,
+            ..Default::default()
+        })?;
+        install_gallery_sector(app, sector)?;
+        fonts::install(app.world_mut()?)?;
+        app.add_systems(
+            CoreStage::TaskUpdate,
+            (move |mut cameras: Query<&mut Camera2d>| {
+                for mut camera in &mut cameras {
+                    camera.target = target;
+                }
+            })
+            .after(world::dress_arena),
+        )?;
+        let mut runner = builder.start()?;
+        // Source imports and cooked texture loads finish asynchronously. Keep the
+        // simulation clock still until the renderer has all the scene artwork.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            runner.runtime_mut().drive(Duration::ZERO)?;
+            if gallery_ready(runner.runtime().world(), sector) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("timed out loading Night Relay artwork for {sector:?}").into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let step = Duration::from_nanos(16_666_667);
+        // Advance the arena animation at fixed time before submitting the gallery frame.
+        for _ in 0..30 {
+            runner.runtime_mut().drive(step)?;
+        }
+        let frame = runner.step(step)?;
+        runner.write_primary_png(&frame, dir.join(filename))?;
+        runner.finish()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gallery_ready(world: &World, sector: Sector) -> bool {
+    use nara::render2d::sprite_render::batching::{QueuedSpriteItems, SpriteBatchKind};
+
+    let Some(effects) = world.get_resource::<world::ArenaEffects>() else {
+        return false;
+    };
+    let sprites = world.resource::<QueuedSpriteItems>().as_slice();
+    let mut courier = false;
+    let mut gate = false;
+    let mut deck = sector == Sector::One;
+    let mut cells = 0;
+    for sprite in sprites {
+        if Some(sprite.entity) == effects.gate {
+            gate |= sprite.material_extension.is_some();
+        }
+        if sprite.image.is_some() {
+            courier |= Some(sprite.entity) == effects.pilot;
+            deck |= sprite.kind == SpriteBatchKind::Tilemap;
+            if world.get::<AnimationPlayer>(sprite.entity).is_some() {
+                cells += 1;
+            }
+        }
+    }
+    courier && gate && deck && cells == crate::arena::CELL_COUNT
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_gallery_sector(app: &mut App, sector: Sector) -> Result<(), Box<dyn Error>> {
+    #[cfg(not(feature = "source"))]
+    if !std::env::current_exe()?
+        .with_file_name("game.npak")
+        .is_file()
+    {
+        let local = Path::new(".nara/game.npak");
+        let archive = if local.is_file() {
+            local
+        } else {
+            Path::new("reference-game/.nara/game.npak")
+        };
+        return install_archive(app, archive, sector);
+    }
+    install_current_runtime(app, sector)
 }
 
 fn poll_saves(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {

@@ -1,5 +1,8 @@
 //! Builds the "Neon Foundry" production 3D scene and drives animation + interactive toggles.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::prewarm::PsoCounts;
+
 use std::{error::Error, f32::consts::TAU, sync::Arc};
 
 use nara::{prelude::*, render_wgpu::RenderPassRegistry, render3d::Gpu3dPass};
@@ -10,7 +13,7 @@ use crate::{
     extensions::{FoundryConfig, TacticalEdgePostProcess},
     gallery::{self, Gallery},
     materials::FoundryMaterials,
-    prewarm::{FoundryPrewarm, PsoCounts},
+    prewarm::FoundryPrewarm,
 };
 
 pub const CLUSTER_POINT_LIGHT_COUNT: usize = 122;
@@ -81,6 +84,10 @@ impl UiBindable for FoundryHudState {
     }
 }
 
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "native probes inspect these scene handles")
+)]
 pub struct FoundryHandles {
     pub rtt_packet: RenderImagePacket,
     pub prewarm: Option<FoundryPrewarm>,
@@ -88,6 +95,7 @@ pub struct FoundryHandles {
 }
 
 impl FoundryHudState {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn report_prewarm(&mut self, counts: PsoCounts) {
         self.stats = format!(
             "PSO compiled {}  |  Cache hits {}",

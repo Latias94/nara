@@ -29,6 +29,7 @@ impl Preset {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn label(self) -> &'static str {
         match self {
             Self::Dawn => "Dawn",
@@ -55,6 +56,7 @@ pub enum Ocean {
 }
 
 impl Ocean {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn label(self) -> &'static str {
         match self {
             Self::Fft => "FFT",
@@ -144,6 +146,10 @@ impl Island {
     }
 }
 
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "native probes inspect these scene handles")
+)]
 pub struct SceneHandles {
     pub camera: Entity,
     pub sailboat: Entity,
@@ -153,6 +159,7 @@ pub struct SceneHandles {
     pub rocks: Entity,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub const REBASE_METRES: f32 = 50_000.0;
 pub const TAA_SAMPLES: u32 = 8;
 pub const TAA: TaaSettings = TaaSettings {
@@ -162,6 +169,7 @@ pub const TAA: TaaSettings = TaaSettings {
     sharpen_strength: 0.17,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn place_far_from_origin(world: &mut World) {
     let translation = Vec3::X * REBASE_METRES;
     world.resource_mut::<Island>().world_position = translation.as_dvec3().to_array();
@@ -672,6 +680,7 @@ fn generate_tree(
     ProceduralTree3d::new(&params)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn export_tree() -> DemoResult<Vec<u8>> {
     let (species, seed, ..) = GROVES[4];
     Ok(generate_tree(species, seed)?.export_glb()?)

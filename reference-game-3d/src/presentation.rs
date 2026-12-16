@@ -29,7 +29,7 @@ pub(crate) use vault::PulseSparks;
 
 const CAMERA_OFFSET: Vec3 = Vec3::new(1.9, 8.0, 9.9);
 const CAMERA_PIVOT: Vec3 = Vec3::new(0.0, 0.15, 0.0);
-const TERMINAL_POSITION: Vec3 = Vec3::new(2.53, 1.76, GATE_CENTER.z + 0.23);
+pub(crate) const TERMINAL_POSITION: Vec3 = Vec3::new(2.53, 1.76, GATE_CENTER.z + 0.23);
 const TERMINAL_SIZE: Vec2 = Vec2::new(1.52, 0.76);
 
 pub(crate) fn install(app: &mut App, target: RenderTarget, audio: bool) -> GameResult<()> {
@@ -127,7 +127,7 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
     Ok(camera)
 }
 
-fn look_rotation(direction: Vec3) -> Quat {
+pub(crate) fn look_rotation(direction: Vec3) -> Quat {
     look_to_mat4(Vec3::ZERO, direction, Vec3::Y)
         .inverse()
         .to_scale_rotation_translation()

@@ -16,6 +16,10 @@ const WHEEL_RADIUS: f32 = 0.429;
 pub(crate) const REST_LENGTH: f32 = 0.46;
 
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "native probes inspect these scene handles")
+)]
 pub(crate) struct Buggy {
     pub(crate) chassis: Entity,
     pub(crate) wheels: [Entity; 4],

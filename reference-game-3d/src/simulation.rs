@@ -626,6 +626,7 @@ fn is_entered(event: SensorEvent3d, a: Entity, b: Entity) -> bool {
     matches!(event, SensorEvent3d::Entered { .. }) && event.matches_pair(a, b)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_exited(event: SensorEvent3d, a: Entity, b: Entity) -> bool {
     matches!(event, SensorEvent3d::Exited { .. }) && event.matches_pair(a, b)
 }

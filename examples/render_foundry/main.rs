@@ -7,18 +7,23 @@ mod extensions;
 mod gallery;
 mod materials;
 mod prewarm;
+#[cfg(not(target_arch = "wasm32"))]
 mod runner;
 mod scene;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_cli.rs"]
 mod showcase_cli;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "../common/showcase_verify.rs"]
 mod showcase_verify;
 
 use std::error::Error;
 
 use nara::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use showcase_cli::{Mode, Options};
 
+#[cfg(not(target_arch = "wasm32"))]
 const HELP: &str = "Neon Foundry
 
 Usage:
@@ -27,6 +32,7 @@ Usage:
   render_foundry --bench [--frames N] [--resolution WxH] [--custom-pipeline]
   render_foundry --help";
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
     let mut custom_pipeline = false;
     let options = Options {
@@ -45,21 +51,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         Mode::Bench { extent, frames } => {
             runner::run_bench(extent, u64::from(frames), custom_pipeline)
         }
-        Mode::Interactive => {
-            let title = if custom_pipeline {
-                "Neon Foundry | L4 Custom Toon"
-            } else {
-                "Neon Foundry | Production PBR"
-            };
-            let mut app = App::new();
-            app.add_plugins(
-                DefaultPlugins::new(title)
-                    .with_window_size(1280, 720)
-                    .without_gamepad(),
-            )?;
-            scene::setup_foundry(&mut app, RenderTarget::PrimaryWindow, custom_pipeline, true)?;
-            app.run()?;
-            Ok(())
-        }
+        Mode::Interactive => interactive(custom_pipeline),
     }
 }
+
+fn interactive(custom_pipeline: bool) -> Result<(), Box<dyn Error>> {
+    let title = if custom_pipeline {
+        "Neon Foundry | L4 Custom Toon"
+    } else {
+        "Neon Foundry | Production PBR"
+    };
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins::new(title)
+            .with_window_size(1280, 720)
+            .without_gamepad(),
+    )?;
+    scene::setup_foundry(&mut app, RenderTarget::PrimaryWindow, custom_pipeline, true)?;
+    app.run()?;
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+#[path = "../common/web_entry.rs"]
+mod web_entry;
+#[cfg(target_arch = "wasm32")]
+web_entry::web_entry!(interactive(false));

@@ -28,6 +28,7 @@ pub enum TimePreset {
 }
 
 impl TimePreset {
+    #[cfg(not(target_arch = "wasm32"))]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Afternoon => "Summer Afternoon",
@@ -71,6 +72,7 @@ impl FromStr for TimePreset {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SceneMotion {
     Interactive,
+    #[cfg(not(target_arch = "wasm32"))]
     Benchmark,
     Still,
 }

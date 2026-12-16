@@ -4,6 +4,7 @@ use nara::{
         bevy_ecs::{change_detection::Tick, error::Result as SystemResult},
     },
     input::{ActiveInputDevice, InputDeviceKind},
+    prelude::RenderTarget,
     ui::{FretHostBindings, Ui, UiDocument, UiId, UiValue},
 };
 
@@ -44,7 +45,7 @@ impl HudState {
     }
 }
 
-pub(super) fn setup(world: &mut World) -> SystemResult {
+pub(super) fn setup(world: &mut World, target: RenderTarget) -> SystemResult {
     let document = UiDocument::from_fretb_with_bindings(
         HUD,
         "Hud",
@@ -73,7 +74,7 @@ pub(super) fn setup(world: &mut World) -> SystemResult {
     let id = world
         .get_non_send_mut::<Ui>()
         .ok_or("Night Relay HUD requires UiPlugin")?
-        .mount_overlay(document);
+        .mount(document, nara::ui::UiSurfaceMode::ScreenOverlay { target });
     world.insert_resource(HudState {
         id,
         round: None,
@@ -229,7 +230,7 @@ mod tests {
     fn mounted_hud_draws_both_meter_tracks_and_proportional_fills() {
         let mut world = World::new();
         world.insert_non_send(Ui::default());
-        setup(&mut world).unwrap();
+        setup(&mut world, RenderTarget::PrimaryWindow).unwrap();
 
         let id = world.resource::<HudState>().id();
         let mut ui = world.non_send_mut::<Ui>();

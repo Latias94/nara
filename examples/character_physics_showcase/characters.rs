@@ -1,8 +1,9 @@
+#[cfg(not(target_arch = "wasm32"))]
+use nara::physics3d::ragdoll::RagdollBodies3d;
 use std::{f32::consts::FRAC_PI_2, sync::Arc};
 
 use nara::{
     asset::model::{SkeletonAsset, SkeletonJoint, VertexSkin},
-    physics3d::ragdoll::RagdollBodies3d,
     prelude::*,
 };
 
@@ -23,6 +24,10 @@ pub(crate) const SCARF_RADIUS: f32 = 0.285;
 pub(crate) const ARM_LENGTHS: [f32; 3] = [0.79, 0.73, 0.62];
 
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "native probes inspect these scene handles")
+)]
 pub(crate) struct PoseLab {
     pub(crate) arm: [Entity; 4],
     pub(crate) beacon: Entity,
@@ -358,10 +363,12 @@ fn scarf_step() -> Vec3 {
     Vec3::new(-0.29, -0.94, 0.13).normalize() * SCARF_SEGMENT
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn scarf_bind_tip() -> Vec3 {
     ROBOT + SCARF_ANCHOR + scarf_step() * SCARF_LINKS as f32
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn scarf_max_reach() -> f32 {
     TORSO_CENTER.distance(SCARF_ANCHOR) + SCARF_LINKS as f32 * SCARF_SEGMENT + 0.18
 }
@@ -495,6 +502,10 @@ const DUMMY_MATERIAL: PhysicsMaterial3d = PhysicsMaterial3d {
 };
 
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "native probes inspect these scene handles")
+)]
 pub(crate) struct Dummy {
     pub(crate) root: Entity,
     pub(crate) bones: [Entity; BONE_COUNT],
@@ -509,6 +520,7 @@ pub(crate) struct DummyMotion {
 }
 
 impl Dummy {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn proxy_bodies(self, world: &World) -> Option<[Entity; BONE_COUNT]> {
         proxy_bodies(world.resource::<RagdollBodies3d>(), self.bones)
     }
@@ -539,6 +551,7 @@ fn dummy_pose(seconds: f32) -> Transform3d {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn proxy_bodies(
     proxies: &RagdollBodies3d,
     mut bones: [Entity; BONE_COUNT],

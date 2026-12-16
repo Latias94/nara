@@ -15,6 +15,10 @@ const SIGNAL_SEGMENTS: usize = 17;
 const METER_SEGMENTS: usize = 8;
 
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "native probes inspect these scene handles")
+)]
 pub(crate) struct Acoustics {
     pub(crate) emitter: Entity,
     pub(crate) listener: Entity,

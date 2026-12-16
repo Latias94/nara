@@ -179,7 +179,7 @@ pub mod prelude {
         StartupStage::Scene as Startup,
         State, StateTransition, States, VirtualTime, in_state,
     };
-    #[cfg(feature = "asset-image-import")]
+    #[cfg(all(feature = "asset-image-import", not(target_arch = "wasm32")))]
     pub use nara_asset::image::load_image;
     #[cfg(any(
         feature = "runtime-2d",
