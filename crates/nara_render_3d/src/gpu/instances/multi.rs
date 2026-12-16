@@ -179,7 +179,7 @@ impl MultiExtractor {
                 origin,
             };
             let start = table.live;
-            let dirty = self
+            let dirty_spans = self
                 .hosts
                 .get(&entity.id())
                 .filter(|cached| {
@@ -187,76 +187,95 @@ impl MultiExtractor {
                         && cached.start == Some(start)
                         && cached.fingerprint == fingerprint
                 })
-                .map_or(0..records.len(), |cached| {
-                    multi.instances.dirty_range_since(cached.revision)
-                });
-            table.caster_changed |= !fingerprint.host.no_shadow_caster && !dirty.is_empty();
+                .map_or_else(
+                    || std::iter::once(0..records.len()).collect(),
+                    |cached| multi.instances.dirty_spans_since(cached.revision),
+                );
+            let any_dirty = dirty_spans
+                .iter()
+                .any(|span| span.start < records.len() && span.start < span.end);
+            table.caster_changed |= !fingerprint.host.no_shadow_caster && any_dirty;
             let host = Mat4::from(world_from_host).as_dmat4();
             let host_origin = host.w_axis.truncate();
-            let mut ordinal = dirty.start.min(records.len());
-            table.live += ordinal;
-            while ordinal < records.len() {
-                if ordinal >= dirty.end && table.live == start + ordinal {
-                    table.live = start + records.len();
+            let mut cursor = 0usize;
+            for span in dirty_spans {
+                let span_start = span.start.clamp(cursor, records.len());
+                let span_end = span.end.clamp(span_start, records.len());
+                if span_start == span_end {
+                    continue;
+                }
+                table.live += span_start - cursor;
+                let mut ordinal = span_start;
+                while ordinal < records.len() {
+                    if ordinal >= span_end && table.live == start + ordinal {
+                        break;
+                    }
+                    let record = &records[ordinal];
+                    let offset = host.transform_vector3(record.transform.translation.as_dvec3());
+                    // Keep the rounding residual until projection subtracts its origin.
+                    let high = (host_origin + offset).as_vec3();
+                    let translation_low = ((host_origin - high.as_dvec3()) + offset).as_vec3();
+                    let transform = Affine3A {
+                        matrix3: world_from_host.matrix3 * record.transform.matrix3,
+                        translation: high.into(),
+                    };
+                    table.extract_draw(
+                        world,
+                        DrawSource {
+                            entity,
+                            mesh: &mesh,
+                            transform,
+                            layers,
+                            request: DrawRequest {
+                                shadow: multi.cast_shadows,
+                                ..DrawRequest::AUTHORED
+                            },
+                            lod_group: false,
+                            override_material: material.as_ref(),
+                            multi: Some(MultiSource {
+                                host: &fingerprint.host,
+                                draw: MultiDraw {
+                                    ordinal,
+                                    local_bounds: if let Some(pose) = &deformation {
+                                        pose.bounds.and_then(|deformed| {
+                                            let combined = union_bounds(bounds, deformed);
+                                            let combined =
+                                                record.bounds.map_or(combined, |custom| {
+                                                    union_bounds(combined, custom)
+                                                });
+                                            super::pad_vertex_bounds(combined, padding)
+                                        })
+                                    } else if padding > 0.0 || has_lods {
+                                        let bounds = record
+                                            .bounds
+                                            .map_or(bounds, |custom| union_bounds(bounds, custom));
+                                        super::pad_vertex_bounds(bounds, padding)
+                                    } else {
+                                        record.bounds
+                                    },
+                                    history,
+                                },
+                                record,
+                                deformation: deformation.as_ref(),
+                                translation_low,
+                            }),
+                        },
+                    )?;
+                    ordinal += 1;
+                }
+                cursor = ordinal;
+                if cursor >= records.len() {
                     break;
                 }
-                let record = &records[ordinal];
-                let offset = host.transform_vector3(record.transform.translation.as_dvec3());
-                // Keep the rounding residual until projection subtracts its origin.
-                let high = (host_origin + offset).as_vec3();
-                let translation_low = ((host_origin - high.as_dvec3()) + offset).as_vec3();
-                let transform = Affine3A {
-                    matrix3: world_from_host.matrix3 * record.transform.matrix3,
-                    translation: high.into(),
-                };
-                table.extract_draw(
-                    world,
-                    DrawSource {
-                        entity,
-                        mesh: &mesh,
-                        transform,
-                        layers,
-                        request: DrawRequest {
-                            shadow: multi.cast_shadows,
-                            ..DrawRequest::AUTHORED
-                        },
-                        lod_group: false,
-                        override_material: material.as_ref(),
-                        multi: Some(MultiSource {
-                            host: &fingerprint.host,
-                            draw: MultiDraw {
-                                ordinal,
-                                local_bounds: if let Some(pose) = &deformation {
-                                    pose.bounds.and_then(|deformed| {
-                                        let combined = union_bounds(bounds, deformed);
-                                        let combined = record.bounds.map_or(combined, |custom| {
-                                            union_bounds(combined, custom)
-                                        });
-                                        super::pad_vertex_bounds(combined, padding)
-                                    })
-                                } else if padding > 0.0 || has_lods {
-                                    let bounds = record
-                                        .bounds
-                                        .map_or(bounds, |custom| union_bounds(bounds, custom));
-                                    super::pad_vertex_bounds(bounds, padding)
-                                } else {
-                                    record.bounds
-                                },
-                                history,
-                            },
-                            record,
-                            deformation: deformation.as_ref(),
-                            translation_low,
-                        }),
-                    },
-                )?;
-                ordinal += 1;
+            }
+            if cursor < records.len() && table.live == start + cursor {
+                table.live = start + records.len();
             }
             let mut caster_buckets = self
                 .hosts
                 .remove(&entity.id())
                 .filter(|cached| {
-                    dirty.is_empty()
+                    !any_dirty
                         && deformation.is_none()
                         && cached.start == Some(start)
                         && cached.fingerprint == fingerprint

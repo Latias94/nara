@@ -1114,3 +1114,141 @@ fn static_mesh_image_refresh_only_invalidates_shadow_coverage_and_survives_tick_
         assert_eq!(table.caster_revision != revision, casts);
     }
 }
+
+#[test]
+fn multi_mesh_3d_sparse_and_consecutive_edits_extract_only_dirty_slots() {
+    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+
+    const COUNT: usize = 50_000;
+    let mut world = World::new();
+    let mesh = Arc::new(triangle(MeshAttributes::default()));
+    let records: Vec<_> = (0..COUNT)
+        .map(|i| MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(i as f32, 0.0, 0.0)),
+            ..Default::default()
+        })
+        .collect();
+    let entity = world
+        .spawn((
+            MultiMesh3d::new(mesh, MultiMesh3dInstances::new(records).unwrap()),
+            Transform3d::IDENTITY,
+        ))
+        .id();
+    propagate(&mut world);
+
+    let mut table = InstanceTable::default();
+    let initial_dirty = refresh(&mut table, &world);
+    assert_eq!(table.extracted, COUNT);
+    assert_eq!(initial_dirty.len(), COUNT);
+    assert_eq!(table.order.len(), COUNT);
+
+    // Idle frame extracts zero instances.
+    let idle_dirty = refresh(&mut table, &world);
+    assert_eq!(table.extracted, 0);
+    assert!(idle_dirty.is_empty());
+
+    // Two consecutive set_range edits at head (0) and tail (COUNT - 1) must extract only 2 slots.
+    {
+        let mut multi = world.get_mut::<MultiMesh3d>(entity).unwrap();
+        multi
+            .instances
+            .set_range(
+                0,
+                &[MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::new(-10.0, 2.0, 0.0)),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        multi
+            .instances
+            .set_range(
+                COUNT - 1,
+                &[MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::new(99_999.0, 5.0, 0.0)),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+    }
+    let head_tail_dirty = refresh(&mut table, &world);
+    assert_eq!(
+        table.extracted, 2,
+        "head+tail consecutive set_range edits must extract exactly 2 of 50,000 instances"
+    );
+    assert_eq!(head_tail_dirty.len(), 2);
+    assert_eq!(table.order.len(), COUNT);
+    assert_eq!(
+        table.data[table.order[0]].world_from_local_rows[0][3],
+        -10.0
+    );
+    assert_eq!(
+        table.data[table.order[25_000]].world_from_local_rows[0][3],
+        25_000.0
+    );
+    assert_eq!(
+        table.data[table.order[COUNT - 1]].world_from_local_rows[0][3],
+        99_999.0
+    );
+
+    // Two interior edits also extract exactly 2 slots and preserve surrounding slots.
+    {
+        let mut multi = world.get_mut::<MultiMesh3d>(entity).unwrap();
+        multi
+            .instances
+            .set_range(
+                1_000,
+                &[MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::new(1_000.5, 1.0, 0.0)),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        multi
+            .instances
+            .set_range(
+                40_000,
+                &[MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::new(40_000.5, 3.0, 0.0)),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+    }
+    let interior_dirty = refresh(&mut table, &world);
+    assert_eq!(table.extracted, 2);
+    assert_eq!(interior_dirty.len(), 2);
+    assert_eq!(
+        table.data[table.order[1_000]].world_from_local_rows[0][3],
+        1_000.5
+    );
+    assert_eq!(
+        table.data[table.order[40_000]].world_from_local_rows[0][3],
+        40_000.5
+    );
+
+    // 16 dispersed single-slot edits extract exactly 16 slots.
+    {
+        let mut multi = world.get_mut::<MultiMesh3d>(entity).unwrap();
+        for step in 0..16 {
+            let idx = step * 3_000 + 7;
+            multi
+                .instances
+                .set_range(
+                    idx,
+                    &[MultiMesh3dInstance {
+                        transform: Affine3A::from_translation(Vec3::new(
+                            idx as f32 + 0.25,
+                            0.0,
+                            0.0,
+                        )),
+                        ..Default::default()
+                    }],
+                )
+                .unwrap();
+        }
+    }
+    let dispersed_dirty = refresh(&mut table, &world);
+    assert_eq!(table.extracted, 16);
+    assert_eq!(dispersed_dirty.len(), 16);
+}
