@@ -93,10 +93,20 @@ impl EditorApp {
                 "nara.scene.active_tool",
                 UiValue::U64(tool_to_id(self.viewport.tool)),
             );
+            set_str(store, "nara.scene.mode", self.viewport.mode.label());
+            set_str(store, "nara.scene.shading", self.viewport.shading_label());
+            set_bool(
+                store,
+                "nara.scene.can_shade",
+                self.viewport.can_cycle_shading_3d(),
+            );
             let badge = if ws.status.is_playing() {
                 format!("PLAYING · {}", ws.status.label())
             } else {
-                format!("{:?}", self.viewport.tool)
+                action(tool_to_id(self.viewport.tool))
+                    .unwrap()
+                    .tool
+                    .to_owned()
             };
             set_str(store, "nara.scene.hud_badge", badge);
             set_str(
@@ -132,19 +142,7 @@ impl EditorApp {
             set_str(
                 store,
                 "nara.status.metric",
-                format!(
-                    "{sel_len} selected · {metric} · Undo:{}",
-                    if ws.documents.undo_status(ws.active_tab().id).available {
-                        "yes"
-                    } else {
-                        "no"
-                    }
-                ),
-            );
-            set_value(
-                store,
-                "nara.status.frame",
-                UiValue::F64(self.viewport.stats().rendered_frames as f64),
+                format!("{sel_len} selected · {metric}"),
             );
         }
 
@@ -217,16 +215,24 @@ impl EditorApp {
             }
             self.sync_scene_pane(&mut ui.store);
 
-            // Capture full ScenePane workbench screenshot after layout + draw_list exists
+            // The native host lends only the active surface to before_frame.
             if !self.workbench_capture_done
                 && let Some(path) = self
                     .verify
                     .as_mut()
                     .and_then(|v| v.want_workbench_screenshot.take())
             {
-                let _ = ui.step_with_app(SCENE, input, text, self);
-                if let Err(error) = self.capture_scene_surface_png(ui, gpu, text, &path) {
-                    eprintln!("Workbench screenshot failed: {error:#}");
+                if let Err(error) = capture::from_host(self, gpu, text, &path) {
+                    let mut commands = Vec::new();
+                    if let Some(verify) = &mut self.verify {
+                        verify.fail(
+                            format!("Workbench screenshot failed: {error:#}"),
+                            &mut commands,
+                        );
+                    }
+                    if let Some(proxy) = &self.proxy {
+                        let _ = proxy.send_event(HostEvent::Commands(commands));
+                    }
                 }
                 self.workbench_capture_done = true;
             }

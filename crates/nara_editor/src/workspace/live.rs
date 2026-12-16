@@ -51,13 +51,13 @@ impl Workspace {
             EPOCH.fetch_add(1, Ordering::Relaxed),
         ) {
             Ok(server) => {
-                self.info(format!(
-                    "Editor Control available with NARA_EDITOR_IPC_DIR={}",
-                    runtime_dir.display()
-                ));
+                self.info("Editor IPC ready");
                 self.ipc = Some(server);
             }
-            Err(error) => self.warn(format!("Editor Control unavailable: {error}")),
+            Err(error) => {
+                eprintln!("Editor Control unavailable: {error}");
+                self.warn("Editor Control unavailable");
+            }
         }
     }
 

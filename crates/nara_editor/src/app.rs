@@ -35,6 +35,7 @@ use crate::{
 
 pub const DEFAULT_WINDOW_SIZE: [u32; 2] = [1440, 900];
 
+mod capture;
 mod close;
 mod commands;
 mod files;
@@ -261,7 +262,7 @@ impl EditorApp {
 
     pub fn log_startup_warning(&mut self, message: String) {
         if let Some(ws) = &mut self.workspace {
-            ws.warn(message);
+            ws.warn(crate::panels::console::display_message(&message).into_owned());
         }
     }
 
@@ -276,16 +277,26 @@ impl EditorApp {
         }))
     }
 
-    fn capture_scene_surface_png(
+    fn capture_workbench_composite_png(
+        &mut self,
+        panes: &mut EditorSurfaces,
+        gpu: &mut SharedGpuContext,
+        text: &mut TextLayoutCache,
+        bottom: SurfaceId,
+        path: &Path,
+    ) -> anyhow::Result<()> {
+        let list = capture::compose(self, panes, gpu, text, bottom)?;
+        self.write_composite(&list, gpu, text, path)
+    }
+
+    fn write_composite(
         &self,
-        ui: &HostedSurface,
+        list: &fret_render::DrawList,
         gpu: &mut SharedGpuContext,
         text: &TextLayoutCache,
         path: &Path,
     ) -> anyhow::Result<()> {
-        let size = ui.tree.bounds(ui.root).map_or(DEFAULT_WINDOW_SIZE, |r| {
-            [r.width.max(1.0) as u32, r.height.max(1.0) as u32]
-        });
+        let size = DEFAULT_WINDOW_SIZE;
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let target = PassTargetKey::new(format);
         let output = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -311,14 +322,25 @@ impl EditorApp {
             scale_factor: 1.0,
         };
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        gpu.renderer.prepare_with_resolver(
-            &mut pass_state,
-            &gpu.queue,
-            ui.draw_list(),
-            target,
-            render_surface,
-            text,
-        )?;
+        // Native presentation schedules another frame when the atlas defers work.
+        // An offscreen capture must settle that same queue before its single readback.
+        for _ in 0..32 {
+            gpu.renderer.prepare_with_resolver(
+                &mut pass_state,
+                &gpu.queue,
+                list,
+                target,
+                render_surface,
+                text,
+            )?;
+            if !pass_state.has_deferred_glyphs() {
+                break;
+            }
+        }
+        anyhow::ensure!(
+            !pass_state.has_deferred_glyphs(),
+            "Workbench glyphs did not settle"
+        );
         gpu.renderer.prepare_layers(
             &mut pass_state,
             &mut encoder,
@@ -525,11 +547,13 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_value(store, "nara.scene.tools", toolbar_items(None, true, true));
     set_value(store, "nara.scene.active_tool", UiValue::U64(TOOL_MOVE));
     set_value(store, "nara.scene.tabs", list([]));
+    set_str(store, "nara.scene.mode", "2D");
+    set_str(store, "nara.scene.shading", "Lit");
+    set_bool(store, "nara.scene.can_shade", false);
     set_str(store, "nara.scene.hud_badge", "2D · Move");
     set_str(store, "nara.scene.hud_camera", "");
     set_str(store, "nara.status.text", "Ready");
     set_str(store, "nara.status.metric", "0 selected");
-    set_value(store, "nara.status.frame", UiValue::F64(0.0));
     set_bool(store, "nara.palette.open", false);
     set_str(store, "nara.palette.query", "");
     set_value(

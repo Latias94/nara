@@ -165,7 +165,7 @@ impl VerifyDriver {
         }
     }
 
-    fn fail(&mut self, error: impl Into<String>, commands: &mut Vec<HostCommand>) {
+    pub(crate) fn fail(&mut self, error: impl Into<String>, commands: &mut Vec<HostCommand>) {
         let message = error.into();
         eprintln!("NARA_EDITOR_VERIFY_FAILED at {:?}: {message}", self.stage);
         self.outcome = Err(message);
@@ -213,11 +213,7 @@ impl VerifyDriver {
                 let stats = viewport.stats();
                 let doc = workspace.session().document().scene();
                 let ready = if stats.rendered_frames >= 2 {
-                    self.is_night_relay = doc.entities.iter().any(|e| {
-                        e.components
-                            .keys()
-                            .any(|k| k.as_str() == "night-relay.RunRules")
-                    }) || workspace.project_name() == "reference-game";
+                    self.is_night_relay = workspace.is_night_relay();
                     if self.is_night_relay {
                         stats.extraction.extracted_sprites > 16
                     } else {
@@ -237,7 +233,7 @@ impl VerifyDriver {
                             self.fail(format!("Failed to save viewport.png: {error:#}"), commands);
                             return true;
                         }
-                        self.want_workbench_screenshot = Some(dir.join("workbench.png"));
+                        self.want_workbench_screenshot = Some(dir.join("workbench_composite.png"));
                         self.transition(Stage::CaptureScreenshots);
                         commands.push(HostCommand::Redraw(SCENE));
                         return true;

@@ -5,7 +5,7 @@ pub(super) struct ActionDescriptor {
     id: u64,
     group: &'static str,
     label: &'static str,
-    tool: &'static str,
+    pub(super) tool: &'static str,
     shortcuts: &'static [&'static str],
     trigger: &'static str,
 }
@@ -101,8 +101,20 @@ impl ActionDescriptor {
             _ => idle,
         }
     }
-    fn shortcut(&self) -> Option<&'static str> {
-        self.shortcuts.first().copied()
+    fn shortcut(&self) -> Option<String> {
+        self.shortcuts
+            .first()
+            .map(|key| display_shortcut(key, cfg!(target_os = "macos")))
+    }
+}
+
+fn display_shortcut(binding: &str, mac: bool) -> String {
+    if mac {
+        binding
+            .replace("Primary+Shift+", "⇧⌘")
+            .replace("Primary+", "⌘")
+    } else {
+        binding.replace("Primary+", "Ctrl+")
     }
 }
 
@@ -163,7 +175,7 @@ pub(super) fn menu_bar_items(ws: Option<&Workspace>, shading_enabled: bool) -> U
                     menu_entry(
                         a.id,
                         a.label,
-                        a.shortcut(),
+                        a.shortcut().as_deref(),
                         !a.enabled(ws) || (a.id == CMD_SHADING_3D && !shading_enabled),
                     )
                 })
@@ -179,7 +191,13 @@ pub(super) fn toolbar_items(ws: Option<&Workspace>, grid: bool, colliders: bool)
             CMD_TOGGLE_COLLIDERS => Some(colliders),
             _ => None,
         };
-        tool_item(a.id, a.tool, a.shortcut(), checked, !a.enabled(ws))
+        tool_item(
+            a.id,
+            a.tool,
+            a.shortcuts.first().copied().filter(|key| key.len() == 1),
+            checked,
+            !a.enabled(ws),
+        )
     }))
 }
 
@@ -288,6 +306,27 @@ mod tests {
                     .unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn display_keys_are_platform_specific_and_toolbar_keys_are_compact() {
+        for (id, windows, mac) in [
+            (CMD_SAVE, "Ctrl+S", "⌘S"),
+            (CMD_UNDO, "Ctrl+Z", "⌘Z"),
+            (CMD_REDO, "Ctrl+Shift+Z", "⇧⌘Z"),
+        ] {
+            let binding = action(id).unwrap().shortcuts[0];
+            assert_eq!(display_shortcut(binding, false), windows);
+            assert_eq!(display_shortcut(binding, true), mac);
+        }
+        let tools = toolbar_items(None, false, false);
+        let keys: Vec<_> = tools
+            .as_list()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.as_object()?.get("shortcut")?.as_str())
+            .collect();
+        assert_eq!(keys, ["Q", "W", "E", "R", "B", "F"]);
     }
 
     #[test]

@@ -7,6 +7,32 @@ use crate::workspace::Workspace;
 
 const MAX_CONSOLE_ROWS: usize = 250;
 
+// Diagnostic messages can include quoted paths with spaces. Keep the diagnostic
+// prefix in the workbench and leave the original details in the diagnostic model.
+pub(crate) fn display_message(message: &str) -> std::borrow::Cow<'_, str> {
+    for (index, ch) in message.char_indices() {
+        let tail = &message[index..];
+        let drive = ch.is_ascii_alphabetic()
+            && (tail[1..].starts_with(":/") || tail[1..].starts_with(":\\"));
+        let boundary = message[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || "'\"(=[`:".contains(c));
+        if boundary
+            && (drive
+                || tail.starts_with("\\\\")
+                || tail.starts_with('/')
+                    && tail
+                        .as_bytes()
+                        .get(1)
+                        .is_some_and(|b| !b.is_ascii_whitespace()))
+        {
+            return format!("{}[local path]", &message[..index]).into();
+        }
+    }
+    message.into()
+}
+
 #[derive(Default)]
 pub struct ConsolePanel {
     last_revision: u64,
@@ -81,9 +107,20 @@ impl ConsolePanel {
             let detail = entry
                 .location
                 .as_ref()
-                .map(|loc| match loc.line_column {
-                    Some((line, column)) => format!("{}:{line}:{column}", loc.path.display()),
-                    None => loc.path.display().to_string(),
+                .map(|loc| {
+                    let path = loc
+                        .path
+                        .strip_prefix(workspace.project.directory())
+                        .unwrap_or(&loc.path);
+                    let label = if path.is_absolute() {
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    } else {
+                        path.to_string_lossy()
+                    };
+                    match loc.line_column {
+                        Some((line, column)) => format!("{label}:{line}:{column}"),
+                        None => label.into_owned(),
+                    }
                 })
                 .unwrap_or_default();
             if !search.is_empty()
@@ -142,9 +179,9 @@ impl ConsolePanel {
                     ("time", format!("#{id:04}").into()),
                     ("level", UiValue::U64(*level)),
                     ("level_label", UiValue::Null),
-                    ("message", (*message).into()),
+                    ("message", display_message(message).as_ref().into()),
                     ("repeats", UiValue::I64(*repeats)),
-                    ("detail", detail.as_str().into()),
+                    ("detail", display_message(detail).as_ref().into()),
                 ])
             })
             .collect();
@@ -152,7 +189,11 @@ impl ConsolePanel {
         set_str(
             store,
             "nara.console.count",
-            format!("{} entries", entries.len()),
+            if entries.len() == 1 {
+                "1 entry".to_owned()
+            } else {
+                format!("{} entries", entries.len())
+            },
         );
         set_value(
             store,
@@ -211,4 +252,68 @@ fn success_is_counted_and_filterable_separately_from_info() {
             .get("raw"),
         Some(&UiValue::I64(1))
     );
+}
+
+#[cfg(test)]
+#[test]
+fn startup_and_console_rows_do_not_expose_host_paths() {
+    let (copy, mut ws) = crate::workspace::fixture();
+    let runtime = tempfile::tempdir().unwrap();
+    ws.bind_control_at(runtime.path());
+    assert!(
+        ws.console
+            .entries()
+            .iter()
+            .any(|entry| entry.message == "Editor IPC ready")
+    );
+    for entry in ws.console.entries() {
+        assert_eq!(display_message(&entry.message), entry.message);
+    }
+    ws.console.push(nara_core::Diagnostic {
+        severity: DiagnosticSeverity::Info,
+        code: None,
+        message: "External file".into(),
+        location: Some(nara_core::SourceLoc {
+            path: runtime.path().join("external.ron"),
+            line_column: None,
+        }),
+    });
+    ws.console.push(nara_core::Diagnostic {
+        severity: DiagnosticSeverity::Warning,
+        code: None,
+        message: format!(
+            "Failed to read '{}'",
+            runtime.path().join("private data").display()
+        ),
+        location: Some(nara_core::SourceLoc {
+            path: ws.project.directory().join("assets").join("scene.ron"),
+            line_column: None,
+        }),
+    });
+    let mut store = DataStore::new();
+    ConsolePanel::seed(&mut store);
+    ConsolePanel::default().sync(&mut store, &ws, false, true);
+    let rows = store
+        .get(store.find_path("nara.console.rows").unwrap())
+        .unwrap()
+        .as_list()
+        .unwrap();
+    assert_eq!(
+        rows[rows.len() - 2].as_object().unwrap()["detail"].as_str(),
+        Some("external.ron")
+    );
+    let diagnostic = rows.last().unwrap().as_object().unwrap();
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("[local path]")
+    );
+    assert_eq!(
+        std::path::Path::new(diagnostic["detail"].as_str().unwrap()),
+        std::path::Path::new("assets/scene.ron")
+    );
+    for path in [copy.path(), runtime.path()] {
+        assert!(!format!("{rows:?}").contains(path.file_name().unwrap().to_str().unwrap()));
+    }
 }

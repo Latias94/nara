@@ -147,6 +147,22 @@ pub fn install_workspace(
 }
 
 pub fn install_default_layout(host: &mut HostSession) -> Result<PaneItems> {
+    let (layout, keys, items) = default_layout()?;
+    host.set_dockspace_document(
+        layout,
+        keys,
+        [
+            (items.scene, SCENE),
+            (items.hierarchy, HIERARCHY),
+            (items.inspector, INSPECTOR),
+            (items.assets, ASSETS),
+            (items.console, CONSOLE),
+        ],
+    )?;
+    Ok(items)
+}
+
+pub(crate) fn default_layout() -> Result<(DockLayout, ItemKeyMap, PaneItems)> {
     let mut keys = ItemKeyMap::new();
     let items = PaneItems::from_keys(|key| Ok::<_, anyhow::Error>(keys.ensure_item(key)))?;
     let center = DockNode::split(
@@ -168,18 +184,7 @@ pub fn install_default_layout(host: &mut HostSession) -> Result<PaneItems> {
         DOCK_SURFACE,
         DockRoot::new(RootId::const_new::<1>(), root_node),
     )])?;
-    host.set_dockspace_document(
-        layout,
-        keys,
-        [
-            (items.scene, SCENE),
-            (items.hierarchy, HIERARCHY),
-            (items.inspector, INSPECTOR),
-            (items.assets, ASSETS),
-            (items.console, CONSOLE),
-        ],
-    )?;
-    Ok(items)
+    Ok((layout, keys, items))
 }
 
 /// Returns whether a pane item is currently floating (either in a contained floating frame

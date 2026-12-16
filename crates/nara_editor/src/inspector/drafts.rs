@@ -27,32 +27,24 @@ impl InspectorPanel {
     }
 
     /// Text changes stay outside the document until Enter or Apply.
-    pub fn edit_draft(&mut self, store: &mut DataStore, path: &str, text: Option<&str>) {
-        if path == "nara.inspector.entity_name" {
-            self.record_text(store, None, text);
-            return;
-        }
-        let Some(index) = path
-            .strip_prefix("nara.inspector.rows[")
-            .and_then(|rest| rest.strip_suffix("].value_text"))
-            .and_then(|number| number.parse::<usize>().ok())
-        else {
-            return;
+    pub fn edit_draft(
+        &mut self,
+        store: &mut DataStore,
+        path: fret_data::PathId,
+        text: Option<&str>,
+    ) -> bool {
+        let bound = match controls::row_binding(store, path) {
+            Some((index, "value_text")) => {
+                let Some(field) = self.field_at(store, index) else {
+                    return false;
+                };
+                Some(field.clone())
+            }
+            None if store.resolve_path(path) == Some("nara.inspector.entity_name") => None,
+            _ => return false,
         };
-        let Some(bound) = store
-            .find_path("nara.inspector.rows")
-            .and_then(|p| store.get(p))
-            .and_then(UiValue::as_list)
-            .and_then(|rows| rows.get(index))
-            .and_then(UiValue::as_object)
-            .and_then(|row| row.get("id"))
-            .and_then(UiValue::as_str)
-            .and_then(|id| self.fields.get(id))
-            .cloned()
-        else {
-            return;
-        };
-        self.record_text(store, Some(&bound), text);
+        self.record_text(store, bound.as_ref(), text);
+        true
     }
 
     pub(in crate::inspector) fn record_text(
@@ -178,7 +170,7 @@ impl InspectorPanel {
                 .color_seed
                 .ok_or("Color field unavailable")?
                 .parse_hex_or_rgba(&draft.text)?,
-            _ => parse_field_text(bound.target.field.shape(), &draft.text)?,
+            _ => parse_field_text(&bound.target.shape, &draft.text)?,
         };
         bound.target.command(session, &draft.expected, value)
     }

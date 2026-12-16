@@ -1,4 +1,32 @@
 use super::*;
+use crate::inspector::{ControlResult, row_binding};
+use fret_base::{WriteOutcome, WriteRejection};
+use fret_data::PathId;
+
+fn rejected(message: &str) -> WriteOutcome {
+    WriteOutcome::Rejected(WriteRejection {
+        code: "editor.invalid_value".into(),
+        message: message.into(),
+    })
+}
+
+fn readback(store: &DataStore, path: PathId, result: &ControlResult, index: usize) -> WriteOutcome {
+    let Some(revision) = store.revision(path) else {
+        return rejected("Binding no longer available");
+    };
+    match result {
+        ControlResult::Accepted { canonical } => WriteOutcome::Accepted {
+            canonical: canonical[index].clone(),
+            revision,
+        },
+        ControlResult::Rejected(message) => rejected(message),
+        ControlResult::Conflict => WriteOutcome::Conflict {
+            current: store.public_value(path).cloned().unwrap_or(UiValue::Null),
+            revision,
+        },
+    }
+}
+
 impl EditorApp {
     pub(super) fn dispatch_input(
         &mut self,
@@ -10,13 +38,23 @@ impl EditorApp {
         let mut commands = Vec::new();
         let mut mutated = false;
 
-        // Escape cancels pending Inspector drafts when focused on Inspector
-        if id == INSPECTOR
-            && matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape)
-            && self.inspector_panel.cancel_drafts(&mut ui.store, false)
+        if id == HIERARCHY
+            && let Some(InputEvent::PointerDown {
+                point,
+                button: fret_core::PointerButton::Secondary,
+                ..
+            }) = event
         {
-            mutated = true;
-            response.consumed = true;
+            set_value(
+                &mut ui.store,
+                "nara.hierarchy.context_x",
+                UiValue::F64(point[0].into()),
+            );
+            set_value(
+                &mut ui.store,
+                "nara.hierarchy.context_y",
+                UiValue::F64(point[1].into()),
+            );
         }
 
         if !response.consumed
@@ -50,10 +88,15 @@ impl EditorApp {
             }
         }
 
-        for published in ui.take_published_actions() {
-            let action = published.action;
-            let edit_key = ui.controls.edit_key_for_action(&action);
-            match &action {
+        let actions = ui.take_published_actions();
+        let cancelled = actions
+            .iter()
+            .any(|action| action.edit_phase() == Some(EditPhase::Cancel));
+        let mut settled = std::collections::HashSet::new();
+        for published in &actions {
+            let action = &published.action;
+            let edit_key = ui.controls.edit_key_for_action(action);
+            match action {
                 UiAction::DragDrop {
                     target, payload, ..
                 } if id == SCENE
@@ -312,30 +355,6 @@ impl EditorApp {
                                 mutated |= self.inspector_panel.toggle_bool(row_id, ws);
                             }
                         }
-                        "nara.inspector.nudge_dec" => {
-                            if let (Some(row_id), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                mutated |= self.inspector_panel.nudge_number(row_id, -1.0, ws);
-                            }
-                        }
-                        "nara.inspector.nudge_inc" => {
-                            if let (Some(row_id), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                mutated |= self.inspector_panel.nudge_number(row_id, 1.0, ws);
-                            }
-                        }
-                        "nara.inspector.cycle_option" => {
-                            if let (Some(row_id), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                mutated |= self.inspector_panel.cycle_enum(row_id, ws);
-                            }
-                        }
                         "nara.inspector.assign_asset" => {
                             if let (Some(row_id), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_str),
@@ -372,8 +391,11 @@ impl EditorApp {
                             if let (Some(comp), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_str),
                                 &mut self.workspace,
-                            ) {
-                                mutated |= self.inspector_panel.add_component(comp, ws);
+                            ) && self.inspector_panel.add_component(comp, ws)
+                            {
+                                set_str(&mut ui.store, "nara.inspector.search", "");
+                                set_bool(&mut ui.store, "nara.inspector.adding", false);
+                                mutated = true;
                             }
                         }
                         "nara.inspector.submit_field" => {
@@ -469,25 +491,89 @@ impl EditorApp {
                 UiAction::SetPath {
                     path,
                     phase: phase @ (EditPhase::Live | EditPhase::Cancel),
-                    mode: EditMode::Absolute(value),
+                    mode,
                     ..
                 } if id == INSPECTOR => {
-                    if let Some(name) = ui.store.resolve_path(*path).map(ToOwned::to_owned) {
-                        let text = if *phase == EditPhase::Cancel {
-                            None
-                        } else {
-                            value.as_str()
-                        };
-                        self.inspector_panel.edit_draft(&mut ui.store, &name, text);
-                    }
+                    let text = match (phase, mode) {
+                        (EditPhase::Cancel, _) => None,
+                        (_, EditMode::Absolute(UiValue::Str(value))) => Some(value.as_ref()),
+                        _ => continue,
+                    };
+                    mutated |= self.inspector_panel.edit_draft(&mut ui.store, *path, text);
                 }
                 UiAction::SetPath {
                     path,
                     phase: EditPhase::Commit,
                     mode,
+                    seat,
+                    tx,
                     channel: None,
                     ..
                 } => {
+                    if id == INSPECTOR
+                        && let Some((index, port)) = row_binding(&ui.store, *path)
+                        && port != "value_text"
+                    {
+                        if !settled.insert((*seat, *tx, index)) {
+                            continue;
+                        }
+                        // One scene transaction per row. Fret tracks a separate receipt
+                        // for each participating control, even when the tx is shared.
+                        let mut edits = Vec::new();
+                        let mut receipts = Vec::new();
+                        for member in &actions {
+                            if let UiAction::SetPath {
+                                path: target,
+                                mode,
+                                seat: owner,
+                                tx: group,
+                                phase: EditPhase::Commit,
+                                channel: None,
+                                ..
+                            } = &member.action
+                                && (owner, group) == (seat, tx)
+                                && let Some((row, column)) = row_binding(&ui.store, *target)
+                                && row == index
+                                && column != "value_text"
+                            {
+                                if let Some(key) = ui.controls.edit_key_for_action(&member.action) {
+                                    if receipts.iter().any(|(seen, _, _)| *seen == key) {
+                                        continue;
+                                    }
+                                    receipts.push((key, *target, edits.len()));
+                                }
+                                edits.push((column.to_owned(), mode));
+                            }
+                        }
+                        let edits: Vec<_> = edits
+                            .iter()
+                            .map(|(port, mode)| (port.as_str(), *mode))
+                            .collect();
+                        let result = match &mut self.workspace {
+                            Some(ws) => self.inspector_panel.commit_control(
+                                &mut ui.store,
+                                ws,
+                                index,
+                                &edits,
+                            ),
+                            None => ControlResult::Conflict,
+                        };
+                        for (key, target, ordinal) in receipts {
+                            let outcome = readback(&ui.store, target, &result, ordinal);
+                            ui.controls.acknowledge_write(
+                                &mut ui.tree,
+                                &mut ui.store,
+                                key,
+                                outcome,
+                            );
+                            // A failure retires the entire pending scrub group in Fret.
+                            if !matches!(result, ControlResult::Accepted { .. }) {
+                                break;
+                            }
+                        }
+                        mutated = true;
+                        continue;
+                    }
                     let value = match mode {
                         EditMode::Absolute(value) => Some(value.clone()),
                         EditMode::RelativeDelta(_) | EditMode::ScaleRatio(_) => ui
@@ -495,34 +581,45 @@ impl EditorApp {
                             .public_value(*path)
                             .and_then(|cur| mode.apply_to(cur)),
                     };
-                    if let Some(value) = value {
-                        let path_name = ui.store.resolve_path(*path).map(ToOwned::to_owned);
-                        let _ = ui.store.set(*path, value.clone());
-                        if let (Some(key), Some(revision)) = (edit_key, ui.store.revision(*path)) {
-                            ui.controls.acknowledge_write(
-                                &mut ui.tree,
-                                &mut ui.store,
-                                key,
-                                fret_base::WriteOutcome::Accepted {
-                                    canonical: value.clone(),
-                                    revision,
-                                },
-                            );
-                        }
+                    let outcome = if let Some(value) = value
+                        && (ui.store.public_value(*path) == Some(&value)
+                            || ui.store.set(*path, value.clone()))
+                        && let Some(revision) = ui.store.revision(*path)
+                    {
                         if id == INSPECTOR
-                            && let Some(name) = path_name
                             && let Some(text) = value.as_str()
                         {
                             self.inspector_panel
-                                .edit_draft(&mut ui.store, &name, Some(text));
+                                .edit_draft(&mut ui.store, *path, Some(text));
                         }
                         mutated = true;
+                        WriteOutcome::Accepted {
+                            canonical: value,
+                            revision,
+                        }
+                    } else {
+                        rejected("Could not write this value")
+                    };
+                    if let Some(key) = edit_key {
+                        ui.controls
+                            .acknowledge_write(&mut ui.tree, &mut ui.store, key, outcome);
                     }
                 }
                 _ => {}
             }
         }
 
+        if id == INSPECTOR
+            && !cancelled
+            && !response.consumed
+            && !response.suppressed
+            && !response.ime_owned
+            && matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape)
+            && self.inspector_panel.cancel_drafts(&mut ui.store, false)
+        {
+            mutated = true;
+            response.consumed = true;
+        }
         if mutated {
             self.dirty_panes = PANE_BITS_ALL;
             for pane in Self::all_siblings() {
@@ -531,4 +628,38 @@ impl EditorApp {
         }
         commands
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_readback_and_invalid_or_conflicting_receipts_are_distinct() {
+    let mut store = DataStore::new();
+    let path = store.path("value");
+    assert!(store.set(path, UiValue::F64(7.)));
+    let revision = store.revision(path).unwrap();
+    assert_eq!(
+        readback(
+            &store,
+            path,
+            &ControlResult::Accepted {
+                canonical: vec![UiValue::Null]
+            },
+            0
+        ),
+        WriteOutcome::Accepted {
+            canonical: UiValue::Null,
+            revision
+        }
+    );
+    assert_eq!(
+        readback(&store, path, &ControlResult::Rejected("Invalid".into()), 0),
+        rejected("Invalid")
+    );
+    assert_eq!(
+        readback(&store, path, &ControlResult::Conflict, 0),
+        WriteOutcome::Conflict {
+            current: UiValue::F64(7.),
+            revision
+        }
+    );
 }
