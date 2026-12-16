@@ -34,6 +34,13 @@ html, body {
   background: #1c2635;
 }
 
+#nara-progress:not([hidden]) {
+  display: block;
+  width: 100%;
+  margin-top: 0.5rem;
+  accent-color: #d8fa89;
+}
+
 #nara-status[data-state="error"] {
   color: #ffe2e2;
   border-color: #ba676a;

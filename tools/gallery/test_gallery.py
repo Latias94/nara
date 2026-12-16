@@ -313,6 +313,35 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         for path in (exporter.SHELL / "boot.js", exporter.SHELL.parent / "gallery.js"):
             subprocess.run(["node", "--check", str(path)], check=True)
 
+    @unittest.skipUnless(shutil.which("node"), "Node is unavailable")
+    def test_streaming_download_progress(self):
+        for encoding, length, metadata, expected in [
+            ("br", 400, "2097152", [50, 100]), ("gzip", 400, "2097152", [50, 100]),
+            ("br", 400, None, [None, None]), ("br", 400, "invalid", [None, None]),
+            (None, 2097152, None, [50, 100]), (None, None, None, [None, None]),
+            (None, 1572864, None, [66, None]), ("br", 400, "1572864", [66, None]),
+        ]:
+            with self.subTest(encoding=encoding, length=length, metadata=metadata):
+                args = json.dumps([encoding, length, metadata])
+                result = subprocess.run(["node", str(exporter.SHELL.parent / "progress.mjs"), args],
+                                        capture_output=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reports = json.loads(result.stdout)
+                self.assertEqual(len(reports), 2)
+                for mb, (report, percent) in enumerate(zip(reports, expected), 1):
+                    label = f"Downloading WebAssembly… {mb}.0 MB"
+                    self.assertEqual(report["loaded"], mb * 1024 * 1024)
+                    self.assertEqual(report["indeterminate"], percent is None)
+                    if percent is None:
+                        self.assertEqual(report["total"], 0)
+                        self.assertEqual(report["width"], "")
+                    else:
+                        total = int(metadata or length)
+                        self.assertEqual(report["total"], total)
+                        label += f" / {total / 1048576:.1f} MB ({percent}%)"
+                        self.assertEqual(report["width"], f"{percent}%")
+                    self.assertEqual(report["message"], label)
+
     def test_capture_commands_and_prepare_preserve_runtime_arguments(self):
         entry, = read_entries(self.manifest)
         output = self.root / "captures with spaces"
@@ -392,8 +421,15 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
                                      "--profile", "wasm-release", "--example", "fixture", "--no-default-features",
                                      "--features", "dev,required", "--message-format=json-render-diagnostics"])
             self.assertEqual(Path(bindgen[1]), artifact)
-            self.assertEqual(optimizer[:2], [str(wasm_opt), "-Os"])
+            self.assertEqual(optimizer[:5], [str(wasm_opt), "-Oz", "--strip-debug", "--strip-dwarf",
+                                             "--strip-producers"])
+            self.assertIn(f'data-wasm-bytes="{artifact.stat().st_size}"',
+                          (output / "index.html").read_text(encoding="utf-8"))
             self.assertIn('aria-label="A &lt; B &amp; C"', (output / "index.html").read_text(encoding="utf-8"))
+            with patch.dict(os.environ, {"NARA_WASM_OPT": ""}):
+                exporter.export(entry, None, self.root, output)
+                self.assertIn("--remove-name-section", run.call_args.args[0])
+                self.assertIn("--remove-producers-section", run.call_args.args[0])
             (bundle / "game_bg.wasm").write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "WebAssembly"):
                 exporter.export(entry, None, self.root, output)
@@ -496,6 +532,8 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         self.capture_set()
         entries = read_entries(self.manifest)
         bundle, pack = self.web_export()
+        for suffix in ("br", "gz"):
+            (bundle / f"game_bg.wasm.{suffix}").write_bytes(b"compressed")
         first, second = self.root / "site", self.root / "another-site"
         build(entries, first, self.captures, bundle.parent, require_web_demos=True)
         build(entries, second, self.captures, bundle.parent, require_web_demos=True)
@@ -519,6 +557,10 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         entry, = data["examples"]
         self.assertTrue(entry["web_export"])
         self.assertEqual(entry["web_demo"], "demos/fixture/index.html")
+        self.assertEqual(entry["wasmBytes"], (bundle / "game_bg.wasm").stat().st_size)
+        for suffix in ("br", "gz"):
+            self.assertTrue((bundle / f"game_bg.wasm.{suffix}").is_file())
+            self.assertFalse((first / "demos/fixture" / f"game_bg.wasm.{suffix}").exists())
         self.assertEqual(len(entry["images"]), 2)
         self.assertTrue(entry["images"][0]["primary"])
         self.assertEqual((first / "demos/fixture" / pack).read_bytes(), b"fixture")

@@ -40,20 +40,27 @@ def _collect(entry: Entry, output: Path, captures: Path, web_demos: Path) -> dic
         shutil.copyfile(source, target)
         images.append({"url": url, "caption": _caption(entry, name), "primary": name == entry.primary_capture})
     demo = None
+    wasm_bytes = None
     source = web_demos / entry.slug if web_demos else None
     if entry.web_export and source and (source.exists() or source.is_symlink()):
         try:
             validate_web_bundle(source, kind=entry.export_kind)
         except (OSError, ValueError) as error:
             raise ValueError(f"{entry.slug}: incomplete Web export: {error}") from error
-        shutil.copytree(source, output / "demos" / entry.slug)
+        wasm_bytes = (source / "game_bg.wasm").stat().st_size
+        # Pages negotiates compression on the original URL. Keep cook's sidecars
+        # in the project export, outside the published site.
+        def skip_sidecars(directory, _names):
+            return {"game_bg.wasm.br", "game_bg.wasm.gz"} if Path(directory) == source else set()
+
+        shutil.copytree(source, output / "demos" / entry.slug, ignore=skip_sidecars)
         demo = f"demos/{entry.slug}/index.html"
     return {
         "slug": entry.slug, "title": entry.title, "category": entry.category,
         "description": entry.description, "features": entry.features,
         "command": "\n".join(filter(None, [entry.prepare, entry.run])),
         "images": images, "capture_size": entry.capture_size,
-        "web_export": entry.web_export, "web_demo": demo,
+        "web_export": entry.web_export, "web_demo": demo, "wasmBytes": wasm_bytes,
         "controls": entry.controls, "source": entry.source,
         "web_kind": entry.export_kind, "web_group": entry.web_group,
     }

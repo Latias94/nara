@@ -76,33 +76,42 @@ function response(bytes, { status = 200, range = null, reads = [], name, type, c
   return { ok: status === 200, status, headers: { get: () => range }, body };
 }
 
-async function harness({ fatal = false, mode = "plain", defaultReader, failSecond = false, missingStart = false, pso } = {}) {
+async function harness({ fatal = false, mode = "plain", defaultReader, failSecond = false, missingStart = false,
+                         pso, wasmResponse, wasmBytes } = {}) {
   const calls = [];
   const gets = [];
   const reads = [];
   const cancels = [];
   const signals = [];
   const received = [];
+  const progress = [];
   const status = { dataset: {}, hidden: true, setAttribute() {} };
+  const download = { removeAttribute(name) { delete this[name]; } };
   const saveStatus = { hidden: true, textContent: "" };
   let bootRef;
   let requestProduct;
   const context = {
-    AbortController, Error, URL,
+    AbortController, Error, URL, Headers, Response, ReadableStream,
     document: {
+      documentElement: { dataset: { wasmBytes } },
       baseURI: "https://example.test/relay/",
-      getElementById: (id) => id === "nara-status" ? status : saveStatus,
+      getElementById: (id) => id === "nara-progress" ? download : id === "nara-save-status" ? saveStatus : status,
       querySelector(key) {
         return { content: key.includes("asset-manifest") ? "./assets.manifest" : "./hook.js" };
       },
     },
-    window: { addEventListener() {} },
+    window: {
+      addEventListener() {}, location: { origin: "https://example.test" },
+      parent: { postMessage(data) {
+        if (data.phase === "download" && data.loaded) progress.push({ ...data, bar: { ...download } });
+      } },
+    },
     navigator: { gpu: {} },
     async fetch(input, options) {
       const url = String(input);
       gets.push([url, options?.headers?.Range ?? null]);
       if (url === "./assets.manifest") return response(manifest, { type: "byob" });
-      if (url === "./game_bg.wasm") return { ok: true };
+      if (url === "./game_bg.wasm") return wasmResponse ?? { ok: true };
       if (url === "https://example.test/relay/pso_manifest.npso") {
         return response(pso ?? new Uint8Array(), { status: pso ? 200 : 404, type: "byob" });
       }
@@ -139,7 +148,13 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
       assert.equal(specifier, "./game.js");
       calls.push("import game");
       const game = {
-        async default() {
+        async default({ module_or_path: wasm }) {
+          if (wasmResponse) {
+            assert.equal(wasm.headers.get("content-type"), "application/wasm");
+            assert.equal(wasm.headers.get("content-encoding"), null);
+            assert.equal(wasm.headers.get("content-length"), null);
+            assert.equal((await wasm.arrayBuffer()).byteLength, 2 * 1024 * 1024);
+          }
           assert.equal(context.__nara_boot.plugins.ready, true);
           calls.push("init game");
           if (fatal) context.__nara_on_error(new Error("fatal startup"));
@@ -181,9 +196,42 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
     },
   };
   await runInNewContext(`(async () => { ${source}\n})()`, context);
-  return { calls, gets, reads, cancels, signals, received, status, saveStatus, requestProduct,
+  return { calls, gets, reads, cancels, signals, received, status, saveStatus, requestProduct, progress,
     boot: context.__nara_boot, bootRef, setSaveStatus: context.__nara_on_save_status,
     showError: context.__nara_on_error };
+}
+
+for (const [encoding, length, wasmBytes, total] of [
+  ["br", 512, "2097152", 2097152], ["gzip", 512, undefined, 0],
+  ["br", 512, undefined, 0], ["br", 512, "invalid", 0],
+  [null, 2097152, undefined, 2097152], [null, 0, undefined, 0],
+  [null, 1500000, undefined, 0], ["gzip", 512, "1500000", 0],
+]) {
+  test(`Wasm progress with encoding=${encoding} length=${length} metadata=${wasmBytes}`, async () => {
+    const headers = new Headers();
+    if (encoding) headers.set("Content-Encoding", encoding);
+    if (length) headers.set("Content-Length", String(length));
+    const wasmResponse = new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024 * 1024));
+        controller.enqueue(new Uint8Array(1024 * 1024));
+        controller.close();
+      },
+    }), { headers });
+    const { progress, status } = await harness({ wasmResponse, wasmBytes });
+    assert.equal(status.dataset.state, undefined, status.textContent);
+    assert.equal(progress.at(-1).total, total);
+    assert.equal(progress.at(-1).bar.hidden, false);
+    if (total) {
+      assert.equal(progress[0].bar.max, total);
+      assert.equal(progress[0].bar.value, total / 2);
+      assert.equal(progress[0].message, "Downloading WebAssembly… 1.0 MB / 2.0 MB (50%)");
+      assert.equal(progress.at(-1).message, "Downloading WebAssembly… 2.0 MB / 2.0 MB (100%)");
+    } else {
+      assert.equal(progress.at(-1).bar.value, undefined);
+      assert.match(progress.at(-1).message, /^Downloading WebAssembly… [12][.]0 MB$/);
+    }
+  });
 }
 
 test("storage notices can clear after recovery and never cover a fatal error", async () => {

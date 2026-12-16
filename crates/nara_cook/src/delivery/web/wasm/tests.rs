@@ -9,7 +9,18 @@ use crate::{
 const WASM: &[u8] = b"\0asm\x01\0\0\0";
 
 #[test]
-fn cargo_config_override_controls_wasm_opt_arguments() {
+fn page_reports_decoded_wasm_bytes_without_rewriting_the_title() {
+    let root = tempfile::tempdir().unwrap();
+    let page = root.path().join("index.html");
+    fs::write(&page, super::super::game_page("{wasm_bytes}", None)).unwrap();
+    record_wasm_size(root.path(), 12345).unwrap();
+    let html = fs::read_to_string(page).unwrap();
+    assert!(html.contains(r#"data-wasm-bytes="12345""#));
+    assert!(html.contains("<title>{wasm_bytes}</title>"));
+}
+
+#[test]
+fn cargo_profile_override_and_web_optimizer_arguments() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().canonicalize().unwrap();
     fs::create_dir(project.join(".cargo")).unwrap();
@@ -41,6 +52,7 @@ fn cargo_config_override_controls_wasm_opt_arguments() {
     )
     .unwrap_or_else(|error| panic!("{error}: {output:?}"));
 
+    assert_eq!(artifact.opt_level.as_deref(), Some("z"));
     let wasm = root.path().join(GAME_WASM);
     let source = root.path().join("mock.rs");
     let mock = root
@@ -54,13 +66,14 @@ use std::{env, fs, path::Path};
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    assert_eq!(args.len(), 10);
+    assert_eq!(args.len(), 13);
     assert_eq!(Path::new(&args[0]), Path::new(&env::current_dir().unwrap()).join("game_bg.wasm"));
     assert_eq!(args[1], "-o");
     assert_ne!(args[0], args[2]);
     assert_eq!(Path::new(&args[2]).file_name().unwrap(), "game_bg.wasm");
     assert_eq!(args[3..], [
-        "-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int",
+        "-Oz", "--strip-debug", "--strip-dwarf", "--strip-producers",
+        "--enable-bulk-memory", "--enable-nontrapping-float-to-int",
         "--enable-sign-ext", "--enable-mutable-globals", "--enable-reference-types",
         "--enable-multivalue",
     ]);
@@ -86,16 +99,9 @@ fn main() {
     let resolved = find_optimizer(Some(mock.into_os_string()))
         .unwrap()
         .unwrap();
-    optimize(
-        root.path(),
-        &wasm,
-        &resolved,
-        artifact.opt_level.as_deref(),
-        &mut || false,
-        &mut |event| {
-            output.push(event);
-        },
-    )
+    optimize(root.path(), &wasm, &resolved, &mut || false, &mut |event| {
+        output.push(event);
+    })
     .unwrap_or_else(|error| panic!("{error}: {output:?}"));
     assert_eq!(fs::read(&wasm).unwrap(), [WASM, &[0, 1, 0]].concat());
 }

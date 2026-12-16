@@ -148,9 +148,10 @@ function updateProgress(data) {
   $("#status").textContent = data.phase === "download" ? "Downloading…" :
     data.phase === "compile" ? "Compiling…" : "Compiling shaders…";
   if (loadingBar) {
-    if (data.phase === "download" && data.total > 0 && data.loaded <= data.total) {
+    if (data.phase === "download" && Number.isSafeInteger(data.total) && data.total > 0 &&
+        Number.isSafeInteger(data.loaded) && data.loaded >= 0 && data.loaded <= data.total) {
       loadingBar.classList.remove("indeterminate");
-      loadingBar.style.width = Math.min(100, Math.round((data.loaded / data.total) * 100)) + "%";
+      loadingBar.style.width = Math.floor((data.loaded / data.total) * 100) + "%";
     } else {
       loadingBar.classList.add("indeterminate");
       loadingBar.style.width = "";
@@ -195,10 +196,7 @@ function mount() {
   player.allow = "fullscreen; gamepad";
   player.loading = "eager";
   player.src = demo;
-  // Project shells already have their own loading and error overlays.
-  if (active.dataset.kind === "project") {
-    player.addEventListener("load", () => { if (player === frame) reveal(); }, { once: true });
-  }
+  // Both loaders report readiness after the first frame. iframe load can precede the download.
   frame = player;
   viewport.append(player);
   armTimeout(player, 45000,

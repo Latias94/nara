@@ -1,4 +1,6 @@
 const status = document.getElementById("nara-status");
+const statusText = document.getElementById("nara-status-text");
+const download = document.getElementById("nara-progress");
 const saveStatus = document.getElementById("nara-save-status");
 let startupFailed = false;
 
@@ -11,7 +13,14 @@ function notifyParent(state, message, extra = {}) {
 
 function setLoadingStatus(phase, text, loaded = 0, total = 0) {
   if (startupFailed || status.dataset.state === "error") return;
-  status.textContent = text;
+  statusText.textContent = text;
+  download.hidden = phase !== "download";
+  if (total > 0) {
+    download.max = total;
+    download.value = loaded;
+  } else {
+    download.removeAttribute("value");
+  }
   notifyParent("progress", text, { phase, loaded, total });
 }
 
@@ -22,8 +31,9 @@ globalThis.__nara_on_error = (error) => {
   status.setAttribute("role", "alert");
   status.hidden = false;
   if (saveStatus) saveStatus.hidden = true;
-  status.textContent = error instanceof Error ? error.message : String(error);
-  notifyParent("error", status.textContent);
+  download.hidden = true;
+  statusText.textContent = error instanceof Error ? error.message : String(error);
+  notifyParent("error", statusText.textContent);
 };
 globalThis.__nara_on_ready = () => {
   if (status.dataset.state !== "error") {
@@ -49,12 +59,17 @@ function trackWasmProgress(response) {
       !response?.body || typeof response.body.getReader !== "function") {
     return response;
   }
-  const encoded = Boolean(response.headers?.get?.("content-encoding"));
-  const rawLength = Number(response.headers?.get?.("content-length") || 0);
-  const total = !encoded && Number.isFinite(rawLength) && rawLength > 0 ? rawLength : 0;
+  // Fetch decodes the stream, but Content-Length counts bytes on the wire.
+  const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
+  const length = Number(response.headers.get("content-length"));
+  const wasmBytes = Number(document.documentElement?.dataset.wasmBytes);
+  let total = Number.isSafeInteger(wasmBytes) && wasmBytes > 0 ? wasmBytes : 0;
+  if ((!encoding || encoding === "identity") && Number.isSafeInteger(length) && length > 0) {
+    total = length;
+  }
   const reader = response.body.getReader();
   let loaded = 0;
-  let lastReport = 0;
+  let lastReport = -Infinity;
   const fmtMb = (b) => (b / (1024 * 1024)).toFixed(1) + " MB";
   const stream = new ReadableStream({
     async pull(controller) {
@@ -65,12 +80,14 @@ function trackWasmProgress(response) {
         return;
       }
       loaded += value.byteLength;
+      const overrun = total > 0 && loaded > total;
+      if (overrun) total = 0;
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-      if (now - lastReport >= 60 || (total > 0 && loaded >= total)) {
+      if (overrun || now - lastReport >= 60 || loaded === total) {
         lastReport = now;
         const label = total > 0
-          ? `Downloading game… ${fmtMb(loaded)} / ${fmtMb(total)} (${Math.min(100, Math.round((loaded / total) * 100))}%)`
-          : `Downloading game… ${fmtMb(loaded)}`;
+          ? `Downloading WebAssembly… ${fmtMb(loaded)} / ${fmtMb(total)} (${Math.floor((loaded / total) * 100)}%)`
+          : `Downloading WebAssembly… ${fmtMb(loaded)}`;
         setLoadingStatus("download", label, loaded, total);
       }
       controller.enqueue(value);
@@ -267,6 +284,7 @@ try {
   }
   const bootModule = document.querySelector('meta[name="nara-boot-module"]')?.content;
   const manifestUrl = document.querySelector('meta[name="nara-asset-manifest"]')?.content ?? "./assets.manifest";
+  setLoadingStatus("download", "Downloading WebAssembly…");
   const [gameModule, bootstrap, wasm] = await Promise.all([
     bootModule ? undefined : import("./game.js"),
     readManifest(manifestUrl).then((manifest) => ({

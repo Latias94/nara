@@ -2,6 +2,7 @@
 """Build and publish validated Nara projects and standalone Cargo examples by slug."""
 
 import argparse
+import gzip
 from html import escape
 import json
 import os
@@ -20,15 +21,20 @@ from tools.webgpu_e2e.qualify import CARGO, REPO, generate_project
 
 
 SHELL = Path(__file__).with_name("example_web")
+WASM_OPT_FLAGS = REPO / "crates/nara_cook/src/delivery/web/wasm-opt.txt"
 TARGET = "wasm32-unknown-unknown"
 
 
 def _export_project(cli: Path, project: Path, output: Path) -> None:
     lockfile = project / "Cargo.lock"
     pinned = lockfile.read_bytes()
+    # The fixture and both reference games are independent Cargo workspaces.
+    env = os.environ.copy()
+    env.setdefault("CARGO_PROFILE_WASM_RELEASE_OPT_LEVEL", "z")
+    env.setdefault("CARGO_PROFILE_WASM_RELEASE_STRIP", "debuginfo")
     try:
         subprocess.run([str(cli), "export", str(project), "--target", "web", "--out", str(output),
-                        "--trusted"], cwd=REPO, check=True)
+                        "--trusted"], cwd=REPO, env=env, check=True)
     finally:
         if not lockfile.is_file() or lockfile.read_bytes() != pinned:
             raise ValueError(f"Web export changed {lockfile}")
@@ -79,21 +85,36 @@ def _build_example_wasm(entry: Entry) -> Path:
 
 
 def _export_example(entry: Entry, output: Path) -> None:
+    optimizer = _resolve_wasm_opt()
     artifact = _build_example_wasm(entry)
     output.mkdir()
+    strip = [] if optimizer else ["--remove-name-section", "--remove-producers-section"]
     subprocess.run(["wasm-bindgen", str(artifact), "--target", "web", "--no-typescript",
-                    "--out-dir", str(output), "--out-name", "game"], cwd=REPO, check=True)
-    optimizer = _resolve_wasm_opt()
+                    *strip, "--out-dir", str(output), "--out-name", "game"], cwd=REPO, check=True)
+    wasm = output / "game_bg.wasm"
     if optimizer:
-        wasm = str(output / "game_bg.wasm")
-        # Match the Rust Wasm features accepted by nara_cook's Web optimizer.
-        subprocess.run([optimizer, "-Os", "--enable-bulk-memory", "--enable-nontrapping-float-to-int",
-                        "--enable-sign-ext", "--enable-mutable-globals", "--enable-reference-types",
-                        "--enable-multivalue", wasm, "-o", wasm], cwd=REPO, check=True)
+        flags = WASM_OPT_FLAGS.read_text(encoding="utf-8").split()
+        subprocess.run([optimizer, *flags, str(wasm), "-o", str(wasm)], cwd=REPO, check=True)
     html = (SHELL / "index.html").read_text(encoding="utf-8")
+    html = html.replace("{wasm_bytes}", str(wasm.stat().st_size))
     (output / "index.html").write_text(html.replace("{game_title}", escape(entry.title)), encoding="utf-8")
     for name in ("style.css", "boot.js"):
         shutil.copyfile(SHELL / name, output / name)
+
+
+def _report_size(slug: str, bundle: Path) -> None:
+    wasm = bundle / "game_bg.wasm"
+    br = bundle / "game_bg.wasm.br"
+    gz = bundle / "game_bg.wasm.gz"
+    sizes = [f"{wasm.stat().st_size} raw"]
+    if br.is_file():
+        sizes.append(f"{br.stat().st_size} Brotli")
+    if gz.is_file():
+        sizes.append(f"{gz.stat().st_size} gzip")
+    else:
+        # Estimate transfer size without adding sidecars or a Python Brotli dependency.
+        sizes.append(f"{len(gzip.compress(wasm.read_bytes(), compresslevel=6))} gzip-6 estimate")
+    print(f"{slug} Wasm bytes: {', '.join(sizes)}", flush=True)
 
 
 def export(entry: Entry, cli: Path, scratch: Path, output: Path) -> None:
@@ -115,6 +136,7 @@ def export(entry: Entry, cli: Path, scratch: Path, output: Path) -> None:
         else:
             _export_project(cli, project_directory(entry, REPO), staging)
         validate_web_bundle(staging, kind=entry.export_kind)
+        _report_size(entry.slug, staging)
         # Keep the backup outside the temporary directory even if rollback itself fails.
         previous = output.parent / f"{Path(directory).name}.previous"
         if previous.exists() or previous.is_symlink():
