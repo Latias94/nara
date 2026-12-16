@@ -5,6 +5,7 @@ use std::{
 };
 
 const HISTORY_LEN: usize = 32;
+const MAX_STORED_SPANS: usize = 64;
 
 #[derive(Clone, Debug)]
 struct Edit {
@@ -14,12 +15,18 @@ struct Edit {
 
 /// Each snapshot shares its lineage until the next edit. Only IDs are retained so
 /// history never keeps a renderer lease or an old instance allocation alive.
+/// At most 32 × 64 ranges are retained (32 KiB of range data on 64-bit targets).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DirtyRevisionHistory(Arc<VecDeque<Edit>>);
 
 impl DirtyRevisionHistory {
-    pub(crate) fn record(&mut self, previous: u64, spans: Vec<Range<usize>>) {
+    pub(crate) fn record(&mut self, previous: u64, mut spans: Vec<Range<usize>>) {
         debug_assert!(!spans.is_empty());
+        // Collapse only the retained copy, after applying the exact write set.
+        if spans.len() > MAX_STORED_SPANS {
+            spans[0].end = spans.last().unwrap().end;
+            spans.truncate(1);
+        }
         let edits = Arc::make_mut(&mut self.0);
         if edits.len() == HISTORY_LEN {
             edits.pop_front();
@@ -141,9 +148,47 @@ pub(crate) fn plan_edits<T: PartialEq, E: Copy>(
     Ok(spans)
 }
 
-pub(crate) fn apply_edits<T: Copy>(records: &mut Arc<[T]>, edits: &[(usize, &[T])]) {
+/// Replay in input order, skipping slots whose final value compares equal. Copying
+/// those slots could change signed-zero bits without a corresponding GPU upload.
+pub(crate) fn apply_edits<T: Copy>(
+    records: &mut Arc<[T]>,
+    edits: &[(usize, &[T])],
+    spans: &[Range<usize>],
+) {
     let records = Arc::make_mut(records);
     for &(first, values) in edits {
-        records[first..first + values.len()].copy_from_slice(values);
+        let end = first + values.len();
+        let start = spans.partition_point(|span| span.end <= first);
+        for span in &spans[start..] {
+            if span.start >= end {
+                break;
+            }
+            let lo = first.max(span.start);
+            let hi = end.min(span.end);
+            records[lo..hi].copy_from_slice(&values[lo - first..hi - first]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_caps_fragmented_records_without_expanding_to_the_whole_buffer() {
+        let mut history = DirtyRevisionHistory::default();
+        let checkerboard = |n| (0..n).map(|i| 2 * i + 1..2 * i + 2).collect::<Vec<_>>();
+        history.record(1, checkerboard(64));
+        assert_eq!(history.spans(1, 2, 50_002), checkerboard(64));
+        for (prior, count) in [(2, 65), (3, 25_000)] {
+            history.record(prior, checkerboard(count));
+            let expected = 1..2 * count;
+            assert_eq!(history.0.back().unwrap().spans.len(), 1);
+            assert_eq!(
+                history.spans(prior, prior + 1, 50_002),
+                std::slice::from_ref(&expected)
+            );
+            assert_eq!(history.range(prior, prior + 1, 50_002), expected);
+        }
     }
 }

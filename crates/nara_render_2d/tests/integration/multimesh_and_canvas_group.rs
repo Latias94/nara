@@ -449,6 +449,66 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
 
 #[test]
 #[ignore = "requires a native Vulkan GPU"]
+fn multimesh_disjoint_color_writes_update_both_quads_and_preserve_the_middle() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK));
+    let mut instances: Vec<_> = (0..33)
+        .map(|index| MultiMesh2dInstance {
+            translation: Vec2::new((index as f32 - 16.0) * 0.45, 0.0),
+            color: if index == 16 { GREEN } else { Color::WHITE },
+            ..Default::default()
+        })
+        .collect();
+    let entity = world
+        .spawn(MultiMesh2d {
+            instances: MultiMesh2dInstances::new(instances.clone()).unwrap(),
+            size: Vec2::new(0.375, 2.0),
+            alpha_mode: AlphaMode::Opaque,
+            lit: false,
+            ..Default::default()
+        })
+        .id();
+    let centers = [4, 16, 28].map(|i| instances[i].translation.x);
+    let sample = |pixels: &[u8]| centers.map(|x| at(pixels, x, 0.0));
+    let mut runner = start(app, packet);
+    let steady = runner.step_frames(8, STEP).unwrap();
+    assert_eq!(steady.report.work.dirty_draw_slots, 0);
+    let steady_writes = steady.report.work.issued_buffer_write_calls;
+    let green = [0, 255, 0, 255];
+    assert_eq!(
+        sample(&runner.readback_primary(&steady).unwrap()),
+        [[255; 4], green, [255; 4]]
+    );
+    drop(steady);
+
+    instances[4].color = RED;
+    instances[28].color = BLUE;
+    edit(&mut runner, |world| {
+        world
+            .get_mut::<MultiMesh2d>(entity)
+            .unwrap()
+            .instances
+            .set_ranges(&[(28, &instances[28..29]), (4, &instances[4..5])])
+            .unwrap();
+    });
+    let frame = runner.step(STEP).unwrap();
+    let work = &frame.report.work;
+    assert_eq!(work.dirty_draw_slots, 2);
+    assert_eq!(work.draw_data_uploaded_bytes, 144);
+    assert_eq!(work.issued_buffer_write_calls, steady_writes + 2);
+    assert_eq!(
+        sample(&runner.readback_primary(&frame).unwrap()),
+        [[255, 0, 0, 255], green, [0, 0, 255, 255]]
+    );
+    capture(&runner, &frame, "disjoint-colors.png");
+    drop(frame);
+    runner.renderer_mut().check_errors().unwrap();
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
 fn multimesh_grid_preserves_per_instance_transform_color_and_uv() {
     let (mut app, packet) = fixture();
     let world = app.world_mut().unwrap();

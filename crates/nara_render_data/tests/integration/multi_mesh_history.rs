@@ -35,6 +35,19 @@ macro_rules! history_contract {
             );
             assert_eq!(original.as_slice()[200..216], [base; 16]);
 
+            let (mut left, mut right) = (data.clone(), data.clone());
+            left.set_range(20_000, &[changed]).unwrap();
+            right.set_range(30_000, &[changed]).unwrap();
+            assert_eq!(left.dirty_range_since(data.revision()), 20_000..20_001);
+            assert_eq!(right.dirty_range_since(data.revision()), 30_000..30_001);
+            for (reader, sibling) in [(&left, &right), (&right, &left)] {
+                assert_eq!(
+                    reader.dirty_spans_since(sibling.revision()),
+                    std::slice::from_ref(&(0..50_000))
+                );
+                assert_eq!(reader.dirty_range_since(sibling.revision()), 0..50_000);
+            }
+
             let mut fork = data.clone();
             let before_batch = fork.revision();
             fork.set_ranges(&[(49_999, &[changed]), (0, &[changed])])
@@ -126,3 +139,66 @@ history_contract!(
     MultiMesh3dInstancesError,
     custom
 );
+
+#[test]
+fn multimesh_2d_mixed_signed_zero_batch_only_changes_uploaded_slots() {
+    let base = MultiMesh2dInstance::default();
+    let negative = MultiMesh2dInstance {
+        rotation: -0.0,
+        ..base
+    };
+    let custom = MultiMesh2dInstance {
+        custom_data: Vec4::new(-0.0, 0.0, -0.0, 0.0),
+        ..base
+    };
+    let moved = MultiMesh2dInstance {
+        rotation: 1.0,
+        ..base
+    };
+    let mut data = MultiMesh2dInstances::new(vec![base; 6]).unwrap();
+    let before = data.clone();
+    data.set_ranges(&[
+        (0, &[negative, moved, moved, moved, negative]),
+        (1, &[custom, negative]),
+    ])
+    .unwrap();
+    assert_eq!(data.dirty_spans_since(before.revision()), [1..2, 3..4]);
+    for index in [0, 2, 4] {
+        assert_eq!(data.as_slice()[index].rotation.to_bits(), 0.0_f32.to_bits());
+    }
+    assert_eq!(
+        data.as_slice()[1].custom_data.to_array().map(f32::to_bits),
+        [0x8000_0000, 0, 0x8000_0000, 0]
+    );
+    assert_eq!(data.as_slice()[3], moved);
+    assert_eq!(before.as_slice(), &[base; 6]);
+    let revision = data.revision();
+    data.set_range(1, &[custom]).unwrap();
+    assert_eq!(data.revision(), revision);
+    data.set_range(1, &[base]).unwrap();
+    assert_eq!(data.dirty_range_since(revision), 1..2);
+    assert_eq!(data.as_slice()[1].custom_data.x.to_bits(), 0);
+}
+
+#[test]
+fn multimesh_3d_checkerboard_collapse_preserves_clean_signed_zero_bits() {
+    let base = MultiMesh3dInstance::default();
+    let mut negative = base;
+    negative.transform.translation.x = -0.0;
+    let changed = MultiMesh3dInstance {
+        color: Vec4::X,
+        ..base
+    };
+    let mut data = MultiMesh3dInstances::new(vec![base; 50_000]).unwrap();
+    let revision = data.revision();
+    data.set_range(0, &[changed, negative].repeat(25_000))
+        .unwrap();
+    assert_eq!(
+        data.dirty_spans_since(revision),
+        std::slice::from_ref(&(0..49_999))
+    );
+    for [dirty, clean] in data.as_slice().as_chunks::<2>().0 {
+        assert_eq!(*dirty, changed);
+        assert_eq!(clean.transform.translation.x.to_bits(), 0);
+    }
+}

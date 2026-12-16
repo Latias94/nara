@@ -101,6 +101,102 @@ fn explicit_snapshot_and_same_key_queue_preserve_30k_sprite_order() {
     }
 }
 
+#[cfg(feature = "wgpu")]
+#[test]
+fn equal_length_pickable_toggle_preserves_retained_hits_and_order() {
+    use crate::Pickable2d;
+    use crate::sprite_render::presentation::{PresentedPick2d, PresentedTarget2d};
+    use nara_render_core::{
+        Extent2d, PresentedSpriteGeometry2d, RenderFrameBuilder, RenderFrameSourceGeneration,
+        RenderImagePacket, RenderImageTargets, SpritePickPosition2d,
+    };
+
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(offscreen_camera());
+    let [a, b] = [0, 1].map(|sort_key| {
+        let mut sprite = Sprite::from_color(Vec2::ONE, Color::WHITE);
+        sprite.sort_key = sort_key;
+        world
+            .spawn((sprite, Transform2d::default(), Pickable2d))
+            .id()
+    });
+    let mut runtime = start_runtime(app);
+    runtime.drive(Duration::ZERO).unwrap();
+    let views = runtime.world().resource::<ExtractedViews>();
+    let view = views.as_slice()[0];
+    let RenderTarget::Image(image) = view.target else {
+        panic!("offscreen camera")
+    };
+    let mut targets = RenderImageTargets::default();
+    targets.insert(RenderImagePacket::new(image, Extent2d::new(140, 120).unwrap()).unwrap());
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        views,
+    );
+    builder.add_image_targets(&targets);
+    let frame = builder.build().unwrap();
+    let hit = |world: &World, batches: &SpriteBatches| {
+        let mut presented = PresentedTarget2d::capture(&frame.packets()[0]);
+        presented
+            .pick_list(view.id, RenderLayers::default())
+            .unwrap()
+            .geometry
+            .extend(batches.picks.iter().cloned().map(PresentedPick2d::Quad));
+        presented
+            .pick(
+                view.id,
+                SpritePickPosition2d::Raster(Vec2::new(70.0, 60.0)),
+                world.entities(),
+            )
+            .map(|hit| hit.entity)
+    };
+    let retained = runtime.world().resource::<SpriteBatches>().clone();
+    assert_eq!(hit(runtime.world(), &retained), Some(b));
+
+    // Detach the live owner stream from the snapshot, then reuse it on both toggles.
+    runtime.drive(Duration::ZERO).unwrap();
+    let owners = runtime
+        .world()
+        .resource::<SpriteBatches>()
+        .owners
+        .as_ref()
+        .unwrap()
+        .as_ptr();
+    for enabled in [false, true] {
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    for entity in [a, b] {
+                        if enabled {
+                            world.entity_mut(entity).insert(Pickable2d);
+                        } else {
+                            world.entity_mut(entity).remove::<Pickable2d>();
+                        }
+                    }
+                    if enabled {
+                        world.get_mut::<Sprite>(a).unwrap().sort_key = 2;
+                    }
+                })
+            })
+            .unwrap();
+        runtime.drive(Duration::ZERO).unwrap();
+        let world = runtime.world();
+        let current = world.resource::<SpriteBatches>();
+        assert_eq!(world.resource::<QueuedSpriteItems>().len(), 2);
+        let live = current.owners.as_deref().unwrap();
+        assert_eq!(live.as_ptr(), owners);
+        assert_eq!(live, if enabled { [b, a] } else { [a, b] });
+        assert_eq!(current.picks.len(), if enabled { 2 } else { 0 });
+        assert_eq!(hit(world, current), enabled.then_some(a));
+        assert_eq!(retained.owners.as_deref().unwrap(), [a, b]);
+        assert_eq!(retained.picks.len(), 2);
+        assert_eq!(hit(world, &retained), Some(b));
+    }
+    runtime.finish().unwrap();
+}
+
 #[test]
 fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
     let mut app = sprite_app();

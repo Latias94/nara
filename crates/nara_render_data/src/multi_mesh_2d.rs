@@ -19,7 +19,7 @@ use crate::dirty_revision::{DirtyRevisionHistory, apply_edits, plan_edits};
 use crate::{AlphaMode, TextureRef, TextureRegion};
 
 /// One quad in a [`MultiMesh2d`], in the owning entity's local space.
-#[derive(Debug, Clone, Copy, PartialEq, SchemaValue)]
+#[derive(Debug, Clone, Copy, SchemaValue)]
 pub struct MultiMesh2dInstance {
     #[schema(default)]
     pub translation: Vec2,
@@ -32,8 +32,19 @@ pub struct MultiMesh2dInstance {
     pub color: Color,
     #[schema(default = TextureRegion::FULL)]
     pub uv_rect: TextureRegion,
+    /// Four finite floats compared by their bit patterns, including signed zero.
     #[schema(default)]
     pub custom_data: Vec4,
+}
+
+impl PartialEq for MultiMesh2dInstance {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_geometry(other)
+            && self.color == other.color
+            && self.uv_rect == other.uv_rect
+            && self.custom_data.to_array().map(f32::to_bits)
+                == other.custom_data.to_array().map(f32::to_bits)
+    }
 }
 
 impl Default for MultiMesh2dInstance {
@@ -161,7 +172,7 @@ impl MultiMesh2dInstances {
             return Ok(());
         }
         let revision = next_revision()?;
-        apply_edits(&mut self.instances, edits);
+        apply_edits(&mut self.instances, edits, &spans);
         if !dirty_chunks.is_empty() {
             let chunks = Arc::make_mut(&mut self.chunks);
             for chunk in dirty_chunks {
@@ -188,6 +199,7 @@ impl MultiMesh2dInstances {
     }
 
     /// Sorted disjoint changes across the last 32 edits, including hidden instances.
+    /// An edit with more than 64 disjoint spans is retained as one enclosing range.
     /// Unknown or expired revisions require the entire current slice.
     #[must_use]
     pub fn dirty_spans_since(&self, revision: u64) -> Vec<Range<usize>> {
