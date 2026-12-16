@@ -90,10 +90,11 @@ def _validate_asset_manifest(root: Path) -> None:
         raise ValueError("invalid assets.manifest descriptor or index length")
 
 
-def _validate_json_manifest(root: Path) -> None:
+def _validate_json_manifest(root: Path) -> set[Path]:
+    referenced = set()
     metadata = root / "manifest.json"
     if not metadata.exists():
-        return
+        return referenced
     document = json.loads(metadata.read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise ValueError("expected an object in Web export manifest.json")
@@ -105,7 +106,8 @@ def _validate_json_manifest(root: Path) -> None:
             url = entry.get("path") if isinstance(entry, dict) else entry
             if not isinstance(url, str):
                 raise ValueError(f"expected an asset path in manifest.json {field}")
-            _reference(root, root, url)
+            referenced.add(_reference(root, root, url))
+    return referenced
 
 
 def _read_u32_leb128(data: bytes, offset: int) -> tuple[int, int]:
@@ -156,7 +158,8 @@ def _validate_game_exports(game_js: Path, kind: str) -> None:
         raise ValueError(f"{game_js.name} must export {entrypoint} for {kind} Web delivery")
 
 
-def validate_web_bundle(root: Path, *, kind: str = "project") -> None:
+def validate_web_bundle(root: Path, *, kind: str = "project") -> set[Path]:
+    """Validate all local references and return resolved manifest.json asset paths."""
     if kind not in ("project", "example"):
         raise ValueError(f"unknown Web export kind: {kind!r}")
     if root.is_symlink() or root.resolve() != root.parent.resolve() / root.name:
@@ -177,7 +180,7 @@ def validate_web_bundle(root: Path, *, kind: str = "project") -> None:
     if kind == "project":
         _nonempty_file(root / "assets.manifest")
         _validate_asset_manifest(root)
-    _validate_json_manifest(root)
+    referenced = _validate_json_manifest(root)
     modules = page.modules | {root / "game.js"}
     visited = set()
     while modules:
@@ -189,3 +192,4 @@ def validate_web_bundle(root: Path, *, kind: str = "project") -> None:
             if not url.startswith(("./", "../")):
                 raise ValueError(f"expected a relative module import, got {url!r}")
             modules.add(_reference(root, module.parent, url))
+    return referenced

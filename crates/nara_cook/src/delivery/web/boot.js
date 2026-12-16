@@ -1,5 +1,5 @@
 const status = document.getElementById("nara-status");
-const statusText = document.getElementById("nara-status-text");
+const statusText = document.getElementById("nara-status-text") ?? status;
 const download = document.getElementById("nara-progress");
 const saveStatus = document.getElementById("nara-save-status");
 let startupFailed = false;
@@ -14,12 +14,14 @@ function notifyParent(state, message, extra = {}) {
 function setLoadingStatus(phase, text, loaded = 0, total = 0) {
   if (startupFailed || status.dataset.state === "error") return;
   statusText.textContent = text;
-  download.hidden = phase !== "download";
-  if (total > 0) {
-    download.max = total;
-    download.value = loaded;
-  } else {
-    download.removeAttribute("value");
+  if (download) {
+    download.hidden = phase !== "download";
+    if (total > 0) {
+      download.max = total;
+      download.value = loaded;
+    } else {
+      download.removeAttribute("value");
+    }
   }
   notifyParent("progress", text, { phase, loaded, total });
 }
@@ -31,7 +33,7 @@ globalThis.__nara_on_error = (error) => {
   status.setAttribute("role", "alert");
   status.hidden = false;
   if (saveStatus) saveStatus.hidden = true;
-  download.hidden = true;
+  if (download) download.hidden = true;
   statusText.textContent = error instanceof Error ? error.message : String(error);
   notifyParent("error", statusText.textContent);
 };
@@ -64,17 +66,31 @@ function trackWasmProgress(response) {
   const length = Number(response.headers.get("content-length"));
   const wasmBytes = Number(document.documentElement?.dataset.wasmBytes);
   let total = Number.isSafeInteger(wasmBytes) && wasmBytes > 0 ? wasmBytes : 0;
-  if ((!encoding || encoding === "identity") && Number.isSafeInteger(length) && length > 0) {
+  // Cross-origin responses can expose Content-Length while hiding Content-Encoding.
+  const canUseContentLength = encoding === "identity" || (!encoding && response.type !== "cors");
+  if (canUseContentLength && Number.isSafeInteger(length) && length > 0) {
     total = length;
   }
   const reader = response.body.getReader();
+  let cancelled = false;
   let loaded = 0;
   let lastReport = -Infinity;
   const fmtMb = (b) => (b / (1024 * 1024)).toFixed(1) + " MB";
   const stream = new ReadableStream({
     async pull(controller) {
-      const { done, value } = await reader.read();
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        if (cancelled) return;
+        reader.releaseLock();
+        throw error;
+      }
+      // Cancelling a pending read also resolves it with done=true.
+      if (cancelled) return;
+      const { done, value } = chunk;
       if (done) {
+        reader.releaseLock();
         setLoadingStatus("compile", "Compiling WebAssembly…", loaded, total);
         controller.close();
         return;
@@ -92,8 +108,13 @@ function trackWasmProgress(response) {
       }
       controller.enqueue(value);
     },
-    cancel(reason) {
-      return reader.cancel(reason);
+    async cancel(reason) {
+      cancelled = true;
+      try {
+        await reader.cancel(reason);
+      } finally {
+        reader.releaseLock();
+      }
     },
   });
   const headers = new Headers(response.headers);

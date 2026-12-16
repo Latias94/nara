@@ -28,13 +28,9 @@ TARGET = "wasm32-unknown-unknown"
 def _export_project(cli: Path, project: Path, output: Path) -> None:
     lockfile = project / "Cargo.lock"
     pinned = lockfile.read_bytes()
-    # The fixture and both reference games are independent Cargo workspaces.
-    env = os.environ.copy()
-    env.setdefault("CARGO_PROFILE_WASM_RELEASE_OPT_LEVEL", "z")
-    env.setdefault("CARGO_PROFILE_WASM_RELEASE_STRIP", "debuginfo")
     try:
         subprocess.run([str(cli), "export", str(project), "--target", "web", "--out", str(output),
-                        "--trusted"], cwd=REPO, env=env, check=True)
+                        "--trusted"], cwd=REPO, check=True)
     finally:
         if not lockfile.is_file() or lockfile.read_bytes() != pinned:
             raise ValueError(f"Web export changed {lockfile}")

@@ -141,20 +141,8 @@ pub(super) fn stage(
     if executable.extension() != Some(OsStr::new("wasm")) {
         return Err(DeliveryError::InvalidWasmArtifact(executable));
     }
-    let arguments = [
-        "--target".into(),
-        "web".into(),
-        "--no-typescript".into(),
-        "--out-dir".into(),
-        nara_core::vfs::strip_verbatim_prefix(staging)
-            .as_os_str()
-            .to_owned(),
-        "--out-name".into(),
-        "game".into(),
-        nara_core::vfs::strip_verbatim_prefix(&executable)
-            .as_os_str()
-            .to_owned(),
-    ];
+    let optimizer = wasm::resolve_optimizer()?;
+    let arguments = wasm::bindgen_arguments(&executable, staging, optimizer.is_some());
     wait_for_tool("wasm-bindgen", stop, |stop| {
         let status = run_tool(project, bindgen, &arguments, stop, |line| {
             emit(BuildEvent::Output(line));
@@ -165,14 +153,23 @@ pub(super) fn stage(
     for name in [GAME_JS, GAME_WASM] {
         wasm::artifact_size(&staging.join(name))?;
     }
-    let staged = wasm::stage(
-        project,
-        staging,
-        request.package,
-        artifact.opt_level.as_deref(),
-        stop,
-        emit,
-    )?;
+    if optimizer.is_none() {
+        let level = artifact.opt_level.as_deref().unwrap_or("unknown");
+        emit(BuildEvent::Diagnostic {
+            package_id: request.package.to_owned(),
+            diagnostic: BuildDiagnostic {
+                level: "warning".into(),
+                message: format!(
+                    "wasm-opt was not found on PATH. Exporting stripped wasm-bindgen output (Cargo opt-level {level}). Set NARA_WASM_OPT to use a specific optimizer."
+                ),
+                code: Some("wasm_opt_missing".into()),
+                rendered: None,
+                spans: Vec::new(),
+                children: Vec::new(),
+            },
+        });
+    }
+    let staged = wasm::stage(project, staging, optimizer.as_deref(), stop, emit)?;
     Ok((staged, artifact.features))
 }
 

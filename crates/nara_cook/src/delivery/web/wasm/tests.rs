@@ -20,6 +20,22 @@ fn page_reports_decoded_wasm_bytes_without_rewriting_the_title() {
 }
 
 #[test]
+fn bindgen_strips_metadata_only_without_binaryen() {
+    let input = Path::new("game.wasm");
+    let staging = Path::new("bundle");
+    let fallback = bindgen_arguments(input, staging, false);
+    let optimized = bindgen_arguments(input, staging, true);
+    for flag in ["--remove-name-section", "--remove-producers-section"] {
+        assert!(fallback.iter().any(|arg| arg == flag));
+        assert!(!optimized.iter().any(|arg| arg == flag));
+    }
+    for args in [fallback, optimized] {
+        assert_eq!(args.last().unwrap(), input.as_os_str());
+        assert_eq!(args[..3], ["--target", "web", "--no-typescript"]);
+    }
+}
+
+#[test]
 fn cargo_profile_override_and_web_optimizer_arguments() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().canonicalize().unwrap();

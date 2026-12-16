@@ -9,7 +9,7 @@ use std::{
 use flate2::{Compression, read::GzEncoder};
 
 use crate::{
-    cargo::{BuildDiagnostic, BuildEvent, program_path},
+    cargo::{BuildEvent, program_path},
     process::run_tool,
 };
 
@@ -51,17 +51,42 @@ impl StagedWasm {
     }
 }
 
+pub(super) fn resolve_optimizer() -> Result<Option<PathBuf>, DeliveryError> {
+    find_optimizer(env::var_os(OPTIMIZER_ENV))
+}
+
+pub(super) fn bindgen_arguments(
+    input: &Path,
+    staging: &Path,
+    has_optimizer: bool,
+) -> Vec<OsString> {
+    let mut args = vec!["--target".into(), "web".into(), "--no-typescript".into()];
+    if !has_optimizer {
+        args.extend(["--remove-name-section", "--remove-producers-section"].map(OsString::from));
+    }
+    args.extend([
+        "--out-dir".into(),
+        nara_core::vfs::strip_verbatim_prefix(staging)
+            .as_os_str()
+            .to_owned(),
+        "--out-name".into(),
+        "game".into(),
+        nara_core::vfs::strip_verbatim_prefix(input)
+            .as_os_str()
+            .to_owned(),
+    ]);
+    args
+}
+
 pub(super) fn stage(
     project: &Path,
     staging: &Path,
-    package: &str,
-    _opt_level: Option<&str>,
+    optimizer: Option<&Path>,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<StagedWasm, DeliveryError> {
     let wasm = staging.join(GAME_WASM);
-    let optimizer = find_optimizer(env::var_os(OPTIMIZER_ENV))?;
-    let optimizer_version = if let Some(executable) = &optimizer {
+    let optimizer_version = if let Some(executable) = optimizer {
         let version = capture_tool(
             WASM_OPT,
             project,
@@ -80,17 +105,6 @@ pub(super) fn stage(
         optimize(project, &wasm, executable, stop, emit)?;
         Some(version)
     } else {
-        emit(BuildEvent::Diagnostic {
-            package_id: package.to_owned(),
-            diagnostic: BuildDiagnostic {
-                level: "warning".into(),
-                message: "wasm-opt was not found on PATH. Exporting the wasm-bindgen output. Set NARA_WASM_OPT to use a specific optimizer.".into(),
-                code: Some("wasm_opt_missing".into()),
-                rendered: None,
-                spans: Vec::new(),
-                children: Vec::new(),
-            },
-        });
         None
     };
     validate_startup(staging)?;

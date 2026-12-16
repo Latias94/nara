@@ -44,16 +44,21 @@ def _collect(entry: Entry, output: Path, captures: Path, web_demos: Path) -> dic
     source = web_demos / entry.slug if web_demos else None
     if entry.web_export and source and (source.exists() or source.is_symlink()):
         try:
-            validate_web_bundle(source, kind=entry.export_kind)
+            referenced = validate_web_bundle(source, kind=entry.export_kind)
+            # Pages negotiates compression on the original URL. An explicit
+            # manifest reference still needs its own file in the published site.
+            unused = {name for name in ("game_bg.wasm.br", "game_bg.wasm.gz")
+                      if (source / name).resolve() not in referenced}
+
+            def skip_sidecars(directory, _names):
+                return unused if Path(directory) == source else set()
+
+            published = output / "demos" / entry.slug
+            shutil.copytree(source, published, ignore=skip_sidecars)
+            validate_web_bundle(published, kind=entry.export_kind)
         except (OSError, ValueError) as error:
             raise ValueError(f"{entry.slug}: incomplete Web export: {error}") from error
-        wasm_bytes = (source / "game_bg.wasm").stat().st_size
-        # Pages negotiates compression on the original URL. Keep cook's sidecars
-        # in the project export, outside the published site.
-        def skip_sidecars(directory, _names):
-            return {"game_bg.wasm.br", "game_bg.wasm.gz"} if Path(directory) == source else set()
-
-        shutil.copytree(source, output / "demos" / entry.slug, ignore=skip_sidecars)
+        wasm_bytes = (published / "game_bg.wasm").stat().st_size
         demo = f"demos/{entry.slug}/index.html"
     return {
         "slug": entry.slug, "title": entry.title, "category": entry.category,

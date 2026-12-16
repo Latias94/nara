@@ -25,6 +25,7 @@ let playable = false;
 let active = null;
 let frame = null;
 let timer;
+let downloaded = 0;
 
 // Upgrade ordinary card anchors and standalone links without a manifest fetch.
 for (const link of all("[data-route]")) link.setAttribute("href", "#" + link.dataset.route);
@@ -106,6 +107,7 @@ document.addEventListener("keydown", event => {
 });
 
 function unload() {
+  downloaded = 0;
   clearTimeout(timer);
   loading.hidden = true;
   if (frame) {
@@ -143,13 +145,19 @@ function armTimeout(player, ms, message) {
 }
 
 function updateProgress(data) {
+  if (loading.hidden) return;
+  if (data.phase === "download") {
+    // A manifest wait or duplicate notification is not transfer activity.
+    if (!Number.isSafeInteger(data.loaded) || data.loaded < downloaded) return;
+    if (downloaded > 0 && data.loaded === downloaded) return;
+    downloaded = data.loaded;
+  }
   const text = data.message || "Starting WebGPU demo…";
   if (loadingText) loadingText.textContent = text;
   $("#status").textContent = data.phase === "download" ? "Downloading…" :
     data.phase === "compile" ? "Compiling…" : "Compiling shaders…";
   if (loadingBar) {
-    if (data.phase === "download" && Number.isSafeInteger(data.total) && data.total > 0 &&
-        Number.isSafeInteger(data.loaded) && data.loaded >= 0 && data.loaded <= data.total) {
+    if (data.phase === "download" && Number.isSafeInteger(data.total) && data.total > 0 && data.loaded <= data.total) {
       loadingBar.classList.remove("indeterminate");
       loadingBar.style.width = Math.floor((data.loaded / data.total) * 100) + "%";
     } else {
@@ -157,7 +165,7 @@ function updateProgress(data) {
       loadingBar.style.width = "";
     }
   }
-  if (frame) {
+  if (frame && (data.phase !== "download" || downloaded > 0)) {
     const budget = data.phase === "shaders" ? 90000 : 30000;
     armTimeout(frame, budget,
       "WebGPU demo timed out before its first frame — click Reload or view rendered captures");

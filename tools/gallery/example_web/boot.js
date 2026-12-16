@@ -58,16 +58,30 @@ function wrapStreamingProgress(response) {
   const length = Number(response.headers.get("content-length"));
   const wasmBytes = Number(document.documentElement?.dataset.wasmBytes);
   let total = Number.isSafeInteger(wasmBytes) && wasmBytes > 0 ? wasmBytes : 0;
-  if ((!encoding || encoding === "identity") && Number.isSafeInteger(length) && length > 0) {
+  // Cross-origin responses can expose Content-Length while hiding Content-Encoding.
+  const canUseContentLength = encoding === "identity" || (!encoding && response.type !== "cors");
+  if (canUseContentLength && Number.isSafeInteger(length) && length > 0) {
     total = length;
   }
   const reader = response.body.getReader();
+  let cancelled = false;
   let loaded = 0;
   let lastReport = -Infinity;
   const stream = new ReadableStream({
     async pull(controller) {
-      const { done, value } = await reader.read();
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        if (cancelled) return;
+        reader.releaseLock();
+        throw error;
+      }
+      // Cancelling a pending read also resolves it with done=true.
+      if (cancelled) return;
+      const { done, value } = chunk;
       if (done) {
+        reader.releaseLock();
         setProgress("compile", "Compiling WebAssembly…", loaded, total);
         controller.close();
         return;
@@ -85,8 +99,13 @@ function wrapStreamingProgress(response) {
       }
       controller.enqueue(value);
     },
-    cancel(reason) {
-      return reader.cancel(reason);
+    async cancel(reason) {
+      cancelled = true;
+      try {
+        await reader.cancel(reason);
+      } finally {
+        reader.releaseLock();
+      }
     },
   });
   const headers = new Headers(response.headers);
