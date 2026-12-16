@@ -602,3 +602,6 @@ fn bvh_equal_distance_prefers_the_earlier_triangle_even_in_the_far_child() {
     assert_eq!(hit.normal, Vec3::Z);
     assert_eq!(hit.distance, 2.);
 }
+
+#[path = "multi.rs"]
+mod multi_tests;
