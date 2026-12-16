@@ -16,6 +16,8 @@ use crate::{
     workspace::{copy_vault_project, fixture, stage_post_play_review},
 };
 
+mod authoring;
+
 struct Workbench {
     app: EditorApp,
     scene: HostedSurface,
@@ -354,6 +356,7 @@ fn save_shortcut_and_project_switch_handle_clean_and_dirty_untitled_tabs() {
                 .any(|row| row.id == second)
         );
         assert!(editor.workspace().has_dirty_untitled());
+        assert_eq!(editor.workspace().save(0).dirty_untitled, 1);
         assert!(
             get_str(&editor.scene.store, "nara.status.text")
                 .unwrap()
@@ -417,7 +420,7 @@ fn project_switch_reviews_live_changes_then_saves_captured_authoring_edits() {
         let mut editor = Workbench::new(source.path());
         let ws = editor.workspace();
         let entity = ws.create(Vec2::ZERO, None, None).unwrap();
-        assert!(ws.save());
+        assert!(ws.save(0).failures.is_empty());
         let path = ws.session().document().path().unwrap().to_owned();
         stage_post_play_review(ws, entity);
         assert!(ws.prepare_close(0).unwrap().is_clean());
@@ -608,14 +611,31 @@ fn delivery_scene_without_local_settings_opens_in_spatial_mode() {
 #[test]
 #[ignore = "requires a native WGPU adapter for offscreen rendering"]
 fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
+    exercise_reference_viewports(SubmissionMode::Synchronized);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter for offscreen rendering"]
+fn offscreen_reference_viewports_continuous_submit_pool_converges() {
+    exercise_reference_viewports(SubmissionMode::Continuous);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SubmissionMode {
+    Synchronized,
+    Continuous,
+}
+
+fn exercise_reference_viewports(submission: SubmissionMode) {
     use crate::viewport::ViewportMode;
-    with_workbench_stack(|| {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    with_workbench_stack(move || {
         let (config, instance) = create_shared_gpu().unwrap();
         let mut gpu = SharedGpuContext::from_shared(&config).unwrap().unwrap();
         let (relay, ws) = fixture();
         drop(ws);
         let vault = copy_vault_project();
-        for (project, mode) in [(relay, ViewportMode::TwoD), (vault, ViewportMode::ThreeD)] {
+        for (project, mode) in [(&relay, ViewportMode::TwoD), (&vault, ViewportMode::ThreeD)] {
             let mut text = editor_text_cache(false);
             let (mut app, mut panes) = EditorApp::build(
                 compile_editor_blueprint().unwrap(),
@@ -630,8 +650,24 @@ fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
             let scene = &mut panes.scene;
             let input =
                 SurfaceFrameInput::new(scene.root, ViewportMetrics::new([1440., 900.]), 1., 0.);
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let device = gpu.device.clone();
+            let drain = || {
+                device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_secs(30)),
+                }).unwrap();
+            };
+            let pending = Arc::new(AtomicUsize::new(0));
             let mut render = |app: &mut EditorApp| {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                // Sample pressure at allocation time. A later submit can retire
+                // older callbacks before the new frame is published.
+                let depth = if submission == SubmissionMode::Continuous {
+                    device.poll(wgpu::PollType::Poll).unwrap();
+                    pending.fetch_add(1, Ordering::Relaxed) + 1
+                } else {
+                    0
+                };
                 app.viewport.request_frames(1);
                 let before = app.viewport.stats().rendered_frames;
                 while before == app.viewport.stats().rendered_frames {
@@ -640,6 +676,15 @@ fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
                     scene.step_with_app(SCENE, input, &mut text, app).unwrap();
                 }
                 app.viewport.presented();
+                if submission == SubmissionMode::Synchronized {
+                    drain();
+                    return 0;
+                }
+                let completed = Arc::clone(&pending);
+                gpu.queue.on_submitted_work_done(move || {
+                    completed.fetch_sub(1, Ordering::Relaxed);
+                });
+                depth
             };
             render(&mut app);
             if mode == ViewportMode::ThreeD {
@@ -681,12 +726,56 @@ fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
             }
             assert_eq!(app.viewport.mode, mode);
             let baseline = app.viewport.stats();
-            for _ in 0..60 {
-                render(&mut app);
+            let mut burst = |app: &mut EditorApp| {
+                let mut peak = 0;
+                for _ in 0..30 {
+                    peak = peak.max(render(app));
+                }
+                (peak, app.viewport.stats())
+            };
+            let (first, halfway) = burst(&mut app);
+            let (second, after) = burst(&mut app);
+            match submission {
+                SubmissionMode::Synchronized => {
+                    assert_eq!(after.created_buffer_calls, baseline.created_buffer_calls);
+                    assert_eq!(after.created_texture_calls, baseline.created_texture_calls);
+                }
+                SubmissionMode::Continuous => {
+                    let buffers = after.created_buffer_calls - halfway.created_buffer_calls;
+                    let textures = after.created_texture_calls - halfway.created_texture_calls;
+                    eprintln!(
+                        "{mode:?} in-flight peaks {first}/{second}, new buffers {} (+{buffers} in second half), new textures {} (+{textures} in second half)",
+                        after.created_buffer_calls - baseline.created_buffer_calls,
+                        after.created_texture_calls - baseline.created_texture_calls,
+                    );
+                    drain();
+                    assert_eq!(pending.load(Ordering::Relaxed), 0);
+                    // A second-half expansion is allowed only under higher pressure.
+                    // Replay the 60 frames after one drain and check both pools.
+                    if buffers != 0 || textures != 0 {
+                        assert!(
+                            second > first,
+                            "{mode:?} allocation at stable depth, {buffers} buffers and {textures} textures"
+                        );
+                        let (early, midpoint) = burst(&mut app);
+                        let (late, replay) = burst(&mut app);
+                        let peak = early.max(late);
+                        eprintln!(
+                            "{mode:?} replay in-flight peaks {early}/{late}, new buffers {}, new textures {}",
+                            replay.created_buffer_calls - after.created_buffer_calls,
+                            replay.created_texture_calls - after.created_texture_calls,
+                        );
+                        assert!(peak >= first, "replay did not reach first-half pressure");
+                        for (before, end) in [(after, midpoint), (midpoint, replay)] {
+                            assert_eq!(end.created_buffer_calls, before.created_buffer_calls,
+                                "{mode:?} buffer pool did not converge");
+                            assert_eq!(end.created_texture_calls, before.created_texture_calls,
+                                "{mode:?} texture pool did not converge");
+                        }
+                        drain();
+                    }
+                }
             }
-            let after = app.viewport.stats();
-            assert_eq!(after.created_buffer_calls, baseline.created_buffer_calls);
-            assert_eq!(after.created_texture_calls, baseline.created_texture_calls);
             assert_eq!(after.image_imports, 1);
             assert_eq!(
                 after.retained_presentations,
@@ -696,7 +785,9 @@ fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
                 assert!(after.extraction.extracted_sprites > 16);
             }
             assert!(app.viewport.last_error.is_none());
-            if let Some(root) = std::env::var_os("NARA_EDITOR_CAPTURE_DIR") {
+            if submission == SubmissionMode::Synchronized
+                && let Some(root) = std::env::var_os("NARA_EDITOR_CAPTURE_DIR")
+            {
                 let dir = PathBuf::from(root).join(mode.label().to_ascii_lowercase());
                 app.viewport
                     .save_viewport_png(&dir.join("viewport.png"))
@@ -709,7 +800,54 @@ fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
                     &dir.join("workbench_composite.png"),
                 )
                 .unwrap();
+                if mode == ViewportMode::TwoD {
+                    let ws = app.workspace.as_mut().unwrap();
+                    let id = ws.session().preview_scene().entities.iter()
+                        .find(|r| r.name == "Power cell A").unwrap().id;
+                    ws.select([id]);
+                    assert!(ws.apply(nara_editor_core::Collider2dShape::Box.switch(vec![id])));
+                    let store = &mut panes.inspector.store;
+                    app.inspector_panel.sync(store, ws, false, true);
+                    let name = store.path("nara.inspector.entity_name");
+                    app.inspector_panel.edit_draft(store, name, Some("Pending"));
+                    app.capture_workbench_composite_png(
+                        &mut panes, &mut gpu, &mut text, ASSETS, &dir.join("shape_override.png"),
+                    ).unwrap();
+                    assert!(app.open_project_dir(vault.path()));
+                    assert!(app.pending_close.is_some());
+                    app.capture_workbench_composite_png(
+                        &mut panes, &mut gpu, &mut text, ASSETS, &dir.join("close_review.png"),
+                    ).unwrap();
+                    app.pending_close = None;
+                    app.inspector_panel.cancel_drafts(&mut panes.inspector.store, true);
+                    assert!(app.workspace.as_mut().unwrap().undo());
+                }
                 if mode == ViewportMode::ThreeD {
+                    let ws = app.workspace.as_mut().unwrap();
+                    let entities = ws.session().selection().entities().to_vec();
+                    assert!(ws.apply(nara_editor_core::EditorCommand::SetField {
+                        entities,
+                        component: nara_reflect::ComponentTypeId::new("nara.Collider3dSource"),
+                        path: nara_reflect::ComponentFieldPath::from_fields(["shape"]),
+                        value: nara_reflect::ComponentValue::String("mesh_bounds".into()),
+                    }));
+                    let store = &mut panes.inspector.store;
+                    app.inspector_panel.sync(store, ws, false, true);
+                    let name = store.path("nara.inspector.entity_name");
+                    app.inspector_panel
+                        .edit_draft(store, name, Some("Station B"));
+                    app.inspector_panel.sync(store, ws, false, true);
+                    app.capture_workbench_composite_png(
+                        &mut panes,
+                        &mut gpu,
+                        &mut text,
+                        ASSETS,
+                        &dir.join("pending_geometry.png"),
+                    )
+                    .unwrap();
+                    app.inspector_panel
+                        .cancel_drafts(&mut panes.inspector.store, true);
+                    assert!(app.workspace.as_mut().unwrap().undo());
                     // Include the light controls alongside the collider inspector.
                     let ws = app.workspace.as_mut().unwrap();
                     let light = ws
@@ -1001,21 +1139,7 @@ fn mounted_select_commits_choice_and_undoes() {
         let mut ui = Workbench::new(project.path());
         let entity = ui.inspect("Maintenance station");
         let before = ui.document().clone();
-        ui.control("nara.Collider3dSource::shape", "choice");
-        ui.tap("inspector-enum");
-        let option = nodes(&ui.inspector, "enum-option")
-            .into_iter()
-            .find(|&n| {
-                ui.inspector
-                    .tree
-                    .authored_semantics(n)
-                    .unwrap()
-                    .label
-                    .as_deref()
-                    == Some("sphere")
-            })
-            .unwrap();
-        ui.tap_at(ui.point(option));
+        ui.choose_shape("sphere");
         let collider = &ui
             .document()
             .entities

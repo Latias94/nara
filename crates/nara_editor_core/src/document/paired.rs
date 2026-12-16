@@ -18,7 +18,7 @@ mod replay;
 #[cfg(any(unix, windows))]
 mod save;
 #[cfg(any(unix, windows))]
-pub use save::{CloseRequirements, SavePlan};
+pub use save::{CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary};
 mod spatial;
 
 /// Workspace-local identity shared by the two history entries of one prefab apply.
@@ -468,7 +468,7 @@ impl DocumentWorkspace {
             asset,
             &prepared.path,
         )?;
-        let expected = expanded.resolve_override(edit.instance, &prepared.path)?;
+        let expected = super::prefabs::applied_value(expanded, edit.instance, &prepared.path)?;
         let plan = PrefabApplyPlan {
             workspace: self.identity,
             target: ApplyTarget {

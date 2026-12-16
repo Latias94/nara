@@ -62,6 +62,7 @@ action inspector_submit_field(String) = "nara.inspector.submit_field"
 action inspector_commit_name() = "nara.inspector.commit_name"
 action inspector_apply_drafts() = "nara.inspector.apply_drafts"
 action inspector_cancel_drafts() = "nara.inspector.cancel_drafts"
+action inspector_collider_2d(String) = "nara.inspector.collider_2d"
 action inspector_assign_asset(String) = "nara.inspector.assign_asset"
 action inspector_float_toggle() = "nara.inspector.float_toggle"
 action inspector_pin_toggle() = "nara.inspector.pin_toggle"
@@ -223,6 +224,8 @@ extern readonly inspector_single_selected: Bool = "nara.inspector.single_selecte
 extern readonly inspector_pinned: Bool = "nara.inspector.pinned"
 extern readonly inspector_floating_label: String = "nara.inspector.floating_label"
 extern readonly inspector_draft_count: Int = "nara.inspector.draft_count"
+extern readonly inspector_name_pending: Bool = "nara.inspector.name_pending"
+extern readonly inspector_cook_notice: String = "nara.inspector.cook_notice"
 extern readonly inspector_notice: String = "nara.inspector.notice"
 extern inspector_rows: List<InspectorRowItem> = "nara.inspector.rows"
 extern inspector_adding: Bool = "nara.inspector.adding"
@@ -775,9 +778,9 @@ export component ScenePane() {
                                     text(close_save_label, selectable: false)
                                 }
                             }
-                            button(key: "close-discard", skin: ActionButtonSkin(danger: true), a11y_label: "Discard unsaved edits") {
+                            button(key: "close-discard", skin: ActionButtonSkin(danger: true), a11y_label: "Discard All Changes") {
                                 on click => emit editor_close_action("discard")
-                                text("Discard", selectable: false)
+                                text("Discard All Changes", selectable: false)
                             }
                         }
                     }
@@ -1070,6 +1073,11 @@ export component InspectorPane() {
                 ) {
                     on submit => emit inspector_commit_name()
                 }
+                if inspector_name_pending {
+                    row(key: "name-pending", align_y: .center, a11y_label: "Unapplied name draft") {
+                        text("Unapplied", font_size: $Studio.font.size_sm, color: $Studio.status.warning, selectable: false)
+                    }
+                }
             }
         }
         if inspector_subtitle != "" {
@@ -1108,6 +1116,11 @@ export component InspectorPane() {
                     on click => emit inspector_cancel_drafts()
                     text("Discard all", selectable: false)
                 }
+            }
+        }
+        if inspector_cook_notice != "" {
+            row(key: "cook-warning", w: .fill, pad_x: $Studio.space.sm, pad_y: $Studio.space.xs, bg: $Studio.status.warning_tint) {
+                text(inspector_cook_notice, w: 1fr, font_size: $Studio.font.size_sm, color: $Studio.status.warning, selectable: true)
             }
         }
         if inspector_notice != "" {
@@ -1149,13 +1162,37 @@ export component InspectorPane() {
                                     text(item.label, font_weight: 600, truncate: true, selectable: false)
                                 }
                             }
-                            if item.subtitle != "" {
+                            if item.kind == "collider2d" {
+                                button(key: "collider-box", skin: TabChipSkin(active: item.choice == "box"), a11y_label: "Box collider") {
+                                    on click => emit inspector_collider_2d("box")
+                                    text("Box", selectable: false)
+                                }
+                                button(key: "collider-circle", skin: TabChipSkin(active: item.choice == "circle"), a11y_label: "Circle collider") {
+                                    on click => emit inspector_collider_2d("circle")
+                                    text("Circle", selectable: false)
+                                }
+                            } else if item.subtitle != "" {
                                 text(item.subtitle, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
                             }
                             if item.can_remove {
                                 button(skin: ActionButtonSkin(), a11y_label: f"Remove {item.label}") {
                                     on click => emit inspector_remove_component(item.id)
                                     Icon(glyph: $Icons.trash, size: 11dp, color: null, a11y: .decorative)
+                                }
+                            }
+                        }
+                        if item.kind == "collider2d" && item.overridden {
+                            row(w: .fill, gap: $Studio.space.xs) {
+                                spacer(1fr)
+                                button(key: "collider-reset", skin: ActionButtonSkin(), a11y_label: "Reset collider shape") {
+                                    on click => emit inspector_revert_field(item.id)
+                                    text("Reset", selectable: false)
+                                }
+                                if item.can_apply_prefab {
+                                    button(key: "collider-apply", skin: ActionButtonSkin(), a11y_label: "Apply collider shape to Prefab") {
+                                        on click => emit inspector_apply_prefab(item.id)
+                                        text("Apply to Prefab", selectable: false)
+                                    }
                                 }
                             }
                         }

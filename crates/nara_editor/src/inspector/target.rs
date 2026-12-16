@@ -180,6 +180,14 @@ impl FieldTarget {
         {
             return Ok(None);
         }
+        if self.key.member.segments().is_empty() && value_draft::array_text(&self.shape) {
+            return Ok(Some(EditorCommand::PatchField {
+                entities: self.selection.targets.clone(),
+                component: self.key.component.clone(),
+                path: self.key.full_path(),
+                patch: nara_editor_core::InspectorPatch::ReplaceArray(value),
+            }));
+        }
         Ok(Some(EditorCommand::SetField {
             entities: self.selection.targets.clone(),
             component: self.key.component.clone(),

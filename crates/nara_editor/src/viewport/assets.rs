@@ -21,6 +21,7 @@ use nara_scene::components::{ModelScene3dSource, SkyboxSource};
 use super::{ViewportError, ViewportImageDecodeError, ViewportMaterialError, scene::typed};
 
 mod model;
+pub(crate) use model::CollisionModels;
 pub(super) use model::{PreparedModel, Surfaces};
 
 pub(crate) fn supports_image(path: &str) -> bool {

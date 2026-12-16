@@ -4,7 +4,8 @@ use std::{
 };
 
 use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
-use nara_core::{AssetId, EntityUuid};
+use nara_core::{AssetId, EntityUuid, Vec3};
+use nara_reflect::SchemaValue;
 use nara_reflect::{
     ComponentValue, ComponentValueKind, ComponentValueShape, decode_asset_reference_value,
     encode_asset_reference_value,
@@ -118,6 +119,12 @@ impl ValueDraft {
     }
 
     pub fn from_value(shape: &ComponentValueShape, source: Option<&ComponentValue>) -> Self {
+        if array_text(shape) {
+            return Self::Text {
+                text: source.map_or_else(String::new, |v| scalar_text(shape, v)),
+                entered: source.is_some(),
+            };
+        }
         match shape {
             ComponentValueShape::Scalar {
                 kind: ComponentValueKind::Null,
@@ -304,7 +311,18 @@ impl ValueDraft {
     }
 }
 
+pub fn array_text(shape: &ComponentValueShape) -> bool {
+    matches!(shape,ComponentValueShape::List{item} if Vec3::value_shape().as_ref().ok()==Some(item.as_ref()))
+        || matches!(
+            shape.value_kind(),
+            ComponentValueKind::PackedU32 | ComponentValueKind::PackedF32
+        )
+}
+
 pub fn supported(shape: &ComponentValueShape) -> bool {
+    if array_text(shape) {
+        return true;
+    }
     match shape {
         ComponentValueShape::Scalar { .. }
         | ComponentValueShape::Bitmask { .. }
@@ -314,9 +332,7 @@ pub fn supported(shape: &ComponentValueShape) -> bool {
         | ComponentValueShape::StableAssetRef { .. } => !matches!(
             shape.value_kind(),
             ComponentValueKind::PackedU16
-                | ComponentValueKind::PackedU32
                 | ComponentValueKind::PackedI32
-                | ComponentValueKind::PackedF32
                 | ComponentValueKind::Bytes
         ),
         ComponentValueShape::Optional { value } => supported(value),
@@ -366,6 +382,29 @@ fn scalar_text(shape: &ComponentValueShape, value: &ComponentValue) -> String {
             .unwrap_or_default();
     }
     match value {
+        ComponentValue::PackedU32(values) => values
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+        ComponentValue::PackedF32(values) => values
+            .iter()
+            .map(f32::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+        ComponentValue::List(values) if array_text(shape) => values
+            .iter()
+            .map(|v| {
+                ["x", "y", "z"]
+                    .map(|axis| {
+                        v.get(axis)
+                            .and_then(ComponentValue::as_f64)
+                            .map_or_else(String::new, |n| (n as f32).to_string())
+                    })
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
         ComponentValue::I64(value) => value.to_string(),
         ComponentValue::U64(value) => value.to_string(),
         ComponentValue::F64(value) => value.get().to_string(),
@@ -412,7 +451,47 @@ pub fn parse_scalar(shape: &ComponentValueShape, text: &str) -> Result<Component
             .map(ComponentValue::EntityReference)
             .map_err(|_| "Expected a non-nil entity UUID".to_owned());
     }
+    fn tokens(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+    }
+    fn finite(s: &str) -> Result<f32, String> {
+        s.parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("Expected a finite f32, found {s}"))
+    }
+    if matches!(shape, ComponentValueShape::List { .. }) && array_text(shape) {
+        let vertices = text
+            .split([';', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|row| {
+                let mut xyz = tokens(row);
+                let (Some(x), Some(y), Some(z), None) =
+                    (xyz.next(), xyz.next(), xyz.next(), xyz.next())
+                else {
+                    return Err("Enter vertices as x y z; x y z".to_owned());
+                };
+                Vec3::new(finite(x)?, finite(y)?, finite(z)?)
+                    .encode()
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        return Ok(ComponentValue::List(vertices));
+    }
     match shape.value_kind() {
+        ComponentValueKind::PackedU32 => tokens(text)
+            .map(|s| {
+                s.parse::<u32>()
+                    .map_err(|_| format!("Expected a u32 index, found {s}"))
+            })
+            .collect::<Result<_, _>>()
+            .map(ComponentValue::PackedU32),
+        ComponentValueKind::PackedF32 => tokens(text)
+            .map(finite)
+            .collect::<Result<_, _>>()
+            .map(ComponentValue::PackedF32),
         ComponentValueKind::I64 => text
             .parse()
             .map(ComponentValue::I64)

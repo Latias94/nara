@@ -163,3 +163,266 @@ fn native_workspace_polls_the_published_editor_control_endpoint() {
     ws.shutdown();
     assert!(!path.exists());
 }
+
+#[test]
+fn save_summary_distinguishes_committed_drafts_and_disk_conflicts() {
+    let (_copy, mut ws) = fixture();
+    let tab = ws.active_tab().id;
+    let draft_only = ws.save(1);
+    assert!(draft_only.saved_documents.is_empty());
+    assert_eq!(draft_only.pending_drafts, 1);
+    assert_eq!(draft_only.dirty_untitled, 0);
+    let entity = ws.create(Vec2::ONE, None, None).unwrap();
+    let saved = ws.save(1);
+    assert_eq!(saved.saved_documents, [tab]);
+    assert!(saved.failures.is_empty());
+    // The fixture deliberately omits the game schema cache. Preserve these
+    // records on disk while reporting their distinct schema diagnostics.
+    assert!(
+        saved
+            .cook_diagnostics
+            .iter()
+            .any(|(_, d)| d.component.as_str() == "night-relay.Pilot")
+    );
+    assert!(
+        saved
+            .cook_diagnostics
+            .iter()
+            .all(|(_, d)| d.message.contains("schema"))
+    );
+    assert!(saved.warnings.is_empty(), "{saved:?}");
+    assert_eq!(saved.pending_drafts, 1);
+    let path = ws.session().document().path().unwrap().to_owned();
+    assert!(ws.apply(EditorCommand::Rename {
+        entity,
+        name: "Changed".into()
+    }));
+    std::fs::write(&path, "external change").unwrap();
+    let failed = ws.save(1);
+    assert_eq!(failed.pending_drafts, 1);
+    assert!(failed.saved_documents.is_empty());
+    assert!(!failed.failures.is_empty());
+    assert!(ws.has_dirty_documents());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "external change");
+}
+
+#[test]
+fn save_summary_reports_the_saved_entity_and_missing_mesh() {
+    let project = copy_vault_project();
+    let mut ws = Workspace::open(project.path(), ProjectTrust::Untrusted, None).unwrap();
+    let entity = ws
+        .session()
+        .preview_scene()
+        .entities
+        .iter()
+        .find(|row| row.name == "Maintenance station")
+        .unwrap()
+        .id;
+    assert!(ws.apply(EditorCommand::SetField {
+        entities: vec![entity],
+        component: ComponentTypeId::new("nara.Collider3dSource"),
+        path: ComponentFieldPath::from_fields(["shape"]),
+        value: ComponentValue::String("mesh_bounds".into()),
+    }));
+    let summary = ws.save(1);
+    assert_eq!(summary.saved_documents, [ws.active_tab().id]);
+    assert_eq!(summary.pending_drafts, 1);
+    assert!(summary.failures.is_empty());
+    assert_eq!(summary.cook_diagnostics.len(), 1);
+    let (document, diagnostic) = &summary.cook_diagnostics[0];
+    assert_eq!(*document, ws.active_tab().id);
+    assert_eq!(diagnostic.entity, entity);
+    assert!(diagnostic.message.contains("mesh asset for mesh_bounds"));
+}
+
+#[test]
+fn saved_prefab_revalidates_clean_dependents_without_counting_writes() {
+    let (_root, mut ws) = fixture();
+    let scene = ws.active_tab().id;
+    assert!(ws.open_asset(&VfsPath::new("power-cell.prefab.ron").unwrap()));
+    let prefab = ws.active_tab().id;
+    let root = ws.session().preview_scene().entities[0].id;
+    assert!(ws.apply(EditorCommand::SetField {
+        entities: vec![root],
+        component: ComponentTypeId::new("nara.ColliderSource"),
+        path: ComponentFieldPath::from_fields(["radius"]),
+        value: ComponentValue::f64(0.).unwrap()
+    }));
+    let summary = ws.save(0);
+    assert_eq!(summary.saved_documents, [prefab]);
+    assert!(summary.failures.is_empty());
+    for id in [scene, prefab] {
+        assert!(
+            summary
+                .cook_diagnostics
+                .iter()
+                .any(|(doc, d)| *doc == id && d.message.contains("radius")),
+            "{summary:?}"
+        );
+    }
+}
+
+#[test]
+fn drafts_warn_when_an_unopened_prefab_has_changed_on_disk() {
+    let (_root, mut ws) = fixture();
+    let path = ws.project.asset_directory().join("power-cell.prefab.ron");
+    let before = ws.session().preview_scene().clone();
+    let external = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("radius: 15.0", "radius: 20.0");
+    std::fs::write(&path, &external).unwrap();
+    let summary = ws.save(1);
+    assert_eq!(summary.pending_drafts, 1);
+    assert!(summary.saved_documents.is_empty());
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unopened prefab") && w.contains("may be stale"))
+    );
+    assert!(
+        ws.console
+            .entries()
+            .back()
+            .unwrap()
+            .message
+            .contains("may be stale")
+    );
+    assert_eq!(ws.session().preview_scene(), &before);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), external);
+}
+
+#[test]
+fn product_link_errors_reach_inspector_and_save() {
+    use nara_asset::{AssetProductRef, ImportedProductId};
+    use nara_scene::components::{Collider3dSource, ModelScene3dSource};
+    let root = copy_vault_project();
+    let mut ws = Workspace::open(root.path(), ProjectTrust::Untrusted, None).unwrap();
+    let source = ws
+        .project
+        .asset_reference(&VfsPath::new("relay-robot.glb").unwrap())
+        .unwrap();
+    let primary = AssetProductRef::primary(source.id);
+    let missing = AssetProductRef::new(
+        source.id,
+        ImportedProductId::parse_subproduct("27ce4674-75a9-5770-9a32-cffda4f71946").unwrap(),
+    );
+    let mut commands = vec![EditorCommand::DeclareAsset(source)];
+    for (shape, product, expected) in [
+        ("mesh_bounds", missing, "missing mesh"),
+        ("mesh_trimesh", primary, "wrong product kind"),
+        ("convex_hull_set", missing, "NCVX"),
+        ("model", primary, "NCVX"),
+    ] {
+        let mut row = SceneEntity::new(
+            EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap(),
+            shape,
+        );
+        if shape == "model" {
+            row.set(&ModelScene3dSource {
+                model: product,
+                material: None,
+                enable_cameras: false,
+                enable_shadows: false,
+                animation_root: None,
+                collider: "convex_hull_set".into(),
+            })
+            .unwrap();
+        } else {
+            row.set(&Collider3dSource {
+                shape: shape.into(),
+                mesh: Some(product),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let diagnostics = ws.project.product_diagnostics(&row);
+        assert_eq!(diagnostics.len(), 1, "{shape}");
+        assert!(diagnostics[0].message.contains(expected), "{diagnostics:?}");
+        commands.push(EditorCommand::Create(row));
+    }
+    assert!(ws.apply(EditorCommand::Batch(commands)));
+    let summary = ws.save(0);
+    assert_eq!(summary.cook_diagnostics.len(), 4, "{summary:?}");
+    for (_, diagnostic) in &summary.cook_diagnostics {
+        let model = nara_editor_core::InspectorModel::for_project_targets(
+            ws.session(),
+            &[diagnostic.entity],
+            &ws.project,
+        );
+        assert_eq!(model.cook_diagnostics, std::slice::from_ref(diagnostic));
+    }
+    assert_eq!(summary.saved_documents, [ws.active_tab().id]);
+}
+
+#[test]
+fn dangling_references_and_opaque_records_remain_lossless_with_distinct_diagnostics() {
+    use nara_reflect::{
+        ComponentCapability, ComponentFieldId, ComponentFieldSchema, ComponentSchema,
+        ComponentSchemaVersion, ComponentValueShape,
+    };
+    let root = copy_vault_project();
+    let mut ws = Workspace::open(root.path(), ProjectTrust::Untrusted, None).unwrap();
+    let component = ComponentTypeId::new("test.Link");
+    let schema = ComponentSchema::new(component.clone(), "Link", ComponentSchemaVersion::ONE)
+        .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+        .with_fields([ComponentFieldSchema::required(
+            ComponentFieldId::new("link"),
+            "Link",
+            ComponentFieldPath::from_fields(["link"]),
+            ComponentValueShape::EntityRef,
+        )
+        .with_capabilities(
+            ComponentCapability::SCENE_AUTHORING
+                .iter()
+                .copied()
+                .chain([ComponentCapability::EntityRef]),
+        )]);
+    let registry = EditorRegistry::new(
+        builtin_component_schemas().unwrap(),
+        ComponentSchemaCatalog::from_components([schema]).unwrap(),
+    )
+    .unwrap();
+    ws.documents.set_registry_all(registry).unwrap();
+    let id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+    let missing = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+    let mut row = SceneEntity::new(id, "Dangling");
+    row.components.insert(
+        component,
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([("link", ComponentValue::EntityReference(missing))]),
+        ),
+    );
+    let opaque = ComponentTypeId::new("test.Opaque");
+    row.components.insert(
+        opaque.clone(),
+        SceneComponent::Unknown(nara_scene::authoring::UnknownComponent {
+            type_id: opaque,
+            version: ComponentSchemaVersion::ONE,
+            raw: nara_scene::authoring::RawRon::from_ron("(payload: 77)").unwrap(),
+        }),
+    );
+    assert!(ws.apply(EditorCommand::Create(row)));
+    let inline =
+        nara_editor_core::InspectorModel::for_session_targets(ws.session(), &[id]).cook_diagnostics;
+    assert_eq!(inline.len(), 2);
+    assert!(
+        inline
+            .iter()
+            .any(|d| d.message.contains("dangling") && d.message.contains(&missing.to_string()))
+    );
+    assert!(inline.iter().any(|d| d.message.contains("schema")));
+    let saved = ws.save(0);
+    assert_eq!(saved.saved_documents, [ws.active_tab().id], "{saved:?}");
+    assert_eq!(
+        saved
+            .cook_diagnostics
+            .into_iter()
+            .map(|(_, d)| d)
+            .collect::<Vec<_>>(),
+        inline
+    );
+    let text = std::fs::read_to_string(ws.session().document().path().unwrap()).unwrap();
+    assert!(text.contains("payload") && text.contains("77") && text.contains(&missing.to_string()));
+}

@@ -355,6 +355,19 @@ impl EditorApp {
                                 mutated |= self.inspector_panel.toggle_bool(row_id, ws);
                             }
                         }
+                        "nara.inspector.collider_2d" => {
+                            if let (Some(shape), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                let shape = match shape {
+                                    "box" => nara_editor_core::Collider2dShape::Box,
+                                    "circle" => nara_editor_core::Collider2dShape::Circle,
+                                    _ => continue,
+                                };
+                                mutated |= self.inspector_panel.switch_collider_2d(shape, ws);
+                            }
+                        }
                         "nara.inspector.assign_asset" => {
                             if let (Some(row_id), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_str),

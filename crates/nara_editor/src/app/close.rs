@@ -110,7 +110,7 @@ impl EditorApp {
                     ws.live_deltas.len()
                 )
             } else if has_drafts {
-                "Review or discard your uncommitted Inspector drafts.".to_owned()
+                draft_close_detail(ws, self.inspector_panel.draft_count())
             } else if has_untitled {
                 "Untitled has unsaved edits. Cancel to use Save Untitled As, or discard all changes.".to_owned()
             } else {
@@ -133,6 +133,32 @@ impl EditorApp {
             set_bool(store, "nara.close.has_live", has_live);
         }
     }
+}
+
+fn draft_close_detail(ws: &Workspace, drafts: usize) -> String {
+    let dirty = ws
+        .tabs
+        .iter()
+        .filter(|t| {
+            ws.documents
+                .session(t.id)
+                .is_ok_and(|s| s.is_dirty() || s.gesture_active())
+        })
+        .count();
+    let plural = |n| if n == 1 { "" } else { "s" };
+    let drafts = format!("{drafts} unapplied Inspector draft{}", plural(drafts));
+    if dirty == 0 {
+        return format!("Review or discard {drafts}.");
+    }
+    let untitled = if ws.has_dirty_untitled() {
+        " (1 untitled)"
+    } else {
+        ""
+    };
+    format!(
+        "{drafts} and {dirty} unsaved document{}{untitled}. Discard All Changes will remove both.",
+        plural(dirty)
+    )
 }
 
 fn check_close(workspace: Option<&Workspace>, drafts: usize) -> CloseDecision {
@@ -248,6 +274,13 @@ mod tests {
         let untitled = ws.tabs[0].id;
         assert!(ws.switch_tab(untitled));
         ws.create(Vec2::ZERO, None, None).unwrap();
+        let detail = draft_close_detail(&ws, 2);
+        assert!(
+            detail.contains("2 unapplied")
+                && detail.contains("1 unsaved")
+                && detail.contains("1 untitled")
+                && detail.contains("Discard All Changes")
+        );
         assert!(matches!(
             save_and_close(Some(&mut ws), 0),
             CloseDecision::Cancel
@@ -266,7 +299,7 @@ mod tests {
     fn window_close_requires_review_with_clean_documents_and_no_drafts() {
         let (_copy, mut ws) = fixture();
         let entity = ws.create(Vec2::ZERO, None, None).unwrap();
-        assert!(ws.save());
+        assert!(ws.save(0).failures.is_empty());
         stage_post_play_review(&mut ws, entity);
         // The Inspector review action can hide the initial modal before the window is closed.
         ws.post_play_review_open = false;

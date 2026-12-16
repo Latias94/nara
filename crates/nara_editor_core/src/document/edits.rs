@@ -189,9 +189,28 @@ fn apply_command(
         } => {
             let schema = registry.editable(&component)?;
             prefabs::check_editable_field(schema, &path)?;
+            let mut requirement: Option<crate::ColliderProduct> = None;
             for entity in entities {
                 let view = projection.before_edit(entity);
                 let inherited = prefabs::projection(scene, prefabs, registry, view, entity)?;
+                if crate::collider::mesh_slot(&component, &path) {
+                    let source = inherited.as_ref().map_or(&*scene, |p| &p.document);
+                    let kind = prefabs::row(source, entity)
+                        .and_then(|r| r.components.get(&component))
+                        .and_then(|r| r.value())
+                        .and_then(crate::ColliderProduct::for_value);
+                    requirement = Some(
+                        kind.and_then(|kind| {
+                            requirement.map_or(Some(kind), |prev| prev.intersection(kind))
+                        })
+                        .ok_or_else(|| {
+                            ComponentCodecError::invalid_field(
+                                "mesh",
+                                "a common collider product kind for this selection",
+                            )
+                        })?,
+                    );
+                }
                 prefabs::set_field(
                     scene,
                     registry,
@@ -284,7 +303,7 @@ fn apply_command(
         }
         EditorCommand::RevertPrefabOverride(edit) => {
             projection.initial = None;
-            prefabs::revert(scene, &edit)?;
+            prefabs::revert(scene, &edit, registry, prefabs)?;
         }
         EditorCommand::Batch(commands) => {
             for command in commands {

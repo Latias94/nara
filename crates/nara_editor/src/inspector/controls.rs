@@ -176,10 +176,15 @@ impl BoundField {
         &self,
         session: &EditorSession,
         edits: &[(&str, &EditMode)],
+        preview: Option<ComponentValue>,
     ) -> Result<Vec<EditorCommand>, String> {
         let mut commands = Vec::new();
         for (&entity, expected) in self.target.selection.targets.iter().zip(&self.expected) {
-            let mut value = expected.clone().ok_or(target::CHANGED)?;
+            let mut value = preview
+                .as_ref()
+                .or(expected.as_ref())
+                .cloned()
+                .ok_or(target::CHANGED)?;
             for &(port, mode) in edits {
                 value = self.edited_value(&value, port, mode)?;
             }
@@ -233,7 +238,24 @@ impl InspectorPanel {
         {
             return ControlResult::Conflict;
         }
-        let commands = match bound.commands(session, edits) {
+        let preview = if let Some(draft) = self.pending_drafts.get(&bound.draft_key())
+            && bound.kind == FieldWidgetKind::Color
+        {
+            if draft.expected != bound.expected || draft.stamp != session.stamp() {
+                return ControlResult::Conflict;
+            }
+            match bound
+                .color_seed
+                .expect("color field")
+                .parse_hex_or_rgba(&draft.text)
+            {
+                Ok(value) => Some(value),
+                Err(message) => return ControlResult::Rejected(message),
+            }
+        } else {
+            None
+        };
+        let commands = match bound.commands(session, edits, preview) {
             Ok(commands) => commands,
             Err(error) if error == target::CHANGED || error == target::SELECTION_CHANGED => {
                 return ControlResult::Conflict;

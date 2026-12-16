@@ -4,7 +4,7 @@ impl EditorApp {
         let Some(action) = action(cmd_id) else {
             return false;
         };
-        if !action.enabled(self.workspace.as_ref())
+        if !action.enabled(self.workspace.as_ref(), self.inspector_panel.has_drafts())
             || (self.viewport.dragging()
                 && matches!(
                     action.command,
@@ -34,7 +34,7 @@ impl EditorApp {
             }
             Command::Save => {
                 if let Some(ws) = &mut self.workspace {
-                    ws.save();
+                    ws.save(self.inspector_panel.draft_count());
                     changed = true;
                 }
             }

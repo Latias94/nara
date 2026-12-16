@@ -1,4 +1,5 @@
 use super::*;
+use nara_editor_core::WorkspaceSaveSummary;
 
 pub(super) fn new_untitled(registry: EditorRegistry) -> Result<EditorSession> {
     let id = DocumentId::try_from_uuid(uuid::Uuid::new_v4())?;
@@ -31,68 +32,75 @@ impl Workspace {
                 "Untitled document {id} has no path. Use Save Untitled As before closing."
             );
         }
-        self.write_documents(requirements.prefab_save_order)?;
+        let summary = self.save(drafts);
+        if let Some(error) = summary.failures.into_iter().next() {
+            return Err(error.into());
+        }
         anyhow::ensure!(
             self.prepare_close(drafts)?.is_clean(),
             "Documents remain unsaved after Save All"
         );
-        self.success("All documents saved");
         Ok(())
     }
 
-    pub fn save(&mut self) -> bool {
-        let result = self
-            .documents
-            .prepare_save_path_backed()
-            .map_err(anyhow::Error::from)
-            .and_then(|plan| self.write_documents(plan.order));
-        match result {
-            Ok(()) if self.has_dirty_untitled() => {
-                self.info("Saved named documents. Use File > Save Untitled As to save Untitled.");
-                true
-            }
-            Ok(()) => {
-                self.success("All documents saved");
-                true
-            }
-            Err(error) => {
-                self.warn(format!("{error:#}"));
-                false
-            }
-        }
-    }
-
-    fn write_documents(&mut self, order: Vec<DocumentId>) -> Result<()> {
+    pub fn save(&mut self, drafts: usize) -> WorkspaceSaveSummary {
         let selected = self.selected_asset_id();
-        let mut paths = Vec::new();
-        for id in order {
-            let tab = self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .context("Missing document tab")?;
-            let asset = tab
-                .opened_asset
-                .with_context(|| format!("{} ({id}) has no asset identity", tab.title))?;
-            let previous = self.project.asset_hint(asset);
-            let path = self
-                .project
-                .document_save_path(asset, id)
-                .with_context(|| format!("Cannot save {} ({id})", tab.title))?;
-            if self.project.asset_hint(asset) != previous {
-                self.update_asset_browser(selected);
-            }
-            paths.push((id, path));
+        let summary = self.documents.save_path_backed(
+            &mut self.project,
+            |id| self.tabs.iter().find(|tab| tab.id == id)?.opened_asset,
+            drafts,
+        );
+        if summary.asset_paths_changed {
+            self.update_asset_browser(selected);
         }
-        for (id, path) in paths {
-            self.documents
-                .save_with_hints(id, &path, |asset| self.project.asset_hint(asset))
-                .with_context(|| format!("Cannot save {} ({id})", path.display()))?;
-        }
-        Ok(())
+        self.report_save(&summary);
+        summary
     }
 
-    pub fn save_untitled_as(&mut self, path: &VfsPath) -> Result<()> {
+    fn report_save(&mut self, summary: &WorkspaceSaveSummary) {
+        let count = summary.saved_documents.len();
+        let mut messages = vec![match count {
+            0 => "0 documents written".to_owned(),
+            1 => "Saved to disk · 1 document".to_owned(),
+            n => format!("Saved to disk · {n} documents"),
+        }];
+        if !summary.cook_diagnostics.is_empty() {
+            messages.push(format!(
+                "Saved with cook-blocking errors ({})",
+                summary.cook_diagnostics.len()
+            ));
+            for (id, diagnostic) in &summary.cook_diagnostics {
+                self.warn(format!(
+                    "{id} · {} ({}) · {} {}",
+                    diagnostic.name, diagnostic.entity, diagnostic.component, diagnostic.message
+                ));
+            }
+        }
+        if summary.pending_drafts != 0 {
+            messages.push(format!(
+                "{} unapplied Inspector draft{}. Apply, then Save again.",
+                summary.pending_drafts,
+                if summary.pending_drafts == 1 { "" } else { "s" }
+            ));
+        }
+        if summary.dirty_untitled != 0 {
+            messages.push(format!(
+                "{} unsaved. Use File > Save Untitled As.",
+                summary.dirty_untitled
+            ));
+        }
+        messages.extend(summary.warnings.iter().cloned());
+        for failure in &summary.failures {
+            messages.push(format!("Save failed · {failure}"));
+        }
+        if messages.len() == 1 {
+            self.success(&messages[0]);
+        } else {
+            self.warn(messages.join(" · "));
+        }
+    }
+
+    pub fn save_untitled_as(&mut self, path: &VfsPath, drafts: usize) -> Result<()> {
         let index = self
             .tabs
             .iter()
@@ -100,7 +108,9 @@ impl Workspace {
             .context("There is no Untitled tab to save")?;
         let id = self.tabs[index].id;
         let selected = self.selected_asset_id();
-        let asset = self.documents.save_new_scene(&mut self.project, id, path)?;
+        let (asset, summary) =
+            self.documents
+                .save_new_scene(&mut self.project, id, path, drafts)?;
         let tab = &mut self.tabs[index];
         tab.opened_asset = Some(asset);
         tab.title = path
@@ -110,7 +120,7 @@ impl Workspace {
             .unwrap_or("Scene")
             .to_owned();
         self.update_asset_browser(selected);
-        self.success(&format!("Saved {path}"));
+        self.report_save(&summary);
         self.request_preview_assets();
         Ok(())
     }

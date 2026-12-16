@@ -702,6 +702,9 @@ fn unavailable() -> String {
 }
 
 fn text_shape(shape: &ComponentValueShape) -> bool {
+    if crate::value_draft::array_text(shape) {
+        return true;
+    }
     match shape {
         ComponentValueShape::Scalar { kind, .. } => {
             !matches!(kind, ComponentValueKind::Null | ComponentValueKind::Bool)

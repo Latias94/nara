@@ -98,7 +98,7 @@ impl EditorApp {
         };
         if action == FileAction::SaveUntitled {
             let path = VfsPath::new(path)?;
-            ws.save_untitled_as(&path)?;
+            ws.save_untitled_as(&path, self.inspector_panel.draft_count())?;
         } else {
             anyhow::ensure!(
                 !self.inspector_panel.has_drafts(),

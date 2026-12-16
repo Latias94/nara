@@ -2,10 +2,11 @@ use super::*;
 use anyhow::{Context, Result, ensure};
 use nara_asset::{
     AssetPathScope, ImportContext, ImportDependencyIo, ImporterRegistry, NpakEntryKind,
-    model::{Material3dAsset, MeshAsset, ModelAsset, MorphDelta3d, SkeletonAsset},
+    model::{Material3dAsset, MeshAsset, MeshTopology, ModelAsset, MorphDelta3d, SkeletonAsset},
     source::ProjectAssetSource,
 };
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
+use nara_editor_core::{ColliderProduct, EditorProject, ModelProducts, ModelRequirement};
 use nara_render_3d::SkinnedMesh;
 use nara_scene::spatial::Transform3d;
 
@@ -18,6 +19,7 @@ pub(in crate::viewport) struct PreparedModel {
     pub model: ModelAsset,
     pub transforms: Vec<Transform3d>,
     pub meshes: HashMap<AssetProductRef, MeshAsset>,
+    convex_hulls: Vec<AssetProductRef>,
     pub materials: HashMap<AssetProductRef, Material3dAsset>,
     pub images: HashMap<AssetProductRef, ImageAsset>,
     pub bounds: Aabb3d,
@@ -47,6 +49,163 @@ impl Companion {
                     })
                     .is_ok_and(|bytes| blake3::hash(&bytes) == expected)
             })
+    }
+}
+
+/// A per-project LRU for assignments and diagnostics, including sources which
+/// have no visible model instance. PreparedModel checks source, meta and sidecars.
+#[derive(Default)]
+pub(crate) struct CollisionModels(
+    std::sync::Mutex<std::collections::VecDeque<(AssetProductRef, Arc<PreparedModel>)>>,
+);
+
+impl CollisionModels {
+    fn load(&self, project: &EditorProject, id: AssetId) -> Result<Arc<PreparedModel>> {
+        ensure!(
+            project.asset_importer(id) == Some(nara_asset::MODEL_IMPORTER),
+            "Select a model containing collision geometry"
+        );
+        let reference = AssetProductRef::primary(id);
+        let root = AssetSourcePath::new(project.manifest().paths.assets.as_str())?;
+        let previous = self
+            .0
+            .lock()
+            .expect("model cache")
+            .iter()
+            .find(|(key, _)| *key == reference)
+            .map(|(_, v)| Arc::clone(v));
+        let model = PreparedModel::load(
+            reference,
+            &DirAssetSource::new(project.directory())?,
+            project.asset_database(),
+            &AssetPathScope::under(root),
+            previous.as_ref(),
+        )?;
+        let mut cache = self.0.lock().expect("model cache");
+        cache.retain(|(key, _)| *key != reference);
+        cache.push_front((reference, Arc::clone(&model)));
+        cache.truncate(4);
+        Ok(model)
+    }
+}
+
+fn triangles(mesh: &MeshAsset) -> bool {
+    if mesh.topology() != MeshTopology::TriangleList {
+        return false;
+    }
+    let mut indices = mesh.indices().iter();
+    let mut valid = false;
+    while let (Some(a), Some(b), Some(c)) = (indices.next(), indices.next(), indices.next()) {
+        let [a, b, c] = [a, b, c].map(|i| mesh.positions()[i as usize]);
+        let area = (b - a).cross(c - a).length_squared();
+        if !area.is_finite() {
+            return false;
+        }
+        valid |= area > 0.;
+    }
+    valid
+}
+
+fn select_mesh<'a, K>(
+    mut meshes: impl Iterator<Item = (K, &'a MeshAsset)>,
+    strict: bool,
+) -> Result<K, String> {
+    meshes
+        .find(|(_, mesh)| !strict || triangles(mesh))
+        .map(|(key, _)| key)
+        .ok_or_else(|| {
+            if strict {
+                "mesh_trimesh requires a TriangleList mesh with non-degenerate triangles".into()
+            } else {
+                "Selected model has no mesh".into()
+            }
+        })
+}
+
+impl ModelProducts for CollisionModels {
+    fn select(
+        &self,
+        project: &EditorProject,
+        id: AssetId,
+        kind: ColliderProduct,
+    ) -> Result<AssetProductRef, String> {
+        let model = self.load(project, id).map_err(|e| format!("{e:#}"))?;
+        let nodes = model.model.nodes();
+        match kind {
+            ColliderProduct::MeshBounds | ColliderProduct::MeshTrimesh => select_mesh(
+                nodes
+                    .iter()
+                    .flat_map(|n| &n.primitives)
+                    .filter_map(|p| Some((p.mesh, model.meshes.get(&p.mesh)?))),
+                kind == ColliderProduct::MeshTrimesh,
+            ),
+            ColliderProduct::ConvexHullSet => nodes
+                .iter()
+                .filter_map(|n| n.convex_hull_product())
+                .find(|key| model.convex_hulls.contains(key))
+                .ok_or_else(|| {
+                    "Selected model has no convex hull set. Import it with convex decomposition."
+                        .into()
+                }),
+        }
+    }
+    fn check(
+        &self,
+        project: &EditorProject,
+        key: AssetProductRef,
+        requirement: ModelRequirement,
+    ) -> Result<(), String> {
+        let model = self
+            .load(project, key.source_id())
+            .map_err(|e| format!("{e:#}"))?;
+        match requirement {
+            ModelRequirement::Collider(ColliderProduct::ConvexHullSet) => {
+                if !model.convex_hulls.contains(&key) {
+                    return Err("missing NCVX convex hull product or wrong product kind".into());
+                }
+            }
+            ModelRequirement::Collider(kind) => {
+                let mesh = model
+                    .meshes
+                    .get(&key)
+                    .ok_or("missing mesh product or wrong product kind")?;
+                select_mesh(
+                    std::iter::once(((), mesh)),
+                    kind == ColliderProduct::MeshTrimesh,
+                )?;
+            }
+            ModelRequirement::Model {
+                convex_hulls,
+                triangles: require_triangles,
+            } if convex_hulls || require_triangles => {
+                let mut found = false;
+                for node in model.model.nodes() {
+                    if node
+                        .primitives
+                        .iter()
+                        .any(|p| model.meshes.get(&p.mesh).is_some_and(triangles))
+                    {
+                        found = true;
+                        if convex_hulls
+                            && !node
+                                .convex_hull_product()
+                                .is_some_and(|k| model.convex_hulls.contains(&k))
+                        {
+                            return Err(
+                                "missing NCVX convex hull product for a triangle mesh node".into(),
+                            );
+                        }
+                    }
+                }
+                if !found {
+                    return Err(
+                        "model collision requires a non-degenerate TriangleList mesh".into(),
+                    );
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
@@ -105,11 +264,16 @@ impl PreparedModel {
         let model = ModelAsset::from_cooked(&bundle.primary().bytes)?;
         let mut skeletons = HashMap::new();
         let mut meshes = HashMap::new();
+        let mut convex_hulls = Vec::new();
         let mut materials = HashMap::new();
         let mut images = HashMap::new();
         for product in bundle.subproducts() {
             let key = product.reference;
             match product.kind {
+                kind if kind == nara_asset::convex_hull::convex_collision_kind() => {
+                    nara_asset::convex_hull::ConvexHullSetAsset::from_cooked(&product.bytes)?;
+                    convex_hulls.push(key)
+                }
                 NpakEntryKind::Skeleton => {
                     skeletons.insert(key, SkeletonAsset::from_cooked(&product.bytes)?);
                 }
@@ -218,6 +382,7 @@ impl PreparedModel {
             model,
             transforms,
             meshes,
+            convex_hulls,
             materials,
             images,
             bounds: bounds.context("model has no mesh geometry")?,
@@ -462,5 +627,68 @@ impl PreviewAssets {
                 .insert(key, image.content_hash().as_bytes());
             self.surfaces.images.insert(key, image);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn triangle_selection_skips_lines_and_degenerate_faces() {
+        use nara_asset::model::Indices;
+        let points = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+        let line = MeshAsset::from_streams(
+            points.clone(),
+            Indices::U32(vec![0, 1]),
+            Default::default(),
+            MeshTopology::LineList,
+            vec![],
+        )
+        .unwrap();
+        let flat = MeshAsset::new(points.clone(), vec![0, 0, 0], Default::default()).unwrap();
+        let tri = MeshAsset::new(points, vec![0, 1, 2], Default::default()).unwrap();
+        let mesh = ColliderProduct::MeshBounds;
+        let strict = mesh.intersection(ColliderProduct::MeshTrimesh).unwrap();
+        assert_eq!(strict, ColliderProduct::MeshTrimesh);
+        assert!(mesh.intersection(ColliderProduct::ConvexHullSet).is_none());
+        assert_eq!(
+            select_mesh([(0, &line), (1, &tri)].into_iter(), true).unwrap(),
+            1
+        );
+        assert_eq!(
+            select_mesh([(0, &line), (1, &tri)].into_iter(), false).unwrap(),
+            0
+        );
+        for invalid in [&line, &flat] {
+            assert!(
+                select_mesh([(0, invalid)].into_iter(), true)
+                    .unwrap_err()
+                    .contains("TriangleList")
+            );
+        }
+    }
+    #[test]
+    fn collision_only_model_cache_reuses_import_and_rechecks_the_source() {
+        let root = crate::workspace::copy_vault_project();
+        let project = EditorProject::open(root.path()).unwrap();
+        let id = project
+            .asset_reference(&VfsPath::new("relay-robot.glb").unwrap())
+            .unwrap()
+            .id;
+        let cache = CollisionModels::default();
+        let first = cache.load(&project, id).unwrap();
+        assert!(Arc::ptr_eq(&first, &cache.load(&project, id).unwrap()));
+        let sidecar = project.asset_directory().join("relay-robot.glb.meta");
+        let original = std::fs::read(&sidecar).unwrap();
+        std::fs::write(&sidecar, b"invalid").unwrap();
+        assert!(cache.load(&project, id).is_err());
+        std::fs::write(&sidecar, original).unwrap();
+        assert!(Arc::ptr_eq(&first, &cache.load(&project, id).unwrap()));
+        std::fs::write(
+            project.asset_directory().join("relay-robot.glb"),
+            b"invalid",
+        )
+        .unwrap();
+        assert!(cache.load(&project, id).is_err());
     }
 }

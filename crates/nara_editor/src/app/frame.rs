@@ -25,7 +25,7 @@ impl EditorApp {
             set_bool(
                 store,
                 binding,
-                action(id).is_some_and(|a| a.enabled(Some(ws))),
+                action(id).is_some_and(|a| a.enabled(Some(ws), self.inspector_panel.has_drafts())),
             );
         }
         set_str(
@@ -50,6 +50,7 @@ impl EditorApp {
             "nara.scene.menus",
             menu_bar_items(
                 self.workspace.as_ref(),
+                self.inspector_panel.has_drafts(),
                 self.viewport.can_cycle_shading_3d(),
             ),
         );
@@ -57,6 +58,7 @@ impl EditorApp {
             &mut self.palette_index,
             get_str(store, "nara.palette.query").unwrap_or(""),
             self.workspace.as_ref(),
+            self.inspector_panel.has_drafts(),
             self.viewport.can_cycle_shading_3d(),
         );
         set_value(store, "nara.palette.rows", rows);
@@ -84,6 +86,7 @@ impl EditorApp {
                 "nara.scene.tools",
                 toolbar_items(
                     Some(ws),
+                    self.inspector_panel.has_drafts(),
                     self.viewport.show_grid,
                     self.viewport.show_colliders,
                 ),
@@ -158,10 +161,14 @@ impl EditorApp {
             set_str(
                 store,
                 "nara.prefab.detail",
-                format!(
-                    "Apply {} to the shared prefab and clear this override? Undo restores both documents.",
-                    edit.address
-                ),
+                if edit.includes_geometry() {
+                    "Apply the shape and its geometry to the shared prefab? Undo restores both documents.".to_owned()
+                } else {
+                    format!(
+                        "Apply {} to the shared prefab and clear this override? Undo restores both documents.",
+                        edit.address
+                    )
+                },
             );
         }
     }

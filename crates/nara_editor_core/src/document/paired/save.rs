@@ -13,6 +13,30 @@ pub struct SavePlan {
     pub order: Vec<DocumentId>,
 }
 
+/// Disk writes, pending work and semantic failures are independent outcomes.
+#[derive(Debug, Default)]
+pub struct WorkspaceSaveSummary {
+    pub saved_documents: Vec<DocumentId>,
+    pub asset_paths_changed: bool,
+    pub dirty_untitled: usize,
+    pub pending_drafts: usize,
+    pub cook_diagnostics: Vec<(DocumentId, crate::CookDiagnostic)>,
+    pub warnings: Vec<String>,
+    pub failures: Vec<WorkspaceSaveError>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceSaveError {
+    #[error("Could not plan document writes · {0}")]
+    Plan(#[from] EditorError),
+    #[error("Cannot resolve document {0} · {1}")]
+    Resolve(DocumentId, #[source] Box<crate::ProjectError>),
+    #[error("Cannot save document {0} · {1}")]
+    Write(DocumentId, #[source] Box<EditorError>),
+    #[error("Cannot validate saved document {0} · {1}")]
+    Validate(DocumentId, #[source] Box<EditorError>),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct CloseRequirements {
     pub dirty_documents: Vec<DocumentId>,
@@ -31,6 +55,130 @@ impl CloseRequirements {
 }
 
 impl DocumentWorkspace {
+    /// Resolve all named destinations before writing in dependency order. Stop on
+    /// the first failure so a dependent cannot be saved ahead of its prerequisite.
+    pub fn save_path_backed(
+        &mut self,
+        project: &mut crate::EditorProject,
+        asset_for: impl Fn(DocumentId) -> Option<AssetId>,
+        pending_drafts: usize,
+    ) -> WorkspaceSaveSummary {
+        let mut saved = Vec::new();
+        let mut moved = false;
+        let result = (|| -> Result<(), WorkspaceSaveError> {
+            let mut paths = Vec::new();
+            for id in self.prepare_save_path_backed()?.order {
+                let asset = asset_for(id)
+                    .ok_or_else(|| WorkspaceSaveError::Write(id, Box::new(EditorError::NoPath)))?;
+                let previous = project.asset_hint(asset);
+                let path = project
+                    .document_save_path(asset, id)
+                    .map_err(|e| WorkspaceSaveError::Resolve(id, Box::new(e)))?;
+                moved |= project.asset_hint(asset) != previous;
+                paths.push((id, path));
+            }
+            for (id, path) in paths {
+                self.save_with_hints(id, &path, |asset| project.asset_hint(asset))
+                    .map_err(|e| WorkspaceSaveError::Write(id, Box::new(e)))?;
+                saved.push(id);
+            }
+            Ok(())
+        })();
+        let mut summary = self.save_summary(project, saved, pending_drafts);
+        summary.asset_paths_changed = moved;
+        summary.failures.extend(result.err());
+        summary
+    }
+
+    /// Inspect the final saved prefab graph, even if a later write in the plan failed.
+    fn save_summary(
+        &self,
+        project: &crate::EditorProject,
+        saved_documents: Vec<DocumentId>,
+        pending_drafts: usize,
+    ) -> WorkspaceSaveSummary {
+        let mut summary = WorkspaceSaveSummary {
+            saved_documents,
+            pending_drafts,
+            dirty_untitled: self
+                .sessions
+                .values()
+                .filter(|s| s.is_dirty() && s.document.path().is_none())
+                .count(),
+            ..Default::default()
+        };
+        let changed: BTreeSet<_> = self
+            .sources
+            .iter()
+            .filter_map(|(asset, id)| summary.saved_documents.contains(id).then_some(*asset))
+            .collect();
+        let open: BTreeMap<_, _> = self
+            .sources
+            .iter()
+            .filter_map(|(&asset, id)| {
+                Some((asset, self.sessions[id].document.saved_scene.as_deref()?))
+            })
+            .collect();
+        for (&id, session) in &self.sessions {
+            let saved = session.document.saved_scene.as_deref();
+            let source = saved.unwrap_or(&session.document.scene);
+            let written = summary.saved_documents.contains(&id);
+            if !written && changed.is_empty() && pending_drafts == 0 {
+                continue;
+            }
+            let mut library = session.prefabs.clone();
+            for (&asset, &doc) in &open {
+                library.insert(asset, doc.clone());
+            }
+            let deps = dependencies(source, [&library, &library]);
+            if pending_drafts > 0 && deps.iter().any(|a| !open.contains_key(a)) {
+                let disk = project.reload_workspace_prefabs(
+                    [source],
+                    session.registry.catalog().components(),
+                    &open,
+                );
+                if !disk.is_ok_and(|fresh| {
+                    fresh
+                        .iter()
+                        .all(|(asset, doc)| library.get(asset) == Some(doc))
+                }) {
+                    summary.warnings.push(format!(
+                        "{id} · Unopened prefab dependencies changed on disk or could not be read. \
+                         Drafts deferred reload. Cook diagnostics may be stale."
+                    ));
+                }
+            }
+            if !written && deps.is_disjoint(&changed) {
+                continue;
+            }
+            let result = (|| -> Result<(), EditorError> {
+                let expanded = prefabs::expand(source, &library, &session.registry)?;
+                let document = expanded.as_ref().map_or(source, |scene| &scene.document);
+                let ids: BTreeSet<_> = document.entities.iter().map(|r| r.id).collect();
+                summary.cook_diagnostics.extend(
+                    document
+                        .entities
+                        .iter()
+                        .flat_map(|row| {
+                            crate::CookDiagnostic::for_entity(row, &session.registry, |target| {
+                                ids.contains(target)
+                            })
+                            .into_iter()
+                            .chain(project.product_diagnostics(row))
+                        })
+                        .map(|d| (id, d)),
+                );
+                Ok(())
+            })();
+            if let Err(error) = result {
+                summary
+                    .failures
+                    .push(WorkspaceSaveError::Validate(id, Box::new(error)));
+            }
+        }
+        summary
+    }
+
     pub fn prepare_save_all(&self) -> Result<SavePlan, EditorError> {
         self.plan_save_all(|_| true)
     }
@@ -232,7 +380,8 @@ impl DocumentWorkspace {
         project: &mut crate::EditorProject,
         document: DocumentId,
         path: &nara_core::vfs::VfsPath,
-    ) -> Result<AssetId, crate::ProjectError> {
+        pending_drafts: usize,
+    ) -> Result<(AssetId, WorkspaceSaveSummary), crate::ProjectError> {
         self.require_idle_for_edit()?;
         let session = self.session(document)?;
         if session.document.path().is_some() || self.sources.values().any(|&id| id == document) {
@@ -258,7 +407,10 @@ impl DocumentWorkspace {
         let asset = project.write_new_scene(&mut staged, &destination)?;
         self.publish([(document, staged)], projections);
         self.prune_obligations();
-        Ok(asset)
+        Ok((
+            asset,
+            self.save_summary(project, vec![document], pending_drafts),
+        ))
     }
 
     /// Establishes a new path or saves an existing document in place.
@@ -606,10 +758,7 @@ fn value(
     if mount.asset != target.asset {
         return None;
     }
-    projected
-        .as_ref()?
-        .resolve_override(target.instance, &target.path)
-        .ok()
+    prefabs::applied_value(projected.as_deref()?, target.instance, &target.path).ok()
 }
 
 fn field_value(

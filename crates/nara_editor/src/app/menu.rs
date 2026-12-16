@@ -61,7 +61,7 @@ pub(super) fn action(id: u64) -> Option<&'static ActionDescriptor> {
 }
 
 impl ActionDescriptor {
-    pub(super) fn enabled(&self, ws: Option<&Workspace>) -> bool {
+    pub(super) fn enabled(&self, ws: Option<&Workspace>, has_drafts: bool) -> bool {
         if matches!(
             self.id,
             CMD_QUIT
@@ -80,7 +80,7 @@ impl ActionDescriptor {
         let session = ws.session();
         let idle = !session.gesture_active();
         match self.id {
-            CMD_SAVE => idle && ws.has_dirty_documents(),
+            CMD_SAVE => idle && (has_drafts || ws.has_dirty_documents()),
             CMD_SAVE_UNTITLED | CMD_DISCARD_UNTITLED => idle && ws.untitled_tab().is_some(),
             CMD_UNDO => ws.documents.undo_status(ws.active_tab().id).available,
             CMD_REDO => ws.documents.redo_status(ws.active_tab().id).available,
@@ -123,7 +123,7 @@ pub(crate) fn editor_source(source: &str) -> String {
     for action in ACTIONS.iter().filter(|a| !a.trigger.is_empty()) {
         for key in action.shortcuts {
             let trigger = action.trigger;
-            let options = if action.id == CMD_PALETTE {
+            let options = if matches!(action.id, CMD_PALETTE | CMD_SAVE) {
                 ", allow_in_text_input: true"
             } else {
                 ""
@@ -163,7 +163,11 @@ pub(super) fn viewport_shortcut(surface: SurfaceId, key: &KeyCode) -> Option<u64
 }
 
 const GROUPS: [&str; 4] = ["File", "Edit", "View", "Project"];
-pub(super) fn menu_bar_items(ws: Option<&Workspace>, shading_enabled: bool) -> UiValue {
+pub(super) fn menu_bar_items(
+    ws: Option<&Workspace>,
+    has_drafts: bool,
+    shading_enabled: bool,
+) -> UiValue {
     list(GROUPS.iter().enumerate().map(|(index, group)| {
         menu_item(
             index as u64 + 1,
@@ -176,7 +180,7 @@ pub(super) fn menu_bar_items(ws: Option<&Workspace>, shading_enabled: bool) -> U
                         a.id,
                         a.label,
                         a.shortcut().as_deref(),
-                        !a.enabled(ws) || (a.id == CMD_SHADING_3D && !shading_enabled),
+                        !a.enabled(ws, has_drafts) || (a.id == CMD_SHADING_3D && !shading_enabled),
                     )
                 })
                 .collect(),
@@ -184,7 +188,12 @@ pub(super) fn menu_bar_items(ws: Option<&Workspace>, shading_enabled: bool) -> U
     }))
 }
 
-pub(super) fn toolbar_items(ws: Option<&Workspace>, grid: bool, colliders: bool) -> UiValue {
+pub(super) fn toolbar_items(
+    ws: Option<&Workspace>,
+    has_drafts: bool,
+    grid: bool,
+    colliders: bool,
+) -> UiValue {
     list(ACTIONS.iter().filter(|a| !a.tool.is_empty()).map(|a| {
         let checked = match a.id {
             CMD_TOGGLE_GRID => Some(grid),
@@ -196,7 +205,7 @@ pub(super) fn toolbar_items(ws: Option<&Workspace>, grid: bool, colliders: bool)
             a.tool,
             a.shortcuts.first().copied().filter(|key| key.len() == 1),
             checked,
-            !a.enabled(ws),
+            !a.enabled(ws, has_drafts),
         )
     }))
 }
@@ -205,6 +214,7 @@ pub(super) fn palette_items(
     index: &mut nara_editor_core::actions::CommandPaletteIndex,
     query: &str,
     ws: Option<&Workspace>,
+    has_drafts: bool,
     shading_enabled: bool,
 ) -> UiValue {
     // ACTIONS is a static registry for the lifetime of the shell.
@@ -225,7 +235,9 @@ pub(super) fn palette_items(
             ("label", format!("{} · {}", a.group, a.label).into()),
             (
                 "disabled",
-                UiValue::Bool(!a.enabled(ws) || (a.id == CMD_SHADING_3D && !shading_enabled)),
+                UiValue::Bool(
+                    !a.enabled(ws, has_drafts) || (a.id == CMD_SHADING_3D && !shading_enabled),
+                ),
             ),
             ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
         ])
@@ -319,7 +331,7 @@ mod tests {
             assert_eq!(display_shortcut(binding, false), windows);
             assert_eq!(display_shortcut(binding, true), mac);
         }
-        let tools = toolbar_items(None, false, false);
+        let tools = toolbar_items(None, false, false, false);
         let keys: Vec<_> = tools
             .as_list()
             .unwrap()
@@ -333,7 +345,7 @@ mod tests {
     fn descriptors_cover_both_directions_of_every_command_surface() {
         let all: BTreeSet<_> = ACTIONS.iter().map(|a| a.id).collect();
         assert_eq!(all.len(), ACTIONS.len());
-        let menu = menu_bar_items(None, false);
+        let menu = menu_bar_items(None, false, false);
         let menu_ids: BTreeSet<_> = menu
             .as_list()
             .unwrap()
@@ -343,10 +355,16 @@ mod tests {
         assert_eq!(all, menu_ids);
         assert_eq!(
             all,
-            ids(&palette_items(&mut Default::default(), "", None, false))
+            ids(&palette_items(
+                &mut Default::default(),
+                "",
+                None,
+                false,
+                false
+            ))
         );
         assert_eq!(
-            ids(&toolbar_items(None, true, false)),
+            ids(&toolbar_items(None, false, true, false)),
             ACTIONS
                 .iter()
                 .filter(|a| !a.tool.is_empty())
@@ -381,7 +399,7 @@ mod tests {
         );
         let (_copy, mut ws) = crate::workspace::fixture();
         let undo_disabled = |ws: &Workspace| {
-            palette_items(&mut Default::default(), "undo", Some(ws), false)
+            palette_items(&mut Default::default(), "undo", Some(ws), false, false)
                 .as_list()
                 .unwrap()[0]
                 .as_object()

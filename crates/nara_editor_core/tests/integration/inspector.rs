@@ -485,3 +485,340 @@ fn compact_round_trip_keeps_default_authored_and_absent_optional_distinct() {
         );
     }
 }
+
+#[test]
+fn collider_geometry_is_the_intersection_of_applicable_fields() {
+    use nara_reflect::Schema;
+    use nara_scene::components::Collider3dSource;
+    let registry = EditorRegistry::new(
+        [Collider3dSource::type_schema().unwrap()],
+        Default::default(),
+    )
+    .unwrap();
+    let mut scene = document(33);
+    let cases: &[(&str, &[&str])] = &[
+        ("cuboid", &["half_extents"]),
+        ("sphere", &["radius"]),
+        ("capsule_y", &["radius", "half_height"]),
+        ("cylinder_y", &["radius", "half_height"]),
+        (
+            "heightfield",
+            &[
+                "heightfield_scale",
+                "heightfield_rows",
+                "heightfield_columns",
+                "heights",
+            ],
+        ),
+        ("trimesh", &["vertices", "indices"]),
+        ("convex_hull", &["vertices"]),
+        ("mesh_bounds", &["mesh"]),
+        ("mesh_trimesh", &["mesh"]),
+        ("convex_hull_set", &["mesh"]),
+    ];
+    for (index, &(shape, fields)) in cases.iter().enumerate() {
+        let id = entity(index as u64 + 1);
+        let mut row = SceneEntity::new(id, shape);
+        row.set(&Collider3dSource {
+            shape: shape.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        scene.entities.push(row);
+        let model = InspectorModel::new(&scene, &[id], &registry);
+        let visible: Vec<_> = model.components[0]
+            .fields
+            .iter()
+            .map(|field| field.schema.path().to_string())
+            .collect();
+        assert_eq!(visible.len(), fields.len() + 1, "{shape} {visible:?}");
+        for field in fields.iter().copied().chain(["shape"]) {
+            assert!(visible.iter().any(|f| f == field), "{shape} {visible:?}");
+        }
+        assert_eq!(model.cook_diagnostics.is_empty(), index < 4, "{shape}");
+    }
+    let model = InspectorModel::new(&scene, &[entity(1), entity(8)], &registry);
+    assert_eq!(model.components[0].fields.len(), 1);
+    assert_eq!(model.cook_diagnostics[0].entity, entity(8));
+    for (other, visible) in [(9, true), (10, false)] {
+        let model = InspectorModel::new(&scene, &[entity(8), entity(other)], &registry);
+        assert_eq!(
+            model.components[0]
+                .fields
+                .iter()
+                .any(|f| f.schema.path().top_level_field() == Some("mesh")),
+            visible
+        );
+    }
+    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry);
+    let before = session.document().scene().clone();
+    let id = AssetId::try_from_uuid(entity(50).as_uuid()).unwrap();
+    assert!(
+        session
+            .apply(nara_editor_core::EditorCommand::SetField {
+                entities: vec![entity(8), entity(1)],
+                component: ComponentTypeId::new(Collider3dSource::COMPONENT_ID),
+                path: ComponentFieldPath::from_fields(["mesh"]),
+                value: ComponentValue::AssetReference(id),
+            })
+            .is_err()
+    );
+    assert!(
+        session
+            .apply(nara_editor_core::EditorCommand::SetField {
+                entities: vec![entity(8), entity(10)],
+                component: ComponentTypeId::new(Collider3dSource::COMPONENT_ID),
+                path: ComponentFieldPath::from_fields(["mesh"]),
+                value: ComponentValue::AssetReference(id)
+            })
+            .is_err()
+    );
+    assert_eq!(*session.document().scene(), before);
+    assert!(!session.can_undo());
+}
+
+#[test]
+fn collider_shape_and_geometry_are_one_transaction_even_on_a_prefab() {
+    use nara_editor_core::EditorCommand;
+    use nara_reflect::Schema;
+    use nara_scene::components::Collider3dSource;
+    let registry = EditorRegistry::new(
+        [Collider3dSource::type_schema().unwrap()],
+        Default::default(),
+    )
+    .unwrap();
+    let prefab_id = AssetId::try_from_uuid(entity(42).as_uuid()).unwrap();
+    let mut prefab = document(32);
+    let mut template = SceneEntity::new(entity(11), "Template");
+    template.set(&Collider3dSource::default()).unwrap();
+    prefab.entities.push(template);
+    let mut scene = document(31);
+    scene.assets.insert(
+        "template".into(),
+        SceneAssetRecord {
+            id: prefab_id,
+            hint: VfsPath::new("template.prefab.ron").unwrap(),
+        },
+    );
+    let mut inherited = SceneEntity::new(entity(1), "Inherited");
+    inherited.prefab = Some(PrefabInstance::new(prefab_id));
+    scene.entities.push(inherited);
+    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry);
+    session.set_prefabs([(prefab_id, prefab)].into()).unwrap();
+    let set = |field: &str, value| EditorCommand::SetField {
+        component: ComponentTypeId::new(Collider3dSource::COMPONENT_ID),
+        entities: vec![entity(1)],
+        path: ComponentFieldPath::from_fields([field]),
+        value,
+    };
+    let shape = |name: &str| set("shape", ComponentValue::String(name.into()));
+    let mesh = AssetId::try_from_uuid(entity(51).as_uuid()).unwrap();
+    let before = session.document().scene().clone();
+    assert!(
+        session
+            .apply(EditorCommand::Batch(vec![
+                EditorCommand::DeclareAsset(SceneAssetRecord {
+                    id: mesh,
+                    hint: VfsPath::new("mesh.glb").unwrap()
+                }),
+                shape("mesh_bounds"),
+                set("mesh", ComponentValue::AssetReference(mesh)),
+            ]))
+            .unwrap()
+    );
+    let collider = |session: &EditorSession| {
+        session.preview_scene().entities[0]
+            .typed::<Collider3dSource>()
+            .unwrap()
+            .unwrap()
+    };
+    let paired = collider(&session);
+    paired.validate().unwrap();
+    assert_eq!(paired.mesh.unwrap().source_id(), mesh);
+    assert!(session.undo().unwrap());
+    assert_eq!(*session.document().scene(), before);
+    assert!(session.redo().unwrap());
+    assert!(session.apply(shape("cuboid")).unwrap());
+    assert_eq!(collider(&session), Collider3dSource::default());
+    assert!(session.undo().unwrap());
+    assert_eq!(collider(&session), paired);
+    assert!(session.redo().unwrap());
+    assert_eq!(collider(&session), Collider3dSource::default());
+}
+
+#[test]
+fn collider_inheritance_revert_and_paired_apply_round_trip_through_disk() {
+    use nara_editor_core::{DocumentWorkspace, EditorCommand};
+    use nara_reflect::Schema;
+    use nara_scene::components::Collider3dSource;
+    let registry = EditorRegistry::new(
+        [Collider3dSource::type_schema().unwrap()],
+        Default::default(),
+    )
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("test.scene.ron");
+    let template = temp.path().join("base.prefab.ron");
+    let prefab_id = AssetId::try_from_uuid(entity(42).as_uuid()).unwrap();
+    let mesh = AssetId::try_from_uuid(entity(43).as_uuid()).unwrap();
+    let mut prefab = document(32);
+    let mut root = SceneEntity::new(entity(11), "Root");
+    root.set(&Collider3dSource {
+        shape: "mesh_bounds".into(),
+        mesh: Some(nara_asset::AssetProductRef::primary(mesh)),
+        ..Default::default()
+    })
+    .unwrap();
+    prefab.entities.push(root);
+    let alias = SceneAssetRecord {
+        id: mesh,
+        hint: VfsPath::new("mesh.glb").unwrap(),
+    };
+    prefab.assets.insert("mesh".into(), alias.clone());
+    let mut scene = document(31);
+    scene.assets.insert(
+        "base".into(),
+        SceneAssetRecord {
+            id: prefab_id,
+            hint: VfsPath::new("base.prefab.ron").unwrap(),
+        },
+    );
+    for id in [1, 2] {
+        let mut mount = SceneEntity::new(entity(id), "Mount");
+        mount.prefab = Some(PrefabInstance::new(prefab_id));
+        scene.entities.push(mount);
+    }
+    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry.clone());
+    session
+        .set_prefabs([(prefab_id, prefab.clone())].into())
+        .unwrap();
+    session.save_as(&file).unwrap();
+    let mut source = EditorSession::new(EditorDocument::new(prefab).unwrap(), registry);
+    source.save_as(&template).unwrap();
+    let mut ws = DocumentWorkspace::new();
+    let source = ws.open_prefab(prefab_id, source).unwrap();
+    let scene = ws.open_scene(session).unwrap();
+    let set = |field: &str, value| EditorCommand::SetField {
+        component: ComponentTypeId::new(Collider3dSource::COMPONENT_ID),
+        entities: vec![entity(1)],
+        path: ComponentFieldPath::from_fields([field]),
+        value,
+    };
+    let shape = |name: &str| set("shape", ComponentValue::String(name.into()));
+    let edit = |ws: &DocumentWorkspace, field: &str| {
+        ws.session(scene)
+            .unwrap()
+            .prefab_overrides(entity(1))
+            .into_iter()
+            .find(|e| e.path().field().top_level_field() == Some(field))
+            .unwrap()
+    };
+    let cook = || {
+        let scene = EditorDocument::open(&file).unwrap();
+        nara_scene::cook::cook_scene(scene.scene(), &Default::default(), |_| {
+            EditorDocument::open(&template).map(|d| d.scene().clone())
+        })
+        .unwrap();
+    };
+    ws.apply(scene, shape("cuboid")).unwrap();
+    ws.save(scene).unwrap();
+    ws.apply(
+        scene,
+        EditorCommand::RevertPrefabOverride(edit(&ws, "shape")),
+    )
+    .unwrap();
+    assert!(
+        ws.session(scene)
+            .unwrap()
+            .prefab_overrides(entity(1))
+            .is_empty()
+    );
+    ws.save(scene).unwrap();
+    cook();
+    assert!(ws.undo(scene).unwrap());
+    assert_eq!(
+        ws.session(scene).unwrap().prefab_overrides(entity(1)).len(),
+        2
+    );
+    assert!(ws.redo(scene).unwrap());
+    for name in ["cuboid", "mesh_bounds"] {
+        ws.apply(scene, shape(name)).unwrap();
+        if name == "mesh_bounds" {
+            assert!(ws.prepare_prefab_apply(scene, &edit(&ws, "shape")).is_err());
+            ws.apply(
+                scene,
+                EditorCommand::Batch(vec![
+                    EditorCommand::DeclareAsset(alias.clone()),
+                    set("mesh", ComponentValue::AssetReference(mesh)),
+                ]),
+            )
+            .unwrap();
+        }
+        assert!(ws.prepare_prefab_apply(scene, &edit(&ws, "mesh")).is_err());
+        ws.save(scene).unwrap();
+        let plan = ws.prepare_prefab_apply(scene, &edit(&ws, "shape")).unwrap();
+        ws.confirm_prefab_apply(plan).unwrap();
+        let verify = |ws: &DocumentWorkspace| {
+            assert!(
+                ws.session(scene)
+                    .unwrap()
+                    .prefab_overrides(entity(1))
+                    .is_empty()
+            );
+            for id in [source, scene] {
+                for row in &ws.session(id).unwrap().preview_scene().entities {
+                    let c = row.typed::<Collider3dSource>().unwrap().unwrap();
+                    c.validate().unwrap();
+                    assert_eq!(c.shape, name);
+                }
+            }
+        };
+        verify(&ws);
+        assert!(ws.undo(source).unwrap());
+        assert_eq!(
+            ws.session(scene).unwrap().prefab_overrides(entity(1)).len(),
+            2
+        );
+        assert!(ws.redo(scene).unwrap());
+        verify(&ws);
+        assert_eq!(ws.save_prerequisites(scene).unwrap(), [source]);
+        for id in ws.prepare_save_all().unwrap().order {
+            ws.save(id).unwrap();
+        }
+        cook();
+    }
+}
+
+#[test]
+fn degenerate_colliders_are_diagnosed_before_cook() {
+    use nara_core::{Vec2, Vec3};
+    use nara_reflect::Schema;
+    use nara_scene::components::{Collider3dSource, ColliderSource};
+    let registry = EditorRegistry::new(
+        [
+            ColliderSource::type_schema().unwrap(),
+            Collider3dSource::type_schema().unwrap(),
+        ],
+        Default::default(),
+    )
+    .unwrap();
+    let mut scene = document(39);
+    for (i, radius) in [Some(0.), None].into_iter().enumerate() {
+        let mut row = SceneEntity::new(entity(i as u64 + 1), "Invalid");
+        row.set(&ColliderSource {
+            radius,
+            half_extents: Vec2::ZERO,
+        })
+        .unwrap();
+        row.set(&Collider3dSource {
+            shape: if i == 0 { "convex_hull" } else { "trimesh" }.into(),
+            vertices: vec![Vec3::ZERO; 4],
+            indices: nara_reflect::PackedU32(vec![0, 0, 0]),
+            ..Default::default()
+        })
+        .unwrap();
+        scene.entities.push(row);
+    }
+    let model = InspectorModel::new(&scene, &[entity(1), entity(2)], &registry);
+    assert_eq!(model.cook_diagnostics.len(), 4);
+}
