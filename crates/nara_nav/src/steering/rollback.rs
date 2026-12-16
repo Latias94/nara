@@ -20,6 +20,7 @@ impl NavAgent3d {
             && match (&self.plan, &other.plan) {
                 (Some(PlanStamp::Standalone(a)), Some(PlanStamp::Standalone(b))) => {
                     Arc::ptr_eq(&a.revision, &b.revision)
+                        && Arc::ptr_eq(&a.removal_revision, &b.removal_revision)
                         && Arc::ptr_eq(&a.surface_revision, &b.surface_revision)
                 }
                 (Some(PlanStamp::Tiled(a)), Some(PlanStamp::Tiled(b))) => {
@@ -60,7 +61,6 @@ impl NavAgent3d {
             self.partial,
             self.unreachable,
             self.invalidated,
-            self.traversing_link,
         ] {
             digest.push_bool(value);
         }
@@ -68,6 +68,7 @@ impl NavAgent3d {
         digest.push_vec3(self.velocity)?;
         digest.push_vec3(self.desired_velocity)?;
         optional(digest, self.target, dvec3)?;
+        optional(digest, self.return_anchor, dvec3)?;
         optional(
             digest,
             self.motion_remainder,
@@ -91,6 +92,9 @@ impl NavAgent3d {
                 digest.push_bool(
                     query.is_some_and(|query| Arc::ptr_eq(&plan.revision, query.revision())),
                 );
+                digest.push_bool(query.is_some_and(|query| {
+                    Arc::ptr_eq(&plan.removal_revision, query.removal_revision())
+                }));
                 digest.push_bool(query.is_some_and(|query| {
                     Arc::ptr_eq(&plan.surface_revision, query.carve_revision())
                 }));

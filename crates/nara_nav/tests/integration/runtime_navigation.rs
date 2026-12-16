@@ -6,8 +6,8 @@ use nara_core::{Quat, Vec3};
 use nara_ecs::Entity;
 use nara_nav::{
     MotionMode, Nav3dPlugin, NavAgent3d, NavAreaId, NavAreaMask, NavMesh3dAsset, NavMesh3dQuery,
-    NavObstacle3d, NavQueryError, NavQueryFilter, NavRaycastOutcome3d, NavReachability,
-    OffMeshLink3d,
+    NavObstacle3d, NavPathStatus, NavQueryError, NavQueryFilter, NavRaycastOutcome3d,
+    NavReachability, OffMeshLink3d,
 };
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d};
 
@@ -783,8 +783,147 @@ fn disabled_repath_stops_an_invalid_route_and_lower_carves_spare_the_upper_floor
     assert!(nav(&app).find_path(start, goal, 0.0).is_none());
 }
 
+fn bridge(z: f32) -> OffMeshLink3d {
+    link(ground(9., z), ground(16., z), 1., NavAreaId(0), z as u32)
+}
+
+fn banks() -> NavMesh3dQuery {
+    query(rectangles(&[
+        (Vec3::ZERO, ground(10., 12.)),
+        (ground(15., 0.), ground(25., 12.)),
+    ]))
+}
+
+fn walkers(app: &mut App, count: usize, goal: Vec3) -> Vec<Entity> {
+    (0..count)
+        .map(|_| {
+            spawn(
+                app,
+                ground(1., 1.),
+                NavAgent3d::autonomous(goal)
+                    .with_radius(0.)
+                    .with_speed(1.)
+                    .with_acceleration(0.),
+            )
+        })
+        .collect()
+}
+
+fn assert_moving(app: &App, ids: &[Entity]) {
+    for &id in ids {
+        assert_eq!(agent(app, id).path_status(), NavPathStatus::Following);
+        assert!(agent(app, id).velocity().length() > 0.9);
+    }
+}
+
 #[test]
-fn the_plugin_crosses_a_link_and_finishes_a_committed_crossing_after_removal() {
+fn unused_bridge_removal_never_stalls_256_locals_or_consumes_a_search_slot() {
+    let mut nav = banks();
+    let direct = nav.add_off_mesh_link(bridge(1.), 0.).unwrap();
+    let mut app = app(nav);
+    let locals = walkers(&mut app, 288, ground(8., 1.));
+    for _ in 0..9 {
+        tick(&mut app);
+    }
+    assert_moving(&app, &locals);
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NavMesh3dQuery>()
+            .remove_off_mesh_link(direct)
+    );
+    // The 256 older searches sort before these explicit repeat requests.
+    for &id in &locals[256..] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<NavAgent3d>(id)
+            .unwrap()
+            .set_destination(ground(8.5, 1.));
+    }
+    for step in 0..10 {
+        if step == 1 {
+            obstacle(&mut app, ground(21., 2.), 0.2, true);
+        }
+        tick(&mut app);
+        assert_moving(&app, &locals);
+    }
+}
+
+#[test]
+fn mixed_banks_only_queue_crossers_and_use_the_alternate_bridge() {
+    let mut nav = banks();
+    let direct = nav.add_off_mesh_link(bridge(1.), 0.).unwrap();
+    nav.add_off_mesh_link(bridge(9.), 0.).unwrap();
+    let mut app = app(nav);
+    let locals = walkers(&mut app, 64, ground(8., 1.));
+    let crossers = walkers(&mut app, 64, ground(23., 1.));
+    for _ in 0..4 {
+        tick(&mut app);
+    }
+    assert!(
+        crossers
+            .iter()
+            .all(|&id| agent(&app, id).remaining().contains(&bridge(1.).start))
+    );
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NavMesh3dQuery>()
+            .remove_off_mesh_link(direct)
+    );
+    for expected_pending in [32, 0, 0, 0] {
+        tick(&mut app);
+        assert_moving(&app, &locals);
+        let mut pending = 0;
+        for &id in &crossers {
+            let a = agent(&app, id);
+            assert!(!a.remaining().contains(&bridge(1.).start));
+            if a.has_path() {
+                assert!(a.remaining().contains(&bridge(9.).start));
+                assert_eq!(a.path_status(), NavPathStatus::Following);
+                assert!(a.velocity().z > 0.);
+            } else {
+                pending += 1;
+                assert_eq!(a.path_status(), NavPathStatus::Pending);
+                assert_eq!(a.velocity(), Vec3::ZERO);
+            }
+        }
+        assert_eq!(pending, expected_pending);
+    }
+}
+
+#[test]
+fn adding_a_shortcut_upgrades_32_walkers_per_step_without_stalling_the_rest() {
+    let mut nav = banks();
+    nav.add_off_mesh_link(bridge(9.), 0.).unwrap();
+    let mut app = app(nav);
+    let ids = walkers(&mut app, 96, ground(23., 1.));
+    for _ in 0..3 {
+        tick(&mut app);
+    }
+    assert!(
+        ids.iter()
+            .all(|&id| agent(&app, id).remaining().contains(&bridge(9.).start))
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NavMesh3dQuery>()
+        .add_off_mesh_link(bridge(1.), 0.)
+        .unwrap();
+    for expected in [32, 64, 96] {
+        tick(&mut app);
+        assert_moving(&app, &ids);
+        assert_eq!(
+            ids.iter()
+                .filter(|&&id| agent(&app, id).remaining().contains(&bridge(1.).start))
+                .count(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn interrupted_crossing_returns_to_takeoff_and_finishes_via_the_detour() {
     let (start, goal) = (ground(0.5, 0.5), Vec3::new(6.5, 1.0, 0.5));
     let (takeoff, landing) = (ground(1.75, 0.5), Vec3::new(5.25, 1.0, 0.5));
     let mut navigation = query(rectangles(&[
@@ -794,33 +933,46 @@ fn the_plugin_crosses_a_link_and_finishes_a_committed_crossing_after_removal() {
     let id = navigation
         .add_off_mesh_link(link(takeoff, landing, 1.0, NavAreaId(0), 87), 0.0)
         .unwrap();
+    let alternate = link(takeoff + Vec3::Z, landing + Vec3::Z, 1.0, NavAreaId(0), 88);
+    navigation.add_off_mesh_link(alternate, 0.0).unwrap();
     let mut app = app(navigation);
     let walker = spawn(
         &mut app,
         start,
         NavAgent3d::autonomous(goal).with_speed(2.5),
     );
-    let mut airborne = false;
+    let mut removed = false;
+    let mut detoured = false;
     for _ in 0..120 {
         tick(&mut app);
         let position = pose(&app, walker).translation;
         if position.x > 2.1 && position.x < 4.9 {
             assert!((position.y - (position.x - takeoff.x) / (landing.x - takeoff.x)).abs() < 1e-4);
-            if !airborne {
-                airborne = true;
+            if removed && position.z > 1.4 {
+                detoured = true;
+            }
+            if !removed && position.x > 3.0 {
+                removed = true;
                 assert!(
                     app.world_mut()
                         .unwrap()
                         .resource_mut::<NavMesh3dQuery>()
                         .remove_off_mesh_link(id)
                 );
+                tick(&mut app);
+                assert!(pose(&app, walker).translation.x < position.x);
+                assert!(agent(&app, walker).remaining().contains(&alternate.start));
+                assert!(!agent(&app, walker).remaining().contains(&landing));
             }
         }
     }
-    assert!(airborne);
+    assert!(removed && detoured);
     assert!(pose(&app, walker).translation.abs_diff_eq(goal, 1e-4));
     assert!(agent(&app, walker).is_finished());
-    assert!(nav(&app).find_path(start, goal, 0.0).is_none());
+    assert_eq!(
+        nav(&app).find_path(start, goal, 0.0).unwrap().links()[0].tag,
+        88
+    );
 }
 
 #[test]

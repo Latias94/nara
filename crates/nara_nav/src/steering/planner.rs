@@ -75,11 +75,7 @@ impl NavAgent3d {
 
         let travel = if self.next == 0 {
             Travel::Approach
-        } else if self.path.as_ref().is_some_and(|path| {
-            path.links()
-                .binary_search_by_key(&(self.next - 1), |link| link.start_index)
-                .is_ok()
-        }) {
+        } else if self.link_entry().is_some() {
             Travel::Link
         } else {
             Travel::Surface
@@ -128,17 +124,19 @@ impl NavAgent3d {
         })
     }
 
-    pub(super) fn commit_travel(
-        &mut self,
-        travel: Travel,
-        from: DVec3,
-        to: DVec3,
-        corridor: Option<CorridorCursor>,
-    ) {
+    fn link_entry(&self) -> Option<DVec3> {
+        let index = self.next.checked_sub(1)?;
+        let path = self.path.as_ref()?;
+        path.links()
+            .binary_search_by_key(&index, |link| link.start_index)
+            .ok()?;
+        path.waypoint(index)
+    }
+
+    pub(super) fn commit_travel(&mut self, to: DVec3, corridor: Option<CorridorCursor>) {
         if let Some(cursor) = corridor {
             self.corridor = cursor;
         }
-        self.traversing_link = travel == Travel::Link && (self.traversing_link || from != to);
         self.consume_waypoints(to);
     }
 
@@ -153,7 +151,6 @@ impl NavAgent3d {
                         .is_none_or(|corridor| corridor.at_goal(self.corridor)))
         }) {
             self.next += 1;
-            self.traversing_link = false;
         }
     }
 
@@ -183,14 +180,6 @@ impl NavAgent3d {
         goal: Vec3,
         budget: &mut RepathRequest<'_>,
     ) {
-        if self.traversing_link
-            && self
-                .path
-                .as_ref()
-                .is_some_and(|path| nav.path_uses_current_surface(path))
-        {
-            return;
-        }
         let plan = match &self.plan {
             Some(PlanStamp::Standalone(plan)) => Some(plan),
             _ => None,
@@ -198,14 +187,19 @@ impl NavAgent3d {
         let revised = plan.is_none_or(|plan| !Arc::ptr_eq(&plan.revision, nav.revision()));
         let carve_changed =
             plan.is_none_or(|plan| !Arc::ptr_eq(&plan.surface_revision, nav.carve_revision()));
-        let changed = revised || carve_changed;
-        let invalid = changed
-            && self
-                .path
-                .as_ref()
-                .is_some_and(|path| !nav.route_is_open(path, self.next, position, filter));
+        let removed =
+            plan.is_none_or(|p| !Arc::ptr_eq(&p.removal_revision, nav.removal_revision()));
         let policy = self.policy();
         let (previous, waiting) = self.previous_request();
+        let changed =
+            revised || carve_changed || previous.is_some_and(|p| p.area_mask != policy.area_mask);
+        let invalid = self.path.as_ref().is_some_and(|path| {
+            if changed {
+                !nav.route_is_open(path, self.next, position, filter)
+            } else {
+                removed && !nav.remaining_links_open(path, self.next, filter)
+            }
+        });
         let replan = budget
             .reason(
                 policy,
@@ -218,27 +212,43 @@ impl NavAgent3d {
                 },
             )
             .is_some();
-        if replan || invalid {
+        if invalid {
+            // A gap can be wider than the snap radius. Retreat to the entry, never project
+            // forward across a missing link. Keep the anchor through budget deferrals.
+            let entry = self.link_entry();
             self.reset_route();
-            self.invalidated = invalid && !replan;
+            self.return_anchor = entry;
+            self.invalidated = !replan;
         }
-        if replan && !budget.take() {
-            self.plan = None;
-            return;
+        let mut waiting_for_surface = false;
+        if replan {
+            // A valid crossing has no guaranteed start projection until landing.
+            if self.link_entry().is_some() {
+                return;
+            }
+            if !budget.take() {
+                if self.path.is_none() {
+                    self.plan = None;
+                }
+                return;
+            }
+            let start = self.return_anchor.map_or(position, DVec3::as_vec3);
+            if let Some(result) =
+                nav.find_path_with_options(start, goal, self.max_snap_distance, filter, true)
+                && (!result.is_partial || self.partial || self.path.is_none())
+            {
+                self.reset_route();
+                self.path = Some(result.path);
+                self.partial = result.is_partial;
+            } else if self.path.is_none() {
+                self.invalidated = false;
+                waiting_for_surface = !nav.can_project_start(start, self.max_snap_distance, filter);
+            }
         }
-        let waiting_for_surface =
-            replan && !nav.can_project_start(position, self.max_snap_distance, filter);
-        if replan
-            && !waiting_for_surface
-            && let Some(result) =
-                nav.find_path_with_options(position, goal, self.max_snap_distance, filter, true)
-        {
-            self.path = Some(result.path);
-            self.partial = result.is_partial;
-        }
-        if replan || changed {
+        if replan || changed || removed {
             self.plan = Some(PlanStamp::Standalone(StandalonePlan {
                 revision: Arc::clone(nav.revision()),
+                removal_revision: Arc::clone(nav.removal_revision()),
                 surface_revision: Arc::clone(nav.carve_revision()),
                 policy,
                 waiting_for_surface,
@@ -259,12 +269,10 @@ impl NavAgent3d {
         let policy = self.policy();
         let (previous, waiting) = self.previous_request();
         let switched = matches!(self.plan, Some(PlanStamp::Standalone(_)));
-        let had_route = self.path.is_some();
-        let was_invalidated = self.invalidated;
+        let unstamped = self.plan.is_none();
         let mut plan = if let Some(PlanStamp::Tiled(plan)) = self.plan.take() {
             plan
         } else {
-            self.reset_route();
             TiledPlan {
                 identity: Arc::clone(nav.identity()),
                 filter_revision: Arc::clone(nav.filter_revision()),
@@ -281,15 +289,20 @@ impl NavAgent3d {
         let revision_changed = plan.surface_revision != nav.surface_revision();
         let publication_changed =
             !Arc::ptr_eq(&plan.surface_publication, nav.surface_publication());
-        let changed = scene_changed || filter_changed || revision_changed || publication_changed;
+        let changed = unstamped
+            || scene_changed
+            || filter_changed
+            || revision_changed
+            || publication_changed
+            || plan.policy.area_mask != policy.area_mask;
         let invalid = changed
             && self
                 .path
                 .as_ref()
                 .is_some_and(|path| !nav.remaining_is_open(path, self.corridor, filter));
-        if invalid || scene_changed {
+        if invalid {
             self.reset_route();
-            self.invalidated = had_route || was_invalidated;
+            self.invalidated = true;
         }
         let watched_change = self.auto_repath
             && self.path.is_none()
@@ -308,25 +321,23 @@ impl NavAgent3d {
             .is_some();
         if plan.needs_search {
             plan.waiting_for_surface = false;
-            self.reset_route();
         }
         if plan.needs_search && budget.take() {
-            plan.waiting_for_surface =
-                !nav.can_project_start(position, self.max_snap_distance, filter);
-            plan.needs_search = !plan.waiting_for_surface;
-            if plan.waiting_for_surface {
-                self.unreachable = true;
-            } else {
-                plan.watch = SearchWatch::default();
-                self.path = nav.find_path_observed(
-                    position,
-                    goal,
-                    self.max_snap_distance,
-                    filter,
-                    Some(&mut plan.watch),
-                );
+            plan.needs_search = false;
+            plan.watch = SearchWatch::default();
+            let path = nav.find_path_observed(
+                position,
+                goal,
+                self.max_snap_distance,
+                filter,
+                Some(&mut plan.watch),
+            );
+            if path.is_some() || self.path.is_none() {
+                self.reset_route();
+                self.path = path;
                 self.unreachable = self.path.is_none();
-                plan.needs_search = false;
+                plan.waiting_for_surface = self.unreachable
+                    && !nav.can_project_start(position, self.max_snap_distance, filter);
             }
         }
         plan.identity = Arc::clone(nav.identity());

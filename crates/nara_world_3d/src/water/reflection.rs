@@ -61,7 +61,8 @@ struct ReflectionConsumer {
 /// single-submission HDR reflection extraction, or call [`Self::prepare_reflection_view`]
 /// directly when assembling a custom [`nara_render_core::RenderFrameBuilder`] batch.
 #[derive(Clone, Copy, Debug, Component)]
-#[component(clone_behavior = Ignore, on_insert = manage_reflection_camera)]
+// Discard observes the outgoing value even if Mut<T> replaced it since the last extraction.
+#[component(clone_behavior = Ignore, on_insert = manage_reflection_camera, on_discard = manage_reflection_camera)]
 pub struct WaterPlanarReflectionRig3d {
     pub plane_origin: Vec3,
     /// Unit length is recovered when planning. The normal points to the retained half-space.
@@ -464,11 +465,22 @@ fn manage_reflection_camera(mut world: DeferredWorld<'_>, context: HookContext) 
     else {
         return;
     };
-    if let Some(mut camera) = world.get_mut::<OwnedPlanarReflectionCamera>(rig.camera_entity)
-        && camera.image == rig.target.image()
-    {
-        camera.managed = true;
-    }
+    // Retirement waits for extraction so another owner (including a disabled one) can keep it.
+    adopt_reflection_camera(&mut world, &rig);
+}
+
+fn adopt_reflection_camera(
+    world: &mut DeferredWorld<'_>,
+    rig: &WaterPlanarReflectionRig3d,
+) -> bool {
+    let Some(mut camera) = world
+        .get_mut::<OwnedPlanarReflectionCamera>(rig.camera_entity)
+        .filter(|camera| camera.image == rig.target.image())
+    else {
+        return false;
+    };
+    camera.managed = true;
+    true
 }
 
 type ReflectionReceiverQuery = (
@@ -550,7 +562,14 @@ fn extract_planar_reflections(world: &mut World) {
         .sort_unstable_by_key(|(entity, _)| *entity);
     managed.seen_images.clear();
     for (_, rig) in &managed.rigs_scratch {
-        managed.seen_images.insert(rig.target.image());
+        let image = rig.target.image();
+        managed.seen_images.insert(image);
+        // An in-place component edit bypasses the insertion hook.
+        if let std::collections::hash_map::Entry::Vacant(entry) = managed.owned_cameras.entry(image)
+            && adopt_reflection_camera(&mut DeferredWorld::from(&mut *world), rig)
+        {
+            entry.insert(rig.camera_entity);
+        }
     }
 
     let stale_images: Vec<Handle<RenderImage2d>> = managed

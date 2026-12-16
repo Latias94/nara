@@ -80,6 +80,7 @@ pub struct NavAgent2d {
     plan: Option<Plan>,
     partial: bool,
     invalidated: bool,
+    return_anchor: Option<Vec2>,
     velocity: Vec2,
     desired_velocity: Vec2,
     motion_remainder: Option<(Vec2, DVec2)>,
@@ -125,6 +126,7 @@ impl Default for NavAgent2d {
             plan: None,
             partial: false,
             invalidated: false,
+            return_anchor: None,
             velocity: Vec2::ZERO,
             desired_velocity: Vec2::ZERO,
             motion_remainder: None,
@@ -199,7 +201,7 @@ impl NavAgent2d {
     #[must_use]
     pub fn path_status(&self) -> NavPathStatus {
         use NavPathStatus::*;
-        if self.target.is_some() {
+        if self.target.is_some() && self.path.is_none() {
             match &self.plan {
                 None => return Pending,
                 Some(plan) if plan.waiting_for_surface => return WaitingForSurface,
@@ -316,29 +318,29 @@ impl NavAgent2d {
         self.next = 0;
         self.partial = false;
         self.invalidated = false;
+        self.return_anchor = None;
         self.motion_remainder = None;
     }
 
-    fn is_crossing(&self) -> bool {
-        self.next.checked_sub(1).is_some_and(|index| {
-            self.path.as_ref().is_some_and(|path| {
-                path.links()
-                    .binary_search_by_key(&index, |link| link.start_index)
-                    .is_ok()
-            })
-        })
+    fn link_entry(&self) -> Option<Vec2> {
+        let index = self.next.checked_sub(1)?;
+        let path = self.path.as_ref()?;
+        path.links()
+            .binary_search_by_key(&index, |link| link.start_index)
+            .ok()?;
+        path.points().get(index).copied()
     }
 
     fn consume_waypoints(&mut self, position: DVec2) {
         while let Some(&target) = self.remaining().first() {
-            let tolerance = if self.remaining().len() == 1 && self.next != 0 && !self.is_crossing()
-            {
-                nonnegative(self.arrival_distance)
-            } else {
-                // Interior corners and link takeoffs stay on the route even with a wide
-                // arrival threshold. Only admit the rounding of world-space poses here.
-                f64::from(target.abs().max_element()) * f64::from(f32::EPSILON) * 2.0
-            };
+            let tolerance =
+                if self.remaining().len() == 1 && self.next != 0 && self.link_entry().is_none() {
+                    nonnegative(self.arrival_distance)
+                } else {
+                    // Interior corners and link takeoffs stay on the route even with a wide
+                    // arrival threshold. Only admit the rounding of world-space poses here.
+                    f64::from(target.abs().max_element()) * f64::from(f32::EPSILON) * 2.0
+                };
             if target.as_dvec2().distance(position) > tolerance {
                 break;
             }
@@ -370,15 +372,13 @@ impl NavAgent2d {
         let revised = surface_changed || filter_changed;
         let invalid = self.path.as_ref().is_some_and(|path| {
             surface_changed
-                || plan.is_some_and(|p| {
-                    p.effective_mask.0 & !filter.area_mask.0 != 0
-                        && !nav.remaining_is_open(
-                            path,
-                            self.next,
-                            self.precise_position(position),
-                            filter,
-                        )
-                })
+                || (plan.is_none_or(|p| p.effective_mask.0 & !filter.area_mask.0 != 0)
+                    && !nav.remaining_is_open(
+                        path,
+                        self.next,
+                        self.precise_position(position),
+                        filter,
+                    ))
         });
         let policy = self.policy();
         let replan = budget
@@ -393,22 +393,34 @@ impl NavAgent2d {
             )
             .is_some();
         if replan || revised {
-            if replan || invalid {
+            if invalid {
+                let entry = self.link_entry();
                 self.reset_route();
+                self.return_anchor = entry;
                 self.invalidated = !replan;
             }
-            if replan && !budget.take() {
-                self.plan = None;
-                return;
-            }
-            let waiting_for_surface = replan && !nav.can_project_start(position, snap, filter);
-            if replan
-                && !waiting_for_surface
-                && let Some(result) =
-                    nav.find_path_with_options(position, target, snap, filter, true)
-            {
-                self.path = Some(result.path);
-                self.partial = result.is_partial;
+            let mut waiting_for_surface = false;
+            if replan {
+                if self.link_entry().is_some() {
+                    return;
+                }
+                if !budget.take() {
+                    if self.path.is_none() {
+                        self.plan = None;
+                    }
+                    return;
+                }
+                let start = self.return_anchor.unwrap_or(position);
+                if let Some(result) = nav.find_path_with_options(start, target, snap, filter, true)
+                    && (!result.is_partial || self.partial || self.path.is_none())
+                {
+                    self.reset_route();
+                    self.path = Some(result.path);
+                    self.partial = result.is_partial;
+                } else if self.path.is_none() {
+                    self.invalidated = false;
+                    waiting_for_surface = !nav.can_project_start(start, snap, filter);
+                }
             }
             self.plan = Some(Plan {
                 generation: Arc::clone(nav.generation()),
@@ -487,7 +499,7 @@ impl NavAgent2d {
             desired: direction * desired,
             distance,
             approach: self.next == 0,
-            crossing: self.is_crossing(),
+            crossing: self.link_entry().is_some(),
         })
     }
 

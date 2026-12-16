@@ -27,6 +27,7 @@ impl NavMesh3dQuery {
         self.binding == other.binding
             && self.source_to_local == other.source_to_local
             && Arc::ptr_eq(&self.revision, &other.revision)
+            && Arc::ptr_eq(&self.removal_revision, &other.removal_revision)
             && Arc::ptr_eq(&self.carve_revision, &other.carve_revision)
     }
 

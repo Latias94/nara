@@ -95,6 +95,52 @@ fn zero_acceleration_reaches_the_same_speed_in_both_dimensions_from_rest() {
 }
 
 #[test]
+fn area_cost_edits_keep_valid_routes_moving_until_admission_in_all_planners() {
+    for tiled in [false, true] {
+        let (mut app, ids) = fixture(96, tiled);
+        for &id in &ids {
+            let world = app.world_mut().unwrap();
+            world.get_mut::<NavAgent2d>(id).unwrap().auto_repath = true;
+            world.get_mut::<NavAgent3d>(id).unwrap().auto_repath = true;
+        }
+        for _ in 0..3 {
+            step(&mut app);
+        }
+        let world = app.world_mut().unwrap();
+        let mut filter = NavQueryFilter::default();
+        filter.set_area_cost(nara_nav::NavAreaId(0), 2.).unwrap();
+        world
+            .resource_mut::<NavMesh2dQuery>()
+            .set_filter(filter.clone());
+        if tiled {
+            world.resource_mut::<TiledNavMesh3d>().set_filter(filter);
+        } else {
+            world.resource_mut::<NavMesh3dQuery>().set_filter(filter);
+        }
+        for _ in 0..3 {
+            step(&mut app);
+            for &id in &ids {
+                let flat = app.world().get::<NavAgent2d>(id).unwrap();
+                let spatial = app.world().get::<NavAgent3d>(id).unwrap();
+                assert_eq!(flat.path_status(), NavPathStatus::Following);
+                assert_eq!(spatial.path_status(), NavPathStatus::Following);
+                assert!(flat.velocity().x > 0. && spatial.velocity().x > 0.);
+            }
+        }
+        // A policy edit can close an existing corridor even when the surface stamp is unchanged.
+        for &id in &ids {
+            let world = app.world_mut().unwrap();
+            world.get_mut::<NavAgent2d>(id).unwrap().area_mask = NavAreaMask::NONE;
+            world.get_mut::<NavAgent3d>(id).unwrap().area_mask = NavAreaMask::NONE;
+        }
+        step(&mut app);
+        for &id in &ids {
+            assert_path(&app, id, false);
+        }
+    }
+}
+
+#[test]
 fn planar_default_filter_revision_stops_closed_routes_and_keeps_cost_only_edits() {
     let (mut app, ids) = fixture(1, false);
     let id = ids[0];

@@ -112,7 +112,8 @@ pub struct NavAgent3d {
     partial: bool,
     unreachable: bool,
     invalidated: bool,
-    traversing_link: bool,
+    // Last safe anchor when a crossing is interrupted outside the mesh's snap range.
+    return_anchor: Option<DVec3>,
     velocity: Vec3,
     desired_velocity: Vec3,
     motion_remainder: Option<(Vec3, DVec3)>,
@@ -129,6 +130,7 @@ enum PlanStamp {
 #[cfg_attr(feature = "rollback", derive(PartialEq))]
 struct StandalonePlan {
     revision: Arc<()>,
+    removal_revision: Arc<()>,
     surface_revision: Arc<()>,
     policy: RepathPolicy,
     waiting_for_surface: bool,
@@ -173,7 +175,7 @@ impl Default for NavAgent3d {
             partial: false,
             unreachable: false,
             invalidated: false,
-            traversing_link: false,
+            return_anchor: None,
             velocity: Vec3::ZERO,
             desired_velocity: Vec3::ZERO,
             motion_remainder: None,
@@ -190,6 +192,9 @@ impl NavAgent3d {
         }
         if let Some(target) = &mut self.target {
             *target += delta.as_dvec3();
+        }
+        if let Some(anchor) = &mut self.return_anchor {
+            *anchor += delta.as_dvec3();
         }
         if let Some(path) = &mut self.path {
             path.translate_origin(delta);
@@ -268,7 +273,7 @@ impl NavAgent3d {
     #[must_use]
     pub fn path_status(&self) -> NavPathStatus {
         use NavPathStatus::*;
-        if self.target.is_some() {
+        if self.target.is_some() && self.path.is_none() {
             match &self.plan {
                 None => return Pending,
                 Some(PlanStamp::Standalone(plan)) if plan.waiting_for_surface => {
@@ -333,7 +338,7 @@ impl NavAgent3d {
         self.partial = false;
         self.unreachable = false;
         self.invalidated = false;
-        self.traversing_link = false;
+        self.return_anchor = None;
         self.motion_remainder = None;
     }
 

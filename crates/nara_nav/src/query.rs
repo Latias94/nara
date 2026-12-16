@@ -135,6 +135,7 @@ pub struct NavMesh3dQuery {
     source_to_local: DVec3,
     filter: NavQueryFilter,
     revision: Arc<()>,
+    removal_revision: Arc<()>,
     carve_revision: Arc<()>,
 }
 
@@ -253,7 +254,8 @@ impl NavMesh3dQuery {
             .as_mut()
             .is_some_and(|surface| surface.links.remove_link(id, self.source_to_local));
         if removed {
-            self.revision = Arc::new(());
+            // Deleting an edge cannot improve another route. Check only remaining handles.
+            self.removal_revision = Arc::new(());
         }
         removed
     }
@@ -371,6 +373,10 @@ impl NavMesh3dQuery {
         &self.carve_revision
     }
 
+    pub(crate) fn removal_revision(&self) -> &Arc<()> {
+        &self.removal_revision
+    }
+
     pub(crate) fn can_project_start(
         &self,
         point: Vec3,
@@ -397,10 +403,21 @@ impl NavMesh3dQuery {
         })
     }
 
-    pub(crate) fn path_uses_current_surface(&self, path: &NavPath3d) -> bool {
-        self.surface
-            .as_ref()
-            .is_some_and(|surface| surface.owns_path(path))
+    pub(crate) fn remaining_links_open(
+        &self,
+        path: &NavPath3d,
+        next: usize,
+        filter: &NavQueryFilter,
+    ) -> bool {
+        path.links
+            .iter()
+            .filter(|link| link.start_index + 1 >= next)
+            .all(|marker| {
+                self.surface
+                    .as_ref()
+                    .and_then(|surface| surface.links.link(marker.id))
+                    .is_some_and(|link| filter.area_mask.contains(link.area))
+            })
     }
 
     pub(crate) fn route_is_open(
@@ -427,16 +444,7 @@ impl NavMesh3dQuery {
         path.triangles[first..]
             .iter()
             .all(|&id| surface.walkable(id, filter))
-            && path
-                .links
-                .iter()
-                .filter(|link| link.start_index + 1 >= next)
-                .all(|marker| {
-                    surface
-                        .links
-                        .link(marker.id)
-                        .is_some_and(|link| filter.area_mask.contains(link.area))
-                })
+            && self.remaining_links_open(path, next, filter)
     }
 }
 

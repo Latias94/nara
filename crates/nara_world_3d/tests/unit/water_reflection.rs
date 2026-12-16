@@ -288,6 +288,63 @@ fn disabled_planar_reflection_rig_preserves_producer_camera_and_reappears_on_ena
 }
 
 #[test]
+fn replacement_retires_both_producers_and_preserves_the_manual_camera() {
+    for (in_place, extract_before_despawn) in [(false, true), (true, true), (true, false)] {
+        let mut world = World::new();
+        let main = primary_view(world.spawn(Camera3d::default()).id());
+        let extract = |world: &mut World| {
+            let mut views = AdditionalViews::default();
+            views.extend(ViewDimension::ThreeD, [main]);
+            world.insert_resource(views);
+            extract_planar_reflections(world);
+        };
+        let create = |world: &mut World| {
+            WaterPlanarReflectionRig3d::create(world, Vec3::ZERO, Vec3::Y, extent()).unwrap()
+        };
+        let manual = create(&mut world);
+        let initial = create(&mut world);
+        let owner = world.spawn((initial, AlwaysRenderPlanarReflection)).id();
+        extract(&mut world);
+        let replacement = create(&mut world);
+        if in_place {
+            *world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap() = replacement;
+        } else {
+            world.entity_mut(owner).insert(replacement);
+        }
+        if extract_before_despawn {
+            extract(&mut world);
+            assert!(world.get::<Camera3d>(initial.camera_entity).is_none());
+            assert!(world.get::<Camera3d>(replacement.camera_entity).is_some());
+            let managed = world.resource::<ManagedPlanarReflections>();
+            assert_eq!(
+                managed.owned_cameras.get(&replacement.target.image()),
+                Some(&replacement.camera_entity)
+            );
+            assert!(
+                managed
+                    .active_consumers
+                    .contains_key(&replacement.target.image())
+            );
+        }
+        world.despawn(owner);
+        extract(&mut world);
+        for rig in [initial, replacement] {
+            assert!(world.get::<Camera3d>(rig.camera_entity).is_none());
+            assert!(
+                !world
+                    .resource::<WaterPlanarReflections>()
+                    .0
+                    .contains_key(&rig.target.image())
+            );
+        }
+        let managed = world.resource::<ManagedPlanarReflections>();
+        assert!(managed.owned_cameras.is_empty());
+        assert!(managed.active_consumers.is_empty());
+        assert!(world.get::<Camera3d>(manual.camera_entity).is_some());
+    }
+}
+
+#[test]
 fn manually_held_rig_survives_automatic_extraction() {
     let mut world = World::new();
     let rig = WaterPlanarReflectionRig3d::create(

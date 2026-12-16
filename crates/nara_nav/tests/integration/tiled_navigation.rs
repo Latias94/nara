@@ -61,6 +61,67 @@ fn grid(app: &App) -> &TiledNavMesh3d {
 }
 
 #[test]
+fn removing_and_republishing_a_bridge_tile_only_interrupts_its_crossers() {
+    use nara_nav::NavPathStatus;
+
+    let mut app = App::new();
+    let mesh = rectangle(point(0., 0.), point(12., 4.));
+    app.insert_resource(TiledNavMesh3d::from_mesh(config(), &mesh).unwrap())
+        .unwrap();
+    app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
+    let mut group = |goal| {
+        (0..64)
+            .map(|_| {
+                app.world_mut()
+                    .unwrap()
+                    .spawn((
+                        Transform3d::from_translation(point(0.5, 2.)),
+                        NavAgent3d::autonomous(goal).with_radius(0.).with_speed(1.),
+                    ))
+                    .id()
+            })
+            .collect::<Vec<_>>()
+    };
+    let locals = group(point(3.5, 2.));
+    let crossers = group(point(11., 2.));
+    for _ in 0..4 {
+        step(&mut app);
+    }
+    let following = |app: &App, ids: &[Entity]| {
+        for &id in ids {
+            let agent = app.world().get::<NavAgent3d>(id).unwrap();
+            assert_eq!(agent.path_status(), NavPathStatus::Following);
+            assert!(agent.velocity().x > 0.);
+        }
+    };
+    following(&app, &crossers);
+    let coord = NavTileCoord::new(2, 1);
+    let tile = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<TiledNavMesh3d>()
+        .remove_tile(coord)
+        .unwrap();
+    for _ in 0..2 {
+        step(&mut app);
+        following(&app, &locals);
+        for &id in &crossers {
+            assert!(!app.world().get::<NavAgent3d>(id).unwrap().has_path());
+        }
+    }
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<TiledNavMesh3d>()
+        .insert_tile(coord, tile)
+        .unwrap();
+    for _ in 0..2 {
+        step(&mut app);
+        following(&app, &locals);
+    }
+    following(&app, &crossers);
+}
+
+#[test]
 fn path_search_budget_recovers_an_agent_after_it_enters_a_tile() {
     let mut app = App::new();
     let mesh = rectangle(point(0.0, 0.0), point(8.0, 4.0));

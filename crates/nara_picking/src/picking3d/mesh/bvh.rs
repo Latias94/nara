@@ -73,6 +73,9 @@ impl MeshBvh {
                 .collect(),
         };
         tree.split(0, mesh.positions(), 0, tree.triangles.len());
+        // Both arrays are immutable from here on. Release growth slack before admission.
+        tree.nodes.shrink_to_fit();
+        tree.triangles.shrink_to_fit();
         tree
     }
 
@@ -148,6 +151,10 @@ pub struct MeshBvhCacheStats {
     pub hits: u64,
     pub misses: u64,
     pub builds: u64,
+    /// Builds too large to retain, including builds with retention disabled.
+    pub over_budget_builds: u64,
+    /// Minimum budget needed for the most recently rejected tree, including its cache record.
+    pub last_over_budget_bytes: Option<usize>,
     pub evictions: u64,
     pub entry_count: usize,
     /// Vector capacities, BVH, tree and geometry control blocks, and occupied cache records.
@@ -190,6 +197,8 @@ struct BvhCache {
     hits: u64,
     misses: u64,
     builds: u64,
+    over_budget_builds: u64,
+    last_over_budget_bytes: Option<usize>,
 }
 
 impl BvhCache {
@@ -200,6 +209,8 @@ impl BvhCache {
             hits: 0,
             misses: 0,
             builds: 0,
+            over_budget_builds: 0,
+            last_over_budget_bytes: None,
         }
     }
 
@@ -231,14 +242,19 @@ impl BvhCache {
             + 2 * size_of::<[usize; 2]>()
             + tree.nodes.capacity() * size_of::<Node>()
             + tree.triangles.capacity() * size_of::<Triangle>();
-        self.trees.insert(
+        let retained = self.trees.insert(
             key,
             Resident {
                 owner: build.owner.clone(),
                 tree: Arc::clone(tree),
             },
             bytes,
-        )
+        );
+        if !retained {
+            self.over_budget_builds += 1;
+            self.last_over_budget_bytes = Some(ByteLru::<usize, Resident>::entry_bytes(bytes));
+        }
+        retained
     }
 }
 
@@ -269,6 +285,8 @@ pub fn mesh_bvh_cache_stats() -> MeshBvhCacheStats {
         hits: cache.hits,
         misses: cache.misses,
         builds: cache.builds,
+        over_budget_builds: cache.over_budget_builds,
+        last_over_budget_bytes: cache.last_over_budget_bytes,
         evictions: cache.trees.evictions,
         entry_count: cache.trees.len(),
         resident_bytes: cache.trees.resident,
@@ -282,6 +300,7 @@ pub(super) fn eligible(mesh: &MeshAsset) -> bool {
 
 /// Synchronously warms the same BVH used by picking. May be called from a loader or worker.
 /// Returns false for meshes picked linearly, oversized trees or a concurrent clear.
+/// See [`mesh_bvh_cache_stats`] for over-budget counts and the last rejected size.
 #[must_use]
 pub fn prepare_mesh_bvh(mesh: &MeshAsset) -> bool {
     eligible(mesh) && acquire(mesh.geometry_identity(), || MeshBvh::new(mesh)).1
