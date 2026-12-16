@@ -23,7 +23,7 @@ function setProgress(phase, text, loaded = 0, total = 0) {
     progressTrack.hidden = false;
     if (phase === "download" && total > 0 && loaded <= total) {
       progressBar.classList.remove("indeterminate");
-      progressBar.style.width = Math.min(100, Math.round((loaded / total) * 100)) + "%";
+      progressBar.style.width = Math.floor((loaded / total) * 100) + "%";
     } else {
       progressBar.classList.add("indeterminate");
       progressBar.style.width = "";
@@ -53,33 +53,59 @@ function wrapStreamingProgress(response) {
   if (!response.body || typeof response.body.getReader !== "function" || typeof Response !== "function") {
     return response;
   }
-  const encoded = Boolean(response.headers.get("content-encoding"));
-  const rawLength = Number(response.headers.get("content-length") || 0);
-  const total = !encoded && Number.isFinite(rawLength) && rawLength > 0 ? rawLength : 0;
+  // Fetch decodes the stream, but Content-Length counts bytes on the wire.
+  const encoding = response.headers.get("content-encoding")?.trim().toLowerCase();
+  const length = Number(response.headers.get("content-length"));
+  const wasmBytes = Number(document.documentElement?.dataset.wasmBytes);
+  let total = Number.isSafeInteger(wasmBytes) && wasmBytes > 0 ? wasmBytes : 0;
+  // Cross-origin responses can expose Content-Length while hiding Content-Encoding.
+  const canUseContentLength = encoding === "identity" || (!encoding && response.type !== "cors");
+  if (canUseContentLength && Number.isSafeInteger(length) && length > 0) {
+    total = length;
+  }
   const reader = response.body.getReader();
+  let cancelled = false;
   let loaded = 0;
-  let lastReport = 0;
+  let lastReport = -Infinity;
   const stream = new ReadableStream({
     async pull(controller) {
-      const { done, value } = await reader.read();
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        if (cancelled) return;
+        reader.releaseLock();
+        throw error;
+      }
+      // Cancelling a pending read also resolves it with done=true.
+      if (cancelled) return;
+      const { done, value } = chunk;
       if (done) {
+        reader.releaseLock();
         setProgress("compile", "Compiling WebAssembly…", loaded, total);
         controller.close();
         return;
       }
       loaded += value.byteLength;
+      const overrun = total > 0 && loaded > total;
+      if (overrun) total = 0;
       const now = performance.now();
-      if (now - lastReport >= 60 || (total > 0 && loaded >= total)) {
+      if (overrun || now - lastReport >= 60 || loaded === total) {
         lastReport = now;
         const label = total > 0
-          ? `Downloading WebAssembly… ${formatMb(loaded)} / ${formatMb(total)} (${Math.min(100, Math.round((loaded / total) * 100))}%)`
+          ? `Downloading WebAssembly… ${formatMb(loaded)} / ${formatMb(total)} (${Math.floor((loaded / total) * 100)}%)`
           : `Downloading WebAssembly… ${formatMb(loaded)}`;
         setProgress("download", label, loaded, total);
       }
       controller.enqueue(value);
     },
-    cancel(reason) {
-      return reader.cancel(reason);
+    async cancel(reason) {
+      cancelled = true;
+      try {
+        await reader.cancel(reason);
+      } finally {
+        reader.releaseLock();
+      }
     },
   });
   const headers = new Headers(response.headers);

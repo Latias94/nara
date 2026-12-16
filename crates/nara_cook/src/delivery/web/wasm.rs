@@ -9,7 +9,7 @@ use std::{
 use flate2::{Compression, read::GzEncoder};
 
 use crate::{
-    cargo::{BuildDiagnostic, BuildEvent, program_path},
+    cargo::{BuildEvent, program_path},
     process::run_tool,
 };
 
@@ -51,17 +51,42 @@ impl StagedWasm {
     }
 }
 
+pub(super) fn resolve_optimizer() -> Result<Option<PathBuf>, DeliveryError> {
+    find_optimizer(env::var_os(OPTIMIZER_ENV))
+}
+
+pub(super) fn bindgen_arguments(
+    input: &Path,
+    staging: &Path,
+    has_optimizer: bool,
+) -> Vec<OsString> {
+    let mut args = vec!["--target".into(), "web".into(), "--no-typescript".into()];
+    if !has_optimizer {
+        args.extend(["--remove-name-section", "--remove-producers-section"].map(OsString::from));
+    }
+    args.extend([
+        "--out-dir".into(),
+        nara_core::vfs::strip_verbatim_prefix(staging)
+            .as_os_str()
+            .to_owned(),
+        "--out-name".into(),
+        "game".into(),
+        nara_core::vfs::strip_verbatim_prefix(input)
+            .as_os_str()
+            .to_owned(),
+    ]);
+    args
+}
+
 pub(super) fn stage(
     project: &Path,
     staging: &Path,
-    package: &str,
-    opt_level: Option<&str>,
+    optimizer: Option<&Path>,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<StagedWasm, DeliveryError> {
     let wasm = staging.join(GAME_WASM);
-    let optimizer = find_optimizer(env::var_os(OPTIMIZER_ENV))?;
-    let optimizer_version = if let Some(executable) = &optimizer {
+    let optimizer_version = if let Some(executable) = optimizer {
         let version = capture_tool(
             WASM_OPT,
             project,
@@ -77,28 +102,19 @@ pub(super) fn stage(
                 source: io::Error::new(io::ErrorKind::InvalidData, "wasm-opt returned no version"),
             });
         }
-        optimize(project, &wasm, executable, opt_level, stop, emit)?;
+        optimize(project, &wasm, executable, stop, emit)?;
         Some(version)
     } else {
-        emit(BuildEvent::Diagnostic {
-            package_id: package.to_owned(),
-            diagnostic: BuildDiagnostic {
-                level: "warning".into(),
-                message: "wasm-opt was not found on PATH. Exporting the wasm-bindgen output. Set NARA_WASM_OPT to use a specific optimizer.".into(),
-                code: Some("wasm_opt_missing".into()),
-                rendered: None,
-                spans: Vec::new(),
-                children: Vec::new(),
-            },
-        });
         None
     };
     validate_startup(staging)?;
     if optimizer_version.is_none() {
         File::options().write(true).open(&wasm)?.sync_all()?;
     }
+    let bytes = artifact_size(&wasm)?;
+    record_wasm_size(staging, bytes)?;
     Ok(StagedWasm {
-        bytes: artifact_size(&wasm)?,
+        bytes,
         optimizer_version,
         brotli: compress(
             brotli::CompressorReader::new(
@@ -116,6 +132,13 @@ pub(super) fn stage(
             stop,
         )?,
     })
+}
+
+// The template puts the size before any user-supplied title or boot module.
+fn record_wasm_size(staging: &Path, bytes: u64) -> io::Result<()> {
+    let page = staging.join("index.html");
+    let html = fs::read_to_string(&page)?;
+    fs::write(page, html.replacen("{wasm_bytes}", &bytes.to_string(), 1))
 }
 
 fn find_optimizer(override_path: Option<OsString>) -> Result<Option<PathBuf>, DeliveryError> {
@@ -136,7 +159,6 @@ fn optimize(
     project: &Path,
     wasm: &Path,
     executable: &Path,
-    opt_level: Option<&str>,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<(), DeliveryError> {
@@ -145,8 +167,7 @@ fn optimize(
         .ok_or_else(|| io::Error::other("Wasm output has no parent"))?;
     let temporary = tempfile::tempdir_in(parent)?;
     let optimized = temporary.path().join(GAME_WASM);
-    let size_flag = if opt_level == Some("z") { "-Oz" } else { "-Os" };
-    let arguments = [
+    let mut arguments: Vec<OsString> = vec![
         nara_core::vfs::strip_verbatim_prefix(wasm)
             .as_os_str()
             .into(),
@@ -154,14 +175,13 @@ fn optimize(
         nara_core::vfs::strip_verbatim_prefix(&optimized)
             .as_os_str()
             .into(),
-        size_flag.into(),
-        "--enable-bulk-memory".into(),
-        "--enable-nontrapping-float-to-int".into(),
-        "--enable-sign-ext".into(),
-        "--enable-mutable-globals".into(),
-        "--enable-reference-types".into(),
-        "--enable-multivalue".into(),
     ];
+    // Keep the final size pass identical for standalone projects and gallery examples.
+    arguments.extend(
+        include_str!("wasm-opt.txt")
+            .split_whitespace()
+            .map(OsString::from),
+    );
     wait_for_tool(WASM_OPT, stop, |stop| {
         let status = run_tool(project, executable, &arguments, stop, |line| {
             emit(BuildEvent::Output(line));

@@ -1,0 +1,10 @@
+-Oz
+--strip-debug
+--strip-dwarf
+--strip-producers
+--enable-bulk-memory
+--enable-nontrapping-float-to-int
+--enable-sign-ext
+--enable-mutable-globals
+--enable-reference-types
+--enable-multivalue

@@ -78,8 +78,8 @@ debug = 0
 
 [profile.wasm-release]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+strip = "debuginfo"
 panic = "abort"

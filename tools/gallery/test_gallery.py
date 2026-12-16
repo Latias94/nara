@@ -313,6 +313,80 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         for path in (exporter.SHELL / "boot.js", exporter.SHELL.parent / "gallery.js"):
             subprocess.run(["node", "--check", str(path)], check=True)
 
+    @unittest.skipUnless(shutil.which("node"), "Node is unavailable")
+    def test_streaming_download_progress(self):
+        full, short = 2097152, 1572864
+        for encoding, length, metadata, expected, response_type in [
+            ("br", 400, "2097152", [full, full], "basic"), ("gzip", 400, "2097152", [full, full], "basic"),
+            ("br", 400, None, [None, None], "basic"), ("br", 400, "invalid", [None, None], "basic"),
+            (None, 2097152, None, [full, full], "basic"), (None, None, None, [None, None], "basic"),
+            (None, 1572864, None, [short, None], "basic"), ("br", 400, "1572864", [short, None], "basic"),
+            (None, 2097152, "1572864", [full, full], "basic"),
+            (None, 1572864, "2097152", [full, full], "cors"),
+            (None, 1572864, None, [None, None], "cors"),
+            ("identity", 2097152, "1572864", [full, full], "cors"),
+        ]:
+            with self.subTest(encoding=encoding, length=length, metadata=metadata, response_type=response_type):
+                args = json.dumps([encoding, length, metadata, response_type])
+                result = subprocess.run(["node", str(exporter.SHELL.parent / "progress.mjs"), args],
+                                        capture_output=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reports = json.loads(result.stdout)
+                self.assertEqual(len(reports), 2)
+                for mb, (report, total) in enumerate(zip(reports, expected), 1):
+                    label = f"Downloading WebAssembly… {mb}.0 MB"
+                    self.assertEqual(report["loaded"], mb * 1024 * 1024)
+                    self.assertEqual(report["indeterminate"], total is None)
+                    if total is None:
+                        self.assertEqual(report["total"], 0)
+                        self.assertEqual(report["width"], "")
+                    else:
+                        percent = mb * 1048576 * 100 // total
+                        self.assertEqual(report["total"], total)
+                        label += f" / {total / 1048576:.1f} MB ({percent}%)"
+                        self.assertEqual(report["width"], f"{percent}%")
+                    self.assertEqual(report["message"], label)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is unavailable")
+    def test_streaming_cancel_and_read_error(self):
+        for mode in ("cancel", "error"):
+            with self.subTest(mode=mode):
+                args = json.dumps(["br", 400, "2097152", "basic", mode])
+                result = subprocess.run(["node", str(exporter.SHELL.parent / "progress.mjs"), args],
+                                        capture_output=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), [])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is unavailable")
+    def test_gallery_loading_watchdog(self):
+        subprocess.run(["node", str(exporter.SHELL.parent / "watchdog.test.mjs")], check=True)
+
+    def test_character_showcase_keeps_debug_hud(self):
+        entry = next(e for e in read_entries(DEFAULT_MANIFEST) if e.slug == "character_physics_showcase")
+        self.assertIn("debug-hud", entry.web_features)
+
+    def test_project_profiles_and_caller_overrides_are_preserved(self):
+        for manifest in ("Cargo.toml", "reference-game/Cargo.toml", "reference-game-3d/Cargo.toml",
+                         "tools/webgpu_e2e/fixtures/common/Cargo.toml.in"):
+            with self.subTest(manifest=manifest):
+                profile = (REPO / manifest).read_text(encoding="utf-8").split("[profile.wasm-release]", 1)[1]
+                lines = [line.partition("#")[0].strip() for line in profile.split("\n[", 1)[0].splitlines()]
+                self.assertTrue({'inherits = "release"', 'opt-level = "z"', 'lto = "thin"',
+                                 'codegen-units = 1', 'strip = "debuginfo"', 'panic = "abort"'} <= set(lines))
+
+        (self.root / "Cargo.lock").write_bytes(b"pinned")
+        project_profile = '[profile.wasm-release]\ninherits = "release"\nopt-level = "s"\n'
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(project_profile, encoding="utf-8")
+        key = "CARGO_PROFILE_WASM_RELEASE_OPT_LEVEL"
+        for overrides in ({}, {key: "2"}):
+            with self.subTest(overrides=overrides), patch.object(os, "environ", overrides.copy()), \
+                    patch.object(subprocess, "run") as run:
+                exporter._export_project(Path("nara"), self.root, self.root / "out")
+                self.assertNotIn("env", run.call_args.kwargs)
+                self.assertEqual(dict(os.environ), overrides)
+                self.assertEqual(manifest.read_text(encoding="utf-8"), project_profile)
+
     def test_capture_commands_and_prepare_preserve_runtime_arguments(self):
         entry, = read_entries(self.manifest)
         output = self.root / "captures with spaces"
@@ -392,8 +466,15 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
                                      "--profile", "wasm-release", "--example", "fixture", "--no-default-features",
                                      "--features", "dev,required", "--message-format=json-render-diagnostics"])
             self.assertEqual(Path(bindgen[1]), artifact)
-            self.assertEqual(optimizer[:2], [str(wasm_opt), "-Os"])
+            self.assertEqual(optimizer[:5], [str(wasm_opt), "-Oz", "--strip-debug", "--strip-dwarf",
+                                             "--strip-producers"])
+            self.assertIn(f'data-wasm-bytes="{artifact.stat().st_size}"',
+                          (output / "index.html").read_text(encoding="utf-8"))
             self.assertIn('aria-label="A &lt; B &amp; C"', (output / "index.html").read_text(encoding="utf-8"))
+            with patch.dict(os.environ, {"NARA_WASM_OPT": ""}):
+                exporter.export(entry, None, self.root, output)
+                self.assertIn("--remove-name-section", run.call_args.args[0])
+                self.assertIn("--remove-producers-section", run.call_args.args[0])
             (bundle / "game_bg.wasm").write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "WebAssembly"):
                 exporter.export(entry, None, self.root, output)
@@ -496,6 +577,8 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         self.capture_set()
         entries = read_entries(self.manifest)
         bundle, pack = self.web_export()
+        for suffix in ("br", "gz"):
+            (bundle / f"game_bg.wasm.{suffix}").write_bytes(b"compressed")
         first, second = self.root / "site", self.root / "another-site"
         build(entries, first, self.captures, bundle.parent, require_web_demos=True)
         build(entries, second, self.captures, bundle.parent, require_web_demos=True)
@@ -519,9 +602,46 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
         entry, = data["examples"]
         self.assertTrue(entry["web_export"])
         self.assertEqual(entry["web_demo"], "demos/fixture/index.html")
+        self.assertEqual(entry["wasmBytes"], (bundle / "game_bg.wasm").stat().st_size)
+        for suffix in ("br", "gz"):
+            self.assertTrue((bundle / f"game_bg.wasm.{suffix}").is_file())
+            self.assertFalse((first / "demos/fixture" / f"game_bg.wasm.{suffix}").exists())
         self.assertEqual(len(entry["images"]), 2)
         self.assertTrue(entry["images"][0]["primary"])
         self.assertEqual((first / "demos/fixture" / pack).read_bytes(), b"fixture")
+
+    def test_site_keeps_sidecars_referenced_by_manifest(self):
+        bundle, _ = self.web_export()
+        entries = read_entries(self.manifest)
+        for suffix in ("br", "gz"):
+            (bundle / f"game_bg.wasm.{suffix}").write_bytes(b"compressed")
+        for field, path, keep, skip in (
+            ("assets", {"path": "./game_bg.wasm.br"}, "br", "gz"),
+            ("packs", "game_bg.wasm%2Egz?v=1", "gz", "br"),
+        ):
+            with self.subTest(field=field):
+                (bundle / "manifest.json").write_text(json.dumps({field: [path]}), encoding="utf-8")
+                build(entries, self.root / "site", web_demos=bundle.parent)
+                published = self.root / "site/demos/fixture"
+                self.assertEqual((published / f"game_bg.wasm.{keep}").read_bytes(), b"compressed")
+                self.assertFalse((published / f"game_bg.wasm.{skip}").exists())
+                validate_web_bundle(published)
+
+    def test_site_revalidates_the_copy_before_publication(self):
+        bundle, _ = self.web_export()
+        output = self.root / "site"
+        copy = shutil.copytree
+
+        def incomplete_copy(source, destination, *args, **kwargs):
+            result = copy(source, destination, *args, **kwargs)
+            if Path(source) == bundle:
+                (Path(destination) / "style.css").unlink()
+            return result
+
+        with patch.object(shutil, "copytree", side_effect=incomplete_copy):
+            with self.assertRaisesRegex(ValueError, "missing file .*style.css"):
+                build(read_entries(self.manifest), output, web_demos=bundle.parent)
+        self.assertFalse(output.exists())
 
     def test_site_handles_absent_and_partial_bundles(self):
         output = self.root / "site"

@@ -76,33 +76,51 @@ function response(bytes, { status = 200, range = null, reads = [], name, type, c
   return { ok: status === 200, status, headers: { get: () => range }, body };
 }
 
-async function harness({ fatal = false, mode = "plain", defaultReader, failSecond = false, missingStart = false, pso } = {}) {
+async function harness({ fatal = false, mode = "plain", defaultReader, failSecond = false, missingStart = false,
+                         pso, wasmResponse, wasmBytes, legacy = false, consumeWasm } = {}) {
   const calls = [];
   const gets = [];
   const reads = [];
   const cancels = [];
   const signals = [];
   const received = [];
+  const progress = [];
+  const phases = [];
   const status = { dataset: {}, hidden: true, setAttribute() {} };
+  const download = { removeAttribute(name) { delete this[name]; } };
   const saveStatus = { hidden: true, textContent: "" };
+  const elements = new Map([["nara-status", status], ["nara-save-status", saveStatus]]);
+  if (!legacy) {
+    const text = {};
+    elements.set("nara-status-text", text);
+    elements.set("nara-progress", download);
+    Object.defineProperty(status, "textContent", { get: () => text.textContent });
+  }
   let bootRef;
   let requestProduct;
   const context = {
-    AbortController, Error, URL,
+    AbortController, Error, URL, Headers, Response, ReadableStream,
     document: {
+      documentElement: { dataset: { wasmBytes } },
       baseURI: "https://example.test/relay/",
-      getElementById: (id) => id === "nara-status" ? status : saveStatus,
+      getElementById: id => elements.get(id) ?? null,
       querySelector(key) {
         return { content: key.includes("asset-manifest") ? "./assets.manifest" : "./hook.js" };
       },
     },
-    window: { addEventListener() {} },
+    window: {
+      addEventListener() {}, location: { origin: "https://example.test" },
+      parent: { postMessage(data) {
+        if (data.phase) phases.push(data.phase);
+        if (data.phase === "download" && data.loaded) progress.push({ ...data, bar: { ...download } });
+      } },
+    },
     navigator: { gpu: {} },
     async fetch(input, options) {
       const url = String(input);
       gets.push([url, options?.headers?.Range ?? null]);
       if (url === "./assets.manifest") return response(manifest, { type: "byob" });
-      if (url === "./game_bg.wasm") return { ok: true };
+      if (url === "./game_bg.wasm") return wasmResponse ?? { ok: true };
       if (url === "https://example.test/relay/pso_manifest.npso") {
         return response(pso ?? new Uint8Array(), { status: pso ? 200 : 404, type: "byob" });
       }
@@ -139,7 +157,14 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
       assert.equal(specifier, "./game.js");
       calls.push("import game");
       const game = {
-        async default() {
+        async default({ module_or_path: wasm }) {
+          if (wasmResponse) {
+            assert.equal(wasm.headers.get("content-type"), "application/wasm");
+            assert.equal(wasm.headers.get("content-encoding"), null);
+            assert.equal(wasm.headers.get("content-length"), null);
+            if (consumeWasm) await consumeWasm(wasm);
+            else assert.equal((await wasm.arrayBuffer()).byteLength, 2 * 1024 * 1024);
+          }
           assert.equal(context.__nara_boot.plugins.ready, true);
           calls.push("init game");
           if (fatal) context.__nara_on_error(new Error("fatal startup"));
@@ -181,9 +206,86 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
     },
   };
   await runInNewContext(`(async () => { ${source}\n})()`, context);
-  return { calls, gets, reads, cancels, signals, received, status, saveStatus, requestProduct,
+  return { calls, gets, reads, cancels, signals, received, status, saveStatus, requestProduct, progress, phases,
     boot: context.__nara_boot, bootRef, setSaveStatus: context.__nara_on_save_status,
     showError: context.__nara_on_error };
+}
+
+test("cached page without progress elements can start and display an error", async () => {
+  const wasmResponse = new Response(new Uint8Array(2 * 1024 * 1024));
+  const { status, calls, showError } = await harness({ legacy: true, wasmResponse });
+  assert.ok(calls.includes("async start"));
+  assert.match(status.textContent, /Initializing WebGPU/);
+  showError(new Error("late failure"));
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "late failure");
+});
+
+test("cancelling a pending Wasm read releases the lock without reporting compile", async () => {
+  let cancelled;
+  let reading;
+  const pending = new Promise(resolve => { reading = resolve; });
+  const wasmResponse = new Response(new ReadableStream({
+    pull() { reading(); },
+    cancel(reason) { cancelled = reason; },
+  }, { highWaterMark: 0 }));
+  const { phases, status } = await harness({ wasmResponse, async consumeWasm(wasm) {
+    await pending;
+    await wasm.body.cancel("stop");
+  } });
+  assert.equal(status.dataset.state, undefined, status.textContent);
+  assert.equal(cancelled, "stop");
+  assert.equal(wasmResponse.body.locked, false);
+  assert.ok(!phases.includes("compile"));
+});
+
+test("failed Wasm read releases the lock and preserves the error", async () => {
+  const wasmResponse = new Response(new ReadableStream({
+    pull(controller) { controller.error(new Error("read failed")); },
+  }));
+  const { phases, status } = await harness({ wasmResponse });
+  assert.equal(status.textContent, "read failed");
+  assert.equal(wasmResponse.body.locked, false);
+  assert.ok(!phases.includes("compile"));
+});
+
+for (const [encoding, length, wasmBytes, total, type = "basic"] of [
+  [null, 1500000, "2097152", 2097152, "cors"], [null, 1500000, undefined, 0, "cors"],
+  ["identity", 2097152, "1500000", 2097152, "cors"],
+  ["br", 512, "2097152", 2097152], ["gzip", 512, undefined, 0],
+  ["br", 512, undefined, 0], ["br", 512, "invalid", 0],
+  [null, 2097152, undefined, 2097152], [null, 0, undefined, 0],
+  [null, 2097152, "1500000", 2097152],
+  [null, 1500000, undefined, 0], ["gzip", 512, "1500000", 0],
+]) {
+  test(`Wasm progress with type=${type} encoding=${encoding} length=${length} metadata=${wasmBytes}`, async () => {
+    const headers = new Headers();
+    if (encoding) headers.set("Content-Encoding", encoding);
+    if (length) headers.set("Content-Length", String(length));
+    const wasmResponse = new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1024 * 1024));
+        controller.enqueue(new Uint8Array(1024 * 1024));
+        controller.close();
+      },
+    }), { headers });
+    Object.defineProperty(wasmResponse, "type", { value: type });
+    const { progress, status } = await harness({ wasmResponse, wasmBytes });
+    assert.equal(wasmResponse.body.locked, false);
+    if (type === "cors" && !encoding) assert.equal(progress[0].total, total);
+    assert.equal(status.dataset.state, undefined, status.textContent);
+    assert.equal(progress.at(-1).total, total);
+    assert.equal(progress.at(-1).bar.hidden, false);
+    if (total) {
+      assert.equal(progress[0].bar.max, total);
+      assert.equal(progress[0].bar.value, total / 2);
+      assert.equal(progress[0].message, "Downloading WebAssembly… 1.0 MB / 2.0 MB (50%)");
+      assert.equal(progress.at(-1).message, "Downloading WebAssembly… 2.0 MB / 2.0 MB (100%)");
+    } else {
+      assert.equal(progress.at(-1).bar.value, undefined);
+      assert.match(progress.at(-1).message, /^Downloading WebAssembly… [12][.]0 MB$/);
+    }
+  });
 }
 
 test("storage notices can clear after recovery and never cover a fatal error", async () => {

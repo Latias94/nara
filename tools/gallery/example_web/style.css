@@ -28,7 +28,7 @@ html, body {
   display: grid;
   gap: 0.55rem;
   box-sizing: border-box;
-  width: min(24rem, calc(100% - 2rem));
+  width: min(28rem, calc(100% - 2rem));
   max-height: calc(100% - 2rem);
   transform: translate(-50%, -50%);
   overflow: auto;
