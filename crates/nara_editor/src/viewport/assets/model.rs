@@ -18,6 +18,7 @@ pub(in crate::viewport) struct PreparedModel {
     pub model: ModelAsset,
     pub transforms: Vec<Transform3d>,
     pub meshes: HashMap<AssetProductRef, MeshAsset>,
+    convex_hulls: Vec<AssetProductRef>,
     pub materials: HashMap<AssetProductRef, Material3dAsset>,
     pub images: HashMap<AssetProductRef, ImageAsset>,
     pub bounds: Aabb3d,
@@ -47,6 +48,47 @@ impl Companion {
                     })
                     .is_ok_and(|bytes| blake3::hash(&bytes) == expected)
             })
+    }
+}
+
+impl PreviewAssets {
+    /// A model's primary product cannot be used as a physics mesh. Choose the
+    /// first drawable primitive in source order and verify the imported product.
+    pub(crate) fn collider_product(
+        &self,
+        project: &nara_editor_core::EditorProject,
+        id: AssetId,
+        kind: nara_editor_core::ColliderProduct,
+    ) -> Result<AssetProductRef> {
+        ensure!(
+            project.asset_importer(id) == Some(nara_asset::MODEL_IMPORTER),
+            "Select a model containing collision geometry"
+        );
+        let reference = AssetProductRef::primary(id);
+        let root = AssetSourcePath::new(project.manifest().paths.assets.as_str())?;
+        let model = PreparedModel::load(
+            reference,
+            &DirAssetSource::new(project.directory())?,
+            project.asset_database(),
+            &AssetPathScope::under(root),
+            self.models.get(&reference),
+        )?;
+        let nodes = model.model.nodes();
+        match kind {
+            nara_editor_core::ColliderProduct::Mesh => nodes
+                .iter()
+                .flat_map(|node| &node.primitives)
+                .map(|p| p.mesh)
+                .find(|key| model.meshes.contains_key(key))
+                .context("Selected model has no mesh"),
+            nara_editor_core::ColliderProduct::ConvexHullSet => nodes
+                .iter()
+                .filter_map(|node| node.convex_hull_product())
+                .find(|key| model.convex_hulls.contains(key))
+                .context(
+                    "Selected model has no convex hull set. Import it with convex decomposition.",
+                ),
+        }
     }
 }
 
@@ -105,11 +147,15 @@ impl PreparedModel {
         let model = ModelAsset::from_cooked(&bundle.primary().bytes)?;
         let mut skeletons = HashMap::new();
         let mut meshes = HashMap::new();
+        let mut convex_hulls = Vec::new();
         let mut materials = HashMap::new();
         let mut images = HashMap::new();
         for product in bundle.subproducts() {
             let key = product.reference;
             match product.kind {
+                kind if kind == nara_asset::convex_hull::convex_collision_kind() => {
+                    convex_hulls.push(key)
+                }
                 NpakEntryKind::Skeleton => {
                     skeletons.insert(key, SkeletonAsset::from_cooked(&product.bytes)?);
                 }
@@ -218,6 +264,7 @@ impl PreparedModel {
             model,
             transforms,
             meshes,
+            convex_hulls,
             materials,
             images,
             bounds: bounds.context("model has no mesh geometry")?,

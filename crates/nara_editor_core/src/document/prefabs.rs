@@ -375,6 +375,44 @@ pub(super) fn set_field(
     path: &ComponentFieldPath,
     value: &ComponentValue,
 ) -> Result<(), EditorError> {
+    if crate::collider::is_collider(schema.id()) {
+        let source = inherited.map_or(&*scene, |expanded| &expanded.document);
+        let record = row(source, entity)
+            .ok_or(EditorError::MissingEntity(entity))?
+            .components
+            .get(schema.id())
+            .ok_or_else(|| EditorError::MissingComponent {
+                entity,
+                component: schema.id().clone(),
+            })?;
+        let current = known(schema.id(), record, schema)?;
+        for (field, replacement) in crate::collider::companions(current, schema.id(), path, value)?
+        {
+            let other = ComponentFieldPath::from_fields([field]);
+            check_editable_field(schema, &other)?;
+            write_field(
+                scene,
+                registry,
+                inherited,
+                entity,
+                schema,
+                &other,
+                &replacement,
+            )?;
+        }
+    }
+    write_field(scene, registry, inherited, entity, schema, path, value)
+}
+
+fn write_field(
+    scene: &mut SceneDocument,
+    registry: &EditorRegistry,
+    inherited: Option<&ExpandedScene>,
+    entity: EntityUuid,
+    schema: &ComponentSchema,
+    path: &ComponentFieldPath,
+    value: &ComponentValue,
+) -> Result<(), EditorError> {
     match inherited {
         None => {
             let target = row_mut(scene, entity)?;

@@ -163,3 +163,59 @@ fn native_workspace_polls_the_published_editor_control_endpoint() {
     ws.shutdown();
     assert!(!path.exists());
 }
+
+#[test]
+fn save_summary_distinguishes_committed_drafts_and_disk_conflicts() {
+    let (_copy, mut ws) = fixture();
+    let tab = ws.active_tab().id;
+    let draft_only = ws.save(1);
+    assert!(draft_only.saved_documents.is_empty());
+    assert_eq!(draft_only.pending_drafts, 1);
+    assert_eq!(draft_only.dirty_untitled, 0);
+    let entity = ws.create(Vec2::ONE, None, None).unwrap();
+    let saved = ws.save(1);
+    assert_eq!(saved.saved_documents, [tab]);
+    assert!(saved.failures.is_empty() && saved.cook_diagnostics.is_empty());
+    assert_eq!(saved.pending_drafts, 1);
+    let path = ws.session().document().path().unwrap().to_owned();
+    assert!(ws.apply(EditorCommand::Rename {
+        entity,
+        name: "Changed".into()
+    }));
+    std::fs::write(&path, "external change").unwrap();
+    let failed = ws.save(1);
+    assert_eq!(failed.pending_drafts, 1);
+    assert!(failed.saved_documents.is_empty());
+    assert!(!failed.failures.is_empty());
+    assert!(ws.has_dirty_documents());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "external change");
+}
+
+#[test]
+fn save_summary_reports_the_saved_entity_and_missing_mesh() {
+    let project = copy_vault_project();
+    let mut ws = Workspace::open(project.path(), ProjectTrust::Untrusted, None).unwrap();
+    let entity = ws
+        .session()
+        .preview_scene()
+        .entities
+        .iter()
+        .find(|row| row.name == "Maintenance station")
+        .unwrap()
+        .id;
+    assert!(ws.apply(EditorCommand::SetField {
+        entities: vec![entity],
+        component: ComponentTypeId::new("nara.Collider3dSource"),
+        path: ComponentFieldPath::from_fields(["shape"]),
+        value: ComponentValue::String("mesh_bounds".into()),
+    }));
+    let summary = ws.save(1);
+    assert_eq!(summary.saved_documents, [ws.active_tab().id]);
+    assert_eq!(summary.pending_drafts, 1);
+    assert!(summary.failures.is_empty());
+    assert_eq!(summary.cook_diagnostics.len(), 1);
+    let (document, diagnostic) = &summary.cook_diagnostics[0];
+    assert_eq!(*document, ws.active_tab().id);
+    assert_eq!(diagnostic.entity, entity);
+    assert!(diagnostic.message.contains("mesh asset for mesh_bounds"));
+}

@@ -266,7 +266,7 @@ mod tests {
     fn window_close_requires_review_with_clean_documents_and_no_drafts() {
         let (_copy, mut ws) = fixture();
         let entity = ws.create(Vec2::ZERO, None, None).unwrap();
-        assert!(ws.save());
+        assert!(ws.save(0).failures.is_empty());
         stage_post_play_review(&mut ws, entity);
         // The Inspector review action can hide the initial modal before the window is closed.
         ws.post_play_review_open = false;

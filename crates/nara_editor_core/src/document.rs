@@ -45,7 +45,7 @@ use edits::{RowSlot, row_index, row_mut};
 use gesture::ActiveGesture;
 use history::{CommandHistory, ScenePatch};
 #[cfg(any(unix, windows))]
-pub use paired::{CloseRequirements, SavePlan};
+pub use paired::{CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary};
 pub use paired::{
     DocumentWorkspace, PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan,
     UndoActionStatus,

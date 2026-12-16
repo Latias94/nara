@@ -18,7 +18,7 @@ mod replay;
 #[cfg(any(unix, windows))]
 mod save;
 #[cfg(any(unix, windows))]
-pub use save::{CloseRequirements, SavePlan};
+pub use save::{CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary};
 mod spatial;
 
 /// Workspace-local identity shared by the two history entries of one prefab apply.

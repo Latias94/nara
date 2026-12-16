@@ -312,8 +312,34 @@ impl InspectorComponent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookDiagnostic {
+    pub entity: EntityUuid,
+    pub name: String,
+    pub component: ComponentTypeId,
+    pub message: String,
+}
+
+impl CookDiagnostic {
+    pub(crate) fn for_entity(row: &SceneEntity) -> impl Iterator<Item = Self> + '_ {
+        row.components.iter().filter_map(|(id, record)| {
+            let value = record.value()?;
+            let error =
+                nara_scene::components::validate_builtin_component(id.as_str(), value.into())
+                    .err()?;
+            Some(Self {
+                entity: row.id,
+                name: row.name.clone(),
+                component: id.clone(),
+                message: crate::collider::describe_error(id, value, error),
+            })
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InspectorModel {
+    pub cook_diagnostics: Vec<CookDiagnostic>,
     pub targets: Vec<EntityUuid>,
     /// Components present on every selected target, as used by the legacy Inspector.
     pub components: Vec<InspectorComponent>,
@@ -464,6 +490,9 @@ impl InspectorModel {
         // sparse selections. Only the component currently being inspected needs a dense row.
         let mut by_component = std::collections::HashMap::new();
         for (index, target) in selected.iter().enumerate() {
+            model
+                .cook_diagnostics
+                .extend(CookDiagnostic::for_entity(target.row));
             for (id, record) in &target.row.components {
                 by_component
                     .entry(id)
@@ -622,6 +651,15 @@ fn inspect_component(
             .fields()
             .iter()
             .filter(|field| field.has_capability(ComponentCapability::Inspect))
+            .filter(|field| {
+                opaque
+                    || !crate::collider::is_collider(id)
+                    || records
+                        .iter()
+                        .flatten()
+                        .filter_map(|r| r.value())
+                        .all(|value| crate::collider::applicable(id, value, field.path()))
+            })
             .map(|field| inspect_field(schema, field, selected, records, samples))
             .collect()
     });

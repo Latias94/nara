@@ -1,6 +1,8 @@
 //! Headless authoring state for the Nara editor.
 
 pub mod actions;
+mod collider;
+pub use collider::{Collider2dShape, ColliderProduct};
 mod document;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod editor_ipc;
@@ -19,17 +21,17 @@ pub mod viewport3d;
 pub mod viewport_common;
 
 #[cfg(any(unix, windows))]
-pub use document::{CloseRequirements, SavePlan};
+pub use document::{CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary};
 pub use document::{
     DocumentRevision, DocumentStamp, DocumentWorkspace, EditorCommand, EditorDocument, EditorError,
     EditorGesture, EditorSession, PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan,
     PrefabFieldOverride, SceneChangeSet, UndoActionStatus,
 };
 pub use inspector::{
-    AccessState, AggregateState, BaselineDiff, EditorRegistry, EditorRegistryError, EffectiveValue,
-    InspectorAccessReason, InspectorComponent, InspectorField, InspectorFieldAddress,
-    InspectorFieldSample, InspectorFieldState, InspectorModel, InspectorPatch,
-    InspectorTargetState, InspectorValue, PersistentSource,
+    AccessState, AggregateState, BaselineDiff, CookDiagnostic, EditorRegistry, EditorRegistryError,
+    EffectiveValue, InspectorAccessReason, InspectorComponent, InspectorField,
+    InspectorFieldAddress, InspectorFieldSample, InspectorFieldState, InspectorModel,
+    InspectorPatch, InspectorTargetState, InspectorValue, PersistentSource,
 };
 pub use models::{ConsoleModel, HierarchyModel, HierarchyRow, SelectionMode, SelectionState};
 #[cfg(any(unix, windows))]

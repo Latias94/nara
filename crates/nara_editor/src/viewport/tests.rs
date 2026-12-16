@@ -11,7 +11,7 @@ fn releasing_secondary_keeps_the_primary_gizmo_drag_open() {
 fn exercise_interleaved_buttons() {
     let (_copy, mut ws) = crate::workspace::fixture();
     let entity = ws.create(Vec2::ZERO, None, None).unwrap();
-    assert!(ws.save());
+    assert!(ws.save(0).failures.is_empty());
     let mut viewport = EditorViewport::new().unwrap();
     let assets = PreviewAssets::load(
         ws.session().preview_scene(),
