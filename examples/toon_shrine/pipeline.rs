@@ -570,11 +570,11 @@ fn sample_cel_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, ndotl: f32) 
     let texel = vec2<f32>(1.0 / 2048.0, 1.0 / 2048.0);
     let z = clamp(ndc.z - 0.00045, 0.0, 1.0);
     var sum = 0.0;
-    sum += textureSampleCompare(shadow_tex, shadow_sampler, uv + texel * vec2<f32>(-1.0, -1.0), z);
-    sum += textureSampleCompare(shadow_tex, shadow_sampler, uv + texel * vec2<f32>( 1.0, -1.0), z);
-    sum += textureSampleCompare(shadow_tex, shadow_sampler, uv + texel * vec2<f32>(-1.0,  1.0), z);
-    sum += textureSampleCompare(shadow_tex, shadow_sampler, uv + texel * vec2<f32>( 1.0,  1.0), z);
-    sum += textureSampleCompare(shadow_tex, shadow_sampler, uv, z);
+    sum += textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + texel * vec2<f32>(-1.0, -1.0), z);
+    sum += textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + texel * vec2<f32>( 1.0, -1.0), z);
+    sum += textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + texel * vec2<f32>(-1.0,  1.0), z);
+    sum += textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + texel * vec2<f32>( 1.0,  1.0), z);
+    sum += textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, z);
     let raw = sum * 0.2;
     // Sharpen PCF slightly so shadows feel crisp and graphic rather than blurry.
     return smoothstep(0.28, 0.72, raw);

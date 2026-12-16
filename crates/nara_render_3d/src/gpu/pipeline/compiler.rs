@@ -18,6 +18,7 @@ use crate::gpu::{
 impl Pipelines {
     pub(super) fn pipeline_compiler(&self, tier: MaterialLayoutTier) -> PipelineCompiler {
         PipelineCompiler {
+            tier,
             device: self.device.clone(),
             pipeline_cache: self.pipeline_cache.clone(),
             material: self.material_layout(tier).clone(),
@@ -29,6 +30,7 @@ impl Pipelines {
 }
 
 pub(super) struct PipelineCompiler {
+    tier: MaterialLayoutTier,
     pub(super) device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
     material: wgpu::BindGroupLayout,
@@ -285,6 +287,12 @@ impl PipelineCompiler {
             bind_group_layouts: &bind_groups[..group_count],
             immediate_size: 0,
         });
+        let constants = kind.specialization().constants();
+        let fragment_constants = match (kind, self.tier) {
+            (PassPipeline::Mesh(..), MaterialLayoutTier::FullPbr) => &constants[..],
+            (PassPipeline::Mesh(..), MaterialLayoutTier::LeanPbr) => &constants[1..],
+            _ => &[],
+        };
         RasterPipeline {
             label: "nara_3d_pbr",
             vertex: (shader, vertex),
@@ -327,7 +335,7 @@ impl PipelineCompiler {
             },
             cache: self.pipeline_cache.as_ref(),
         }
-        .create(device)
+        .create_with_fragment_constants(device, fragment_constants)
     }
 }
 

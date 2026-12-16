@@ -4,19 +4,40 @@ use std::{
 };
 
 use nara_asset::{AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource};
-use nara_pbr_shader::{Material3dShaderAsset, PsoManifest};
+use nara_pbr_shader::{Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry};
 use nara_render_core::gpu::{GpuContext, GpuEpoch, RenderPassRegistry, WgpuRenderError};
 
-use super::{Gpu3dPass, MsaaSamples, PsoPrewarmTarget};
+use super::{Gpu3dPass, MsaaSamples, PsoPrewarmDemand, PsoPrewarmTarget};
 
-#[derive(Clone, Default, PartialEq, Eq)]
-struct WarmedTarget {
-    formats: Vec<wgpu::TextureFormat>,
-    samples: Vec<MsaaSamples>,
+// Keep view combinations intact. Two cameras must not warm each other's outputs.
+type WarmedTarget =
+    HashMap<(wgpu::TextureFormat, MsaaSamples, PsoPrewarmDemand), BTreeSet<PsoManifestEntry>>;
+
+// Both automatic tiers can share a cooked stock row. The actual draw selects
+// its tier, while custom shaders retain the layout identified by their digest.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct WarmMaterial {
+    pub(super) shader: Option<[u8; 32]>,
+    pub(super) alpha: PsoAlphaMode,
+    pub(super) topology: wgpu::PrimitiveTopology,
+    pub(super) double_sided: bool,
+    pub(super) scene_color: bool,
+}
+
+impl From<PsoManifestEntry> for WarmMaterial {
+    fn from(row: PsoManifestEntry) -> Self {
+        Self {
+            shader: row.custom_shader.and(row.shader_digest),
+            alpha: row.alpha,
+            topology: nara_render_core::gpu::mesh_asset::primitive_topology(row.topology),
+            double_sided: row.double_sided,
+            scene_color: row.uses_scene_color,
+        }
+    }
 }
 
 pub(super) struct StartupPrewarm {
-    manifest: PsoManifest,
+    inventory: HashMap<WarmMaterial, Vec<PsoManifestEntry>>,
     source: RuntimeAssetSource,
     unresolved: BTreeSet<AssetProductRef>,
     shaders: HashMap<AssetProductRef, Material3dShaderAsset>,
@@ -27,13 +48,19 @@ pub(super) struct StartupPrewarm {
 }
 
 impl StartupPrewarm {
-    pub(super) fn plan(&self, format: wgpu::TextureFormat, samples: MsaaSamples) {
-        let mut target = self.target.borrow_mut();
-        if !target.formats.contains(&format) {
-            target.formats.push(format);
-        }
-        if !target.samples.contains(&samples) {
-            target.samples.push(samples);
+    pub(super) fn plan(
+        &self,
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
+        demand: PsoPrewarmDemand,
+        material: WarmMaterial,
+    ) {
+        if let Some(rows) = self.inventory.get(&material) {
+            self.target
+                .borrow_mut()
+                .entry((format, samples, demand))
+                .or_default()
+                .extend(rows);
         }
     }
 
@@ -64,8 +91,17 @@ impl Gpu3dPass {
             .iter()
             .filter_map(|row| row.custom_shader)
             .collect();
+        let mut inventory = HashMap::<_, Vec<_>>::new();
+        for &row in manifest.entries() {
+            if row.custom_shader.is_none() || row.shader_digest.is_some() {
+                inventory
+                    .entry(WarmMaterial::from(row))
+                    .or_default()
+                    .push(row);
+            }
+        }
         self.startup_prewarm = Some(StartupPrewarm {
-            manifest,
+            inventory,
             source: source.clone(),
             unresolved,
             shaders: HashMap::new(),
@@ -106,20 +142,28 @@ impl Gpu3dPass {
         {
             prewarm.runs += 1;
         }
-        let result = self.prewarm_pso_manifest(
-            gpu,
-            &prewarm.manifest,
-            &PsoPrewarmTarget {
-                color_formats: target.formats.clone(),
-                sample_counts: target.samples.clone(),
-            },
-            |reference| prewarm.shaders.get(&reference),
-        );
+        let result = target
+            .iter()
+            .try_for_each(|(&(format, samples, demand), rows)| {
+                let manifest =
+                    PsoManifest::new(rows.iter().copied()).expect("subset of a valid manifest");
+                self.prewarm_pso_view(
+                    gpu,
+                    &manifest,
+                    &PsoPrewarmTarget {
+                        color_formats: vec![format],
+                        sample_counts: vec![samples],
+                    },
+                    Some(demand),
+                    |reference| prewarm.shaders.get(&reference),
+                )
+                .map(|_| ())
+            });
         if result.is_ok() {
             prewarm.warmed = Some((gpu.epoch(), target.clone(), prewarm.shaders.len()));
         }
         self.startup_prewarm = Some(prewarm);
-        result.map(|_| ())
+        result
     }
 }
 

@@ -208,8 +208,9 @@ impl PassPipeline {
             _ => PbrViewPass::Depth,
         };
         let mut key = PbrViewLayoutKey::new(shape, false, resources.wind_field);
-        key.cloud_shadow = tier == MaterialLayoutTier::FullPbr
+        key.cloud_shadow = tier != MaterialLayoutTier::UnlitCustom
             && key.lit()
+            && !resources.cloud_slot_occupied
             && (self.has_cloud() || resources.cloud_shadow);
         key
     }

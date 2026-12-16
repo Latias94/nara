@@ -190,6 +190,8 @@ pub struct CompiledMaterial3d {
 pub struct Material3dViewResources {
     pub cloud_shadow: bool,
     pub wind_field: bool,
+    /// A sixth Lean PBR group 3 texture occupies the last WebGPU sampled texture slot.
+    pub cloud_slot_occupied: bool,
 }
 
 impl CompiledMaterial3d {
@@ -255,7 +257,8 @@ impl CompiledMaterial3d {
         }
         let base = match (
             self.options.tier,
-            cloud_shadow || self.view_resources.cloud_shadow,
+            (cloud_shadow || self.view_resources.cloud_shadow)
+                && !self.view_resources.cloud_slot_occupied,
             self.view_resources.wind_field,
             self.options.supports_transmission(),
         ) {
@@ -275,8 +278,10 @@ impl CompiledMaterial3d {
             (MaterialLayoutTier::FullPbr, true, true, true) => {
                 lit_view!("PBR_VIEW_FULL_CLOUD_WIND_SCENE")
             }
-            (MaterialLayoutTier::LeanPbr, _, false, _) => lit_view!("PBR_VIEW_LEAN"),
-            (MaterialLayoutTier::LeanPbr, _, true, _) => lit_view!("PBR_VIEW_LEAN_WIND"),
+            (MaterialLayoutTier::LeanPbr, true, false, _) => lit_view!("PBR_VIEW_LEAN_CLOUD"),
+            (MaterialLayoutTier::LeanPbr, true, true, _) => lit_view!("PBR_VIEW_LEAN_CLOUD_WIND"),
+            (MaterialLayoutTier::LeanPbr, false, false, _) => lit_view!("PBR_VIEW_LEAN"),
+            (MaterialLayoutTier::LeanPbr, false, true, _) => lit_view!("PBR_VIEW_LEAN_WIND"),
             (MaterialLayoutTier::UnlitCustom, _, false, _) => PBR_VIEW_UNLIT,
             (MaterialLayoutTier::UnlitCustom, _, true, _) => PBR_VIEW_UNLIT_WIND,
         };
@@ -429,13 +434,19 @@ fn compile(
     };
     let mut hooks = Material3dHooks::default();
     for (declaration, name, offset) in tokens::declarations(authored) {
+        if declaration == "override" {
+            return Err(ShaderCompileError::Interface);
+        }
         // Preserve the stock sampling name across the switch to explicit POM gradients.
         let reserved = if options.supports_transmission() {
             PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES
         } else {
             options.tier.reserved_names()
         };
-        if name == "textureSample" || reserved.binary_search(&name).is_ok() {
+        if name.starts_with("nara_spec_")
+            || name == "textureSample"
+            || reserved.binary_search(&name).is_ok()
+        {
             return Err(ShaderCompileError::ReservedName {
                 name: name.to_owned(),
                 location: authored_location(offset),
@@ -599,6 +610,31 @@ fn compile(
         *needed |= authored_functions().any(|(function, _)| !info[function][handle].is_empty());
     }
 
+    // Keep the NM3S v1 six-texture Lean layout valid. Only the optional view
+    // cloud map can be omitted when an authored layout fills the core limit.
+    if options.tier == MaterialLayoutTier::LeanPbr {
+        let textures = resource_layout
+            .bindings()
+            .iter()
+            .filter(|binding| {
+                matches!(
+                    binding.kind,
+                    Material3dBindingKind::Texture2d
+                        | Material3dBindingKind::Texture2dArray
+                        | Material3dBindingKind::SceneColorImage
+                )
+            })
+            .count();
+        view_resources.cloud_slot_occupied = textures == 6;
+        if view_resources.cloud_slot_occupied && view_resources.cloud_shadow {
+            return Err(ShaderCompileError::BindingBudget {
+                tier: options.tier,
+                resource: "sampled textures",
+                max: 5,
+                count: textures,
+            });
+        }
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"nara.material3d\0");
     hasher.update(&MATERIAL_3D_HOOK_ABI_VERSION.to_le_bytes());

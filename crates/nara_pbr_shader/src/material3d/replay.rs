@@ -113,8 +113,32 @@ impl CompiledMaterial3d {
         naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
         let info =
             wgsl::validate(&module, source, |_| None).map_err(ShaderCompileError::Invalid)?;
-        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
-            .map_err(|error| ShaderCompileError::Invalid(error.to_string()))
+        let mut wgsl =
+            naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
+                .map_err(|error| ShaderCompileError::Invalid(error.to_string()))?;
+        // Naga appends an underscore to identifiers ending in digits. Restore the
+        // reserved pipeline key after compacting combined color and motion stages.
+        if wgsl.contains("override nara_spec_tier2_") {
+            const TIER2: &str = "nara_spec_tier2_";
+            let word = |c: char| c == '_' || c.is_alphanumeric();
+            let mut start = 0;
+            while let Some(offset) = wgsl[start..].find(TIER2) {
+                let pos = start + offset;
+                start = pos + TIER2.len();
+                if !wgsl[..pos].ends_with(word) && !wgsl[start..].starts_with(word) {
+                    start -= 1;
+                    wgsl.remove(start);
+                }
+            }
+        }
+        // Naga rounds the largest finite f32 up in decimal. Tint checks the exact
+        // literal before rounding. A leading minus is a separate WGSL token.
+        const ROUNDED_MAX: &str = "340282350000000000000000000000000000000f";
+        Ok(if wgsl.contains(ROUNDED_MAX) {
+            wgsl.replace(ROUNDED_MAX, "0x1.fffffep+127f")
+        } else {
+            wgsl
+        })
     }
 }
 

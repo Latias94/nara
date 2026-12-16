@@ -71,10 +71,29 @@ const fn mesh(
 use HookMetadata::{None, ReservedNames, ReservedNamesAndDefaults};
 
 pub(super) const SHADERS: &[BuiltinShader] = &[
-    mesh("PBR", &features(FULL, STOCK, false, COOKED), None),
+    mesh(
+        "PBR_LEAN",
+        &features(LEAN, STOCK, false, sparse(true, false)),
+        None,
+    ),
+    mesh(
+        "PBR_LEAN_NO_CLOUD",
+        &features(LEAN, STOCK, false, sparse(false, false)),
+        None,
+    ),
+    mesh(
+        "PBR_FALLBACK_LEAN_NO_CLOUD",
+        &features(LEAN, FALLBACK, false, sparse(false, false)),
+        None,
+    ),
+    mesh(
+        "PBR",
+        &features(FULL, STOCK, false, sparse(true, false)),
+        None,
+    ),
     mesh(
         "PBR_TRANSMISSION",
-        &features(FULL, STOCK, true, COOKED),
+        &features(FULL, STOCK, true, sparse(true, false)),
         None,
     ),
     mesh(
@@ -99,12 +118,12 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
     ),
     mesh(
         "PBR_FALLBACK_FULL",
-        &features(FULL, FALLBACK, false, COOKED),
+        &features(FULL, FALLBACK, false, sparse(true, false)),
         None,
     ),
     mesh(
         "PBR_FALLBACK_LEAN",
-        &features(LEAN, FALLBACK, false, COOKED),
+        &features(LEAN, FALLBACK, false, sparse(true, false)),
         None,
     ),
     mesh(
@@ -173,6 +192,8 @@ pub(super) const LIT_VIEW_VARIANTS: &[[BuiltinShader; 4]] = &[
     lit_view_variants!("PBR_VIEW_FULL_CLOUD_SCENE", FULL, true, false, true),
     lit_view_variants!("PBR_VIEW_FULL_WIND_SCENE", FULL, false, true, true),
     lit_view_variants!("PBR_VIEW_FULL_CLOUD_WIND_SCENE", FULL, true, true, true),
+    lit_view_variants!("PBR_VIEW_LEAN_CLOUD", LEAN, true, false),
+    lit_view_variants!("PBR_VIEW_LEAN_CLOUD_WIND", LEAN, true, true),
     lit_view_variants!("PBR_VIEW_LEAN", LEAN, false, false),
     lit_view_variants!("PBR_VIEW_LEAN_WIND", LEAN, false, true),
 ];

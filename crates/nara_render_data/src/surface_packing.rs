@@ -374,6 +374,17 @@ impl MaterialImages {
     }
 }
 
+/// Whether stock shading needs the extended PBR lobes or height mapping.
+pub fn uses_tier2_layers(material: &Material3dDescriptor) -> bool {
+    material.shading_model == ShadingModel3d::Pbr
+        && (material.clearcoat_factor > 0.0
+            || material.sheen_color.to_vec3().max_element() > 0.0
+            || uses_stock_transmission(material)
+            || (material.subsurface_factor > 0.0 && material.subsurface_radius > 0.0)
+            || material.anisotropy_strength > 0.0
+            || material.height_scale > 0.0)
+}
+
 pub fn uses_stock_transmission(material: &Material3dDescriptor) -> bool {
     material.shading_model == ShadingModel3d::Pbr && material.transmission_factor > 0.0
 }
@@ -383,5 +394,59 @@ impl SurfaceData {
     /// texture multiplies the authored value by a normalized channel.
     pub fn transmission_lod_fraction(&self) -> f32 {
         self.surface[1].clamp(0.045, 1.) * ((self.transmission[1] - 1.) * 2.).clamp(0., 1.)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier2_requires_an_active_pbr_layer() {
+        let plain = Material3dDescriptor::default();
+        assert!(!uses_tier2_layers(&plain));
+        for material in [
+            Material3dDescriptor {
+                subsurface_radius: 1.0,
+                ..plain.clone()
+            },
+            Material3dDescriptor {
+                subsurface_factor: 1.0,
+                ..plain.clone()
+            },
+        ] {
+            assert!(!uses_tier2_layers(&material));
+        }
+        for mut material in [
+            Material3dDescriptor {
+                clearcoat_factor: 0.1,
+                ..plain.clone()
+            },
+            Material3dDescriptor {
+                sheen_color: nara_core::LinearRgb::new(0.0, 0.1, 0.0),
+                ..plain.clone()
+            },
+            Material3dDescriptor {
+                transmission_factor: 0.1,
+                ..plain.clone()
+            },
+            Material3dDescriptor {
+                subsurface_factor: 0.1,
+                subsurface_radius: 1.0,
+                ..plain.clone()
+            },
+            Material3dDescriptor {
+                anisotropy_strength: 0.1,
+                ..plain.clone()
+            },
+            Material3dDescriptor {
+                height_scale: 0.1,
+                ..plain
+            },
+        ] {
+            assert!(uses_tier2_layers(&material));
+            material.shading_model = ShadingModel3d::Unlit;
+            assert!(!uses_tier2_layers(&material));
+        }
     }
 }

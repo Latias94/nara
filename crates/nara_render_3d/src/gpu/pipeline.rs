@@ -11,8 +11,9 @@ use std::{
 use crate::shader::builtin::ATMOSPHERIC_SKY;
 use nara_ecs::Entity;
 use nara_pbr_shader::builtin::{
-    PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT,
-    PBR_NO_CLOUD, PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
+    PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_LEAN,
+    PBR_FALLBACK_LEAN_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN, PBR_LEAN_NO_CLOUD, PBR_NO_CLOUD,
+    PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
 };
 use nara_pbr_shader::{
     CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
@@ -112,14 +113,64 @@ struct MaterialPipelineKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PipelineKey(PassPipeline, MaterialPipelineKey);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(super) struct OpaqueMrt {
-    pub(super) normal: bool,
-    pub(super) velocity: bool,
+/// Pipeline constants for one lit mesh fragment stage.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub struct PbrSpecialization(u8);
+
+impl PbrSpecialization {
+    pub const TIER2: Self = Self(1 << 0);
+    pub const AREA_LIGHTS: Self = Self(1 << 1);
+    pub const LOCAL_SHADOWS: Self = Self(1 << 2);
+    pub const COOKIES: Self = Self(1 << 3);
+    pub const DIRECTIONAL_SHADOW: Self = Self(1 << 4);
+    pub const GI: Self = Self(1 << 5);
+    pub const PROBES: Self = Self(1 << 6);
+    pub const FOG: Self = Self(1 << 7);
+
+    #[must_use]
+    pub fn with(self, flag: Self, enabled: bool) -> Self {
+        Self(if enabled {
+            self.0 | flag.0
+        } else {
+            self.0 & !flag.0
+        })
+    }
+
+    pub(super) fn contains(self, flag: Self) -> bool {
+        self.0 & flag.0 != 0
+    }
+
+    fn constants(self) -> [(&'static str, f64); 8] {
+        [
+            ("nara_spec_tier2", f64::from(self.contains(Self::TIER2))),
+            (
+                "nara_spec_area_lights",
+                f64::from(self.contains(Self::AREA_LIGHTS)),
+            ),
+            (
+                "nara_spec_local_shadows",
+                f64::from(self.contains(Self::LOCAL_SHADOWS)),
+            ),
+            ("nara_spec_cookies", f64::from(self.contains(Self::COOKIES))),
+            (
+                "nara_spec_directional_shadow",
+                f64::from(self.contains(Self::DIRECTIONAL_SHADOW)),
+            ),
+            ("nara_spec_gi", f64::from(self.contains(Self::GI))),
+            ("nara_spec_probes", f64::from(self.contains(Self::PROBES))),
+            ("nara_spec_fog", f64::from(self.contains(Self::FOG))),
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct OpaqueMrt {
+    pub normal: bool,
+    pub velocity: bool,
 }
 
 impl OpaqueMrt {
-    pub(super) const COLOR: Self = Self {
+    pub const COLOR: Self = Self {
         normal: false,
         velocity: false,
     };
@@ -135,6 +186,7 @@ pub(super) enum PassPipeline {
         wgpu::TextureFormat,
         MsaaSamples,
         DrawLayer,
+        PbrSpecialization,
         OpaqueMrt,
         bool,
     ),
@@ -156,7 +208,7 @@ impl PassPipeline {
     pub(super) fn new(pass: DrawPass, key: MeshPipeline, occluded: bool, layer: DrawLayer) -> Self {
         match pass {
             DrawPass::Scene(format, samples, mrt) => {
-                Self::Mesh(key, format, samples, layer, mrt, false)
+                Self::Mesh(key, format, samples, layer, Default::default(), mrt, false)
             }
             DrawPass::Probe => Self::Mesh(
                 MeshPipeline {
@@ -170,6 +222,7 @@ impl PassPipeline {
                 } else {
                     DrawLayer::SceneColorOpaque
                 },
+                Default::default(),
                 OpaqueMrt::COLOR,
                 false,
             ),
@@ -202,17 +255,20 @@ impl PassPipeline {
 
     fn indirect_variant(self) -> Option<Self> {
         match self {
-            Self::Mesh(key, format, samples, DrawLayer::Opaque, mrt, cloud) => Some(Self::Mesh(
-                MeshPipeline {
-                    indirect: true,
-                    ..key
-                },
-                format,
-                samples,
-                DrawLayer::Opaque,
-                mrt,
-                cloud,
-            )),
+            Self::Mesh(key, format, samples, DrawLayer::Opaque, spec, mrt, cloud) => {
+                Some(Self::Mesh(
+                    MeshPipeline {
+                        indirect: true,
+                        ..key
+                    },
+                    format,
+                    samples,
+                    DrawLayer::Opaque,
+                    spec,
+                    mrt,
+                    cloud,
+                ))
+            }
             Self::Depth(key, samples, false) => Some(Self::Depth(
                 MeshPipeline {
                     indirect: true,
@@ -284,8 +340,30 @@ impl PassPipeline {
         matches!(self, Self::Mesh(.., true) | Self::SurfaceReplay(.., true))
     }
 
+    pub(super) fn specialized(mut self, spec: PbrSpecialization) -> Self {
+        if let Self::Mesh(.., value, _, _) = &mut self {
+            *value = spec;
+        }
+        self
+    }
+
+    fn specialization(self) -> PbrSpecialization {
+        match self {
+            Self::Mesh(.., spec, _, _) => spec,
+            _ => Default::default(),
+        }
+    }
+
     fn for_tier(self, tier: MaterialLayoutTier) -> Self {
-        self.with_cloud(self.has_cloud() && tier == MaterialLayoutTier::FullPbr)
+        match tier {
+            MaterialLayoutTier::FullPbr => self,
+            MaterialLayoutTier::LeanPbr => {
+                self.specialized(self.specialization().with(PbrSpecialization::TIER2, false))
+            }
+            MaterialLayoutTier::UnlitCustom => {
+                self.with_cloud(false).specialized(Default::default())
+            }
+        }
     }
 
     fn uses_hooks(self, material: &CompiledMaterial3d) -> bool {
@@ -316,20 +394,26 @@ mod view;
 use compiler::ReplayShaders;
 pub(super) use groups::{DrawPipeline, FrameMaterial};
 use groups::{GroupKey, MaterialState, TrackedGroup, ValidatedMaterial};
-pub use prewarm::{PsoPrewarmReport, PsoPrewarmTarget};
+pub use prewarm::{PsoPrewarmDemand, PsoPrewarmReport, PsoPrewarmTarget};
 pub(super) use requests::MaterialRequests;
 pub use view::scene_lighting_layout_entries;
 pub(super) use view::{PbrViewLayoutKey, PbrViewPass};
 
+#[derive(Default)]
+struct StockShaderEntry {
+    module: Option<wgpu::ShaderModule>,
+    replays: ReplayShaders,
+}
+
 pub(super) struct Pipelines {
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    stock_shaders: [Option<wgpu::ShaderModule>; 2],
+    stock_shaders: HashMap<(MaterialLayoutTier, bool, bool, bool), StockShaderEntry>,
+    custom_shaders: HashMap<([u8; 32], bool), groups::CustomShaderEntry>,
+    pub(super) view_specialization: PbrSpecialization,
     atmospheric_shader: Option<wgpu::ShaderModule>,
-    transmission_shaders: [Option<wgpu::ShaderModule>; 2],
     transmission_layout: Option<wgpu::BindGroupLayout>,
     pub(super) scene_color_mips: nara_render_core::gpu::SceneColorMips,
-    fallback_shaders: [[Option<wgpu::ShaderModule>; 2]; 3],
     view_layouts: [OnceCell<wgpu::BindGroupLayout>; PbrViewLayoutKey::COUNT],
     pub(super) view_groups: RefCell<HashMap<PbrViewGroupKey, (wgpu::BindGroup, u64)>>,
     pub(super) view_group_frame: u64,
@@ -384,10 +468,10 @@ impl Pipelines {
             pipeline_cache,
             stock_shaders: Default::default(),
             atmospheric_shader: None,
-            transmission_shaders: Default::default(),
+            custom_shaders: Default::default(),
+            view_specialization: Default::default(),
             transmission_layout: None,
             scene_color_mips: Default::default(),
-            fallback_shaders: Default::default(),
             view_layouts: std::array::from_fn(|_| OnceCell::new()),
             view_groups: RefCell::default(),
             view_group_frame: 0,
@@ -399,7 +483,7 @@ impl Pipelines {
             material_unlit_layout,
             custom_layouts: HashMap::new(),
             shadow_sampler,
-            entries: RenderPipelineCache::new(device, 128),
+            entries: RenderPipelineCache::new(device, 256),
             depth_entries: RenderPipelineCache::new(device, 48),
             promotions: HashMap::new(),
             material_selection: HashMap::new(),
@@ -425,6 +509,8 @@ impl Pipelines {
         self.material_selection.clear();
         self.poll_groups(frame);
         self.scene_color_mips.prune();
+        self.custom_shaders
+            .retain(|_, entry| frame.saturating_sub(entry.used) <= 3);
         self.custom_layouts
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
     }
@@ -512,7 +598,7 @@ impl Pipelines {
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
             return Ok(pipeline);
         }
-        let prepared = self.create_stock_pipeline(kind, &material, &mut ReplayShaders::default());
+        let prepared = self.create_stock_pipeline(kind, &material);
         self.cache(kind)
             .get_or_try_create(key, frame, |_| Ok(prepared))
     }
@@ -521,16 +607,19 @@ impl Pipelines {
         &mut self,
         kind: PassPipeline,
         material: &MaterialPipelineKey,
-        replays: &mut ReplayShaders,
     ) -> PreparedPipeline {
         let tier = material.tier;
         let view = kind.view_key(tier, Default::default(), material.transmission);
         let cloud = view.cloud_shadow;
         let source = stock_source(tier, material.fallback, material.transmission, cloud);
-        let index = usize::from(cloud);
+        let compiler = self.pipeline_compiler(tier);
+        let view_layout = self.view_layout(view).clone();
+        let StockShaderEntry { module, replays } = self
+            .stock_shaders
+            .entry((tier, material.fallback, material.transmission, cloud))
+            .or_default();
         let (shader, layout, replay) = if material.transmission {
-            let shader =
-                tier_shader(&self.device, &mut self.transmission_shaders[index], source).clone();
+            let shader = tier_shader(&self.device, module, source).clone();
             let layout = self
                 .transmission_layout
                 .get_or_insert_with(|| {
@@ -558,26 +647,13 @@ impl Pipelines {
             );
             let shader = match replay {
                 Some(replay) => replay.module.clone(),
-                None => {
-                    let cache = if material.fallback || tier != MaterialLayoutTier::FullPbr {
-                        &mut self.fallback_shaders[tier as usize][index]
-                    } else {
-                        &mut self.stock_shaders[index]
-                    };
-                    tier_shader(&self.device, cache, source).clone()
-                }
+                None => tier_shader(&self.device, module, source).clone(),
             };
             (shader, None, replay)
         };
         #[cfg(test)]
         self.creations.set(self.creations.get() + 1);
-        let pipeline = self.pipeline_compiler(tier).create(
-            kind,
-            self.view_layout(view),
-            &shader,
-            layout.as_ref(),
-            replay,
-        );
+        let pipeline = compiler.create(kind, &view_layout, &shader, layout.as_ref(), replay);
         (pipeline, layout)
     }
 }
@@ -673,7 +749,10 @@ fn stock_source(
     cloud: bool,
 ) -> &'static str {
     match (tier, fallback, transmission, cloud) {
-        (MaterialLayoutTier::LeanPbr, ..) => PBR_FALLBACK_LEAN,
+        (MaterialLayoutTier::LeanPbr, false, _, true) => PBR_LEAN,
+        (MaterialLayoutTier::LeanPbr, false, _, false) => PBR_LEAN_NO_CLOUD,
+        (MaterialLayoutTier::LeanPbr, true, _, true) => PBR_FALLBACK_LEAN,
+        (MaterialLayoutTier::LeanPbr, true, _, false) => PBR_FALLBACK_LEAN_NO_CLOUD,
         (MaterialLayoutTier::UnlitCustom, ..) => PBR_FALLBACK_UNLIT,
         (_, _, true, false) => PBR_TRANSMISSION_NO_CLOUD,
         (_, _, true, true) => PBR_TRANSMISSION,

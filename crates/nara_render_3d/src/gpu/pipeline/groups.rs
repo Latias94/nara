@@ -59,6 +59,7 @@ pub(super) struct ValidatedMaterial {
 
 #[derive(Default)]
 pub(super) struct MaterialState {
+    uses_tier2: bool,
     promotion: Promotion<ValidatedMaterial>,
     resource_error: Option<((u64, bool), WgpuRenderError)>,
 }
@@ -196,6 +197,7 @@ impl Pipelines {
         for (entity, request) in requests.by_entity {
             self.material_selection.remove(&entity);
             let mut state = self.promotions.remove(&entity).unwrap_or_default();
+            state.uses_tier2 = request.uses_tier2;
             let mut prepared = |material: &Material3d| {
                 let key = Arc::new(PreparedResourceKey::new(material));
                 resources
@@ -384,9 +386,22 @@ impl Pipelines {
         requested: &Material3d,
     ) -> FrameMaterial {
         self.material_selection.get(&entity).map_or(
-            FrameMaterial::Fallback(requested.options().tier),
+            FrameMaterial::Fallback(self.fallback_tier(entity, requested.options().tier)),
             |active| FrameMaterial::requested(entity, &active.material),
         )
+    }
+
+    fn fallback_tier(&self, entity: Entity, tier: MaterialLayoutTier) -> MaterialLayoutTier {
+        if tier == MaterialLayoutTier::FullPbr
+            && self
+                .promotions
+                .get(&entity)
+                .is_some_and(|state| !state.uses_tier2)
+        {
+            MaterialLayoutTier::LeanPbr
+        } else {
+            tier
+        }
     }
 
     pub(in crate::gpu) fn draw(
@@ -396,7 +411,22 @@ impl Pipelines {
         (requested_tier, custom): (MaterialLayoutTier, bool),
         frame: u64,
     ) -> Result<DrawPipeline, WgpuRenderError> {
-        let mut tier = requested_tier;
+        let mut tier = if custom {
+            self.fallback_tier(entity, requested_tier)
+        } else {
+            requested_tier
+        };
+        let uses_tier2 = if custom {
+            self.promotions
+                .get(&entity)
+                .is_some_and(|state| state.uses_tier2)
+        } else {
+            tier == MaterialLayoutTier::FullPbr
+        };
+        let kind = kind.specialized(
+            self.view_specialization
+                .with(super::PbrSpecialization::TIER2, uses_tier2),
+        );
         if custom && let Some(active) = self.material_selection.get(&entity) {
             tier = active.material.options().tier;
             if kind.uses_hooks(active.material.shader()) {
@@ -414,7 +444,9 @@ impl Pipelines {
                 });
             }
         }
-        let (pipeline, layout) = self.fallback(kind, tier, custom, frame)?;
+        // A downgraded Full PBR candidate can use the resident stock Lean pipeline.
+        let fallback = custom && tier == requested_tier;
+        let (pipeline, layout) = self.fallback(kind, tier, fallback, frame)?;
         Ok(DrawPipeline {
             pipeline,
             layout,
@@ -430,6 +462,10 @@ impl Pipelines {
         frame: u64,
     ) -> Result<DrawPipeline, WgpuRenderError> {
         let tier = MaterialLayoutTier::FullPbr;
+        let kind = kind.specialized(
+            self.view_specialization
+                .with(super::PbrSpecialization::TIER2, true),
+        );
         let (pipeline, layout) = self.stock_pipeline(kind, tier, false, true, frame)?;
         Ok(DrawPipeline {
             pipeline,
@@ -451,16 +487,22 @@ impl Pipelines {
         if let Some(active) = active.filter(|active| active.covers(shader, passes)) {
             return Poll::Ready(Ok(Arc::clone(active)));
         }
+        let passes = passes
+            .iter()
+            .copied()
+            .filter(|pass| pass.uses_hooks(shader))
+            .map(|pass| pass.for_tier(shader.options().tier));
+        let passes = match source {
+            #[cfg(not(target_family = "wasm"))]
+            GroupShader::NativeReplacement(_) => {
+                passes.flat_map(PassPipeline::mrt_variants).collect()
+            }
+            _ => passes.collect(),
+        };
         self.ensure_group(
             MaterialPipelineKey::custom(shader),
             source,
-            passes
-                .iter()
-                .copied()
-                .filter(|pass| pass.uses_hooks(shader))
-                .map(|pass| pass.for_tier(shader.options().tier))
-                .flat_map(PassPipeline::mrt_variants)
-                .collect(),
+            passes,
             active,
             (frame, false),
         )
@@ -555,7 +597,9 @@ impl Pipelines {
             }
             if !prewarm
                 && group.validation.is_pending()
-                && missing.iter().any(|pass| other.passes.0.contains(pass))
+                // A changed MRT demand must not promote a candidate while the
+                // previous draw request for the same shader is still validating.
+                && (group.draw_requested || missing.iter().any(|pass| other.passes.0.contains(pass)))
             {
                 group.used = frame;
                 group.draw_requested = true;
@@ -678,16 +722,17 @@ impl Pipelines {
             let views = self.custom_views(&missing, shader);
             #[cfg(test)]
             self.creations.set(self.creations.get() + missing.len());
-            self.pipeline_compiler(group.material.tier)
-                .compile_custom(group, shader, views, layout)?;
+            self.pipeline_compiler(group.material.tier).compile_custom(
+                group,
+                shader,
+                views,
+                layout,
+                &mut self.custom_shaders,
+                frame,
+            )?;
         } else {
-            let mut replays: [ReplayShaders; 2] = Default::default();
             for pass in missing {
-                let prepared = self.create_stock_pipeline(
-                    pass,
-                    &group.material,
-                    &mut replays[usize::from(pass.has_cloud())],
-                );
+                let prepared = self.create_stock_pipeline(pass, &group.material);
                 group.passes.insert(pass, prepared);
             }
         }
@@ -725,7 +770,14 @@ impl Pipelines {
                     Some(layout) => Some(layout),
                     None => create_custom_layout(&compiler.device, shader.resource_layout())?,
                 };
-                compiler.compile_custom(&mut group, &shader, views, layout)?;
+                compiler.compile_custom(
+                    &mut group,
+                    &shader,
+                    views,
+                    layout,
+                    &mut HashMap::new(),
+                    frame,
+                )?;
                 Ok(Arc::new(group))
             })?
         })
@@ -754,6 +806,13 @@ impl Pipelines {
     }
 }
 
+pub(super) struct CustomShaderEntry {
+    source: String,
+    module: wgpu::ShaderModule,
+    replays: ReplayShaders,
+    pub(super) used: u64,
+}
+
 type CustomView = (PassPipeline, PbrViewLayoutKey, wgpu::BindGroupLayout);
 
 fn previous_parameters(pass: PassPipeline, shader: &CompiledMaterial3d) -> Option<u32> {
@@ -771,12 +830,19 @@ impl PipelineCompiler {
         shader: &CompiledMaterial3d,
         views: Vec<CustomView>,
         layout: Option<wgpu::BindGroupLayout>,
+        variants: &mut HashMap<([u8; 32], bool), CustomShaderEntry>,
+        frame: u64,
     ) -> Result<(), WgpuRenderError> {
-        let mut variants = [None, None];
         let mut motion_layout = None;
         for (pass, key, view) in views {
-            let (source, module, replays) = variants[usize::from(key.cloud_shadow)]
-                .get_or_insert_with(|| {
+            let CustomShaderEntry {
+                source,
+                module,
+                replays,
+                used,
+            } = variants
+                .entry((shader.digest(), key.cloud_shadow))
+                .or_insert_with(|| {
                     let source = shader.gpu_source(key.cloud_shadow);
                     let module = self
                         .device
@@ -784,8 +850,14 @@ impl PipelineCompiler {
                             label: Some("nara_custom_material_3d"),
                             source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
                         });
-                    (source, module, ReplayShaders::for_material(shader))
+                    CustomShaderEntry {
+                        source,
+                        module,
+                        replays: ReplayShaders::for_material(shader),
+                        used: frame,
+                    }
                 });
+            *used = frame;
             let (replay, layout) = if let Some(binding) = previous_parameters(pass, shader) {
                 if motion_layout.is_none() {
                     motion_layout = Some(self.create_motion_layout(shader, binding)?);

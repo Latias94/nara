@@ -44,16 +44,16 @@ fn scalar_mip(source: ScalarSource, uv: vec2f, level: u32, linear: bool) -> f32 
     let base = vec2i(floor(footprint));
     let weight = select(vec2f(0.0), fract(footprint), linear);
     let taps = select(1u, 4u, linear);
-    var samples = vec4f(0.0);
+    // Accumulate each tap directly. Dynamic vector writes inside nested filter
+    // loops can lose the first tap after fragment specialization on Vulkan.
+    var sum = 0.0;
     for (var k = 0u; k < taps; k += 1u) {
         let ox = i32(k & 1u);
         let oy = i32(k >> 1u);
-        samples[k] = scalar_texel(base + vec2i(ox, oy), size, start, source);
+        let factors = select(vec2f(1.0) - weight, weight, vec2i(ox, oy) != vec2i(0));
+        sum += scalar_texel(base + vec2i(ox, oy), size, start, source) * factors.x * factors.y;
     }
-    if !linear {
-        return samples.x;
-    }
-    return mix(mix(samples.x, samples.y, weight.x), mix(samples.z, samples.w, weight.x), weight.y);
+    return sum;
 }
 
 fn scalar_lod(source: ScalarSource, uv: vec2f, lod: f32) -> f32 {
@@ -72,14 +72,12 @@ fn scalar_lod(source: ScalarSource, uv: vec2f, lod: f32) -> f32 {
         blend = fract(level);
     }
     let passes = select(1u, 2u, blend > 0.0);
-    var mips = vec2f(0.0);
+    var sum = 0.0;
     for (var mip_pass = 0u; mip_pass < passes; mip_pass += 1u) {
-        mips[mip_pass] = scalar_mip(source, uv, first + mip_pass, linear);
+        let weight = select(1.0 - blend, blend, mip_pass != 0u);
+        sum += scalar_mip(source, uv, first + mip_pass, linear) * weight;
     }
-    if passes == 1u {
-        return mips.x;
-    }
-    return mix(mips.x, mips.y, blend);
+    return sum;
 }
 
 fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradient_y: vec2f, lod_bias: f32) -> f32 {

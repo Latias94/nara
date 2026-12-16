@@ -106,13 +106,44 @@ impl FoundryPrewarm {
         gpu: &GpuContext,
         pass: &mut Gpu3dPass,
     ) -> Result<PsoCounts, Box<dyn Error>> {
-        let target = PsoPrewarmTarget {
-            color_formats: vec![wgpu::TextureFormat::Rgba16Float],
-            sample_counts: vec![MsaaSamples::X4, MsaaSamples::Off],
+        // The same opaque stock row covers plain surfaces and the coated,
+        // brushed and fabric specimens. Only those specimens need Tier 2.
+        let layered = PsoManifest::new(self.manifest.entries().iter().copied().filter(|row| {
+            row.custom_shader.is_none()
+                && !row.uses_scene_color
+                && row.alpha == PsoAlphaMode::Opaque
+        }))?;
+        let mut prewarm_views = || -> Result<_, Box<dyn Error>> {
+            let mut total = nara::render3d::PsoPrewarmReport::default();
+            // The main camera uses fog and 4x MSAA. The security feed is single-sample.
+            for samples in [MsaaSamples::X4, MsaaSamples::Off] {
+                let target = PsoPrewarmTarget {
+                    color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+                    sample_counts: vec![samples],
+                };
+                let view = target
+                    .view()
+                    .area_lights(true)
+                    .cookies(true)
+                    .local_shadows(true)
+                    .directional_shadow(true)
+                    .probes(true)
+                    .fog(samples == MsaaSamples::X4);
+                for (manifest, demand) in [(&self.manifest, view), (&layered, view.tier2(true))] {
+                    let report =
+                        pass.prewarm_pso_view(gpu, manifest, &target, Some(demand), |reference| {
+                            self.shaders.get(&reference)
+                        })?;
+                    total.compiled += report.compiled;
+                    total.cache_hits += report.cache_hits;
+                    total.failed += report.failed;
+                    total.skipped += report.skipped;
+                }
+            }
+            Ok(total)
         };
-        let resolve = |reference| self.shaders.get(&reference);
-        let cold = pass.prewarm_pso_manifest(gpu, &self.manifest, &target, resolve)?;
-        let warm = pass.prewarm_pso_manifest(gpu, &self.manifest, &target, resolve)?;
+        let cold = prewarm_views()?;
+        let warm = prewarm_views()?;
         println!(
             "PSO startup ({} manifest rows): compiled={} cache_hits={} skipped={} failed={}",
             self.manifest.entries().len(),

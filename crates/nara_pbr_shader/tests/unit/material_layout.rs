@@ -16,7 +16,15 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
         (PBR_TRANSMISSION_NO_CLOUD, FullPbr, false, true),
         (PBR_FALLBACK_FULL, FullPbr, true, false),
         (PBR_FALLBACK_FULL_NO_CLOUD, FullPbr, false, false),
-        (PBR_FALLBACK_LEAN, LeanPbr, false, false),
+        (PBR_FALLBACK_LEAN, LeanPbr, true, false),
+        (
+            crate::builtin::PBR_FALLBACK_LEAN_NO_CLOUD,
+            LeanPbr,
+            false,
+            false,
+        ),
+        (crate::builtin::PBR_LEAN, LeanPbr, true, false),
+        (crate::builtin::PBR_LEAN_NO_CLOUD, LeanPbr, false, false),
         (PBR_FALLBACK_UNLIT, UnlitCustom, false, false),
     ] {
         let module = parse_wgsl(source).unwrap();
@@ -106,7 +114,8 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                     resources,
                     match tier {
                         MaterialLayoutTier::UnlitCustom => [1, 2, slots, slots],
-                        MaterialLayoutTier::LeanPbr => [2, 7, slots + 5, slots + 2],
+                        MaterialLayoutTier::LeanPbr =>
+                            [2, 7, slots + 5 + usize::from(cloud), slots + 2],
                         MaterialLayoutTier::FullPbr =>
                             [2 + usize::from(transmission), 7, 13 + usize::from(cloud), 9,],
                     },
@@ -144,7 +153,7 @@ fn sparse_material_variants_match_exact_group_zero_usage() {
                     &module,
                     &info,
                     tier,
-                    tier == FullPbr && cloud,
+                    tier != UnlitCustom && cloud,
                     false,
                     wind,
                     true,

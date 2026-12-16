@@ -914,3 +914,37 @@ fn wesl_reports_the_imported_discard_and_vertex_sample_sites() {
         );
     }
 }
+
+#[test]
+fn material_overrides_are_engine_only() {
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        let options = Material3dOptions {
+            tier,
+            ..Default::default()
+        };
+        let compile =
+            |declaration| compile_material_3d(&format!("{declaration} {LIGHTING}"), None, options);
+        assert!(matches!(
+            compile("override nara_spec_gi: bool = false;"),
+            Err(ShaderCompileError::Interface)
+        ));
+        assert!(matches!(
+            compile("override authored: bool = false;"),
+            Err(ShaderCompileError::Interface)
+        ));
+        assert!(matches!(
+            compile("const nara_spec_probes = true;"),
+            Err(ShaderCompileError::ReservedName { .. })
+        ));
+        assert!(
+            parse_wgsl(compile("").unwrap().source())
+                .unwrap()
+                .overrides
+                .is_empty()
+        );
+    }
+}

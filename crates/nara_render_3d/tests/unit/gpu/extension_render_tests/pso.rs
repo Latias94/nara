@@ -342,6 +342,7 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
             None,
         );
     let mut pass = Gpu3dPass::default();
+    let planned = manifest.entries()[0].into();
     pass.set_pso_manifest(manifest, &source);
     let ready = Rc::new(Cell::new(false));
     let settled = Rc::new(Cell::new(false));
@@ -359,10 +360,12 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
         }
     })));
     for samples in SAMPLE_MODES {
-        pass.startup_prewarm
-            .as_ref()
-            .unwrap()
-            .plan(wgpu::TextureFormat::Rgba16Float, samples);
+        pass.startup_prewarm.as_ref().unwrap().plan(
+            wgpu::TextureFormat::Rgba16Float,
+            samples,
+            Default::default(),
+            planned,
+        );
         pass.prewarm_startup(&gpu).unwrap();
     }
     ready.set(true);
@@ -436,12 +439,15 @@ fn startup_prewarm_reacts_to_late_residency_once() {
         bytes: shader.encode_cooked().unwrap(),
     });
     let mut pass = Gpu3dPass::default();
+    let planned = manifest.entries()[0].into();
     pass.set_pso_manifest(manifest, &source);
     drop(source);
-    pass.startup_prewarm
-        .as_ref()
-        .unwrap()
-        .plan(wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off);
+    pass.startup_prewarm.as_ref().unwrap().plan(
+        wgpu::TextureFormat::Rgba16Float,
+        MsaaSamples::Off,
+        Default::default(),
+        planned,
+    );
     let runs = |pass: &Gpu3dPass| pass.startup_prewarm.as_ref().unwrap().runs;
     let creations = |pass: &Gpu3dPass| pass.gpu.as_ref().unwrap().pipelines.creations.get();
     let world = World::new();
@@ -600,7 +606,14 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         passes: PsoPassMask::MESH,
         ..stock()
     };
-    let manifest = PsoManifest::new([stock(), custom]).unwrap();
+    let manifest = PsoManifest::new([
+        PsoManifestEntry {
+            tier: MaterialLayoutTier::LeanPbr,
+            ..stock()
+        },
+        custom,
+    ])
+    .unwrap();
     let target = targets();
     let mut pass = Gpu3dPass::default();
     let first = pass
@@ -610,7 +623,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         .unwrap();
     assert_eq!(
         first.compiled,
-        236 + 100 * usize::from(pass.driven.supports_indirect())
+        316 + 100 * usize::from(pass.driven.supports_indirect())
     );
     assert_eq!((first.cache_hits, first.skipped, first.failed), (0, 0, 0));
     let second = pass
@@ -635,7 +648,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
             unavailable.skipped,
             unavailable.failed
         ),
-        (0, first.compiled - 40, 40, 0)
+        (0, first.compiled - 80, 80, 0)
     );
 
     let before_draw = pass.gpu.as_ref().unwrap().pipelines.creations.get();
@@ -968,8 +981,8 @@ fn pso_shares_one_validation_and_custom_bind_group_for_instanced_materials() {
         let device = pass.gpu.as_ref().unwrap();
         assert_eq!(
             device.pipelines.creations.get(),
-            5,
-            "four custom output combinations and one shared tier depth pipeline"
+            2,
+            "one requested color output and one shared tier depth pipeline"
         );
         assert_eq!(device.custom_bindings.creations, 1, "frame {frame}");
         renderer.check_errors().unwrap();
@@ -1083,7 +1096,7 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
         let expected = if complete { Vec3::Y * gain } else { Vec3::X };
         assert_eq!(
             render(&mut renderer, &world, frame, expected),
-            initial_count + 4
+            initial_count + if frame == 1 { 1 } else { 2 }
         );
     }
 }

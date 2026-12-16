@@ -22,6 +22,7 @@ fn webgpu_core_pbr_binding_budget() {
     }
     for (tier, max_textures, max_samplers) in [
         (MaterialLayoutTier::FullPbr, 2, 7),
+        (MaterialLayoutTier::LeanPbr, 5, 9),
         (MaterialLayoutTier::LeanPbr, 6, 9),
         (MaterialLayoutTier::UnlitCustom, 15, 15),
     ] {

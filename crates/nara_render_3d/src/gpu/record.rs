@@ -189,6 +189,11 @@ impl Gpu3dPass {
             self.selected_for_target = true;
         }
         if step == schedule::PROBE_CAPTURE {
+            self.gpu
+                .as_mut()
+                .expect("3D device data initialized")
+                .pipelines
+                .view_specialization = self.scene.probe_specialization;
             return self.record_probe_capture(context, pass, temporal.time_seconds);
         }
         let batches = self.draws.view(view.id)?;
@@ -202,6 +207,14 @@ impl Gpu3dPass {
             .ok_or(WgpuRenderError::InvalidTarget("missing 3D view plan"))?;
         let [opaque, before, composite, after] = shared_plan.stages;
         let mrt = shared_plan.mrt;
+        self.gpu
+            .as_mut()
+            .expect("3D device data initialized")
+            .pipelines
+            .view_specialization = *shared_plan
+            .metadata
+            .get::<super::pipeline::PbrSpecialization>()
+            .expect("planned mesh lighting");
         let has_decals = batches.has_decal_receivers(opaque.active)
             && self
                 .effects

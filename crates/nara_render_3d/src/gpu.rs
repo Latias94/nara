@@ -83,7 +83,7 @@ use nara_render_core::gpu::MsaaPipelines;
 use nara_render_core::gpu::mesh_asset::{MeshPool, Vertex};
 pub use nara_render_core::gpu::{GpuDrivenMode, GpuDrivenStats};
 use pipeline::{DEPTH_FORMAT, MaterialRequests, Pipelines};
-pub use pipeline::{PsoPrewarmReport, PsoPrewarmTarget};
+pub use pipeline::{PsoPrewarmDemand, PsoPrewarmReport, PsoPrewarmTarget};
 use pso_delivery::StartupPrewarm;
 pub use pso_delivery::configure_pso_prewarm;
 #[cfg(any(unix, windows))]
@@ -181,6 +181,18 @@ impl Gpu3dPass {
         target: &PsoPrewarmTarget,
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
     ) -> Result<PsoPrewarmReport, WgpuRenderError> {
+        self.prewarm_pso_view(context, manifest, target, None, resolve_shader)
+    }
+
+    /// Prewarm a single planned view, or enumerate all supported mesh variants with None.
+    pub fn prewarm_pso_view<'a>(
+        &mut self,
+        context: &GpuContext,
+        manifest: &PsoManifest,
+        target: &PsoPrewarmTarget,
+        demand: Option<PsoPrewarmDemand>,
+        resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
+    ) -> Result<PsoPrewarmReport, WgpuRenderError> {
         let frame = self.frame;
         if context.is_lost() {
             return Err(WgpuRenderError::DeviceLost);
@@ -193,7 +205,7 @@ impl Gpu3dPass {
                 entry.passes.contains(nara_pbr_shader::PsoPassMask::MESH)
                     && entry.alpha.blend().is_none()
             });
-        if warm_opaque {
+        if warm_opaque && demand.is_none_or(|d| d.indirect) {
             self.driven.prewarm_culling(context.device());
         }
         let gpu = self.device_data(context);
@@ -206,13 +218,15 @@ impl Gpu3dPass {
             {
                 gpu.images.prewarm_scalar_packer(context.device());
             }
-            gpu.motion.prewarm_surface(context.device());
+            if demand.is_none_or(|view| view.mrt.velocity) {
+                gpu.motion.prewarm_surface(context.device());
+            }
             gpu.gtao
                 .get_or_insert_with(|| GtaoPipelines::new(context.device()));
         }
         Ok(gpu
             .pipelines
-            .prewarm(manifest, target, resolve_shader, frame, indirect))
+            .prewarm(manifest, target, resolve_shader, frame, indirect, demand))
     }
 
     /// Clears startup prewarming and its pending or failed validation.
@@ -241,9 +255,11 @@ impl Gpu3dPass {
     pub fn pso_shader_fingerprint(manifest: &PsoManifest) -> blake3::Hash {
         use nara_pbr_shader::builtin::{
             PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_LEAN,
-            PBR_FALLBACK_UNLIT, PBR_NO_CLOUD, PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
-            PBR_VIEW_FULL, PBR_VIEW_FULL_CLOUD, PBR_VIEW_FULL_CLOUD_WIND, PBR_VIEW_FULL_WIND,
-            PBR_VIEW_LEAN, PBR_VIEW_LEAN_WIND, PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
+            PBR_FALLBACK_LEAN_NO_CLOUD, PBR_FALLBACK_UNLIT, PBR_LEAN, PBR_LEAN_NO_CLOUD,
+            PBR_NO_CLOUD, PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD, PBR_VIEW_FULL,
+            PBR_VIEW_FULL_CLOUD, PBR_VIEW_FULL_CLOUD_WIND, PBR_VIEW_FULL_WIND, PBR_VIEW_LEAN,
+            PBR_VIEW_LEAN_CLOUD, PBR_VIEW_LEAN_CLOUD_WIND, PBR_VIEW_LEAN_WIND, PBR_VIEW_UNLIT,
+            PBR_VIEW_UNLIT_WIND,
         };
         let mut fingerprint = blake3::Hasher::new();
         fingerprint.update(b"nara.pso.3d.v1");
@@ -253,6 +269,11 @@ impl Gpu3dPass {
             PBR_FALLBACK_FULL,
             PBR_FALLBACK_FULL_NO_CLOUD,
             PBR_FALLBACK_LEAN,
+            PBR_FALLBACK_LEAN_NO_CLOUD,
+            PBR_LEAN,
+            PBR_LEAN_NO_CLOUD,
+            PBR_VIEW_LEAN_CLOUD,
+            PBR_VIEW_LEAN_CLOUD_WIND,
             PBR_FALLBACK_UNLIT,
             PBR_TRANSMISSION,
             PBR_TRANSMISSION_NO_CLOUD,
