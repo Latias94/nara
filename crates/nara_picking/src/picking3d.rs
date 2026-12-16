@@ -4,7 +4,7 @@ use nara_app::{
     App, CoreStage::First, FrameIngress, FrameIntent, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId,
 };
-use nara_core::Ray3d;
+use nara_core::{Ray3d, Vec3};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, MessageWriter, Query, Res, ResMut, Resource,
     SystemParam, bevy_ecs::entity::Entities,
@@ -14,6 +14,7 @@ use nara_input::{INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputSet, InputWind
 use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d};
 use nara_render_core::{
     PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d, RenderPresentationStamp, WorldPointer,
+    WorldRayHit3d,
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
 };
 use nara_render_data::RenderLayers;
@@ -31,10 +32,47 @@ use crate::{
 
 mod mesh;
 
-pub use mesh::Pickable3d;
-pub use nara_render_core::WorldRayHit3d as RayPickHit3d;
-
 use mesh::MeshPicker;
+pub use mesh::Pickable3d;
+pub use mesh::bvh::{
+    MeshBvhCacheStats, clear_mesh_bvh_cache, mesh_bvh_cache_stats, prepare_mesh_bvh,
+    set_mesh_bvh_cache_budget_bytes,
+};
+
+/// A hit in world space, measured from the ray origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RayPickHit3d {
+    pub entity: Entity,
+    /// Dense record index for an authored `MultiMesh3d`. Submitted draw snapshots do not
+    /// carry instance identities, so their hits, colliders and ordinary meshes return `None`.
+    pub instance_index: Option<usize>,
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub distance: f32,
+}
+
+impl From<WorldRayHit3d> for RayPickHit3d {
+    fn from(hit: WorldRayHit3d) -> Self {
+        Self {
+            entity: hit.entity,
+            instance_index: None,
+            point: hit.point,
+            normal: hit.normal,
+            distance: hit.distance,
+        }
+    }
+}
+
+impl From<RayPickHit3d> for WorldRayHit3d {
+    fn from(hit: RayPickHit3d) -> Self {
+        Self {
+            entity: hit.entity,
+            point: hit.point,
+            normal: hit.normal,
+            distance: hit.distance,
+        }
+    }
+}
 
 impl PickHit for RayPickHit3d {
     fn entity(&self) -> Entity {
@@ -91,7 +129,8 @@ pub struct RayPickQuery3d<'w, 's> {
 
 impl RayPickQuery3d<'_, '_> {
     /// Finds the closest allowed collider or mesh. Equal distances prefer the first entity
-    /// in entity order, then the collider when both hits belong to that entity.
+    /// in entity order, then the collider when both hits belong to that entity. Tied
+    /// instances on the same host prefer the lowest visible record index.
     #[must_use]
     pub fn cast(&self, ray: Ray3d, options: RayPick3d) -> Option<RayPickHit3d> {
         self.cast_with_layers(ray, options, None, None)
@@ -238,6 +277,7 @@ impl RayPickQuery3d<'_, '_> {
             .ok()??;
         Some(RayPickHit3d {
             entity: hit.entity,
+            instance_index: None,
             point: hit.point,
             normal: hit.normal,
             distance: hit.distance,
@@ -336,7 +376,10 @@ fn dispatch_scene_picks(
                 seat,
                 pointer: source,
                 logical_position,
-                hit: hit?,
+                hit: RayPickHit3d {
+                    instance_index: windows.instance_indices.get(index).copied().flatten(),
+                    ..hit?.into()
+                },
             })
         },
         |camera| {
@@ -370,6 +413,8 @@ fn dispatch_scene_picks(
 
 #[derive(Default, Resource)]
 struct PickWindows3d {
+    // Parallel to the renderer's edge batch, which carries entity-level hits for UI.
+    instance_indices: Vec<Option<usize>>,
     focus: WindowFocus,
     stale: BTreeMap<WindowId, RenderPresentationStamp>,
 }
@@ -426,6 +471,8 @@ fn query_world_pointer(
         .stale
         .retain(|window, stamp| pointer.presentation_stamp(*window) == Some(*stamp));
     hits.begin_batch(input.edges().len());
+    windows.instance_indices.clear();
+    windows.instance_indices.resize(input.edges().len(), None);
     let mut previous = None;
     for (index, edge) in input.edges().iter().enumerate() {
         let window = WindowId::new(edge.window.get());
@@ -473,7 +520,8 @@ fn query_world_pointer(
             previous = Some((key, result));
             result
         };
-        hits.set_with_occluder(index, ray, scene_hit, occluder_distance);
+        windows.instance_indices[index] = scene_hit.and_then(|hit| hit.instance_index);
+        hits.set_with_occluder(index, ray, scene_hit.map(Into::into), occluder_distance);
     }
 }
 

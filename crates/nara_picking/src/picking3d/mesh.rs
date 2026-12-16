@@ -1,4 +1,5 @@
-mod bvh;
+pub(super) mod bvh;
+mod multi;
 use nara_asset::{
     Asset, AssetResolver, AssetServer, AssetSlot, AssetStates, Assets,
     model::{AlphaMode, Material3dAsset, MeshAsset, MeshTopology},
@@ -6,8 +7,8 @@ use nara_asset::{
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
 use nara_ecs::{Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
 use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d};
-use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_render_data::{RenderLayers, SkinnedMesh};
+use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
 
 use super::RayPickHit3d;
 use nara_render_data::{LodGroup3d, Mesh3d, MultiMesh3d, StandardMaterial};
@@ -31,6 +32,8 @@ type MultiMeshHost = (
     &'static InheritedVisibility,
     Option<&'static StandardMaterial>,
     Option<&'static RenderLayers>,
+    Option<&'static MorphWeights3d>,
+    Option<&'static SkinnedMesh>,
 );
 
 #[derive(SystemParam)]
@@ -102,7 +105,18 @@ impl MeshPicker<'_, '_> {
         presented: Option<(PresentedRay3d, Option<&[PresentedMeshDraw]>)>,
         depth: bool,
     ) -> Option<RayPickHit3d> {
+        if !max_distance.is_finite() || max_distance < 0.0 {
+            return None;
+        }
+        let mut closest = Closest {
+            ray,
+            hit_origin: ray.origin(),
+            distance: max_distance,
+            hit: None,
+            trees: bvh::QueryBvhs::default(),
+        };
         if let Some((ray_info, Some(draws))) = presented {
+            closest.ray = ray_info.ray;
             let candidates = draws.iter().filter_map(|draw| {
                 if !self.entities.contains(draw.entity())
                     || layers.is_some_and(|layers| !draw.layers().intersects(layers.into()))
@@ -122,15 +136,16 @@ impl MeshPicker<'_, '_> {
                     )?,
                 })
             });
-            return self.closest(ray_info.ray, ray.origin(), max_distance, candidates);
+            for candidate in candidates {
+                closest.test(candidate, None);
+            }
+        } else {
+            for candidate in self.authored(layers, depth, presented.is_some()) {
+                closest.test(candidate, None);
+            }
+            self.authored_instances(layers, depth, &mut closest);
         }
-        self.closest(
-            ray,
-            ray.origin(),
-            max_distance,
-            self.authored(layers, depth, presented.is_some())
-                .chain(self.authored_instances(layers, depth)),
-        )
+        closest.hit
     }
 
     fn authored(
@@ -172,54 +187,61 @@ impl MeshPicker<'_, '_> {
         )
     }
 
-    fn authored_instances(
-        &self,
-        layers: Option<RenderLayers>,
-        depth: bool,
-    ) -> impl Iterator<Item = Candidate<'_>> {
-        self.multi_meshes
-            .iter()
-            .filter_map(
-                move |(entity, multi, global, visibility, standard, render_layers)| {
-                    let instances = multi.visible_instances();
-                    if !visibility.get()
-                        || instances.is_empty()
-                        || layers.is_some_and(|layers| {
-                            !render_layers
-                                .copied()
-                                .unwrap_or(RenderLayers(multi.layers))
-                                .intersects(layers)
-                        })
-                    {
-                        return None;
-                    }
-                    let mesh =
-                        self.resident_asset(self.mesh_assets.as_deref(), Some(&multi.mesh))?;
-                    let material = self
-                        .resident_asset(self.material_assets.as_deref(), multi.material.as_ref())
-                        .or_else(|| {
-                            self.resident_asset(
-                                self.material_assets.as_deref(),
-                                standard.map(|material| &material.0),
-                            )
-                        })
-                        .map(Material3dAsset::descriptor);
-                    let surface = self.surface(
-                        entity,
-                        depth,
-                        material.map_or(AlphaMode::Opaque, |material| material.alpha_mode),
-                        material.is_some_and(|material| material.double_sided),
-                    )?;
-                    let parent = global.affine();
-                    Some(instances.iter().map(move |instance| Candidate {
-                        entity,
-                        mesh,
-                        transform: parent * instance.transform,
-                        surface,
-                    }))
-                },
-            )
-            .flatten()
+    fn authored_instances(&self, layers: Option<RenderLayers>, depth: bool, closest: &mut Closest) {
+        for (entity, multi, global, visibility, standard, render_layers, weights, skin) in
+            &self.multi_meshes
+        {
+            if !visibility.get()
+                || multi.visible_instances().is_empty()
+                || layers.is_some_and(|layers| {
+                    !render_layers
+                        .copied()
+                        .unwrap_or(RenderLayers(multi.layers))
+                        .intersects(layers)
+                })
+            {
+                continue;
+            }
+            let assets = self.mesh_assets.as_deref();
+            let resolved = AssetResolver::resolve_from(
+                Some(&multi.mesh),
+                self.asset_server.as_deref(),
+                self.asset_states.as_deref(),
+                assets,
+            );
+            let Some(mesh) = resolved.value else {
+                continue;
+            };
+            let material = self
+                .resident_asset(self.material_assets.as_deref(), multi.material.as_ref())
+                .or_else(|| {
+                    self.resident_asset(
+                        self.material_assets.as_deref(),
+                        standard.map(|material| &material.0),
+                    )
+                })
+                .map(Material3dAsset::descriptor);
+            let Some(surface) = self.surface(
+                entity,
+                depth,
+                material.map_or(AlphaMode::Opaque, |material| material.alpha_mode),
+                material.is_some_and(|material| material.double_sided),
+            ) else {
+                continue;
+            };
+            let host = Candidate {
+                entity,
+                mesh,
+                transform: global.affine(),
+                surface,
+            };
+            let revision = resolved
+                .handle
+                .filter(|_| !mesh.morph_targets().is_empty())
+                .zip(assets)
+                .map(|(handle, assets)| assets.slot_revision(handle));
+            multi::visit(closest, host, multi, weights, skin, revision);
+        }
     }
 
     fn resident_asset<'a, T: Asset>(
@@ -252,73 +274,71 @@ impl MeshPicker<'_, '_> {
             Pickable3d::Triangles => Surface::Triangles { double_sided: true },
         })
     }
+}
 
-    fn closest<'a>(
-        &self,
-        ray: Ray3d,
-        hit_origin: Vec3,
-        max_distance: f32,
-        meshes: impl Iterator<Item = Candidate<'a>>,
-    ) -> Option<RayPickHit3d> {
-        if !max_distance.is_finite() || max_distance < 0.0 {
-            return None;
+struct Closest {
+    ray: Ray3d,
+    hit_origin: Vec3,
+    distance: f32,
+    hit: Option<RayPickHit3d>,
+    trees: bvh::QueryBvhs,
+}
+
+impl Closest {
+    // Unrepresentable bounds cannot safely reject geometry. Use the same inclusive limit at
+    // every level, including when the exact distance rounds down to the current best f32.
+    fn overlaps(&self, world: Option<Aabb3d>) -> bool {
+        world.is_none_or(|bounds| {
+            intersect_bounds(
+                bounds,
+                self.ray.origin().as_dvec3().to_array(),
+                self.ray.direction().as_dvec3().to_array(),
+                f64::from(self.distance.next_up()),
+            )
+            .is_some()
+        })
+    }
+
+    fn test(&mut self, candidate: Candidate<'_>, instance_index: Option<usize>) {
+        if matches!(candidate.surface, Surface::Triangles { .. })
+            && candidate.mesh.topology() != MeshTopology::TriangleList
+        {
+            return;
         }
-        let origin = ray.origin().as_dvec3().to_array();
-        let direction = ray.direction().as_dvec3().to_array();
-        let limit = f64::from(max_distance.next_up());
-        let mut closest: Option<RayPickHit3d> = None;
-        for candidate in meshes {
-            if matches!(candidate.surface, Surface::Triangles { .. })
-                && candidate.mesh.topology() != MeshTopology::TriangleList
-            {
-                continue;
-            }
-            let distance = closest.map_or(max_distance, |hit| hit.distance);
-            if candidate
-                .mesh
-                .bounds()
-                .transformed(candidate.transform)
-                .is_some_and(|bounds| {
-                    intersect_bounds(
-                        bounds,
-                        origin,
-                        direction,
-                        limit.min(f64::from(distance.next_up())),
-                    )
-                    .is_none()
-                })
-            {
-                continue;
-            }
-            let Some(hit) = cast_mesh::<true>(
-                candidate.entity,
-                candidate.mesh,
-                candidate.surface,
-                candidate.transform,
-                ray,
-                hit_origin,
-                distance,
-            ) else {
-                continue;
-            };
-            if closest.is_none_or(|best| {
-                hit.distance
-                    .total_cmp(&best.distance)
-                    .then(hit.entity.cmp(&best.entity))
-                    .is_lt()
-            }) {
-                closest = Some(hit);
-            }
+        if !self.overlaps(candidate.mesh.bounds().transformed(candidate.transform)) {
+            return;
         }
-        closest
+        let Some(mut hit) = cast_mesh(
+            candidate,
+            Some(&mut self.trees),
+            self.ray,
+            self.hit_origin,
+            self.distance,
+        ) else {
+            return;
+        };
+        hit.instance_index = instance_index;
+        if self.hit.is_none_or(|best| {
+            hit.distance
+                .total_cmp(&best.distance)
+                .then(hit.entity.cmp(&best.entity))
+                .then(hit.instance_index.cmp(&best.instance_index))
+                .is_lt()
+        }) {
+            self.distance = hit.distance;
+            self.hit = Some(hit);
+        }
     }
 }
 
-fn cast_mesh<const ACCELERATED: bool>(
-    entity: Entity,
-    mesh: &MeshAsset,
-    surface: Surface,
-    world_from_local: Affine3A,
+fn cast_mesh(
+    Candidate {
+        entity,
+        mesh,
+        surface,
+        transform: world_from_local,
+    }: Candidate<'_>,
+    trees: Option<&mut bvh::QueryBvhs>,
     ray: Ray3d,
     hit_origin: Vec3,
     max_distance: f32,
@@ -400,8 +420,10 @@ fn cast_mesh<const ACCELERATED: bool>(
                     *best_t = distance;
                 }
             };
-            if ACCELERATED && mesh.indices().len() >= 64 * 3 {
-                bvh::visit(
+            if let Some(trees) = trees
+                && bvh::eligible(mesh)
+            {
+                trees.visit(
                     mesh,
                     local_origin.to_array(),
                     local_direction.to_array(),
@@ -430,6 +452,7 @@ fn cast_mesh<const ACCELERATED: bool>(
     let distance = distance as f32;
     (distance <= max_distance && point.is_finite()).then_some(RayPickHit3d {
         entity,
+        instance_index: None,
         point,
         normal,
         distance,

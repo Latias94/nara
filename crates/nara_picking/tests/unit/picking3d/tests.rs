@@ -1117,7 +1117,16 @@ fn multimesh_from_mesh_supports_ray_picking() {
         ))
         .id();
     fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
-    fixture.send(true, [pointer_move(CENTER)]);
+    let events = fixture.send(
+        true,
+        [
+            pointer_move(CENTER),
+            button(ButtonTransitionPhase::Pressed, CENTER),
+        ],
+    );
+    assert!(
+        matches!(events.last(), Some(PointerPickEvent3d::Down { pick, .. }) if pick.hit.instance_index == Some(0))
+    );
     let hit = fixture
         .hits()
         .get(0)

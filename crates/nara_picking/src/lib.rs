@@ -1,5 +1,7 @@
 //! Point and pointer picking through 2D and 3D scene views.
 
+#[cfg(any(feature = "3d", test))]
+mod cache;
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod focus;
 #[cfg(any(feature = "2d", feature = "3d"))]
@@ -20,8 +22,9 @@ pub use picking2d::{
 };
 #[cfg(feature = "3d")]
 pub use picking3d::{
-    Pickable3d, PointerPick3d, PointerPickEvent3d, RAY_PICK_3D_PLUGIN_ID, RayPick3d,
-    RayPick3dPlugin, RayPickHit3d, RayPickQuery3d,
+    MeshBvhCacheStats, Pickable3d, PointerPick3d, PointerPickEvent3d, RAY_PICK_3D_PLUGIN_ID,
+    RayPick3d, RayPick3dPlugin, RayPickHit3d, RayPickQuery3d, clear_mesh_bvh_cache,
+    mesh_bvh_cache_stats, prepare_mesh_bvh, set_mesh_bvh_cache_budget_bytes,
 };
 
 /// Installs the enabled dimensions' picking plugins. Install `nara_input::InputPlugin` in the
@@ -44,17 +47,18 @@ impl nara_app::PluginGroup for PickingPlugin {
 
 /// World and pointer queries, hit types, and plugins for the enabled picking dimensions.
 pub mod prelude {
+    #[cfg(feature = "3d")]
+    pub use crate::{
+        MeshBvhCacheStats, Pickable3d, PointerPick3d, PointerPickEvent3d, RAY_PICK_3D_PLUGIN_ID,
+        RayPick3d, RayPick3dPlugin, RayPickHit3d, RayPickQuery3d, clear_mesh_bvh_cache,
+        mesh_bvh_cache_stats, prepare_mesh_bvh, set_mesh_bvh_cache_budget_bytes,
+    };
     #[cfg(any(feature = "2d", feature = "3d"))]
     pub use crate::{PickPointer, PickingPlugin, PointerPick, PointerPickEvent};
     #[cfg(feature = "2d")]
     pub use crate::{
         Pickable2d, PointerPick2d, PointerPickEvent2d, RAY_PICK_2D_PLUGIN_ID, RayPick2d,
         RayPick2dPlugin, RayPickHit2d, RayPickQuery2d, pick_2d, pick_mesh_2d, pick_mesh_pointer_2d,
-    };
-    #[cfg(feature = "3d")]
-    pub use crate::{
-        Pickable3d, PointerPick3d, PointerPickEvent3d, RAY_PICK_3D_PLUGIN_ID, RayPick3d,
-        RayPick3dPlugin, RayPickHit3d, RayPickQuery3d,
     };
 }
 
