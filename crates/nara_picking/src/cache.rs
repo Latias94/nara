@@ -86,8 +86,12 @@ impl<K: Copy + Eq + Hash, V> ByteLru<K, V> {
         }
     }
 
+    pub(super) fn entry_bytes(payload: usize) -> usize {
+        payload.saturating_add(size_of::<(K, Entry<K, V>)>())
+    }
+
     pub(super) fn insert(&mut self, key: K, value: V, payload: usize) -> bool {
-        let bytes = payload.saturating_add(size_of::<(K, Entry<K, V>)>());
+        let bytes = Self::entry_bytes(payload);
         let Some(limit) = self.budget.checked_sub(bytes) else {
             return false;
         };

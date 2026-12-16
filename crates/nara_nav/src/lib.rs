@@ -307,7 +307,8 @@ pub enum MotionMode {
 pub enum NavPathStatus {
     #[default]
     Idle,
-    /// A search has been requested or deferred by the fixed-step search budget.
+    /// A search is pending and no usable route remains. Optional searches keep following
+    /// the current route until a replacement is available.
     Pending,
     /// The current position cannot yet be projected onto the active surface.
     WaitingForSurface,

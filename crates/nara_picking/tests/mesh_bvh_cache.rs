@@ -68,6 +68,41 @@ fn pick(world: &mut World) {
 }
 
 #[test]
+fn tight_budget_keeps_a_prepared_tree_hot_across_casts() {
+    let _guard = reset();
+    // 1,058 triangles split into 323 nodes. A 512-node allocation exceeds 28 KiB.
+    let mesh = grid(23);
+    set_mesh_bvh_cache_budget_bytes(28 * 1024);
+    assert!(prepare_mesh_bvh(&mesh));
+    let mut world = scene(&[mesh]);
+    for _ in 0..3 {
+        pick(&mut world);
+    }
+    let stats = mesh_bvh_cache_stats();
+    assert_eq!((stats.entry_count, stats.builds, stats.hits), (1, 1, 3));
+    assert_eq!(stats.over_budget_builds, 0);
+    assert_eq!(stats.last_over_budget_bytes, None);
+}
+
+#[test]
+fn oversized_preparation_reports_the_exact_admission_budget() {
+    let _guard = reset();
+    let mesh = grid(23);
+    set_mesh_bvh_cache_budget_bytes(1024);
+    assert!(!prepare_mesh_bvh(&mesh));
+    let stats = mesh_bvh_cache_stats();
+    assert_eq!(
+        (stats.over_budget_builds, stats.entry_count, stats.evictions),
+        (1, 0, 0)
+    );
+    let required = stats.last_over_budget_bytes.unwrap();
+    assert!(required > stats.budget_bytes);
+    set_mesh_bvh_cache_budget_bytes(required);
+    assert!(prepare_mesh_bvh(&mesh));
+    assert_eq!(mesh_bvh_cache_stats().resident_bytes, required);
+}
+
+#[test]
 fn zero_budget_builds_once_per_cast_for_overlapping_instances() {
     let _guard = reset();
     set_mesh_bvh_cache_budget_bytes(0);

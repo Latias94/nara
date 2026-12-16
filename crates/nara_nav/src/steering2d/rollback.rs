@@ -56,6 +56,10 @@ impl NavAgent2d {
         digest.push_vec2(self.velocity)?;
         digest.push_vec2(self.desired_velocity)?;
         optional(digest, self.target, CanonicalDigest::push_vec2)?;
+        optional(digest, self.retreat, |digest, retreat| {
+            digest.push_vec2(retreat.anchor)?;
+            digest.push_vec2(retreat.last_position)
+        })?;
         optional(
             digest,
             self.motion_remainder,

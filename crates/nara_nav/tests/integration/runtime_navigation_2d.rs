@@ -328,6 +328,67 @@ fn check_resident_replacement(bind_handle: bool) {
 }
 
 #[test]
+fn closing_a_cooked_link_mid_crossing_replans_from_the_near_bank() {
+    let bridge = |y, area| OffMeshLink2d {
+        start: Vec2::new(0.5, y),
+        end: Vec2::new(4.5, y),
+        area: NavAreaId(area),
+        tag: u32::from(area),
+        bidirectional: false,
+        cost_multiplier: 1.,
+        max_snap_distance: 0.,
+    };
+    let direct = bridge(0.5, 1);
+    let detour = bridge(2.5, 0);
+    let mesh = grid(5, 3, |x, _| x == 0 || x == 4)
+        .with_navigation(vec![NavAreaId(0); 12], [1.; 64], vec![direct, detour])
+        .unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    app.insert_resource(query(mesh)).unwrap();
+    let id = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::from_translation(direct.start),
+            NavAgent2d::autonomous(direct.end)
+                .with_radius(0.)
+                .with_speed(4.)
+                .with_acceleration(0.)
+                .with_arrival_distance(0.001)
+                .with_max_snap_distance(0.1),
+        ))
+        .id();
+    let tick = |app: &mut App| {
+        app.step_fixed(Duration::from_millis(50)).unwrap();
+    };
+    for _ in 0..6 {
+        tick(&mut app);
+    }
+    let before = position(&app, id);
+    assert!(before.x > 1.1 && before.x < 4.);
+    let mut filter = NavQueryFilter::default();
+    filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NavMesh2dQuery>()
+        .set_filter(filter);
+    tick(&mut app);
+    assert!(position(&app, id).x < before.x);
+    assert!(
+        app.world()
+            .get::<NavAgent2d>(id)
+            .unwrap()
+            .remaining()
+            .contains(&detour.start)
+    );
+    for _ in 0..60 {
+        tick(&mut app);
+    }
+    assert!(position(&app, id).abs_diff_eq(direct.end, 0.001));
+}
+
+#[test]
 fn agent_reprojects_after_entering_the_mesh() {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();

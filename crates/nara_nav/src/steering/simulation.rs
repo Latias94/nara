@@ -45,12 +45,10 @@ struct AgentFrame {
 struct Motion {
     entity: Entity,
     depth: usize,
-    from: DVec3,
     to: DVec3,
     clamped: bool,
     velocity: Vec3,
     turn: f64,
-    travel: Travel,
     corridor: Option<CorridorCursor>,
 }
 
@@ -361,12 +359,10 @@ pub(crate) fn update(
             motions.push(Motion {
                 entity,
                 depth: frame.depth,
-                from: frame.position,
                 to: destination,
                 clamped,
                 velocity: agent.velocity,
                 turn: nonnegative(agent.turn_speed) * dt,
-                travel: frame.steering.travel,
                 corridor,
             });
         } else {
@@ -403,7 +399,7 @@ pub(crate) fn update(
                     continue;
                 };
                 staged.push((motion.entity, local));
-                agent.commit_travel(motion.travel, motion.from, motion.to, motion.corridor);
+                agent.commit_travel(motion.to, motion.corridor);
                 agent.motion_remainder = (!motion.clamped && agent.has_path())
                     .then_some((applied, motion.to - applied.as_dvec3()));
             } else {
@@ -469,7 +465,10 @@ fn measured_velocity(
 }
 
 fn zero_velocity(agent: &mut nara_ecs::Mut<'_, NavAgent3d>) {
-    if agent.motion_mode != MotionMode::Manual && agent.motion_remainder.is_some() {
+    if agent.motion_mode != MotionMode::Manual
+        && agent.retreat.is_none()
+        && agent.motion_remainder.is_some()
+    {
         agent.motion_remainder = None;
     }
     if agent.velocity != Vec3::ZERO || agent.desired_velocity != Vec3::ZERO {

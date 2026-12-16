@@ -11,6 +11,13 @@ fn mesh() -> MeshAsset {
 }
 
 #[test]
+fn built_tree_retains_only_the_published_arrays() {
+    let tree = MeshBvh::new(&mesh());
+    assert_eq!(tree.nodes.capacity(), tree.nodes.len());
+    assert_eq!(tree.triangles.capacity(), tree.triangles.len());
+}
+
+#[test]
 fn panicking_initializer_removes_pending_entry_and_allows_retry() {
     let mesh = mesh();
     let key = mesh.geometry_identity().as_ptr() as usize;
