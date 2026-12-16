@@ -1,8 +1,8 @@
 """Schema and Cargo validation for examples/gallery.toml."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 
 from tools.ci.cargo_commands import CargoCatalog, REPO, parse_command
@@ -16,6 +16,10 @@ ENTRY_FIELDS = {
     "slug": str, "title": str, "category": str, "description": str, "run": str,
     "features": list, "primary_capture": str, "secondary_captures": list,
     "capture_size": list, "automated": bool, "web_export": bool,
+}
+OPTIONAL_FIELDS = {
+    "prepare": str, "controls": str, "source": str, "web_kind": str, "web_features": list,
+    "web_project": str, "web_group": str, "capture_cmd": str,
 }
 
 
@@ -33,6 +37,24 @@ class Entry:
     automated: bool
     web_export: bool
     prepare: str = ""
+    controls: str = ""
+    source: str = ""
+    web_kind: str = ""
+    web_features: list[str] = field(default_factory=list)
+    web_project: str = ""
+    web_group: str = ""
+    capture_cmd: str = ""
+
+    @property
+    def export_kind(self) -> str:
+        return self.web_kind or ("project" if self.web_export else "")
+
+    def web_build_args(self) -> list[str]:
+        args = ["build", "--locked", "--target", "wasm32-unknown-unknown", "--profile", "wasm-release",
+                "--example", self.slug, "--no-default-features"]
+        if self.web_features:
+            args.extend(["--features", ",".join(self.web_features)])
+        return args
 
     def captures(self) -> list[str]:
         return [self.primary_capture, *self.secondary_captures]
@@ -103,12 +125,15 @@ def read_entries(path: Path) -> list[Entry]:
 
 def _validate_entry(row: dict) -> Entry:
     missing = ENTRY_FIELDS.keys() - row.keys()
-    unknown = row.keys() - ENTRY_FIELDS.keys() - {"prepare"}
+    unknown = row.keys() - ENTRY_FIELDS.keys() - OPTIONAL_FIELDS.keys()
     if missing or unknown:
         raise ValueError(f"missing fields {sorted(missing)}, unknown fields {sorted(unknown)}")
-    for field, kind in {**ENTRY_FIELDS, "prepare": str}.items():
-        if field in row and (type(row[field]) is not kind or (kind is str and not row[field].strip())):
-            raise ValueError(f"invalid {field}")
+    types = {**ENTRY_FIELDS, **OPTIONAL_FIELDS}
+    for name, value in row.items():
+        if type(value) is not types[name]:
+            raise ValueError(f"invalid {name}")
+        if isinstance(value, str) and not value.strip() and (value or name in ENTRY_FIELDS or name == "prepare"):
+            raise ValueError(f"invalid {name}")
     entry = Entry(**row)
     if not SLUG.fullmatch(entry.slug):
         raise ValueError(f"invalid slug {entry.slug!r}")
@@ -124,7 +149,48 @@ def _validate_entry(row: dict) -> Entry:
         raise ValueError("features must be Cargo feature names")
     if len(set(entry.features)) != len(entry.features):
         raise ValueError("duplicate Cargo feature")
+    if entry.web_kind not in ("", "project", "example") or (entry.web_kind and not entry.web_export):
+        raise ValueError("invalid web_kind for web_export")
+    if entry.web_features and entry.export_kind != "example":
+        raise ValueError("web_features require an example Web export")
+    if any(not isinstance(name, str) or not SLUG.fullmatch(name) for name in entry.web_features):
+        raise ValueError("invalid web_features")
+    if len(set(entry.web_features)) != len(entry.web_features):
+        raise ValueError("duplicate web_features")
+    if entry.web_project and entry.export_kind != "project":
+        raise ValueError("web_project requires a project Web export")
+    if entry.web_group and not SLUG.fullmatch(entry.web_group):
+        raise ValueError("invalid web_group")
+    if entry.capture_cmd and not entry.automated:
+        raise ValueError("capture_cmd requires an automated entry")
+    if "\n" in entry.controls or "\r" in entry.controls:
+        raise ValueError("controls must be one line")
     return entry
+
+
+def _repository_path(root: Path, value: str, label: str) -> Path:
+    if PureWindowsPath(value).anchor or ".." in value.split("/") or any(c in value for c in "\\:\0"):
+        raise ValueError(f"invalid relative {label} path: {value!r}")
+    path = (root / value).resolve()
+    if not path.is_relative_to(root) or not (path.is_file() or path.is_dir()):
+        raise ValueError(f"{label} must exist inside the repository: {value!r}")
+    return path
+
+
+def project_directory(entry: Entry, root: Path) -> Path:
+    """Resolve explicit selectors and the original manifest's reference-game binaries."""
+    selector = entry.web_project
+    if not selector:
+        manifests = parse_command(entry.run).options["manifests"]
+        if not manifests:
+            raise ValueError("project export requires web_project")
+        selector = Path(manifests[0]).parent.as_posix()
+    project = _repository_path(root, selector, "web_project")
+    for name in ("nara.toml", "Cargo.toml"):
+        path = project / name
+        if not path.is_file() or not path.resolve().is_relative_to(root):
+            raise ValueError(f"web_project must contain {name} inside the repository")
+    return project
 
 
 def validate_targets(entries: list[Entry], root: Path) -> None:
@@ -150,7 +216,22 @@ def validate_targets(entries: list[Entry], root: Path) -> None:
                     raise ValueError("slug must match a root Cargo example under examples/")
             elif manifest not in references or not source.is_relative_to(manifest.parent):
                 raise ValueError("binary must be from a reference game manifest")
-            if entry.automated and ("example" not in target["kind"] or "--" in entry.run.split()):
+            if entry.source:
+                _repository_path(root, entry.source, "source")
+            if entry.export_kind == "example":
+                if "example" not in target["kind"]:
+                    raise ValueError("example Web exports require a root Cargo example")
+                catalog.validate(parse_command("cargo " + " ".join(entry.web_build_args())))
+            elif entry.web_project and entry.web_project != "fixture:first_game":
+                project_directory(entry, root)
+            if entry.capture_cmd:
+                capture = parse_command(entry.capture_cmd)
+                if capture.subcommand not in ("run", "test") or "--locked" not in capture.words:
+                    raise ValueError("capture_cmd must be a locked Cargo run or test command")
+                if any("{output_dir}" in word for word in capture.words):
+                    raise ValueError("capture_cmd must use {output_dir} after --")
+                catalog.validate(capture)
+            elif entry.automated and ("example" not in target["kind"] or "--" in entry.run.split()):
                 raise ValueError("automated captures need a Cargo example with no runtime arguments")
             if entry.prepare:
                 catalog.validate(parse_command(entry.prepare))

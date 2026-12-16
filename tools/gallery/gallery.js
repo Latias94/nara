@@ -1,56 +1,244 @@
 "use strict";
 
-const cards = Array.from(document.querySelectorAll("[data-card]"));
-const filters = Array.from(document.querySelectorAll("[data-filter]"));
-const search = document.querySelector("#search");
-const empty = document.querySelector("#empty");
+const $ = (selector) => document.querySelector(selector);
+const all = (selector) => Array.from(document.querySelectorAll(selector));
+const root = document.documentElement;
+const sidebar = $("#sidebar");
+const search = $("#search");
+const menu = $("#menu");
+const narrow = matchMedia("(width < 60rem)");
+const stage = $("#stage");
+const viewport = $(".stage-viewport");
+const loading = $("#loading");
+const notice = $("#notice");
+const dialog = $("#preview");
+const cards = all("[data-card]");
+const links = new Map(all("#sidebar [data-route]").map(link => [link.dataset.route, link]));
+const demos = new Map(cards.filter(card => card.dataset.webDemo === "true")
+  .map(card => [card.dataset.slug, card.querySelector(".launch").getAttribute("href")]));
+const searchable = new Map(cards.map(card => [card, [card.dataset.slug, card.dataset.category,
+  card.dataset.controls, card.textContent].join(" ").toLowerCase()]));
 let category = "All";
+let playable = false;
+let active = null;
+let frame = null;
+let timer;
+
+// Upgrade ordinary card anchors and standalone links without a manifest fetch.
+for (const link of all("[data-route]")) link.setAttribute("href", "#" + link.dataset.route);
+root.classList.add("js");
+
+const theme = $("#theme");
+function setTheme(value) {
+  root.dataset.theme = value;
+  theme.textContent = value === "dark" ? "☀ Light" : "☾ Dark";
+}
+setTheme("dark");
+try {
+  if (localStorage.getItem("nara-gallery-theme") === "light") setTheme("light");
+} catch { /* Private browsing can disable storage. */ }
+theme.addEventListener("click", () => {
+  setTheme(root.dataset.theme === "light" ? "dark" : "light");
+  try { localStorage.setItem("nara-gallery-theme", root.dataset.theme); } catch { /* Keep in-page theme. */ }
+});
+
+function drawer(open) {
+  const shown = narrow.matches && open;
+  menu.setAttribute("aria-expanded", String(shown));
+  sidebar.classList.toggle("open", shown);
+  sidebar.inert = narrow.matches && !shown;
+  $("#main").inert = shown;
+  $("#shade").hidden = !shown;
+  if (shown) search.focus();
+  else if (narrow.matches && sidebar.contains(document.activeElement)) menu.focus();
+}
+menu.addEventListener("click", () => drawer(!sidebar.classList.contains("open")));
+$("#shade").addEventListener("click", () => drawer(false));
+sidebar.addEventListener("click", event => { if (event.target.closest("a")) drawer(false); });
+narrow.addEventListener("change", () => drawer(false));
+drawer(false);
 
 function refresh() {
   const words = search.value.toLowerCase().trim().split(/\s+/);
+  let count = 0;
+  let live = 0;
   for (const card of cards) {
-    const matches = category === "All" || (category === "WebGPU" ?
-      card.dataset.webDemo === "true" : category === card.dataset.category);
-    const text = `${card.dataset.slug} ${card.textContent}`.toLowerCase();
-    card.hidden = !matches || !words.every((word) => text.includes(word));
+    const { slug } = card.dataset;
+    const match = (!playable || demos.has(slug)) && words.every(word => searchable.get(card).includes(word));
+    links.get(slug).hidden = !match;
+    card.hidden = !match || (category !== "All" && category !== card.dataset.category);
+    if (!card.hidden) {
+      count++;
+      if (demos.has(slug)) live++;
+    }
   }
-  empty.hidden = cards.some((card) => !card.hidden);
+  for (const group of all(".group")) group.hidden = !group.querySelector("a:not([hidden])");
+  $("#no-links").hidden = Boolean($(".group:not([hidden])"));
+  $("#empty").hidden = count > 0;
+  $("#count").textContent = count + (count === 1 ? " example · " : " examples · ") + live + " WebGPU";
 }
-
-for (const button of filters) {
-  button.addEventListener("click", () => {
-    category = button.dataset.filter;
-    for (const filter of filters) filter.setAttribute("aria-pressed", String(filter === button));
+for (const selector of ["[data-filter]", "[data-mode]"]) {
+  const buttons = all(selector);
+  for (const button of buttons) button.addEventListener("click", () => {
+    for (const other of buttons) other.setAttribute("aria-pressed", String(other === button));
+    if (button.dataset.mode) playable = button.dataset.mode === "playable";
+    else category = button.dataset.filter;
     refresh();
   });
 }
 search.addEventListener("input", refresh);
-search.closest("label").hidden = false;
-document.querySelector(".filters").hidden = false;
+document.addEventListener("keydown", event => {
+  if (dialog.open || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key === "/" && event.target !== search) {
+    event.preventDefault();
+    drawer(true);
+    search.focus();
+  } else if (event.key === "Escape") {
+    if (event.target === search) {
+      search.value = "";
+      search.blur();
+      refresh();
+    }
+    drawer(false);
+  }
+});
 
-const theme = document.querySelector("#theme");
-const systemTheme = matchMedia("(prefers-color-scheme: light)");
-const root = document.documentElement;
-
-function updateThemeButton() {
-  const isLight = root.dataset.theme === "light" || (!root.dataset.theme && systemTheme.matches);
-  theme.textContent = isLight ? "Dark theme" : "Light theme";
+function unload() {
+  clearTimeout(timer);
+  loading.hidden = true;
+  if (frame) {
+    frame.src = "about:blank";
+    frame.remove();
+    frame = null;
+  }
 }
 
-try {
-  const saved = localStorage.getItem("nara-gallery-theme");
-  if (saved === "light" || saved === "dark") root.dataset.theme = saved;
-} catch { /* Storage can be unavailable on file URLs or in private browsing. */ }
-theme.addEventListener("click", () => {
-  root.dataset.theme = theme.textContent === "Light theme" ? "light" : "dark";
-  try { localStorage.setItem("nara-gallery-theme", root.dataset.theme); } catch { /* Keep the in-page theme. */ }
-  updateThemeButton();
-});
-systemTheme.addEventListener("change", updateThemeButton);
-updateThemeButton();
-theme.hidden = false;
+function fallback(message) {
+  unload();
+  const hasCapture = Boolean($("#poster .capture"));
+  viewport.hidden = !hasCapture;
+  $("#fullscreen").hidden = !hasCapture || !document.fullscreenEnabled;
+  $("#poster").hidden = false;
+  $("#status").textContent = hasCapture ? "Static Captures" : "Run locally";
+  $("#status").classList.remove("live");
+  notice.hidden = false;
+  notice.textContent = message;
+}
 
-const dialog = document.querySelector("#preview");
+function reveal() {
+  clearTimeout(timer);
+  loading.hidden = true;
+  $("#poster").hidden = true;
+}
+
+function mount() {
+  unload();
+  const demo = demos.get(active.dataset.slug);
+  const image = active.querySelector(".cover .capture");
+  const poster = $("#poster");
+  poster.replaceChildren(image ? image.cloneNode(true) : "No capture available");
+  poster.hidden = false;
+  $("#standalone").hidden = !demo;
+  $("#reload").hidden = !demo || !navigator.gpu;
+  viewport.hidden = false;
+  $("#fullscreen").hidden = !document.fullscreenEnabled;
+  if (demo) $("#standalone").href = demo;
+  if (!demo || !navigator.gpu) {
+    const reason = demo ? "WebGPU unavailable" : "No browser demo in this build";
+    fallback(reason + (image ? " — viewing rendered captures" : " — run this example locally with Cargo"));
+    return;
+  }
+  notice.hidden = true;
+  $("#status").textContent = "WebGPU Live";
+  $("#status").classList.add("live");
+  loading.hidden = false;
+  const player = document.createElement("iframe");
+  player.className = "demo-frame";
+  player.title = $("#stage-title").textContent;
+  player.allow = "fullscreen; gamepad";
+  player.loading = "eager";
+  player.src = demo;
+  // Project shells already have their own loading and error overlays.
+  if (active.dataset.kind === "project") {
+    player.addEventListener("load", () => { if (player === frame) reveal(); }, { once: true });
+  }
+  frame = player;
+  viewport.append(player);
+  timer = setTimeout(reveal, 12000);
+}
+window.addEventListener("message", event => {
+  if (!frame || event.source !== frame.contentWindow || event.origin !== location.origin ||
+      event.origin === "null" || event.data?.type !== "nara-demo-status") return;
+  if (event.data.state === "ready") reveal();
+  if (event.data.state === "error") fallback(event.data.message || "Could not start WebGPU.");
+});
+$("#reload").addEventListener("click", mount);
+$("#fullscreen").addEventListener("click", async () => {
+  try { await viewport.requestFullscreen(); } catch {
+    notice.hidden = false;
+    notice.textContent = "Fullscreen is unavailable in this browser.";
+  }
+});
+
+function showStage(card) {
+  const { category, size, controls, features, source } = card.dataset;
+  const index = cards.indexOf(card);
+  $("#prev").href = "#" + cards[(index + cards.length - 1) % cards.length].dataset.slug;
+  $("#next").href = "#" + cards[(index + 1) % cards.length].dataset.slug;
+  $("#breadcrumb").textContent = category;
+  $("#stage-title").textContent = card.querySelector("h3").textContent;
+  $("#description").textContent = card.querySelector("p").textContent;
+  $("#local code").textContent = card.querySelector("code").textContent;
+  $("#controls").hidden = !controls;
+  $("#controls kbd").textContent = controls;
+  $("#features").replaceChildren(...features.split(" ").filter(Boolean).map(feature => {
+    const pill = document.createElement("code");
+    pill.textContent = feature;
+    return pill;
+  }));
+  $("#source").hidden = !source;
+  if (source) $("#source").href = source;
+  const images = Array.from(card.querySelectorAll("[data-preview]"), link => link.cloneNode(true));
+  $("#captures").hidden = !images.length;
+  $("#captures .capture-strip").replaceChildren(...images);
+  viewport.style.aspectRatio = size || "16 / 9";
+  mount();
+}
+
+$(".skip").addEventListener("click", event => {
+  event.preventDefault();
+  drawer(false);
+  $("#main").focus();
+});
+
+function route() {
+  const hash = location.hash.slice(1);
+  const card = cards.find(item => item.dataset.slug === hash) || null;
+  unload();
+  if (dialog.open) dialog.close();
+  drawer(false);
+  active = card;
+  stage.hidden = !active;
+  $("#overview-view").hidden = Boolean(active);
+  for (const link of all("#sidebar a")) {
+    if (link.dataset.route === active?.dataset.slug) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  document.title = (active ? active.querySelector("h3").textContent + " · " : "") + "Nara Example Gallery";
+  if (active) {
+    showStage(active);
+    if (!narrow.matches) links.get(active.dataset.slug).scrollIntoView({ block: "nearest" });
+  }
+  if (!active && hash === "examples") $("#examples").scrollIntoView();
+  else if (!active && hash === "main") $("#main").focus();
+  else window.scrollTo(0, 0);
+}
+window.addEventListener("hashchange", route);
+window.addEventListener("pagehide", unload);
+window.addEventListener("pageshow", event => { if (event.persisted) route(); });
+refresh();
+route();
+
 const previewImage = document.querySelector("#preview-image");
 const caption = document.querySelector("#preview-caption");
 const previous = document.querySelector("#preview-prev");
@@ -67,18 +255,17 @@ function movePreview(offset) {
   caption.textContent = previewImage.alt;
 }
 
-for (const link of document.querySelectorAll("[data-preview]")) {
-  link.addEventListener("click", (event) => {
-    if (!dialog.showModal || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    opener = link;
-    previews = Array.from(document.getElementById(link.dataset.preview).querySelectorAll("[data-preview]"));
-    position = previews.findIndex((image) => image.href === link.href);
-    previous.disabled = next.disabled = previews.length < 2;
-    movePreview(0);
-    dialog.showModal();
-  });
-}
+document.addEventListener("click", event => {
+  const link = event.target.closest("[data-preview]");
+  if (!link || !dialog.showModal || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  opener = link;
+  previews = Array.from(document.getElementById(link.dataset.preview).querySelectorAll("[data-preview]"));
+  position = previews.findIndex(image => image.href === link.href);
+  previous.disabled = next.disabled = previews.length < 2;
+  movePreview(0);
+  dialog.showModal();
+});
 previous.addEventListener("click", () => movePreview(-1));
 next.addEventListener("click", () => movePreview(1));
 document.querySelector("#preview-close").addEventListener("click", () => dialog.close());
@@ -91,7 +278,7 @@ dialog.addEventListener("keydown", (event) => {
 });
 
 for (const button of document.querySelectorAll("[data-copy]")) {
-  const code = button.closest("details").querySelector("code");
+  const code = button.closest("details, #local").querySelector("code");
   const status = document.querySelector("#copy-status");
   button.hidden = false;
   let timer;

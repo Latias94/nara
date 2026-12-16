@@ -8,14 +8,14 @@ import struct
 from urllib.parse import unquote, urlsplit
 
 
-WEB_FILES = ("index.html", "boot.js", "style.css", "game.js", "game_bg.wasm", "assets.manifest")
+WEB_FILES = ("index.html", "boot.js", "style.css", "game.js", "game_bg.wasm")
 NMAN_HEADER = struct.Struct("<4sI32xII")
 NMAN_PACK = struct.Struct("<Q32sII")
 NMAN_INDEX_ROW = 44
 MANIFEST_LIMIT = 16 * 1024 * 1024
 MODULE_IMPORT = re.compile(
     r'''(?:(?:^|;)[ \t]*(?:import|export)\b(?:[^;"'`]*?\bfrom\s*)?\s*|\bimport\s*\(\s*)'''
-    r'''(["'])(\.{1,2}/[^"'\r\n]+)\1''',
+    r'''(["'\x60])([^"'\x60\r\n]*)\1''',
     re.MULTILINE,
 )
 
@@ -50,6 +50,8 @@ class _LaunchPage(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
+        if tag == "base" and "href" in attributes:
+            raise ValueError("index.html must use bundle-relative URLs")
         if tag == "script" and attributes.get("src"):
             script = _reference(self.root, self.root, attributes["src"])
             if attributes.get("type") == "module":
@@ -106,7 +108,11 @@ def _validate_json_manifest(root: Path) -> None:
             _reference(root, root, url)
 
 
-def validate_web_bundle(root: Path) -> None:
+def validate_web_bundle(root: Path, *, kind: str = "project") -> None:
+    if kind not in ("project", "example"):
+        raise ValueError(f"unknown Web export kind: {kind!r}")
+    if root.is_symlink() or root.resolve() != root.parent.resolve() / root.name:
+        raise ValueError(f"Web export must not be symlinked: {root}")
     root = root.resolve()
     for path in root.rglob("*"):
         if path.is_symlink() or path.resolve() != path:
@@ -122,7 +128,9 @@ def validate_web_bundle(root: Path) -> None:
     page.close()
     if not page.boot_loaded:
         raise ValueError("index.html must load boot.js as a module")
-    _validate_asset_manifest(root)
+    if kind == "project":
+        _nonempty_file(root / "assets.manifest")
+        _validate_asset_manifest(root)
     _validate_json_manifest(root)
     modules = page.modules | {root / "game.js"}
     visited = set()
@@ -132,4 +140,6 @@ def validate_web_bundle(root: Path) -> None:
             continue
         visited.add(module)
         for _, url in MODULE_IMPORT.findall(module.read_text(encoding="utf-8")):
+            if not url.startswith(("./", "../")):
+                raise ValueError(f"expected a relative module import, got {url!r}")
             modules.add(_reference(root, module.parent, url))

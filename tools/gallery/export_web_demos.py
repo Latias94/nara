@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Build and publish validated Nara projects and standalone Cargo examples by slug."""
+
+import argparse
+from html import escape
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tools.gallery.manifest import DEFAULT_MANIFEST, Entry, project_directory, read_entries, validate_targets
+from tools.gallery.web_bundle import validate_web_bundle
+from tools.webgpu_e2e.qualify import CARGO, REPO, generate_project
+
+
+SHELL = Path(__file__).with_name("example_web")
+TARGET = "wasm32-unknown-unknown"
+
+
+def _export_project(cli: Path, project: Path, output: Path) -> None:
+    lockfile = project / "Cargo.lock"
+    pinned = lockfile.read_bytes()
+    try:
+        subprocess.run([str(cli), "export", str(project), "--target", "web", "--out", str(output),
+                        "--trusted"], cwd=REPO, check=True)
+    finally:
+        if not lockfile.is_file() or lockfile.read_bytes() != pinned:
+            raise ValueError(f"Web export changed {lockfile}")
+
+
+def _first_game(cli: Path, scratch: Path, output: Path) -> None:
+    scratch.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="gallery-web-", dir=scratch) as directory:
+        project = Path(directory) / "first_game"
+        generate_project(project, "first_game")
+        path = project / "nara.toml"
+        manifest = path.read_text(encoding="utf-8")
+        path.write_text(manifest.replace('name = "Nara WebGPU Qualification"', 'name = "Nara First Game"', 1),
+                        encoding="utf-8")
+        # Resolve the standalone fixture once from the workspace's pinned lockfile.
+        tree = [*CARGO, "tree", "--target", TARGET, "--prefix", "none"]
+        for flags in ([], ["--locked"]):
+            subprocess.run(tree + flags, cwd=project, stdout=subprocess.DEVNULL, check=True)
+        _export_project(cli, project, output)
+
+
+def _export_example(entry: Entry, output: Path) -> None:
+    subprocess.run([*CARGO, *entry.web_build_args()], cwd=REPO, check=True)
+    target = REPO / os.environ.get("CARGO_TARGET_DIR", "target")
+    artifact = target / TARGET / "wasm-release/examples" / f"{entry.slug}.wasm"
+    output.mkdir()
+    subprocess.run(["wasm-bindgen", str(artifact), "--target", "web", "--no-typescript",
+                    "--out-dir", str(output), "--out-name", "game"], cwd=REPO, check=True)
+    optimizer = shutil.which("wasm-opt")
+    if optimizer:
+        wasm = str(output / "game_bg.wasm")
+        # Match the Rust Wasm features accepted by nara_cook's Web optimizer.
+        subprocess.run([optimizer, "-Os", "--enable-bulk-memory", "--enable-nontrapping-float-to-int",
+                        "--enable-sign-ext", "--enable-mutable-globals", "--enable-reference-types",
+                        "--enable-multivalue", wasm, "-o", wasm], cwd=REPO, check=True)
+    html = (SHELL / "index.html").read_text(encoding="utf-8")
+    (output / "index.html").write_text(html.replace("{game_title}", escape(entry.title)), encoding="utf-8")
+    for name in ("style.css", "boot.js"):
+        shutil.copyfile(SHELL / name, output / name)
+
+
+def export(entry: Entry, cli: Path, scratch: Path, output: Path) -> None:
+    """Stage next to the destination so the publish rename stays on one filesystem."""
+    output = output.parent.resolve() / output.name
+    if not output.name or output.is_symlink() or output.resolve() != output:
+        raise ValueError(f"invalid Web demo destination: {output}")
+    if output.exists():
+        markers = ("index.html", "game_bg.wasm", "game.js")
+        if not output.is_dir() or (any(output.iterdir()) and not all((output / name).is_file() for name in markers)):
+            raise ValueError(f"refusing to replace a non-demo directory: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as directory:
+        staging = Path(directory) / "bundle"
+        if entry.export_kind == "example":
+            _export_example(entry, staging)
+        elif entry.web_project == "fixture:first_game" or (entry.slug == "first_game" and not entry.web_project):
+            _first_game(cli, scratch, staging)
+        else:
+            _export_project(cli, project_directory(entry, REPO), staging)
+        validate_web_bundle(staging, kind=entry.export_kind)
+        # Keep the backup outside the temporary directory even if rollback itself fails.
+        previous = output.parent / f"{Path(directory).name}.previous"
+        if previous.exists() or previous.is_symlink():
+            raise ValueError(f"invalid backup path: {previous}")
+        if output.exists():
+            output.rename(previous)
+        try:
+            staging.rename(output)
+        except OSError:
+            if previous.exists():
+                previous.rename(output)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous)
+
+
+def select_demos(entries: list[Entry], demos: list[str] = None, group: str = None) -> list[Entry]:
+    selected = [entry for entry in entries if entry.web_export and (group is None or entry.web_group == group)
+                and (not demos or entry.slug in demos)]
+    missing = set(demos or []) - {entry.slug for entry in selected}
+    if missing:
+        raise ValueError(f"unknown or non-exportable demos: {sorted(missing)}")
+    if not selected:
+        raise ValueError("no Web demos match the selection")
+    return selected
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--cli", type=Path, help="Nara executable (required for project exports)")
+    parser.add_argument("--scratch-dir", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--demo", action="append", metavar="SLUG")
+    selection.add_argument("--group")
+    selection.add_argument("--all", action="store_true")
+    args = parser.parse_args()
+    try:
+        entries = select_demos(read_entries(args.manifest), args.demo, args.group)
+        if not args.cli and any(entry.export_kind == "project" for entry in entries):
+            parser.error("--cli is required for project exports")
+        validate_targets(entries, REPO)
+        for entry in entries:
+            print(f"Exporting {entry.slug}", flush=True)
+            export(entry, args.cli.resolve() if args.cli else None, args.scratch_dir.resolve(), args.out / entry.slug)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Web demo export failed: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
