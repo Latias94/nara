@@ -35,34 +35,58 @@ pub struct CanopyCluster {
 }
 
 #[derive(Clone, Copy)]
+enum BranchDetail {
+    Full,
+    StrongForks,
+    Primary,
+    Trunk,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Detail {
+    branches: BranchDetail,
     tube_sides: u32,
     trunk_steps: u32,
     limb_steps: u32,
     fronds: u32,
+    groups: usize,
 }
 
 impl Detail {
     pub(super) const LEVELS: [Self; 3] = [
         Self {
+            branches: BranchDetail::Full,
             tube_sides: 10,
             trunk_steps: 12,
             limb_steps: 6,
             fronds: 7,
+            groups: usize::MAX,
         },
         Self {
+            branches: BranchDetail::StrongForks,
             tube_sides: 7,
             trunk_steps: 8,
             limb_steps: 4,
             fronds: 4,
+            groups: 120,
         },
         Self {
-            tube_sides: 5,
+            branches: BranchDetail::Primary,
+            tube_sides: 3,
             trunk_steps: 5,
-            limb_steps: 2,
-            fronds: 2,
+            limb_steps: 1,
+            fronds: 3,
+            groups: 60,
         },
     ];
+    pub(super) const SHADOW: Self = Self {
+        branches: BranchDetail::Trunk,
+        tube_sides: 3,
+        trunk_steps: 3,
+        limb_steps: 1,
+        fronds: 2,
+        groups: 48,
+    };
 }
 
 struct Crown {
@@ -308,6 +332,75 @@ fn cluster_id(seed: u64, ordinal: u32, part: u32) -> u32 {
     value ^ (value >> 16)
 }
 
+// Partition each seasonal part independently. The nearest real cluster supplies a stable
+// coverage threshold, wind phase and tint, even after its supporting twig is pruned.
+fn merge_clusters(group: &mut [&CanopyCluster], count: usize, output: &mut Vec<CanopyCluster>) {
+    if group.is_empty() {
+        return;
+    }
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = -lo;
+    for cluster in group.iter() {
+        lo = lo.min(cluster.center);
+        hi = hi.max(cluster.center);
+    }
+    if count > 1 {
+        let span = hi - lo;
+        let axis = if span.x >= span.y && span.x >= span.z {
+            0
+        } else if span.y >= span.z {
+            1
+        } else {
+            2
+        };
+        let left = count / 2;
+        let pivot = group.len() * left / count;
+        group.select_nth_unstable_by(pivot, |a, b| {
+            a.center[axis]
+                .total_cmp(&b.center[axis])
+                .then(a.cluster_id.cmp(&b.cluster_id))
+        });
+        let (a, b) = group.split_at_mut(pivot);
+        merge_clusters(a, left, output);
+        merge_clusters(b, count - left, output);
+        return;
+    }
+    let center = (lo + hi) * 0.5;
+    let mut representative = group
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            a.center
+                .distance_squared(center)
+                .total_cmp(&b.center.distance_squared(center))
+        })
+        .expect("nonempty cluster group")
+        .clone();
+    let radius = group.iter().map(|c| c.radius).fold(0.0, f32::max);
+    representative.center = center;
+    // Account for lost overlapping cards and the spatial extent of the merged crown.
+    representative.radius =
+        radius * (1.0 + 0.12 * (group.len() as f32).log2().min(2.5)) + 0.26 * lo.distance(hi);
+    output.push(representative);
+}
+
+fn canopy_groups(skeleton: &BranchSkeleton, limit: usize) -> std::borrow::Cow<'_, [CanopyCluster]> {
+    if skeleton.clusters.len() <= limit {
+        return std::borrow::Cow::Borrowed(&skeleton.clusters);
+    }
+    let mut groups = Vec::with_capacity(limit);
+    for part in [PART_LEAF, PART_BLOSSOM] {
+        let mut candidates = skeleton
+            .clusters
+            .iter()
+            .filter(|c| c.part_flags == part)
+            .collect::<Vec<_>>();
+        let count = limit * candidates.len() / skeleton.clusters.len();
+        merge_clusters(&mut candidates, count, &mut groups);
+    }
+    std::borrow::Cow::Owned(groups)
+}
+
 pub(super) fn build(
     params: &TreeParams,
     skeleton: &BranchSkeleton,
@@ -318,7 +411,28 @@ pub(super) fn build(
         bark: MeshBuilder::default(),
         height: params.height,
     };
+    let mut remaining = if params.species.is_needle() { 28 } else { 11 };
     for &branch in &skeleton.branches {
+        if let Some(parent) = branch.parent {
+            match detail.branches {
+                BranchDetail::Full => {}
+                BranchDetail::StrongForks => {
+                    if parent != 0
+                        && (skeleton.branches[parent].parent != Some(0)
+                            || branch.radii.x < params.trunk_radius * 0.12)
+                    {
+                        continue;
+                    }
+                }
+                BranchDetail::Primary => {
+                    if parent != 0 || remaining == 0 {
+                        continue;
+                    }
+                    remaining -= 1;
+                }
+                BranchDetail::Trunk => continue,
+            }
+        }
         tree.tube(
             branch,
             branch.parent.is_none(),
@@ -332,7 +446,7 @@ pub(super) fn build(
         center: Vec3::Y * params.height * 0.74,
         radii: Vec3::new(0.38, 0.43, 0.38) * params.height,
     };
-    for cluster in &skeleton.clusters {
+    for cluster in canopy_groups(skeleton, detail.groups).iter() {
         let mut part = MeshBuilder::default();
         part.cluster(cluster, detail.fronds, aspect, params.height);
         let part = part.finish()?;
@@ -499,6 +613,25 @@ impl MeshBuilder {
                 (Vec3::Y * 0.79 + spread * 1.08 + along.cross(Vec3::Y) * rng.range_f32(-0.6, 0.6))
                     .normalize_or(Vec3::Y);
             let blend = (spread.y * 0.34 + rng.range_f32(0.28, 0.69)).clamp(0.0, 1.0);
+            // Flat, crossed cards keep the outer crown filled at grazing angles.
+            if fronds <= 3 {
+                let horizontal = radial(start + frond as f32 * (0.5 / fronds as f32));
+                self.frond(
+                    Frond {
+                        center: center + horizontal * (radius * 0.1),
+                        outward: Vec3::Y,
+                        normal: (horizontal + Vec3::Y * if frond == 0 { 1.1 } else { 0.18 })
+                            .normalize(),
+                        radius: radius * 1.13,
+                        aspect: aspect.sqrt(),
+                        color: Vec3::splat(0.63 + 0.37 * blend).extend(1.0),
+                    },
+                    cluster,
+                    height,
+                    true,
+                );
+                continue;
+            }
             self.frond(
                 Frond {
                     center: center + spread * (radius * rng.range_f32(0.12, 0.79)),
@@ -510,6 +643,7 @@ impl MeshBuilder {
                 },
                 cluster,
                 height,
+                false,
             );
         }
     }
@@ -562,12 +696,13 @@ impl MeshBuilder {
         self.aux.push(aux);
     }
 
-    fn frond(&mut self, leaf: Frond, cluster: &CanopyCluster, height: f32) {
+    fn frond(&mut self, leaf: Frond, cluster: &CanopyCluster, height: f32, flat: bool) {
         let down = (leaf.outward * -1.0 + leaf.normal * leaf.outward.dot(leaf.normal))
             .normalize_or(perpendicular(leaf.normal));
         let across = down.cross(leaf.normal);
         let first = self.positions.len() as u32;
-        for edge in [-1.0_f32, 0.0, 1.0] {
+        let edges: &[f32] = if flat { &[-1., 1.] } else { &[-1., 0., 1.] };
+        for &edge in edges {
             let normal = (leaf.normal + across * (edge * 0.24)).normalize();
             let tangent = down.cross(normal).normalize();
             for length in [-1.0_f32, 1.0] {
@@ -588,7 +723,11 @@ impl MeshBuilder {
                     geo_normal: normal.to_array(),
                     thickness,
                     wind_bend_weight: (leaf.center.y / height).clamp(0.0, 1.0).powi(2),
-                    wind_tip_weight: 0.45 + 0.55 * edge.abs(),
+                    wind_tip_weight: if flat && length > 0.0 {
+                        0.45
+                    } else {
+                        0.45 + 0.55 * edge.abs()
+                    },
                     wind_phase: threshold,
                     accumulation_weight: accumulation,
                     cluster_id: cluster.cluster_id,
@@ -596,7 +735,8 @@ impl MeshBuilder {
                 });
             }
         }
-        for a in [first, first + 2] {
+        for panel in 0..(edges.len() as u32 - 1) {
+            let a = first + 2 * panel;
             self.indices
                 .extend([[a, a + 2, a + 1], [a + 1, a + 2, a + 3]]);
         }

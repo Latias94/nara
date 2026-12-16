@@ -52,15 +52,25 @@ fn finite_geometry_and_stable_draws() -> DemoResult<()> {
     let mut world = World::new();
     build(&mut world)?;
     let mut count = 0;
+    let mut triangles = [0usize; 3];
     for group in world.query::<&MultiMesh3d>().iter(&world) {
-        count += group.visible_instances().len();
+        let instances = group.visible_instances().len();
+        count += instances;
+        for (total, mesh) in triangles
+            .iter_mut()
+            .zip(std::iter::once(&group.mesh).chain(group.lods.iter().map(|lod| &lod.mesh)))
+        {
+            *total += instances * (mesh.inline_asset().unwrap().indices().len() / 3);
+        }
         check(group.mesh.inline_asset().unwrap());
         assert_eq!(group.lods.len(), 2);
         for level in &group.lods {
             check(level.mesh.inline_asset().unwrap());
         }
     }
-    eprintln!("forest {} trees", count / 2);
+    eprintln!("forest {} trees, LOD triangles {triangles:?}", count / 2);
+    assert!(triangles[0] > triangles[1] && triangles[1] > triangles[2]);
+    assert!(triangles[2] <= count / 2 * 650);
     assert!((1500..=3500).contains(&(count / 2)));
     for mesh in world.query::<&Mesh3d>().iter(&world) {
         check(mesh.0.inline_asset().unwrap());
@@ -215,5 +225,141 @@ fn world_portraits() -> DemoResult<()> {
         );
     }
     runner.finish()?;
+    Ok(())
+}
+
+#[test]
+fn fixed_climate_keeps_static_components_clean_and_wind_live() -> DemoResult<()> {
+    use crate::{atmosphere, cameras, sync_world_now, tick_showcase_world};
+    use nara::ecs::bevy_ecs::query::Changed;
+    fn changes<T: Component>(world: &mut World) -> usize {
+        world
+            .query_filtered::<Entity, Changed<T>>()
+            .iter(world)
+            .count()
+    }
+    let mut world = World::new();
+    build(&mut world)?;
+    let ctrl = SeasonController::default();
+    let climate = ctrl.climate();
+    atmosphere::spawn_atmosphere_and_gi(&mut world, &climate)?;
+    let camera = cameras::spawn_cameras(&mut world, RenderTarget::PrimaryWindow, &ctrl);
+    atmosphere::install_camera_effects(&mut world, camera);
+    world.insert_resource(ctrl);
+    sync_world_now(&mut world);
+    for _ in 0..20 {
+        tick_showcase_world(&mut world);
+    }
+    let wind = |w: &World| {
+        w.resource::<EnvironmentHistory3d>()
+            .current()
+            .wind_phase
+            .advection()
+    };
+    let initial = wind(&world);
+    world.clear_trackers();
+    for _ in 0..12 {
+        tick_showcase_world(&mut world);
+    }
+    assert_ne!(wind(&world), initial);
+    assert_eq!(
+        changes::<Transform3d>(&mut world),
+        1,
+        "only the wheel spins"
+    );
+    macro_rules! clean {
+        ($($component:ty),*) => {
+            $(assert_eq!(changes::<$component>(&mut world), 0, stringify!($component));)*
+        };
+    }
+    clean!(
+        DirectionalLight,
+        AmbientLight,
+        AtmosphericSky3d,
+        VolumetricClouds3d,
+        VolumetricGodrays3d,
+        VolumetricFog3d,
+        HeroCloudVolume3d,
+        GiDirtyRegion3d,
+        PointLight,
+        GiEmissiveProxy3d,
+        SurfaceAccumulationWarmSource3d,
+        DepthOfFieldSettings,
+        Material3d,
+        GpuParticleEmitter3d,
+        FoliageField3d,
+        Water3d
+    );
+    world.resource_mut::<SeasonController>().paused = true;
+    world.clear_trackers();
+    let paused = wind(&world);
+    tick_showcase_world(&mut world);
+    assert_eq!(wind(&world), paused);
+    clean!(Transform3d, GiDirtyRegion3d);
+    world
+        .resource_mut::<SeasonController>()
+        .snap_to(2.0, TimeOfDay::GoldenHour);
+    sync_world_now(&mut world);
+    assert_eq!(changes::<HeroCloudVolume3d>(&mut world), 8);
+    assert_eq!(changes::<DirectionalLight>(&mut world), 1);
+    assert_eq!(changes::<GiDirtyRegion3d>(&mut world), 3);
+    Ok(())
+}
+
+#[test]
+fn diagnostic_switches_are_independent() -> DemoResult<()> {
+    for (index, name) in [
+        "cloud-deck",
+        "hero-clouds",
+        "godrays",
+        "froxel-fog",
+        "particles",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut quality = crate::ShowcaseQuality::default();
+        quality.apply_skip(name)?;
+        assert_eq!(
+            [
+                quality.skip_cloud_deck,
+                quality.skip_hero_clouds,
+                quality.skip_godrays,
+                quality.skip_froxel_fog,
+                quality.skip_particles
+            ],
+            std::array::from_fn(|i| i == index)
+        );
+        assert!(!quality.skip_clouds && !quality.skip_fog);
+        let mut world = World::new();
+        world.insert_resource(quality);
+        crate::atmosphere::spawn_atmosphere_and_gi(
+            &mut world,
+            &SeasonController::default().climate(),
+        )?;
+        assert_eq!(
+            world.query::<&VolumetricClouds3d>().single(&world)?.density > 0.0,
+            index != 0
+        );
+        assert_eq!(
+            world
+                .query::<&HeroCloudVolume3d>()
+                .iter(&world)
+                .filter(|tower| tower.enabled)
+                .count(),
+            if index == 1 { 0 } else { 8 }
+        );
+        assert_eq!(
+            world
+                .query::<&VolumetricGodrays3d>()
+                .single(&world)?
+                .enabled,
+            index != 2
+        );
+        assert_eq!(
+            world.query::<&VolumetricFog3d>().single(&world)?.enabled,
+            index != 3
+        );
+    }
     Ok(())
 }

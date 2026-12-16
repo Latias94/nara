@@ -265,7 +265,7 @@ struct Candidate {
 fn blade_density(distance: f32) -> f32 {
     let thin = smoothstep(grass.limits.w, grass.limits.z, distance);
     let edge_fade = 1.0 - smoothstep(grass.limits.z * 0.85, grass.limits.z, distance);
-    return (1.0 - 0.76 * thin) * edge_fade;
+    return (1.0 - 0.84 * thin * (1.35 - 0.35 * thin)) * edge_fade;
 }
 
 fn candidate(priority: u32, skip_verified: bool) -> Candidate {

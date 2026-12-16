@@ -26,7 +26,7 @@ use super::{Terrain3d, TerrainFeature3d, TerrainUniform};
 
 #[test]
 fn rejected_runtime_splat_falls_back_until_the_grid_is_repaired() {
-    use nara_core::Affine3A;
+    use nara_core::{Mat4, ViewMapping3d};
     use nara_render_data::{TerrainMaterialSplat3d, TerrainSplatTexel3d};
 
     let mut terrain = Terrain3d::new(Heightfield3dAsset::flat(3, 3, Vec2::ONE, 1.0).unwrap());
@@ -44,16 +44,15 @@ fn rejected_runtime_splat_falls_back_until_the_grid_is_repaired() {
     let mut world = World::new();
     let entity = world.spawn(terrain).id();
     let mut feature = TerrainFeature3d::default();
+    let frame = crate::gpu::test_frame([(
+        world.spawn_empty().id(),
+        ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+    )]);
+    world
+        .entity_mut(entity)
+        .insert(nara_scene::spatial::InheritedVisibility::VISIBLE);
     let capture = |feature: &mut TerrainFeature3d, world: &World| {
-        feature.extraction.surfaces = vec![
-            crate::gpu::Surface::new(
-                entity,
-                world.get::<Terrain3d>(entity).unwrap().clone(),
-                Affine3A::IDENTITY,
-            )
-            .unwrap(),
-        ];
-        feature.validate_extracted_splats(world);
+        feature.capture_terrain(world, &[&frame]);
         feature.extraction.surfaces[0]
             .component
             .settings
@@ -72,6 +71,29 @@ fn rejected_runtime_splat_falls_back_until_the_grid_is_repaired() {
         .resize(16, Default::default());
     assert!(capture(&mut feature, &world));
     assert!(feature.warned_splats.is_empty());
+    world.increment_change_tick();
+    let snapshot = feature.extraction.surfaces[0].component.clone();
+    for _ in 0..12 {
+        assert!(capture(&mut feature, &world));
+        assert!(std::sync::Arc::ptr_eq(
+            &snapshot,
+            &feature.extraction.surfaces[0].component
+        ));
+    }
+    world
+        .get_mut::<Terrain3d>(entity)
+        .unwrap()
+        .settings
+        .material_splat
+        .as_mut()
+        .unwrap()
+        .texels
+        .0[0] = 0;
+    assert!(capture(&mut feature, &world));
+    assert!(!std::sync::Arc::ptr_eq(
+        &snapshot,
+        &feature.extraction.surfaces[0].component
+    ));
 }
 
 #[test]

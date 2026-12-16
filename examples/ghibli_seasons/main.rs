@@ -52,6 +52,7 @@ Usage:
                  [--shot panorama|creek_walk|closeup|witness|orbit]
                  [--quality low|medium|high|ultra] [--lite]
                  [--skip grass,forest,tree-shadows,clouds,shadows,gi,fog,reflection]
+                 [--skip cloud-deck,hero-clouds,godrays,froxel-fog,particles]
                  [--raw-pbr]
   ghibli_seasons --verify [--output-dir DIR]
   ghibli_seasons --full-matrix [--output-dir DIR]
@@ -76,6 +77,11 @@ pub struct ShowcaseQuality {
     pub skip_shadows: bool,
     pub skip_gi: bool,
     pub skip_fog: bool,
+    pub skip_cloud_deck: bool,
+    pub skip_hero_clouds: bool,
+    pub skip_godrays: bool,
+    pub skip_froxel_fog: bool,
+    pub skip_particles: bool,
     pub skip_reflection: bool,
 }
 
@@ -90,6 +96,11 @@ impl Default for ShowcaseQuality {
             skip_shadows: false,
             skip_gi: false,
             skip_fog: false,
+            skip_cloud_deck: false,
+            skip_hero_clouds: false,
+            skip_godrays: false,
+            skip_froxel_fog: false,
+            skip_particles: false,
             skip_reflection: false,
         }
     }
@@ -110,10 +121,15 @@ impl ShowcaseQuality {
                 "shadows" => self.skip_shadows = true,
                 "gi" | "ddgi" => self.skip_gi = true,
                 "fog" => self.skip_fog = true,
+                "cloud-deck" => self.skip_cloud_deck = true,
+                "hero-clouds" => self.skip_hero_clouds = true,
+                "godrays" => self.skip_godrays = true,
+                "froxel-fog" => self.skip_froxel_fog = true,
+                "particles" => self.skip_particles = true,
                 "reflection" | "reflections" => self.skip_reflection = true,
                 other => {
                     return Err(format!(
-                        "unknown --skip target {other:?} (expected grass|forest|tree-shadows|clouds|shadows|gi|fog|reflection)"
+                        "unknown --skip target {other:?} (expected grass|forest|tree-shadows|clouds|shadows|gi|fog|reflection|cloud-deck|hero-clouds|godrays|froxel-fog|particles)"
                     )
                     .into());
                 }
@@ -149,7 +165,7 @@ pub fn setup_world(
     let camera_entity = {
         let world = app.world_mut()?;
         materials::build_material_palette(world, &climate)?;
-        if quality.skip_reflection {
+        if quality.skip_reflection || !quality.tier.planar_reflection_enabled() {
             terrain_river::spawn_terrain_and_river(world, None, &climate)?;
         } else {
             let mut reflection_rig = WaterPlanarReflectionRig3d::create(
@@ -198,6 +214,14 @@ pub fn sync_world_now(world: &mut World) {
     sync_world_step(world, 0.0, true);
 }
 
+#[derive(Resource, PartialEq)]
+struct ShowcaseRevisions {
+    season: f32,
+    time: TimeOfDay,
+    surface: [f32; 4],
+    shot: CameraShotKind,
+}
+
 /// Advances [`EnvironmentHistory3d`] by `dt_seconds` (when `> 0`) and syncs all subsystems.
 fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
     let ctrl = world
@@ -213,11 +237,39 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
             history.snap_preserving_wind_phase(frame);
         }
     }
-    materials::sync_material_palette(world, &ctrl, &climate);
-    terrain_river::sync_terrain_and_river(world, &ctrl, &climate);
+    let next = ShowcaseRevisions {
+        season: ctrl.season_t,
+        time: ctrl.time_of_day,
+        surface: [
+            ctrl.snow_state,
+            ctrl.wetness_state,
+            ctrl.litter_state,
+            ctrl.frost_state,
+        ],
+        shot: ctrl.active_shot,
+    };
+    let previous = world.get_resource::<ShowcaseRevisions>();
+    let weather = previous.is_none_or(|old| old.season != next.season || old.time != next.time);
+    let climate_changed = weather || previous.is_none_or(|old| old.surface != next.surface);
+    let shot_changed = previous.is_none_or(|old| old.shot != next.shot);
+    if climate_changed || shot_changed {
+        world.insert_resource(next);
+    }
+    if climate_changed {
+        materials::sync_material_palette(world, &ctrl, &climate);
+        terrain_river::sync_terrain_and_river(world, &ctrl, &climate);
+        ecosystem::sync_ecosystem(world, &ctrl, &climate);
+    }
     architecture::sync_architecture(world, &ctrl, &climate);
-    ecosystem::sync_ecosystem(world, &ctrl, &climate);
-    atmosphere::sync_atmosphere_and_gi(world, &ctrl, &climate, dt_seconds, snap);
+    atmosphere::sync_atmosphere_and_gi(
+        world,
+        &ctrl,
+        &climate,
+        dt_seconds,
+        snap,
+        weather,
+        shot_changed,
+    );
     cameras::sync_cameras(world, &ctrl, snap);
 }
 

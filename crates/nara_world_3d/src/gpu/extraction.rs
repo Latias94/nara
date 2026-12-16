@@ -41,18 +41,18 @@ impl<T> Surface<T> {
 
 type SurfaceQuery<T> = (
     Entity,
-    &'static T,
+    nara_ecs::Ref<'static, T>,
     &'static GlobalTransform3d,
     &'static InheritedVisibility,
 );
 
-pub(crate) struct SurfaceExtraction<T: Component> {
+pub(crate) struct SurfaceExtraction<T: Component, S = T> {
     query: Option<(WorldId, QueryState<SurfaceQuery<T>>)>,
-    pub(crate) surfaces: Vec<Surface<T>>,
+    pub(crate) surfaces: Vec<Surface<S>>,
     pub(crate) view_layers: HashMap<nara_render_core::RenderViewId, nara_render_3d::ViewVisibility>,
 }
 
-impl<T: Component> Default for SurfaceExtraction<T> {
+impl<T: Component, S> Default for SurfaceExtraction<T, S> {
     fn default() -> Self {
         Self {
             query: None,
@@ -64,6 +64,17 @@ impl<T: Component> Default for SurfaceExtraction<T> {
 
 impl<T: Component + Clone> SurfaceExtraction<T> {
     pub(crate) fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.capture_with(world, frames, |_, component| (*component).clone());
+    }
+}
+
+impl<T: Component, S> SurfaceExtraction<T, S> {
+    pub(crate) fn capture_with(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        mut snapshot: impl FnMut(Entity, nara_ecs::Ref<'_, T>) -> S,
+    ) {
         self.view_layers.clear();
         self.view_layers.extend(
             frames
@@ -90,7 +101,9 @@ impl<T: Component + Clone> SurfaceExtraction<T> {
                 |(entity, component, transform, visibility)| {
                     visibility
                         .get()
-                        .then(|| Surface::new(entity, component.clone(), transform.affine()))
+                        .then(|| {
+                            Surface::new(entity, snapshot(entity, component), transform.affine())
+                        })
                         .flatten()
                 },
             ));

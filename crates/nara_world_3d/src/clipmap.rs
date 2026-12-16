@@ -123,6 +123,17 @@ mod tests {
     use crate::gpu::Surface;
 
     #[test]
+    fn terrain_valley_triangle_budgets_cover_the_full_heightfield() {
+        let field = Heightfield3dAsset::flat(801, 801, Vec2::splat(1200.), 0.).unwrap();
+        let counts = [64, 96, 128].map(|resolution| {
+            let rings = effective_ring_count(&field, resolution, 5);
+            let grid = RingIndices::new(resolution, false);
+            (grid.ring_start as usize + (grid.indices.len() - grid.ring_start as usize) * rings) / 3
+        });
+        assert_eq!(counts, [38_912, 87_552, 131_072]);
+    }
+
+    #[test]
     fn clipmap_anchors_snap_to_each_grid_and_hold_during_subcell_motion() {
         let field = Heightfield3dAsset::flat(65, 65, Vec2::splat(64.0), 0.0).unwrap();
         let at = |x, z| ring_transforms(&field, [x, 100.0, z], 4);

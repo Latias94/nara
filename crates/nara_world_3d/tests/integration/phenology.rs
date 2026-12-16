@@ -7,7 +7,7 @@ use nara_world_3d::{
 };
 
 #[test]
-fn skeleton_and_canopy_ids_are_shared_by_all_mesh_resolutions() {
+fn tree_lods_keep_original_cluster_ids_and_seasonal_parts() {
     for species in [
         TreeSpecies3d::Yamazakura,
         TreeSpecies3d::Momiji,
@@ -58,7 +58,7 @@ fn skeleton_and_canopy_ids_are_shared_by_all_mesh_resolutions() {
             expected.iter().any(|(_, part)| *part == PART_BLOSSOM),
             species == TreeSpecies3d::Yamazakura
         );
-        for mesh in tree.canopy() {
+        for (level, mesh) in tree.canopy().iter().enumerate() {
             let aux = mesh.aux().unwrap();
             assert_eq!(aux.len(), mesh.positions().len());
             for (row, uv) in aux
@@ -73,12 +73,25 @@ fn skeleton_and_canopy_ids_are_shared_by_all_mesh_resolutions() {
                     .zip(mesh.attributes().normals.as_ref().unwrap())
                     .any(|(vertex, &normal)| Vec3::from_array(vertex.geo_normal).dot(normal) < 0.7)
             );
-            assert_eq!(
-                aux.iter()
-                    .map(|row| (row.cluster_id, row.part_flags))
-                    .collect::<HashSet<_>>(),
-                expected
-            );
+            let actual: HashSet<_> = aux
+                .iter()
+                .map(|row| (row.cluster_id, row.part_flags))
+                .collect();
+            if level == 0 {
+                assert_eq!(actual, expected);
+            } else {
+                assert!(actual.is_subset(&expected));
+                assert_eq!(
+                    actual.len(),
+                    expected.len().min([usize::MAX, 120, 60][level])
+                );
+                for part in [PART_LEAF, PART_BLOSSOM] {
+                    assert_eq!(
+                        actual.iter().any(|pair| pair.1 == part),
+                        expected.iter().any(|pair| pair.1 == part)
+                    );
+                }
+            }
             assert!(aux.iter().all(|row| {
                 (row.part_flags == PART_LEAF || row.part_flags == PART_BLOSSOM)
                     && Vec3::from_array(row.geo_normal).is_normalized()
@@ -371,4 +384,82 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
     println!("Ground pixels in cascade shadow by season: {shadow_coverage:?}");
     assert!(shadow_coverage[1] > 2000);
     assert!(shadow_coverage[3] < shadow_coverage[1] / 2);
+}
+
+#[test]
+fn tree_showcase_lod_triangle_and_silhouette_budgets() {
+    use TreeSpecies3d::*;
+    for i in 0..=8 {
+        let species = [Yamazakura, Momiji, Sugi, Pine, Yamazakura][i / 2];
+        let mut p =
+            TreeParams::from_species(species, if i == 8 { 1717 } else { 8411 + i as u64 * 137 });
+        if i == 8 {
+            p.height = 11.35;
+            p.trunk_radius = 0.79;
+            p.branch_count = 14;
+            p.branch_angle_deg = 78.;
+            p.gnarliness = 0.93;
+            p.leaf_cluster_size = 1.23;
+            p.canopy_density = 0.99;
+        } else {
+            p.branch_levels = 2;
+            p.branch_count = if i < 4 { 9 } else { 24 };
+            p.leaf_cluster_size *= if i < 4 { 1.28 } else { 1.77 };
+        }
+        let tree = ProceduralTree3d::generate(&p).unwrap();
+        let bark = tree.bark().each_ref().map(|m| m.indices().len() / 3);
+        let canopy = tree.canopy().each_ref().map(|m| m.indices().len() / 3);
+        let [near, mid, far] = [0, 1, 2].map(|l| bark[l] + canopy[l]);
+        let proxy = tree.shadow_proxy.as_ref().unwrap();
+        let shadow = proxy.indices().len() / 3;
+        eprintln!(
+            "{species:?} {} bark {bark:?} canopy {canopy:?} total {near}/{mid}/{far} shadow {shadow}",
+            p.seed
+        );
+        assert!(near > mid && mid > far);
+        assert!(
+            far <= if i == 8 {
+                2500
+            } else if i < 4 {
+                500
+            } else {
+                650
+            }
+        );
+        let expected = [
+            [13_726, 2739, 477],
+            [13_726, 2739, 477],
+            [9918, 2739, 477],
+            [9918, 2802, 477],
+            [25_968, 3936, 612],
+            [25_968, 3936, 612],
+            [25_968, 3810, 612],
+            [25_968, 3810, 612],
+            [71_240, 3054, 495],
+        ];
+        assert_eq!([near, mid, far], expected[i]);
+        assert_eq!(shadow, 216);
+        let extent = |l: usize| {
+            let a = tree.bark()[l].bounds();
+            let b = tree.canopy()[l].bounds();
+            a.max().max(b.max()) - a.min().min(b.min())
+        };
+        for size in [
+            extent(1),
+            extent(2),
+            proxy.bounds().max() - proxy.bounds().min(),
+        ] {
+            let ratio = size / extent(0);
+            eprintln!("extent ratio {ratio:?}");
+            assert!(
+                ratio.is_finite() && ratio.min_element() > 0.75 && ratio.max_element() < 1.25,
+                "{species:?} {} {ratio:?}",
+                p.seed
+            );
+        }
+        for triangle in proxy.draw_triangles() {
+            let [a, b, c] = triangle.map(|j| proxy.positions()[j as usize]);
+            assert!((b - a).cross(c - a).length_squared() > 0.0);
+        }
+    }
 }

@@ -15,6 +15,7 @@ use joinery::Model;
 pub struct VillageArchitectureRig {
     waterwheel_entity: Entity,
     lanterns: [Entity; 8],
+    lantern_intensity: f32,
 }
 const fn v(x: f32, y: f32, z: f32) -> Vec3 {
     Vec3::new(x, y, z)
@@ -891,6 +892,7 @@ pub fn spawn_architecture(world: &mut World, climate: &SeasonClimate) -> DemoRes
     world.insert_resource(VillageArchitectureRig {
         waterwheel_entity,
         lanterns,
+        lantern_intensity: climate.lantern_intensity,
     });
     illuminate(world, lanterns, climate);
     Ok(())
@@ -898,13 +900,19 @@ pub fn spawn_architecture(world: &mut World, climate: &SeasonClimate) -> DemoRes
 fn illuminate(world: &mut World, ids: [Entity; 8], climate: &SeasonClimate) {
     for (i, id) in ids.into_iter().enumerate() {
         let power = climate.lantern_intensity * if i == 7 { 1.35 } else { 0.46 };
-        if let Some(mut light) = world.get_mut::<PointLight>(id) {
+        if let Some(mut light) = world.get_mut::<PointLight>(id)
+            && light.intensity != power
+        {
             light.intensity = power;
         }
-        if let Some(mut gi) = world.get_mut::<GiEmissiveProxy3d>(id) {
+        if let Some(mut gi) = world.get_mut::<GiEmissiveProxy3d>(id)
+            && gi.intensity != power * 0.85
+        {
             gi.intensity = power * 0.85;
         }
-        if let Some(mut heat) = world.get_mut::<SurfaceAccumulationWarmSource3d>(id) {
+        if let Some(mut heat) = world.get_mut::<SurfaceAccumulationWarmSource3d>(id)
+            && heat.melt_strength != (power * 0.09).min(1.0)
+        {
             heat.melt_strength = (power * 0.09).min(1.0);
         }
     }
@@ -913,11 +921,20 @@ pub fn sync_architecture(world: &mut World, ctrl: &SeasonController, climate: &S
     let &VillageArchitectureRig {
         waterwheel_entity,
         lanterns,
+        lantern_intensity,
     } = world.resource::<VillageArchitectureRig>();
-    if let Some(mut transform) = world.get_mut::<Transform3d>(waterwheel_entity) {
-        transform.rotation = Quat::from_rotation_x(ctrl.wheel_angle_rad);
+    let rotation = Quat::from_rotation_x(ctrl.wheel_angle_rad);
+    if let Some(mut transform) = world.get_mut::<Transform3d>(waterwheel_entity)
+        && transform.rotation != rotation
+    {
+        transform.rotation = rotation;
     }
-    illuminate(world, lanterns, climate);
+    if lantern_intensity != climate.lantern_intensity {
+        illuminate(world, lanterns, climate);
+        world
+            .resource_mut::<VillageArchitectureRig>()
+            .lantern_intensity = climate.lantern_intensity;
+    }
 }
 
 #[cfg(test)]

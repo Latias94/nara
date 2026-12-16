@@ -69,8 +69,8 @@ struct WeatherIdentity {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct HeroUniform {
-    center_density: [f32; 4],
-    radii_billow: [f32; 4],
+    pub(super) center_density: [f32; 4],
+    pub(super) radii_billow: [f32; 4],
     anvil_rim: [f32; 4],
 }
 
@@ -229,6 +229,12 @@ impl AuthoredClouds {
             return;
         }
         for view in frames.iter().flat_map(|frame| frame.views()) {
+            if world
+                .get::<crate::PlanarReflectionGuard>(view.camera_entity)
+                .is_some()
+            {
+                continue;
+            }
             let Some(mapping) = view.mapping_3d() else {
                 continue;
             };
