@@ -69,10 +69,13 @@ impl NavAgent3d {
             digest.push_u32(id);
             Ok(())
         })?;
-        digest.push_f32(self.progress)?;
+        optional(digest, self.committed_progress, CanonicalDigest::push_f32)?;
         optional(digest, self.resumed.as_deref(), |digest, resume| {
             let link = resume.link;
             digest.push_bool(resume.bound);
+            digest.push_bool(resume.pending_pose);
+            dvec3(digest, resume.start)?;
+            dvec3(digest, resume.end)?;
             digest.push_f64(resume.after_exit)?;
             digest.push_u64(
                 query

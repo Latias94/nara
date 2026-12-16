@@ -222,7 +222,8 @@ pub(crate) fn update(
                 {
                     let position = pose.affine.translation;
                     current.insert(entity, position);
-                    if let Some((applied, _)) = agent.motion_remainder
+                    if agent.motion_mode != MotionMode::Manual
+                        && let Some((applied, _)) = agent.motion_remainder
                         && (agent.motion_mode != MotionMode::Transform
                             || applied != position
                             || (!previous.contains_key(&entity) && agent.resumed.is_none()))
@@ -257,10 +258,11 @@ pub(crate) fn update(
                 stop_steering(&mut agent);
                 continue;
             };
-            let position = agent.restored_position(pose.affine.translation);
+            let position = agent.restored_position(pose.affine.translation, &nav);
             current.insert(entity, position);
             let move_transform = agent.motion_mode == MotionMode::Transform;
-            if let Some((applied, _)) = agent.motion_remainder
+            if agent.motion_mode != MotionMode::Manual
+                && let Some((applied, _)) = agent.motion_remainder
                 && (!move_transform
                     || applied != position
                     || (!previous.contains_key(&entity) && agent.resumed.is_none()))
@@ -410,6 +412,7 @@ pub(crate) fn update(
                 if let Some(retreat) = &mut agent.retreat {
                     retreat.last_position = applied;
                 }
+                agent.commit_link_motion(motion.to, false);
                 agent.consume_waypoints(motion.to);
                 agent.motion_remainder = (!motion.clamped && agent.has_path())
                     .then_some((applied, motion.to - applied.as_dvec2()));
@@ -449,7 +452,7 @@ fn measured_velocity(from: DVec2, to: DVec2, dt: f64) -> Vec2 {
 }
 
 fn stop_steering(agent: &mut Mut<'_, NavAgent2d>) {
-    if agent.motion_remainder.is_some() {
+    if agent.motion_mode != MotionMode::Manual && agent.motion_remainder.is_some() {
         agent.motion_remainder = None;
     }
     if agent.velocity != Vec2::ZERO || agent.desired_velocity != Vec2::ZERO {

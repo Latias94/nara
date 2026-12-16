@@ -122,6 +122,11 @@ fn run(n: usize) -> (Vec<(u128, NavStepMetrics3d)>, u64) {
 #[test]
 #[ignore = "manual Release timing, run with --ignored --nocapture"]
 fn tideport() {
+    // Parallel navigation uses the host's existing compute pool.
+    #[cfg(not(target_arch = "wasm32"))]
+    nara_app::tasks::ComputeTaskPool::get_or_init(|| {
+        nara_app::tasks::TaskPoolBuilder::new().build()
+    });
     println!("n,tick,wall_us,queue,plan,index,avoid,commit,active,searches,tested,fingerprint");
     for n in [128, 512, 1024, 2048, 4096] {
         let runs: Vec<_> = (0..5).map(|_| run(n)).collect();
@@ -143,6 +148,70 @@ fn tideport() {
                 m.searches_performed,
                 m.avoidance_neighbors_tested
             );
+        }
+    }
+}
+
+// Compare the same two independent groups in a shared world and in separate
+// serial worlds. No pairs are within range across groups. The combined counts
+// straddle the parallel threshold and exercise both even and ragged chunks.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn serial_and_parallel_motion_match_bit_for_bit() {
+    use nara_app::tasks::{ComputeTaskPool, TaskPoolBuilder};
+    ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(6).build());
+    fn trace(range: std::ops::Range<usize>) -> Vec<Vec<[u32; 6]>> {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Nav3dPlugin)).unwrap();
+        let mesh = NavMesh3dAsset::new(
+            vec![
+                point(-80., -80.),
+                point(80., -80.),
+                point(80., 80.),
+                point(-80., 80.),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        let w = app.world_mut().unwrap();
+        w.insert_resource(NavMesh3dQuery::new(Arc::new(mesh)).unwrap());
+        w.insert_resource(NavRepathConfig::new(1024));
+        let ids: Vec<_> = range
+            .map(|i| {
+                let x = (i % 16) as f32 * 1.3 - 10.;
+                let z = ((if i < 256 { i } else { i - 256 }) / 16) as f32 * 1.3
+                    + if i < 256 { -40. } else { 20. };
+                let target = point(if i % 2 == 0 { 40. } else { -40. }, z + 1.);
+                w.spawn((
+                    Transform3d::from_translation(point(x, z)),
+                    NavAgent3d::autonomous(target).with_acceleration(0.),
+                ))
+                .id()
+            })
+            .collect();
+        (0..3)
+            .map(|_| {
+                app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+                let w = app.world();
+                let m = w.resource::<NavStepMetrics3d>();
+                assert_eq!(m.active_agents, ids.len());
+                assert!(m.avoidance_neighbors_tested > ids.len());
+                ids.iter()
+                    .map(|&id| {
+                        let p = w.get::<Transform3d>(id).unwrap().translation;
+                        let v = w.get::<NavAgent3d>(id).unwrap().velocity();
+                        [p.x, p.y, p.z, v.x, v.y, v.z].map(f32::to_bits)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+    let left = trace(0..256);
+    for n in [511, 512, 513, 641] {
+        let right = trace(256..n);
+        for (step, all) in trace(0..n).iter().enumerate() {
+            assert_eq!(all[..256], left[step]);
+            assert_eq!(all[256..], right[step]);
         }
     }
 }

@@ -53,10 +53,13 @@ impl NavAgent2d {
             digest.push_bool(value);
         }
         digest.push_u64(self.next as u64);
-        digest.push_f32(self.progress)?;
+        optional(digest, self.committed_progress, CanonicalDigest::push_f32)?;
         optional(digest, self.resumed.as_deref(), |digest, resume| {
             let link = resume.link;
             digest.push_bool(resume.bound);
+            digest.push_bool(resume.pending_pose);
+            dvec2(digest, resume.start)?;
+            dvec2(digest, resume.end)?;
             digest.push_f64(resume.after_exit)?;
             digest.push_u64(
                 query

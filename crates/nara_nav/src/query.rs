@@ -202,7 +202,7 @@ impl NavMesh3dQuery {
         saved: &crate::ActiveOffMeshLink3d,
         bound: bool,
         filter: &NavQueryFilter,
-    ) -> Option<OffMeshLinkId> {
+    ) -> Option<crate::traversal::Binding<DVec3>> {
         let surface = self.surface.as_ref()?;
         let entry = |id: &OffMeshLinkId| surface.links.entries.get(id);
         let ids = surface.links.entries.keys();
@@ -219,14 +219,27 @@ impl NavMesh3dQuery {
                 )
             })
         };
-        let id = saved.resolve_id(bound, ids.copied(), matches)?;
+        let id = saved.resolve_id(bound, entry(&saved.id).is_some(), ids.copied(), matches)?;
         let link = entry(&id)?;
-        (self.off_mesh_link_policy(id)?.permits(saved.progress > 0.)
-            && filter.area_mask.contains(saved.area)
+        // A compact record cannot distinguish the two directions if both
+        // endpoints round to the same public coordinate after a rebase.
+        if !bound && saved.start == saved.end && link.declaration.link.bidirectional {
+            return None;
+        }
+        let point = |p: DVec3| p + self.source_to_local;
+        let mut anchors = [point(link.start.position), point(link.end.position)];
+        if anchors[0].as_vec3() != saved.start {
+            anchors.reverse();
+        }
+        let allowed = filter.area_mask.contains(saved.area)
             && [&link.start, &link.end]
                 .into_iter()
-                .all(|anchor| surface.walkable(anchor.triangle, filter)))
-        .then_some(id)
+                .all(|anchor| surface.walkable(anchor.triangle, filter));
+        Some(crate::traversal::Binding {
+            id,
+            anchors,
+            allowed,
+        })
     }
 
     /// Handles in registration order, including closed links. Use this to pair cooked

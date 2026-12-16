@@ -4,6 +4,7 @@ use std::ops::ControlFlow;
 use glam::DVec2;
 use nara_ecs::Entity;
 use nara_scene::EntityOrderKey;
+#[cfg(feature = "3d")]
 use rstar::{AABB, RTree, RTreeObject};
 
 #[cfg(feature = "3d")]
@@ -63,6 +64,10 @@ impl Crowd {
             w.max(2.0 * b.radius)
                 .max(b.intent.map_or(0., |i| i.neighbor_distance))
         });
+        // Leave room for rounding in both the distance subtraction and the cell
+        // division. Otherwise -epsilon and +range can round to an accepted pair
+        // while their floor indices differ by two.
+        self.width *= 1. + 8. * f64::EPSILON;
         self.heads.clear();
         self.heads
             .resize(self.bodies.len().next_power_of_two(), usize::MAX);
@@ -71,29 +76,11 @@ impl Crowd {
         self.ordered.extend(0..self.bodies.len());
         let key = |i: usize| {
             let b = &self.bodies[i];
-            (b.order, b.entity, b.intent.is_some())
+            // The snapshot always appends obstacles before agents. The source
+            // index breaks ties for a passive agent sharing its obstacle's ID.
+            (b.order, b.entity, b.intent.is_some(), i)
         };
         self.ordered.sort_unstable_by_key(|&i| key(i));
-        if self.ordered.windows(2).any(|w| key(w[0]) == key(w[1])) {
-            // An entity can be both a passive agent and an obstacle. Only in this case
-            // does the historical tree's leaf order break ties. Rank it once per step.
-            let tree = RTree::bulk_load(
-                self.bodies
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| IndexedBody(i, b.envelope()))
-                    .collect(),
-            );
-            self.ordered.clear();
-            self.ordered.extend(
-                tree.locate_in_envelope_intersecting(AABB::from_corners(
-                    [f64::MIN; 2],
-                    [f64::MAX; 2],
-                ))
-                .map(|b| b.0),
-            );
-            self.ordered.sort_by_key(|&i| key(i));
-        }
         for &id in &self.ordered {
             let xy = self.cell(self.bodies[id].position);
             let bucket = self.bucket(xy);
@@ -127,22 +114,7 @@ impl Crowd {
     }
 }
 
-struct IndexedBody(usize, AABB<[f64; 2]>);
-impl RTreeObject for IndexedBody {
-    type Envelope = AABB<[f64; 2]>;
-    fn envelope(&self) -> Self::Envelope {
-        self.1
-    }
-}
-
-impl RTreeObject for Body {
-    type Envelope = AABB<[f64; 2]>;
-
-    fn envelope(&self) -> Self::Envelope {
-        search_envelope(self.position, self.radius)
-    }
-}
-
+#[cfg(feature = "3d")]
 fn search_envelope(center: DVec2, radius: f64) -> AABB<[f64; 2]> {
     let extent = DVec2::splat(radius);
     AABB::from_corners((center - extent).to_array(), (center + extent).to_array())
@@ -596,7 +568,57 @@ mod tests {
     }
 
     #[test]
-    fn scratch_preserves_iterator_order_for_equal_neighbor_keys() {
+    fn grid_cross_zero_pair_matches_brute_force() {
+        let mut world = World::new();
+        let mut grid = Crowd::default();
+        for x in [-1e-17_f32, 1.] {
+            let entity = world.spawn_empty().id();
+            grid.bodies.push(Body {
+                entity,
+                order: EntityOrderKey::Runtime(entity),
+                position: DVec2::X * f64::from(x),
+                velocity: DVec2::ZERO,
+                radius: 0.25,
+                height_span: None,
+                intent: Some(Intent {
+                    desired: DVec2::X,
+                    priority: 0,
+                    neighbor_distance: 1.,
+                    time_horizon: 1.,
+                }),
+            });
+        }
+        grid.rebuild();
+        for &b in &grid.bodies {
+            let mut solver = OrcaScratch::default();
+            solver.solve(
+                b,
+                DVec2::X,
+                (1., 1.),
+                0.1,
+                &grid,
+                #[cfg(feature = "3d")]
+                None,
+            );
+            let expected: Vec<_> = grid
+                .bodies
+                .iter()
+                .filter(|o| o.entity != b.entity && b.position.distance_squared(o.position) <= 1.)
+                .map(|o| o.entity)
+                .collect();
+            assert_eq!(expected.len(), 1);
+            assert!(
+                solver
+                    .neighbors
+                    .iter()
+                    .map(|&i| grid.bodies[grid.ordered[i]].entity)
+                    .eq(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn scratch_preserves_snapshot_order_for_equal_neighbor_keys() {
         let mut world = World::new();
         let agent = world.spawn_empty().id();
         let body = Body {
@@ -625,15 +647,13 @@ mod tests {
                 })
             })
             .collect();
-        let tree = RTree::bulk_load(bodies.clone());
+        let mut expected = bodies.clone();
+        expected.sort_by_key(|other| (other.order, other.entity, other.intent.is_some()));
         let mut crowd = Crowd {
             bodies,
             ..Default::default()
         };
         crowd.rebuild();
-        let envelope = search_envelope(body.position, 32.0);
-        let mut expected: Vec<_> = tree.locate_in_envelope_intersecting(envelope).collect();
-        expected.sort_by_key(|other| (other.order, other.entity, other.intent.is_some()));
         let mut scratch = OrcaScratch::default();
         let mut solve = || {
             scratch.solve(

@@ -653,3 +653,269 @@ fn resume_rejects_closed_links_on_a_new_query() {
     assert!(load.agents().1.active_off_mesh_link().is_none());
     assert!(load.agents().0.velocity().x < 0. && load.agents().1.velocity().x < 0.);
 }
+
+#[test]
+fn entry_tolerance_does_not_commit_a_crossing() {
+    let mut run = Crossing::new(MotionMode::Transform);
+    let id = run.direct_2d();
+    // One ULP above 2.1. The precise first step ends at 2.000000141,
+    // inside the waypoint tolerance but still on the approach segment.
+    run.teleport(Vec2::new(2.1_f32.next_up(), 1.));
+    run.step(1);
+    let (a, b) = run.agents();
+    assert_eq!(a.remaining()[0], LANDING);
+    assert_eq!(b.remaining()[0], xyz(LANDING));
+    assert_eq!(a.active_off_mesh_link(), None);
+    assert_eq!(b.active_off_mesh_link(), None);
+    run.policy(id, DrainOnly);
+    run.step(1);
+    let (a, b) = run.agents();
+    assert!(a.remaining().contains(&(ENTRY + Vec2::Y * 2.)));
+    assert!(b.remaining().contains(&xyz(ENTRY + Vec2::Y * 2.)));
+    assert_eq!(a.active_off_mesh_link(), None);
+    assert_eq!(b.active_off_mesh_link(), None);
+}
+
+#[test]
+fn velocity_entry_requires_a_confirmed_step_along_the_span() {
+    for (position, committed) in [
+        (Vec2::new(2.0_f32.next_up(), 1.), false),
+        (ENTRY + Vec2::new(0.1, 0.1), false),
+        (ENTRY + Vec2::X * 0.1, true),
+    ] {
+        let mut run = Crossing::new(MotionMode::Velocity);
+        let id = run.direct_2d();
+        run.step(1);
+        run.teleport(position);
+        run.policy(id, DrainOnly);
+        run.step(1);
+        let (a, b) = run.agents();
+        assert_eq!(a.active_off_mesh_link().is_some(), committed);
+        assert_eq!(b.active_off_mesh_link().is_some(), committed);
+        if committed {
+            assert_eq!(a.remaining()[0], LANDING);
+            assert_eq!(b.remaining()[0], xyz(LANDING));
+        }
+    }
+}
+
+#[test]
+fn contradictory_snapshot_cannot_replace_an_existing_crossing() {
+    let mut run = Crossing::new(MotionMode::Transform);
+    run.step(30);
+    let (a, b) = run.agents();
+    let (mut a, mut b) = (a.clone(), b.clone());
+    let xy = a.off_mesh_link_snapshot().unwrap();
+    let spatial = b.off_mesh_link_snapshot().unwrap();
+    for position in [ENTRY, Vec2::new(5., 1.2)] {
+        let mut bad = xy;
+        bad.link.progress = 0.5;
+        bad.position = position.as_dvec2();
+        assert_eq!(
+            a.resume_off_mesh_link_snapshot(bad),
+            Err(nara_nav::NavQueryError::InvalidLinkPosition)
+        );
+        let mut bad = spatial;
+        bad.link.progress = 0.5;
+        bad.position = xyz(position).as_dvec3();
+        assert_eq!(
+            b.resume_off_mesh_link_snapshot(bad),
+            Err(nara_nav::NavQueryError::InvalidLinkPosition)
+        );
+        assert_eq!(a.off_mesh_link_snapshot(), Some(xy));
+        assert_eq!(b.off_mesh_link_snapshot(), Some(spatial));
+    }
+}
+
+#[test]
+fn query_resume_is_atomic_and_deferred_mismatch_never_seeks_a_claimed_anchor() {
+    use nara_nav::NavQueryError;
+    let mut live = Crossing::new(MotionMode::Transform);
+    live.step(20);
+    let (a, b) = live.agents();
+    let (mut a, mut b) = (a.clone(), b.clone());
+    let xy = a.off_mesh_link_snapshot().unwrap();
+    let spatial = b.off_mesh_link_snapshot().unwrap();
+    // In the same query, a valid handle for the other bridge is a mismatch.
+    let w = live.app.world();
+    let mut wrong_xy = xy;
+    wrong_xy.link.id = w.resource::<NavMesh2dQuery>().off_mesh_link_ids()[1];
+    let mut wrong_spatial = spatial;
+    wrong_spatial.link.id = live.bridges[1];
+    assert_eq!(
+        a.resume_off_mesh_link_snapshot_on_query(w.resource(), wrong_xy),
+        Err(NavQueryError::UnmatchedLink)
+    );
+    assert_eq!(
+        b.resume_off_mesh_link_snapshot_on_query(w.resource(), wrong_spatial),
+        Err(NavQueryError::UnmatchedLink)
+    );
+    for wrong_tag in [true, false] {
+        let mut load = Crossing::new(MotionMode::Transform);
+        let w = load.app.world();
+        let mut flat = xy.link;
+        let mut link = spatial.link;
+        if wrong_tag {
+            flat.tag += 10;
+            link.tag += 10;
+        } else {
+            flat.start = GOAL;
+            link.start = xyz(GOAL);
+        }
+        assert_eq!(
+            a.resume_off_mesh_link_on_query(w.resource(), flat),
+            Err(NavQueryError::UnmatchedLink)
+        );
+        assert_eq!(
+            b.resume_off_mesh_link_on_query(w.resource(), link),
+            Err(NavQueryError::UnmatchedLink)
+        );
+        assert_eq!(a.off_mesh_link_snapshot(), Some(xy));
+        assert_eq!(b.off_mesh_link_snapshot(), Some(spatial));
+        assert_eq!(a.destination(), Some(GOAL));
+        assert_eq!(b.destination(), Some(xyz(GOAL)));
+        let w = load.app.world_mut().unwrap();
+        w.get_mut::<NavAgent2d>(load.agent)
+            .unwrap()
+            .resume_off_mesh_link(flat)
+            .unwrap();
+        w.get_mut::<NavAgent3d>(load.agent)
+            .unwrap()
+            .resume_off_mesh_link(link)
+            .unwrap();
+        load.step(3);
+        load.check(NavPathStatus::Invalidated);
+        assert_eq!(load.positions(load.agent), (ENTRY, xyz(ENTRY)));
+        assert!(load.agents().0.remaining().is_empty() && load.agents().1.remaining().is_empty());
+    }
+    let mut load = Crossing::new(MotionMode::Transform);
+    let id = load.direct_2d();
+    load.policy(id, Closed);
+    let w = load.app.world();
+    assert_eq!(
+        a.resume_off_mesh_link_snapshot_on_query(w.resource(), xy),
+        Err(NavQueryError::LinkUnavailable)
+    );
+    assert_eq!(
+        b.resume_off_mesh_link_snapshot_on_query(w.resource(), spatial),
+        Err(NavQueryError::LinkUnavailable)
+    );
+    assert_eq!(a.off_mesh_link_snapshot(), Some(xy));
+    assert_eq!(b.off_mesh_link_snapshot(), Some(spatial));
+    load.policy(id, DrainOnly);
+    let w = load.app.world();
+    a.resume_off_mesh_link_snapshot_on_query(w.resource(), xy)
+        .unwrap();
+    b.resume_off_mesh_link_snapshot_on_query(w.resource(), spatial)
+        .unwrap();
+    assert_eq!(a.active_off_mesh_link().unwrap().id, id);
+    assert_eq!(b.active_off_mesh_link().unwrap().id, load.bridges[0]);
+}
+
+#[test]
+fn manual_advance_observes_live_policy_and_snapshots_each_step() {
+    let mut run = Crossing::new(MotionMode::Manual);
+    let id = run.direct_2d();
+    let w = run.app.world();
+    let q = w.resource::<NavMesh2dQuery>();
+    let start = ENTRY - Vec2::X;
+    let mut a = NavAgent2d::default().with_motion_mode(MotionMode::Manual);
+    let mut b = NavAgent3d::default().with_motion_mode(MotionMode::Manual);
+    a.follow_path(q.find_path(start, GOAL, q.filter()).unwrap());
+    b.follow_path(
+        w.resource::<NavMesh3dQuery>()
+            .find_path(xyz(start), xyz(GOAL), 0.)
+            .unwrap(),
+    );
+    run.policy(id, DrainOnly);
+    let w = run.app.world();
+    assert_eq!(a.advance_with_query(w.resource(), start, 20.), ENTRY);
+    assert_eq!(
+        b.advance_xz_with_query(w.resource(), xyz(start), 20., 0.),
+        xyz(ENTRY)
+    );
+    assert!(a.active_off_mesh_link().is_none() && b.active_off_mesh_link().is_none());
+    run.policy(id, Open);
+    let w = run.app.world();
+    let x = a.advance_with_query(w.resource(), ENTRY, 1.);
+    let y = b.advance_with_query(w.resource(), xyz(ENTRY), 1.);
+    let mut restored_a = NavAgent2d::default().with_motion_mode(MotionMode::Manual);
+    let mut restored_b = NavAgent3d::default().with_motion_mode(MotionMode::Manual);
+    restored_a
+        .resume_off_mesh_link_snapshot(a.off_mesh_link_snapshot().unwrap())
+        .unwrap();
+    restored_b
+        .resume_off_mesh_link_snapshot(b.off_mesh_link_snapshot().unwrap())
+        .unwrap();
+    let x = restored_a.advance(x, 1.);
+    let y = restored_b.advance(y, 1.);
+    assert_eq!(
+        restored_a.off_mesh_link_snapshot().unwrap().position,
+        x.as_dvec2()
+    );
+    assert_eq!(
+        restored_b.off_mesh_link_snapshot().unwrap().position,
+        y.as_dvec3()
+    );
+    run.policy(id, Closed);
+    let w = run.app.world();
+    assert_eq!(restored_a.advance_with_query(w.resource(), x, 10.), x);
+    assert_eq!(restored_b.advance_with_query(w.resource(), y, 10.), y);
+    run.policy(id, DrainOnly);
+    let w = run.app.world();
+    assert_eq!(restored_a.advance_with_query(w.resource(), x, 10.), LANDING);
+    assert_eq!(
+        restored_b.advance_xz_with_query(w.resource(), y, 10., 0.),
+        xyz(LANDING)
+    );
+    assert!(restored_a.is_finished() && restored_b.is_finished());
+    assert_eq!(restored_a.destination(), None);
+    assert_eq!(restored_b.destination(), None);
+}
+
+#[test]
+fn resume_endpoints_are_uncommitted_or_landed_in_both_motion_modes() {
+    let mut source = Crossing::new(MotionMode::Transform);
+    source.step(12);
+    let mut a = source.agents().0.active_off_mesh_link().unwrap();
+    let mut b = source.agents().1.active_off_mesh_link().unwrap();
+    for mode in [MotionMode::Transform, MotionMode::Velocity] {
+        for progress in [0., 1.] {
+            a.progress = progress;
+            b.progress = progress;
+            let mut run = Crossing::new(mode);
+            let id = run.direct_2d();
+            let w = run.app.world_mut().unwrap();
+            let xy = w
+                .get_mut::<NavAgent2d>(run.agent)
+                .unwrap()
+                .resume_off_mesh_link(a)
+                .unwrap();
+            let spatial = w
+                .get_mut::<NavAgent3d>(run.agent)
+                .unwrap()
+                .resume_off_mesh_link(b)
+                .unwrap();
+            assert_eq!(xyz(xy), spatial);
+            run.teleport(xy);
+            assert!(
+                run.agents().0.active_off_mesh_link().is_none()
+                    && run.agents().1.active_off_mesh_link().is_none()
+            );
+            run.policy(id, if progress == 0. { DrainOnly } else { Closed });
+            run.step(1);
+            let (flat, spatial) = run.agents();
+            assert!(
+                flat.active_off_mesh_link().is_none() && spatial.active_off_mesh_link().is_none()
+            );
+            if progress == 0. {
+                assert!(flat.remaining().contains(&(ENTRY + 2. * Vec2::Y)));
+                assert!(spatial.remaining().contains(&xyz(ENTRY + 2. * Vec2::Y)));
+            } else {
+                assert!(flat.velocity().x > 0. && spatial.velocity().x > 0.);
+                assert_eq!(flat.remaining(), &[GOAL]);
+                assert_eq!(spatial.remaining(), &[xyz(GOAL)]);
+            }
+        }
+    }
+}

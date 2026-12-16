@@ -91,7 +91,7 @@ impl NavMesh2dQuery {
         saved: &crate::ActiveOffMeshLink2d,
         bound: bool,
         filter: &NavQueryFilter,
-    ) -> Option<OffMeshLinkId> {
+    ) -> Option<crate::traversal::Binding<DVec2>> {
         let mesh = self.mesh()?;
         let entry = |id: &OffMeshLinkId| {
             self.links
@@ -112,17 +112,25 @@ impl NavMesh2dQuery {
                 )
             })
         };
-        let id = saved.resolve_id(bound, ids.copied(), matches)?;
+        let id = saved.resolve_id(bound, entry(&saved.id).is_some(), ids.copied(), matches)?;
         let link = entry(&id)?;
-        (self.off_mesh_link_policy(id)?.permits(saved.progress > 0.)
-            && filter.area_mask.contains(saved.area)
+        let point = |p: DVec2| p.as_vec2().as_dvec2();
+        let mut anchors = [point(link.start.position), point(link.end.position)];
+        if anchors[0].as_vec2() != saved.start {
+            anchors.reverse();
+        }
+        let allowed = filter.area_mask.contains(saved.area)
             && [&link.start, &link.end].into_iter().all(|anchor| {
                 anchor
                     .faces
                     .iter()
                     .any(|&face| walkable(mesh, face, filter))
-            }))
-        .then_some(id)
+            });
+        Some(crate::traversal::Binding {
+            id,
+            anchors,
+            allowed,
+        })
     }
 
     /// Handles in registration order, including closed links. Use this to pair cooked

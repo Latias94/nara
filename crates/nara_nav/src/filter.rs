@@ -197,6 +197,12 @@ pub enum NavQueryError {
     InvalidLinkEndpoints,
     #[error("off-mesh progress must be finite and within 0..=1")]
     InvalidLinkProgress,
+    #[error("the saved position disagrees with the directed link and progress")]
+    InvalidLinkPosition,
+    #[error("no unique off-mesh link matches the saved direction, tag and area")]
+    UnmatchedLink,
+    #[error("the off-mesh link is unavailable under the current policy or filter")]
+    LinkUnavailable,
     #[error("the off-mesh link duplicates a resolved crossing")]
     DuplicateLink,
     #[error(

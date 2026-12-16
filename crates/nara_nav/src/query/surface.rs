@@ -191,9 +191,12 @@ impl NavMesh3dQuery {
                     return false;
                 }
                 let face = surface.triangle(id);
+                // The projection may admit a lower-index neighbor within the
+                // published pose's rounding box, even on this side of the seam.
+                let margin = horizontal_rounding(start.xz());
                 face.sides()
                     .iter()
-                    .all(|&(a, e)| e.perp_dot(source.xz() - a) > 0.)
+                    .all(|&(a, e)| e.perp_dot(source.xz() - a) > e.perp().abs().dot(margin))
                     && face.surface_point(source.xz()) == source
                     && surface.asset.surface_index().interior_has_priority(&face)
             })

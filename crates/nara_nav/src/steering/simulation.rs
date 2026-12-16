@@ -257,7 +257,7 @@ pub(crate) fn update(
                 zero_velocity(&mut agent);
                 continue;
             };
-            let position = agent.restored_position(Vec3::from(world.affine.translation));
+            let position = agent.restored_position(Vec3::from(world.affine.translation), &nav);
             current.insert(entity, position);
             let move_transform = agent.motion_mode == MotionMode::Transform;
             if agent.motion_mode != MotionMode::Manual
@@ -454,8 +454,11 @@ pub(crate) fn update(
                     continue;
                 };
                 staged.push((motion.entity, local));
+                // A resumed landing has no route until the next budgeted search.
+                // Retain its exact start projection across large world rebases.
+                let resumed = agent.resumed.is_some();
                 agent.commit_travel(motion.to, motion.corridor);
-                agent.motion_remainder = (!motion.clamped && agent.has_path())
+                agent.motion_remainder = (!motion.clamped && (resumed || agent.has_path()))
                     .then_some((applied, motion.to - applied.as_dvec3()));
             } else {
                 agent.velocity = Vec3::ZERO;
@@ -488,9 +491,10 @@ fn solve_crowd(
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if frames.len() >= 512 {
-        use nara_app::tasks::{ComputeTaskPool, TaskPoolBuilder};
-        let pool = ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().build());
+    if frames.len() >= 512
+        && let Some(pool) = nara_app::tasks::ComputeTaskPool::try_get()
+        && pool.thread_num() > 1
+    {
         let count = pool.thread_num().max(1).min(frames.len().div_ceil(128));
         let batch = frames.len().div_ceil(count);
         if scratch.len() < count {
