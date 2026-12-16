@@ -10,7 +10,7 @@ use crate::gpu::{
     PooledTextureDescriptor, TextureCache, TextureLease, WgpuNativeWorkStats, WgpuRenderError,
 };
 
-const MAX_FIELD_PAIRS: usize = 64;
+const SAFETY_MAX_FIELD_PAIRS: usize = 512;
 
 /// One version of a renderer-owned world field. Tile IDs have feature-defined meaning.
 #[derive(Clone, Copy)]
@@ -78,17 +78,13 @@ impl Field {
     }
 
     fn settle(&mut self) {
-        while let Some(front) = self.in_flight.front() {
-            match front.status() {
-                GpuWorkStatus::Pending => break,
-                GpuWorkStatus::Complete => {
-                    self.in_flight.pop_front();
-                }
-                GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {
-                    self.in_flight.pop_front();
-                    self.resident = None;
-                    self.replacement = None;
-                }
+        while let Some(ticket) = self
+            .in_flight
+            .pop_front_if(|t| t.status() != GpuWorkStatus::Pending)
+        {
+            if ticket.status() != GpuWorkStatus::Complete {
+                self.resident = None;
+                self.replacement = None;
             }
         }
     }
@@ -103,7 +99,7 @@ pub(in crate::gpu) struct SubmissionFields {
 
 impl Default for SubmissionFields {
     fn default() -> Self {
-        let textures = TextureCache::with_max_active(2 * MAX_FIELD_PAIRS);
+        let textures = TextureCache::with_max_active(2 * SAFETY_MAX_FIELD_PAIRS);
         textures.set_idle_budget_bytes(0);
         Self {
             scope: None,
@@ -144,78 +140,65 @@ impl SubmissionFields {
         epoch: GpuEpoch,
         active: impl Fn(GraphResourceKey) -> bool,
         updates: impl Iterator<Item = (GraphResourceKey, PooledTextureDescriptor)>,
-        mut committed_only: impl Iterator<Item = GraphResourceKey>,
+        committed_only: impl Iterator<Item = GraphResourceKey>,
     ) -> Result<(), WgpuRenderError> {
-        if self.scope != Some((world, epoch)) {
-            if let Some(key) = committed_only.next() {
-                return Err(unavailable(key));
-            }
-            if updates.count() > MAX_FIELD_PAIRS {
-                return Err(WgpuRenderError::Capacity("world field texture pairs"));
-            }
-            return Ok(());
-        }
         self.settle();
+        let switching = self.scope != Some((world, epoch));
         for key in committed_only {
-            if self.committed(key).is_none() {
+            if switching || self.committed(key).is_none() {
                 return Err(unavailable(key));
             }
         }
-        let resident = self
-            .fields
-            .iter()
-            .filter(|&(&key, field)| {
-                (!key.is_scoped() || active(key) || !field.in_flight.is_empty())
-                    && field.resident.is_some()
-            })
-            .count();
-        let mut replacements = 0;
-        for (key, descriptor) in updates {
-            let field = self.fields.get(&key);
-            let descriptor = descriptor.normalized();
-            let matches = |slot: &FieldTextureBinding| slot.lease.descriptor() == descriptor;
-            if !field.is_some_and(|field| field.committed().is_some_and(matches)) {
-                replacements += 1;
-            }
+        if self.scope.is_some_and(|(_, old)| old != epoch) {
+            return Self::default().reserve_updates(updates);
         }
-        if resident + replacements > MAX_FIELD_PAIRS {
-            return Err(WgpuRenderError::Capacity("world field texture pairs"));
-        }
-        let prunable_textures = self
-            .fields
-            .iter()
-            .filter(|&(&key, field)| key.is_scoped() && !active(key) && field.in_flight.is_empty())
-            .map(|(_, field)| {
-                2 * (usize::from(field.resident.is_some())
-                    + usize::from(field.replacement.is_some()))
-            })
-            .sum::<usize>();
-        self.textures
-            .check_available((2 * replacements).saturating_sub(prunable_textures))
+        self.check_space(updates, |key, field| {
+            switching || key.is_scoped() && !active(key) && field.in_flight.is_empty()
+        })
     }
 
     pub(in crate::gpu) fn reserve_updates(
         &self,
         updates: impl Iterator<Item = (GraphResourceKey, PooledTextureDescriptor)>,
     ) -> Result<(), WgpuRenderError> {
-        let resident = self
-            .fields
-            .values()
-            .filter(|field| field.resident.is_some())
-            .count();
-        let mut replacements = 0;
-        for (key, descriptor) in updates {
-            let field = self.fields.get(&key);
-            let descriptor = descriptor.normalized();
-            let matches = |slot: &FieldTextureBinding| slot.lease.descriptor() == descriptor;
-            if !field.is_some_and(|field| field.committed().is_some_and(matches)) {
-                replacements += 1;
+        self.check_space(updates, |_, _| false)
+    }
+
+    fn check_space(
+        &self,
+        updates: impl Iterator<Item = (GraphResourceKey, PooledTextureDescriptor)>,
+        prune: impl Fn(GraphResourceKey, &Field) -> bool,
+    ) -> Result<(), WgpuRenderError> {
+        let mut resident = 0;
+        let mut prunable = 0;
+        for (&key, field) in &self.fields {
+            if prune(key, field) {
+                // Read-only submissions may retain just the published half of a pair.
+                prunable += field
+                    .resident
+                    .iter()
+                    .chain(&field.replacement)
+                    .flat_map(|pair| &pair.slots)
+                    .filter(|slot| Arc::strong_count(&slot.lease) == 1)
+                    .count();
+            } else {
+                resident += usize::from(field.resident.is_some());
             }
         }
-        if resident + replacements > MAX_FIELD_PAIRS {
+        let replacements = updates
+            .filter(|&(key, desc)| {
+                self.fields
+                    .get(&key)
+                    .filter(|f| !prune(key, f))
+                    .and_then(Field::committed)
+                    .is_none_or(|slot| slot.lease.descriptor() != desc.normalized())
+            })
+            .count();
+        if resident + replacements > SAFETY_MAX_FIELD_PAIRS {
             return Err(WgpuRenderError::Capacity("world field texture pairs"));
         }
-        self.textures.check_available(2 * replacements)
+        self.textures
+            .check_available((2 * replacements).saturating_sub(prunable))
     }
 
     pub(in crate::gpu) fn prepare(

@@ -50,20 +50,6 @@ trait AcquiredSurfaceFrames: Default {
     fn create_views(&self) -> Self::Views<'_>;
     #[cfg(feature = "winit")]
     fn target_view<'a, 'b>(
-        views: &'a Self::Views<'b>,
-        window: WindowId,
-    ) -> Option<RenderTargetView<'a>>
-    where
-        Self: 'b;
-}
-
-impl AcquiredSurfaceFrames for () {
-    type Views<'a> = ();
-
-    fn create_views(&self) -> Self::Views<'_> {}
-
-    #[cfg(feature = "winit")]
-    fn target_view<'a, 'b>(
         _views: &'a Self::Views<'b>,
         _window: WindowId,
     ) -> Option<RenderTargetView<'a>>
@@ -72,6 +58,12 @@ impl AcquiredSurfaceFrames for () {
     {
         None
     }
+}
+
+impl AcquiredSurfaceFrames for () {
+    type Views<'a> = ();
+
+    fn create_views(&self) -> Self::Views<'_> {}
 }
 
 #[cfg(feature = "winit")]
@@ -120,16 +112,6 @@ enum JobTarget<'a> {
     },
 }
 
-impl JobTarget<'_> {
-    fn format(self) -> wgpu::TextureFormat {
-        match self {
-            Self::Attached(target) => target.format,
-            #[cfg(feature = "winit")]
-            Self::Deferred { format, .. } => format,
-        }
-    }
-}
-
 #[cfg(feature = "winit")]
 pub(super) struct DesktopSubmission<'surface> {
     pub(super) output: Option<Result<RenderFrameOutput, WgpuRenderError>>,
@@ -145,6 +127,15 @@ pub struct RenderInput {
 }
 
 impl RenderInput {
+    fn capture_batch(world: &World, frame: &RenderFrame) -> Vec<Self> {
+        frame
+            .packets()
+            .iter()
+            .cloned()
+            .map(|p| Self::capture(world, p))
+            .collect()
+    }
+
     /// Captures post-process settings by camera entity in the packet's view order.
     pub fn capture(world: &World, mut packet: RenderFramePacket) -> Self {
         packet.world_origin_offset = Some(packet.resolve_world_origin(world));
@@ -433,25 +424,13 @@ impl Renderer {
             let _ = self.context.collect(&owner);
         }
         self.memory_budget.idle_texture_budget_bytes = budget_bytes;
-        self.apply_memory_budget(self.memory_budget);
+        self.refresh_memory_budget(None);
     }
 
-    fn apply_memory_budget(&self, budget: RenderMemoryBudget) {
-        let max_pixels = self.surface_pixels.values().copied().max().unwrap_or(0);
+    fn refresh_memory_budget(&mut self, budget: Option<&RenderMemoryBudget>) {
+        let pixels = self.surface_pixels.values().copied().max().unwrap_or(0);
         self.resources
-            .set_idle_texture_budget_bytes(budget.for_surfaces(max_pixels));
-        self.resources
-            .textures
-            .set_max_active(budget.max_active_textures);
-    }
-
-    fn refresh_memory_budget(&self, world: &World) {
-        self.apply_memory_budget(
-            world
-                .get_resource::<RenderMemoryBudget>()
-                .copied()
-                .unwrap_or(self.memory_budget),
-        );
+            .apply_budget(budget.copied().unwrap_or(self.memory_budget), pixels);
     }
 
     pub fn passes(&self) -> &RenderPassRegistry {
@@ -649,7 +628,7 @@ impl Renderer {
             .retire_history(|target| target.window_id(None) == Some(window));
         self.passes.on_surface_invalidated(world, window);
         self.surface_pixels.remove(&window);
-        self.refresh_memory_budget(world);
+        self.refresh_memory_budget(world.get_resource());
     }
 
     /// Withdraws window histories and presentation as the host detaches its surfaces.
@@ -658,7 +637,7 @@ impl Renderer {
             .retire_history(|target| target.window_id(None).is_some());
         self.passes.on_surface_detached(world);
         self.surface_pixels.clear();
-        self.refresh_memory_budget(world);
+        self.refresh_memory_budget(world.get_resource());
     }
 
     /// Withdraws an image's presentation and temporal history when its target is retired.
@@ -678,7 +657,7 @@ impl Renderer {
     ) -> Result<RenderReport, WgpuRenderError> {
         self.validate_attachment(input, target)?;
         Ok(self
-            .submit(world, &[(input, Some(target))], None, None)?
+            .submit(world, &[(input, Some(JobTarget::Attached(target)))], None)?
             .report)
     }
 
@@ -696,7 +675,7 @@ impl Renderer {
         };
         self.validate_extent(input, image.extent())?;
         let RenderFrameOutput { report, mut images } =
-            self.submit(world, &[(input, None)], None, None)?;
+            self.submit(world, &[(input, None)], None)?;
         let (_, output) = images
             .pop()
             .ok_or(WgpuRenderError::InvalidTarget("missing rendered image"))?;
@@ -711,7 +690,22 @@ impl Renderer {
         frame: &RenderFrame,
         windows: &[(WindowId, RenderTargetView<'_>)],
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        self.render_window_batch(world, frame, windows, None)
+        let inputs = RenderInput::capture_batch(world, frame);
+        let mut jobs = Vec::with_capacity(inputs.len());
+        for input in &inputs {
+            let target = match input.packet.target() {
+                RenderFrameTarget::Image(_) => None,
+                RenderFrameTarget::Window(window) => {
+                    let &(_, target) = windows.iter().find(|(id, _)| *id == window.id).ok_or(
+                        WgpuRenderError::InvalidTarget("missing window attachment for frame"),
+                    )?;
+                    self.validate_attachment(input, target)?;
+                    Some(JobTarget::Attached(target))
+                }
+            };
+            jobs.push((input, target));
+        }
+        self.submit(world, &jobs, Some(frame))
     }
 
     #[cfg(feature = "winit")]
@@ -727,12 +721,7 @@ impl Renderer {
         )
             -> Result<Vec<(WindowId, Extent2d, super::SurfaceFrame<'surface>)>, E>,
     ) -> Result<DesktopSubmission<'surface>, E> {
-        let inputs: Vec<_> = frame
-            .packets()
-            .iter()
-            .cloned()
-            .map(|packet| RenderInput::capture(world, packet))
-            .collect();
+        let inputs = RenderInput::capture_batch(world, frame);
         let mut jobs = Vec::with_capacity(inputs.len());
         for input in &inputs {
             let target = match input.packet.target() {
@@ -754,7 +743,15 @@ impl Renderer {
             };
             jobs.push((input, target));
         }
-        self.submit_desktop(world, &jobs, frame, images, acquire)
+        let (output, acquired) =
+            self.submit_with_acquire(world, &jobs, Some(frame), Some(images), |owner, needed| {
+                if needed.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    acquire(owner, needed)
+                }
+            })?;
+        Ok(DesktopSubmission { output, acquired })
     }
 
     #[cfg(feature = "winit")]
@@ -768,10 +765,7 @@ impl Renderer {
         let frames: Vec<_> = frame.packets().iter().collect();
         self.passes
             .begin_frame_extraction(&context, world, &frames, true);
-        let inputs: Vec<_> = frames
-            .iter()
-            .map(|f| RenderInput::capture(world, (*f).clone()))
-            .collect();
+        let inputs = RenderInput::capture_batch(world, frame);
         let requirements = self.inspect_requirements(world, inputs.iter());
         let result = self.resolve_frame_image_order(world, frames.iter().copied(), &requirements);
         self.passes.finish_frame_extraction(false);
@@ -781,45 +775,6 @@ impl Renderer {
                 .map(|(index, inputs)| frames[index].clone().with_image_inputs(inputs))
                 .collect()
         }))
-    }
-
-    fn render_window_batch(
-        &mut self,
-        world: &World,
-        frame: &RenderFrame,
-        windows: &[(WindowId, RenderTargetView<'_>)],
-        selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
-    ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        let inputs: Vec<_> = frame
-            .packets()
-            .iter()
-            .cloned()
-            .map(|packet| RenderInput::capture(world, packet))
-            .collect();
-        let mut jobs = Vec::with_capacity(inputs.len());
-        for input in &inputs {
-            let target = match input.packet.target() {
-                RenderFrameTarget::Window(window) => {
-                    let Some(target) = windows
-                        .iter()
-                        .find(|(id, _)| *id == window.id)
-                        .map(|(_, target)| *target)
-                    else {
-                        if selected_images.is_none() {
-                            return Err(WgpuRenderError::InvalidTarget(
-                                "missing window attachment for frame",
-                            ));
-                        }
-                        continue;
-                    };
-                    self.validate_attachment(input, target)?;
-                    Some(target)
-                }
-                RenderFrameTarget::Image(_) => None,
-            };
-            jobs.push((input, target));
-        }
-        self.submit(world, &jobs, Some(frame), selected_images)
     }
 
     fn validate_attachment(
@@ -1071,58 +1026,14 @@ impl Renderer {
     fn submit(
         &mut self,
         world: &World,
-        jobs: &[(&RenderInput, Option<RenderTargetView<'_>>)],
-        frame: Option<&RenderFrame>,
-        selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
-    ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        let jobs: Vec<_> = jobs
-            .iter()
-            .map(|&(input, target)| (input, target.map(JobTarget::Attached)))
-            .collect();
-        let (output, ()) = match self.submit_with_acquire(
-            world,
-            &jobs,
-            frame,
-            selected_images,
-            |_owner, _needed| Ok::<_, std::convert::Infallible>(()),
-        ) {
-            Ok(pair) => pair,
-            Err(never) => match never {},
-        };
-        match output {
-            Some(result) => result,
-            None => Err(WgpuRenderError::InvalidTarget("missing render submission")),
-        }
-    }
-
-    #[cfg(feature = "winit")]
-    fn submit_desktop<'surface, E>(
-        &mut self,
-        world: &World,
         jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
-        frame: &RenderFrame,
-        selected_images: &HashSet<Handle<RenderImage2d>>,
-        acquire: impl FnOnce(
-            &super::work::GpuBoundary<'_>,
-            &[WindowId],
-        )
-            -> Result<Vec<(WindowId, Extent2d, super::SurfaceFrame<'surface>)>, E>,
-    ) -> Result<DesktopSubmission<'surface>, E> {
-        let mut acquire = Some(acquire);
-        let (output, acquired) = self.submit_with_acquire(
-            world,
-            jobs,
-            Some(frame),
-            Some(selected_images),
-            |owner, needed| {
-                if needed.is_empty() {
-                    Ok(Vec::new())
-                } else {
-                    (acquire.take().expect("single acquire"))(owner, needed)
-                }
-            },
-        )?;
-        Ok(DesktopSubmission { output, acquired })
+        frame: Option<&RenderFrame>,
+    ) -> Result<RenderFrameOutput, WgpuRenderError> {
+        let (output, ()) =
+            self.submit_with_acquire::<(), WgpuRenderError>(world, jobs, frame, None, |_, _| {
+                Ok(())
+            })?;
+        output.ok_or(WgpuRenderError::InvalidTarget("missing render submission"))?
     }
 
     fn submit_with_acquire<A, E>(
@@ -1146,7 +1057,7 @@ impl Renderer {
                 self.surface_pixels.insert(window.id, pixels);
             }
         }
-        self.refresh_memory_budget(world);
+        self.refresh_memory_budget(world.get_resource());
         self.prune_image_presentations(world);
         #[cfg(feature = "timestamp-support")]
         if self.counters.is_none()
@@ -1298,13 +1209,15 @@ impl Renderer {
             submission.check_updates(&mut self.resources, world.id(), context.epoch())?;
             let mut plans = Vec::with_capacity(jobs.len());
             for (frame, target) in &jobs {
-                let format = target.map_or_else(
-                    || match frame.packet.target() {
+                let format = match target {
+                    Some(JobTarget::Attached(view)) => view.format,
+                    #[cfg(feature = "winit")]
+                    Some(JobTarget::Deferred { format, .. }) => *format,
+                    None => match frame.packet.target() {
                         RenderFrameTarget::Image(image) => image.format(),
                         RenderFrameTarget::Window(_) => WgpuImageOutput::FORMAT,
                     },
-                    JobTarget::format,
-                );
+                };
                 let plan = self.compile_target_plan(
                     world,
                     frame,
@@ -1320,6 +1233,7 @@ impl Renderer {
             self.resources.textures.check_available(leases.count)?;
             self.resources.plan_history(
                 context,
+                world.id(),
                 plans
                     .iter()
                     .flat_map(|plan| &plan.frame.declaration.history),
@@ -1412,7 +1326,9 @@ impl Renderer {
             .filter(|_| profiling.is_some_and(super::GpuProfilerConfig::uses_counters))
             .and_then(|pool| pool.begin(context.epoch()));
         self.resources
+            .images
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());
+        self.resources.scope_history(world.id());
         self.resources.begin_frame(context.epoch());
         self.resources
             .submission_fields
@@ -1500,7 +1416,7 @@ impl Renderer {
                 // private until the whole target is ready, so siblings can still present.
                 let mut target_encoder = isolate_targets
                     .then(|| context.device().create_command_encoder(&Default::default()));
-                let retained_checkpoint = self.resources.retained().len();
+                let retained_checkpoint = self.resources.retained.len();
                 #[cfg(feature = "timestamp-support")]
                 let prior_scopes = recording
                     .timing
@@ -1535,7 +1451,7 @@ impl Renderer {
                     Ok(recorded) => recorded,
                     Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
                         drop(target_encoder.take());
-                        self.resources.retained().truncate(retained_checkpoint);
+                        self.resources.retained.truncate(retained_checkpoint);
                         self.resources.discard_target_history(frame.packet());
                         self.passes.finish_unpresented_target(frame.packet(), false);
                         #[cfg(feature = "timestamp-support")]
@@ -1601,7 +1517,7 @@ impl Renderer {
                 }
                 return Err(error);
             }
-            let mut retained = std::mem::take(self.resources.retained());
+            let mut retained = std::mem::take(&mut self.resources.retained);
             if !images.is_empty() {
                 retained.push(Box::new(images.clone()) as Box<dyn Send + Sync>);
             }
@@ -1615,9 +1531,9 @@ impl Renderer {
                 owner,
                 commands,
                 retained,
-                self.resources.recording_upload_staging(),
+                self.resources.uploads.recording_staging(),
             )?;
-            self.resources.finish_upload_maps(staging_maps);
+            self.resources.uploads.finish_mapped(staging_maps);
             for target in &targets {
                 if let Some(index) = target.image_output {
                     images[index]

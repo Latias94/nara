@@ -14,9 +14,9 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderPresentationStamp,
     RenderTarget, RenderViewId,
     gpu::{
-        GpuContext, GpuTelemetry, RenderPassContext, RenderPresentationHook, RenderShaderErrors,
-        RenderViewPass, SubmissionGraph, SubmissionPassContext, ViewGraph, ViewPassResources,
-        WgpuRenderError,
+        GpuContext, GpuTelemetry, RenderMemoryBudget, RenderPassContext, RenderPresentationHook,
+        RenderShaderErrors, RenderViewPass, SubmissionGraph, SubmissionPassContext, ViewGraph,
+        ViewPassResources, WgpuRenderError,
     },
 };
 use nara_render_data::RenderLayers;
@@ -197,16 +197,14 @@ impl Gpu3dPass {
                 && gpu.instances.release_resident()
             {
                 gpu.clear_instance_bindings();
-                self.driven.pool = MeshPool::default();
                 self.draws = ViewDraws::default();
                 self.upload_bytes = Vec::new();
             }
-            let frame_number = self.frame;
             let min_screen_pixels = self.driven.config.resolved_min_screen_pixels();
             let culling = self.driven.cull_limits().map(|limits| CullAdmission {
                 limits,
                 pool: &mut self.driven.pool,
-                frame: frame_number,
+                frame: self.frame,
             });
             self.draws
                 .prepare(&self.scene, frame, culling, min_screen_pixels);
@@ -395,6 +393,11 @@ impl RenderViewPass for Gpu3dPass {
         self.extract_probe_lods(world, frames);
         self.scene.instances.begin_extraction();
         self.driven.pool.prune(self.frame.saturating_add(1));
+        self.driven.set_pool_budget(
+            world
+                .get_resource::<RenderMemoryBudget>()
+                .and_then(|b| b.mesh_pool_max_bytes),
+        );
     }
 
     fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {

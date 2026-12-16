@@ -1312,6 +1312,10 @@ fn pso_candidate_waits_for_bc_array_upload_and_keeps_last_good_on_resource_rejec
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     let readback = ImageReadback::new(&gpu, image.extent());
     let mut world = World::new();
+    world.insert_resource(nara_render_core::gpu::RenderMemoryBudget {
+        staging_bytes_per_frame: Some(4 * 1024 * 1024),
+        ..Default::default()
+    });
     let camera = world.spawn(Camera3d::default()).id();
     let green = rgba_texel([0, 255, 0, 255]);
     let mut good = array_material();

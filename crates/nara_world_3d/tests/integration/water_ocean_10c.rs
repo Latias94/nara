@@ -558,6 +558,10 @@ mod native {
         }
         let mut test = Harness::with_gpu(gpu_without_bc());
         let mut world = World::new();
+        world.insert_resource(nara_render_core::gpu::RenderMemoryBudget {
+            staging_bytes_per_frame: Some(4 * 1024 * 1024),
+            ..Default::default()
+        });
         let fft = OceanSpectrumConfig {
             resolution: 64,
             amplitude_scale: 2.5,
@@ -580,7 +584,7 @@ mod native {
         )
         .unwrap()
         .with_post_process_mode(PostProcessMode::Disabled);
-        // The BC4 fallback has a 4 MiB decoded upload budget per frame.
+        // Exceed this test's 4 MiB decoded BC4 budget by four rows.
         let extent = ImageExtent::new(2048, 2052);
         let compressed = ImageAsset::new(
             extent,

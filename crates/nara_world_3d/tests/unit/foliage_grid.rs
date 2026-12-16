@@ -169,7 +169,7 @@ fn quality_tiers_preserve_density_on_the_gpu_lattice() {
         for tier in RenderQualityTier::ALL {
             let settings = baseline.clone().with_quality_tier(tier).settings;
             let radius = effective_distance(&settings, false, None).unwrap();
-            let actual = effective_spacing(&settings, radius);
+            let actual = effective_spacing(&settings, radius, FoliageLimits::core());
             assert_eq!(settings.spacing, actual);
             assert!(
                 radius >= previous.0 && actual <= previous.1,
@@ -178,7 +178,10 @@ fn quality_tiers_preserve_density_on_the_gpu_lattice() {
             assert!(radius / 511. <= actual);
             if tier == RenderQualityTier::High {
                 assert_eq!(radius, distance);
-                assert_eq!(actual, effective_spacing(&baseline.settings, distance));
+                assert_eq!(
+                    actual,
+                    effective_spacing(&baseline.settings, distance, FoliageLimits::core())
+                );
             }
             previous = (radius, actual);
         }
@@ -204,7 +207,7 @@ fn blade_budgets_saturate_and_zero_skips_extraction() {
         ))
         .id();
     let mut feature = FoliageFeature3d::default();
-    for budget in [0, 1, 2, 524_288, u32::MAX] {
+    for budget in [0, 1, 2, 524_288, 1_000_000, 2_097_153, u32::MAX] {
         for tier in nara_render_data::RenderQualityTier::ALL {
             let field = baseline
                 .clone()
@@ -217,7 +220,7 @@ fn blade_budgets_saturate_and_zero_skips_extraction() {
                 if budget == 0 {
                     0
                 } else {
-                    expected.clamp(1, 524_288)
+                    expected.clamp(1, 2_097_152)
                 }
             );
             world.entity_mut(entity).insert(field);
@@ -226,4 +229,95 @@ fn blade_budgets_saturate_and_zero_skips_extraction() {
             assert_eq!(feature.is_active_for_view(&frame.views()[0]), budget != 0);
         }
     }
+}
+
+#[test]
+fn foliage_limits_bound_padded_dispatch_scan_and_both_storage_bindings() {
+    let core = device_limits(&wgpu::Limits::default());
+    assert_eq!(core.blades, FoliageLimits::core().blades);
+    assert_eq!(core.groups, 32_768);
+    assert_eq!(core.radius(), 511.);
+    for (binding, buffer, dispatch, expected) in [
+        (128 << 20, 256 << 20, 65_535, 2_097_152),
+        (128 << 20, 256 << 20, 65_536, 2_796_202),
+        (256 << 20, 256 << 20, 65_536, 4_194_304),
+        (48 * 700_001 + 47, 128 << 20, 65_535, 700_001),
+        (128 << 20, 48 * 600_001 + 1, 65_535, 600_001),
+        (4096, 4096, 1, 64),
+        (47, 4096, 1, 0),
+        (4096, 4096, 0, 0),
+        (u64::MAX, u64::MAX, u32::MAX, 1 << 24),
+    ] {
+        let limits = device_limits(&wgpu::Limits {
+            max_storage_buffer_binding_size: binding,
+            max_buffer_size: buffer,
+            max_compute_workgroups_per_dimension: dispatch,
+            ..Default::default()
+        });
+        assert_eq!(limits.blades, expected);
+        assert!(limits.groups <= dispatch);
+        assert!(u64::from(limits.blades) * BLADE_SIZE <= binding.min(buffer));
+        assert!(u64::from(limits.groups) * GROUP_SCAN_SIZE <= binding.min(buffer));
+        if limits.blades == 0 {
+            continue;
+        }
+        assert!(limits.groups.is_power_of_two());
+        let side = 2 * (limits.radius() as u32 + 1);
+        let mut uniform = FoliageUniform::zeroed();
+        uniform.cells = [side, side, side.ilog2(), side.ilog2()];
+        assert!(uniform.workgroups() <= limits.groups);
+        let lanes = FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE[0];
+        let block = limits.groups.div_ceil(lanes);
+        assert!(lanes * block >= limits.groups);
+        assert!(limits.blades <= limits.groups * CULL_LANES);
+    }
+}
+
+#[test]
+fn foliage_scan_matches_compiled_shader_strides_and_lane_requirements() {
+    for (shader, group, binding, bytes) in [
+        (FOLIAGE_CULL_3D, 0, 3, BLADE_SIZE),
+        (FOLIAGE_CULL_3D, 1, 0, GROUP_SCAN_SIZE),
+        (FOLIAGE_3D, 0, 1, BLADE_SIZE),
+    ] {
+        let module = naga::front::wgsl::parse_str(shader).unwrap();
+        let (_, var) = module
+            .global_variables
+            .iter()
+            .find(|(_, var)| var.binding == Some(naga::ResourceBinding { group, binding }))
+            .unwrap();
+        let naga::TypeInner::Array { stride, .. } = module.types[var.ty].inner else {
+            panic!("expected storage array")
+        };
+        assert_eq!(u64::from(stride), bytes);
+    }
+    let scan = FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE[0];
+    assert!(scan.is_power_of_two());
+    for limits in [
+        wgpu::Limits {
+            max_compute_invocations_per_workgroup: scan - 1,
+            ..Default::default()
+        },
+        wgpu::Limits {
+            max_compute_workgroup_size_x: scan - 1,
+            ..Default::default()
+        },
+        wgpu::Limits {
+            max_compute_workgroup_storage_size: 4 * scan - 1,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(device_limits(&limits).blades, 0);
+    }
+    let settings = FoliageSettings3d {
+        max_blades: u32::MAX,
+        view_distance: 100.,
+        spacing: 0.01,
+        ..Default::default()
+    };
+    let core = FoliageLimits::core();
+    assert_eq!(
+        core.field_capacity(&settings, 100., effective_spacing(&settings, 100., core)),
+        1 << 20
+    );
 }

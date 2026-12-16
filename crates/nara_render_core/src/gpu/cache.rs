@@ -25,7 +25,7 @@ mod image_tests;
 mod mesh;
 pub use mesh::{GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload};
 
-const DEFAULT_STAGING_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+const DEFAULT_STAGING_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
 
 /// Device-local residency for immutable sampled images and image arrays.
 ///
@@ -43,8 +43,7 @@ pub struct GpuImageCache {
     images: CacheEntries<ImageContentHash, wgpu::TextureView>,
     arrays: CacheEntries<array::ImageArrayKey, wgpu::TextureView>,
     white: Option<wgpu::TextureView>,
-    pending: HashMap<ImageContentHash, StagedImage>,
-    pending_arrays: HashMap<array::ImageArrayKey, StagedImage<Arc<[ImageAsset]>>>,
+    pending: HashMap<UploadKey, StagedImage>,
     strip: bc::StripDecoder,
     asset_source: Option<RuntimeAssetSource>,
     staging_bytes_per_frame: usize,
@@ -52,8 +51,23 @@ pub struct GpuImageCache {
     remaining: usize,
 }
 
-struct StagedImage<I = ImageAsset> {
-    image: I,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum UploadKey {
+    Image(ImageContentHash),
+    Array(array::ImageArrayKey),
+}
+
+impl UploadKey {
+    fn order(self) -> (bool, [u8; 32]) {
+        match self {
+            Self::Image(hash) => (false, hash.as_bytes()),
+            Self::Array(key) => (true, key.digest),
+        }
+    }
+}
+
+struct StagedImage {
+    layers: Arc<[ImageAsset]>,
     texture: wgpu::Texture,
     progress: StripProgress,
     used_at: u64,
@@ -81,7 +95,6 @@ impl GpuImageCache {
             arrays: CacheEntries::new(capacity),
             white: None,
             pending: HashMap::new(),
-            pending_arrays: HashMap::new(),
             strip: bc::StripDecoder::default(),
             asset_source: None,
             staging_bytes_per_frame: DEFAULT_STAGING_BYTES_PER_FRAME,
@@ -90,12 +103,23 @@ impl GpuImageCache {
         }
     }
 
+    /// Protect current-frame images and arrays independently up to the given ceiling.
+    pub fn with_dynamic_ceiling(mut self, ceiling: usize) -> Self {
+        self.images.enable_growth(ceiling);
+        self.arrays.enable_growth(ceiling);
+        self
+    }
+
     /// Limits padded block fallback uploads across all requests in one frame. The budget must
     /// accommodate at least one aligned row of each image.
     pub fn with_staging_bytes_per_frame(mut self, bytes: usize) -> Self {
-        self.staging_bytes_per_frame = bytes;
-        self.remaining = self.remaining.min(bytes);
+        self.set_staging_budget(Some(bytes));
         self
+    }
+
+    pub(super) fn set_staging_budget(&mut self, bytes: Option<usize>) {
+        self.staging_bytes_per_frame = bytes.unwrap_or(DEFAULT_STAGING_BYTES_PER_FRAME);
+        self.remaining = self.remaining.min(self.staging_bytes_per_frame);
     }
 
     /// Charges each queue write's source bytes, including strip padding, to the source's
@@ -106,13 +130,10 @@ impl GpuImageCache {
 
     /// Checks instance and device identity before returning device-local views.
     pub fn check_device(&self, context: &GpuContext) -> Result<(), WgpuRenderError> {
-        if self.epoch != context.epoch() {
+        if self.epoch != context.epoch() || self.instance != *context.instance() {
             return Err(different_device());
         }
         context.callbacks().check_live()?;
-        if self.instance != *context.instance() {
-            return Err(different_device());
-        }
         require_device(&self.device, context.device())
     }
 
@@ -122,7 +143,6 @@ impl GpuImageCache {
         self.arrays.clear();
         self.white = None;
         self.pending.clear();
-        self.pending_arrays.clear();
         self.strip = bc::StripDecoder::default();
     }
 
@@ -141,45 +161,93 @@ impl GpuImageCache {
         if let Some(view) = self.images.resident(&hash, frame) {
             return Ok(view);
         }
-        let format = upload_format(image, context.device().features());
-        let pitch = self.start_strip_upload(image, format, frame)?;
-        let mut staged = if let Some(staged) = self.pending.remove(&hash) {
-            staged
+        let layers = std::slice::from_ref(image);
+        self.upload(context, work, UploadKey::Image(hash), layers, frame)
+    }
+
+    fn upload(
+        &mut self,
+        context: &GpuContext,
+        work: &mut WgpuNativeWorkStats,
+        key: UploadKey,
+        layers: &[ImageAsset],
+        frame: u64,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        // Check before consuming staging bytes or removing a completed, unpublished upload.
+        let capacity = match key {
+            UploadKey::Image(_) => self.images.check_admission(frame)?,
+            UploadKey::Array(_) => self.arrays.check_admission(frame)?,
+        };
+        let first = &layers[0];
+        let format = upload_format(first, context.device().features());
+        let pitch = self.start_strip_upload(first, format, frame)?;
+        let (texture, mut progress, saved) = if let Some(s) = self.pending.remove(&key) {
+            (s.texture, s.progress, Some(s.layers))
         } else {
             if self.remaining < pitch {
                 return Err(WgpuRenderError::TargetsBusy);
             }
-            make_pending_space(&mut self.pending, self.images.capacity, frame, |hash| {
-                hash.as_bytes()
-            })?;
-            StagedImage {
-                image: image.clone(),
-                texture: create_image_texture(context, work, self.label, image, format, 1)?,
-                progress: StripProgress::default(),
-                used_at: frame,
-            }
+            self.make_pending_space(key, frame, capacity.max(1))?;
+            let count = layers.len() as u32;
+            let texture = create_image_texture(context, work, self.label, first, format, count)?;
+            (texture, StripProgress::default(), None)
         };
-        staged.used_at = frame;
-        let advanced = self.advance_strips(
-            &staged.texture,
-            std::slice::from_ref(&staged.image),
-            &mut staged.progress,
-            work,
-        );
-        if !advanced? {
-            self.pending.insert(hash, staged);
+        if !self.advance_strips(&texture, layers, &mut progress, work)? {
+            let layers = saved.unwrap_or_else(|| Arc::from(layers));
+            let staged = StagedImage {
+                layers,
+                texture,
+                progress,
+                used_at: frame,
+            };
+            self.pending.insert(key, staged);
             return Err(WgpuRenderError::TargetsBusy);
         }
         self.check_upload_epoch(context)?;
-        self.images.get_or_try_create(hash, frame, || {
-            Ok(staged.texture.create_view(&Default::default()))
-        })
+        self.publish(key, frame, &texture)
+    }
+
+    fn make_pending_space(
+        &mut self,
+        key: UploadKey,
+        frame: u64,
+        capacity: usize,
+    ) -> Result<(), WgpuRenderError> {
+        if self.pending.len() >= capacity {
+            let same_kind = self
+                .pending
+                .iter()
+                .filter(|(k, _)| k.order().0 == key.order().0);
+            if same_kind.clone().count() >= capacity {
+                let (&oldest, _) = same_kind
+                    .filter(|(_, s)| s.used_at < frame)
+                    .min_by_key(|(k, s)| (s.used_at, k.order()))
+                    .ok_or(WgpuRenderError::TargetsBusy)?;
+                self.pending.remove(&oldest);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        key: UploadKey,
+        frame: u64,
+        texture: &wgpu::Texture,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        match key {
+            UploadKey::Image(hash) => self
+                .images
+                .get_or_try_create(hash, frame, || Ok(texture.create_view(&Default::default()))),
+            UploadKey::Array(key) => self
+                .arrays
+                .get_or_try_create(key, frame, || Ok(array::array_texture_view(texture))),
+        }
     }
 
     fn check_upload_epoch(&mut self, context: &GpuContext) -> Result<(), WgpuRenderError> {
         self.check_device(context).inspect_err(|_| {
             self.pending.clear();
-            self.pending_arrays.clear();
             if self.unavailable.load(Ordering::Acquire) {
                 self.clear();
             }
@@ -300,43 +368,29 @@ impl GpuImageCache {
         };
         self.staging_frame = Some(previous.saturating_add(1));
         self.remaining = self.staging_bytes_per_frame;
-        if self.images.capacity == 0 {
-            return;
-        }
-        self.advance_previous_images(previous, work);
-        self.advance_previous_arrays(previous, work);
-    }
-
-    fn advance_previous_images(&mut self, previous: u64, work: &mut WgpuNativeWorkStats) {
-        if self.pending.is_empty() {
+        if self.images.capacity == 0 && self.arrays.capacity == 0 {
             return;
         }
         let mut requested: Vec<_> = self
             .pending
             .iter()
-            .filter_map(|(&hash, staged)| (staged.used_at == previous).then_some(hash))
+            .filter_map(|(&key, staged)| (staged.used_at == previous).then_some(key))
             .collect();
-        requested.sort_unstable_by_key(|hash| hash.as_bytes());
-        for hash in requested {
-            let mut staged = self.pending.remove(&hash).expect("pending image");
-            match self.advance_strips(
-                &staged.texture,
-                std::slice::from_ref(&staged.image),
-                &mut staged.progress,
-                work,
-            ) {
-                Ok(true) if !self.unavailable.load(Ordering::Acquire) => {
-                    let view = staged.texture.create_view(&Default::default());
-                    let _ = self
-                        .images
-                        .get_or_try_create(hash, staged.used_at, || Ok(view));
-                }
+        requested.sort_unstable_by_key(|key| key.order());
+        for key in requested {
+            let mut staged = self.pending.remove(&key).expect("pending image");
+            match self.advance_strips(&staged.texture, &staged.layers, &mut staged.progress, work) {
+                // A previous-frame hit may have claimed the last slot. Keep the completed
+                // texture until its requester can admit it against the new frame's usage.
+                Ok(true)
+                    if !self.unavailable.load(Ordering::Acquire)
+                        && self.publish(key, previous, &staged.texture).is_ok() => {}
                 Err(WgpuRenderError::DeviceUnavailable) => {
                     self.clear();
                     break;
                 }
-                Ok(_) | Err(_) => {
-                    self.pending.insert(hash, staged);
+                _ => {
+                    self.pending.insert(key, staged);
                 }
             }
         }
@@ -372,14 +426,8 @@ impl GpuImageCache {
             vec![255; 4],
         )
         .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
-        let texture = create_image_texture(
-            context,
-            work,
-            self.label,
-            &image,
-            wgpu::TextureFormat::Rgba8Unorm,
-            1,
-        )?;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let texture = create_image_texture(context, work, self.label, &image, format, 1)?;
         if !self.advance_strips(&texture, &[image], &mut StripProgress::default(), work)? {
             return Err(WgpuRenderError::TargetsBusy);
         }
@@ -412,9 +460,7 @@ impl GpuImageCache {
             self.clear();
         } else {
             self.pending
-                .retain(|hash, staged| keep(Some(*hash), staged.used_at));
-            self.pending_arrays
-                .retain(|key, staged| keep(Some(key.first_layer), staged.used_at));
+                .retain(|_, s| keep(Some(s.layers[0].content_hash()), s.used_at));
             self.advance_previous_frame(&mut work);
         }
         super::work::observe_work(&self.device, |active| {
@@ -424,24 +470,6 @@ impl GpuImageCache {
                 .saturating_add(work.total_uploaded_bytes);
         });
     }
-}
-
-fn make_pending_space<K: Copy + Eq + Hash, I>(
-    pending: &mut HashMap<K, StagedImage<I>>,
-    capacity: usize,
-    frame: u64,
-    digest: impl Fn(&K) -> [u8; 32],
-) -> Result<(), WgpuRenderError> {
-    if pending.len() >= capacity.max(1) {
-        let oldest = pending
-            .iter()
-            .filter(|(_, staged)| staged.used_at < frame)
-            .min_by_key(|(key, staged)| (staged.used_at, digest(key)))
-            .map(|(&key, _)| key)
-            .ok_or(WgpuRenderError::TargetsBusy)?;
-        pending.remove(&oldest);
-    }
-    Ok(())
 }
 
 fn create_image_texture(
@@ -668,6 +696,10 @@ impl<K: Clone + Eq + Hash, T: Clone> RenderPipelineCache<K, T> {
 }
 
 struct CacheEntries<K, V> {
+    soft: Option<usize>,
+    // Rank idle entries once per frame on demand. Hits can invalidate queued victims.
+    victims: Vec<K>,
+    ranked_at: Option<u64>,
     capacity: usize,
     entries: HashMap<K, (V, (u64, u128))>,
     sequence: u128,
@@ -677,9 +709,29 @@ impl<K: Clone + Eq + Hash, V: Clone> CacheEntries<K, V> {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            soft: None,
+            ranked_at: None,
+            victims: Vec::new(),
             entries: HashMap::new(),
             sequence: 0,
         }
+    }
+
+    fn enable_growth(&mut self, ceiling: usize) {
+        self.soft = Some(self.soft.unwrap_or(self.capacity).min(ceiling));
+        self.capacity = ceiling;
+    }
+
+    fn check_admission(&self, frame: u64) -> Result<usize, WgpuRenderError> {
+        let len = self.entries.len();
+        if self.soft.is_some()
+            && (len > self.capacity
+                || len == self.capacity
+                    && self.entries.values().all(|(_, (used, _))| *used >= frame))
+        {
+            return Err(WgpuRenderError::Capacity("active GPU cache entries"));
+        }
+        Ok(self.capacity)
     }
 
     fn get(&self, key: &K) -> Option<&V> {
@@ -698,12 +750,16 @@ impl<K: Clone + Eq + Hash, V: Clone> CacheEntries<K, V> {
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&K, u64) -> bool) {
+        self.victims.clear();
+        self.ranked_at = None;
         self.entries
             .retain(|key, (_, (frame, _))| keep(key, *frame));
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.victims.clear();
+        self.ranked_at = None;
         self.sequence = 0;
     }
 
@@ -716,16 +772,39 @@ impl<K: Clone + Eq + Hash, V: Clone> CacheEntries<K, V> {
         if let Some(value) = self.resident(&key, frame) {
             return Ok(value);
         }
-        let value = create()?;
+        self.check_admission(frame)?;
+        let victim = if let Some(soft) = self.soft
+            && self.entries.len() >= soft
+        {
+            if self.ranked_at != Some(frame) {
+                self.ranked_at = Some(frame);
+                self.victims.clear();
+                self.victims.extend(
+                    self.entries
+                        .iter()
+                        .filter(|(_, (_, (used, _)))| *used < frame)
+                        .map(|(k, _)| k.clone()),
+                );
+                self.victims
+                    .sort_unstable_by_key(|k| std::cmp::Reverse(self.entries[k].1));
+            }
+            std::iter::from_fn(|| self.victims.pop()).find(|k| {
+                self.entries
+                    .get(k)
+                    .is_some_and(|(_, (used, _))| *used < frame)
+            })
+        } else if self.entries.len() == self.capacity {
+            self.entries
+                .iter()
+                .min_by_key(|(_, (_, age))| *age)
+                .map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        let value = create().inspect_err(|_| self.ranked_at = None)?;
         if self.capacity != 0 {
-            if self.entries.len() == self.capacity
-                && let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (_, used_at))| *used_at)
-                    .map(|(key, _)| key.clone())
-            {
-                self.entries.remove(&oldest);
+            if let Some(key) = victim {
+                self.entries.remove(&key);
             }
             self.sequence += 1;
             self.entries

@@ -355,9 +355,11 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn full_history_pool_can_replace_its_last_pending_view() {
+fn full_history_pool_resizes_its_last_view_with_one_rollback_pair() {
     let gpu = shared_gpu(None);
     let mut resources = GpuFrameResources::new(&gpu);
+    // Exercise replacement under full pressure even when the production ceiling changes.
+    resources.persistent_textures = TextureCache::with_max_active(128);
     let keys: [_; 64] = std::array::from_fn(|_| PersistentTextureKey {
         view: RenderViewId::try_acquire().unwrap(),
         slot: "test.full_history",
@@ -371,6 +373,8 @@ fn full_history_pool_can_replace_its_last_pending_view() {
     };
     let mut work = WgpuNativeWorkStats::default();
     for (width, reset) in [(4, false), (8, false), (8, true)] {
+        let peak = if width == 8 && !reset { 130 } else { 128 };
+        resources.persistent_textures.set_max_active(Some(peak));
         resources.begin_frame(gpu.epoch());
         for (index, key) in keys.into_iter().enumerate() {
             let last = index == keys.len() - 1;
@@ -385,7 +389,7 @@ fn full_history_pool_can_replace_its_last_pending_view() {
                 .unwrap();
             assert_eq!(pair.history_valid, width != 4 && !last);
         }
-        assert_eq!(resources.persistent_textures.residency().1, 128);
+        assert_eq!(resources.persistent_textures.residency().1, peak);
         let mut retained = Vec::new();
         resources.retain_transients(&mut retained);
         let owner = gpu.owner().unwrap();
@@ -393,6 +397,7 @@ fn full_history_pool_can_replace_its_last_pending_view() {
         resources.end_frame(&gpu, &owner, Some(&ticket), None);
         drop(owner);
         wait_for_submission(&gpu, &ticket, GPU_TIMEOUT);
+        assert_eq!(resources.persistent_textures.residency().1, 128);
     }
 }
 
@@ -802,4 +807,106 @@ fn target_history_resize() {
 #[ignore = "requires a native WGPU adapter"]
 fn target_history_skipped_slot() {
     check_target_history(Change::Skip);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn history_reuses_96_pairs_and_ages_out_removed_views() {
+    let gpu = shared_gpu(None);
+    let mut resources = GpuFrameResources::new(&gpu);
+    let world = nara_ecs::World::new();
+    resources.scope_history(world.id());
+    let keys: [_; 96] = std::array::from_fn(|_| PersistentTextureKey {
+        view: RenderViewId::try_acquire().unwrap(),
+        slot: "test.many",
+        target: RenderTarget::PrimaryWindow,
+    });
+    let desc = PooledTextureDescriptor::target(
+        Extent2d::new(2, 2).unwrap(),
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let mut work = WgpuNativeWorkStats::default();
+    for frame in 0..=3 + HISTORY_IDLE_FRAMES {
+        resources.begin_frame(gpu.epoch());
+        for &key in &keys[..if frame < 3 { 96 } else { 4 }] {
+            let pair = resources
+                .acquire_persistent_texture(&gpu, &mut work, key, desc, false)
+                .unwrap();
+            assert_eq!(pair.history_valid, frame != 0);
+        }
+        assert_eq!(work.created_texture_calls, 192);
+        let owner = gpu.owner().unwrap();
+        let (ticket, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+        resources.end_frame(&gpu, &owner, Some(&ticket), None);
+    }
+    wait_for_history(&gpu, &resources);
+    assert_eq!(resources.persistent_textures.residency().1, 8);
+    resources.scope_history(world.id());
+    assert_eq!(resources.persistent_textures.residency().1, 8);
+    resources.scope_history(nara_ecs::World::new().id());
+    assert_eq!(resources.persistent_textures.residency().1, 0);
+    for _ in 0..64 {
+        resources.persistent_textures.advance_frame();
+    }
+    assert_eq!(resources.persistent_textures.stats().idle, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn full_history_pool_preserves_resized_original_on_recording_failure() {
+    let gpu = shared_gpu(None);
+    let mut resources = GpuFrameResources::new(&gpu);
+    resources.persistent_textures.set_max_active(Some(4));
+    let mut work = WgpuNativeWorkStats::default();
+    let [resize, idle] = std::array::from_fn(|_| PersistentTextureKey {
+        view: RenderViewId::try_acquire().unwrap(),
+        slot: "test.rollback",
+        target: RenderTarget::PrimaryWindow,
+    });
+    let desc = |width| {
+        PooledTextureDescriptor::target(
+            Extent2d::new(width, 4).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+    };
+    resources.begin_frame(gpu.epoch());
+    let original = resources
+        .acquire_persistent_texture(&gpu, &mut work, resize, desc(4), false)
+        .unwrap()
+        .current_residency;
+    resources
+        .acquire_persistent_texture(&gpu, &mut work, idle, desc(4), false)
+        .unwrap();
+    let owner = gpu.owner().unwrap();
+    let (ticket, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+    resources.end_frame(&gpu, &owner, Some(&ticket), None);
+    drop(owner);
+    wait_for_submission(&gpu, &ticket, GPU_TIMEOUT);
+    resources.begin_frame(gpu.epoch());
+    // Both slots requested. A resize must fail before either committed pair is discarded.
+    assert!(matches!(
+        resources.prepare_history_group(
+            &gpu,
+            &mut work,
+            &[(resize, desc(8), false), (idle, desc(4), false)]
+        ),
+        Err(WgpuRenderError::Capacity(_))
+    ));
+    assert_eq!(resources.persistent.len(), 2);
+    let pair = resources
+        .acquire_persistent_texture(&gpu, &mut work, resize, desc(8), false)
+        .unwrap();
+    assert!(!pair.history_valid);
+    assert_ne!(pair.current_residency, original);
+    assert!(!resources.persistent.contains_key(&idle));
+    assert!(resources.persistent.contains_key(&resize));
+    assert_eq!(resources.persistent_textures.residency().1, 4);
+    resources.end_frame(&gpu, &gpu.owner().unwrap(), None, None);
+    assert_eq!(resources.persistent_textures.residency().1, 2);
+    resources.begin_frame(gpu.epoch());
+    let previous = resources
+        .acquire_persistent_texture(&gpu, &mut work, resize, desc(4), false)
+        .unwrap();
+    assert!(previous.history_valid);
+    assert_eq!(previous.prev_residency, Some(original));
 }

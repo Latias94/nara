@@ -123,3 +123,175 @@ fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
     context.publish_view_frame_context_3d(first, other);
     assert_eq!(context.view_frame_context_3d(first), Some(&other));
 }
+
+fn with_cache_context(mut test: impl FnMut(&mut RenderPassContext<'_>)) {
+    let gpu = crate::prepare_tests::gpu_fixtures::no_bc_gpu();
+    let extent = Extent2d::new(4, 4).unwrap();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: Entity::PLACEHOLDER,
+        target: RenderTarget::Image(image),
+        order: 0,
+        viewport: ViewportRect::from_extent(extent).unwrap(),
+        mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let frame = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        RenderImagePacket::new(image, extent).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let texture = create_sampled_texture(
+        gpu.device(),
+        "cache test",
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        format,
+    );
+    let target = RenderTargetView {
+        view: &texture.create_view(&Default::default()),
+        extent,
+        format,
+    };
+    let mut resources = GpuFrameResources::new(&gpu);
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    let mut work = WgpuNativeWorkStats::default();
+    resources.begin_frame(gpu.epoch());
+    test(&mut RenderPassContext::new(
+        &gpu,
+        &mut encoder,
+        target,
+        &frame,
+        &mut work,
+        &mut resources,
+    ));
+    gpu.queue().submit([encoder.finish()]);
+    gpu.device()
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn frame_cache_keeps_1201_images_and_meshes_live_then_expires_them() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
+    let mesh = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        vec![0, 1, 2],
+        Default::default(),
+    )
+    .unwrap();
+    let inputs: Vec<_> = (0..1201u32)
+        .map(|id| {
+            (
+                ImageAsset::new(
+                    ImageExtent::new(1, 1),
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Linear,
+                    id.to_le_bytes().to_vec(),
+                )
+                .unwrap(),
+                Arc::new(mesh.clone()),
+            )
+        })
+        .collect();
+    with_cache_context(|ctx| {
+        let mut resolve = || {
+            inputs
+                .iter()
+                .map(|(i, m)| {
+                    (
+                        ctx.sampled_image(i).unwrap(),
+                        ctx.mesh_buffers(m).unwrap().vertex_buffer,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let handles = resolve();
+        assert_eq!(handles, resolve());
+        assert_eq!(ctx.work.created_texture_calls, 1201);
+        assert_eq!(ctx.work.created_buffer_calls, 2402);
+        ctx.resources.begin_frame(ctx.epoch);
+        for ((i, m), (view, buffer)) in inputs.iter().zip(handles) {
+            assert_eq!(ctx.sampled_image(i).unwrap(), view);
+            assert_eq!(ctx.mesh_buffers(m).unwrap().vertex_buffer, buffer);
+        }
+        for _ in 0..7 {
+            ctx.resources.begin_frame(ctx.epoch);
+        }
+        for (i, m) in &inputs {
+            assert!(
+                ctx.resources
+                    .images
+                    .resident_view(Some(i.content_hash()))
+                    .is_none()
+            );
+            assert!(
+                ctx.resources
+                    .meshes
+                    .as_mut()
+                    .unwrap()
+                    .resident(&MeshKey(m.clone()), ctx.resources.frame)
+                    .is_none()
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mesh_pool_grows_past_96_mib_and_reclaims_only_idle_pages() {
+    use crate::gpu::mesh_asset::{MeshPool, PageCapacity};
+    let mesh = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        [0, 1, 2].repeat(87_382),
+        Default::default(),
+    )
+    .unwrap();
+    let keys: Vec<_> = (0..18).map(|_| MeshKey(Arc::new(mesh.clone()))).collect();
+    with_cache_context(|ctx| {
+        let mut pool = MeshPool::default();
+        let capacity = PageCapacity::new(&ctx.device.limits());
+        let mut vertices = Vec::new();
+        for key in &keys[..17] {
+            assert!(pool.admit(key, capacity, 1).unwrap());
+            pool.upload(ctx, key, &mut vertices).unwrap().unwrap();
+        }
+        let (pages, bytes) = pool.stats();
+        assert_eq!(pages, 17);
+        assert!(bytes > 96 << 20 && bytes <= 256 << 20);
+        pool.set_budget(capacity, Some(bytes));
+        assert!(!pool.admit(&keys[17], capacity, 1).unwrap());
+        let live = &keys[16];
+        for frame in 2..=69 {
+            pool.prune(frame);
+            assert!(pool.admit(live, capacity, frame).unwrap());
+            assert!(pool.resident(live).is_some());
+            if frame < 69 {
+                assert_eq!(pool.stats(), (pages, bytes));
+            }
+        }
+        assert_eq!(pool.stats(), (1, bytes / 17));
+        // The survivor occupies the last slot. A one-page budget must keep it.
+        pool.set_budget(capacity, Some(bytes / 17));
+        assert!(pool.resident(live).is_some());
+        assert!(!pool.admit(&keys[17], capacity, 69).unwrap());
+        pool.set_budget(capacity, None);
+        assert!(pool.admit(&keys[17], capacity, 69).unwrap());
+        pool.upload(ctx, &keys[17], &mut vertices).unwrap().unwrap();
+        assert_eq!(pool.stats(), (2, 2 * bytes / 17));
+        assert!(pool.resident(live).is_some());
+        pool.set_budget(capacity, Some(0));
+        assert_eq!(pool.stats(), (0, 0));
+        assert!(!pool.admit(live, capacity, 70).unwrap());
+    });
+}

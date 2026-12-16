@@ -95,7 +95,7 @@ impl<'a> RenderPassContext<'a> {
     /// Keeps a resource or accounting reservation alive while the current commands are in flight.
     /// Discarding the target also releases its retentions.
     pub fn retain_for_submission(&mut self, resource: impl Send + Sync + 'static) {
-        self.resources.retained().push(Box::new(resource));
+        self.resources.retained.push(Box::new(resource));
     }
 
     #[cfg(feature = "timestamp-support")]
@@ -216,11 +216,10 @@ impl<'a> RenderPassContext<'a> {
         let mut vertices = std::mem::take(&mut self.resources.mesh_vertices);
         pack_vertices(mesh, &mut vertices);
         let upload = mesh_upload(mesh, &vertices);
-        let mut cache = self
-            .resources
-            .meshes
-            .take()
-            .unwrap_or_else(|| GpuMeshCache::new(self.device, 1024));
+        let mut cache = self.resources.meshes.take().unwrap_or_else(|| {
+            GpuMeshCache::new(self.device, 1024)
+                .with_dynamic_ceiling(super::resources::ACTIVE_ASSET_CEILING)
+        });
         let result = cache.get_or_upload(self, key, upload, frame);
         self.resources.meshes = Some(cache);
         self.resources.mesh_vertices = vertices;

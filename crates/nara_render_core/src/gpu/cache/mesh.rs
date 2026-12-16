@@ -69,6 +69,12 @@ impl<K: Clone + Eq + Hash> GpuMeshCache<K> {
         }
     }
 
+    /// Protect current-frame meshes up to the given ceiling.
+    pub fn with_dynamic_ceiling(mut self, ceiling: usize) -> Self {
+        self.meshes.enable_growth(ceiling);
+        self
+    }
+
     /// Checks that `device` owns the cached handles before using [`Self::resident`].
     pub fn check_device(&self, device: &wgpu::Device) -> Result<(), WgpuRenderError> {
         require_device(&self.device, device)
@@ -146,54 +152,39 @@ fn upload_mesh(
             "mesh vertex stride must be aligned to four bytes".into(),
         ));
     }
-    let vertex = buffer_layout(
-        upload.vertices,
-        upload.vertex_stride,
-        limits.max_buffer_size,
-        VERTICES,
-    )?;
+    let limit = limits.max_buffer_size;
+    let vertex = buffer_layout(upload.vertices, upload.vertex_stride, limit, VERTICES)?;
     let indices = upload
         .indices
         .map(|(bytes, format)| {
-            buffer_layout(
-                bytes,
-                u64::from(format.byte_size()),
-                limits.max_buffer_size,
-                INDICES,
-            )
-            .map(|layout| (bytes, format, layout))
+            buffer_layout(bytes, u64::from(format.byte_size()), limit, INDICES)
+                .map(|layout| (bytes, format, layout))
         })
         .transpose()?;
-    let aux_buffer = upload
-        .aux
-        .map(|aux| {
-            if aux.len() != vertex.count as usize {
-                return Err(WgpuRenderError::Validation(
-                    "mesh auxiliary vertex count mismatch".into(),
-                ));
-            }
-            let size = u64::from(vertex.count) * AuxVertex::LAYOUT.array_stride;
-            if size > limits.max_buffer_size {
-                return Err(WgpuRenderError::Capacity("mesh auxiliary vertex buffer"));
-            }
-            let packed = aux.iter().map(AuxVertex::from).collect::<Vec<_>>();
-            create_buffer(
-                ctx,
-                "nara_mesh_aux_vertices",
-                wgpu::BufferUsages::VERTEX,
-                size,
-                bytemuck::cast_slice(&packed),
-            )
-        })
-        .transpose()?;
-
-    let vertex_buffer = create_buffer(
-        ctx,
-        VERTICES,
-        wgpu::BufferUsages::VERTEX,
-        vertex.size,
-        upload.vertices,
-    )?;
+    let usage = wgpu::BufferUsages::VERTEX;
+    let aux_buffer = if let Some(aux) = upload.aux {
+        if aux.len() != vertex.count as usize {
+            return Err(WgpuRenderError::Validation(
+                "mesh auxiliary vertex count mismatch".into(),
+            ));
+        }
+        let size = u64::from(vertex.count) * AuxVertex::LAYOUT.array_stride;
+        if size > limit {
+            return Err(WgpuRenderError::Capacity("mesh auxiliary vertex buffer"));
+        }
+        let packed = aux.iter().map(AuxVertex::from).collect::<Vec<_>>();
+        let bytes = bytemuck::cast_slice(&packed);
+        Some(create_buffer(
+            ctx,
+            "nara_mesh_aux_vertices",
+            usage,
+            size,
+            bytes,
+        )?)
+    } else {
+        None
+    };
+    let vertex_buffer = create_buffer(ctx, VERTICES, usage, vertex.size, upload.vertices)?;
     let indices = indices
         .map(|(bytes, format, layout)| create_indices(ctx, INDICES, bytes, format, layout))
         .transpose()?;
