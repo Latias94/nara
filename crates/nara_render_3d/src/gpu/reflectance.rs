@@ -84,7 +84,6 @@ impl DeviceData {
             batches,
             DrawPass::SurfaceReplay(record.samples, output),
             (scene_color, None),
-            false,
         )?;
         let bindings = self
             .color_bindings

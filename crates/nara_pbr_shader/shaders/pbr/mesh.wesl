@@ -40,19 +40,19 @@ import package::pbr::hooks::SurfaceOverrideOutput;
 import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
 
 // The authored ABI validates without pipeline overrides. GPU variants default to full lighting.
-@if(PBR_FULL && !COOK_MATERIAL_ABI) override nara_spec_tier2: bool = true;
+@if(PBR_FULL && !COOK_MATERIAL_ABI) @id(0) override nara_spec_tier2: bool = true;
 @if(PBR_FULL && COOK_MATERIAL_ABI) const nara_spec_tier2 = true;
-@if(PBR_LIT && !COOK_MATERIAL_ABI) override nara_spec_area_lights: bool = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(1) override nara_spec_area_lights: bool = true;
 @if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_area_lights = true;
-@if(PBR_LIT && !COOK_MATERIAL_ABI) override nara_spec_local_shadows: bool = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(2) override nara_spec_local_shadows: bool = true;
 @if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_local_shadows = true;
-@if(PBR_LIT && !COOK_MATERIAL_ABI) override nara_spec_cookies: bool = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(3) override nara_spec_cookies: bool = true;
 @if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_cookies = true;
-@if(PBR_LIT && !COOK_MATERIAL_ABI) override nara_spec_directional_shadow: bool = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(4) override nara_spec_directional_shadow: bool = true;
 @if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_directional_shadow = true;
-@if(PBR_LIT && !COOK_MATERIAL_ABI) override nara_spec_gi: bool = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(5) override nara_spec_gi: bool = true;
 @if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_gi = true;
-@if(PBR_LIT && !COOK_MATERIAL_ABI) override nara_spec_fog: bool = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(7) override nara_spec_fog: bool = true;
 @if(PBR_LIT && COOK_MATERIAL_ABI) const nara_spec_fog = true;
 
 fn material_varyings(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool) -> Varyings {

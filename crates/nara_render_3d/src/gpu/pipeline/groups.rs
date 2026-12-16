@@ -104,16 +104,44 @@ pub(super) struct PipelineGroup {
 }
 
 impl PipelineGroup {
-    fn covers(&self, shader: &CompiledMaterial3d, passes: &HashSet<PassPipeline>) -> bool {
+    fn covers(
+        &self,
+        shader: &CompiledMaterial3d,
+        passes: &HashSet<PassPipeline>,
+        live: bool,
+    ) -> bool {
         self.material == MaterialPipelineKey::custom(shader)
             && passes.iter().all(|pass| {
-                !pass.uses_hooks(shader)
-                    || self.passes.contains_key(&pass.for_tier(self.material.tier))
+                if !pass.uses_hooks(shader) {
+                    return true;
+                }
+                let pass = pass.for_tier(self.material.tier);
+                if live {
+                    pass.mrt_variants()
+                        .all(|variant| self.passes.contains_key(&variant))
+                } else {
+                    self.passes.contains_key(&pass)
+                }
             })
     }
 }
 
 impl MaterialPipelineKey {
+    // Hookless passes and pending materials use the same stock pipeline as prewarming.
+    pub(super) fn stock(tier: MaterialLayoutTier, custom: bool, tier2: bool) -> Self {
+        let lean = tier == MaterialLayoutTier::FullPbr && !tier2;
+        Self {
+            tier: if lean {
+                MaterialLayoutTier::LeanPbr
+            } else {
+                tier
+            },
+            custom: None,
+            fallback: custom && !lean,
+            transmission: false,
+        }
+    }
+
     pub(super) fn custom(shader: &CompiledMaterial3d) -> Self {
         Self {
             tier: shader.options().tier,
@@ -142,15 +170,24 @@ type ResourceResults =
 pub(super) enum GroupShader<'a> {
     Stock,
     Custom(&'a CompiledMaterial3d),
+    Live(&'a CompiledMaterial3d),
     #[cfg(not(target_family = "wasm"))]
     NativeReplacement(&'a Arc<CompiledMaterial3d>),
 }
 
 impl<'a> GroupShader<'a> {
+    fn for_material(material: &'a Material3d) -> Self {
+        if material.shader_asset().is_some() {
+            Self::Live(material.shader())
+        } else {
+            Self::Custom(material.shader())
+        }
+    }
+
     fn compiled(self) -> Option<&'a CompiledMaterial3d> {
         match self {
             Self::Stock => None,
-            Self::Custom(shader) => Some(shader),
+            Self::Custom(shader) | Self::Live(shader) => Some(shader),
             #[cfg(not(target_family = "wasm"))]
             Self::NativeReplacement(shader) => Some(shader),
         }
@@ -228,7 +265,7 @@ impl Pipelines {
                 .cloned()
             {
                 match self.material_group(
-                    GroupShader::Custom(selected.material.shader()),
+                    GroupShader::for_material(&selected.material),
                     &request.recorded,
                     Some(&selected.pipelines),
                     frame,
@@ -288,7 +325,7 @@ impl Pipelines {
             state.resource_error = Some((generation, error.clone()));
             return Poll::Ready(Err(error));
         }
-        let shader = GroupShader::Custom(material.shader());
+        let shader = GroupShader::for_material(material);
         #[cfg(not(target_family = "wasm"))]
         let shader = if last_good.is_none()
             && (request.shader_reloaded
@@ -411,11 +448,7 @@ impl Pipelines {
         (requested_tier, custom): (MaterialLayoutTier, bool),
         frame: u64,
     ) -> Result<DrawPipeline, WgpuRenderError> {
-        let mut tier = if custom {
-            self.fallback_tier(entity, requested_tier)
-        } else {
-            requested_tier
-        };
+        let mut tier = requested_tier;
         let uses_tier2 = if custom {
             self.promotions
                 .get(&entity)
@@ -444,9 +477,9 @@ impl Pipelines {
                 });
             }
         }
-        // A downgraded Full PBR candidate can use the resident stock Lean pipeline.
-        let fallback = custom && tier == requested_tier;
-        let (pipeline, layout) = self.fallback(kind, tier, fallback, frame)?;
+        let stock = MaterialPipelineKey::stock(tier, custom, uses_tier2);
+        let tier = stock.tier;
+        let (pipeline, layout) = self.fallback(kind, tier, stock.fallback, frame)?;
         Ok(DrawPipeline {
             pipeline,
             layout,
@@ -484,7 +517,8 @@ impl Pipelines {
         frame: u64,
     ) -> Poll<Result<Arc<PipelineGroup>, WgpuRenderError>> {
         let shader = source.compiled().expect("material group requires a shader");
-        if let Some(active) = active.filter(|active| active.covers(shader, passes)) {
+        let live = !matches!(source, GroupShader::Custom(_));
+        if let Some(active) = active.filter(|active| active.covers(shader, passes, live)) {
             return Poll::Ready(Ok(Arc::clone(active)));
         }
         let passes = passes
@@ -492,12 +526,11 @@ impl Pipelines {
             .copied()
             .filter(|pass| pass.uses_hooks(shader))
             .map(|pass| pass.for_tier(shader.options().tier));
-        let passes = match source {
-            #[cfg(not(target_family = "wasm"))]
-            GroupShader::NativeReplacement(_) => {
-                passes.flat_map(PassPipeline::mrt_variants).collect()
-            }
-            _ => passes.collect(),
+        // A live group must stay drawable across output changes while a replacement validates.
+        let passes = if live {
+            passes.flat_map(PassPipeline::mrt_variants).collect()
+        } else {
+            passes.collect()
         };
         self.ensure_group(
             MaterialPipelineKey::custom(shader),
@@ -612,7 +645,9 @@ impl Pipelines {
         #[cfg(not(target_family = "wasm"))]
         if let Some(shader) = match shader {
             GroupShader::NativeReplacement(shader) => Some(Arc::clone(shader)),
-            GroupShader::Custom(shader) if native_replacement => Some(Arc::new(shader.clone())),
+            GroupShader::Custom(shader) | GroupShader::Live(shader) if native_replacement => {
+                Some(Arc::new(shader.clone()))
+            }
             _ => None,
         } {
             let Some(validation) = self.compile_replacement(group, shader, missing, frame) else {

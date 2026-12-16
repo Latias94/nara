@@ -50,6 +50,27 @@ impl MaterialRequests {
         }
     }
 
+    // The exclusion mask replays only excluded runs, directly from the original instance stream.
+    pub(in crate::gpu) fn capture_decal_exclusions(
+        &mut self,
+        scene: &Scene,
+        view: &ViewBatches,
+        indices: &[u32],
+        samples: crate::MsaaSamples,
+    ) {
+        for batch in view.opaque() {
+            if batch.indirect.is_some() && batch.has_decal_exclusions(scene, indices) {
+                self.add(
+                    scene,
+                    batch.draw,
+                    DrawPass::Depth(samples, false),
+                    (false, false),
+                    false,
+                );
+            }
+        }
+    }
+
     pub(in crate::gpu) fn capture(
         &mut self,
         scene: &Scene,

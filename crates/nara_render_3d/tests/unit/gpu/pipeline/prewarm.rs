@@ -86,3 +86,74 @@ fn view_scoped_prewarm_keeps_only_the_requested_mesh_variant() {
         assert_eq!(pass.mrt(), demand.mrt);
     }
 }
+
+#[test]
+fn shadow_admission_is_independent_of_main_view_indirect_draws() {
+    let entry = PsoManifestEntry {
+        tier: MaterialLayoutTier::FullPbr,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: None,
+        passes: PsoPassMask::SHADOW | PsoPassMask::DEPTH,
+    };
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    for (shadows, expected) in [
+        (ShadowDemand::Disabled, 0),
+        (ShadowDemand::Direct, 1),
+        (ShadowDemand::Both, 2),
+    ] {
+        let passes = expand(
+            &entry,
+            &target,
+            true,
+            false,
+            Some(PsoPrewarmDemand {
+                indirect: true,
+                shadows,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            passes
+                .iter()
+                .filter(|pass| matches!(pass, PassPipeline::Shadow(..)))
+                .count(),
+            expected
+        );
+    }
+    for supported in [false, true] {
+        for indirect in [false, true] {
+            let passes = expand(
+                &entry,
+                &target,
+                supported,
+                false,
+                Some(PsoPrewarmDemand {
+                    indirect,
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(passes.len(), 2 + usize::from(supported));
+            assert!(
+                passes
+                    .iter()
+                    .any(|p| matches!(p, PassPipeline::Shadow(k) if !k.indirect))
+            );
+            assert_eq!(
+                passes
+                    .iter()
+                    .any(|p| matches!(p, PassPipeline::Shadow(k) if k.indirect)),
+                supported
+            );
+            assert!(passes.iter().any(
+                |p| matches!(p, PassPipeline::Depth(k, ..) if k.indirect == (supported && indirect))
+            ));
+        }
+    }
+}

@@ -140,25 +140,17 @@ impl PbrSpecialization {
         self.0 & flag.0 != 0
     }
 
+    // WebGPU keys explicitly numbered overrides by decimal ID, including after Naga replay.
     fn constants(self) -> [(&'static str, f64); 8] {
         [
-            ("nara_spec_tier2", f64::from(self.contains(Self::TIER2))),
-            (
-                "nara_spec_area_lights",
-                f64::from(self.contains(Self::AREA_LIGHTS)),
-            ),
-            (
-                "nara_spec_local_shadows",
-                f64::from(self.contains(Self::LOCAL_SHADOWS)),
-            ),
-            ("nara_spec_cookies", f64::from(self.contains(Self::COOKIES))),
-            (
-                "nara_spec_directional_shadow",
-                f64::from(self.contains(Self::DIRECTIONAL_SHADOW)),
-            ),
-            ("nara_spec_gi", f64::from(self.contains(Self::GI))),
-            ("nara_spec_probes", f64::from(self.contains(Self::PROBES))),
-            ("nara_spec_fog", f64::from(self.contains(Self::FOG))),
+            ("0", f64::from(self.contains(Self::TIER2))),
+            ("1", f64::from(self.contains(Self::AREA_LIGHTS))),
+            ("2", f64::from(self.contains(Self::LOCAL_SHADOWS))),
+            ("3", f64::from(self.contains(Self::COOKIES))),
+            ("4", f64::from(self.contains(Self::DIRECTIONAL_SHADOW))),
+            ("5", f64::from(self.contains(Self::GI))),
+            ("6", f64::from(self.contains(Self::PROBES))),
+            ("7", f64::from(self.contains(Self::FOG))),
         ]
     }
 }
@@ -395,6 +387,7 @@ use compiler::ReplayShaders;
 pub(super) use groups::{DrawPipeline, FrameMaterial};
 use groups::{GroupKey, MaterialState, TrackedGroup, ValidatedMaterial};
 pub use prewarm::{PsoPrewarmDemand, PsoPrewarmReport, PsoPrewarmTarget};
+pub(super) use prewarm::{ShadowDemand, WarmCapacity, WarmPlan};
 pub(super) use requests::MaterialRequests;
 pub use view::scene_lighting_layout_entries;
 pub(super) use view::{PbrViewLayoutKey, PbrViewPass};
@@ -425,6 +418,7 @@ pub(super) struct Pipelines {
     material_unlit_layout: wgpu::BindGroupLayout,
     custom_layouts: HashMap<Material3dResourceLayout, (wgpu::BindGroupLayout, u64)>,
     pub(super) shadow_sampler: wgpu::Sampler,
+    pub(super) stock_draw_misses: usize,
     entries: PipelineCache,
     depth_entries: PipelineCache,
     promotions: HashMap<Entity, MaterialState>,
@@ -483,6 +477,7 @@ impl Pipelines {
             material_unlit_layout,
             custom_layouts: HashMap::new(),
             shadow_sampler,
+            stock_draw_misses: 0,
             entries: RenderPipelineCache::new(device, 256),
             depth_entries: RenderPipelineCache::new(device, 48),
             promotions: HashMap::new(),
@@ -597,6 +592,12 @@ impl Pipelines {
         let key = PipelineKey(kind, material.clone());
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
             return Ok(pipeline);
+        }
+        if matches!(
+            kind,
+            PassPipeline::Mesh(..) | PassPipeline::Depth(..) | PassPipeline::Shadow(..)
+        ) {
+            self.stock_draw_misses += 1;
         }
         let prepared = self.create_stock_pipeline(kind, &material);
         self.cache(kind)

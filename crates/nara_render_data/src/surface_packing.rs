@@ -376,13 +376,13 @@ impl MaterialImages {
 
 /// Whether stock shading needs the extended PBR lobes or height mapping.
 pub fn uses_tier2_layers(material: &Material3dDescriptor) -> bool {
-    material.shading_model == ShadingModel3d::Pbr
-        && (material.clearcoat_factor > 0.0
-            || material.sheen_color.to_vec3().max_element() > 0.0
-            || uses_stock_transmission(material)
-            || (material.subsurface_factor > 0.0 && material.subsurface_radius > 0.0)
-            || material.anisotropy_strength > 0.0
-            || material.height_scale > 0.0)
+    material.height_scale > 0.0
+        || (material.shading_model == ShadingModel3d::Pbr
+            && (material.clearcoat_factor > 0.0
+                || material.sheen_color.to_vec3().max_element() > 0.0
+                || uses_stock_transmission(material)
+                || (material.subsurface_factor > 0.0 && material.subsurface_radius > 0.0)
+                || material.anisotropy_strength > 0.0))
 }
 
 pub fn uses_stock_transmission(material: &Material3dDescriptor) -> bool {
@@ -402,7 +402,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tier2_requires_an_active_pbr_layer() {
+    fn tier2_requires_height_or_an_active_pbr_layer() {
         let plain = Material3dDescriptor::default();
         assert!(!uses_tier2_layers(&plain));
         for material in [
@@ -446,7 +446,7 @@ mod tests {
         ] {
             assert!(uses_tier2_layers(&material));
             material.shading_model = ShadingModel3d::Unlit;
-            assert!(!uses_tier2_layers(&material));
+            assert_eq!(uses_tier2_layers(&material), material.height_scale > 0.0);
         }
     }
 }

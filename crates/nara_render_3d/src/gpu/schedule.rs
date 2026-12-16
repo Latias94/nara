@@ -912,6 +912,13 @@ pub(super) fn plan(
     }
     materials.specialization = spec;
     if let Some(prewarm) = &renderer.startup_prewarm {
+        let shadows = if !has_csm && batches.shadows.local.is_none() {
+            super::pipeline::ShadowDemand::Disabled
+        } else if renderer.driven.shadow_limits().is_none() {
+            super::pipeline::ShadowDemand::Direct
+        } else {
+            super::pipeline::ShadowDemand::Both
+        };
         for batch in batches.all() {
             let draw = &renderer.scene.instances.draws[batch.draw];
             let material = renderer.scene.instances.materials.get(draw.material);
@@ -924,6 +931,7 @@ pub(super) fn plan(
                     dithered: draw.dithered,
                     has_aux: draw.mesh.0.aux().is_some(),
                     indirect: batch.indirect.is_some(),
+                    shadows,
                     cloud_shadow: cloud,
                     wireframe: batches.shading == crate::CameraShading3d::Wireframe,
                     specialization: spec.with(
@@ -942,6 +950,14 @@ pub(super) fn plan(
                 },
             );
         }
+    }
+    if needs_decals && batches.has_decal_exclusions {
+        materials.capture_decal_exclusions(
+            &renderer.scene,
+            batches,
+            &renderer.draws.instances,
+            samples,
+        );
     }
     materials.capture(
         &renderer.scene,

@@ -172,6 +172,13 @@ impl Gpu3dPass {
         self.pipeline_cache = cache;
     }
 
+    /// Stock mesh, depth and shadow pipelines created on demand since device initialization.
+    pub fn stock_draw_pipeline_misses(&self) -> usize {
+        self.gpu
+            .as_ref()
+            .map_or(0, |device| device.pipelines.stock_draw_misses)
+    }
+
     /// Warms the same pipeline cache used to draw a view. Pending browser validation is
     /// serviced at frame boundaries and can also be polled by calling this method again.
     pub fn prewarm_pso_manifest<'a>(
@@ -193,6 +200,23 @@ impl Gpu3dPass {
         demand: Option<PsoPrewarmDemand>,
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Material3dShaderAsset>,
     ) -> Result<PsoPrewarmReport, WgpuRenderError> {
+        let indirect = self.prepare_prewarm(context, manifest.entries(), target, demand)?;
+        let mut plan = pipeline::WarmPlan::default();
+        plan.collect(manifest.entries(), target, resolve_shader, indirect, demand);
+        let frame = self.frame;
+        Ok(self
+            .device_data(context)
+            .pipelines
+            .submit_prewarm(plan, frame, &mut Default::default()))
+    }
+
+    fn prepare_prewarm(
+        &mut self,
+        context: &GpuContext,
+        entries: &[nara_pbr_shader::PsoManifestEntry],
+        target: &PsoPrewarmTarget,
+        demand: Option<PsoPrewarmDemand>,
+    ) -> Result<bool, WgpuRenderError> {
         let frame = self.frame;
         if context.is_lost() {
             return Err(WgpuRenderError::DeviceLost);
@@ -201,7 +225,7 @@ impl Gpu3dPass {
         let indirect = self.driven.supports_indirect();
         let warm_opaque = target.sample_counts.contains(&MsaaSamples::Off)
             && !target.color_formats.is_empty()
-            && manifest.entries().iter().any(|entry| {
+            && entries.iter().any(|entry| {
                 entry.passes.contains(nara_pbr_shader::PsoPassMask::MESH)
                     && entry.alpha.blend().is_none()
             });
@@ -211,8 +235,7 @@ impl Gpu3dPass {
         let gpu = self.device_data(context);
         gpu.pipelines.poll_groups(frame);
         if warm_opaque {
-            if manifest
-                .entries()
+            if entries
                 .iter()
                 .any(|entry| entry.tier == nara_pbr_shader::MaterialLayoutTier::FullPbr)
             {
@@ -224,9 +247,7 @@ impl Gpu3dPass {
             gpu.gtao
                 .get_or_insert_with(|| GtaoPipelines::new(context.device()));
         }
-        Ok(gpu
-            .pipelines
-            .prewarm(manifest, target, resolve_shader, frame, indirect, demand))
+        Ok(indirect)
     }
 
     /// Clears startup prewarming and its pending or failed validation.

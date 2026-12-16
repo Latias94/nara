@@ -240,7 +240,8 @@ fn opaque_mrt_shader_variants_link_with_scene_color_wind_and_history_parameters(
         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             let wind = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0).r;
             let direction = unit(material_storage[0].xyz, vec3f(0.0, 1.0, 0.0));
-            let offset = direction * wind * clamp(material_parameters.scale.x, -3.4028234e38, 3.4028234e38);
+            let v340282350000000000000000000000000000000f = material_parameters.scale.x;
+            let offset = direction * wind * clamp(v340282350000000000000000000000000000000f, -3.4028234e38, 3.4028234e38);
             return VertexDisplacement(offset, input.world_normal, input.world_tangent);
         }
     ";
@@ -270,6 +271,9 @@ fn opaque_mrt_shader_variants_link_with_scene_color_wind_and_history_parameters(
             let (prefix, mut source) = replay::append_source(&base, "nara_motion_", extension);
             if history {
                 source = shader.motion_parameter_source(&source, &prefix).unwrap();
+                assert!(source.contains("v340282350000000000000000000000000000000f"));
+                assert!(source.contains("-0x1.fffffep+127f"));
+                assert!(source.contains(", 0x1.fffffep+127f"));
                 nara_shader_build::assert_wgsl_float_literals_fit_f32("motion parameters", &source);
             }
             assert_mesh_overrides(&source, tier);
@@ -311,7 +315,7 @@ fn assert_mesh_overrides(source: &str, tier: MaterialLayoutTier) {
         let retained: Vec<_> = isolated
             .overrides
             .iter()
-            .filter_map(|(_, item)| item.name.as_deref())
+            .filter_map(|(_, item)| item.id)
             .collect();
         assert_eq!(
             retained.len(),
@@ -321,7 +325,7 @@ fn assert_mesh_overrides(source: &str, tier: MaterialLayoutTier) {
         );
         for (name, _) in expected {
             assert!(
-                retained.contains(name),
+                retained.contains(&name.parse::<u16>().unwrap()),
                 "{}: {retained:?} missing {name}",
                 entry.name
             );
@@ -329,6 +333,21 @@ fn assert_mesh_overrides(source: &str, tier: MaterialLayoutTier) {
         checked += 1;
     }
     assert!(checked > 0);
+}
+
+#[test]
+fn stock_manifest_digests_match_the_runtime_sources() {
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        let source = stock_source(tier, false, false, true);
+        assert_eq!(
+            nara_pbr_shader::stock_shader_digest(tier),
+            *blake3::hash(source.as_bytes()).as_bytes()
+        );
+    }
 }
 
 #[test]

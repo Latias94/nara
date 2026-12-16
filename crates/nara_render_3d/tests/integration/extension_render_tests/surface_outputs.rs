@@ -664,7 +664,7 @@ fn mrt_prewarm_avoids_cold_pipelines_on_first_opaque_frame() {
     };
     let gpu = vulkan();
     let manifest = PsoManifest::new([PsoManifestEntry {
-        tier: MaterialLayoutTier::LeanPbr,
+        tier: MaterialLayoutTier::FullPbr,
         alpha: PsoAlphaMode::Opaque,
         topology: nara_asset::model::MeshTopology::TriangleList,
         double_sided: false,

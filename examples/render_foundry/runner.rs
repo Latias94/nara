@@ -123,7 +123,27 @@ fn run_offscreen_session(
     let total_frames = WARMUP_FRAMES
         .checked_add(measured_frames)
         .ok_or("frame count overflows with warmup")?;
-    let mut output = runner.step_frames(total_frames, Duration::from_millis(16))?;
+    let delta = Duration::from_millis(16);
+    let check_first = matches!(mode, Mode::Verify(_)) && handles.prewarm.is_some();
+    if check_first {
+        let first = runner.step_frames(1, delta)?;
+        let misses = runner
+            .renderer_mut()
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
+            .ok_or("missing stock 3D view pass")?
+            .stock_draw_pipeline_misses();
+        println!(
+            "PSO first draw: pipeline_creations={} stock_draw_misses={misses}",
+            first.report.work.created_pipeline_calls
+        );
+        if misses != 0 {
+            return Err(
+                format!("Foundry compiled {misses} stock draw pipelines after prewarm").into(),
+            );
+        }
+    }
+    let mut output = runner.step_frames(total_frames - u64::from(check_first), delta)?;
     if matches!(mode, Mode::Verify(_)) && handles.gallery.is_some() {
         drop(output);
         output = runner.step_frames(16, Duration::ZERO)?;

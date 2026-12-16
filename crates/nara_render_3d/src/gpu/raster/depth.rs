@@ -34,16 +34,20 @@ impl DeviceData {
                 super::texture::DEPTH
             })?
             .target;
+        let recorded = batches.iter().filter(|batch| {
+            (!recovery || batch.indirect.is_some())
+                && (!exclusions_only
+                    || batch.has_decal_exclusions(record.scene, record.draw_indices))
+        });
         self.prepare_commands(
             context,
             record,
-            batches,
+            recorded.clone(),
             DrawPass::Depth(
                 record.samples,
                 record.batches.shading == CameraShading3d::Wireframe,
             ),
             (None, None),
-            recovery,
         )?;
         let views = self.depth_view_groups(context.device, record)?;
         let mut features = features.map(|(base, features, metadata)| {
@@ -96,9 +100,7 @@ impl DeviceData {
             draws += 1;
         }
         pass.set_bind_group(1, &record.data.geometry, &[]);
-        let recorded = batches
-            .iter()
-            .filter(|batch| !recovery || batch.indirect.is_some());
+
         let mut state = crate::gpu::draw::DrawState::default();
         let mut bound_view = None;
         for (command, batch) in self.commands.iter().zip(recorded) {
@@ -179,7 +181,6 @@ impl DeviceData {
             batches,
             DrawPass::Outline(record.samples),
             (scene_color, None),
-            false,
         )?;
         let views = self.depth_view_groups(context.device, record)?;
         let mut pass = attachments.begin(context.encoder, "nara_3d_outline_mask");

@@ -112,7 +112,7 @@ fn procedural_radiance(n: vec3f, reflection: vec3f, rough: f32) -> vec3f {
     return mix(center, ring * 0.25, rough);
 }
 
-@if(PBR_LIT && !COOK_MATERIAL_ABI) override nara_spec_probes: bool = true;
+@if(PBR_LIT && !COOK_MATERIAL_ABI) @id(6) override nara_spec_probes: bool = true;
 
 fn environment_radiance(n: vec3f, v: vec3f, rough: f32, pixel: vec2f, world: vec3f) -> vec3f {
     let ray = reflect(-v, n);

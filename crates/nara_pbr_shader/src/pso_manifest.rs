@@ -5,7 +5,7 @@ use std::{cmp::Ordering, collections::BTreeMap, ops::BitOr, sync::LazyLock};
 use nara_asset::{AlphaMode, AssetProductRef, BlendMode, model::MeshTopology};
 
 use super::MaterialLayoutTier;
-use crate::builtin::{PBR, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT};
+use crate::builtin::{PBR, PBR_FALLBACK_UNLIT, PBR_LEAN};
 
 mod cooked;
 #[cfg(feature = "authoring")]
@@ -204,7 +204,7 @@ pub enum PsoManifestError {
 #[must_use]
 pub fn stock_shader_digest(tier: MaterialLayoutTier) -> [u8; 32] {
     static DIGESTS: LazyLock<[[u8; 32]; 3]> = LazyLock::new(|| {
-        [PBR, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT]
+        [PBR, PBR_LEAN, PBR_FALLBACK_UNLIT]
             .map(|source| *blake3::hash(source.as_bytes()).as_bytes())
     });
     DIGESTS[tier as usize]

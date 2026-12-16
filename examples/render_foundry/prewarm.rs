@@ -129,7 +129,15 @@ impl FoundryPrewarm {
                     .directional_shadow(true)
                     .probes(true)
                     .fog(samples == MsaaSamples::X4);
-                for (manifest, demand) in [(&self.manifest, view), (&layered, view.tier2(true))] {
+                // Only indexed opaque stock meshes use pooled indirect submission.
+                let mut indirect = view;
+                indirect.indirect = true;
+                for (manifest, demand) in [
+                    (&self.manifest, view),
+                    (&layered, view.tier2(true)),
+                    (&layered, indirect),
+                    (&layered, indirect.tier2(true)),
+                ] {
                     let report =
                         pass.prewarm_pso_view(gpu, manifest, &target, Some(demand), |reference| {
                             self.shaders.get(&reference)

@@ -443,10 +443,7 @@ fn compile(
         } else {
             options.tier.reserved_names()
         };
-        if name.starts_with("nara_spec_")
-            || name == "textureSample"
-            || reserved.binary_search(&name).is_ok()
-        {
+        if name == "textureSample" || reserved.binary_search(&name).is_ok() {
             return Err(ShaderCompileError::ReservedName {
                 name: name.to_owned(),
                 location: authored_location(offset),
@@ -455,6 +452,12 @@ fn compile(
         if declaration == "fn" {
             hooks.record(name);
         }
+    }
+    if let Some((name, offset)) = tokens::specialization_identifier(authored) {
+        return Err(ShaderCompileError::ReservedName {
+            name: name.to_owned(),
+            location: authored_location(offset),
+        });
     }
     let base = options.shader_base();
     let mut count =
