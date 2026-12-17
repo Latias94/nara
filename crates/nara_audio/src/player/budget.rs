@@ -284,6 +284,11 @@ impl AudioPlayerUpdate<'_, '_> {
         }
         // Prefer releasing the worst remaining ECS competitor on this bus to
         // stealing an arbitrary incumbent. A failed play consumes no global slot.
+        // Only the current candidate `i` can acquire a voice during this loop, so in
+        // the unvisited suffix any absent voice stays absent until we pass its index.
+        // Monotonic reverse cursors cap the eviction scans at O(B * N).
+        let mut bus_tails = [self.candidates.len(); crate::mixer::MAX_AUDIO_BUSES];
+        let mut global_tail = self.candidates.len();
         for i in 0..self.candidates.len() {
             let c = &self.candidates[i];
             if !c.eligible || remaining == 0 {
@@ -296,23 +301,35 @@ impl AudioPlayerUpdate<'_, '_> {
                     .mixer
                     .voice_capacity(&track.bus, track.settings.priority);
                 if free == 0 {
-                    if let Some(loser) = self.candidates[i + 1..]
-                        .iter()
-                        .rev()
-                        .find(|other| other.bus == c.bus && self.live.0.contains_key(&other.entity))
-                    {
-                        self.live.0.remove(&loser.entity);
-                    } else if stealable == 0 {
+                    let evicted = if let Some(end) = bus_tails.get_mut(c.bus) {
+                        while *end > i + 1 {
+                            let other = &self.candidates[*end - 1];
+                            if other.bus == c.bus && self.live.0.contains_key(&other.entity) {
+                                break;
+                            }
+                            *end -= 1;
+                        }
+                        if *end > i + 1 {
+                            *end -= 1;
+                            self.live.0.remove(&self.candidates[*end].entity).is_some()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !evicted && stealable == 0 {
                         continue;
                     }
                 }
-                if self.live.0.len() >= self.budget.max_physical_voices
-                    && let Some(loser) = self.candidates[i + 1..]
-                        .iter()
-                        .rev()
-                        .find(|other| self.live.0.contains_key(&other.entity))
-                {
-                    self.live.0.remove(&loser.entity);
+                if self.live.0.len() >= self.budget.max_physical_voices {
+                    while global_tail > i + 1 {
+                        global_tail -= 1;
+                        let other = &self.candidates[global_tail];
+                        if self.live.0.remove(&other.entity).is_some() {
+                            break;
+                        }
+                    }
                 }
             }
             match playback.reconcile(&mut self.live, c.entity, &mut self.mixer) {

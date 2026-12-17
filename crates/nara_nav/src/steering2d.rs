@@ -166,8 +166,7 @@ impl NavAgent2d {
         }
         if self.target != Some(target) {
             self.target = Some(target);
-            self.plan = None;
-            self.reset_route();
+            self.retarget_route(target.as_dvec2());
         }
     }
 
@@ -265,6 +264,9 @@ impl NavAgent2d {
 
     #[must_use]
     pub fn remaining_distance(&self, position: Vec2) -> f32 {
+        if let Some(resumed) = &self.resumed {
+            return (position.as_dvec2().distance(resumed.end) + resumed.after_exit) as f32;
+        }
         self.remaining()
             .iter()
             .fold((0.0, position.as_dvec2()), |(distance, from), &point| {

@@ -4,8 +4,9 @@ use std::{
     sync::Arc,
 };
 
-const HISTORY_LEN: usize = 32;
-const MAX_STORED_SPANS: usize = 64;
+const MAX_HISTORY_LEN: usize = 512;
+const MAX_STORED_SPANS: usize = 256;
+const MAX_TOTAL_SPANS: usize = 2_048;
 
 #[derive(Clone, Debug)]
 struct Edit {
@@ -13,25 +14,34 @@ struct Edit {
     spans: Arc<[Range<usize>]>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct HistoryInner {
+    edits: VecDeque<Edit>,
+    total_spans: usize,
+}
+
 /// Each snapshot shares its lineage until the next edit. Only IDs are retained so
 /// history never keeps a renderer lease or an old instance allocation alive.
-/// At most 32 × 64 ranges are retained (32 KiB of range data on 64-bit targets).
+/// At most 512 edits and 2,048 ranges are retained (~44 KiB on 64-bit targets).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct DirtyRevisionHistory(Arc<VecDeque<Edit>>);
+pub(crate) struct DirtyRevisionHistory(Arc<HistoryInner>);
 
 impl DirtyRevisionHistory {
-    pub(crate) fn record(&mut self, previous: u64, mut spans: Vec<Range<usize>>) {
+    pub(crate) fn record(&mut self, previous: u64, spans: Vec<Range<usize>>) {
         debug_assert!(!spans.is_empty());
-        // Collapse only the retained copy, after applying the exact write set.
-        if spans.len() > MAX_STORED_SPANS {
-            spans[0].end = spans.last().unwrap().end;
-            spans.truncate(1);
+        // Coalesce only the retained copy, after applying the exact write set.
+        let spans = coalesce_spans(spans, MAX_STORED_SPANS);
+        let added = spans.len();
+        let inner = Arc::make_mut(&mut self.0);
+        while !inner.edits.is_empty()
+            && (inner.edits.len() >= MAX_HISTORY_LEN || inner.total_spans + added > MAX_TOTAL_SPANS)
+        {
+            if let Some(old) = inner.edits.pop_front() {
+                inner.total_spans -= old.spans.len();
+            }
         }
-        let edits = Arc::make_mut(&mut self.0);
-        if edits.len() == HISTORY_LEN {
-            edits.pop_front();
-        }
-        edits.push_back(Edit {
+        inner.total_spans += added;
+        inner.edits.push_back(Edit {
             previous,
             spans: spans.into(),
         });
@@ -39,8 +49,12 @@ impl DirtyRevisionHistory {
 
     // Revision numbers are global, so gaps and sibling snapshots are possible.
     fn since(&self, revision: u64) -> Option<impl Iterator<Item = &Edit>> {
-        let first = self.0.iter().rposition(|edit| edit.previous == revision)?;
-        Some(self.0.range(first..))
+        let first = self
+            .0
+            .edits
+            .iter()
+            .rposition(|edit| edit.previous == revision)?;
+        Some(self.0.edits.range(first..))
     }
 
     pub(crate) fn range(&self, revision: u64, current: u64, len: usize) -> Range<usize> {
@@ -73,6 +87,48 @@ impl DirtyRevisionHistory {
         });
         spans
     }
+}
+
+fn coalesce_spans(mut spans: Vec<Range<usize>>, max_spans: usize) -> Vec<Range<usize>> {
+    if spans.len() <= max_spans {
+        return spans;
+    }
+    // Greedily merge adjacent pairs separated by the smallest gap so slightly
+    // fragmented batches stay sparse instead of collapsing to [first..last].
+    let n = spans.len();
+    let mut next: Vec<usize> = (1..=n).collect();
+    next[n - 1] = usize::MAX;
+    let mut gaps: BTreeSet<(usize, usize)> = (0..n - 1)
+        .map(|i| (spans[i + 1].start.saturating_sub(spans[i].end), i))
+        .collect();
+    let mut remaining = n;
+    while remaining > max_spans {
+        let Some((_, left)) = gaps.pop_first() else {
+            break;
+        };
+        let right = next[left];
+        if right == usize::MAX {
+            continue;
+        }
+        let after = next[right];
+        if after != usize::MAX {
+            gaps.remove(&(spans[after].start.saturating_sub(spans[right].end), right));
+        }
+        spans[left].end = spans[left].end.max(spans[right].end);
+        next[left] = after;
+        next[right] = usize::MAX;
+        if after != usize::MAX {
+            gaps.insert((spans[after].start.saturating_sub(spans[left].end), left));
+        }
+        remaining -= 1;
+    }
+    let mut out = Vec::with_capacity(remaining);
+    let mut cur = 0;
+    while cur != usize::MAX {
+        out.push(spans[cur].clone());
+        cur = next[cur];
+    }
+    out
 }
 
 /// Validate even overwritten records. Compare only final values, in ordinal order,
@@ -174,21 +230,78 @@ pub(crate) fn apply_edits<T: Copy>(
 mod tests {
     use super::*;
 
+    fn spread(count: usize, total: usize) -> Vec<Range<usize>> {
+        assert!(count >= 2 && count <= total);
+        let step = (total - 1) / (count - 1);
+        (0..count)
+            .map(|i| {
+                let idx = if i + 1 == count { total - 1 } else { i * step };
+                idx..idx + 1
+            })
+            .collect()
+    }
+
+    fn covers_all(merged: &[Range<usize>], exact: &[Range<usize>]) -> bool {
+        exact.iter().all(|need| {
+            merged
+                .iter()
+                .any(|have| have.start <= need.start && need.end <= have.end)
+        })
+    }
+
     #[test]
-    fn history_caps_fragmented_records_without_expanding_to_the_whole_buffer() {
+    fn history_keeps_fragmented_records_sparse_and_bounded() {
         let mut history = DirtyRevisionHistory::default();
-        let checkerboard = |n| (0..n).map(|i| 2 * i + 1..2 * i + 2).collect::<Vec<_>>();
-        history.record(1, checkerboard(64));
-        assert_eq!(history.spans(1, 2, 50_002), checkerboard(64));
-        for (prior, count) in [(2, 65), (3, 25_000)] {
-            history.record(prior, checkerboard(count));
-            let expected = 1..2 * count;
-            assert_eq!(history.0.back().unwrap().spans.len(), 1);
-            assert_eq!(
-                history.spans(prior, prior + 1, 50_002),
-                std::slice::from_ref(&expected)
-            );
-            assert_eq!(history.range(prior, prior + 1, 50_002), expected);
+        for (prior, count) in [(1, 64), (2, 65), (3, 128), (4, MAX_STORED_SPANS)] {
+            let exact = spread(count, 50_000);
+            history.record(prior, exact.clone());
+            assert_eq!(history.spans(prior, prior + 1, 50_000), exact);
+            assert_eq!(history.range(prior, prior + 1, 50_000), 0..50_000);
         }
+
+        // One over the per-edit cap merges only the single smallest gap.
+        let over = spread(MAX_STORED_SPANS + 1, 50_000);
+        history.record(5, over.clone());
+        let retained = history.spans(5, 6, 50_000);
+        assert_eq!(retained.len(), MAX_STORED_SPANS);
+        assert!(covers_all(&retained, &over));
+        let visited: usize = retained.iter().map(|r| r.len()).sum();
+        assert!(visited < 600, "expected single-gap merge, got {visited}");
+
+        // Heavy fragmentation stays strictly capped without spanning the whole buffer.
+        let dense = spread(512, 50_000);
+        history.record(6, dense.clone());
+        let retained = history.spans(6, 7, 50_000);
+        assert_eq!(retained.len(), MAX_STORED_SPANS);
+        assert!(covers_all(&retained, &dense));
+        assert!(retained.iter().map(|r| r.len()).sum::<usize>() < 26_000);
+        assert!(history.0.total_spans <= MAX_TOTAL_SPANS);
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn history_retains_many_single_slot_edits_after_prior_frames_and_on_branches() {
+        let mut history = DirtyRevisionHistory::default();
+        for rev in 0..990u64 {
+            let idx = (rev as usize * 37) % 50_000;
+            history.record(rev, vec![idx..idx + 1]);
+        }
+        let branch = history.clone();
+        let mut expected = Vec::new();
+        for step in 0..128usize {
+            let idx = step * 389;
+            expected.push(idx..idx + 1);
+            history.record(990 + step as u64, vec![idx..idx + 1]);
+        }
+        assert_eq!(history.spans(990, 990 + 128, 50_000), expected);
+        // Sibling snapshot revision not on this lineage safely falls back to 0..len.
+        let mut sibling = branch;
+        sibling.record(990, vec![7..8]);
+        assert_eq!(history.spans(9_999, 990 + 128, 50_000), vec![0..50_000]);
+        assert_eq!(sibling.spans(990, 991, 50_000), vec![7..8]);
+        assert!(history.0.edits.len() <= MAX_HISTORY_LEN);
+        assert!(history.0.total_spans <= MAX_TOTAL_SPANS);
+        // Evicted ancestor safely returns the full range.
+        assert_eq!(history.spans(0, 990 + 128, 50_000), vec![0..50_000]);
     }
 }

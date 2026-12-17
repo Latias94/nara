@@ -64,22 +64,22 @@ macro_rules! history_contract {
             assert_eq!(data.dirty_range_since(after_batch), 0..50_000);
             assert_eq!(data.as_slice()[0], base);
 
-            // Even a multi-span batch consumes just one slot in the 32-edit window.
-            for index in 216..231 {
+            // Even a multi-span batch consumes just one slot in the 512-edit window.
+            for index in 216..711 {
                 fork.set_range(index, &[changed]).unwrap();
             }
             assert_eq!(
                 fork.dirty_spans_since(start),
-                [0..1, 200..231, 49_999..50_000]
+                [0..1, 200..711, 49_999..50_000]
             );
-            fork.set_range(231, &[changed]).unwrap();
+            fork.set_range(711, &[changed]).unwrap();
             assert_eq!(
                 fork.dirty_spans_since(start).as_slice(),
                 std::slice::from_ref(&(0..50_000))
             );
             assert_eq!(
                 fork.dirty_spans_since(second_reader),
-                [0..1, 201..232, 49_999..50_000]
+                [0..1, 201..712, 49_999..50_000]
             );
             assert_eq!(data.dirty_range_since(start), 200..216);
             assert_eq!(
@@ -193,10 +193,13 @@ fn multimesh_3d_checkerboard_collapse_preserves_clean_signed_zero_bits() {
     let revision = data.revision();
     data.set_range(0, &[changed, negative].repeat(25_000))
         .unwrap();
-    assert_eq!(
-        data.dirty_spans_since(revision),
-        std::slice::from_ref(&(0..49_999))
-    );
+    let spans = data.dirty_spans_since(revision);
+    assert_eq!(spans.len(), 256);
+    assert_eq!(data.dirty_range_since(revision), 0..49_999);
+    for even in (0..50_000).step_by(2) {
+        let pos = spans.partition_point(|span| span.end <= even);
+        assert!(spans[pos].contains(&even), "missing slot {even}");
+    }
     for [dirty, clean] in data.as_slice().as_chunks::<2>().0 {
         assert_eq!(*dirty, changed);
         assert_eq!(clean.transform.translation.x.to_bits(), 0);

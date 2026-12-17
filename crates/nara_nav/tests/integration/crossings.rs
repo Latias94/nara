@@ -963,3 +963,157 @@ fn resume_accepts_oblique_waypoint_entry_residual_and_rejects_excess_drift() {
         Err(NavQueryError::InvalidLinkPosition)
     );
 }
+
+#[test]
+fn retargeting_preserves_committed_crossing_across_open_drain_closed_and_controls() {
+    for (tick, drain, change) in [
+        (30, false, true),
+        (30, true, true),
+        (30, true, false),
+        (65, true, true),
+        (0, false, true),
+    ] {
+        let mut run = Crossing::new(MotionMode::Transform);
+        let flat = run.direct_2d();
+        run.step(tick);
+        if drain {
+            run.policy(flat, DrainOnly);
+        }
+        let goal = if change { Vec2::new(9., 2.) } else { GOAL };
+        let world = run.app.world_mut().unwrap();
+        world
+            .get_mut::<NavAgent2d>(run.agent)
+            .unwrap()
+            .set_destination(goal);
+        world
+            .get_mut::<NavAgent3d>(run.agent)
+            .unwrap()
+            .set_destination(xyz(goal));
+        if tick == 30 {
+            assert!(run.agents().0.active_off_mesh_link().is_some());
+            assert!(run.agents().1.active_off_mesh_link().is_some());
+        }
+        run.step(180);
+        let after = run.positions(run.agent);
+        assert!(
+            after.0.distance(goal) < 0.01 && after.1.distance(xyz(goal)) < 0.01,
+            "tick={tick} drain={drain} change={change} after={after:?}"
+        );
+    }
+
+    // Closed bridge: retargeting to the near bank retreats on tick 1 and arrives.
+    let mut closed = Crossing::new(MotionMode::Transform);
+    let flat = closed.direct_2d();
+    closed.step(30);
+    closed.policy(flat, Closed);
+    let near = Vec2::new(1., 1.);
+    {
+        let world = closed.app.world_mut().unwrap();
+        world
+            .get_mut::<NavAgent2d>(closed.agent)
+            .unwrap()
+            .set_destination(near);
+        world
+            .get_mut::<NavAgent3d>(closed.agent)
+            .unwrap()
+            .set_destination(xyz(near));
+    }
+    closed.step(1);
+    let first = closed.positions(closed.agent);
+    assert!(first.0.x < 5. && first.1.x < 5., "first={first:?}");
+    closed.step(179);
+    let final_pos = closed.positions(closed.agent);
+    assert!(final_pos.0.distance(near) < 0.01 && final_pos.1.distance(xyz(near)) < 0.01);
+}
+
+#[test]
+fn resumed_crossing_preserves_2d_remaining_distance_and_pre_step_retargets() {
+    let mut live = Crossing::new(MotionMode::Transform);
+    live.step(30);
+    let (p2, p3) = live.positions(live.agent);
+    let (a, b) = live.agents();
+    let before = (a.remaining_distance(p2), b.remaining_distance(p3));
+    let snap2 = a.off_mesh_link_snapshot().unwrap();
+    let snap3 = b.off_mesh_link_snapshot().unwrap();
+
+    let mut fresh = Crossing::new(MotionMode::Transform);
+    let flat = fresh.direct_2d();
+    fresh.policy(flat, DrainOnly);
+    let (from2, from3) = {
+        let world = fresh.app.world_mut().unwrap();
+        let x = world
+            .get_mut::<NavAgent2d>(fresh.agent)
+            .unwrap()
+            .resume_off_mesh_link_snapshot(snap2)
+            .unwrap();
+        let y = world
+            .get_mut::<NavAgent3d>(fresh.agent)
+            .unwrap()
+            .resume_off_mesh_link_snapshot(snap3)
+            .unwrap();
+        world
+            .get_mut::<Transform2d>(fresh.agent)
+            .unwrap()
+            .translation = x;
+        world
+            .get_mut::<Transform3d>(fresh.agent)
+            .unwrap()
+            .translation = y;
+        (x, y)
+    };
+    let (c, d) = fresh.agents();
+    let after = (c.remaining_distance(from2), d.remaining_distance(from3));
+    assert!((before.0 - after.0).abs() < 1e-5, "{before:?} vs {after:?}");
+    assert!((before.1 - after.1).abs() < 1e-5, "{before:?} vs {after:?}");
+
+    let final_goal = Vec2::new(9., 2.5);
+    for goal in [Vec2::new(9., 2.), final_goal] {
+        let world = fresh.app.world_mut().unwrap();
+        world
+            .get_mut::<NavAgent2d>(fresh.agent)
+            .unwrap()
+            .set_destination(goal);
+        world
+            .get_mut::<NavAgent3d>(fresh.agent)
+            .unwrap()
+            .set_destination(xyz(goal));
+    }
+    fresh.step(180);
+    let landed = fresh.positions(fresh.agent);
+    assert!(landed.0.distance(final_goal) < 0.01 && landed.1.distance(xyz(final_goal)) < 0.01);
+}
+
+#[test]
+fn velocity_mode_mid_crossing_retarget_keeps_crossing_until_landing() {
+    let mut run = Crossing::new(MotionMode::Velocity);
+    let flat = run.direct_2d();
+    run.step(1);
+    run.teleport(ENTRY + Vec2::X * 0.5);
+    run.step(1);
+    run.policy(flat, DrainOnly);
+    let goal = Vec2::new(9., 3.);
+    {
+        let world = run.app.world_mut().unwrap();
+        world
+            .get_mut::<NavAgent2d>(run.agent)
+            .unwrap()
+            .set_destination(goal);
+        world
+            .get_mut::<NavAgent3d>(run.agent)
+            .unwrap()
+            .set_destination(xyz(goal));
+    }
+    let (a, b) = run.agents();
+    assert!(a.active_off_mesh_link().is_some());
+    assert!(b.active_off_mesh_link().is_some());
+    assert_eq!(a.remaining()[0], LANDING);
+    assert_eq!(b.remaining()[0], xyz(LANDING));
+    // Re-entering on the far bank triggers a fresh plan to the new destination.
+    run.teleport(LANDING);
+    run.step(1);
+    let (a, b) = run.agents();
+    assert!(a.active_off_mesh_link().is_none());
+    assert!(b.active_off_mesh_link().is_none());
+    assert_eq!(a.remaining().last().copied(), Some(goal));
+    assert_eq!(b.remaining().last().copied(), Some(xyz(goal)));
+}

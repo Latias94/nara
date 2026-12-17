@@ -781,3 +781,62 @@ fn simulation_only_finishes_are_observed_once_at_presentation() {
     assert_eq!(app.world().resource::<Notifications>().0, 1);
     assert!(app.world().get_entity(e).is_err());
 }
+
+#[test]
+fn full_bus_with_spare_global_budget_preserves_exact_elected_voices() {
+    for (reserved, budgets) in [(false, [128usize, 129, 128]), (true, [127, 128, 127])] {
+        let mut app = App::new();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        let (entities, clip) = {
+            let world = app.world_mut().unwrap();
+            let clip = add_tone(world, 173);
+            if reserved {
+                let shot = world
+                    .resource::<nara_asset::Assets<AudioClip>>()
+                    .get(clip)
+                    .unwrap()
+                    .clone();
+                world
+                    .resource_mut::<AudioMixer>()
+                    .play_one_shot_with(&shot, OneShotOptions::default().with_priority(255))
+                    .unwrap();
+            }
+            let player = AudioPlayer::new(clip)
+                .with_looping(true)
+                .with_virtualization(VoiceVirtualization::Virtualize);
+            let entities: Vec<_> = (0..512).map(|_| world.spawn(player.clone()).id()).collect();
+            (entities, clip)
+        };
+        let _ = clip;
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<AudioVoiceBudget>()
+            .max_physical_voices = budgets[0];
+        for _ in 0..2 {
+            app.step_fixed(STEP).unwrap();
+        }
+        let baseline: Vec<_> = entities
+            .iter()
+            .copied()
+            .filter(|&e| !app.world().get::<AudioPlayback>(e).unwrap().is_virtual())
+            .collect();
+        assert_eq!(baseline.len(), budgets[0]);
+        for budget in budgets {
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<AudioVoiceBudget>()
+                .max_physical_voices = budget;
+            app.step_fixed(STEP).unwrap();
+            let elected: Vec<_> = entities
+                .iter()
+                .copied()
+                .filter(|&e| !app.world().get::<AudioPlayback>(e).unwrap().is_virtual())
+                .collect();
+            assert_eq!(elected, baseline, "reserved={reserved} budget={budget}");
+            let diag = app.world().resource::<AudioVoiceDiagnostics>();
+            assert_eq!(diag.physical_voices, budgets[0]);
+            assert_eq!(diag.virtual_voices, entities.len() - budgets[0]);
+            assert_eq!((diag.promotions, diag.demotions), (0, 0));
+        }
+    }
+}

@@ -73,6 +73,34 @@ macro_rules! traversal {
     ($agent:ident,$vec:ident,$precise:ident,$as_double:ident,$as_float:ident,$active:ident,$query:ident) => {
         pub type $active = $crate::ActiveOffMeshLink<$vec>;
         impl $agent {
+            // A new destination supersedes the route after landing, not an already
+            // committed crossing. `after_exit` uses a straight-line distance estimate
+            // until the agent reaches the exit and replans on walkable ground.
+            pub(crate) fn retarget_route(&mut self, target: $precise) {
+                self.plan = None;
+                if let Some(active) = self.resumed.as_mut()
+                    && self.committed_progress.is_some()
+                {
+                    // Preserve deferred identity checks and any pending restored pose.
+                    active.after_exit = target.distance(active.end);
+                    return;
+                }
+                let crossing = self.active_off_mesh_link().zip(self.link_segment());
+                self.reset_route();
+                if let Some((link, (start, end))) = crossing {
+                    self.committed_progress = Some(link.progress);
+                    self.next = 1;
+                    self.resumed = Some(Box::new($crate::traversal::Resumed {
+                        link,
+                        start,
+                        end,
+                        bound: true,
+                        pending_pose: false,
+                        after_exit: target.distance(end),
+                    }));
+                }
+            }
+
             /// The last committed or externally observed crossing. An agent waiting
             /// at takeoff has not yet entered the link.
             #[must_use]
