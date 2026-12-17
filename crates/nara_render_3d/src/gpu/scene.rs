@@ -440,13 +440,8 @@ impl Scene {
             let outlined = self
                 .outlined
                 .get_or_insert_with(|| capture_outlines(world, self.outline_markers.iter(world)));
-            self.instances.set_outline_colors(outlined);
-            self.target.has_outlines = !outlined.is_empty()
-                && self
-                    .instances
-                    .draws
-                    .iter()
-                    .any(|draw| outlined.contains_key(&draw.entity));
+            self.target.has_outlines =
+                !outlined.is_empty() && self.instances.set_outline_colors(outlined);
         }
         self.target.quality = world.get_resource().copied().unwrap_or_default();
         self.target.shadow_config = world

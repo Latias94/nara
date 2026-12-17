@@ -355,17 +355,25 @@ impl InstanceTable {
         })
     }
 
-    pub(super) fn set_outline_colors(&mut self, outlines: &HashMap<Entity, Outline3d>) {
-        for (slot, (draw, data)) in self.draws.iter().zip(&mut self.data).enumerate() {
-            let Some(outline) = outlines.get(&draw.entity) else {
-                continue;
-            };
-            let packed = outline.color.map_or(1, pack_outline_color);
-            if data.outline_color != packed {
-                data.outline_color = packed;
-                self.dirty.insert(slot);
+    pub(super) fn set_outline_colors(&mut self, outlines: &HashMap<Entity, Outline3d>) -> bool {
+        let mut found = false;
+        let mut order = self.order.as_slice();
+        while let Some(&slot) = order.first() {
+            let draw = &self.draws[slot];
+            let (slots, rest) = order.split_at(self.host_len(draw));
+            order = rest;
+            if let Some(outline) = outlines.get(&draw.entity) {
+                found = true;
+                let packed = outline.color.map_or(1, pack_outline_color);
+                for &slot in slots {
+                    if self.data[slot].outline_color != packed {
+                        self.data[slot].outline_color = packed;
+                        self.dirty.insert(slot);
+                    }
+                }
             }
         }
+        found
     }
 
     pub(super) fn metrics(&mut self) -> &mut MultiMesh3dUpdateMetrics {
@@ -899,6 +907,9 @@ impl InstanceTable {
         if let Some(swapped) = self.draws.get(slot) {
             self.slots.insert(swapped.key(), slot);
             self.order[swapped.order] = slot;
+            if let Some(host) = self.multi.hosts.get_mut(&swapped.entity) {
+                host.dense = None;
+            }
             if removed_appearance != self.appearances[slot] {
                 self.dirty_appearances.push(slot);
             }

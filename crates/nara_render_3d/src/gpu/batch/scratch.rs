@@ -22,9 +22,9 @@ pub(in crate::gpu) struct BatchScratch {
     pub(super) projected_checks: usize,
     #[cfg(test)]
     pub(super) host_admissions: usize,
-    pub(super) visible: Vec<(usize, DrawLayer, f32, bool, bool)>,
+    pub(super) visible: Vec<(usize, DrawLayer, f32, bool, bool, usize)>,
     pub(super) groups: HashMap<BatchKey, usize>,
-    pub(super) members: Vec<(usize, u32)>,
+    pub(super) members: Vec<(usize, Range<u32>)>,
 }
 
 impl BatchScratch {
@@ -63,6 +63,7 @@ impl BatchScratch {
                 depth,
                 false,
                 true,
+                1,
             )
         }));
         let start = u32::try_from(draw_indices.len()).map_err(|_| "3D probe draw instances")?;
@@ -222,9 +223,23 @@ impl BatchScratch {
                 } else {
                     false
                 };
+                // A complete, uniform host needs one admission and one batch key. Keep
+                // per-slot work whenever rejection or resource limits could split the run.
+                let count = if indirect
+                    && !draw.no_decal_receiver
+                    && (!needs_cpu_frustum || in_frustum)
+                    && scene.cpu_visibility.is_empty()
+                    && (!cpu_size || min_screen_pixels == 0.0)
+                    && slots.len() <= instances
+                    && slots.len() <= remaining_slots / slot_cost
+                {
+                    scene.instances.dense_bounds(draw).map_or(1, <[_]>::len)
+                } else {
+                    1
+                };
                 if indirect {
-                    instances -= 1;
-                    remaining_slots -= slot_cost;
+                    instances -= count;
+                    remaining_slots -= slot_cost * count;
                     arguments -= argument_cost;
                     admitted |= variant;
                 } else if !in_frustum {
@@ -263,7 +278,11 @@ impl BatchScratch {
                     },
                     indirect,
                     in_frustum,
+                    count,
                 ));
+                if count > 1 {
+                    break;
+                }
             }
         }
         let start = u32::try_from(draw_indices.len()).map_err(|_| "3D draw instances")?;
@@ -293,8 +312,8 @@ impl BatchScratch {
             }
         }
         self.visible[direct..].sort_unstable_by(
-            |&(first, first_layer, first_distance, _, first_visible),
-             &(second, second_layer, second_distance, _, second_visible)| {
+            |&(first, first_layer, first_distance, _, first_visible, _),
+             &(second, second_layer, second_distance, _, second_visible, _)| {
                 first_layer
                     .cmp(&second_layer)
                     .then_with(|| second_visible.cmp(&first_visible))
@@ -313,27 +332,29 @@ impl BatchScratch {
             },
         );
         append_batches(
-            self.visible.iter().map(|&(index, layer, _, indirect, _)| {
-                let draw = &scene.instances.draws[index];
-                let material = scene.instances.materials.get(draw.material);
-                let key = (layer < DrawLayer::TransmissionOpaque
-                    && draw.mesh.0.attributes().skin.is_none())
-                .then(|| BatchKey {
-                    mesh: Arc::as_ptr(&draw.mesh.0) as usize,
-                    surface: material.surface_binding(),
-                    host: (indirect && standalone_indirect(scene, draw)).then_some(draw.entity),
-                    material: material
-                        .custom
-                        .as_ref()
-                        .map_or(FrameMaterial::Stock, |custom| select(draw.entity, custom)),
-                    layer,
-                    double_sided: draw.double_sided,
-                    reflected: draw.reflected,
-                    dithered: draw.dithered,
-                    indirect,
-                });
-                (index, layer, key)
-            }),
+            self.visible
+                .iter()
+                .map(|&(index, layer, _, indirect, _, count)| {
+                    let draw = &scene.instances.draws[index];
+                    let material = scene.instances.materials.get(draw.material);
+                    let key = (layer < DrawLayer::TransmissionOpaque
+                        && draw.mesh.0.attributes().skin.is_none())
+                    .then(|| BatchKey {
+                        mesh: Arc::as_ptr(&draw.mesh.0) as usize,
+                        surface: material.surface_binding(),
+                        host: (indirect && standalone_indirect(scene, draw)).then_some(draw.entity),
+                        material: material
+                            .custom
+                            .as_ref()
+                            .map_or(FrameMaterial::Stock, |custom| select(draw.entity, custom)),
+                        layer,
+                        double_sided: draw.double_sided,
+                        reflected: draw.reflected,
+                        dithered: draw.dithered,
+                        indirect,
+                    });
+                    (index, layer, key, count)
+                }),
             start,
             draw_indices,
             batches,
@@ -344,28 +365,23 @@ impl BatchScratch {
 }
 
 pub(super) fn append_batches(
-    visible: impl ExactSizeIterator<Item = (usize, DrawLayer, Option<BatchKey>)>,
+    visible: impl ExactSizeIterator<Item = (usize, DrawLayer, Option<BatchKey>, usize)>,
     start: u32,
     draw_indices: &mut Vec<u32>,
     batches: &mut Vec<DrawBatch>,
     groups: &mut HashMap<BatchKey, usize>,
-    members: &mut Vec<(usize, u32)>,
+    members: &mut Vec<(usize, Range<u32>)>,
 ) -> Result<(), &'static str> {
     const CAPACITY: &str = "3D draw instances";
-    let count = u32::try_from(visible.len()).map_err(|_| CAPACITY)?;
-    let end = start.checked_add(count).ok_or(CAPACITY)?;
     groups.clear();
     batches.clear();
     members.clear();
-    members.try_reserve(count as usize).map_err(|_| CAPACITY)?;
-    if end as usize > draw_indices.len() {
-        draw_indices
-            .try_reserve(end as usize - draw_indices.len())
-            .map_err(|_| CAPACITY)?;
-        draw_indices.resize(end as usize, 0);
-    }
+    members.try_reserve(visible.len()).map_err(|_| CAPACITY)?;
+    let mut end = start;
     let mut previous = None;
-    for (draw, layer, key) in visible {
+    for (draw, layer, key, count) in visible {
+        let count = u32::try_from(count).map_err(|_| CAPACITY)?;
+        end = end.checked_add(count).ok_or(CAPACITY)?;
         let indirect = key.as_ref().is_some_and(|key| key.indirect);
         let next = batches.len();
         let index = if let Some(key) = key {
@@ -391,8 +407,15 @@ pub(super) fn append_batches(
                 layer,
             });
         }
-        batches[index].instances.end += 1;
-        members.push((index, u32::try_from(draw).map_err(|_| CAPACITY)?));
+        batches[index].instances.end += count;
+        let first = u32::try_from(draw).map_err(|_| CAPACITY)?;
+        members.push((index, first..first.checked_add(count).ok_or(CAPACITY)?));
+    }
+    if end as usize > draw_indices.len() {
+        draw_indices
+            .try_reserve(end as usize - draw_indices.len())
+            .map_err(|_| CAPACITY)?;
+        draw_indices.resize(end as usize, 0);
     }
 
     let mut cursor = start;
@@ -401,10 +424,16 @@ pub(super) fn append_batches(
         batch.instances = cursor..cursor;
         cursor += count;
     }
-    for &(index, draw) in members.iter() {
-        let cursor = &mut batches[index].instances.end;
-        draw_indices[*cursor as usize] = draw;
-        *cursor += 1;
+    for (index, range) in members.iter() {
+        let cursor = &mut batches[*index].instances.end;
+        let start = *cursor as usize;
+        *cursor += range.end - range.start;
+        for (slot, draw) in draw_indices[start..*cursor as usize]
+            .iter_mut()
+            .zip(range.clone())
+        {
+            *slot = draw;
+        }
     }
     Ok(())
 }

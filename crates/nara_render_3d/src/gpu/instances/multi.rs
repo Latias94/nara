@@ -1,5 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
+use crate::gpu::gpu_driven::InstanceBounds;
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
 use nara_render_data::{MultiMesh3d, MultiMeshLod3d};
 
@@ -37,11 +38,11 @@ type Query = (
 #[derive(Default)]
 pub(super) struct MultiExtractor {
     query: CachedQuery<Query>,
-    hosts: HashMap<Entity, CachedHost>,
+    pub(super) hosts: HashMap<Entity, CachedHost>,
     pub(super) work: SpatialWork,
 }
 
-struct CachedHost {
+pub(super) struct CachedHost {
     fingerprint: Fingerprint,
     revision: u64,
     geometry_revision: u64,
@@ -49,6 +50,7 @@ struct CachedHost {
     // it in place. A shifted prefix or a rejected transform forces a full rebuild.
     start: Option<usize>,
     count: usize,
+    pub(super) dense: Option<Vec<InstanceBounds>>,
     proxy_arguments: u32,
     spatial: CasterSummary,
     seen: bool,
@@ -82,16 +84,35 @@ pub(in crate::gpu) struct ShadowProxy<'a> {
 }
 
 impl InstanceTable {
+    pub(super) fn host_len(&self, draw: &super::Draw) -> usize {
+        draw.multi
+            .map_or(1, |_| self.multi.hosts[&draw.entity].count)
+    }
+
+    pub(in crate::gpu) fn dense_bounds(&self, draw: &super::Draw) -> Option<&[InstanceBounds]> {
+        if draw.instance_ordinal() != Some(0) {
+            return None;
+        }
+        self.multi.hosts[&draw.entity].dense.as_deref()
+    }
+
+    pub(in crate::gpu) fn dense_run(&self, first: u32, slots: &[u32]) -> Option<&[InstanceBounds]> {
+        let bounds = self.dense_bounds(&self.draws[first as usize])?;
+        slots
+            .get(..bounds.len())?
+            .iter()
+            .copied()
+            .eq((first..).take(bounds.len()))
+            .then_some(bounds)
+    }
+
     /// Ordinary draws are singletons. Each multi host occupies one continuous
     /// range of extraction order, even when its dense slots are scattered.
     pub(in crate::gpu) fn host_spans(&self) -> impl Iterator<Item = (&super::Draw, &[usize])> {
         let mut remaining = self.order.as_slice();
         std::iter::from_fn(move || {
             let draw = &self.draws[*remaining.first()?];
-            let len = draw
-                .multi
-                .map_or(1, |_| self.multi.hosts[&draw.entity].count);
-            let (span, tail) = remaining.split_at(len);
+            let (span, tail) = remaining.split_at(self.host_len(draw));
             remaining = tail;
             Some((draw, span))
         })
@@ -258,11 +279,17 @@ impl MultiExtractor {
                 origin,
             };
             let start = table.live;
-            let mut compatible = self.hosts.remove(&entity.id()).filter(|cached| {
-                cached.start == Some(start)
-                    && cached.count == records.len()
-                    && cached.fingerprint == fingerprint
-            });
+            let previous = self.hosts.remove(&entity.id());
+            let (mut compatible, recycled_dense) = match previous {
+                Some(cached)
+                    if cached.start == Some(start)
+                        && cached.count == records.len()
+                        && cached.fingerprint == fingerprint =>
+                {
+                    (Some(cached), None)
+                }
+                other => (None, other.and_then(|cached| cached.dense)),
+            };
             let dirty_spans = compatible.as_ref().map_or_else(
                 || std::iter::once(0..records.len()).collect(),
                 |cached| multi.instances.dirty_spans_since(cached.revision),
@@ -275,6 +302,19 @@ impl MultiExtractor {
                         .geometry_spans_since(cached.geometry_revision)
                 })
                 .unwrap_or_default();
+            let had_geometry_edits = !geometry.is_empty();
+            // Pack rigid bounds once. Sparse geometry updates only touch their own slots.
+            let mut dense = match &mut compatible {
+                Some(host) => host.dense.take(),
+                None if deformation.is_none() && records.len() > 1 => {
+                    let mut rows = recycled_dense.unwrap_or_default();
+                    rows.clear();
+                    rows.try_reserve(records.len())
+                        .map_err(|_| "3D culling bounds")?;
+                    Some(rows)
+                }
+                None => None,
+            };
             let mut geometry = geometry.as_slice();
             let coverage = compatible
                 .as_ref()
@@ -376,11 +416,35 @@ impl MultiExtractor {
                     if table.live != order + 1 {
                         // A rejected transform shifts the whole suffix, even across clean spans.
                         compatible = None;
+                        dense = None;
                     } else if prior.is_some_and(|old| old != caster_geometry(table, order)) {
                         // Sorted, disjoint dirty spans can only repeat the last chunk.
                         let chunk = ordinal / CASTER_CHUNK_SIZE;
                         if dirty_chunks.last() != Some(&chunk) {
                             dirty_chunks.push(chunk);
+                        }
+                    }
+                    if let Some(rows) = &mut dense {
+                        let first = table.order[start];
+                        let slot = table.order[order];
+                        let draw = &table.draws[slot];
+                        let peer = if ordinal == 0 && !rows.is_empty() {
+                            first + 1
+                        } else {
+                            first
+                        };
+                        if slot == first + ordinal
+                            && draw.winding_variant() == table.draws[peer].winding_variant()
+                            && let Some(row) = InstanceBounds::new(draw, slot as u32, 0)
+                        {
+                            if ordinal < rows.len() {
+                                rows[ordinal] = row;
+                            } else {
+                                rows.try_reserve(1).map_err(|_| "3D culling bounds")?;
+                                rows.push(row);
+                            }
+                        } else {
+                            dense = None;
                         }
                     }
                     ordinal += 1;
@@ -394,6 +458,15 @@ impl MultiExtractor {
                 table.live = start + records.len();
             }
             let stable = table.live == start + records.len();
+            if stable
+                && dense.is_none()
+                && compatible.is_some()
+                && deformation.is_none()
+                && records.len() > 1
+                && had_geometry_edits
+            {
+                dense = rebuild_dense_bounds(table, start, records.len())?;
+            }
             let cached = compatible.filter(|_| stable);
             // Material and per-instance coverage changes are handled separately.
             // An incompatible fingerprint may also have replaced a proxy or LOD.
@@ -417,6 +490,7 @@ impl MultiExtractor {
                     geometry_revision: multi.instances.geometry_revision(),
                     start: stable.then_some(start),
                     count: table.live - start,
+                    dense,
                     proxy_arguments,
                     spatial,
                     seen: true,
@@ -426,6 +500,32 @@ impl MultiExtractor {
         self.hosts.retain(|_, host| host.seen);
         Ok(())
     }
+}
+
+fn rebuild_dense_bounds(
+    table: &InstanceTable,
+    start: usize,
+    count: usize,
+) -> Result<Option<Vec<InstanceBounds>>, &'static str> {
+    let first = table.order[start];
+    let winding = table.draws[first].winding_variant();
+    let uniform = (0..count).all(|ordinal| {
+        let slot = table.order[start + ordinal];
+        slot == first + ordinal && table.draws[slot].winding_variant() == winding
+    });
+    if !uniform {
+        return Ok(None);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve(count).map_err(|_| "3D culling bounds")?;
+    for ordinal in 0..count {
+        let slot = first + ordinal;
+        let Some(row) = InstanceBounds::new(&table.draws[slot], slot as u32, 0) else {
+            return Ok(None);
+        };
+        rows.push(row);
+    }
+    Ok(Some(rows))
 }
 
 // A compatible host retains its material. Stock masks (including transmission)

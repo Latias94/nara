@@ -291,7 +291,7 @@ impl ViewDraws {
             batches.has_pbr = false;
             batches.has_unlit = false;
             batches.has_visible_pbr = false;
-            for &(index, _, _, _, in_frustum) in &self.scratch.visible {
+            for &(index, _, _, _, in_frustum, _) in &self.scratch.visible {
                 let route = scene.instances.draws[index].route;
                 let transmission = route.stock_transmission && shading == CameraShading3d::Lit;
                 batches.uses_scene_color |= route.scene_color && !transmission;
@@ -465,6 +465,7 @@ impl ViewDraws {
                         batch.indirect.is_some(),
                         draw.bounds
                             .is_none_or(|bounds| view.frustum.intersects_aabb(bounds)),
+                        1,
                     )
                 }));
             }
@@ -780,6 +781,14 @@ fn outline_batches(
     for batch in batches {
         let mut start = batch.instances.start;
         let indices = &instances[start as usize..batch.instances.end as usize];
+        if scene.outline(batch.draw).is_none()
+            && scene
+                .instances
+                .dense_run(batch.draw as u32, indices)
+                .is_some_and(|run| run.len() == indices.len())
+        {
+            continue;
+        }
         let outlined = |index: u32| {
             let draw = &scene.instances.draws[index as usize];
             scene.outline(index as usize).filter(|_| {

@@ -55,6 +55,7 @@ pub(super) struct MotionFrame {
 #[derive(Default)]
 pub(super) struct Snapshot {
     poses: Vec<Pose>,
+    rigid: Vec<RigidRun>,
     lookup: HashMap<PoseKey, usize>,
     // Pose keys use pointer identity. Pin each distinct allocation until this sample retires.
     meshes: HashMap<usize, MeshKey>,
@@ -169,6 +170,18 @@ impl Snapshot {
         }
         self.lookup.get(&key).map(|&i| &self.poses[i])
     }
+}
+
+// Dense rigid hosts have consecutive ordinals and slots. Each changed slot gets a
+// globally increasing revision, so any write in the same interval advances its maximum.
+#[derive(PartialEq)]
+struct RigidRun {
+    position: usize,
+    first: u32,
+    key: PoseKey,
+    teleport: u64,
+    history: (usize, usize, u64),
+    revision: u64,
 }
 
 struct Pose {
@@ -448,8 +461,14 @@ impl MotionFrame {
             .wind
             .globals(inputs.temporal.world_position_f64(inputs.origin).to_array());
         let previous = self.history.previous(context.frame, view, inputs.temporal);
-        self.previous_poses.clear();
-        self.revisions.clear();
+        let replay = draws
+            .filter(|_| !inputs.temporal.reset_geometry)
+            .map_or(0, |(_, slots, _)| slots.len());
+        self.previous_poses
+            .try_reserve(replay.saturating_sub(self.previous_poses.len()))
+            .map_err(|_| HISTORY_CAPACITY)?;
+        self.previous_poses.resize(replay, DrawData::zeroed());
+        self.revisions.resize(replay, 0);
         self.previous_parameters.clear();
         self.bytes.clear();
         let uniform = MotionUniform::new(inputs, previous, draws.map_or(0, |(_, _, first)| first));
@@ -461,16 +480,16 @@ impl MotionFrame {
             next.poses
                 .try_reserve(indices.len() - next.poses.len())
                 .map_err(|_| HISTORY_CAPACITY)?;
-            self.previous_poses
-                .try_reserve(indices.len())
-                .map_err(|_| HISTORY_CAPACITY)?;
+            let mut runs = 0;
             let mut last_mesh = None;
             let mut last_entity = None;
             let mut compatible = false;
             let mut displaced = false;
             let mut appearance_slots = 0;
             let mut parameters = None;
-            for (position, &index) in indices.iter().enumerate() {
+            let mut position = 0;
+            while position < indices.len() {
+                let index = indices[position];
                 let draw = &table.draws[index as usize];
                 let key = pose_key(draw);
                 let multi_history = draw.multi.map(|multi| multi.history);
@@ -497,6 +516,43 @@ impl MotionFrame {
                 }
                 if displaced {
                     appearance_slots = appearance_slots.max(index as usize + 1);
+                } else if let Some(run) = table.dense_run(index, &indices[position..]) {
+                    let count = run.len();
+                    let slots = &indices[position..position + count];
+                    let start = index as usize;
+                    let revisions = &table.pose_revisions[start..start + count];
+                    let run = RigidRun {
+                        position,
+                        first: index,
+                        key,
+                        teleport: draw.teleport_generation,
+                        history: multi_history.unwrap(),
+                        revision: *revisions.iter().max().unwrap(),
+                    };
+                    // Require both the submitted sample and recycled destination to match.
+                    // The queue mirror still independently validates writes after an abort.
+                    let reuse = compatible
+                        && next.rigid.get(runs) == Some(&run)
+                        && previous.and_then(|p| p.rigid.get(runs)) == Some(&run);
+                    if runs < next.rigid.len() {
+                        next.rigid[runs] = run;
+                    } else {
+                        next.rigid.push(run);
+                    }
+                    runs += 1;
+                    if reuse {
+                        let range = position..position + count;
+                        if &self.revisions[range.clone()] != revisions {
+                            self.revisions[range.clone()].copy_from_slice(revisions);
+                            for (pose, &slot) in self.previous_poses[range].iter_mut().zip(slots) {
+                                *pose = table.data[slot as usize];
+                                pose.skin_offset = 0;
+                                pose.morph = [0, 0, 0, slot];
+                            }
+                        }
+                        position += count;
+                        continue;
+                    }
                 }
                 if !inputs.temporal.reset_geometry {
                     // Replay uses the submitted pose and camera origin in their original basis.
@@ -532,8 +588,8 @@ impl MotionFrame {
                             old.skin_offset = INVALID_POSE;
                         }
                     }
-                    self.previous_poses.push(old);
-                    self.revisions.push(revision);
+                    self.previous_poses[position] = old;
+                    self.revisions[position] = revision;
                 }
                 if data.morph[2] != 0 {
                     let first = table.morph.weight_index(data.morph[1]);
@@ -559,7 +615,9 @@ impl MotionFrame {
                 } else {
                     next.poses.push(pose);
                 }
+                position += 1;
             }
+            next.rigid.truncate(runs);
             if rebuild {
                 next.lookup.clear();
                 next.lookup
@@ -593,6 +651,7 @@ impl MotionFrame {
         } else {
             next.displacement = None;
             next.poses.clear();
+            next.rigid.clear();
             next.lookup.clear();
             None
         };
@@ -641,16 +700,27 @@ struct PoseUploadStats {
 fn pose_changes(
     resident: &[DrawData],
     next: &[DrawData],
-    hints: Option<(&[u64], &[u64])>,
+    mut hints: Option<(&mut [u64], &[u64])>,
 ) -> Vec<Range<usize>> {
     let mut spans: Vec<Range<usize>> = Vec::new();
     let mut count = 0;
-    let hints = hints.filter(|(old, new)| old.len() == next.len() && new.len() == next.len());
+    let hints_valid = hints
+        .as_ref()
+        .is_some_and(|(old, new)| old.len() == next.len() && new.len() == next.len());
+    if !hints_valid {
+        hints = None;
+    }
     for (chunk, data) in next.chunks(64).enumerate() {
         let start = 64 * chunk;
         let range = start..start + data.len();
-        if let Some((old, new)) = hints {
-            if old[range.clone()] == new[range.clone()] && !new[range].contains(&0) {
+        if let Some((old, new)) = hints.as_mut() {
+            let old_chunk = &mut old[range.clone()];
+            let new_chunk = &new[range.clone()];
+            let matched = old_chunk == new_chunk;
+            if !matched {
+                old_chunk.copy_from_slice(new_chunk);
+            }
+            if matched && !new_chunk.contains(&0) {
                 continue;
             }
         } else if let Some(old) = resident.get(range)
@@ -676,6 +746,10 @@ fn pose_changes(
                 count += 1;
             }
             if spans.len() > 16 || count > next.len() / 2 {
+                if let Some((old, new)) = hints.as_mut() {
+                    let tail = start + data.len();
+                    old[tail..].copy_from_slice(&new[tail..]);
+                }
                 return std::iter::once(0..next.len()).collect();
             }
         }
@@ -689,7 +763,7 @@ impl PoseBuffer {
         context: &mut RenderPassContext<'_>,
         frame: u64,
         data: &[DrawData],
-        revisions: &mut Vec<u64>,
+        revisions: &[u64],
     ) -> Result<&wgpu::Buffer, WgpuRenderError> {
         self.used = frame;
         let bytes = std::mem::size_of_val(data) as u64;
@@ -728,13 +802,20 @@ impl PoseMirror {
     fn update(
         &mut self,
         data: &[DrawData],
-        revisions: &mut Vec<u64>,
+        revisions: &[u64],
         mut write: impl FnMut(u64, &[u8]),
     ) -> Result<(), WgpuRenderError> {
-        let spans = pose_changes(&self.resident, data, Some((&self.revisions, revisions)));
         self.resident
             .try_reserve(data.len().saturating_sub(self.resident.len()))
             .map_err(|_| HISTORY_CAPACITY)?;
+        let spans = if self.revisions.len() == revisions.len() && revisions.len() == data.len() {
+            pose_changes(&self.resident, data, Some((&mut self.revisions, revisions)))
+        } else {
+            let spans = pose_changes(&self.resident, data, None);
+            self.revisions.clear();
+            self.revisions.extend_from_slice(revisions);
+            spans
+        };
         self.resident.resize(data.len(), DrawData::zeroed());
         self.stats = PoseUploadStats::default();
         for span in spans {
@@ -744,7 +825,6 @@ impl PoseMirror {
             self.stats.write_calls += 1;
             self.resident[span.clone()].copy_from_slice(&data[span]);
         }
-        std::mem::swap(&mut self.revisions, revisions);
         Ok(())
     }
 }
@@ -950,7 +1030,7 @@ impl DeviceData {
                 context,
                 record.frame,
                 &motion.previous_poses,
-                &mut motion.revisions,
+                &motion.revisions,
             )?;
             let poses = poses.clone();
             motion.pose_upload_bytes += buffer.mirror.stats.uploaded_bytes;

@@ -300,3 +300,58 @@ fn multi_mesh_custom_appearance_matches_direct_and_indirect_with_motion_and_msaa
         capture_pixels("multi-custom", samples, image.extent(), &indirect);
     }
 }
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn multi_mesh_motion_replays_interior_edits_across_layered_targets() {
+    let mut probe = Probe::new();
+    let mut world = World::new();
+    let targets = [RenderLayers::DEFAULT, RenderLayers::layer(1)].map(|layers| {
+        let image = image_target(48, 48);
+        let view = spawn_view(&mut world, image);
+        world
+            .entity_mut(view.camera_entity)
+            .insert((MotionVectors3d::default(), layers));
+        (image, view)
+    });
+    let hosts = [RenderLayers::DEFAULT, RenderLayers::layer(1)].map(|layers| {
+        world
+            .spawn((
+                MultiMesh3d::from_mesh(
+                    geometry::quad(Vec2::splat(0.1)).unwrap(),
+                    MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); 32]).unwrap(),
+                ),
+                Transform3d::from_translation(Vec3::NEG_Z * 3.),
+                unlit([255; 3]),
+                layers,
+            ))
+            .id()
+    });
+    propagate_scene(&mut world);
+    for step in 0..8 {
+        if step == 4 {
+            world
+                .get_mut::<MultiMesh3d>(hosts[1])
+                .unwrap()
+                .instances
+                .set_range(
+                    13,
+                    &[MultiMesh3dInstance {
+                        transform: Affine3A::from_translation(Vec3::X * 0.25),
+                        ..Default::default()
+                    }],
+                )
+                .unwrap();
+        }
+        let output = probe.render(&world, targets);
+        let metrics = pass(&mut probe).multi_mesh_update_metrics();
+        if step >= 2 {
+            assert_eq!(
+                metrics.motion_upload_bytes,
+                if step == 5 { 224 } else { 0 },
+                "frame {step}"
+            );
+        }
+        probe.finish(output);
+    }
+}

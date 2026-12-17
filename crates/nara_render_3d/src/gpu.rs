@@ -349,6 +349,7 @@ impl Gpu3dPass {
         {
             // Keep the current graph's requests. They describe CPU data for the new device.
             self.gpu = None;
+            self.motion = motion::MotionFrame::default();
             self.csm = Default::default();
             self.uploaded = None;
             self.pipeline_cache = None;
