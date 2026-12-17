@@ -3,8 +3,9 @@ use std::{path::Path, time::Duration};
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use nara_render_core::gpu::{
     ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePipelineSpec,
-    GpuComputeGraph, OffscreenRunner, readback_compute_buffer,
+    GpuComputeGraph, readback_compute_buffer,
 };
+use nara_render_host::OffscreenRunner;
 use nara_shader_build::{build::MultiRootResolver, lowering};
 
 fn compiled_math() -> String {

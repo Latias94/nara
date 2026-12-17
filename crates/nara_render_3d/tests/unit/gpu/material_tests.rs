@@ -52,11 +52,8 @@ fn scalar_atlas_accounts_for_packed_mips_padding_and_live_replacements() {
 #[ignore = "requires a native Vulkan adapter"]
 fn scalar_atlas_budget_counts_unique_pending_gpu_products() {
     use nara_app::App;
-    use nara_render_core::{
-        Extent2d, RenderPlugin,
-        gpu::{OffscreenRunner, OffscreenRunnerConfig, RenderPass},
-        graph::PassId,
-    };
+    use nara_render_core::{Extent2d, RenderPlugin, gpu::RenderPass, graph::PassId};
+    use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
 
     struct Pack {
         images: ImageBindings,

@@ -3,6 +3,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+use nara_window::backend::{WindowPresentationStamp, WindowSurfaceLease};
+
 use super::{
     GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission, WgpuImageOutput, WgpuRenderError,
     work::{GpuBoundary, GpuEvent},
@@ -220,7 +222,7 @@ impl GpuContext {
         .await
     }
 
-    pub(super) async fn request_for_epoch(
+    pub async fn request_for_epoch(
         epoch: GpuEpoch,
         instance: wgpu::Instance,
         compatible_surface: Option<&wgpu::Surface<'_>>,
@@ -390,7 +392,8 @@ impl GpuContext {
         &self.callbacks().ingress.unavailable
     }
 
-    pub(super) fn owner(&self) -> Result<GpuBoundary<'_>, WgpuRenderError> {
+    /// Acquires the exclusive owner boundary for this GPU epoch.
+    pub fn owner(&self) -> Result<GpuBoundary<'_>, WgpuRenderError> {
         self.callbacks().owner()
     }
 
@@ -408,21 +411,44 @@ impl GpuContext {
         owner.poll_once(|| self.device_removed(), |mode| self.device().poll(mode))
     }
 
-    pub(super) fn collect(&self, owner: &GpuBoundary<'_>) -> Result<(), WgpuRenderError> {
+    /// Drains queued GPU callback events while holding the owner boundary.
+    pub fn collect(&self, owner: &GpuBoundary<'_>) -> Result<(), WgpuRenderError> {
         self.bridge_shared_error();
         owner.collect_checking(|| self.device_removed())
     }
 
-    #[cfg(feature = "winit")]
-    pub(super) fn check_device_health(
-        &self,
-        owner: &GpuBoundary<'_>,
-    ) -> Result<(), WgpuRenderError> {
+    /// Checks whether the device epoch is still live and records device loss if removed.
+    pub fn check_device_health(&self, owner: &GpuBoundary<'_>) -> Result<(), WgpuRenderError> {
         owner.check_live()?;
         if self.device_removed() {
             self.callbacks().ingress.device_lost();
         }
         owner.check_live()
+    }
+
+    /// Confirms a frame after a cooperating host hands it off for presentation. The host must
+    /// supply the original window/epoch/geometry stamp and any external texture revision.
+    pub fn confirm_presentation(
+        &self,
+        lease: &WindowSurfaceLease,
+        stamp: WindowPresentationStamp,
+    ) -> Result<bool, WgpuRenderError> {
+        let owner = self.owner()?;
+        let _operation = lease.lock_operations();
+        self.confirm_presentation_owned(&owner, lease, stamp)
+    }
+
+    /// Confirms a presented frame while the caller already holds the epoch owner boundary and
+    /// surface operation lock.
+    pub fn confirm_presentation_owned(
+        &self,
+        owner: &GpuBoundary<'_>,
+        lease: &WindowSurfaceLease,
+        stamp: WindowPresentationStamp,
+    ) -> Result<bool, WgpuRenderError> {
+        self.check_device_health(owner)?;
+        Ok(stamp.gpu_epoch == self.epoch().nonzero()
+            && lease.publish_presented(stamp, self.unavailable_signal()))
     }
 
     fn device_removed(&self) -> bool {
@@ -638,8 +664,8 @@ impl GpuContext {
         }
     }
 
-    #[cfg(feature = "winit")]
-    pub(super) fn retire_on_worker(self, resources: impl Send + 'static) {
+    /// Drops `resources` alongside this context on the GPU retirement worker.
+    pub fn retire_on_worker(self, resources: impl Send + 'static) {
         super::work::retire_on_worker((resources, self));
     }
 }
@@ -736,9 +762,10 @@ pub fn validate_custom_pipeline<T>(
 #[path = "../../tests/unit/gpu/device.rs"]
 mod tests;
 
+/// Returns whether periodic native render stats logging is requested via `NARA_RENDER_STATS=1`.
 #[cfg(feature = "timestamp-support")]
-pub(super) fn render_stats_enabled() -> bool {
-    cfg!(all(feature = "winit", not(target_family = "wasm")))
+pub fn render_stats_enabled() -> bool {
+    cfg!(not(target_family = "wasm"))
         && std::env::var_os("NARA_RENDER_STATS").is_some_and(|v| v == "1")
 }
 /// Returns whether `MULTI_DRAW_INDIRECT_COUNT` is safe to enable on this adapter.

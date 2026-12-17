@@ -16,9 +16,10 @@ use nara_render_core::{
     ViewportRect, build_image_render_frame_packet,
     gpu::{
         GpuContext, GpuDeviceRequirements, RenderInput, RenderReport, Renderer,
-        post_process::HdrSettings, readback_rgba8, write_rgba8_png,
+        post_process::HdrSettings, readback_rgba8,
     },
 };
+use nara_render_host::write_rgba8_png;
 use nara_scene::{
     WorldOriginOffset3d,
     spatial::{GlobalTransform3d, Transform3d},

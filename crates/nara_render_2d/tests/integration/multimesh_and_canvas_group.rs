@@ -20,10 +20,11 @@ use nara_render_2d::{
 use nara_render_core::{
     Extent2d, NormalizedViewport, PostProcessMode, RenderFrameTarget, RenderImage2d,
     RenderImagePacket, RenderPlugin, RenderTarget,
-    gpu::{OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput},
+    gpu::RenderFrameOutput,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin},
 };
 use nara_render_data::ParallaxLayer2d;
+use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
 use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform2d, Visibility};
 
 const WIDTH: u32 = 256;

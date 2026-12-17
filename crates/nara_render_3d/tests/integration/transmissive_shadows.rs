@@ -20,10 +20,9 @@ use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     build_image_render_frame_packet,
-    gpu::{
-        GpuContext, GpuDeviceRequirements, OffscreenRunner, RenderInput, Renderer, write_rgba8_png,
-    },
+    gpu::{GpuContext, GpuDeviceRequirements, RenderInput, Renderer},
 };
+use nara_render_host::{OffscreenRunner, write_rgba8_png};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
 
 use crate::common::ImageReadback;

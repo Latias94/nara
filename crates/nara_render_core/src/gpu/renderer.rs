@@ -42,13 +42,26 @@ use super::{
     submission::{SubmissionBindings, SubmissionPlan},
 };
 
+/// A drawable surface target acquired by a presentation host during frame submission.
+pub trait SurfaceFrameTarget {
+    /// View tied to an immutable borrow of the acquired target.
+    type View<'a>
+    where
+        Self: 'a;
+
+    fn format(&self) -> wgpu::TextureFormat;
+    fn create_view(&self) -> Self::View<'_>;
+    fn texture_view<'a, 'b>(view: &'a Self::View<'b>) -> &'a wgpu::TextureView
+    where
+        Self: 'b;
+}
+
 trait AcquiredSurfaceFrames: Default {
     type Views<'a>
     where
         Self: 'a;
 
     fn create_views(&self) -> Self::Views<'_>;
-    #[cfg(feature = "winit")]
     fn target_view<'a, 'b>(
         _views: &'a Self::Views<'b>,
         _window: WindowId,
@@ -66,15 +79,9 @@ impl AcquiredSurfaceFrames for () {
     fn create_views(&self) -> Self::Views<'_> {}
 }
 
-#[cfg(feature = "winit")]
-impl AcquiredSurfaceFrames for Vec<(WindowId, Extent2d, super::SurfaceFrame<'_>)> {
+impl<F: SurfaceFrameTarget> AcquiredSurfaceFrames for Vec<(WindowId, Extent2d, F)> {
     type Views<'a>
-        = Vec<(
-        WindowId,
-        Extent2d,
-        wgpu::TextureFormat,
-        super::SurfaceFrameView<'a>,
-    )>
+        = Vec<(WindowId, Extent2d, wgpu::TextureFormat, F::View<'a>)>
     where
         Self: 'a;
 
@@ -95,7 +102,7 @@ impl AcquiredSurfaceFrames for Vec<(WindowId, Extent2d, super::SurfaceFrame<'_>)
             .iter()
             .find(|(id, _, _, _)| *id == window)
             .map(|(_, extent, format, view)| RenderTargetView {
-                view: view.view(),
+                view: F::texture_view(view),
                 format: *format,
                 extent: *extent,
             })
@@ -105,22 +112,26 @@ impl AcquiredSurfaceFrames for Vec<(WindowId, Extent2d, super::SurfaceFrame<'_>)
 #[derive(Clone, Copy)]
 enum JobTarget<'a> {
     Attached(RenderTargetView<'a>),
-    #[cfg(feature = "winit")]
     Deferred {
         window: WindowId,
         format: wgpu::TextureFormat,
     },
 }
 
-type PrewarmBudget = (usize, std::time::Duration);
-type PrewarmSlice<'a> = (Option<PrewarmBudget>, &'a mut Option<(usize, usize)>);
+/// Bounds one cooperative startup shader prewarm slice inside [`Renderer::render_desktop_frame`].
+pub struct PrewarmBudget<'a> {
+    pub max_steps: usize,
+    pub expired: &'a mut dyn FnMut() -> bool,
+}
+
+type PrewarmSlice<'a, 'b> = (Option<PrewarmBudget<'a>>, &'b mut Option<(usize, usize)>);
 type SelectedImages<'a> = Option<&'a HashSet<Handle<RenderImage2d>>>;
 
-#[cfg(feature = "winit")]
-pub(super) struct DesktopSubmission<'surface> {
-    pub(super) output: Option<Result<RenderFrameOutput, WgpuRenderError>>,
-    pub(super) acquired: Vec<(WindowId, Extent2d, super::SurfaceFrame<'surface>)>,
-    pub(super) prewarm: Option<(usize, usize)>,
+/// Result of a deferred-acquire frame submission driven by a presentation host.
+pub struct DesktopSubmission<F> {
+    pub output: Option<Result<RenderFrameOutput, WgpuRenderError>>,
+    pub acquired: Vec<(WindowId, Extent2d, F)>,
+    pub prewarm: Option<(usize, usize)>,
 }
 
 /// Immutable view packet and captured stock camera settings for one destination.
@@ -290,8 +301,7 @@ pub struct RenderReport {
     pub work: WgpuNativeWorkStats,
     submission_passes: Vec<crate::graph::PassId>,
     targets: Vec<TargetReport>,
-    #[cfg(feature = "winit")]
-    pub(super) needs_fresh_extraction: HashSet<RenderTarget>,
+    pub needs_fresh_extraction: HashSet<RenderTarget>,
 }
 
 impl RenderReport {
@@ -627,8 +637,8 @@ impl Renderer {
         }
     }
 
-    #[cfg(feature = "winit")]
-    pub(super) fn retire_lost(mut self) -> RenderPassRegistry {
+    /// Clears cached GPU state, retires renderer resources on the worker, and returns the passes.
+    pub fn retire_lost(mut self) -> RenderPassRegistry {
         self.passes.clear_caches();
         let passes = std::mem::take(&mut self.passes);
         let resources = (self.resources, self.canvas, self.post_process);
@@ -724,20 +734,22 @@ impl Renderer {
         self.submit(world, &jobs, Some(frame))
     }
 
-    #[cfg(feature = "winit")]
-    pub(super) fn render_desktop_frame<'surface, E>(
+    /// Validates and submits a frame, acquiring window targets only after preflight succeeds.
+    pub fn render_desktop_frame<F, E>(
         &mut self,
         world: &World,
         frame: &RenderFrame,
         windows: &[(WindowId, Extent2d, wgpu::TextureFormat)],
         images: &HashSet<Handle<RenderImage2d>>,
-        prewarm_budget: Option<(usize, std::time::Duration)>,
+        prewarm_budget: Option<PrewarmBudget<'_>>,
         acquire: impl FnOnce(
             &super::work::GpuBoundary<'_>,
             &[WindowId],
-        )
-            -> Result<Vec<(WindowId, Extent2d, super::SurfaceFrame<'surface>)>, E>,
-    ) -> Result<DesktopSubmission<'surface>, E> {
+        ) -> Result<Vec<(WindowId, Extent2d, F)>, E>,
+    ) -> Result<DesktopSubmission<F>, E>
+    where
+        F: SurfaceFrameTarget,
+    {
         let inputs = RenderInput::capture_batch(world, frame);
         let mut jobs = Vec::with_capacity(inputs.len());
         for input in &inputs {
@@ -783,8 +795,8 @@ impl Renderer {
         })
     }
 
-    #[cfg(feature = "winit")]
-    pub(super) fn redraw_packets(
+    /// Resolves image-target dependency order when re-driving redraws on an existing frame.
+    pub fn redraw_packets(
         &mut self,
         world: &World,
         frame: &RenderFrame,
@@ -1079,7 +1091,7 @@ impl Renderer {
         jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
         frame: Option<&RenderFrame>,
         selected_images: SelectedImages<'_>,
-        prewarm_slice: PrewarmSlice<'_>,
+        prewarm_slice: PrewarmSlice<'_, '_>,
         acquire: impl FnOnce(&super::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
     ) -> Result<(Option<Result<RenderFrameOutput, WgpuRenderError>>, A), E>
     where
@@ -1176,7 +1188,7 @@ impl Renderer {
         world: &World,
         jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
         (prepare_overlays, commit_empty, submission_id): (bool, bool, NonZeroU64),
-        (selected_images, (prewarm_budget, prewarm)): (SelectedImages<'_>, PrewarmSlice<'_>),
+        (selected_images, (prewarm_budget, prewarm)): (SelectedImages<'_>, PrewarmSlice<'_, '_>),
         (context, owner): (&GpuContext, &super::work::GpuBoundary<'_>),
         acquire: impl FnOnce(&super::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
     ) -> Result<(Option<Result<RenderFrameOutput, WgpuRenderError>>, A), E>
@@ -1251,7 +1263,6 @@ impl Renderer {
             for (frame, target) in &jobs {
                 let format = match target {
                     Some(JobTarget::Attached(view)) => view.format,
-                    #[cfg(feature = "winit")]
                     Some(JobTarget::Deferred { format, .. }) => *format,
                     None => match frame.packet.target() {
                         RenderFrameTarget::Image(image) => WgpuImageOutput::format_for(image),
@@ -1294,16 +1305,14 @@ impl Renderer {
                 return Ok((Some(Err(error)), A::default()));
             }
         };
-        #[cfg(feature = "winit")]
-        if let Some((max, slice)) = prewarm_budget {
-            let start = bevy_platform::time::Instant::now();
+        if let Some(budget) = prewarm_budget {
             let mut progress = None;
-            for _ in 0..max.max(1) {
+            for _ in 0..budget.max_steps.max(1) {
                 match self.passes.step_startup_prewarm(context, Some(1)) {
                     Ok(None) => break,
                     Ok(Some(state)) => {
                         progress = Some(state);
-                        if state.0 >= state.1 || start.elapsed() >= slice {
+                        if state.0 >= state.1 || (budget.expired)() {
                             break;
                         }
                     }
@@ -1319,12 +1328,9 @@ impl Renderer {
                 return Ok((None, A::default()));
             }
         }
-        #[cfg(not(feature = "winit"))]
-        let _ = (prewarm_budget, prewarm);
         let needed: Vec<WindowId> = jobs
             .iter()
             .filter_map(|(_, target)| match *target {
-                #[cfg(feature = "winit")]
                 Some(JobTarget::Deferred { window, .. }) => Some(window),
                 _ => None,
             })
@@ -1343,7 +1349,6 @@ impl Renderer {
             let resolved = match target {
                 None => Some(None),
                 Some(JobTarget::Attached(view)) => Some(Some(view)),
-                #[cfg(feature = "winit")]
                 Some(JobTarget::Deferred { window, .. }) => {
                     A::target_view(&views, window).map(Some)
                 }
@@ -1639,7 +1644,6 @@ impl Renderer {
                     .map(|pass| pass.id)
                     .collect(),
                 targets,
-                #[cfg(feature = "winit")]
                 needs_fresh_extraction,
             })
         })();

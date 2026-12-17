@@ -103,8 +103,9 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
 
     use nara_render_core::gpu::{
         ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePipelineSpec,
-        GpuComputeGraph, OffscreenRunner, readback_compute_buffer,
+        GpuComputeGraph, readback_compute_buffer,
     };
+    use nara_render_host::OffscreenRunner;
 
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
     let source = format!(

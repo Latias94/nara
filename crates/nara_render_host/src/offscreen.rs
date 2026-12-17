@@ -1,6 +1,7 @@
 //! Native frame submission, readback, and benchmarking for headless apps.
 
 use std::{
+    cell::RefCell,
     fmt,
     path::Path,
     time::{Duration, Instant},
@@ -11,22 +12,22 @@ use nara_app::{
 };
 use nara_asset::{AssetError, Handle};
 use nara_ecs::World;
-
-#[cfg(feature = "render-diagnostics")]
-use super::RenderDiagnostics;
-use super::{
-    DEFAULT_GPU_TIMEOUT, GpuContext, GpuDeviceRequirements, ReadbackError, RenderFrameOutput,
-    Renderer, WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError, poll_gpu,
-    readback::{readback_image_rgba8_timeout, unpremultiply_srgb_rgba8},
-    write_rgba8_png,
-};
-use crate::{
+use nara_render_core::{
     Extent2d, ExtractedViews, RenderFrame, RenderFrameBuilder, RenderFramePacketError,
     RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d, RenderImagePacket,
     RenderImageTargets,
+    gpu::{
+        DEFAULT_GPU_TIMEOUT, FrameReadback, GpuContext, GpuDeviceRequirements,
+        GpuResidencySnapshot, RenderFrameOutput, RenderPassRegistry, Renderer, WgpuImageOutput,
+        WgpuNativeWorkStats, WgpuRenderError, init_telemetry_resources, poll_gpu,
+    },
 };
+#[cfg(feature = "render-diagnostics")]
+use nara_render_core::{RenderFramePacket, gpu::RenderDiagnostics};
 #[cfg(feature = "timestamp-support")]
-use crate::{RenderTarget, graph::PassId};
+use nara_render_core::{RenderTarget, gpu::SubmissionTicket, graph::PassId};
+
+use crate::png::{ReadbackError, unpremultiply_srgb_rgba8, write_rgba8_png};
 
 /// An image-only frame built from one extraction snapshot, including its target dependencies.
 pub struct OffscreenFrame(RenderFrame);
@@ -270,6 +271,7 @@ impl OffscreenRunnerBuilder {
 pub struct OffscreenRunner {
     runtime: RuntimeInstance,
     renderer: Renderer,
+    readback: RefCell<FrameReadback>,
     primary: Option<Handle<RenderImage2d>>,
     config: OffscreenRunnerConfig,
     frame_index: u64,
@@ -344,7 +346,7 @@ impl OffscreenRunner {
         primary: Option<RenderImagePacket>,
         _config: OffscreenRunnerConfig,
     ) -> Result<(), OffscreenRunnerError> {
-        super::telemetry::init_resources(app)?;
+        init_telemetry_resources(app)?;
         if let Some(image) = primary {
             app.init_resource::<RenderImageTargets>()?
                 .world_mut()?
@@ -371,6 +373,7 @@ impl OffscreenRunner {
         let mut runner = Self {
             runtime: RuntimeInstance::start(app).map_err(OffscreenRunnerError::from)?,
             renderer,
+            readback: RefCell::new(FrameReadback::default()),
             primary,
             config,
             frame_index: 0,
@@ -404,7 +407,7 @@ impl OffscreenRunner {
         &self.renderer
     }
 
-    pub fn residency_snapshot(&self) -> Option<super::GpuResidencySnapshot> {
+    pub fn residency_snapshot(&self) -> Option<GpuResidencySnapshot> {
         self.renderer.residency_snapshot()
     }
 
@@ -525,7 +528,7 @@ impl OffscreenRunner {
             scope.with_world_mut(|world| {
                 let result = renderer.adopt_passes(world);
                 if result.is_err() {
-                    world.remove_non_send::<super::RenderPassRegistry>();
+                    world.remove_non_send::<RenderPassRegistry>();
                 }
                 result
             })
@@ -540,7 +543,7 @@ impl OffscreenRunner {
     fn publish_diagnostics(
         &mut self,
         output: &RenderFrameOutput,
-        primary: Option<&crate::RenderFramePacket>,
+        primary: Option<&RenderFramePacket>,
     ) -> Result<(), OffscreenRunnerError> {
         let outcome = self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
@@ -613,8 +616,13 @@ impl OffscreenRunner {
             .ok_or(OffscreenRunnerError::MissingImage(image))
     }
 
+    /// Returns whether the runner's reusable readback staging buffer is currently populated.
+    pub fn has_cached_readback(&self) -> bool {
+        self.readback.borrow().has_staging_buffer()
+    }
+
     fn read_image(&self, image: &WgpuImageOutput) -> Result<Vec<u8>, OffscreenRunnerError> {
-        Ok(readback_image_rgba8_timeout(
+        Ok(self.readback.borrow_mut().read_image_rgba8(
             self.renderer.context(),
             image,
             self.config.readback_timeout,
@@ -711,7 +719,7 @@ struct TimingSamples {
 
 impl TimingSamples {
     #[cfg(feature = "timestamp-support")]
-    fn record_gpu(&mut self, renderer: &Renderer, ticket: super::SubmissionTicket) {
+    fn record_gpu(&mut self, renderer: &Renderer, ticket: SubmissionTicket) {
         let Some((timing, passes)) = renderer.gpu_timings_for_submission(ticket) else {
             return;
         };

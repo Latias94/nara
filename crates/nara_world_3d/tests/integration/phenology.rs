@@ -189,8 +189,9 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
         Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
         RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewportRect,
         build_image_render_frame_packet,
-        gpu::{GpuContext, RenderInput, Renderer, readback_rgba8, write_rgba8_png},
+        gpu::{GpuContext, RenderInput, Renderer, readback_rgba8},
     };
+    use nara_render_host::write_rgba8_png;
     use nara_scene::{
         EnvironmentHistory3d,
         spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d},

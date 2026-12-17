@@ -15,12 +15,15 @@ use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
     RenderPlugin, RenderTarget, RenderTargetDependency, RenderViewId,
     gpu::{
-        GpuContext, GpuWorkStatus, OffscreenDurationSummary, OffscreenRunner,
-        OffscreenRunnerConfig, OffscreenRunnerError, PooledTextureDescriptor, RenderPass,
-        RenderPassContext, RenderPassRegistry, SteadyStateBudget, TextureCache, WgpuImageOutput,
-        WgpuNativeWorkStats, WgpuRenderError, begin_color_pass, wgpu,
+        GpuContext, GpuWorkStatus, PooledTextureDescriptor, RenderPass, RenderPassContext,
+        RenderPassRegistry, TextureCache, WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
+        begin_color_pass, wgpu,
     },
     graph::PassId,
+};
+use nara_render_host::{
+    OffscreenDurationSummary, OffscreenRunner, OffscreenRunnerConfig, OffscreenRunnerError,
+    SteadyStateBudget,
 };
 
 use crate::gpu::{SharedGpu, instance_descriptor, request_shared_gpu};
@@ -483,13 +486,34 @@ fn check_offscreen_runner(gpu: GpuContext) {
             .frame_index(),
         3
     );
+    assert!(!runner.has_cached_readback());
     assert_eq!(
         runner.readback_primary(&output).unwrap(),
         [255, 0, 0, 255].repeat(17 * 9)
     );
+    assert!(runner.has_cached_readback());
+    let buffers_before = runner
+        .renderer()
+        .context()
+        .device()
+        .get_internal_counters()
+        .hal
+        .buffers
+        .read();
     assert_eq!(
         runner.readback_target(&output, other.image()).unwrap(),
         [0, 255, 0, 255].repeat(17 * 9)
+    );
+    assert_eq!(
+        runner
+            .renderer()
+            .context()
+            .device()
+            .get_internal_counters()
+            .hal
+            .buffers
+            .read(),
+        buffers_before
     );
     let missing = RenderImage2d::allocate_handle().unwrap();
     assert!(

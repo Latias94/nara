@@ -64,10 +64,11 @@ mod native {
         build_image_render_frame_packet,
         gpu::{
             GpuContext, GpuDeviceErrors, RenderInput, RenderPass, RenderPassContext, Renderer,
-            WgpuNativeWorkStats, WgpuRenderError, poll_gpu, readback_rgba8, write_rgba8_png,
+            WgpuNativeWorkStats, WgpuRenderError, poll_gpu, readback_rgba8,
         },
         graph::PassId,
     };
+    use nara_render_host::write_rgba8_png;
     use nara_scene::WorldWind3d;
     use nara_scene::{
         FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,

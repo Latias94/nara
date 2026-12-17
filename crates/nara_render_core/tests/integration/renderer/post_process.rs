@@ -138,13 +138,12 @@ fn write_readback_proof(name: &str, extent: Extent2d, panels: &[&[[u8; 4]]]) {
         }
     }
     let path = directory.join(name);
-    nara_render_core::gpu::write_rgba8_png(
+    crate::write_rgba8_png(
         &path,
         width as u32,
         height as u32,
         bytemuck::cast_slice(&pixels),
-    )
-    .unwrap();
+    );
     println!("Readback proof written to {}", path.display());
 }
 

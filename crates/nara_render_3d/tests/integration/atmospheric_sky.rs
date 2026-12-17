@@ -926,7 +926,7 @@ mod gpu_tests {
     fn capture(name: &str, pixels: &[[u8; 4]]) {
         if let Some(directory) = std::env::var_os("NARA_ATMOSPHERE_TEST_CAPTURES") {
             let path = std::path::Path::new(&directory).join(format!("{name}.png"));
-            nara_render_core::gpu::write_rgba8_png(path, SIDE, SIDE, bytemuck::cast_slice(pixels))
+            nara_render_host::write_rgba8_png(path, SIDE, SIDE, bytemuck::cast_slice(pixels))
                 .unwrap();
         }
     }

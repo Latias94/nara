@@ -581,8 +581,7 @@ impl NativeSceneTest {
 #[ignore = "requires a native Vulkan adapter"]
 fn uniform_cache_reuses_a_working_set_above_512_and_trims_idle_groups() {
     let gpu =
-        nara_render_core::gpu::OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None)
-            .unwrap();
+        nara_render_host::OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
     let device = gpu.device();
     let stride = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(16);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {

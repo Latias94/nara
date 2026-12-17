@@ -11,10 +11,9 @@ use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     build_image_render_frame_packet,
-    gpu::{
-        GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8, write_rgba8_png,
-    },
+    gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8},
 };
+use nara_render_host::write_rgba8_png;
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, WorldWind3d};
 use nara_world_3d::{VolumetricClouds3d, VolumetricGodrays3d, install_world_3d_features};

@@ -23,8 +23,9 @@ use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewportRect,
     build_image_render_frame_packet,
-    gpu::{GpuContext, RenderInput, Renderer, readback_rgba8, write_rgba8_png},
+    gpu::{GpuContext, RenderInput, Renderer, readback_rgba8},
 };
+use nara_render_host::write_rgba8_png;
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
 // Supply source through the runtime reload API so this test also runs in a standalone

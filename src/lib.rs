@@ -76,7 +76,40 @@ pub use nara_post_process_3d as post_process3d;
 ))]
 pub use nara_render_core as render_core;
 #[cfg(feature = "render-wgpu")]
-pub use nara_render_core::gpu as render_wgpu;
+pub use nara_render_host as render_host;
+#[cfg(feature = "render-wgpu")]
+pub mod render_wgpu {
+    pub use nara_render_core::gpu::*;
+    #[cfg(all(
+        feature = "desktop-winit",
+        any(
+            all(target_arch = "wasm32", target_os = "unknown"),
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    ))]
+    pub use nara_render_host::desktop;
+    #[cfg(not(target_family = "wasm"))]
+    pub use nara_render_host::offscreen::*;
+    #[cfg(not(target_family = "wasm"))]
+    pub use nara_render_host::png::write_rgba8_png;
+    pub use nara_render_host::png::{ReadbackError, encode_rgba8_png};
+    #[cfg(all(
+        feature = "desktop-winit",
+        any(
+            not(target_family = "wasm"),
+            all(target_arch = "wasm32", target_os = "unknown")
+        )
+    ))]
+    pub use nara_render_host::surface::{
+        DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame, SurfaceFrameView,
+    };
+}
 #[cfg(any(
     feature = "runtime-2d",
     feature = "render-wgpu",
@@ -295,6 +328,8 @@ pub mod prelude {
     pub use nara_render_data::{
         RENDER_DATA_PLUGIN_ID, RenderDataPlugin, register_render_data_schemas,
     };
+    #[cfg(all(feature = "render-wgpu", not(target_family = "wasm")))]
+    pub use nara_render_host::OffscreenRunner;
     #[cfg(feature = "save")]
     pub use nara_save::prelude::*;
     #[cfg(feature = "scene-3d")]

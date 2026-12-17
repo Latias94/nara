@@ -106,7 +106,6 @@ use std::{
     },
 };
 
-#[cfg(feature = "winit")]
 use std::sync::atomic::AtomicUsize;
 
 use super::WgpuRenderError;
@@ -322,7 +321,7 @@ type RetiredResource = Box<dyn Send + Sync>;
 
 #[derive(Default)]
 struct DeferredRetirement {
-    #[cfg(not(all(target_arch = "wasm32", not(feature = "winit"))))]
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "wasm-retire"))))]
     closed: bool,
     resources: Vec<RetiredResource>,
 }
@@ -451,12 +450,12 @@ impl CallbackIngress {
         }
     }
 
-    #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+    #[cfg(all(target_arch = "wasm32", not(feature = "wasm-retire")))]
     pub(super) fn retire_resource(&self, resource: RetiredResource) {
         retire_on_worker(resource);
     }
 
-    #[cfg(not(all(target_arch = "wasm32", not(feature = "winit"))))]
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "wasm-retire"))))]
     pub(super) fn retire_resource(&self, resource: RetiredResource) {
         let mut retired = lock(&self.retired);
         if retired.closed {
@@ -469,11 +468,11 @@ impl CallbackIngress {
 
     fn take_retired(&self, close: bool) -> Vec<RetiredResource> {
         let mut retired = lock(&self.retired);
-        #[cfg(not(all(target_arch = "wasm32", not(feature = "winit"))))]
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "wasm-retire"))))]
         {
             retired.closed |= close;
         }
-        #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-retire")))]
         let _ = close;
         std::mem::take(&mut retired.resources)
     }
@@ -521,30 +520,32 @@ mod native_retirement {
     }
 }
 
+/// Drops `resource` on the shared native retirement worker thread.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn retire_on_worker(resource: impl Send + 'static) {
+pub fn retire_on_worker(resource: impl Send + 'static) {
     native_retirement::enqueue(move || drop(resource));
 }
 
-#[cfg(all(feature = "winit", any(target_os = "windows", target_os = "linux")))]
-pub(super) fn retire_on_worker_with(retire: impl FnOnce() + Send + 'static) {
+/// Executes a retirement closure on the shared native retirement worker thread.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub fn retire_on_worker_with(retire: impl FnOnce() + Send + 'static) {
     native_retirement::enqueue(retire);
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "winit"))]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-retire"))]
 pub(super) fn retire_on_worker<T: 'static>(resource: T) {
     wasm_bindgen_futures::spawn_local(async move { drop(resource) });
 }
 
-#[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+#[cfg(all(target_arch = "wasm32", not(feature = "wasm-retire")))]
 pub(super) fn retire_on_worker<T: 'static>(resource: T) {
     browser_retirement::defer(resource);
 }
 
-// No-winit hosts use synchronous owner boundaries. Drain at the outermost boundary exit,
-// including close and device loss, and immediately when a lease outlives every boundary.
+// Non-async-retire Wasm hosts use synchronous owner boundaries. Drain at the outermost boundary
+// exit, including close and device loss, and immediately when a lease outlives every boundary.
 // Ingress callbacks only deliver events. GPU resources are dropped outside owner locks.
-#[cfg(any(test, all(target_arch = "wasm32", not(feature = "winit"))))]
+#[cfg(any(test, all(target_arch = "wasm32", not(feature = "wasm-retire"))))]
 mod browser_retirement {
     use std::cell::{Cell, RefCell};
 
@@ -605,7 +606,7 @@ impl PendingWork {
         for submission in submissions.values() {
             submission.result.settle(GpuWorkStatus::Cancelled);
         }
-        #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-retire")))]
         if !submissions.is_empty() {
             retire_on_worker(submissions);
         }
@@ -621,18 +622,17 @@ pub struct GpuCallbackHub {
     owner_active: AtomicBool,
     pub(super) ingress: Arc<CallbackIngress>,
     work: Mutex<PendingWork>,
-    #[cfg(feature = "winit")]
     surface_images: Arc<AtomicUsize>,
 }
 
 impl GpuCallbackHub {
-    pub(super) fn new(epoch: GpuEpoch) -> Self {
+    /// Creates a new callback hub for a GPU epoch.
+    pub fn new(epoch: GpuEpoch) -> Self {
         Self {
             epoch,
             owner_active: AtomicBool::new(false),
             ingress: Arc::default(),
             work: Mutex::default(),
-            #[cfg(feature = "winit")]
             surface_images: Arc::default(),
         }
     }
@@ -663,7 +663,8 @@ impl GpuCallbackHub {
         all || !targets.is_empty()
     }
 
-    pub(super) fn take_redraws(&self) -> (bool, HashSet<RenderTarget>) {
+    /// Takes and clears the global and per-target redraw flags.
+    pub fn take_redraws(&self) -> (bool, HashSet<RenderTarget>) {
         let all = self.ingress.redraw.swap(false, Ordering::AcqRel);
         let targets = std::mem::take(&mut lock(&self.ingress.inbox).target_redraws);
         (all, targets)
@@ -692,11 +693,12 @@ impl GpuCallbackHub {
         })
     }
 
-    pub(super) fn owner(&self) -> Result<GpuBoundary<'_>, WgpuRenderError> {
+    /// Acquires the exclusive owner boundary for this hub.
+    pub fn owner(&self) -> Result<GpuBoundary<'_>, WgpuRenderError> {
         if self.owner_active.swap(true, Ordering::AcqRel) {
             return Err(WgpuRenderError::GpuBoundaryBusy);
         }
-        #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-retire")))]
         browser_retirement::enter();
         Ok(GpuBoundary(self))
     }
@@ -706,8 +708,8 @@ impl GpuCallbackHub {
         !work.submissions.is_empty() || !work.maps.is_empty()
     }
 
-    #[cfg(feature = "winit")]
-    pub(super) fn completed_serial(&self) -> u64 {
+    /// Returns the highest completed submission serial observed by this hub.
+    pub fn completed_serial(&self) -> u64 {
         lock(&self.work).completed_through
     }
 
@@ -734,10 +736,11 @@ impl Drop for GpuCallbackHub {
 }
 
 /// Exclusive GPU owner boundary. Callbacks can deliver events while a boundary is active.
-pub(super) struct GpuBoundary<'hub>(&'hub GpuCallbackHub);
+pub struct GpuBoundary<'hub>(&'hub GpuCallbackHub);
 
 impl GpuBoundary<'_> {
-    pub(super) fn check_live(&self) -> Result<(), WgpuRenderError> {
+    /// Checks that the owning epoch has neither been lost nor closed.
+    pub fn check_live(&self) -> Result<(), WgpuRenderError> {
         self.0.check_live()
     }
 
@@ -782,14 +785,14 @@ impl GpuBoundary<'_> {
         }
     }
 
-    #[cfg(feature = "winit")]
-    pub(super) fn track_surface_image(&self) -> SurfaceImageLease {
+    /// Tracks an acquired swapchain image so surfaces are not reconfigured while it is live.
+    pub fn track_surface_image(&self) -> SurfaceImageLease {
         self.0.surface_images.fetch_add(1, Ordering::Relaxed);
         SurfaceImageLease(Arc::clone(&self.0.surface_images))
     }
 
-    #[cfg(feature = "winit")]
-    pub(super) fn require_no_surface_images(&self) -> Result<(), WgpuRenderError> {
+    /// Fails with [`WgpuRenderError::GpuBoundaryBusy`] if any swapchain image lease is still live.
+    pub fn require_no_surface_images(&self) -> Result<(), WgpuRenderError> {
         self.check_live()?;
         if self.0.surface_images.load(Ordering::Acquire) == 0 {
             Ok(())
@@ -1048,10 +1051,9 @@ impl GpuBoundary<'_> {
     }
 }
 
-#[cfg(feature = "winit")]
-pub(super) struct SurfaceImageLease(Arc<AtomicUsize>);
+/// RAII lease keeping a swapchain image counted as active against its [`GpuCallbackHub`].
+pub struct SurfaceImageLease(Arc<AtomicUsize>);
 
-#[cfg(feature = "winit")]
 impl Drop for SurfaceImageLease {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
@@ -1061,7 +1063,7 @@ impl Drop for SurfaceImageLease {
 impl Drop for GpuBoundary<'_> {
     fn drop(&mut self) {
         self.0.owner_active.store(false, Ordering::Release);
-        #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-retire")))]
         browser_retirement::leave();
     }
 }

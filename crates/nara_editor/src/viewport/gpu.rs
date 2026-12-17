@@ -17,8 +17,9 @@ use nara_editor_gizmo::{
 use nara_render_2d::{gpu::SpriteTilePass, sprite_render::SpriteRenderStats};
 use nara_render_core::gpu::{
     GpuContext, GpuDeviceErrors, RenderInput, RenderReport, Renderer, SharedGpuErrorObserver,
-    TextureCacheStats, WgpuImageOutput, WgpuRenderError, encode_rgba8_png, readback_rgba8,
+    TextureCacheStats, WgpuImageOutput, WgpuRenderError, readback_rgba8,
 };
+use nara_render_host::encode_rgba8_png;
 
 use super::ViewportError;
 

@@ -225,7 +225,7 @@ fn custom_aux_multimesh_draws_three_gpu_lods_and_conservative_bounds() {
             }
             assert!(pixels.iter().all(|p| p[..3] != [255; 3]));
             if let Some(directory) = std::env::var_os("NARA_TEST_VEGETATION_DIR") {
-                nara_render_core::gpu::write_rgba8_png(
+                nara_render_host::write_rgba8_png(
                     std::path::PathBuf::from(directory).join("multimesh_indirect_lod.png"),
                     extent.width,
                     extent.height,

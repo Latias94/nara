@@ -21,10 +21,11 @@ use nara_render_core::{
     gpu::{
         GpuContext, GraphResourceKey, PooledTextureDescriptor, RenderInput, RenderReport, Renderer,
         SubmissionPassContext, SubmissionPassPlan, WgpuImageOutput, WgpuRenderError,
-        post_process::HdrSettings, write_rgba8_png,
+        post_process::HdrSettings,
     },
 };
 use nara_render_data::{RenderLayers, geometry::MeshBuilder3d};
+use nara_render_host::write_rgba8_png;
 use nara_scene::{
     EnvironmentFrame3d, EnvironmentHistory3d, WorldWind3d,
     spatial::{Spatial3dPlugin, SpatialPlugin, Transform3d},

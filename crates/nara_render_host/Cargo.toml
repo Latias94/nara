@@ -1,0 +1,75 @@
+[package]
+name = "nara_render_host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Window presentation, swapchain surface lifecycle, offscreen runner, and PNG encoding for Nara."
+
+[dependencies]
+bevy_platform = { workspace = true, optional = true, features = ["std"] }
+nara_app = { workspace = true, optional = true }
+nara_asset = { workspace = true, optional = true }
+nara_core = { workspace = true, optional = true }
+nara_ecs = { workspace = true, optional = true }
+nara_render_core = { workspace = true, optional = true, features = ["wgpu"] }
+nara_render_settings = { workspace = true, optional = true }
+nara_window = { workspace = true, optional = true, features = ["runtime"] }
+thiserror.workspace = true
+wgpu = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+crc32fast = { version = "1.5", optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
+pollster = { workspace = true, optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+bevy_platform = { workspace = true, features = ["std", "web"], optional = true }
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))'.dependencies]
+wgpu = { workspace = true, features = ["fragile-send-sync-non-atomic-wasm"], optional = true }
+
+[dev-dependencies]
+nara_app = { workspace = true, features = ["diagnostics"] }
+nara_asset = { workspace = true, features = ["runtime"] }
+nara_core.workspace = true
+nara_ecs.workspace = true
+nara_render_core = { workspace = true, features = ["wgpu"] }
+nara_window = { workspace = true, features = ["runtime"] }
+wgpu.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+image.workspace = true
+pollster.workspace = true
+
+[features]
+default = []
+png = ["dep:crc32fast", "dep:flate2", "dep:nara_core"]
+wgpu = [
+    "dep:nara_app",
+    "dep:nara_asset",
+    "dep:nara_ecs",
+    "dep:nara_render_core",
+    "dep:nara_render_settings",
+    "dep:nara_window",
+    "dep:wgpu",
+]
+offscreen = ["wgpu", "png"]
+timestamp-support = ["wgpu", "nara_render_core/timestamp-support"]
+gpu-timestamps = ["timestamp-support", "nara_render_core/gpu-timestamps"]
+render-diagnostics = ["gpu-timestamps", "nara_render_core/render-diagnostics"]
+winit = [
+    "wgpu",
+    "timestamp-support",
+    "nara_render_core/wasm-retire",
+    "nara_window/winit",
+    "dep:bevy_platform",
+    "dep:pollster",
+    "dep:js-sys",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+]

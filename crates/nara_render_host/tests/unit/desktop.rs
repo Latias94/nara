@@ -2,7 +2,7 @@ use nara_core::Mat3;
 use nara_ecs::Entity;
 use nara_window::{WindowPlugin, WindowResolution};
 
-use crate::{
+use nara_render_core::{
     ExtractedView, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
     RenderPlugin, RenderTarget, RenderTargetDependency, RenderViewId, ViewDimension, ViewLoadOp,
     ViewMapping2d, ViewportRect, WorldCanvas, view::AdditionalViews,
@@ -106,14 +106,9 @@ fn present_pacing_excludes_primary_downtime_while_secondary_keeps_presenting() {
 
 #[test]
 fn a1_fake_windows_skip_non_ready_surfaces_and_reject_stale_geometry() {
-    use crate::{
-        WorldPointer,
-        gpu::{
-            GpuCallbackHub, GpuEpoch,
-            surface::{acquisition_boundary, configuration_boundary},
-        },
-    };
+    use crate::surface::{acquisition_boundary, configuration_boundary};
     use nara_ecs::bevy_ecs::system::SystemState;
+    use nara_render_core::{WorldPointer, gpu::GpuCallbackHub};
     use nara_window::{WindowImeRect, WindowImeState, backend::WindowHandleProvider};
     use std::sync::atomic::AtomicBool;
 
@@ -128,7 +123,7 @@ fn a1_fake_windows_skip_non_ready_surfaces_and_reject_stale_geometry() {
     }
     let (first_owner, first_lease) = handles.acquire_surface(first).unwrap().into_parts();
     let (_sibling_owner, sibling_lease) = handles.acquire_surface(sibling).unwrap().into_parts();
-    let epoch = GpuEpoch::next().unwrap();
+    let epoch = DeviceLifecycle::default().begin_request().unwrap();
     let hub = GpuCallbackHub::new(epoch);
     let signal = Arc::new(AtomicBool::new(false));
     let mut calls = BTreeMap::<WindowId, (usize, usize)>::new();
@@ -166,10 +161,7 @@ fn a1_fake_windows_skip_non_ready_surfaces_and_reject_stale_geometry() {
                 owner.require_no_surface_images(),
                 Err(WgpuRenderError::GpuBoundaryBusy)
             ));
-            let ticket = owner.reserve_submission(Vec::new()).unwrap();
-            hub.ingress
-                .enqueue(super::super::work::GpuEvent::Verified(ticket.ticket()));
-            owner.collect().unwrap();
+            owner.check_live().unwrap();
         }
         drop(images);
         stamps
@@ -372,10 +364,10 @@ fn capture_keeps_world_canvas_and_surface_at_distinct_extents() {
 #[test]
 fn camera_free_capture_uses_window_space_for_any_overlay() {
     struct Overlay;
-    impl super::super::RenderPass for Overlay {
+    impl nara_render_core::gpu::RenderPass for Overlay {
         fn execute(
             &mut self,
-            _: &mut super::super::RenderPassContext<'_>,
+            _: &mut nara_render_core::gpu::RenderPassContext<'_>,
         ) -> Result<(), WgpuRenderError> {
             Ok(())
         }
@@ -394,7 +386,7 @@ fn camera_free_capture_uses_window_space_for_any_overlay() {
     );
     let mut passes = RenderPassRegistry::default();
     passes
-        .register_overlay(crate::graph::PassId("test.overlay"), Overlay)
+        .register_overlay(nara_render_core::graph::PassId("test.overlay"), Overlay)
         .unwrap();
     let frame = capture_desktop_frame(world, runtime.generation(), 1, [window], Some(&passes))
         .unwrap()
@@ -476,7 +468,7 @@ fn maintenance_without_a_native_surface_cannot_publish_a_frame() {
 
 #[test]
 fn gpu_occlusion_retries_and_recovers_without_a_platform_callback() {
-    use crate::gpu::{GpuEpoch, surface::transient_occlusion};
+    use crate::surface::transient_occlusion;
     use nara_window::backend::WindowHandleProvider;
     use std::sync::atomic::AtomicBool;
 
@@ -506,7 +498,10 @@ fn gpu_occlusion_retries_and_recovers_without_a_platform_callback() {
     let stamp = lease.ready().unwrap().stamp;
     let presentation = WindowPresentationStamp {
         surface: stamp,
-        gpu_epoch: GpuEpoch::next().unwrap().nonzero(),
+        gpu_epoch: DeviceLifecycle::default()
+            .begin_request()
+            .unwrap()
+            .nonzero(),
         frame_index: 1,
         presentation_sequence: 1,
         external_texture_revision: None,
@@ -557,7 +552,7 @@ fn gpu_occlusion_retries_and_recovers_without_a_platform_callback() {
 #[ignore = "requires a native WGPU adapter"]
 fn a_lost_device_retires_its_epoch_without_closing_the_runtime() {
     let mut runtime = desktop_runtime(None, true);
-    let context = crate::prepare_tests::gpu::isolated_gpu(None, Default::default());
+    let context = crate::test_support::gpu::isolated_gpu(None, Default::default());
     context.device().destroy();
     let mut driver = DesktopPresentationDriver {
         renderer: Some(Renderer::new(context)),
@@ -587,7 +582,7 @@ fn a_lost_device_retires_its_epoch_without_closing_the_runtime() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn duplicate_late_registration_preserves_the_active_desktop_registry() {
-    use crate::{
+    use nara_render_core::{
         gpu::{RenderPass, RenderPassContext},
         graph::PassId,
     };
@@ -599,7 +594,7 @@ fn duplicate_late_registration_preserves_the_active_desktop_registry() {
         }
     }
 
-    let context = crate::prepare_tests::gpu::shared_gpu(None);
+    let context = crate::test_support::gpu::shared_gpu(None);
     let mut renderer = Renderer::new(context);
     let id = PassId("test.original");
     renderer.passes_mut().register_overlay(id, Overlay).unwrap();
@@ -650,7 +645,7 @@ fn wait_redraw_propagates_from_an_image_through_consumers_only() {
     };
     let views = ExtractedViews::default();
     let mut builder = RenderFrameBuilder::new(
-        crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        nara_render_core::RenderFrameSourceGeneration::try_acquire().unwrap(),
         1,
         &views,
     );
@@ -685,11 +680,11 @@ fn wait_redraw_propagates_from_an_image_through_consumers_only() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn render_stats_enables_desktop_pass_timing() {
-    use crate::{
+    use nara_render_core::{
         RenderFrameSourceGeneration, build_image_render_frame_packet,
         gpu::{GpuProfilerConfig, RenderInput},
     };
-    if !crate::gpu::device::render_stats_enabled() {
+    if !nara_render_core::gpu::render_stats_enabled() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -741,7 +736,7 @@ fn render_stats_enables_desktop_pass_timing() {
     let (_, report) = renderer
         .render_to_image(&world, &RenderInput::capture(&world, packet))
         .unwrap();
-    crate::prepare_tests::gpu::wait_for_submission(
+    crate::test_support::gpu::wait_for_submission(
         renderer.context(),
         &report.ticket,
         Duration::from_secs(5),
@@ -900,7 +895,7 @@ fn gpu_busy_retry_wakes_immediately_without_disturbing_surface_retries() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn render_desktop_frame_preflight_targets_busy_skips_surface_acquire() {
-    use crate::{
+    use nara_render_core::{
         RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, WorldCanvas,
         build_image_render_frame_packet,
         gpu::{RenderInput, RenderMemoryBudget},
@@ -910,7 +905,7 @@ fn render_desktop_frame_preflight_targets_busy_skips_surface_acquire() {
     let mut runtime = desktop_runtime(WorldCanvas::new(extent.width, extent.height), true);
     runtime.drive(Duration::ZERO).unwrap();
     let generation = runtime.generation();
-    let mut renderer = Renderer::new(crate::prepare_tests::gpu::isolated_gpu(
+    let mut renderer = Renderer::new(crate::test_support::gpu::isolated_gpu(
         None,
         Default::default(),
     ));
@@ -969,7 +964,7 @@ fn render_desktop_frame_preflight_targets_busy_skips_surface_acquire() {
                         None,
                         |_owner, _needed| {
                             acquire_called = true;
-                            Ok::<_, AppRunError>(Vec::new())
+                            Ok::<Vec<(_, _, crate::SurfaceFrame<'_>)>, AppRunError>(Vec::new())
                         },
                     )
                     .unwrap();
@@ -992,9 +987,12 @@ fn render_desktop_frame_preflight_targets_busy_skips_surface_acquire() {
 fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
     use std::{cell::Cell, rc::Rc};
 
-    use crate::{
+    use nara_render_core::{
         ViewPipelineId, WorldCanvas,
-        gpu::{RenderPassContext, RenderViewPass, ViewGraph, ViewPassResources, ViewStepId},
+        gpu::{
+            PrewarmBudget, RenderPassContext, RenderViewPass, ViewGraph, ViewPassResources,
+            ViewStepId,
+        },
     };
 
     struct StubPrewarmPass {
@@ -1040,7 +1038,7 @@ fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
     let mut runtime = desktop_runtime(WorldCanvas::new(extent.width, extent.height), true);
     runtime.drive(Duration::ZERO).unwrap();
     let generation = runtime.generation();
-    let mut renderer = Renderer::new(crate::prepare_tests::gpu::isolated_gpu(
+    let mut renderer = Renderer::new(crate::test_support::gpu::isolated_gpu(
         None,
         Default::default(),
     ));
@@ -1070,6 +1068,7 @@ fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
                 let frame = capture_desktop_frame(world, generation, 1, [window], None)
                     .unwrap()
                     .unwrap();
+                let mut expired = || false;
                 let submission = renderer
                     .render_desktop_frame(
                         world,
@@ -1080,10 +1079,13 @@ fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
                             wgpu::TextureFormat::Bgra8UnormSrgb,
                         )],
                         &HashSet::new(),
-                        Some((1, Duration::from_secs(1))),
+                        Some(PrewarmBudget {
+                            max_steps: 1,
+                            expired: &mut expired,
+                        }),
                         |_owner, _needed| {
                             acquire_called = true;
-                            Ok::<_, AppRunError>(Vec::new())
+                            Ok::<Vec<(_, _, crate::SurfaceFrame<'_>)>, AppRunError>(Vec::new())
                         },
                     )
                     .unwrap();

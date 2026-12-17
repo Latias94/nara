@@ -112,11 +112,12 @@ mod native {
         RenderViewId, ViewLoadOp, ViewportRect,
         gpu::{
             GpuContext, RenderInput, RenderPass, RenderPassContext, Renderer, WgpuNativeWorkStats,
-            WgpuRenderError, readback_rgba8, write_rgba8_png,
+            WgpuRenderError, readback_rgba8,
         },
         graph::PassId,
     };
     use nara_render_data::RenderLayers;
+    use nara_render_host::write_rgba8_png;
     use nara_scene::spatial::{
         GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, SpatialPlugin, Transform3d,
     };

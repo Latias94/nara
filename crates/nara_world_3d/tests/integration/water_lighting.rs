@@ -157,7 +157,7 @@ impl Offscreen {
         if let Some(directory) = std::env::var_os("NARA_WORLD_3D_TEST_CAPTURES") {
             let extent = self.image.extent();
             let path = Path::new(&directory).join(format!("{name}.png"));
-            nara_render_core::gpu::write_rgba8_png(
+            nara_render_host::write_rgba8_png(
                 path,
                 extent.width,
                 extent.height,

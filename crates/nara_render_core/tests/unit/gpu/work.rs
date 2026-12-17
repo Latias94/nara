@@ -551,3 +551,27 @@ fn native_work_stats_charge_intentional_descriptor_creation() {
         (1, 1)
     );
 }
+
+#[test]
+fn surface_image_lease_blocks_reconfigure_while_allowing_verified_submissions() {
+    let epoch = GpuEpoch::next().unwrap();
+    let hub = GpuCallbackHub::new(epoch);
+    let image = {
+        let owner = hub.owner().unwrap();
+        assert!(matches!(hub.owner(), Err(WgpuRenderError::GpuBoundaryBusy)));
+        owner.track_surface_image()
+    };
+    {
+        let owner = hub.owner().unwrap();
+        assert!(matches!(
+            owner.require_no_surface_images(),
+            Err(WgpuRenderError::GpuBoundaryBusy)
+        ));
+        let ticket = owner.reserve_submission(Vec::new()).unwrap();
+        hub.ingress.enqueue(GpuEvent::Verified(ticket.ticket()));
+        owner.collect().unwrap();
+        assert_eq!(ticket.status(), GpuWorkStatus::Complete);
+    }
+    drop(image);
+    hub.owner().unwrap().require_no_surface_images().unwrap();
+}

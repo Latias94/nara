@@ -5,11 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Shared wgpu device, render graph, texture cache, and offscreen runner for Nara."
+description = "Shared wgpu device, render graph, and texture cache for Nara."
 
 [dependencies]
 bcdec_rs = { version = "=0.2.1", optional = true }
-bevy_platform = { workspace = true, optional = true, features = ["std"] }
 blake3.workspace = true
 bytemuck = { workspace = true, optional = true }
 encase = { workspace = true, optional = true }
@@ -30,17 +29,12 @@ nara_shader_build.workspace = true
 wgpu = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-crc32fast = { version = "1.5", optional = true }
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
 pollster = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 image.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-bevy_platform = { workspace = true, features = ["std", "web"], optional = true }
-js-sys = { workspace = true, optional = true }
-wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))'.dependencies]
@@ -65,9 +59,9 @@ material = ["nara_render_frame/material", "dep:bytemuck", "dep:encase", "dep:gla
 shader-wesl = ["nara_render_frame/shader-wesl", "nara_shader_build/wesl"]
 authoring = ["nara_render_frame/authoring", "dep:serde", "nara_asset/authoring"]
 render-prepare = ["image", "nara_render_frame/render-prepare"]
-wgpu = ["runtime", "nara_app/diagnostics", "material", "dep:nara_render_settings", "dep:bcdec_rs", "dep:crc32fast", "dep:flate2", "dep:pollster", "dep:wgpu"]
+wgpu = ["runtime", "nara_app/diagnostics", "material", "dep:nara_render_settings", "dep:bcdec_rs", "dep:pollster", "dep:wgpu"]
 gpu-timestamps = ["timestamp-support"]
 timestamp-support = ["wgpu"]
 render-diagnostics = ["gpu-timestamps"]
-winit = ["timestamp-support", "nara_window/winit", "dep:bevy_platform", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
+wasm-retire = ["wgpu", "dep:wasm-bindgen-futures"]
 debug-draw = ["runtime", "nara_render_frame/debug-draw"]

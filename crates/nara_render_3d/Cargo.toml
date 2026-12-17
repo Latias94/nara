@@ -57,6 +57,7 @@ nara_post_process_3d.workspace = true
 nara_shader_build.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nara_render_host = { workspace = true, features = ["offscreen"] }
 nara_vfx_3d = { workspace = true, features = ["wgpu"] }
 
 [build-dependencies]

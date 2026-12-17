@@ -10,10 +10,10 @@ use nara::{
         build_image_render_frame_packet,
         gpu::{
             GpuContext, RenderInput, Renderer, WgpuImageOutput, WgpuNativeWorkStats,
-            post_process::HdrSettings, readback_rgba8, write_rgba8_png,
+            post_process::HdrSettings, readback_rgba8,
         },
     },
-    render_wgpu::wgpu,
+    render_wgpu::{wgpu, write_rgba8_png},
     render3d::{
         AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, PointLight, Projection3d, geometry,
     },

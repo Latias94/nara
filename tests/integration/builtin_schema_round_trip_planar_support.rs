@@ -9,9 +9,10 @@ use nara_render_core::{
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewPipelineId, ViewportRect,
     gpu::{
         GpuContext, RenderFrameOutput, RenderReport, Renderer, TextureReadback, WgpuImageOutput,
-        poll_gpu, readback_rgba8, wgpu, write_rgba8_png,
+        poll_gpu, readback_rgba8, wgpu,
     },
 };
+use nara_render_host::write_rgba8_png;
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 use nara_world_3d::{
     PlanarReflectionView3d, WaterPlanarReflectionRig3d, install_world_3d_features,

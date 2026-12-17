@@ -563,7 +563,7 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
     assert_eq!(pixel(52, 102), &[0x38, 0xa8, 0x89, 0xff]);
     assert_eq!(pixel(272, 120), &[0x24, 0x37, 0x59, 0xff]);
     if let Some(path) = std::env::var_os("NARA_UI_CAPTURE_PNG") {
-        nara_render_core::gpu::write_rgba8_png(path, extent.width, extent.height, &pixels).unwrap();
+        nara_render_host::write_rgba8_png(path, extent.width, extent.height, &pixels).unwrap();
     }
 }
 

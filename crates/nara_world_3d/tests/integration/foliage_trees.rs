@@ -724,10 +724,11 @@ mod gpu {
         ViewLoadOp, ViewportRect,
         gpu::{
             GpuContext, PooledTextureDescriptor, RenderReport, Renderer, WgpuImageOutput,
-            WgpuRenderError, post_process::HdrSettings, write_rgba8_png,
+            WgpuRenderError, post_process::HdrSettings,
         },
     };
     use nara_render_data::{MaterialInstanceData3d, RenderLayers};
+    use nara_render_host::write_rgba8_png;
     use nara_scene::WorldWind3d;
     use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d};
     use nara_world_3d::{

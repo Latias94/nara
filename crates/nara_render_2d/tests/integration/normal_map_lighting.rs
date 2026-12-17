@@ -25,11 +25,10 @@ use nara_render_2d::{
 use nara_render_core::{
     Extent2d, ExtractedViews, PostProcessMode, RenderImage2d, RenderImagePacket,
     RenderImageTargets, RenderPlugin, RenderTarget, build_image_render_frame_packet,
-    gpu::{
-        GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8, write_rgba8_png,
-    },
+    gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8},
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin},
 };
+use nara_render_host::write_rgba8_png;
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
 
 const WIDTH: u32 = 192;

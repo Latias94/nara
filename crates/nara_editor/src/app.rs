@@ -18,7 +18,8 @@ use fret_render::UiSurface;
 use fret_wgpu::{BackdropSource, FrameStats, PassTargetKey, UiRenderPass};
 use nara_editor_core::{play::PlayControl, viewport::ToolMode};
 use nara_project::workflow::ProjectTrust;
-use nara_render_core::gpu::{encode_rgba8_png, readback_rgba8};
+use nara_render_core::gpu::readback_rgba8;
+use nara_render_host::encode_rgba8_png;
 
 use crate::{
     blueprints::{find_key, mount_pane_surface},

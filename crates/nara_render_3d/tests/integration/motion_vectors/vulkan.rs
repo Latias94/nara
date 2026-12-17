@@ -23,12 +23,15 @@ use nara_render_core::{
     RenderImageTargets, RenderPlugin, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping3d,
     ViewportRect,
     gpu::{
-        GpuWorkStatus, GraphPass, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig,
-        OffscreenRunnerError, PooledTextureDescriptor, PostProcessPass, PostProcessStage,
+        GpuWorkStatus, GraphPass, PooledTextureDescriptor, PostProcessPass, PostProcessStage,
         RenderFrameOutput, RenderPassContext, RenderPassRegistry, Renderer, ViewFrameContext3d,
-        WgpuRenderError, begin_color_pass, render_offscreen_frame, write_rgba8_png,
+        WgpuRenderError, begin_color_pass,
     },
     graph::PassId,
+};
+use nara_render_host::{
+    OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig, OffscreenRunnerError,
+    render_offscreen_frame, write_rgba8_png,
 };
 use nara_scene::spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin, Transform3d};
 

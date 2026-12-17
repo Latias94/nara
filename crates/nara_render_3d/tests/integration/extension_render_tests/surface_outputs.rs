@@ -6,8 +6,9 @@ use nara_render_3d::{
 };
 use nara_render_core::{
     RenderFrameTarget,
-    gpu::{OffscreenRunner, RasterPipeline, depth_state, write_rgba8_png},
+    gpu::{RasterPipeline, depth_state},
 };
+use nara_render_host::{OffscreenRunner, write_rgba8_png};
 
 use super::*;
 

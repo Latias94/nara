@@ -548,7 +548,6 @@ impl RenderPassRegistry {
         }
     }
 
-    #[cfg(feature = "winit")]
     pub(in crate::gpu) fn step_startup_prewarm(
         &mut self,
         gpu: &GpuContext,
@@ -796,8 +795,8 @@ impl RenderPassRegistry {
         }
     }
 
-    #[cfg(feature = "winit")]
-    pub(in crate::gpu) fn revoke_image_presentations(&mut self, world: &mut World) {
+    /// Notifies presentation hooks that all published image targets were invalidated.
+    pub fn revoke_image_presentations(&mut self, world: &mut World) {
         for presented in std::mem::take(&mut self.image_outputs) {
             self.notify_image_invalidated(world, presented.image, Some(presented.stamp));
         }

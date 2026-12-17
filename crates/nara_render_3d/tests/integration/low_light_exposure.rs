@@ -215,7 +215,7 @@ fn low_light_toe_retains_starry_night_and_bright_to_dim_adaptation() {
             ("night-unbiased.png", night_unbiased),
             ("night-protected.png", protected_night),
         ] {
-            nara_render_core::gpu::write_rgba8_png(
+            nara_render_host::write_rgba8_png(
                 std::path::Path::new(&directory).join(name),
                 extent.width,
                 extent.height,

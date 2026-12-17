@@ -333,7 +333,7 @@ impl PluginGroup for DefaultPlugins {
                 let plugins = plugins
                     .add_definition(nara_window::plugin(Some(window)))
                     .add_default::<nara_render_core::RenderPlugin>()
-                    .add_default::<nara_render_core::gpu::desktop::DesktopPresentationPlugin>();
+                    .add_default::<nara_render_host::desktop::DesktopPresentationPlugin>();
                 #[cfg(feature = "presentation-2d")]
                 let plugins = plugins
                     .add_default::<nara_render_core::image::ImagePreparePlugin>()

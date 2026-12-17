@@ -19,11 +19,11 @@ use nara_render_3d::{
 use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
     RenderPlugin, RenderTarget, ViewportRect,
-    gpu::{
-        BloomSettings, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig,
-        RenderFrameOutput, post_process::HdrSettings, write_rgba8_png,
-    },
+    gpu::{BloomSettings, RenderFrameOutput, post_process::HdrSettings},
     graph::PassId,
+};
+use nara_render_host::{
+    OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig, write_rgba8_png,
 };
 use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin, Transform3d};
 

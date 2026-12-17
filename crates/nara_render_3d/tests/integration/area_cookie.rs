@@ -17,10 +17,11 @@ use nara_render_core::{
     RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     build_image_render_frame_packet,
     gpu::{
-        GpuContext, GpuDeviceRequirements, OffscreenRunner, RenderInput, RenderReport, Renderer,
+        GpuContext, GpuDeviceRequirements, RenderInput, RenderReport, Renderer,
         post_process::HdrSettings,
     },
 };
+use nara_render_host::OffscreenRunner;
 use nara_scene::spatial::{
     ChildOf, GlobalTransform3d, InheritedVisibility, Transform3d, Visibility, propagate_spatial_3d,
     register_spatial_3d,
