@@ -1,11 +1,7 @@
 use std::{collections::BTreeMap, error::Error};
 
 use nara::{
-    asset::{
-        AssetProductRef, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
-        model::MeshTopology,
-        source::{MemoryAssetSource, asset_product_path},
-    },
+    asset::{AssetProductRef, model::MeshTopology},
     pbr_shader::{
         Material3dShaderAsset, MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry,
         PsoPassMask,
@@ -83,21 +79,10 @@ impl FoundryPrewarm {
         })
     }
 
-    /// The window runner owns the device. Supply the same inventory through its startup seam.
-    pub fn queue_for_window(self, pass: &mut Gpu3dPass) -> Result<(), Box<dyn Error>> {
-        let mut memory = MemoryAssetSource::new();
-        for (&reference, shader) in &self.shaders {
-            memory.insert(&asset_product_path(reference), shader.encode_cooked()?)?;
-        }
-        let source = RuntimeAssetSource::from_memory_products(
-            RuntimeAssetMode::Cooked,
-            memory,
-            self.shaders
-                .keys()
-                .map(|&reference| (reference, NpakEntryKind::Material3dShader)),
-        );
-        pass.set_pso_manifest(self.manifest, &source);
-        Ok(())
+    /// The window runner owns the device. Supply the already-validated shaders directly so
+    /// startup prewarm does not re-encode or re-validate them through a cooked asset source.
+    pub fn queue_for_window(self, pass: &mut Gpu3dPass) {
+        pass.set_pso_manifest_with_shaders(self.manifest, self.shaders);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

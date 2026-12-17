@@ -214,7 +214,7 @@ pub fn setup_foundry(
                 .ok_or("missing stock 3D view pass")?;
             install_stock_features(pass3d);
             if interactive && let Some(inventory) = prewarm.take() {
-                inventory.queue_for_window(pass3d)?;
+                inventory.queue_for_window(pass3d);
             }
         }
 
