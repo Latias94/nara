@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
 };
 
 use nara_asset::{AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource};
@@ -51,6 +51,12 @@ pub(super) struct StartupPrewarm {
     waiting: HashMap<AssetProductRef, Vec<(ViewDemand, PsoManifestEntry)>>,
     epoch: Option<GpuEpoch>,
     capacity: super::pipeline::WarmCapacity,
+    queue: VecDeque<(
+        super::pipeline::MaterialPipelineKey,
+        super::pipeline::PassPipeline,
+    )>,
+    completed: usize,
+    total: usize,
     #[cfg(test)]
     pub(super) runs: usize,
     #[cfg(test)]
@@ -129,6 +135,9 @@ impl Gpu3dPass {
             waiting: HashMap::new(),
             epoch: None,
             capacity: Default::default(),
+            queue: VecDeque::new(),
+            completed: 0,
+            total: 0,
             #[cfg(test)]
             runs: 0,
             #[cfg(test)]
@@ -137,8 +146,16 @@ impl Gpu3dPass {
     }
 
     pub(super) fn prewarm_startup(&mut self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
+        self.step_startup_prewarm(gpu, None).map(|_| ())
+    }
+
+    pub(super) fn step_startup_prewarm(
+        &mut self,
+        gpu: &GpuContext,
+        budget: Option<usize>,
+    ) -> Result<Option<(usize, usize)>, WgpuRenderError> {
         let Some(prewarm) = &mut self.startup_prewarm else {
-            return Ok(());
+            return Ok(None);
         };
         if gpu.is_lost() {
             return Err(WgpuRenderError::DeviceLost);
@@ -148,64 +165,118 @@ impl Gpu3dPass {
         if prewarm.epoch != Some(gpu.epoch()) {
             prewarm.epoch = Some(gpu.epoch());
             prewarm.capacity = Default::default();
+            prewarm.queue.clear();
+            prewarm.completed = 0;
+            prewarm.total = 0;
             prewarm.waiting.clear();
             target.pending.clone_from(&target.seen);
         }
-        if target.pending.is_empty() {
+        if target.pending.is_empty() && prewarm.queue.is_empty() {
             if let Some(device) = self.gpu.as_mut() {
                 device.pipelines.poll_groups(self.frame);
             }
-            return Ok(());
+            prewarm.completed = 0;
+            prewarm.total = 0;
+            return Ok(None);
         }
         let mut prewarm = self
             .startup_prewarm
             .take()
             .expect("startup prewarm configured");
-        let target = prewarm.target.get_mut();
-        #[cfg(test)]
-        {
-            prewarm.runs += 1;
-        }
-        let mut plan = super::pipeline::WarmPlan::default();
-        let result = target.pending.iter().try_for_each(|(&view, rows)| {
-            let (format, samples, demand) = view;
-            let target = PsoPrewarmTarget {
-                color_formats: vec![format],
-                sample_counts: vec![samples],
-            };
-            let entries: Vec<_> = rows.iter().copied().collect();
-            #[cfg(test)]
-            {
-                prewarm.rows_processed += entries.len();
-            }
-            let indirect = self.prepare_prewarm(gpu, &entries, &target, Some(demand))?;
-            for &row in &entries {
-                if let Some(reference) = row.custom_shader
-                    && prewarm.unresolved.contains(&reference)
+        let frame = self.frame;
+        let result = (|| {
+            let target = prewarm.target.get_mut();
+            if !target.pending.is_empty() {
+                #[cfg(test)]
                 {
+                    prewarm.runs += 1;
+                }
+                let mut plan = super::pipeline::WarmPlan::default();
+                for (&view, rows) in &target.pending {
+                    let (format, samples, demand) = view;
+                    let prewarm_target = PsoPrewarmTarget {
+                        color_formats: vec![format],
+                        sample_counts: vec![samples],
+                    };
+                    let entries: Vec<_> = rows.iter().copied().collect();
+                    #[cfg(test)]
+                    {
+                        prewarm.rows_processed += entries.len();
+                    }
+                    let indirect =
+                        self.prepare_prewarm(gpu, &entries, &prewarm_target, Some(demand))?;
+                    for &row in &entries {
+                        if let Some(reference) = row.custom_shader
+                            && prewarm.unresolved.contains(&reference)
+                        {
+                            prewarm
+                                .waiting
+                                .entry(reference)
+                                .or_default()
+                                .push((view, row));
+                        }
+                    }
+                    plan.collect(
+                        &entries,
+                        &prewarm_target,
+                        |reference| prewarm.shaders.get(&reference),
+                        indirect,
+                        Some(demand),
+                    );
+                }
+                if budget.is_none() && prewarm.queue.is_empty() {
+                    self.device_data(gpu).pipelines.submit_prewarm(
+                        plan,
+                        frame,
+                        &mut prewarm.capacity,
+                    );
+                    target.pending.clear();
+                    prewarm.completed = 0;
+                    prewarm.total = 0;
+                    return Ok(None);
+                }
+                prewarm.total += self.device_data(gpu).pipelines.enqueue_prewarm(
+                    plan,
+                    &mut prewarm.capacity,
+                    &mut prewarm.queue,
+                );
+                target.pending.clear();
+            }
+            let pipelines = &mut self.device_data(gpu).pipelines;
+            pipelines.poll_groups(frame);
+            let limit = budget.map(|n| n.max(1));
+            let mut compiled = 0;
+            let mut stepped = false;
+            while limit.is_none_or(|n| compiled < n)
+                && let Some((key, pass)) = prewarm.queue.pop_front()
+            {
+                let shader = key.is_custom().then(|| {
                     prewarm
-                        .waiting
-                        .entry(reference)
-                        .or_default()
-                        .push((view, row));
+                        .shaders
+                        .values()
+                        .map(Material3dShaderAsset::compiled)
+                        .find(|shader| key.matches_custom(shader))
+                });
+                let did_compile = pipelines.prewarm_one(key, shader.flatten(), pass, frame);
+                prewarm.completed += 1;
+                if did_compile {
+                    compiled += 1;
+                    stepped = true;
                 }
             }
-            plan.collect(
-                &entries,
-                &target,
-                |reference| prewarm.shaders.get(&reference),
-                indirect,
-                Some(demand),
-            );
-            Ok(())
-        });
-        if result.is_ok() {
-            let frame = self.frame;
-            self.device_data(gpu)
-                .pipelines
-                .submit_prewarm(plan, frame, &mut prewarm.capacity);
-            target.pending.clear();
-        }
+            if budget.is_none() || (prewarm.queue.is_empty() && !stepped) {
+                prewarm.completed = 0;
+                prewarm.total = 0;
+                Ok(None)
+            } else if !prewarm.queue.is_empty() {
+                Ok(Some((prewarm.completed, prewarm.total)))
+            } else {
+                let done = prewarm.total;
+                prewarm.completed = 0;
+                prewarm.total = 0;
+                Ok(Some((done, done)))
+            }
+        })();
         self.startup_prewarm = Some(prewarm);
         result
     }

@@ -333,6 +333,7 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
                 self.assertEqual(result.returncode, 0, result.stderr)
                 reports = json.loads(result.stdout)
                 self.assertEqual(len(reports), 2)
+                can_use_length = encoding == "identity" or (not encoding and response_type != "cors")
                 for mb, (report, total) in enumerate(zip(reports, expected), 1):
                     label = f"Downloading WebAssembly… {mb}.0 MB"
                     self.assertEqual(report["loaded"], mb * 1024 * 1024)
@@ -340,10 +341,13 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
                     if total is None:
                         self.assertEqual(report["total"], 0)
                         self.assertEqual(report["width"], "")
+                        if not can_use_length:
+                            label += " (uncompressed)"
                     else:
                         percent = mb * 1048576 * 100 // total
                         self.assertEqual(report["total"], total)
-                        label += f" / {total / 1048576:.1f} MB ({percent}%)"
+                        suffix = "" if can_use_length else ", uncompressed"
+                        label += f" / {total / 1048576:.1f} MB ({percent}%{suffix})"
                         self.assertEqual(report["width"], f"{percent}%")
                     self.assertEqual(report["message"], label)
 
@@ -356,6 +360,22 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
                                         capture_output=True, encoding="utf-8")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), [])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is unavailable")
+    def test_startup_progress_hook_yield_and_elapsed(self):
+        args = json.dumps([None, 2097152, None, "basic", "lifecycle"])
+        result = subprocess.run(["node", str(exporter.SHELL.parent / "progress.mjs"), args],
+                                capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        site = self.root / "site-elapsed"
+        build(read_entries(self.manifest), site)
+        html = (site / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<span id="loading-elapsed" hidden></span>', html)
+        for css in (site / "gallery.css", exporter.SHELL / "style.css"):
+            text = css.read_text(encoding="utf-8")
+            self.assertIn("prefers-reduced-motion: reduce", text)
+            self.assertIn("pulse-opacity 2s ease-in-out infinite", text)
+        self.assertIn('id="nara-status-elapsed"', (exporter.SHELL / "index.html").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("node"), "Node is unavailable")
     def test_gallery_loading_watchdog(self):

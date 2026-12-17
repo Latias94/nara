@@ -71,3 +71,22 @@ html, body {
   0% { transform: translateX(-110%); }
   100% { transform: translateX(280%); }
 }
+
+@keyframes pulse-opacity {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+#nara-status-elapsed {
+  font-size: 0.85rem;
+  color: #b7c3d6;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #nara-progress-bar.indeterminate {
+    width: 100%;
+    animation: pulse-opacity 2s ease-in-out infinite;
+    transform: none;
+  }
+}

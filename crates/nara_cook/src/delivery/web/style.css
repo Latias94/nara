@@ -41,6 +41,15 @@ html, body {
   accent-color: #d8fa89;
 }
 
+#nara-status-elapsed:not([hidden]) {
+  display: block;
+  margin-top: 0.35rem;
+  font-size: 0.85rem;
+  color: #b7c3d6;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
 #nara-status[data-state="error"] {
   color: #ffe2e2;
   border-color: #ba676a;

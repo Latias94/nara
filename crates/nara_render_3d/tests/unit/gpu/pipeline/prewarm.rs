@@ -157,3 +157,68 @@ fn shadow_admission_is_independent_of_main_view_indirect_draws() {
         }
     }
 }
+
+#[test]
+fn warm_capacity_and_enqueue_deduplicate_and_keep_material_groups_contiguous() {
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    let demand = Some(PsoPrewarmDemand::default());
+    let entries = [
+        PsoManifestEntry {
+            tier: MaterialLayoutTier::LeanPbr,
+            alpha: PsoAlphaMode::Opaque,
+            topology: MeshTopology::TriangleList,
+            double_sided: false,
+            uses_scene_color: false,
+            custom_shader: None,
+            shader_digest: None,
+            passes: PsoPassMask::MESH | PsoPassMask::DEPTH | PsoPassMask::SHADOW,
+        },
+        PsoManifestEntry {
+            tier: MaterialLayoutTier::FullPbr,
+            alpha: PsoAlphaMode::Opaque,
+            topology: MeshTopology::TriangleList,
+            double_sided: true,
+            uses_scene_color: true,
+            custom_shader: None,
+            shader_digest: None,
+            passes: PsoPassMask::MESH | PsoPassMask::DEPTH,
+        },
+    ];
+    let mut plan = WarmPlan::default();
+    plan.collect(&entries, &target, |_| None, false, demand);
+    let mut capacity = WarmCapacity::default();
+    let mut queue = VecDeque::new();
+    let added = plan.enqueue_into(&mut capacity, &mut queue);
+    assert!(added >= 4);
+    assert_eq!(queue.len(), added);
+    assert_eq!(capacity.keys.len(), added);
+    assert_eq!(
+        capacity.depth,
+        queue
+            .iter()
+            .filter(|(_, pass)| matches!(pass, PassPipeline::Depth(..) | PassPipeline::Motion(..)))
+            .count()
+    );
+    // Passes sharing a MaterialPipelineKey must appear in a single contiguous run.
+    let mut closed = HashSet::new();
+    let mut current: Option<&MaterialPipelineKey> = None;
+    for (key, _) in &queue {
+        if current != Some(key) {
+            if let Some(prev) = current {
+                closed.insert(prev.clone());
+            }
+            assert!(!closed.contains(key), "material key split across queue");
+            current = Some(key);
+        }
+    }
+    // Re-enqueuing the same entries with the same WarmCapacity adds nothing.
+    let mut repeat = WarmPlan::default();
+    repeat.collect(&entries, &target, |_| None, false, demand);
+    let before_depth = capacity.depth;
+    assert_eq!(repeat.enqueue_into(&mut capacity, &mut queue), 0);
+    assert_eq!(queue.len(), added);
+    assert_eq!(capacity.depth, before_depth);
+}

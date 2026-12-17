@@ -153,6 +153,16 @@ impl MaterialPipelineKey {
             transmission: false,
         }
     }
+
+    pub(in crate::gpu) fn is_custom(&self) -> bool {
+        self.custom.is_some()
+    }
+
+    pub(in crate::gpu) fn matches_custom(&self, shader: &CompiledMaterial3d) -> bool {
+        self.custom.as_ref().is_some_and(|custom| {
+            custom.digest == shader.digest() && custom.layout == *shader.resource_layout()
+        })
+    }
 }
 
 pub(in crate::gpu) struct DrawPipeline {

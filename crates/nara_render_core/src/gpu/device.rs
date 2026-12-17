@@ -215,6 +215,7 @@ impl GpuContext {
             compatible_surface,
             requirements,
             None,
+            None,
         )
         .await
     }
@@ -225,6 +226,7 @@ impl GpuContext {
         compatible_surface: Option<&wgpu::Surface<'_>>,
         mut requirements: GpuDeviceRequirements,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_adapter: Option<fn()>,
     ) -> Result<Self, WgpuRenderError> {
         #[cfg(target_family = "wasm")]
         let force_fallback_adapter = false;
@@ -250,6 +252,9 @@ impl GpuContext {
             })
             .await
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
+        if let Some(on_adapter) = on_adapter {
+            on_adapter();
+        }
         let info = adapter.get_info();
         nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
             code: Some("nara.render.adapter".into()),
@@ -309,6 +314,9 @@ impl GpuContext {
             })
             .await
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
+        if let Some(on_adapter) = on_adapter {
+            on_adapter();
+        }
 
         let binding = Arc::new(DeviceBinding {
             instance,

@@ -966,6 +966,7 @@ fn render_desktop_frame_preflight_targets_busy_skips_surface_acquire() {
                             wgpu::TextureFormat::Bgra8UnormSrgb,
                         )],
                         &HashSet::new(),
+                        None,
                         |_owner, _needed| {
                             acquire_called = true;
                             Ok::<_, AppRunError>(Vec::new())
@@ -984,4 +985,115 @@ fn render_desktop_frame_preflight_targets_busy_skips_surface_acquire() {
         !acquire_called,
         "desktop preflight TargetsBusy must not acquire a swapchain texture"
     );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn render_desktop_frame_prewarm_slice_skips_acquire_and_aborts_frame() {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::{
+        ViewPipelineId, WorldCanvas,
+        gpu::{RenderPassContext, RenderViewPass, ViewGraph, ViewPassResources, ViewStepId},
+    };
+
+    struct StubPrewarmPass {
+        steps: Rc<Cell<usize>>,
+        aborts: Rc<Cell<usize>>,
+        reply: Option<(usize, usize)>,
+    }
+
+    impl RenderViewPass for StubPrewarmPass {
+        fn abort_frame(&mut self) {
+            self.aborts.set(self.aborts.get() + 1);
+        }
+
+        fn plan(
+            &self,
+            _graph: &mut ViewGraph<'_>,
+            _view: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+
+        fn step_startup_prewarm(
+            &mut self,
+            _gpu: &GpuContext,
+            _budget: Option<usize>,
+        ) -> Result<Option<(usize, usize)>, WgpuRenderError> {
+            self.steps.set(self.steps.get() + 1);
+            Ok(self.reply)
+        }
+
+        fn record(
+            &mut self,
+            _context: &mut RenderPassContext<'_>,
+            _view: &ExtractedView,
+            _step: ViewStepId,
+            _pass: ViewPassResources<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    let extent = Extent2d::new(16, 16).unwrap();
+    let mut runtime = desktop_runtime(WorldCanvas::new(extent.width, extent.height), true);
+    runtime.drive(Duration::ZERO).unwrap();
+    let generation = runtime.generation();
+    let mut renderer = Renderer::new(crate::prepare_tests::gpu::isolated_gpu(
+        None,
+        Default::default(),
+    ));
+    let steps = Rc::new(Cell::new(0));
+    let aborts = Rc::new(Cell::new(0));
+    renderer
+        .passes_mut()
+        .register_view_pass(
+            ViewPipelineId::RENDER_3D,
+            StubPrewarmPass {
+                steps: Rc::clone(&steps),
+                aborts: Rc::clone(&aborts),
+                reply: Some((1, 3)),
+            },
+        )
+        .unwrap();
+    let mut acquire_called = false;
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                let window = world.query::<&Window>().single(world).unwrap();
+                let window_extent = Extent2d::new(
+                    window.resolution.physical_width,
+                    window.resolution.physical_height,
+                )
+                .unwrap();
+                let frame = capture_desktop_frame(world, generation, 1, [window], None)
+                    .unwrap()
+                    .unwrap();
+                let submission = renderer
+                    .render_desktop_frame(
+                        world,
+                        &frame,
+                        &[(
+                            WindowId::PRIMARY,
+                            window_extent,
+                            wgpu::TextureFormat::Bgra8UnormSrgb,
+                        )],
+                        &HashSet::new(),
+                        Some((1, Duration::from_secs(1))),
+                        |_owner, _needed| {
+                            acquire_called = true;
+                            Ok::<_, AppRunError>(Vec::new())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(submission.prewarm, Some((1, 3)));
+                assert!(submission.output.is_none());
+                assert!(submission.acquired.is_empty());
+            });
+        })
+        .unwrap();
+    assert!(!acquire_called, "prewarm slice must not acquire a surface");
+    assert_eq!(steps.get(), 1);
+    assert_eq!(aborts.get(), 1);
 }

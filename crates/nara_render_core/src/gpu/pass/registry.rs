@@ -548,6 +548,20 @@ impl RenderPassRegistry {
         }
     }
 
+    #[cfg(feature = "winit")]
+    pub(in crate::gpu) fn step_startup_prewarm(
+        &mut self,
+        gpu: &GpuContext,
+        budget: Option<usize>,
+    ) -> Result<Option<(usize, usize)>, WgpuRenderError> {
+        for pass in self.views.values_mut() {
+            if let Some(progress) = pass.step_startup_prewarm(gpu, budget)? {
+                return Ok(Some(progress));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn abort_frame(&mut self) {
         frame_hook!(self, abort_frame);
     }

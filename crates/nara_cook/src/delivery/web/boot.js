@@ -1,8 +1,12 @@
 const status = document.getElementById("nara-status");
 const statusText = document.getElementById("nara-status-text") ?? status;
 const download = document.getElementById("nara-progress");
+const statusElapsed = document.getElementById("nara-status-elapsed");
 const saveStatus = document.getElementById("nara-save-status");
 let startupFailed = false;
+let startupReady = false;
+let elapsedTimer;
+let elapsedStarted = null;
 
 function notifyParent(state, message, extra = {}) {
   if (!window.parent || window.parent === window || !window.location || window.location.origin === "null") return;
@@ -11,23 +15,85 @@ function notifyParent(state, message, extra = {}) {
   } catch { /* Embedder may have navigated away. */ }
 }
 
+function formatElapsed(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  if (total < 60) return `${total}s`;
+  return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`;
+}
+
+function updateElapsed() {
+  if (!statusElapsed || elapsedStarted === null) return;
+  const seconds = Math.floor((Date.now() - elapsedStarted) / 1000);
+  if (seconds >= 2) {
+    statusElapsed.textContent = formatElapsed(seconds);
+    statusElapsed.hidden = false;
+  }
+}
+
+function startElapsed() {
+  if (!statusElapsed || elapsedStarted !== null) return;
+  elapsedStarted = Date.now();
+  statusElapsed.hidden = true;
+  statusElapsed.textContent = "";
+  if (typeof setInterval === "function") elapsedTimer = setInterval(updateElapsed, 1000);
+}
+
+function stopElapsed() {
+  if (elapsedTimer !== undefined && typeof clearInterval === "function") clearInterval(elapsedTimer);
+  elapsedTimer = undefined;
+  elapsedStarted = null;
+  if (statusElapsed) {
+    statusElapsed.hidden = true;
+    statusElapsed.textContent = "";
+  }
+}
+
+function nonNegInt(value) {
+  const n = Math.trunc(Number(value));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function yieldToPaint() {
+  if (typeof requestAnimationFrame !== "function") return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined && typeof clearTimeout === "function") clearTimeout(timer);
+      resolve();
+    };
+    if (typeof setTimeout === "function") timer = setTimeout(finish, 100);
+    requestAnimationFrame(() => { if (!settled) requestAnimationFrame(finish); });
+  });
+}
+
 function setLoadingStatus(phase, text, loaded = 0, total = 0) {
-  if (startupFailed || status.dataset.state === "error") return;
+  if (startupFailed || startupReady || status.dataset.state === "error") return;
+  startElapsed();
   statusText.textContent = text;
   if (download) {
-    download.hidden = phase !== "download";
-    if (total > 0) {
+    download.hidden = false;
+    if ((phase === "download" || phase === "shaders") && total > 0 && loaded >= 0 && loaded <= total) {
       download.max = total;
       download.value = loaded;
     } else {
       download.removeAttribute("value");
+      download.removeAttribute("max");
     }
   }
   notifyParent("progress", text, { phase, loaded, total });
 }
 
+globalThis.__nara_on_progress = (phase, text, done = 0, total = 0) => {
+  const kind = typeof phase === "string" && phase.trim() ? phase.trim() : "shaders";
+  const label = typeof text === "string" && text.trim() ? text : "Initializing WebGPU…";
+  setLoadingStatus(kind, label, nonNegInt(done), nonNegInt(total));
+};
 globalThis.__nara_on_error = (error) => {
   startupFailed = true;
+  stopElapsed();
   if (status.dataset.state === "error") return;
   status.dataset.state = "error";
   status.setAttribute("role", "alert");
@@ -38,10 +104,11 @@ globalThis.__nara_on_error = (error) => {
   notifyParent("error", statusText.textContent);
 };
 globalThis.__nara_on_ready = () => {
-  if (status.dataset.state !== "error") {
-    status.hidden = true;
-    notifyParent("ready", "");
-  }
+  if (startupFailed || startupReady || status.dataset.state === "error") return;
+  startupReady = true;
+  stopElapsed();
+  status.hidden = true;
+  notifyParent("ready", "");
 };
 globalThis.__nara_on_save_status = (message) => {
   if (!saveStatus || startupFailed) return;
@@ -91,7 +158,7 @@ function trackWasmProgress(response) {
       const { done, value } = chunk;
       if (done) {
         reader.releaseLock();
-        setLoadingStatus("compile", "Compiling WebAssembly…", loaded, total);
+        setLoadingStatus("compile", "Compiling WebAssembly…", 0, 0);
         controller.close();
         return;
       }
@@ -101,9 +168,10 @@ function trackWasmProgress(response) {
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       if (overrun || now - lastReport >= 60 || loaded === total) {
         lastReport = now;
+        const pct = total > 0 ? Math.floor((loaded / total) * 100) : 0;
         const label = total > 0
-          ? `Downloading WebAssembly… ${fmtMb(loaded)} / ${fmtMb(total)} (${Math.floor((loaded / total) * 100)}%)`
-          : `Downloading WebAssembly… ${fmtMb(loaded)}`;
+          ? `Downloading WebAssembly… ${fmtMb(loaded)} / ${fmtMb(total)} (${pct}%${canUseContentLength ? "" : ", uncompressed"})`
+          : `Downloading WebAssembly… ${fmtMb(loaded)}${canUseContentLength ? "" : " (uncompressed)"}`;
         setLoadingStatus("download", label, loaded, total);
       }
       controller.enqueue(value);
@@ -339,7 +407,10 @@ try {
   }
   const wasmInstance = await game.default({ module_or_path: trackWasmProgress(wasm) });
   if (!startupFailed) {
-    setLoadingStatus("shaders", "Initializing WebGPU & shaders…");
+    setLoadingStatus("init", "Initializing WebGPU…");
+    await yieldToPaint();
+  }
+  if (!startupFailed) {
     await game.nara_segmented_start();
   }
   if (!startupFailed && typeof hook?.afterInit === "function") {

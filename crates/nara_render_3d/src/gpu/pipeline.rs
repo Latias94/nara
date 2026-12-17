@@ -103,7 +103,7 @@ struct CustomPipelineKey {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct MaterialPipelineKey {
+pub(super) struct MaterialPipelineKey {
     tier: MaterialLayoutTier,
     custom: Option<CustomPipelineKey>,
     fallback: bool,
