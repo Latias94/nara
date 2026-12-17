@@ -1,31 +1,36 @@
 use super::*;
-use nara::render_wgpu::{OffscreenRunner, OffscreenRunnerConfig};
+use nara::render_wgpu::{GpuContext, OffscreenRunner, OffscreenRunnerConfig};
 use std::{path::Path, time::Duration};
 
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 const WARMUP: u64 = 120;
 const FRAMES: u64 = 60;
 
-fn build(preset: Preset, bench: bool) -> DemoResult<OffscreenRunner> {
-    let mut app = App::new();
-    app.add_plugins(DefaultPlugins::offscreen())?;
-    let gpu = OffscreenRunner::request_gpu(None, None)?;
+fn setup(bench: bool) -> DemoResult<(GpuContext, OffscreenRunnerConfig)> {
+    let (gpu, defaults) = showcase_verify::request_offscreen()?;
     let info = gpu.adapter().get_info();
     println!(
         "adapter={:?} backend={:?} device_type={:?}",
         info.name, info.backend, info.device_type
     );
-    let timeout = showcase_verify::submission_timeout(info.device_type, Duration::from_secs(30));
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP,
-        gpu_timeout: timeout,
-        readback_timeout: timeout,
         collect_timings: bench,
+        #[cfg(feature = "debug-hud")]
         diagnostics: bench,
-        ..Default::default()
+        ..defaults
     };
-    let mut builder =
-        OffscreenRunner::builder(gpu, app, Extent2d::new(1280, 720).unwrap(), config)?;
+    Ok((gpu, config))
+}
+
+fn build(
+    gpu: GpuContext,
+    config: OffscreenRunnerConfig,
+    preset: Preset,
+) -> DemoResult<OffscreenRunner> {
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen())?;
+    let mut builder = OffscreenRunner::builder(gpu, app, EXTENT, config)?;
     let target = RenderTarget::Image(builder.primary_image().image());
     configure(builder.app_mut(), target, preset, true)?;
     Ok(builder.start()?)
@@ -82,12 +87,13 @@ fn check_scene(runner: &OffscreenRunner, preset: Preset) -> DemoResult {
 
 pub fn verify(dir: &Path) -> DemoResult {
     std::fs::create_dir_all(dir)?;
+    let (gpu, config) = setup(false)?;
     for (preset, name, ticks) in [
         (Preset::Swarm, "action", 135),
         (Preset::Lights, "lights", 120),
         (Preset::Extreme, "extreme", 162),
     ] {
-        let mut runner = build(preset, false)?;
+        let mut runner = build(gpu.clone(), config, preset)?;
         // Advance simulation without rasterizing intermediate frames on software adapters.
         for _ in 0..ticks - 3 {
             runner.runtime_mut().drive(STEP)?;
@@ -109,7 +115,7 @@ pub fn verify(dir: &Path) -> DemoResult {
         if rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
             return Err("transparent harbor capture".into());
         }
-        nara::render_wgpu::write_rgba8_png(&path, 1280, 720, &rgba)?;
+        nara::render_wgpu::write_rgba8_png(&path, EXTENT.width, EXTENT.height, &rgba)?;
         println!("capture={} highlights={bright}", path.display());
         runner.finish()?;
     }
@@ -118,7 +124,8 @@ pub fn verify(dir: &Path) -> DemoResult {
 
 pub fn stress() -> DemoResult {
     for preset in [Preset::Swarm, Preset::Extreme] {
-        let mut runner = build(preset, true)?;
+        let (gpu, config) = setup(true)?;
+        let mut runner = build(gpu, config, preset)?;
         runner.step_frames(WARMUP, STEP)?;
         let before = runner
             .residency_snapshot()
@@ -139,7 +146,9 @@ pub fn stress() -> DemoResult {
             .ok_or("GPU allocator statistics unavailable")?;
         let timing = runner.timing_summary();
         println!(
-            "benchmark=neon_swarm_2d size=1280x720 warmup={WARMUP} frames={FRAMES} instances={} uploaded_bytes={uploads}",
+            "benchmark=neon_swarm_2d size={}x{} warmup={WARMUP} frames={FRAMES} instances={} uploaded_bytes={uploads}",
+            EXTENT.width,
+            EXTENT.height,
             preset.count()
         );
         for (unit, summary) in [("cpu", timing.cpu), ("gpu", timing.gpu)] {

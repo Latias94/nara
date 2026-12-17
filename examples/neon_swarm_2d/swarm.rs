@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 
 const BOLTS: usize = 36;
 const SHARDS: usize = 180;
-const MAX_DRONES: usize = 25_000 - SHARDS - BOLTS;
+const MAX_DRONES: usize = Preset::Extreme.count() - SHARDS - BOLTS;
 const LANES: usize = 7;
 
 // Reuse cell storage across ticks. Each sweep only visits cells within its expanded AABB.
@@ -86,7 +86,7 @@ pub struct Swarm {
     shots: [Quad; BOLTS],
     bolts: [Bolt; BOLTS],
     shape: PreparedShape2d,
-    impacts: [Vec2; 4],
+    impacts: [Vec2; BLAST_COUNT],
     hits: usize,
 }
 
@@ -118,7 +118,7 @@ impl Swarm {
             shots: [Quad::default(); BOLTS],
             bolts: [Bolt::default(); BOLTS],
             shape: PreparedShape2d::new(Collider2d::circle(1.6))?,
-            impacts: [START; 4],
+            impacts: [START; BLAST_COUNT],
             hits: 0,
         });
         Ok(())
@@ -151,7 +151,7 @@ impl Swarm {
                 if quad.translation.distance_squared(harbor::BASE) < 42. * 42. {
                     drone.phase = 0.;
                     game.shield = (game.shield - 1.).max(0.);
-                    self.impacts[self.hits % 4] = quad.translation;
+                    self.impacts[self.hits % BLAST_COUNT] = quad.translation;
                     self.hits += 1;
                     continue;
                 }
@@ -194,6 +194,10 @@ impl Swarm {
                 };
             }
             let motion = bolt.velocity * dt;
+            let length_squared = motion.length_squared();
+            if length_squared == 0. {
+                continue;
+            }
             let wall = physics.cast_prepared(
                 &self.shape,
                 PhysicsPose2d::new(bolt.pos, 0.),
@@ -203,7 +207,7 @@ impl Swarm {
             let mut fraction = wall.map_or(1., |h| h.fraction);
             let mut target = None;
             // Test the swept segment up to the first wall, keeping the nearest drone.
-            let inverse = motion.length_squared().recip();
+            let inverse = length_squared.recip();
             let end = bolt.pos + motion * fraction;
             let (x0, y0) = cell(bolt.pos.min(end) - Vec2::splat(7.));
             let (x1, y1) = cell(bolt.pos.max(end) + Vec2::splat(7.));
@@ -241,7 +245,7 @@ impl Swarm {
             }
             if wall.is_some() || target.is_some() {
                 bolt.life = 0.;
-                self.impacts[self.hits % 4] = bolt.pos;
+                self.impacts[self.hits % BLAST_COUNT] = bolt.pos;
                 self.hits += 1;
             }
             self.shots[i] = Quad {
@@ -271,7 +275,7 @@ pub fn combat(
     swarm.shoot(&mut game, &physics, clock.delta_seconds())?;
     for (mut blast, mut pose, mut state) in &mut fx {
         blast.1 = (blast.1 - clock.delta_seconds() * 5.).max(0.);
-        if (start..swarm.hits).any(|k| k % 4 == blast.0) {
+        if (start..swarm.hits).any(|k| k % BLAST_COUNT == blast.0) {
             pose.translation = swarm.impacts[blast.0];
             blast.1 = 1.;
             state.burst(8);
@@ -284,8 +288,9 @@ pub fn upload(
     game: Res<Game>,
     swarm: Res<Swarm>,
     mut batches: Query<(&Batch, &mut MultiMesh2d)>,
+    mut uploaded: Local<Option<Preset>>,
 ) -> SystemResult {
-    if !swarm.is_changed() && !game.is_changed() {
+    if !swarm.is_changed() && *uploaded == Some(game.preset) {
         return Ok(());
     }
     for (batch, mut mesh) in &mut batches {
@@ -297,5 +302,6 @@ pub fn upload(
         mesh.instances.set_range(0, data)?;
         mesh.visible_count = Some(data.len() as u32);
     }
+    *uploaded = Some(game.preset);
     Ok(())
 }

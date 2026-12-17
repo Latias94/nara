@@ -30,6 +30,7 @@ fn controls_and_swept_motion() -> DemoResult {
         app.update_with_delta(step)?;
         Ok(())
     };
+    let initial_total = app.world().resource::<Hud>().total.clone();
     tap(&mut app, &[Digit1, Space, KeyL, F3])?;
     let game = app.world().resource::<Game>();
     assert!(!game.lit && game.preset == Preset::Tactical);
@@ -44,8 +45,20 @@ fn controls_and_swept_motion() -> DemoResult {
     );
     tap(&mut app, &[Digit3])?;
     assert_eq!(app.world().resource::<Game>().tick, tick);
+    let world = app.world();
+    assert_eq!(world.resource::<Hud>().total, initial_total);
+    assert_eq!(
+        world
+            .try_query::<&MultiMesh2d>()
+            .unwrap()
+            .iter(world)
+            .map(|mesh| mesh.visible_instances().len())
+            .sum::<usize>(),
+        Preset::Extreme.count()
+    );
+    tap(&mut app, &[F3])?;
     assert_eq!(app.world().resource::<Hud>().total, "25,000");
-    tap(&mut app, &[Digit4, Space, KeyL, F3])?;
+    tap(&mut app, &[Digit4, Space, KeyL])?;
     let world = app.world();
     assert!(
         world.resource::<Game>().lit

@@ -1,23 +1,19 @@
 //! Verify an external UI plugin with a native Winit window and the public render contracts.
 
+#[cfg(not(target_family = "wasm"))]
+#[path = "common/showcase_verify.rs"]
+mod showcase_verify;
+
 fn main() {
-    #[cfg(all(
-        feature = "desktop-winit",
-        feature = "presentation-ui",
-        feature = "render-wgpu",
-        not(target_family = "wasm")
-    ))]
+    #[cfg(not(target_family = "wasm"))]
     native::verify();
 }
 
-#[cfg(all(
-    feature = "desktop-winit",
-    feature = "presentation-ui",
-    feature = "render-wgpu",
-    not(target_family = "wasm")
-))]
+#[cfg(not(target_family = "wasm"))]
 mod native {
+    use super::showcase_verify::submission_timeout;
     use std::{
+        collections::HashMap,
         sync::mpsc,
         time::{Duration, Instant},
     };
@@ -31,9 +27,9 @@ mod native {
         prelude::*,
         render_core::{RENDER_PLUGIN_ID, RenderFramePacket, RenderFrameTarget, graph::PassId},
         render_wgpu::{
-            GpuContext, RenderPass, RenderPassContext, RenderPassRegistry, RenderPresentationHook,
-            ScreenFadeSettings, TextureReadback, WgpuRenderError, desktop::DesktopPresentation,
-            wgpu,
+            GpuContext, GpuEpoch, RenderPass, RenderPassContext, RenderPassRegistry,
+            RenderPresentationHook, ScreenFadeSettings, TextureReadback, WgpuRenderError,
+            desktop::DesktopPresentation, wgpu,
         },
         ui::{UI_PLUGIN_ID, UiPlugin},
         window::{
@@ -116,6 +112,7 @@ mod native {
                     PassId("fixture.external-ui.panel"),
                     PanelPass {
                         image,
+                        resources: None,
                         recorded: None,
                         attempted_window: false,
                     },
@@ -164,7 +161,9 @@ mod native {
         app.insert_resource(maps)
             .unwrap()
             .insert_resource(Verification {
-                deadline: Instant::now() + Duration::from_secs(15),
+                // The adapter is selected after startup. Allow for software Vulkan here too.
+                deadline: Instant::now()
+                    + submission_timeout(wgpu::DeviceType::Cpu, Duration::from_secs(15)),
                 saw_rejected_frame: false,
                 completed,
             })
@@ -300,6 +299,7 @@ mod native {
 
     struct PanelPass {
         image: Handle<RenderImage2d>,
+        resources: Option<PanelResources>,
         recorded: Option<(RenderFramePacket, GpuContext, TextureReadback)>,
         attempted_window: bool,
     }
@@ -318,7 +318,17 @@ mod native {
                 RenderFrameTarget::Window(_) => assert!(context.frame.views().is_empty()),
                 RenderFrameTarget::Image(_) => assert_eq!(context.frame.views().len(), 1),
             }
-            draw_panel(context)?;
+            let epoch = context.gpu_context().epoch();
+            if self
+                .resources
+                .as_ref()
+                .is_some_and(|panel| panel.epoch != epoch)
+            {
+                self.resources = None;
+            }
+            self.resources
+                .get_or_insert_with(|| PanelResources::new(context.device, epoch))
+                .draw(context);
             if matches!(context.frame.target(), RenderFrameTarget::Window(_)) {
                 let image = context.frame_image(self.image).expect("companion image");
                 let gpu = context.gpu_context();
@@ -351,13 +361,10 @@ mod native {
                 return Ok(());
             };
             if world.resource::<UiState>().presented.is_none() {
-                let timeout = if gpu.adapter().get_info().device_type
-                    == nara::render_wgpu::wgpu::DeviceType::Cpu
-                {
-                    Duration::from_secs(30)
-                } else {
-                    Duration::from_secs(5)
-                };
+                let timeout = submission_timeout(
+                    gpu.adapter().get_info().device_type,
+                    Duration::from_secs(5),
+                );
                 let pixels = pixels.read_timeout(&gpu, timeout)?;
                 check_pixels(&pixels);
             }
@@ -390,10 +397,18 @@ mod native {
         );
     }
 
-    fn draw_panel(context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-        let shader = context
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
+    struct PanelResources {
+        epoch: GpuEpoch,
+        shader: wgpu::ShaderModule,
+        vertices: wgpu::Buffer,
+        pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    }
+
+    impl PanelResources {
+        fn new(device: &wgpu::Device, epoch: GpuEpoch) -> Self {
+            use wgpu::util::DeviceExt;
+
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("external UI panel"),
                 source: wgpu::ShaderSource::Wgsl(
                     r#"
@@ -407,44 +422,56 @@ mod native {
                     .into(),
                 ),
             });
-        let pipeline = context
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("external UI panel"),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vertex"),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: 8,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x2],
-                    })],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fragment"),
-                    targets: &[Some(context.target.format.into())],
-                    compilation_options: Default::default(),
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
+            let points = [-1.0_f32, -1.0, 3.0, -1.0, -1.0, 3.0].map(f32::to_ne_bytes);
+            let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("external UI vertices"),
+                usage: wgpu::BufferUsages::VERTEX,
+                contents: points.as_flattened(),
             });
-        let points = [-1.0_f32, -1.0, 3.0, -1.0, -1.0, 3.0].map(f32::to_ne_bytes);
-        let vertices = context.upload_buffer(
-            "external UI vertices",
-            wgpu::BufferUsages::VERTEX,
-            points.as_flattened(),
-        )?;
-        let mut pass = context.begin_color_pass("External UI panel", wgpu::LoadOp::Load);
-        pass.set_pipeline(&pipeline);
-        pass.set_vertex_buffer(0, vertices.slice(..));
-        pass.set_scissor_rect(PANEL_START, PANEL_START, PANEL_SIZE, PANEL_SIZE);
-        pass.draw(0..3, 0..1);
-        Ok(())
+            Self {
+                epoch,
+                shader,
+                vertices,
+                pipelines: HashMap::new(),
+            }
+        }
+
+        fn draw(&mut self, context: &mut RenderPassContext<'_>) {
+            let format = context.target.format;
+            let pipeline = self.pipelines.entry(format).or_insert_with(|| {
+                context
+                    .device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("external UI panel"),
+                        layout: None,
+                        vertex: wgpu::VertexState {
+                            module: &self.shader,
+                            entry_point: Some("vertex"),
+                            buffers: &[Some(wgpu::VertexBufferLayout {
+                                array_stride: 8,
+                                step_mode: wgpu::VertexStepMode::Vertex,
+                                attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                            })],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &self.shader,
+                            entry_point: Some("fragment"),
+                            targets: &[Some(format.into())],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: Default::default(),
+                        depth_stencil: None,
+                        multisample: Default::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    })
+            });
+            let mut pass = context.begin_color_pass("External UI panel", wgpu::LoadOp::Load);
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            pass.set_scissor_rect(PANEL_START, PANEL_START, PANEL_SIZE, PANEL_SIZE);
+            pass.draw(0..3, 0..1);
+        }
     }
 }

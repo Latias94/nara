@@ -5,6 +5,8 @@ use nara::{app::FrameExecutionStart, render_wgpu::desktop::DesktopPresentation};
 use std::time::Instant;
 use std::{error::Error, time::Duration};
 
+const SPAWN: Vec2 = Vec2::new(-8.0, -0.5);
+
 #[derive(Component)]
 struct Jumper {
     controller: PlatformerCharacter,
@@ -58,23 +60,14 @@ mod showcase_verify;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn capture(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
-    use nara::render_wgpu::{OffscreenRunner, OffscreenRunnerConfig};
+    use nara::render_wgpu::OffscreenRunner;
 
     std::fs::create_dir_all(dir)?;
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::offscreen())?;
     configure(&mut app)?;
     script_input(&mut app)?;
-    let gpu = OffscreenRunner::request_gpu(None, None)?;
-    let timeout = showcase_verify::submission_timeout(
-        gpu.adapter().get_info().device_type,
-        std::time::Duration::from_secs(30),
-    );
-    let config = OffscreenRunnerConfig {
-        gpu_timeout: timeout,
-        readback_timeout: timeout,
-        ..Default::default()
-    };
+    let (gpu, config) = showcase_verify::request_offscreen()?;
     let extent = Extent2d::new(1280, 720).unwrap();
     let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
     let target = RenderTarget::Image(builder.primary_image().image());
@@ -86,36 +79,22 @@ fn capture(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
         .after(setup),
     )?;
     let mut runner = builder.start()?;
-    let step = Duration::from_nanos(16_666_667);
+    let step = FixedTime::DEFAULT_TIMESTEP;
     // Simulate up to takeoff without submitting every intermediate frame to software Vulkan.
     for _ in 0..120 {
         runner.runtime_mut().drive(step)?;
         if runner.runtime().world().resource::<DemoRun>().jumped {
-            let takeoff_y = runner
-                .runtime_mut()
-                .with_driver_scope(|scope| {
-                    scope.with_world_mut(|world| {
-                        world
-                            .query_filtered::<&Transform2d, With<Jumper>>()
-                            .single(world)
-                            .map(|pose| pose.translation.y)
-                    })
-                })?
-                .output?;
+            let world = runner.runtime().world();
+            let mut jumper = world
+                .try_query::<(&Jumper, &Transform2d)>()
+                .ok_or("missing jumper")?;
+            let takeoff_y = jumper.single(world)?.1.translation.y;
             for _ in 0..23 {
                 runner.runtime_mut().drive(step)?;
             }
-            let (airborne, current_y) = runner
-                .runtime_mut()
-                .with_driver_scope(|scope| {
-                    scope.with_world_mut(|world| {
-                        world
-                            .query::<(&Jumper, &Transform2d)>()
-                            .single(world)
-                            .map(|(jumper, pose)| (!jumper.grounded, pose.translation.y))
-                    })
-                })?
-                .output?;
+            let (player, pose) = jumper.single(runner.runtime().world())?;
+            let airborne = !player.grounded;
+            let current_y = pose.translation.y;
             if !airborne || current_y <= takeoff_y + 0.5 {
                 return Err(format!(
                     "platformer jumper did not become physically airborne (airborne={airborne}, y={current_y:.2} vs takeoff={takeoff_y:.2})"
@@ -267,7 +246,7 @@ fn setup(world: &mut World) -> SystemResult {
             speed: 0.0,
             grounded: false,
         },
-        Transform2d::from_xy(-8.0, -0.5),
+        Transform2d::from_translation(SPAWN),
         RigidBody2d::KinematicPosition,
         collider,
         Sprite::from_color(Vec2::new(0.56, 1.0), Color::rgb(0.95, 0.67, 0.26)).with_layer(1),
@@ -301,7 +280,7 @@ fn jump(
 ) -> SystemResult {
     let (entity, player, pose) = &mut *player;
     if pose.translation.y < -6.0 || pose.translation.x.abs() > 12.0 {
-        pose.translation = Vec2::new(-8.0, -0.5);
+        pose.translation = SPAWN;
         player.speed = 0.0;
         player.grounded = false;
         player.timers = jump_timers();

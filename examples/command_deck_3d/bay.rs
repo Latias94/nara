@@ -360,9 +360,9 @@ fn lighting(world: &mut World) {
 fn pods(world: &mut World) -> DemoResult {
     let records: Vec<_> = (0..PODS)
         .map(|i| {
-            let side = if i < 10_000 { -1. } else { 1. };
-            let z = (i % 200) as f32 * 0.2 - 19.9;
-            let y = (i / 200 % 50) as f32 * 0.13 + 1.72;
+            let side = if i < PODS_PER_SIDE { -1. } else { 1. };
+            let z = (i % POD_COLUMNS) as f32 * 0.2 - 19.9;
+            let y = (i / POD_COLUMNS % POD_ROWS) as f32 * 0.13 + 1.72;
             MultiMesh3dInstance {
                 transform: Affine3A::from_rotation_translation(
                     Quat::from_rotation_y(-FRAC_PI_2 * side),
@@ -388,11 +388,16 @@ pub fn stream(
     deck: Res<Deck>,
     mut pods: Single<&mut MultiMesh3d>,
     mut colors: Local<Vec<Vec4>>,
+    mut applied: Local<Option<(f32, bool)>>,
 ) -> SystemResult {
     let t = time.elapsed_seconds() as f32;
+    let state = (t, deck.heatmap);
+    if *applied == Some(state) {
+        return Ok(());
+    }
     colors.clear();
     for i in 0..PODS {
-        let phase = (i % 200) as f32 * 0.061 + (i / 200) as f32 * 0.072 - t * 2.;
+        let phase = (i % POD_COLUMNS) as f32 * 0.061 + (i / POD_COLUMNS) as f32 * 0.072 - t * 2.;
         // Quadrature keeps hue moving even at the crest of the intensity wave.
         let (hue, intensity) = phase.sin_cos();
         let wave = 0.5 + 0.5 * intensity;
@@ -406,6 +411,7 @@ pub fn stream(
         colors.push((tint * signal * gain).extend(1.));
     }
     pods.instances.set_colors(0, &colors)?;
+    *applied = Some(state);
     Ok(())
 }
 
@@ -413,13 +419,16 @@ pub fn stream(
 fn starfield(world: &mut World) -> DemoResult {
     const W: u32 = 2048;
     const H: u32 = W / 2;
+    let offsets: Vec<_> = (0..W)
+        .map(|x| 0.09 * (x as f32 * TAU / W as f32 * 3.).sin())
+        .collect();
     let mut pixels = Vec::with_capacity((W * H * 4) as usize);
     for y in 0..H {
-        for x in 0..W {
-            let mut seed = (x + y * W).wrapping_mul(0x85ebca6b);
+        let latitude = y as f32 / H as f32;
+        for (x, &offset) in offsets.iter().enumerate() {
+            let mut seed = (x as u32 + y * W).wrapping_mul(0x85ebca6b);
             seed = (seed ^ (seed >> 16)).wrapping_mul(0xc2b2ae35);
-            let latitude = y as f32 / H as f32;
-            let band = (latitude - 0.63 - 0.09 * (x as f32 * TAU / W as f32 * 3.).sin()).abs();
+            let band = (latitude - 0.63 - offset).abs();
             let haze = (1. - band * 6.).max(0.).powi(3);
             let star = if seed.is_multiple_of(521) {
                 80 + (seed >> 25) as u8

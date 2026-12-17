@@ -1,19 +1,18 @@
-use std::{
-    error::Error,
-    time::{Duration, Instant},
-};
+use std::error::Error;
 
 use nara::{
     prelude::*,
     render_core::graph::PassId,
-    render_wgpu::{
-        RenderPass, RenderPassContext, RenderPassRegistry, WgpuRenderError,
-        desktop::DesktopPresentation,
-    },
-    window::WindowId,
+    render_wgpu::{RenderPass, RenderPassContext, RenderPassRegistry, WgpuRenderError},
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let verify = match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [flag] if flag == "--verify-first-present" => true,
+        _ => return Err("Usage: windowed_clear [--verify-first-present]".into()),
+    };
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new("Nara windowed clear"))?;
     let world = app.world_mut()?;
@@ -21,7 +20,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     world
         .non_send_mut::<RenderPassRegistry>()
         .register_overlay(PassId("demo.clear"), ClearWindow)?;
-    if std::env::args_os().any(|argument| argument == "--verify-first-present") {
+    #[cfg(not(target_arch = "wasm32"))]
+    if verify {
+        use nara::{render_wgpu::desktop::DesktopPresentation, window::WindowId};
+        use std::time::{Duration, Instant};
+
         let deadline = Instant::now() + Duration::from_secs(15);
         app.add_systems(
             Last,
@@ -40,9 +43,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err("the window closed or timed out before its first presentation".into());
         }
         println!("First window frame presented");
-    } else {
-        app.run()?;
+        return Ok(());
     }
+    app.run()?;
     Ok(())
 }
 

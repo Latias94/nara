@@ -176,6 +176,6 @@ pub fn project(world: &mut World) -> DemoResult {
             );
         }
     }
-    assert_eq!(count, 512);
+    assert_eq!(count, DECAL_COUNT);
     Ok(())
 }

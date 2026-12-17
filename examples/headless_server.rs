@@ -1,4 +1,4 @@
-use std::{error::Error, time::Duration};
+use std::error::Error;
 
 use nara::prelude::*;
 
@@ -15,9 +15,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .init_resource::<SimulationTicks>()?
         .add_systems(FixedUpdate, simulate)?;
 
-    let interval = Duration::from_nanos(16_666_667);
     for _ in 0..60 {
-        app.step_fixed(interval)?;
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP)?;
     }
     assert_eq!(app.world().resource::<SimulationTicks>().0, 60);
     Ok(())
