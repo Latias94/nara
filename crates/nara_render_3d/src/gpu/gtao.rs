@@ -92,7 +92,7 @@ impl GtaoPipelines {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(EVALUATE),
-            source: wgpu::ShaderSource::Wgsl(GTAO.into()),
+            source: wgpu::ShaderSource::Wgsl(GTAO().into()),
         });
         let evaluate =
             create_pipeline(device, &shader, EVALUATE, "fs_gtao", &[Some(FORMAT.into())]);
@@ -329,7 +329,7 @@ impl NormalPipelines {
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(NORMAL),
-                    source: wgpu::ShaderSource::Wgsl(GTAO.into()),
+                    source: wgpu::ShaderSource::Wgsl(GTAO().into()),
                 });
             let pipeline = create_pipeline(
                 context.device,

@@ -110,7 +110,7 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
     let source = format!(
         "{}\n{}",
-        super::TERRAIN_3D,
+        super::TERRAIN_3D(),
         r#"
 @group(0) @binding(8) var<storage, read_write> result: array<vec4f, 5>;
 @compute @workgroup_size(1) fn test_blend() {

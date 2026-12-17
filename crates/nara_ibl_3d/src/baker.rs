@@ -105,7 +105,7 @@ impl Baker {
                     let device = context.device;
                     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("nara_ibl_atmospheric_project"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_ATMOSPHERIC_PROJECT)),
+                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_ATMOSPHERIC_PROJECT())),
                     });
                     BakePass::new(
                         device,
@@ -178,7 +178,7 @@ impl Baker {
 pub(crate) fn bake_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_ibl_bake"),
-        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_BAKE)),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_BAKE())),
     })
 }
 

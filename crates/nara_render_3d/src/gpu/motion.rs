@@ -896,7 +896,7 @@ impl MotionPipelines {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("nara_3d_motion_fullscreen"),
                     source: wgpu::ShaderSource::Wgsl(
-                        crate::shader::builtin::MOTION_FULLSCREEN.into(),
+                        crate::shader::builtin::MOTION_FULLSCREEN().into(),
                     ),
                 })
             });

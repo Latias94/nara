@@ -140,7 +140,7 @@ impl DeviceData {
         let pipeline = self.surface_replay_resolve[output as usize].get_or_insert_with(|| {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(LABEL),
-                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SSR_RESOLVE.into()),
+                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SSR_RESOLVE().into()),
             });
             let targets = [
                 Some(FORMAT.into()),

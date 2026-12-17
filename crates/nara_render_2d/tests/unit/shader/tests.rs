@@ -1,6 +1,6 @@
 #[test]
 fn builtin_float_literals_fit_f32() {
-    for &(name, wgsl) in super::builtin::ALL_BUILTINS {
+    for (name, wgsl) in super::builtin::all_builtins() {
         nara_shader_build::assert_wgsl_float_literals_fit_f32(name, wgsl);
     }
 }
@@ -15,10 +15,12 @@ fn builtin_entry_points_survive_lowering() {
     use super::builtin::*;
 
     let sprite_material = format!(
-        "{SPRITE_QUAD_MATERIAL}\nfn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {{ return sampled * tint; }}"
+        "{}\nfn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {{ return sampled * tint; }}",
+        SPRITE_QUAD_MATERIAL()
     );
     let normal_material = format!(
-        "{SPRITE_QUAD_NORMAL_MATERIAL}\nfn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {{ return sampled * tint; }}"
+        "{}\nfn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {{ return sampled * tint; }}",
+        SPRITE_QUAD_NORMAL_MATERIAL()
     );
     let sprite_entries = &[
         (Vertex, "vs_main"),
@@ -35,7 +37,7 @@ fn builtin_entry_points_survive_lowering() {
     let cases: &[(&str, &str, Capabilities, &[_])] = &[
         (
             "LIGHTING_2D",
-            LIGHTING_2D,
+            LIGHTING_2D(),
             Capabilities::empty(),
             &[
                 (Vertex, "vs_main"),
@@ -46,25 +48,25 @@ fn builtin_entry_points_survive_lowering() {
         ),
         (
             "TILED_LIGHTS_2D",
-            TILED_LIGHTS_2D,
+            TILED_LIGHTS_2D(),
             Capabilities::empty(),
             &[(Compute, "bin_lights")],
         ),
         (
             "SHADOW_FIELD_2D",
-            SHADOW_FIELD_2D,
+            SHADOW_FIELD_2D(),
             Capabilities::empty(),
             &[(Compute, "seed"), (Compute, "flood"), (Compute, "evaluate")],
         ),
         (
             "TRAIL_VERTEX_2D",
-            TRAIL_VERTEX_2D,
+            TRAIL_VERTEX_2D(),
             Capabilities::empty(),
             &[(Vertex, "vs_main")],
         ),
         (
             "GPU_PARTICLES_2D",
-            GPU_PARTICLES_2D,
+            GPU_PARTICLES_2D(),
             Capabilities::empty(),
             &[
                 (Compute, "cs_advance"),
@@ -77,7 +79,7 @@ fn builtin_entry_points_survive_lowering() {
         ),
         (
             "SPRITE_QUAD",
-            SPRITE_QUAD,
+            SPRITE_QUAD(),
             Capabilities::empty(),
             sprite_entries,
         ),
@@ -89,7 +91,7 @@ fn builtin_entry_points_survive_lowering() {
         ),
         (
             "SPRITE_QUAD_NORMAL",
-            SPRITE_QUAD_NORMAL,
+            SPRITE_QUAD_NORMAL(),
             Capabilities::empty(),
             normal_entries,
         ),
@@ -101,13 +103,13 @@ fn builtin_entry_points_survive_lowering() {
         ),
         (
             "TILE_VERTEX_UNIFORM",
-            TILE_VERTEX_UNIFORM,
+            TILE_VERTEX_UNIFORM(),
             Capabilities::empty(),
             &[(Vertex, "vs_tile")],
         ),
         (
             "TILE_VERTEX_IMMEDIATE",
-            TILE_VERTEX_IMMEDIATE,
+            TILE_VERTEX_IMMEDIATE(),
             Capabilities::IMMEDIATES,
             &[(Vertex, "vs_tile")],
         ),

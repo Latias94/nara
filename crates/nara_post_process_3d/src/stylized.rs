@@ -76,7 +76,7 @@ macro_rules! stylized_pass {
             fn default() -> Self {
                 Self {
                     effect: MultiPassEffect::new(
-                        $name, crate::builtin::STYLIZED, UNIFORM_SIZE, $scratch, $stages,
+                        $name, crate::builtin::STYLIZED(), UNIFORM_SIZE, $scratch, $stages,
                     ).expect("valid stock post-process stages"),
                     settings: $settings::default(),
                 }

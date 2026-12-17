@@ -797,13 +797,13 @@ impl FogPipelines {
             let layout = pipeline_layout(label, &[Some(bindings)]);
             compute_pipeline(device, &shader, Some(&layout), "cs_main")
         };
-        let inject = compute("froxel injection", FROXEL_INJECT, &inject_layout);
+        let inject = compute("froxel injection", FROXEL_INJECT(), &inject_layout);
         let integrate = compute(
             "froxel integration",
-            FROXEL_TEMPORAL_INTEGRATE,
+            FROXEL_TEMPORAL_INTEGRATE(),
             &integrate_layout,
         );
-        let light_shader = shader_module(device, "froxel lighting", FROXEL_LIGHT);
+        let light_shader = shader_module(device, "froxel lighting", FROXEL_LIGHT());
         let light = nara_render_core::gpu::GpuContext::create_render_pipeline(
             device,
             &wgpu::RenderPipelineDescriptor {
@@ -836,7 +836,7 @@ impl FogPipelines {
             },
         );
         let apply =
-            [(false, FROXEL_APPLY), (true, FROXEL_APPLY_MSAA)].map(|(multisampled, source)| {
+            [(false, FROXEL_APPLY()), (true, FROXEL_APPLY_MSAA())].map(|(multisampled, source)| {
                 let group = layout("froxel composite", &composite_entries(multisampled));
                 let pipeline = pipeline_layout("froxel composite", &[Some(&group)]);
                 (

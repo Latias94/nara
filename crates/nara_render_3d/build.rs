@@ -3,7 +3,7 @@ use std::{env, error::Error, path::PathBuf};
 #[cfg(feature = "wgpu")]
 use nara_shader_build::build::{
     BuiltinCapabilities, BuiltinShader, HookMetadata, MultiRootResolver, dependency_shaders_dir,
-    write_builtins,
+    write_builtins_dedup,
 };
 #[cfg(feature = "wgpu")]
 use std::{fs, path::Path};
@@ -78,7 +78,7 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
     let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let pbr = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders.clone(), pbr.clone(), core]);
-    let out = write_builtins(&resolver, SHADERS)?;
+    let out = write_builtins_dedup(&resolver, SHADERS)?;
     let motion = ["pbr/motion_view.wesl", "pbr/motion_mesh.wesl"].map(|path| shaders.join(path));
     for (name, per_sample) in [("motion_material", false), ("motion_material_msaa", true)] {
         write_replay(&out, name, &motion, &[("MOTION_SAMPLE", per_sample)])?;

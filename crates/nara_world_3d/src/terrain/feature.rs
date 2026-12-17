@@ -331,7 +331,7 @@ fn webgpu_core_terrain_layout() {
         ],
     );
     for (entry, counts) in
-        nara_pbr_shader::binding_budget::assert_webgpu_core(TERRAIN_LABEL, TERRAIN_3D, false)
+        nara_pbr_shader::binding_budget::assert_webgpu_core(TERRAIN_LABEL, TERRAIN_3D(), false)
     {
         eprintln!("{entry} {counts:?}");
     }
@@ -343,7 +343,7 @@ impl TerrainGpu {
         let pipeline = SurfacePipeline::new(
             gpu.device(),
             TERRAIN_LABEL,
-            TERRAIN_3D,
+            TERRAIN_3D(),
             &layout_entries(),
             &lighting.layout,
         );

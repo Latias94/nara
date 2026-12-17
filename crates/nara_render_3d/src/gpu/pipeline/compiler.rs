@@ -483,9 +483,9 @@ impl ReplayShader {
             return Self::append(device, material, PREFIX, motion_extension(per_sample));
         }
         let stock = if per_sample {
-            crate::shader::builtin::MOTION_MESH_MSAA
+            crate::shader::builtin::MOTION_MESH_MSAA()
         } else {
-            crate::shader::builtin::MOTION_MESH
+            crate::shader::builtin::MOTION_MESH()
         };
         Self::new(device, PREFIX.to_owned(), Cow::Borrowed(stock))
     }

@@ -374,7 +374,7 @@ impl WaterGpu {
         Self {
             surface_layout,
             pipeline_layout,
-            shader: shader_module(device, WATER_LABEL, WATER_3D),
+            shader: shader_module(device, WATER_LABEL, WATER_3D()),
             pipelines: HashMap::new(),
             lighting,
             parameters: None,

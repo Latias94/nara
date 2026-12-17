@@ -106,7 +106,7 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
 
 #[test]
 fn shader_uniform_layout_matches_the_ring_upload() {
-    let module = naga::front::wgsl::parse_str(GTAO).unwrap();
+    let module = naga::front::wgsl::parse_str(GTAO()).unwrap();
     let uniform = module
         .global_variables
         .iter()

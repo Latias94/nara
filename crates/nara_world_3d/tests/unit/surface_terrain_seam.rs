@@ -13,7 +13,8 @@ use super::*;
 fn zero_skirt_clipmaps_share_the_displaced_snow_edge() {
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
     let source = format!(
-        "{TERRAIN_3D}\n{}",
+        "{}\n{}",
+        TERRAIN_3D(),
         r"
         @group(1) @binding(0) var<storage, read_write> edge: array<vec4f>;
         @compute @workgroup_size(1) fn sample_edge(@builtin(global_invocation_id) id: vec3u) {

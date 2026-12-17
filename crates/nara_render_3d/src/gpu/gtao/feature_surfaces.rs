@@ -29,7 +29,7 @@ impl NormalPipelines {
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
                     source: wgpu::ShaderSource::Wgsl(
-                        crate::shader::builtin::FEATURE_SURFACES.into(),
+                        crate::shader::builtin::FEATURE_SURFACES().into(),
                     ),
                 });
             let targets = [Some(NORMAL_FORMAT.into()), Some(motion::FORMAT.into())];

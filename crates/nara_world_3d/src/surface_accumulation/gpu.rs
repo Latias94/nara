@@ -250,7 +250,7 @@ impl AccumulationGpu {
         let device = gpu.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world surface accumulation"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(SHADER().into()),
         });
         let height = Compute::new(
             device,
@@ -625,7 +625,7 @@ fn webgpu_core_surface_accumulation_layout() {
         nara_render_3d::assert_webgpu_core_layout(name, &[layout]);
     }
     for (entry, counts) in
-        nara_pbr_shader::binding_budget::assert_webgpu_core("surface accumulation", SHADER, false)
+        nara_pbr_shader::binding_budget::assert_webgpu_core("surface accumulation", SHADER(), false)
     {
         eprintln!("{entry} {counts:?}");
     }

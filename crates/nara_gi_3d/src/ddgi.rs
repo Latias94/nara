@@ -208,13 +208,13 @@ impl RenderFeature3d for DiffuseProbes {
             update: super::compute_pipeline(
                 gpu.device(),
                 UPDATE,
-                shader::DDGI_UPDATE,
+                shader::DDGI_UPDATE(),
                 &UPDATE_ENTRIES,
             ),
             resolve: super::compute_pipeline(
                 gpu.device(),
                 RESOLVE,
-                shader::DDGI_RESOLVE,
+                shader::DDGI_RESOLVE(),
                 &RESOLVE_ENTRIES,
             ),
             sampler: gpu.device().create_sampler(&wgpu::SamplerDescriptor {

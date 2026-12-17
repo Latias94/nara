@@ -465,25 +465,25 @@ impl Pipelines {
         let (color, coverage) = draw.targets();
         let shader = if draw.projection == Projection::Particles {
             self.particle_shader.get_or_insert_with(|| {
-                create_shader(device, "nara_gpu_particles_2d_draw", GPU_PARTICLES_2D)
+                create_shader(device, "nara_gpu_particles_2d_draw", GPU_PARTICLES_2D())
             })
         } else if draw.normal_mapped {
             if draw.projection == Projection::SkinnedMesh {
                 self.skin_normal_shader.get_or_insert_with(|| {
-                    create_shader(device, "nara_skin_2d_normal", SPRITE_QUAD_SKIN_NORMAL)
+                    create_shader(device, "nara_skin_2d_normal", SPRITE_QUAD_SKIN_NORMAL())
                 })
             } else {
                 self.normal_shader.get_or_insert_with(|| {
-                    create_shader(device, "nara_sprite_normal", SPRITE_QUAD_NORMAL)
+                    create_shader(device, "nara_sprite_normal", SPRITE_QUAD_NORMAL())
                 })
             }
         } else if draw.flat_lit {
             self.forward_shader.get_or_insert_with(|| {
-                create_shader(device, "nara_sprite_forward", SPRITE_QUAD_FORWARD)
+                create_shader(device, "nara_sprite_forward", SPRITE_QUAD_FORWARD())
             })
         } else {
             self.stock_shader
-                .get_or_insert_with(|| create_shader(device, "nara_sprite_tile", SPRITE_QUAD))
+                .get_or_insert_with(|| create_shader(device, "nara_sprite_tile", SPRITE_QUAD()))
         }
         .clone();
         let normal = self.normal_layout(device, draw.normal_mapped || draw.flat_lit);
@@ -588,17 +588,17 @@ impl Pipelines {
         let vertex = match projection {
             Projection::Clip | Projection::Particles => None,
             Projection::Trail => Some(&*self.trail_vertex.get_or_insert_with(|| {
-                create_shader(device, "nara_trail_vertex", TRAIL_VERTEX_2D)
+                create_shader(device, "nara_trail_vertex", TRAIL_VERTEX_2D())
             })),
             Projection::Mesh => Some(&*self.mesh_vertex.get_or_insert_with(|| {
-                create_shader(device, "nara_mesh2d_vertex", MESH_VERTEX_2D)
+                create_shader(device, "nara_mesh2d_vertex", MESH_VERTEX_2D())
             })),
             Projection::SkinnedMesh => Some(
                 &*self.skin_vertex[usize::from(draw.normal_mapped)].get_or_insert_with(|| {
                     let source = if draw.normal_mapped {
-                        SKIN_NORMAL_VERTEX_2D
+                        SKIN_NORMAL_VERTEX_2D()
                     } else {
-                        SKIN_VERTEX_2D
+                        SKIN_VERTEX_2D()
                     };
                     create_shader(device, "nara_skin_2d_vertex", source)
                 }),
@@ -607,9 +607,9 @@ impl Pipelines {
                 &*self.multi_mesh_vertex[usize::from(draw.normal_mapped)].get_or_insert_with(
                     || {
                         let source = if draw.normal_mapped {
-                            MULTI_MESH_NORMAL_VERTEX
+                            MULTI_MESH_NORMAL_VERTEX()
                         } else {
-                            MULTI_MESH_VERTEX
+                            MULTI_MESH_VERTEX()
                         };
                         create_shader(device, "nara_multi_mesh_2d_vertex", source)
                     },
@@ -781,9 +781,9 @@ fn blend_state(
 
 fn create_tile_vertex(device: &wgpu::Device, projection: Projection) -> wgpu::ShaderModule {
     let source = if projection == Projection::TileImmediate {
-        TILE_VERTEX_IMMEDIATE
+        TILE_VERTEX_IMMEDIATE()
     } else {
-        TILE_VERTEX_UNIFORM
+        TILE_VERTEX_UNIFORM()
     };
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_tile_vertex"),

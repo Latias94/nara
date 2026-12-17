@@ -80,7 +80,7 @@ fn discarded_particle_driver_releases_its_emitter_for_the_next_target() {
 
 #[test]
 fn gpu_particle_shader_and_storage_layouts_agree() {
-    let module = naga::front::wgsl::parse_str(GPU_PARTICLES).unwrap();
+    let module = naga::front::wgsl::parse_str(GPU_PARTICLES()).unwrap();
     let layout = |binding| {
         let (_, global) = module
             .global_variables

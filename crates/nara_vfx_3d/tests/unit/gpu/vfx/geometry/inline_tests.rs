@@ -117,7 +117,7 @@ fn fog_camera_matches_the_vfx_view_uniform_in_both_sample_modes() {
         offset_of!(ViewUniform, depth_axis),
         offset_of!(ViewUniform, fog_camera),
     ];
-    for shader in [VFX, VFX_MSAA] {
+    for shader in [VFX(), VFX_MSAA()] {
         let module = naga::front::wgsl::parse_str(shader).unwrap();
         assert_eq!(module.global_variables.len(), 4);
         let (_, uniform) = module

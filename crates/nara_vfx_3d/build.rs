@@ -2,7 +2,7 @@ use std::error::Error;
 
 #[cfg(feature = "wgpu")]
 use nara_shader_build::build::{
-    BuiltinShader, MultiRootResolver, dependency_shaders_dir, write_builtins,
+    BuiltinShader, MultiRootResolver, dependency_shaders_dir, write_builtins_dedup,
 };
 
 #[cfg(feature = "wgpu")]
@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .join("shaders");
         let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
         let pbr = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
-        write_builtins(&MultiRootResolver::new([shaders, pbr, core]), SHADERS)?;
+        write_builtins_dedup(&MultiRootResolver::new([shaders, pbr, core]), SHADERS)?;
     }
     Ok(())
 }

@@ -90,7 +90,7 @@ impl FoamCompute {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = shader_module(device, FOAM_LABEL, FFT_OCEAN_3D);
+        let shader = shader_module(device, FOAM_LABEL, FFT_OCEAN_3D());
         Self {
             layout,
             pipeline: compute_pipeline(device, &shader, Some(&pipeline_layout), "update_foam"),

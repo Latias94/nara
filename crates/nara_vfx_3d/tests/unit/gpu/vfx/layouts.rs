@@ -7,7 +7,7 @@ use crate::shader::builtin::GPU_PARTICLES;
 #[test]
 fn webgpu_core_vfx_layouts() {
     // Includes the auto-layout decals and checks every shader entry point in both MSAA modes.
-    for &(name, source) in crate::shader::builtin::ALL_BUILTINS {
+    for (name, source) in crate::shader::builtin::all_builtins() {
         assert_webgpu_core(name, source, false);
     }
     let (compute, draw) = particle_layout_entries();
@@ -58,7 +58,7 @@ fn webgpu_core_vfx_layouts() {
     }
     // The stock mesh, billboard and atlas pipelines share the draw layout. Check every
     // statically used shader binding is visible to its entry point on that actual layout.
-    let module = naga::front::wgsl::parse_str(GPU_PARTICLES).unwrap();
+    let module = naga::front::wgsl::parse_str(GPU_PARTICLES()).unwrap();
     let validated = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::all(),

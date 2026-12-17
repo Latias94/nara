@@ -129,7 +129,7 @@ impl Exposure {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_auto_exposure"),
-            source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::AUTO_EXPOSURE.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::AUTO_EXPOSURE().into()),
         });
         let pipeline =
             |entry| nara_render_core::gpu::compute_pipeline(device, &shader, &layout, entry);
