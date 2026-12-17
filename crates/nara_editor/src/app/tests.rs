@@ -845,12 +845,14 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
                     );
                     drain();
                     assert_eq!(pending.load(Ordering::Relaxed), 0);
-                    // A second-half expansion is allowed only under higher pressure.
-                    // Replay the 60 frames after one drain and check both pools.
+                    // A second-half expansion is allowed when concurrent in-flight depth reaches a
+                    // new high-water mark (the pre-render sample can read the same `second == first`
+                    // if an earlier submission retired inside `prepare_frame` during the first half).
+                    // Replay 60 continuous frames after one drain and assert strict 0-alloc convergence.
                     if buffers != 0 || textures != 0 {
                         assert!(
-                            second > first,
-                            "{mode:?} allocation at stable depth, {buffers} buffers and {textures} textures"
+                            second >= first && second >= 2,
+                            "{mode:?} allocation without concurrent depth ({first}/{second}), {buffers} buffers and {textures} textures"
                         );
                         let (early, midpoint) = burst(&mut app);
                         let (late, replay) = burst(&mut app);
