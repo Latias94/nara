@@ -47,10 +47,10 @@ pub use surface::{
 };
 
 #[cfg(all(test, feature = "winit", not(target_family = "wasm")))]
+#[path = "../tests/support"]
 mod test_support {
     pub(crate) use nara_render_core as render_core;
 
     #[allow(dead_code)]
-    #[path = "../../tests/support/gpu.rs"]
     pub(crate) mod gpu;
 }

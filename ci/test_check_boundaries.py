@@ -83,13 +83,14 @@ class PackagingEscapeTests(unittest.TestCase):
     def test_inline_module_paths_use_each_file_kinds_directory_stack(self):
         directory = self.root / "crates/a/src"
         (directory / "nested").mkdir()
-        for name, relative in [
-            ("lib.rs", "../../../fixtures/local.rs"),
-            ("main.rs", "../../../fixtures/local.rs"),
-            ("nested/mod.rs", "../../../../fixtures/local.rs"),
-            ("regular.rs", "../../../../fixtures/local.rs"),
+        for name, relative, virtual_dir in [
+            ("lib.rs", "../../../fixtures/local.rs", directory / "outer/inner"),
+            ("main.rs", "../../../fixtures/local.rs", directory / "outer/inner"),
+            ("nested/mod.rs", "../../../../fixtures/local.rs", directory / "nested/outer/inner"),
+            ("regular.rs", "../../../../fixtures/local.rs", directory / "regular/outer/inner"),
         ]:
             with self.subTest(file=name):
+                virtual_dir.mkdir(parents=True, exist_ok=True)
                 file = directory / name
                 file.write_text(
                     f'mod outer {{ pub(crate) mod inner {{ #[path = "{relative}"] mod local; }} }}',
@@ -103,6 +104,7 @@ class PackagingEscapeTests(unittest.TestCase):
                 file.unlink()
 
     def test_inline_path_override_and_following_sibling_use_their_own_directories(self):
+        (self.root / "crates/a/src/custom/inner").mkdir(parents=True, exist_ok=True)
         path = self.root / "crates/a/src/regular.rs"
         path.write_text(
             '#[path = "custom"] mod outer {\n'
@@ -126,6 +128,23 @@ class PackagingEscapeTests(unittest.TestCase):
         path.write_text('mod inline { include!("../../b/src/lib.rs"); }', encoding="utf-8")
         with self.assertRaisesRegex(SystemExit, r"regular.rs:1 escapes package"):
             check_boundaries.check_packaging_escapes(self.root)
+
+    def test_inline_module_path_rejects_missing_parent_before_dotdot(self):
+        support = self.root / "crates/a/tests/support"
+        support.mkdir(parents=True, exist_ok=True)
+        (support / "gpu.rs").write_text("", encoding="utf-8")
+        lib = self.root / "crates/a/src/lib.rs"
+        lib.write_text(
+            'mod test_support { #[path = "../../tests/support/gpu.rs"] mod gpu; }\n',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(SystemExit, r"lib\.rs:1 traverses missing directory .*test_support"):
+            check_boundaries.check_packaging_escapes(self.root)
+        lib.write_text(
+            '#[path = "../tests/support"] mod test_support { mod gpu; }\n',
+            encoding="utf-8",
+        )
+        check_boundaries.check_packaging_escapes(self.root)
 
 
 class FretLockfileTests(unittest.TestCase):

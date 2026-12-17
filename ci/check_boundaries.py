@@ -870,6 +870,21 @@ def check_packaging_escapes(root=Path(".")):
                 for offset, reference, target in rust_file_references(source, path, package, crate_root):
                     owner = None
                     if target is not None:
+                        if ".." in target.parts:
+                            cursor = Path(target.anchor) if target.anchor else Path(".")
+                            for part in target.parts[1 if target.anchor else 0:]:
+                                if part == "..":
+                                    if not cursor.is_dir():
+                                        line = source.count("\n", 0, offset) + 1
+                                        errors.append(
+                                            f"{path.relative_to(root)}:{line} traverses missing directory "
+                                            f"{cursor.relative_to(root) if cursor.is_relative_to(root) else cursor} "
+                                            f"before '..' via {reference} (fails on POSIX)"
+                                        )
+                                        break
+                                    cursor = cursor.parent
+                                else:
+                                    cursor = cursor / part
                         target = target.resolve()
                         owner = next((p for p in (target, *target.parents) if p in boundaries), None)
                     if owner != package:
