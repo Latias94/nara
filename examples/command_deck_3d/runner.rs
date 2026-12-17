@@ -1,0 +1,223 @@
+use super::*;
+use nara::{
+    render_core::{RenderFrameTarget, ViewPipelineId},
+    render_wgpu::{OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput},
+    render3d::{Gpu3dPass, MultiMesh3dUpdateMetrics},
+};
+use std::{path::Path, time::Duration};
+
+const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
+const FRAMES: u64 = 60;
+struct Session {
+    runner: OffscreenRunner,
+    primary: RenderImagePacket,
+    feed: RenderImagePacket,
+}
+impl Session {
+    fn new(bench: bool) -> DemoResult<Self> {
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::offscreen())?;
+        let gpu = OffscreenRunner::request_gpu(None, None)?;
+        let info = gpu.adapter().get_info();
+        println!(
+            "adapter={} backend={:?} type={:?}",
+            info.name, info.backend, info.device_type
+        );
+        let timeout =
+            showcase_verify::submission_timeout(info.device_type, Duration::from_secs(30));
+        let config = OffscreenRunnerConfig {
+            warmup_frames: FRAMES,
+            gpu_timeout: timeout,
+            readback_timeout: timeout,
+            collect_timings: bench,
+            diagnostics: bench,
+            ..Default::default()
+        };
+        let mut builder =
+            OffscreenRunner::builder(gpu, app, Extent2d::new(1280, 720).unwrap(), config)?;
+        let primary = builder.primary_image();
+        let feed = configure(builder.app_mut(), RenderTarget::Image(primary.image()))?;
+        Ok(Self {
+            runner: builder.start()?,
+            primary,
+            feed,
+        })
+    }
+    fn check(&self, frame: &RenderFrameOutput, views: usize) -> DemoResult {
+        let passes = frame
+            .report
+            .pass_ids(RenderFrameTarget::Image(self.primary));
+        for id in [
+            "3d.opaque_sky",
+            "3d.decals",
+            "3d.gtao",
+            "3d.outline_mask",
+            SELECTION_OUTLINE_3D_PASS_ID.0,
+            "nara.3d.taa",
+            "nara.bloom.extract",
+        ] {
+            if passes.iter().filter(|p| p.0 == id).count() != views {
+                return Err(format!("expected {views} {id} passes in {passes:?}").into());
+            }
+        }
+        if !frame
+            .report
+            .pass_ids(RenderFrameTarget::Image(self.feed))
+            .iter()
+            .any(|p| p.0 == "3d.opaque_sky")
+        {
+            return Err("missing live gantry camera".into());
+        }
+        let world = self.runner.runtime().world();
+        let trails = world
+            .try_query::<&Trail3d>()
+            .ok_or("missing trails")?
+            .iter(world)
+            .filter(|t| t.point_count() > 1)
+            .count();
+        let particles: usize = world
+            .try_query::<&ParticleEmitter3d>()
+            .ok_or("missing plumes")?
+            .iter(world)
+            .map(ParticleEmitter3d::particle_count)
+            .sum();
+        let decals = world
+            .try_query::<(&DecalMaterial3d, &InheritedVisibility)>()
+            .ok_or("missing decals")?
+            .iter(world)
+            .filter(|(m, v)| v.get() && m.texture.is_some())
+            .count();
+        println!(
+            "main_views={views} rtt=1 trails={trails} particles={particles} textured_decals={decals}"
+        );
+        if trails != 12 || particles == 0 || decals != 512 {
+            return Err("incomplete effects".into());
+        }
+        Ok(())
+    }
+    fn metrics(&mut self) -> DemoResult<MultiMesh3dUpdateMetrics> {
+        let m = self
+            .runner
+            .renderer_mut()
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+            .ok_or("missing 3D pass")?
+            .multi_mesh_update_metrics();
+        if m != (MultiMesh3dUpdateMetrics {
+            appearance_upload_bytes: 640_000,
+            appearance_only_slots: PODS,
+            ..Default::default()
+        }) {
+            return Err(format!("unexpected telemetry work {m:?}").into());
+        }
+        Ok(m)
+    }
+}
+
+pub fn verify(dir: Option<&Path>) -> DemoResult {
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut s = Session::new(false)?;
+    // Fill particle and trail histories before paying for full-resolution rasterization.
+    for _ in 0..52 {
+        s.runner.runtime_mut().drive(STEP)?;
+    }
+    let mut previous = None;
+    for (name, solo) in [("quad", None), ("decals", Some(2)), ("reactor", Some(3))] {
+        s.runner.runtime_mut().with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.resource_mut::<Deck>().solo = solo;
+            })
+        })?;
+        let frame = s.runner.step_frames(8, STEP)?;
+        println!("capture={name} {:?}", s.metrics()?);
+        s.check(&frame, if solo.is_none() { 4 } else { 1 })?;
+        let feed = s.runner.readback_target(&frame, s.feed.image())?;
+        if previous.as_ref() == Some(&feed) {
+            return Err("gantry feed did not change".into());
+        }
+        previous = Some(feed);
+        let rgba = s.runner.readback_primary(&frame)?;
+        for y in [0, 360] {
+            for x in [0, 640] {
+                let mut bright = 0;
+                for row in y..y + 360 {
+                    let offset = (row * 1280 + x) * 4;
+                    bright += rgba[offset..offset + 640 * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| p[0].max(p[1]).max(p[2]) > 155)
+                        .count();
+                }
+                if !(500..226_000).contains(&bright) {
+                    return Err(format!("{name} quadrant {x},{y} has {bright} highlights").into());
+                }
+            }
+        }
+        if let Some(dir) = dir {
+            let path = dir.join(format!("command_deck_{name}.png"));
+            s.runner.write_primary_png(&frame, &path)?;
+            println!("saved {}", path.display());
+        }
+    }
+    s.runner.finish()?;
+    Ok(())
+}
+
+pub fn stress() -> DemoResult {
+    let mut s = Session::new(true)?;
+    let warm = s.runner.step_frames(FRAMES, STEP)?;
+    s.check(&warm, 4)?;
+    drop(warm);
+    let before = s
+        .runner
+        .residency_snapshot()
+        .ok_or("GPU residency unavailable")?;
+    let mut peak = before.active_bytes;
+    for i in 0..FRAMES {
+        let frame = s.runner.step(STEP)?;
+        let metrics = s.metrics()?;
+        if i + 1 == FRAMES {
+            s.check(&frame, 4)?;
+            println!("{metrics:?}");
+        }
+        drop(frame);
+        peak = peak.max(
+            s.runner
+                .residency_snapshot()
+                .ok_or("GPU residency unavailable")?
+                .active_bytes,
+        );
+    }
+    let after = s
+        .runner
+        .residency_snapshot()
+        .ok_or("GPU residency unavailable")?;
+    let timing = s.runner.timing_summary();
+    println!("benchmark=command_deck_3d size=1280x720 warmup={FRAMES} frames={FRAMES}");
+    for (unit, summary) in [("cpu", timing.cpu), ("gpu", timing.gpu)] {
+        let t = summary.ok_or_else(|| format!("{unit} timestamps unavailable"))?;
+        println!(
+            "clock={unit} samples={} p50_ms={:.6} p95_ms={:.6} p99_ms={:.6}",
+            t.samples,
+            t.median.as_secs_f64() * 1000.,
+            t.p95.as_secs_f64() * 1000.,
+            t.p99.as_secs_f64() * 1000.
+        );
+        if t.samples != FRAMES as usize {
+            return Err("incomplete timing samples".into());
+        }
+    }
+    let active = i128::from(after.active_bytes) - i128::from(before.active_bytes);
+    let reserved = i128::from(after.reserved_bytes) - i128::from(before.reserved_bytes);
+    println!(
+        "before={before:?} after={after:?} peak_active_bytes={peak} active_delta_bytes={active} reserved_delta_bytes={reserved}"
+    );
+    s.runner.finish()?;
+    if active != 0 || reserved != 0 {
+        return Err("steady-state GPU residency changed".into());
+    }
+    Ok(())
+}

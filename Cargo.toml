@@ -351,6 +351,11 @@ name = "pbr_demo"
 required-features = ["desktop-winit", "render-3d"]
 
 [[example]]
+name = "command_deck_3d"
+path = "examples/command_deck_3d/main.rs"
+required-features = ["desktop-winit", "render-3d", "debug-hud"]
+
+[[example]]
 name = "render_foundry"
 path = "examples/render_foundry/main.rs"
 required-features = ["desktop-winit", "world-3d", "camera-rig-3d", "presentation-ui", "shader-wesl", "gpu-timestamps", "debug-hud", "ui-source"]
