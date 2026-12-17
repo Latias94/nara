@@ -19,7 +19,11 @@ use nara::prelude::*;
 use std::error::Error;
 type DemoResult<T = ()> = Result<T, Box<dyn Error>>;
 const DISPLAY: RenderLayers = RenderLayers::layer(1);
-const PODS: usize = 20_000;
+const POD_COLUMNS: usize = 200;
+const POD_ROWS: usize = 50;
+const PODS_PER_SIDE: usize = POD_COLUMNS * POD_ROWS;
+const PODS: usize = 2 * PODS_PER_SIDE;
+const DECAL_COUNT: usize = 512;
 const LABELS: [&str; 4] = [
     "CAM 01  /  ORBITAL",
     "CAM 02  /  INTERCEPTOR",

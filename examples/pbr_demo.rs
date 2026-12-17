@@ -40,6 +40,9 @@ mod msaa_probe;
 #[path = "pbr_demo/showcase.rs"]
 mod showcase;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "common/showcase_verify.rs"]
+mod showcase_verify;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "pbr_demo/skin_probe.rs"]
 mod skin_probe;
 #[cfg(all(
@@ -78,6 +81,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         .transpose()?;
     if first_present && !matches!(mode, None | Some("--model")) {
         return Err("--verify-first-present accepts only the --model option".into());
+    }
+    if let Some(flag) = mode
+        && !matches!(
+            flag,
+            "--verify" | "--model" | "--verify-model" | "--verify-cooked"
+        )
+        && arguments.len() > 0
+    {
+        return Err(format!("{flag} does not accept trailing arguments").into());
     }
     match mode {
         Some("--help" | "-h") => {
@@ -120,6 +132,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let path = arguments
                     .next()
                     .ok_or("expected an NPAK archive after --verify-cooked")?;
+                if arguments.next().is_some() {
+                    return Err("--verify-cooked accepts exactly one archive".into());
+                }
                 cooked::load(&mut app, std::path::Path::new(&path))?
             }
             #[cfg(not(feature = "scene-cooked"))]
@@ -450,11 +465,7 @@ fn offscreen_config(
     device_type: wgpu::DeviceType,
 ) -> OffscreenRunnerConfig {
     let defaults = OffscreenRunnerConfig::default();
-    let timeout = if device_type == wgpu::DeviceType::Cpu {
-        Duration::from_secs(180).max(defaults.gpu_timeout)
-    } else {
-        defaults.gpu_timeout
-    };
+    let timeout = showcase_verify::submission_timeout(device_type, defaults.gpu_timeout);
     OffscreenRunnerConfig {
         warmup_frames: steady_after.unwrap_or_default(),
         assert_zero_steady_allocations: steady_after.is_some(),

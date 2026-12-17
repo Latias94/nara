@@ -55,31 +55,26 @@ mod showcase_verify;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn capture(dir: &std::path::Path) -> ExampleResult<()> {
-    use nara::render_wgpu::{OffscreenRunner, OffscreenRunnerConfig};
+    use nara::{render_core::RenderFrameTarget, render_wgpu::OffscreenRunner};
 
     std::fs::create_dir_all(dir)?;
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::offscreen())?;
-    let gpu = OffscreenRunner::request_gpu(None, None)?;
-    let timeout = showcase_verify::submission_timeout(
-        gpu.adapter().get_info().device_type,
-        std::time::Duration::from_secs(30),
-    );
-    let config = OffscreenRunnerConfig {
-        gpu_timeout: timeout,
-        readback_timeout: timeout,
-        ..Default::default()
-    };
+    let (gpu, config) = showcase_verify::request_offscreen()?;
     let extent = Extent2d::new(640, 400).unwrap();
     let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
-    let target = RenderTarget::Image(builder.primary_image().image());
+    let primary = builder.primary_image();
+    let target = RenderTarget::Image(primary.image());
     configure(builder.app_mut(), target)?;
     builder.app_mut().insert_resource(Menu {
         callsign: "Nara Pilot".into(),
         pulses: 3,
     })?;
     let mut runner = builder.start()?;
-    let frame = runner.step_frames(3, std::time::Duration::from_millis(17))?;
+    let frame = runner.step_frames(3, FixedTime::DEFAULT_TIMESTEP)?;
+    if frame.report.draw_calls(RenderFrameTarget::Image(primary)) == 0 {
+        return Err("the menu capture had no draw calls".into());
+    }
     runner.write_primary_png(&frame, dir.join("game_ui.png"))?;
     runner.finish()?;
     Ok(())
@@ -105,7 +100,9 @@ fn interactive(_verify: bool) -> ExampleResult<()> {
     app.run()?;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(completion) = completion {
-        completion.try_recv()??;
+        completion
+            .try_recv()
+            .map_err(|_| "the window closed before menu verification completed")??;
         println!("Nara Game UI verified native menu, gamepad cue, CJK IME, and steady GPU work");
     }
     Ok(())

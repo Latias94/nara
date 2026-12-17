@@ -55,11 +55,21 @@ fn switches_views_and_stencils_while_frozen() -> DemoResult {
                 .iter(w)
                 .filter(|(_, v)| v.get() == visible)
                 .count(),
-            512
+            DECAL_COUNT
         );
     }
+    let pod_color = |world: &World| {
+        let mesh = world
+            .try_query::<&MultiMesh3d>()
+            .unwrap()
+            .single(world)
+            .unwrap();
+        mesh.instances.as_slice()[0].color
+    };
+    let frozen_color = pod_color(app.world());
     tap(&mut app, KeyT)?;
     assert!(app.world().resource::<Deck>().heatmap);
+    assert_ne!(pod_color(app.world()), frozen_color);
     assert_eq!(
         app.world().resource::<VirtualTime>().elapsed_seconds(),
         frozen

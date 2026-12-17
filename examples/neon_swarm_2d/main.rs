@@ -23,6 +23,16 @@ const CYAN: Color = Color::rgb(0.04, 1.9, 2.7);
 const AMBER: Color = Color::rgb(2.5, 0.78, 0.08);
 const PINK: Color = Color::rgb(2.3, 0.045, 0.39);
 const START: Vec2 = Vec2::new(-96., 0.);
+const BLAST_COUNT: usize = 4;
+const EXTENT: Extent2d = Extent2d {
+    width: 1280,
+    height: 720,
+};
+const PLAYER_LIMIT: Vec2 = Vec2::new(
+    EXTENT.width as f32 / 2. - 30.,
+    EXTENT.height as f32 / 2. - 30.,
+);
+const CAMERA_LIMIT: Vec2 = Vec2::new(EXTENT.width as f32 / 4., EXTENT.height as f32 / 4.);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Preset {
@@ -32,11 +42,11 @@ enum Preset {
     Lights,
 }
 impl Preset {
-    fn count(self) -> usize {
+    const fn count(self) -> usize {
         match self {
             Self::Tactical | Self::Lights => 2500,
             Self::Swarm => 10000,
-            Self::Extreme => 25000,
+            Self::Extreme => 25_000,
         }
     }
     fn label(self) -> &'static str {
@@ -99,7 +109,10 @@ fn main() -> DemoResult {
 }
 fn interactive() -> DemoResult {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::new("Nara | Neon Harbor Swarm").with_window_size(1280, 720))?;
+    app.add_plugins(
+        DefaultPlugins::new("Nara | Neon Harbor Swarm")
+            .with_window_size(EXTENT.width, EXTENT.height),
+    )?;
     configure(&mut app, RenderTarget::PrimaryWindow, Preset::Swarm, false)?;
     app.run()?;
     Ok(())
@@ -157,14 +170,13 @@ fn configure(app: &mut App, target: RenderTarget, preset: Preset, scripted: bool
         Transform2d::from_translation(START),
         Unlit2d,
     ));
-    for i in 0..4 {
+    for i in 0..BLAST_COUNT {
         let color = if i % 2 == 0 { PINK } else { AMBER };
         world.spawn((
             swarm::Blast(i, 0.),
             Transform2d::from_translation(START),
             PointLight2d::default().with_color(color).with_radius(96.),
             LightShadow2d::default().with_source_radius(2.),
-            Unlit2d,
             ParticleEmitter2d::new(ParticleEmitterConfig {
                 max_particles: 128,
                 lifetime_range: (0.14..=0.36).into(),
@@ -178,6 +190,7 @@ fn configure(app: &mut App, target: RenderTarget, preset: Preset, scripted: bool
             ParticleEmitterState2d::default(),
         ));
     }
+    // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
     let doc = UiDocument::from_fretb_with_bindings(
         include_bytes!("hud.fretb"),
         "HarborHud",
@@ -199,24 +212,25 @@ fn configure(app: &mut App, target: RenderTarget, preset: Preset, scripted: bool
         score: 0,
         shield: 100.,
         saw_bridge: false,
-    })?
-    .insert_resource(DebugHudConfig {
+    })?;
+    #[cfg(feature = "debug-hud")]
+    app.insert_resource(DebugHudConfig {
         metrics: Some(DebugHudShortcut::bare(KeyCode::F2)),
         ..Default::default()
-    })?
-    .init_resource::<Hud>()?
-    .bind_ui_resource::<Hud>(id, "hud")?
-    .add_systems(
-        FixedUpdate,
-        (pilot, harbor::agents, swarm::combat)
-            .chain()
-            .in_set(FixedUpdateSet::Simulate)
-            .after(Physics2dSet::Step),
-    )?
-    .add_systems(
-        Update,
-        (controls, swarm::upload, lights, camera, hud).chain(),
-    )?;
+    })?;
+    app.init_resource::<Hud>()?
+        .bind_ui_resource::<Hud>(id, "hud")?
+        .add_systems(
+            FixedUpdate,
+            (pilot, harbor::agents, swarm::combat)
+                .chain()
+                .in_set(FixedUpdateSet::Simulate)
+                .after(Physics2dSet::Step),
+        )?
+        .add_systems(
+            Update,
+            (controls, swarm::upload, lights, camera, hud).chain(),
+        )?;
     Ok(())
 }
 fn controls(
@@ -277,8 +291,7 @@ fn pilot(
         clock.delta(),
         None,
     )?;
-    let limit = Vec2::new(610., 330.);
-    t.translation = (t.translation + motion.translation).clamp(-limit, limit);
+    t.translation = (t.translation + motion.translation).clamp(-PLAYER_LIMIT, PLAYER_LIMIT);
     if input.length_squared() > 0.001 {
         t.rotation = input.to_angle();
     }
@@ -319,8 +332,7 @@ fn camera(
     let zoom = matches!(game.preset, Preset::Lights);
     camera.zoom = if zoom { 2.05 } else { 1. };
     t.translation = if zoom {
-        game.player
-            .clamp(Vec2::new(-320., -180.), Vec2::new(320., 180.))
+        game.player.clamp(-CAMERA_LIMIT, CAMERA_LIMIT)
     } else {
         Vec2::ZERO
     };
@@ -332,14 +344,20 @@ fn camera(
     ring.translation = game.player;
     ring.rotation = game.time;
 }
+type HudValues = (Preset, usize, usize, usize, usize, &'static str, f32, u32);
+
 fn hud(
     game: Res<Game>,
     clock: Res<RuntimeTimeSettings>,
     mut model: ResMut<Hud>,
-    agents: Query<&NavAgent2d>,
-    batches: Query<&MultiMesh2d>,
+    overlay: Single<&UiOverlay>,
+    (agents, batches): (Query<&NavAgent2d>, Query<&MultiMesh2d>),
     diagnostics: Res<LightingDiagnostics2d>,
+    mut previous: Local<Option<HudValues>>,
 ) {
+    if !overlay.visible {
+        return;
+    }
     let stats = diagnostics
         .views()
         .first()
@@ -354,20 +372,33 @@ fn hud(
     } else {
         "SHIELD"
     };
-    let next = Hud {
+    let occluders = stats.occluders.applied;
+    let agents = agents.iter().count();
+    let values = (
+        game.preset,
+        total,
+        lights,
+        occluders,
+        agents,
+        state,
+        game.shield,
+        game.score,
+    );
+    if *previous == Some(values) {
+        return;
+    }
+    *previous = Some(values);
+    *model = Hud {
         mode: game.preset.label().into(),
-        total: format!("{},{:03}", total / 1000, total % 1000),
-        telemetry: format!(
-            "{lights} lights   /   {} occluders   /   {} nav agents",
-            stats.occluders.applied,
-            agents.iter().count()
-        ),
+        total: if total < 1000 {
+            total.to_string()
+        } else {
+            format!("{},{:03}", total / 1000, total % 1000)
+        },
+        telemetry: format!("{lights} lights   /   {occluders} occluders   /   {agents} nav agents"),
         status: format!(
             "{state}  {:.0}%     /     {} INTERCEPTS",
             game.shield, game.score
         ),
     };
-    if *model != next {
-        *model = next;
-    }
 }

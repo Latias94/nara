@@ -327,14 +327,9 @@ fn callsign_center(world: &World) -> Result<Vec2, String> {
     let ui = world.non_send::<Ui>();
     let document = ui.document(id).ok_or("missing menu document")?;
     let tree = document.tree();
-    let [card] = tree.children(document.root()) else {
-        return Err("missing menu card".into());
-    };
     let rect = tree
-        .children(*card)
-        .iter()
-        .find(|&&node| tree.key(node) == Some("callsign"))
-        .and_then(|&node| tree.visual_bounds(node))
+        .find_by_key(document.root(), "callsign")
+        .and_then(|node| tree.visual_bounds(node))
         .ok_or("the presented menu has no callsign bounds")?;
     Ok(Vec2::new(
         rect.x + rect.width * 0.5,

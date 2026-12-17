@@ -8,6 +8,7 @@ use std::{path::Path, time::Duration};
 
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 const FRAMES: u64 = 60;
+const APPEARANCE_UPLOAD_BYTES: usize = 640_000;
 struct Session {
     runner: OffscreenRunner,
     primary: RenderImagePacket,
@@ -17,21 +18,17 @@ impl Session {
     fn new(bench: bool) -> DemoResult<Self> {
         let mut app = App::new();
         app.add_plugins(DefaultPlugins::offscreen())?;
-        let gpu = OffscreenRunner::request_gpu(None, None)?;
+        let (gpu, defaults) = showcase_verify::request_offscreen()?;
         let info = gpu.adapter().get_info();
         println!(
             "adapter={} backend={:?} type={:?}",
             info.name, info.backend, info.device_type
         );
-        let timeout =
-            showcase_verify::submission_timeout(info.device_type, Duration::from_secs(30));
         let config = OffscreenRunnerConfig {
             warmup_frames: FRAMES,
-            gpu_timeout: timeout,
-            readback_timeout: timeout,
             collect_timings: bench,
             diagnostics: bench,
-            ..Default::default()
+            ..defaults
         };
         let mut builder =
             OffscreenRunner::builder(gpu, app, Extent2d::new(1280, 720).unwrap(), config)?;
@@ -90,7 +87,7 @@ impl Session {
         println!(
             "main_views={views} rtt=1 trails={trails} particles={particles} textured_decals={decals}"
         );
-        if trails != 12 || particles == 0 || decals != 512 {
+        if trails != 12 || particles == 0 || decals != DECAL_COUNT {
             return Err("incomplete effects".into());
         }
         Ok(())
@@ -104,7 +101,7 @@ impl Session {
             .ok_or("missing 3D pass")?
             .multi_mesh_update_metrics();
         if m != (MultiMesh3dUpdateMetrics {
-            appearance_upload_bytes: 640_000,
+            appearance_upload_bytes: APPEARANCE_UPLOAD_BYTES,
             appearance_only_slots: PODS,
             ..Default::default()
         }) {

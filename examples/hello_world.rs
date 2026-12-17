@@ -3,8 +3,8 @@ use nara::prelude::*;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::headless())?
-        .add_systems(StartupStage::Scene, setup_scene)?
-        .add_systems(CoreStage::Update, move_sprites)?;
+        .add_systems(Startup, setup_scene)?
+        .add_systems(Update, move_sprites)?;
 
     let mut runtime = RuntimeInstance::start(app)?;
     runtime.drive(std::time::Duration::ZERO)?;
