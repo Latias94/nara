@@ -45,7 +45,11 @@ mod tests {
     #[test]
     fn builtin_entry_points_survive_lowering() {
         for (name, source, expected) in [
-            ("HYDROLOGY", builtin::HYDROLOGY(), &[(Compute, "cs_main")][..]),
+            (
+                "HYDROLOGY",
+                builtin::HYDROLOGY(),
+                &[(Compute, "cs_main")][..],
+            ),
             (
                 "SURFACE_ACCUMULATION",
                 builtin::SURFACE_ACCUMULATION(),

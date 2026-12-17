@@ -635,8 +635,12 @@ impl Pipelines {
                 .then(|| replays.mrt_shader(&self.device, kind, source, true));
             (shader, Some(layout), replay)
         } else if matches!(kind, PassPipeline::Sky(_, _, true)) {
-            let shader =
-                tier_shader(&self.device, &mut self.atmospheric_shader, ATMOSPHERIC_SKY()).clone();
+            let shader = tier_shader(
+                &self.device,
+                &mut self.atmospheric_shader,
+                ATMOSPHERIC_SKY(),
+            )
+            .clone();
             (shader, None, None)
         } else {
             let replay = replays.for_pass(

@@ -4,6 +4,7 @@ use std::{
     io::{self, PipeReader, PipeWriter, Read},
     mem::{offset_of, size_of, size_of_val},
     os::windows::{
+        ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::ExitStatusExt,
     },

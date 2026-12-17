@@ -652,7 +652,12 @@ impl DecalPipelines {
                     device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some(LABEL),
                         source: wgpu::ShaderSource::Wgsl(
-                            if multisampled { DECALS_MSAA() } else { DECALS() }.into(),
+                            if multisampled {
+                                DECALS_MSAA()
+                            } else {
+                                DECALS()
+                            }
+                            .into(),
                         ),
                     })
                 });
