@@ -262,8 +262,7 @@ impl NavAgent3d {
         }
         if self.destination() != Some(target) {
             self.target = Some(target.as_dvec3());
-            self.plan = None;
-            self.reset_route();
+            self.retarget_route(target.as_dvec3());
         }
     }
 
