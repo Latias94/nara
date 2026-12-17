@@ -369,6 +369,9 @@ fn drain_admits_only_committed_crossings_and_preserves_local_traffic() {
     assert!(run.agents().1.active_off_mesh_link().is_none());
     run.policy(flat, Closed);
     run.step(1);
+    let world = run.app.world();
+    assert_eq!(world.resource::<NavStepMetrics2d>().searches_performed, 0);
+    assert_eq!(world.resource::<NavStepMetrics3d>().searches_performed, 0);
     assert_ne!(run.direct_2d(), flat);
     run.policy(flat, Open);
     assert_eq!(run.direct_2d(), flat);
@@ -382,6 +385,18 @@ fn drain_admits_only_committed_crossings_and_preserves_local_traffic() {
             .id,
         run.bridges[0]
     );
+    let walkers = [local, a, b];
+    let before = walkers.map(|id| run.positions(id));
+    run.step(1);
+    let world = run.app.world();
+    assert_eq!(world.resource::<NavStepMetrics2d>().searches_performed, 1);
+    assert_eq!(world.resource::<NavStepMetrics3d>().searches_performed, 1);
+    for (id, previous) in walkers.into_iter().zip(before) {
+        let current = run.positions(id);
+        assert!(current.0.x > previous.0.x && current.1.x > previous.1.x);
+        assert!(world.get::<NavAgent2d>(id).unwrap().has_path());
+        assert!(world.get::<NavAgent3d>(id).unwrap().has_path());
+    }
 }
 
 #[test]

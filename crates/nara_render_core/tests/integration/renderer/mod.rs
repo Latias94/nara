@@ -298,6 +298,8 @@ fn diagnostics_report_compiled_passes_and_supported_timestamp_samples() {
     );
     assert_eq!(frame.draw_calls, 1);
     assert_eq!(frame.world_instances, 0);
+    let reports_residency = renderer.residency_snapshot().is_some();
+    assert_eq!(frame.residency.is_some(), reports_residency);
     if renderer
         .context()
         .device()

@@ -62,7 +62,7 @@ fn grid(app: &App) -> &TiledNavMesh3d {
 
 #[test]
 fn removing_and_republishing_a_bridge_tile_only_interrupts_its_crossers() {
-    use nara_nav::NavPathStatus;
+    use nara_nav::{NavPathStatus, NavStepMetrics3d};
 
     let mut app = App::new();
     let mesh = rectangle(point(0., 0.), point(12., 4.));
@@ -95,6 +95,21 @@ fn removing_and_republishing_a_bridge_tile_only_interrupts_its_crossers() {
         }
     };
     following(&app, &crossers);
+    let neighbor = NavTileCoord::new(1, 2);
+    for height in [Some(0.), Some(1.), None] {
+        let mut nav = app.world_mut().unwrap().resource_mut::<TiledNavMesh3d>();
+        if let Some(height) = height {
+            let mesh = flat_rectangle(height, Vec2::new(0., 4.), Vec2::new(4., 8.));
+            nav.insert_tile(neighbor, NavMeshTile3d::new(mesh)).unwrap();
+        } else {
+            nav.remove_tile(neighbor).unwrap();
+        }
+        step(&mut app);
+        following(&app, &locals);
+        following(&app, &crossers);
+        let metrics = app.world().resource::<NavStepMetrics3d>();
+        assert_eq!(metrics.searches_performed, 0);
+    }
     let coord = NavTileCoord::new(2, 1);
     let tile = app
         .world_mut()

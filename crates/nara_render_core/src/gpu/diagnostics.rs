@@ -4,7 +4,10 @@ use nara_ecs::Resource;
 
 use crate::{RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, graph::PassId};
 
-use super::{GpuPassTimings, RenderReport, Renderer, SubmissionTicket, WgpuNativeWorkStats};
+use super::{
+    GpuPassTimings, GpuResidencySnapshot, RenderReport, Renderer, SubmissionTicket,
+    WgpuNativeWorkStats,
+};
 
 /// Measurements from a submitted and presented render target.
 #[derive(Debug, Clone)]
@@ -16,6 +19,8 @@ pub struct RenderFrameDiagnostics {
     pub draw_calls: usize,
     pub world_instances: usize,
     pub idle_texture_bytes: u64,
+    /// Device-wide allocator totals at presentation, when reported by the backend.
+    pub residency: Option<GpuResidencySnapshot>,
     /// Work for the whole submission shared by this frame's presented targets.
     pub native_work: WgpuNativeWorkStats,
 }
@@ -85,6 +90,7 @@ impl RenderDiagnostics {
                 draw_calls: report.draw_calls(packet.target()),
                 world_instances: report.world_instances(packet.target()),
                 idle_texture_bytes: renderer.estimated_idle_texture_bytes(),
+                residency: renderer.residency_snapshot(),
                 native_work: report.work,
             });
             self.presented_ticket = Some(report.ticket.ticket());
@@ -129,5 +135,38 @@ impl RenderDiagnostics {
         self.frames.clear();
         self.presented_ticket = None;
         self.gpu = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_lookup_preserves_optional_device_residency() {
+        let mut diagnostics = RenderDiagnostics::default();
+        diagnostics.set_enabled(true);
+        let snapshot = GpuResidencySnapshot {
+            active_bytes: 1024,
+            reserved_bytes: 4096,
+        };
+        let target = RenderTarget::PrimaryWindow;
+        for residency in [Some(snapshot), None] {
+            diagnostics.frames.push(RenderFrameDiagnostics {
+                source: RenderFrameSourceGeneration::try_acquire().unwrap(),
+                frame_index: 1,
+                target,
+                passes: Arc::default(),
+                draw_calls: 0,
+                world_instances: 0,
+                idle_texture_bytes: 0,
+                residency,
+                native_work: WgpuNativeWorkStats::default(),
+            });
+            assert_eq!(diagnostics.latest_frame().unwrap().residency, residency);
+            let frame = diagnostics.frame_for_target(target).unwrap();
+            assert_eq!(frame.residency, residency);
+            diagnostics.revoke_target(target);
+        }
     }
 }

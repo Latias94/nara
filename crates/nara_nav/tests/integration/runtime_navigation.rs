@@ -850,6 +850,87 @@ fn unused_bridge_removal_never_stalls_256_locals_or_consumes_a_search_slot() {
 }
 
 #[test]
+fn bridge_edits_keep_2048_locals_moving_while_crossers_replan_in_batches() {
+    use nara_nav::{NavRepathConfig, NavStepMetrics3d, OffMeshLinkPolicy};
+
+    let mut nav = banks();
+    let direct = nav.add_off_mesh_link(bridge(1.), 0.).unwrap();
+    let backup = nav.add_off_mesh_link(bridge(9.), 0.).unwrap();
+    let mut app = app(nav);
+    app.insert_resource(NavRepathConfig::new(32)).unwrap();
+    let local = walkers(&mut app, 1, ground(8., 1.))[0];
+    let crosser = walkers(&mut app, 1, ground(23., 1.))[0];
+    tick(&mut app);
+    assert_moving(&app, &[local, crosser]);
+    assert!(agent(&app, crosser).remaining().contains(&bridge(1.).start));
+
+    let mut replicate = |id, count: usize| {
+        let walker = (pose(&app, id), agent(&app, id).clone());
+        let mut ids = vec![id];
+        ids.extend(
+            app.world_mut()
+                .unwrap()
+                .spawn_batch(std::iter::repeat_n(walker, count - 1)),
+        );
+        ids
+    };
+    let locals = replicate(local, 2048);
+    let crossers = replicate(crosser, 64);
+    let step = |app: &mut App, searches| {
+        let before: Vec<_> = locals
+            .iter()
+            .map(|&id| pose(app, id).translation.x)
+            .collect();
+        tick(app);
+        let metrics = app.world().resource::<NavStepMetrics3d>();
+        assert_eq!(metrics.searches_performed, searches);
+        assert_moving(app, &locals);
+        for (&id, previous) in locals.iter().zip(before) {
+            assert!(pose(app, id).translation.x > previous);
+        }
+    };
+
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NavMesh3dQuery>()
+            .remove_off_mesh_link(backup)
+    );
+    step(&mut app, 0);
+    assert_moving(&app, &crossers);
+
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NavMesh3dQuery>()
+            .set_off_mesh_link_policy(direct, OffMeshLinkPolicy::Closed)
+    );
+    for expected_pending in [32, 0] {
+        step(&mut app, 32);
+        let mut pending = 0;
+        for &id in &crossers {
+            let walker = agent(&app, id);
+            assert!(!walker.remaining().contains(&bridge(1.).start));
+            if walker.has_path() {
+                assert_eq!(walker.path_status(), NavPathStatus::Partial);
+            } else {
+                assert_eq!(walker.path_status(), NavPathStatus::Pending);
+                pending += 1;
+            }
+        }
+        assert_eq!(pending, expected_pending);
+    }
+
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NavMesh3dQuery>()
+            .set_off_mesh_link_policy(direct, OffMeshLinkPolicy::Open)
+    );
+    step(&mut app, 32);
+}
+
+#[test]
 fn mixed_banks_only_queue_crossers_and_use_the_alternate_bridge() {
     let mut nav = banks();
     let direct = nav.add_off_mesh_link(bridge(1.), 0.).unwrap();
