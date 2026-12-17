@@ -53,7 +53,7 @@ fn motion_50000_slots_bound_write_count_and_preserve_reorders() {
     let mut upload = |data: &[DrawData], hints: &[u64], bytes, calls| {
         let mut writes = Vec::new();
         mirror
-            .update(data, &mut hints.to_vec(), |offset, chunk| {
+            .update(data, hints, |offset, chunk| {
                 let start = offset as usize;
                 writes.push((start, chunk.len()));
                 gpu[start..start + chunk.len()].copy_from_slice(chunk);

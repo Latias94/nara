@@ -21,6 +21,23 @@ use super::{
 
 pub(super) const INDIRECT_INSTANCE_STRIDE: u64 = size_of::<[u32; 2]>() as u64;
 
+use wgpu::BufferBindingType;
+const READ: BufferBindingType = BufferBindingType::Storage { read_only: true };
+const WRITE: BufferBindingType = BufferBindingType::Storage { read_only: false };
+
+fn cull_buffer(binding: u32, ty: BufferBindingType, size: u64) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: std::num::NonZeroU64::new(size),
+        },
+        count: None,
+    }
+}
+
 mod cull {
     include!("gpu_driven/cull.rs");
 
@@ -31,7 +48,6 @@ mod cull {
             (batches, scene, slots): (&ViewBatches, &Scene, &[u32]),
             (pool, vertices): (&mut MeshPool, &mut Vec<Vertex>),
             extra: &mut super::LodCommands,
-            camera: nara_core::Vec3,
         ) -> Result<(), WgpuRenderError> {
             extra.clear();
             let batches_iter = || {
@@ -40,16 +56,17 @@ mod cull {
                     .iter()
                     .filter_map(|batch| batch.indirect.map(|id| (batch, id)))
             };
-            if !batches_iter().any(|(batch, _)| {
-                super::standalone_indirect(scene, &scene.instances.draws[batch.draw])
-            }) {
-                return self.fill(context, (batches, scene, slots), (pool, vertices));
-            }
             self.bounds.clear();
             self.templates.clear();
             let mut next_slot: u32 = batches_iter()
                 .map(|(batch, _)| batch.instances.len() as u32)
                 .sum();
+            self.bounds
+                .try_reserve(next_slot as usize)
+                .map_err(|_| WgpuRenderError::Capacity("3D culling bounds"))?;
+            self.templates
+                .try_reserve(batches.indirect_arguments as usize)
+                .map_err(|_| WgpuRenderError::Capacity("3D indexed indirect commands"))?;
             let mut next_arg = batches.indirect_arguments;
             for (batch, id) in batches_iter() {
                 let draw = &scene.instances.draws[batch.draw];
@@ -79,20 +96,22 @@ mod cull {
                 }
                 let bounds_base = id.instance_base;
                 let lod_group_plus_one = if lod_count > 1 { id.argument + 1 } else { 0 };
-                let start = bounds_base as usize;
-                let end = start + instances.len();
-                self.bounds
-                    .resize(self.bounds.len().max(end), InstanceBounds::zeroed());
-                for (row, &slot) in self.bounds[start..end].iter_mut().zip(instances) {
-                    let bounds = scene.instances.draws[slot as usize]
-                        .bounds
-                        .ok_or(missing_cull_data())?;
-                    *row = InstanceBounds {
-                        minimum: bounds.min().to_array(),
-                        maximum: bounds.max().to_array(),
-                        draw_slot: slot,
-                        lod_group_plus_one,
-                    };
+                debug_assert_eq!(self.bounds.len(), bounds_base as usize);
+                let mut remaining = instances;
+                while let Some((&slot, tail)) = remaining.split_first() {
+                    if lod_count == 1
+                        && let Some(run) = scene.instances.dense_run(slot, remaining)
+                    {
+                        self.bounds.extend_from_slice(run);
+                        remaining = &remaining[run.len()..];
+                    } else {
+                        let draw = &scene.instances.draws[slot as usize];
+                        self.bounds.push(
+                            InstanceBounds::new(draw, slot, lod_group_plus_one)
+                                .ok_or(missing_cull_data())?,
+                        );
+                        remaining = tail;
+                    }
                 }
                 let lod_iter = std::iter::once((0u32, &draw.mesh)).chain(
                     lod_meshes
@@ -132,7 +151,6 @@ mod cull {
                 }
             }
             self.slot_stride = next_slot;
-            let _ = camera;
             Ok(())
         }
 
@@ -189,6 +207,7 @@ mod render_tests;
 #[path = "../../tests/unit/gpu/gpu_driven/tests.rs"]
 mod tests;
 
+pub(super) use cull::InstanceBounds;
 use cull::{
     ARG_STRIDE, COMMAND_BYTES, CullBuffers, CullPipeline, CullScratch, INSTANCE_STRIDE, Params,
     UploadCache, WORKGROUP_SIZE,
@@ -654,7 +673,6 @@ impl GpuDriven {
             (batches, scene, slots),
             (&mut self.pool, vertices),
             &mut entry.lod_commands,
-            camera_origin,
         )?;
         let instance_count = self.scratch.bounds.len() as u32;
         let slot_stride = self.scratch.slot_stride;
@@ -841,33 +859,51 @@ impl IndirectView<'_> {
     ) -> usize {
         let region = u32::from(recovery);
         let slot = region * self.slot_stride + batch.instance_base;
-        pass.set_vertex_buffer(
-            1,
-            self.slots.slice(
-                u64::from(slot) * INDIRECT_INSTANCE_STRIDE
-                    ..u64::from(slot + instances) * INDIRECT_INSTANCE_STRIDE,
-            ),
-        );
         let base = region * self.arguments + batch.argument;
-        let draws = if self.multi_draw && submeshes > 1 {
-            let count = (2 + region) * self.arguments + batch.argument;
-            pass.multi_draw_indexed_indirect_count(
-                self.args,
-                u64::from(base) * ARG_STRIDE,
-                self.args,
-                u64::from(count) * ARG_STRIDE,
-                submeshes,
-            );
-            1
-        } else {
-            for argument in base..base + submeshes {
-                pass.draw_indexed_indirect(self.args, u64::from(argument) * ARG_STRIDE);
-            }
-            submeshes as usize
-        };
-        pass.set_vertex_buffer(1, None);
-        draws
+        draw_indirect(
+            pass,
+            self.args,
+            self.slots,
+            slot..slot + instances,
+            base..base + submeshes,
+            self.multi_draw.then_some(2 * self.arguments),
+        )
     }
+}
+
+// Main and shadow passes both place the native count array after all commands.
+fn draw_indirect(
+    pass: &mut wgpu::RenderPass<'_>,
+    args: &wgpu::Buffer,
+    slots: &wgpu::Buffer,
+    instances: std::ops::Range<u32>,
+    commands: std::ops::Range<u32>,
+    count_base: Option<u32>,
+) -> usize {
+    let offset = |index: u32| u64::from(index) * INDIRECT_INSTANCE_STRIDE;
+    pass.set_vertex_buffer(
+        1,
+        slots.slice(offset(instances.start)..offset(instances.end)),
+    );
+    let draws = if let Some(base) = count_base
+        && commands.len() > 1
+    {
+        pass.multi_draw_indexed_indirect_count(
+            args,
+            u64::from(commands.start) * ARG_STRIDE,
+            args,
+            u64::from(base + commands.start) * ARG_STRIDE,
+            commands.len() as u32,
+        );
+        1
+    } else {
+        for argument in commands.clone() {
+            pass.draw_indexed_indirect(args, u64::from(argument) * ARG_STRIDE);
+        }
+        commands.len()
+    };
+    pass.set_vertex_buffer(1, None);
+    draws
 }
 
 fn missing_cull_data() -> WgpuRenderError {

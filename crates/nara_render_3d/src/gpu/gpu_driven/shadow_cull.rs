@@ -1,4 +1,4 @@
-use std::{borrow::Cow, mem::size_of, num::NonZeroU64};
+use std::{borrow::Cow, mem::size_of};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Mat4, Vec3};
@@ -392,26 +392,20 @@ impl ShadowCullBuffers {
         if self.bind_group.is_some() {
             return;
         }
-        let entries = [
-            self.params.as_entire_binding(),
-            self.layers.as_entire_binding(),
-            self.bounds.as_entire_binding(),
-            self.groups.as_entire_binding(),
-            self.templates.as_entire_binding(),
-            self.arguments.as_entire_binding(),
-            self.slots.as_entire_binding(),
-        ];
-        let entries = std::array::from_fn::<_, 7, _>(|binding| wgpu::BindGroupEntry {
-            binding: binding as u32,
-            resource: entries[binding].clone(),
-        });
-        self.bind_group = Some(nara_render_core::gpu::GpuContext::create_bind_group(
+        use nara_render_core::gpu::{bind_group, binding};
+        self.bind_group = Some(bind_group(
             device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("nara_3d_shadow_culling"),
-                layout: &pipeline.layout,
-                entries: &entries,
-            },
+            "nara_3d_shadow_culling",
+            &pipeline.layout,
+            &[
+                binding(0, self.params.as_entire_binding()),
+                binding(1, self.layers.as_entire_binding()),
+                binding(2, self.bounds.as_entire_binding()),
+                binding(3, self.groups.as_entire_binding()),
+                binding(4, self.templates.as_entire_binding()),
+                binding(5, self.arguments.as_entire_binding()),
+                binding(6, self.slots.as_entire_binding()),
+            ],
         ));
     }
 }
@@ -425,37 +419,17 @@ pub(super) struct ShadowCullPipeline {
 
 impl ShadowCullPipeline {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let buffer = |binding, ty, size| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: NonZeroU64::new(size),
-            },
-            count: None,
-        };
-        let storage = |binding, read_only, size| {
-            buffer(
-                binding,
-                wgpu::BufferBindingType::Storage { read_only },
-                size,
-            )
-        };
+        use super::{BufferBindingType::Uniform, READ, WRITE, cull_buffer};
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_shadow_culling"),
             entries: &[
-                buffer(
-                    0,
-                    wgpu::BufferBindingType::Uniform,
-                    size_of::<ShadowCullParams>() as u64,
-                ),
-                storage(1, true, size_of::<ShadowLayerCamera>() as u64),
-                storage(2, true, size_of::<ShadowInstanceBounds>() as u64),
-                storage(3, true, size_of::<ShadowHostGroup>() as u64),
-                storage(4, true, size_of::<ShadowDrawTemplate>() as u64),
-                storage(5, false, ARG_STRIDE),
-                storage(6, false, INDIRECT_INSTANCE_STRIDE),
+                cull_buffer(0, Uniform, size_of::<ShadowCullParams>() as u64),
+                cull_buffer(1, READ, size_of::<ShadowLayerCamera>() as u64),
+                cull_buffer(2, READ, size_of::<ShadowInstanceBounds>() as u64),
+                cull_buffer(3, READ, size_of::<ShadowHostGroup>() as u64),
+                cull_buffer(4, READ, size_of::<ShadowDrawTemplate>() as u64),
+                cull_buffer(5, WRITE, ARG_STRIDE),
+                cull_buffer(6, WRITE, INDIRECT_INSTANCE_STRIDE),
             ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -559,33 +533,17 @@ impl<'a> ShadowIndirectView<'a> {
         slot_base: u32,
         instance_capacity: u32,
     ) -> usize {
-        let slot_start = u64::from(layer * self.slots_per_layer + slot_base);
-        let slot_end = slot_start + u64::from(instance_capacity);
-        pass.set_vertex_buffer(
-            1,
-            self.slots
-                .slice(slot_start * INDIRECT_INSTANCE_STRIDE..slot_end * INDIRECT_INSTANCE_STRIDE),
-        );
-        let flat_cmd = layer * self.command_count + command;
-        let total_cmds = self.layer_count * self.command_count;
-        let draws = if self.multi_draw && submeshes > 1 {
-            let count_index = total_cmds + flat_cmd;
-            pass.multi_draw_indexed_indirect_count(
-                self.args,
-                u64::from(flat_cmd) * ARG_STRIDE,
-                self.args,
-                u64::from(count_index) * ARG_STRIDE,
-                submeshes,
-            );
-            1
-        } else {
-            for argument in flat_cmd..flat_cmd + submeshes {
-                pass.draw_indexed_indirect(self.args, u64::from(argument) * ARG_STRIDE);
-            }
-            submeshes as usize
-        };
-        pass.set_vertex_buffer(1, None);
-        draws
+        let slot = layer * self.slots_per_layer + slot_base;
+        let base = layer * self.command_count + command;
+        super::draw_indirect(
+            pass,
+            self.args,
+            self.slots,
+            slot..slot + instance_capacity,
+            base..base + submeshes,
+            self.multi_draw
+                .then_some(self.layer_count * self.command_count),
+        )
     }
 }
 

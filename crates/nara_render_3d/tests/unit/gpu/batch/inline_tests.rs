@@ -41,7 +41,7 @@ fn static_groups_batch_across_gaps_and_other_draws_keep_their_order() {
         append_batches(
             [(7, key(1)), (9, key(2)), (3, key(1)), (6, None), (4, None)]
                 .into_iter()
-                .map(|(draw, key)| (draw, DrawLayer::Opaque, key)),
+                .map(|(draw, key)| (draw, DrawLayer::Opaque, key, 1)),
             1,
             &mut indices,
             &mut batches,
@@ -718,4 +718,130 @@ fn indirect_outline_requests_only_sample_visible_host_variants() {
         (true, false),
     );
     assert_eq!(requests.insertions, 5);
+}
+
+#[test]
+fn multi_mesh_dense_runs_obey_layers_winding_and_indirect_budget() {
+    use nara_core::Affine3A;
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let camera = frame.views()[0].camera_entity;
+    let layer = RenderLayers::layer(3);
+    let host = world
+        .spawn((
+            multi_quads(&[Affine3A::IDENTITY; 8]),
+            crate::StandardMaterial::unlit(Color::WHITE),
+            layer,
+        ))
+        .id();
+    let mut scene = Scene::default();
+    let mut draws = ViewDraws::default();
+    let mut pool = MeshPool::default();
+    let mut prepare = |world: &World, budget| {
+        scene.capture(world, &frame, true, &crate::gpu::LodViews::default());
+        let mut limits = indirect_limits();
+        limits.instances = budget;
+        draws.prepare(
+            &scene,
+            &frame,
+            Some(CullAdmission {
+                limits,
+                pool: &mut pool,
+                frame: 1,
+            }),
+            0.0,
+        );
+        let view = draws.view(frame.views()[0].id).unwrap();
+        let indirect: usize = view
+            .opaque()
+            .iter()
+            .filter(|b| b.indirect.is_some())
+            .map(|b| b.instances.len())
+            .sum();
+        let mut slots = draws.instances.clone();
+        slots.sort_unstable();
+        (
+            draws.scratch.visible.len(),
+            indirect,
+            slots,
+            view.outlines.len(),
+        )
+    };
+    assert_eq!(prepare(&world, 8), (0, 0, vec![], 0));
+    world.entity_mut(camera).insert(layer);
+    let slots: Vec<_> = (0..8).collect();
+    assert_eq!(prepare(&world, 8), (1, 8, slots.clone(), 0));
+    assert_eq!(prepare(&world, 3), (8, 3, slots.clone(), 0));
+    world.entity_mut(host).insert(crate::Outline3d::VISIBLE);
+    assert_eq!(prepare(&world, 8), (1, 8, slots.clone(), 1));
+    world
+        .get_mut::<crate::MultiMesh3d>(host)
+        .unwrap()
+        .instances
+        .set_range(
+            0,
+            &[crate::MultiMesh3dInstance {
+                transform: Affine3A::from_scale(Vec3::new(-1., 1., 1.)),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    assert_eq!(prepare(&world, 8), (8, 8, slots, 2));
+}
+
+#[test]
+fn multi_mesh_dense_bounds_track_sparse_edits_and_swap_removal() {
+    use nara_core::Affine3A;
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let prefix = world
+        .spawn((
+            Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+            crate::StandardMaterial::unlit(Color::WHITE),
+        ))
+        .id();
+    let host = world
+        .spawn((
+            multi_quads(&[Affine3A::IDENTITY; 4]),
+            crate::StandardMaterial::unlit(Color::WHITE),
+        ))
+        .id();
+    let mut scene = Scene::default();
+    let mut capture = |world: &World| {
+        scene.capture(world, &frame, true, &crate::gpu::LodViews::default());
+        let (draw, slots) = scene
+            .instances
+            .host_spans()
+            .find(|(draw, _)| draw.entity == host)
+            .unwrap();
+        let indices: Vec<_> = slots.iter().map(|&slot| slot as u32).collect();
+        if let Some(run) = scene.instances.dense_run(indices[0], &indices) {
+            for (row, &slot) in run.iter().zip(&indices) {
+                let expected = crate::gpu::gpu_driven::InstanceBounds::new(
+                    &scene.instances.draws[slot as usize],
+                    slot,
+                    0,
+                )
+                .unwrap();
+                assert_eq!(bytemuck::bytes_of(row), bytemuck::bytes_of(&expected));
+            }
+        }
+        (indices, scene.instances.dense_bounds(draw).is_some())
+    };
+    assert_eq!(capture(&world), (vec![1, 2, 3, 4], true));
+    world
+        .get_mut::<crate::MultiMesh3d>(host)
+        .unwrap()
+        .instances
+        .set_range(
+            2,
+            &[crate::MultiMesh3dInstance {
+                transform: Affine3A::from_translation(Vec3::X),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    assert_eq!(capture(&world), (vec![1, 2, 3, 4], true));
+    world.despawn(prefix);
+    assert_eq!(capture(&world), (vec![1, 2, 3, 0], false));
 }

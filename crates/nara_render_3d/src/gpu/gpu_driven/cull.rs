@@ -1,6 +1,6 @@
 use nara_render_core::gpu::mesh_asset::{MeshPool, Vertex, index_ranges};
 use nara_render_core::gpu::{compute_pipeline, dispatch_compute, sampled_texture_layout};
-use std::{borrow::Cow, mem::size_of, num::NonZeroU64};
+use std::{borrow::Cow, mem::size_of};
 
 use crate::shader::builtin::PBR_CULL;
 use bytemuck::{Pod, Zeroable};
@@ -67,11 +67,27 @@ impl Params {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct InstanceBounds {
+pub(in crate::gpu) struct InstanceBounds {
     minimum: [f32; 3],
     draw_slot: u32,
     maximum: [f32; 3],
     lod_group_plus_one: u32,
+}
+
+impl InstanceBounds {
+    pub(in crate::gpu) fn new(
+        draw: &super::Draw,
+        draw_slot: u32,
+        lod_group_plus_one: u32,
+    ) -> Option<Self> {
+        let bounds = draw.bounds?;
+        Some(Self {
+            minimum: bounds.min().to_array(),
+            maximum: bounds.max().to_array(),
+            draw_slot,
+            lod_group_plus_one,
+        })
+    }
 }
 
 #[repr(C)]
@@ -98,74 +114,6 @@ pub(super) struct CullScratch {
     pub(super) bounds: Vec<InstanceBounds>,
     templates: Vec<DrawTemplate>,
     pub(super) slot_stride: u32,
-}
-
-impl CullScratch {
-    pub(super) fn fill(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        (batches, scene, slots): (&ViewBatches, &Scene, &[u32]),
-        (pool, vertices): (&mut MeshPool, &mut Vec<Vertex>),
-    ) -> Result<(), WgpuRenderError> {
-        self.bounds.clear();
-        self.templates.clear();
-        let eligible = batches
-            .opaque()
-            .iter()
-            .filter_map(|batch| batch.indirect.map(|first| (batch, first)));
-        let total: usize = eligible
-            .clone()
-            .map(|(batch, _)| batch.instances.len())
-            .sum();
-        self.bounds
-            .try_reserve(total)
-            .map_err(|_| WgpuRenderError::Capacity("3D culling bounds"))?;
-        self.templates
-            .try_reserve(batches.indirect_arguments as usize)
-            .map_err(|_| WgpuRenderError::Capacity("3D indexed indirect commands"))?;
-        for (batch, indirect) in eligible {
-            let mesh = &scene.instances.draws[batch.draw].mesh;
-            let pooled = pool
-                .upload(context, mesh, vertices)?
-                .ok_or(missing_cull_data())?;
-            debug_assert_eq!(pooled.local_bounds, mesh.0.bounds());
-            debug_assert_eq!(indirect.argument as usize, self.templates.len());
-            debug_assert_eq!(indirect.instance_base as usize, self.bounds.len());
-            let ranges = index_ranges(&mesh.0);
-            let submesh_count = index_ranges(&mesh.0).count() as u32;
-            let instances = &slots[batch.instances.start as usize..batch.instances.end as usize];
-            self.templates
-                .extend(ranges.enumerate().map(|(submesh, range)| DrawTemplate {
-                    index_count: range.end - range.start,
-                    first_index: pooled.first_index() + range.start,
-                    base_vertex: pooled.base_vertex(),
-                    bounds_base: indirect.instance_base,
-                    slot_base: indirect.instance_base,
-                    instance_count: instances.len() as u32,
-                    submesh_count: if submesh == 0 { submesh_count } else { 0 },
-                    view_instance_base: batch.instances.start,
-                    lod_level: 0,
-                    lod_count: 1,
-                    _pad0: 0,
-                    _pad1: 0,
-                    lod1_transition: [f32::INFINITY, 0.0],
-                    lod2_transition: [f32::INFINITY, 0.0],
-                }));
-            for &instance in instances {
-                let bounds = scene.instances.draws[instance as usize]
-                    .bounds
-                    .ok_or(missing_cull_data())?;
-                self.bounds.push(InstanceBounds {
-                    minimum: bounds.min().to_array(),
-                    draw_slot: instance,
-                    maximum: bounds.max().to_array(),
-                    lod_group_plus_one: 0,
-                });
-            }
-        }
-        self.slot_stride = self.bounds.len() as u32;
-        Ok(())
-    }
 }
 
 pub(super) const INSTANCE_STRIDE: u64 = size_of::<InstanceBounds>() as u64;
@@ -385,26 +333,20 @@ impl CullBuffers {
         {
             return;
         }
-        let entries = [
-            self.params.as_entire_binding(),
-            self.bounds.as_entire_binding(),
-            self.templates.as_entire_binding(),
-            self.arguments.as_entire_binding(),
-            self.flags.as_entire_binding(),
-            wgpu::BindingResource::TextureView(pyramid),
-            self.slots.as_entire_binding(),
-        ];
-        let entries = std::array::from_fn::<_, 7, _>(|binding| wgpu::BindGroupEntry {
-            binding: binding as u32,
-            resource: entries[binding].clone(),
-        });
-        let group = nara_render_core::gpu::GpuContext::create_bind_group(
+        use nara_render_core::gpu::{bind_group, binding};
+        let group = bind_group(
             device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("nara_3d_culling"),
-                layout: &pipeline.layout,
-                entries: &entries,
-            },
+            "nara_3d_culling",
+            &pipeline.layout,
+            &[
+                binding(0, self.params.as_entire_binding()),
+                binding(1, self.bounds.as_entire_binding()),
+                binding(2, self.templates.as_entire_binding()),
+                binding(3, self.arguments.as_entire_binding()),
+                binding(4, self.flags.as_entire_binding()),
+                binding(5, wgpu::BindingResource::TextureView(pyramid)),
+                binding(6, self.slots.as_entire_binding()),
+            ],
         );
         self.bind_group = Some((pyramid.clone(), group));
     }
@@ -420,41 +362,21 @@ pub(super) struct CullPipeline {
 
 impl CullPipeline {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let buffer = |binding, ty, size| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: NonZeroU64::new(size),
-            },
-            count: None,
-        };
-        let storage = |binding, read_only, size| {
-            buffer(
-                binding,
-                wgpu::BufferBindingType::Storage { read_only },
-                size,
-            )
-        };
+        use super::{BufferBindingType::Uniform, READ, WRITE, cull_buffer};
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_culling"),
             entries: &[
-                buffer(
-                    0,
-                    wgpu::BufferBindingType::Uniform,
-                    size_of::<Params>() as u64,
-                ),
-                storage(1, true, size_of::<InstanceBounds>() as u64),
-                storage(2, true, size_of::<DrawTemplate>() as u64),
-                storage(3, false, ARG_STRIDE),
-                storage(4, false, size_of::<u32>() as u64),
+                cull_buffer(0, Uniform, size_of::<Params>() as u64),
+                cull_buffer(1, READ, size_of::<InstanceBounds>() as u64),
+                cull_buffer(2, READ, size_of::<DrawTemplate>() as u64),
+                cull_buffer(3, WRITE, ARG_STRIDE),
+                cull_buffer(4, WRITE, size_of::<u32>() as u64),
                 sampled_texture_layout(
                     5,
                     wgpu::TextureSampleType::Float { filterable: false },
                     false,
                 ),
-                storage(6, false, super::INDIRECT_INSTANCE_STRIDE),
+                cull_buffer(6, WRITE, super::INDIRECT_INSTANCE_STRIDE),
             ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
