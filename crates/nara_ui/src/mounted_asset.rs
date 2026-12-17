@@ -9,6 +9,7 @@ use nara_asset::{
     image::{ImageAsset, ImageAssetLoader},
     load_asset_product_sync,
 };
+#[cfg(feature = "audio")]
 use nara_audio::{AudioClip, AudioClipError, AudioClipLoader};
 use nara_ecs::{IntoScheduleConfigs, NonSendMut, Res, World};
 
@@ -23,6 +24,7 @@ pub(crate) struct UiResources {
     pub(crate) atlases: BTreeMap<String, FretAtlasAsset>,
     pub(crate) pages: BTreeMap<AssetProductRef, Arc<ImageAsset>>,
     pub(crate) shaders: BTreeMap<String, FretShaderAsset>,
+    #[cfg(feature = "audio")]
     pub(crate) sounds: BTreeMap<String, AudioClip>,
     pub(crate) fonts: BTreeMap<String, FontFace>,
     pub(crate) icons: Vec<([u8; 16], fret_render::Icon)>,
@@ -73,7 +75,9 @@ impl AssetLoader for BundleLoader {
                     resources
                         .fonts
                         .insert(name.to_owned(), FontFace::from_bytes(bytes.to_vec(), 0)?);
-                } else if is_kit_cue(name) {
+                }
+                #[cfg(feature = "audio")]
+                if is_kit_cue(name) {
                     resources.sounds.insert(
                         cue_name(name).to_owned(),
                         AudioClip::from_bytes(bytes.to_vec())?,
@@ -125,10 +129,13 @@ impl AssetLoader for BundleLoader {
                         .shaders
                         .insert(name, FretShaderAsset::from_cooked(&bytes)?);
                 }
+                #[cfg(feature = "audio")]
                 NpakEntryKind::Audio => {
                     let clip = context.decode_product_dependency(link.product, &AudioClipLoader)?;
                     resources.sounds.insert(cue_name(&name).to_owned(), clip);
                 }
+                #[cfg(not(feature = "audio"))]
+                NpakEntryKind::Audio => {}
                 NpakEntryKind::Font => {
                     let bytes = context.read_product_dependency(link.product, Some(link.kind))?;
                     resources
@@ -220,6 +227,7 @@ pub enum UiAssetError {
     Bundle(#[from] BundleError),
     #[error(transparent)]
     Font(#[from] FontFaceError),
+    #[cfg(feature = "audio")]
     #[error(transparent)]
     Audio(#[from] AudioClipError),
 }

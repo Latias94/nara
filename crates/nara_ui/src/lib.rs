@@ -5,7 +5,8 @@
 //! (`nara/ui-source`, included in `dev-2d` and `dev-3d`) enables source preview,
 //! and `fret-authoring` (`nara/ui-authoring`) adds Cook importers. Embedded images bind
 //! their declared externs and actions by default. Cooked assets include binding and resource
-//! metadata for `mount_ui_asset`.
+//! metadata for `mount_ui_asset`. Enable `audio` to decode cue clips and play them with
+//! `wgpu`. Cue validation, input events, and gamepad haptics work independently of playback.
 
 #![forbid(unsafe_code)]
 
@@ -85,6 +86,8 @@ pub fn compile_fretb(source: &str) -> Result<Vec<u8>, fret_data::BlueprintError>
 }
 #[cfg(feature = "debug-hud")]
 pub use fret_devtools as devtools;
+#[cfg(all(feature = "wgpu", feature = "audio"))]
+pub use native_ui::UiSounds;
 #[cfg(feature = "runtime")]
 pub use {
     binding::{
@@ -117,7 +120,7 @@ pub use {
     input_route::UiNavigationRepeatSettings,
     native_ui::{
         SCREEN_UI_PASS, UiCueEvent, UiInputSeat, UiInputSeats, UiPointerState, UiSeatFocusState,
-        UiSounds, WORLD_UI_PASS,
+        WORLD_UI_PASS,
     },
     surface::WorldUiPresentation,
 };

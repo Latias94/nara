@@ -346,10 +346,8 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
     Ok(())
 }
 
-#[test]
-fn project_mount_loads_the_v1_app_kit() -> Result<(), Box<dyn Error>> {
-    let project = tempfile::tempdir()?;
-    let assets = project.path().join("assets");
+fn mount_app_kit(project: &Path) -> Result<(App, UiId), Box<dyn Error>> {
+    let assets = project.join("assets");
     fs::create_dir(&assets)?;
     write_fixture(
         &assets,
@@ -368,7 +366,7 @@ export component Hud() {
 }"#,
     )?;
 
-    let mut app = watch_project(project.path())?;
+    let mut app = watch_project(project)?;
     let surface = mount_ui_asset(
         app.world_mut()?,
         AssetProductRef::primary(HUD_ID.parse()?),
@@ -377,6 +375,13 @@ export component Hud() {
             target: RenderTarget::PrimaryWindow,
         },
     )?;
+    Ok((app, surface))
+}
+
+#[test]
+fn project_mount_loads_the_v1_app_kit() -> Result<(), Box<dyn Error>> {
+    let project = tempfile::tempdir()?;
+    let (mut app, surface) = mount_app_kit(project.path())?;
     let mut ui = app.world_mut()?.non_send_mut::<Ui>();
     let mut document = ui.document_mut(surface).unwrap();
     document.prepare(metrics(), 1.0, 0.0)?;
@@ -393,6 +398,34 @@ export component Hud() {
             .iter()
             .any(|cue| cue.cue.0 == "cues/click")
     );
+    Ok(())
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn app_kit_button_publishes_click_with_optional_playback() -> Result<(), Box<dyn Error>> {
+    use nara_ecs::bevy_ecs::message::Messages;
+    use nara_ui::UiCueEvent;
+
+    let project = tempfile::tempdir()?;
+    let (mut app, surface) = mount_app_kit(project.path())?;
+    #[cfg(feature = "audio")]
+    app.world_mut()?
+        .insert_resource(nara_audio::AudioMixer::mock()?);
+    {
+        let mut ui = app.world_mut()?.non_send_mut::<Ui>();
+        let mut document = ui.document_mut(surface).unwrap();
+        document.prepare(metrics(), 1.0, 0.0)?;
+        assert!(document.dispatch(press(KeyCode::Tab)).consumed);
+        assert!(document.dispatch(press(KeyCode::Enter)).consumed);
+    }
+    app.update_with_delta(Duration::ZERO)?;
+    let mut cues = app.world_mut()?.resource_mut::<Messages<UiCueEvent>>();
+    let click = cues
+        .drain()
+        .find(|event| event.ui == surface && event.cue.cue.0 == "cues/click")
+        .expect("the mounted button must publish its cue");
+    assert_eq!(click.audio_started, cfg!(feature = "audio"));
     Ok(())
 }
 
