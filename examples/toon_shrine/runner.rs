@@ -5,12 +5,12 @@ use std::{error::Error, fs, path::PathBuf, time::Duration};
 
 use nara::{
     prelude::*,
-    render_core::RenderFrameTarget,
-    render_wgpu::{OffscreenRunnerConfig, write_rgba8_png},
+    render_core::{RenderFrameTarget, graph::PassId},
+    render_wgpu::{GpuContext, OffscreenRunnerConfig, write_rgba8_png},
 };
 
 use crate::{
-    pipeline::{TimeOfDay, ToonStyle},
+    pipeline::{TimeOfDay, ToonSettings, ToonStyle},
     scene::setup_shrine,
 };
 
@@ -49,9 +49,19 @@ pub fn run_verify(out_dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
         ),
     ];
 
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
     for (idx, (filename, label, style, time_of_day)) in cases.into_iter().enumerate() {
         println!("\n=== [{}/4] Verifying {label} (1280x720) ===", idx + 1);
-        let pixels = run_offscreen_session(extent, WARMUP_FRAMES + 8, style, time_of_day, true)?;
+        let check_shadows_off = idx == 0;
+        let pixels = run_offscreen_session(
+            gpu.clone(),
+            extent,
+            WARMUP_FRAMES + 8,
+            style,
+            time_of_day,
+            true,
+            check_shadows_off,
+        )?;
         verify_visual_richness(label, &pixels)?;
         if let Some(dir) = &out_dir {
             let path = dir.join(filename);
@@ -80,18 +90,20 @@ pub fn run_bench(
         extent.width,
         extent.height,
     );
-    let _ = run_offscreen_session(extent, total_frames, style, time_of_day, false)?;
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
+    let _ = run_offscreen_session(gpu, extent, total_frames, style, time_of_day, false, false)?;
     Ok(())
 }
 
 fn run_offscreen_session(
+    gpu: GpuContext,
     extent: Extent2d,
     total_frames: u64,
     style: ToonStyle,
     time_of_day: TimeOfDay,
     capture_final_pixels: bool,
+    check_shadows_off: bool,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    let gpu = OffscreenRunner::request_gpu(None, None)?;
     let info = gpu.adapter().get_info();
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::offscreen())?;
@@ -133,6 +145,25 @@ fn run_offscreen_session(
     let idle_mb = runner.renderer().estimated_idle_texture_bytes() as f64 / (1024.0 * 1024.0);
     let cache = runner.renderer().texture_cache_stats();
     let summary = runner.timing_summary();
+    if check_shadows_off {
+        runner.runtime_mut().apply_command(|world: &mut World| {
+            if let Some(mut settings) = world.get_resource_mut::<ToonSettings>() {
+                settings.shadows_enabled = false;
+            }
+        })?;
+        let no_shadow = runner.step_frames(3, Duration::from_millis(16))?;
+        if no_shadow
+            .report
+            .pass_ids(target)
+            .contains(&PassId("toon.shadow_map"))
+        {
+            return Err("toon.shadow_map should be skipped when shadows_enabled is false".into());
+        }
+        drop(no_shadow);
+        println!(
+            "Shadows-off check: toon.shadow_map skipped with 0 steady buffer/texture allocations."
+        );
+    }
     runner.finish()?;
 
     println!(

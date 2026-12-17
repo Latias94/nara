@@ -8,8 +8,10 @@ use nara::{
     prelude::*,
     render_core::{ExtractedView, RenderFramePacket, ViewMapping, ViewPipelineId, graph::PassId},
     render_wgpu::{
-        GraphResourceKey, PooledTextureDescriptor, RenderPassContext, RenderViewPass, ViewGraph,
-        ViewPassResources, ViewStepId, WgpuRenderError, premultiplied_clear_color, wgpu,
+        GpuContext, GpuEpoch, GpuMesh, GpuMeshCache, GpuMeshUpload, GraphResourceKey,
+        PooledTextureDescriptor, RenderPassContext, RenderViewPass, ViewGraph, ViewPassResources,
+        ViewStepId, WgpuRenderError, mesh_asset::MeshKey, post_process::BindingCache,
+        premultiplied_clear_color, wgpu,
     },
     render3d::Gpu3dPass,
 };
@@ -186,11 +188,7 @@ fn fs_color_and_normal(input: VertexOut) -> FragOut {
 }
 "#;
 
-struct CachedMesh {
-    vb: wgpu::Buffer,
-    ib: wgpu::Buffer,
-    index_count: u32,
-}
+type PipelineKey = (wgpu::TextureFormat, bool);
 
 struct CapturedDraw {
     mesh: Arc<MeshAsset>,
@@ -205,51 +203,53 @@ pub struct ToonCustomPipeline {
     sun_color: Vec3,
     ambient: Vec3,
     local_lights: Vec<ToonLight>,
-    meshes: HashMap<usize, CachedMesh>,
-    pipelines: HashMap<(wgpu::TextureFormat, bool), (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    frame: u64,
+    epoch: Option<GpuEpoch>,
+    meshes: Option<GpuMeshCache<MeshKey>>,
+    pipelines: HashMap<PipelineKey, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    bind_groups: BindingCache<(PipelineKey, wgpu::Buffer, wgpu::Buffer), wgpu::BindGroup>,
+    scratch_meshes: Vec<GpuMesh>,
+    scratch_records: Vec<ToonDrawRecord>,
 }
 
 impl ToonCustomPipeline {
-    fn ensure_mesh(&mut self, context: &mut RenderPassContext<'_>, mesh: &Arc<MeshAsset>) -> usize {
-        let key = Arc::as_ptr(mesh) as usize;
-        self.meshes.entry(key).or_insert_with(|| {
-            let positions = mesh.positions();
-            let normals = mesh.attributes().normals.as_deref();
-            let vertices: Vec<ToonVertex> = positions
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let n = normals.and_then(|ns| ns.get(i).copied()).unwrap_or(Vec3::Y);
-                    ToonVertex {
-                        position: p.to_array(),
-                        normal: n.to_array(),
-                    }
-                })
-                .collect();
-            let indices: Vec<u32> = mesh.indices().iter().collect();
-            let vb_bytes = bytemuck::cast_slice(&vertices);
-            let ib_bytes = bytemuck::cast_slice(&indices);
-            let vb = context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("foundry.toon.vb"),
-                size: vb_bytes.len() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            context.write_buffer(&vb, 0, vb_bytes);
-            let ib = context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("foundry.toon.ib"),
-                size: ib_bytes.len() as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            context.write_buffer(&ib, 0, ib_bytes);
-            CachedMesh {
-                vb,
-                ib,
-                index_count: indices.len() as u32,
-            }
-        });
-        key
+    fn ensure_mesh(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        mesh: &Arc<MeshAsset>,
+    ) -> Result<GpuMesh, WgpuRenderError> {
+        let key = MeshKey(Arc::clone(mesh));
+        let cache = self
+            .meshes
+            .get_or_insert_with(|| GpuMeshCache::new(context.device, 512));
+        if let Some(cached) = cache.resident(&key, self.frame) {
+            return Ok(cached);
+        }
+        let positions = mesh.positions();
+        let normals = mesh.attributes().normals.as_deref();
+        let vertices: Vec<ToonVertex> = positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let n = normals.and_then(|ns| ns.get(i).copied()).unwrap_or(Vec3::Y);
+                ToonVertex {
+                    position: p.to_array(),
+                    normal: n.to_array(),
+                }
+            })
+            .collect();
+        let indices: Vec<u32> = mesh.indices().iter().collect();
+        cache.get_or_upload(
+            context,
+            key,
+            GpuMeshUpload {
+                vertices: bytemuck::cast_slice(&vertices),
+                vertex_stride: std::mem::size_of::<ToonVertex>() as u64,
+                indices: Some((bytemuck::cast_slice(&indices), wgpu::IndexFormat::Uint32)),
+                aux: None,
+            },
+            self.frame,
+        )
     }
 
     fn pipeline_for(
@@ -308,56 +308,59 @@ impl ToonCustomPipeline {
                         write_mask: wgpu::ColorWrites::ALL,
                     }));
                 }
-                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("foundry.toon.pipeline"),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<ToonVertex>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &[
-                                wgpu::VertexAttribute {
-                                    offset: 0,
-                                    shader_location: 0,
-                                    format: wgpu::VertexFormat::Float32x3,
-                                },
-                                wgpu::VertexAttribute {
-                                    offset: 12,
-                                    shader_location: 1,
-                                    format: wgpu::VertexFormat::Float32x3,
-                                },
-                            ],
-                        })],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some(if with_normals {
-                            "fs_color_and_normal"
-                        } else {
-                            "fs_color_only"
+                let pipeline = GpuContext::create_render_pipeline(
+                    device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some("foundry.toon.pipeline"),
+                        layout: Some(&pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: &shader,
+                            entry_point: Some("vs_main"),
+                            compilation_options: Default::default(),
+                            buffers: &[Some(wgpu::VertexBufferLayout {
+                                array_stride: std::mem::size_of::<ToonVertex>() as u64,
+                                step_mode: wgpu::VertexStepMode::Vertex,
+                                attributes: &[
+                                    wgpu::VertexAttribute {
+                                        offset: 0,
+                                        shader_location: 0,
+                                        format: wgpu::VertexFormat::Float32x3,
+                                    },
+                                    wgpu::VertexAttribute {
+                                        offset: 12,
+                                        shader_location: 1,
+                                        format: wgpu::VertexFormat::Float32x3,
+                                    },
+                                ],
+                            })],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &shader,
+                            entry_point: Some(if with_normals {
+                                "fs_color_and_normal"
+                            } else {
+                                "fs_color_only"
+                            }),
+                            compilation_options: Default::default(),
+                            targets: &targets,
                         }),
-                        compilation_options: Default::default(),
-                        targets: &targets,
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        cull_mode: Some(wgpu::Face::Back),
-                        ..Default::default()
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleList,
+                            cull_mode: Some(wgpu::Face::Back),
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: wgpu::TextureFormat::Depth32Float,
+                            depth_write_enabled: Some(true),
+                            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: Default::default(),
+                        multiview_mask: None,
+                        cache: None,
                     },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: Default::default(),
-                    multiview_mask: None,
-                    cache: None,
-                });
+                );
                 (pipeline, layout)
             })
     }
@@ -373,6 +376,12 @@ impl RenderViewPass for ToonCustomPipeline {
     }
 
     fn begin_frame(&mut self, world: &World, _: &[&RenderFramePacket]) {
+        self.frame = self.frame.saturating_add(1);
+        if let Some(cache) = &mut self.meshes {
+            cache.prune(self.frame, 2);
+        }
+        self.bind_groups.prune(self.frame);
+        self.scratch_meshes.clear();
         self.draws.clear();
         self.local_lights.clear();
 
@@ -474,20 +483,22 @@ impl RenderViewPass for ToonCustomPipeline {
         let next_color = graph.next_version(previous_color);
         let color_input = matches!(view.load, ViewLoadOp::Load).then_some(previous_color);
 
-        let mut writes = vec![next_color, depth];
+        let mut writes = [next_color, depth, depth];
+        let mut write_count = 2;
         if graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL) {
             let normal_desc =
                 PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
             let (id, first) =
                 graph.shared_transient(Render3dShared::NORMAL_LABEL, TOON_NORMAL, normal_desc)?;
-            writes.push(if first { id } else { graph.next_version(id) });
+            writes[write_count] = if first { id } else { graph.next_version(id) };
+            write_count += 1;
         }
 
         graph.add_pass(
             PassId("foundry.toon.main"),
             STEP_TOON_PASS,
             color_input.as_slice(),
-            &writes,
+            &writes[..write_count],
         );
         graph.set_scene_color(next_color);
         graph.set_view_depth(depth);
@@ -501,30 +512,39 @@ impl RenderViewPass for ToonCustomPipeline {
         _step: ViewStepId,
         pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
+        let ViewMapping::ThreeD(mapping3d) = view.mapping else {
+            return Ok(());
+        };
+        let epoch = context.gpu_context().epoch();
+        if self.epoch != Some(epoch) {
+            self.clear_caches();
+            self.epoch = Some(epoch);
+        }
+
         let color_target = pass.write(GraphResourceKey::SCENE_COLOR)?.target;
         let depth_target = pass.write(TOON_DEPTH)?.target;
         let normal_target = pass.write(TOON_NORMAL).ok().map(|t| t.target);
         let with_normals = normal_target.is_some();
 
-        let mesh_keys: Vec<usize> = self
-            .draws
-            .iter()
-            .map(|d| Arc::clone(&d.mesh))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|mesh| self.ensure_mesh(context, &mesh))
-            .collect();
+        self.scratch_meshes.clear();
+        for index in 0..self.draws.len() {
+            let mesh = Arc::clone(&self.draws[index].mesh);
+            let cached = self.ensure_mesh(context, &mesh)?;
+            self.scratch_meshes.push(cached);
+        }
 
-        let records: Vec<ToonDrawRecord> = if self.draws.is_empty() {
-            vec![ToonDrawRecord {
+        self.scratch_records.clear();
+        if self.draws.is_empty() {
+            self.scratch_records.push(ToonDrawRecord {
                 model: Mat4::IDENTITY.to_cols_array_2d(),
                 normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
                 base_color: [0.0; 4],
                 emissive: [0.0; 4],
-            }]
+            });
         } else {
-            self.draws.iter().map(|d| d.record).collect()
-        };
+            self.scratch_records
+                .extend(self.draws.iter().map(|d| d.record));
+        }
 
         let mut lights = [ToonLight {
             pos_range: [0.0; 4],
@@ -533,9 +553,6 @@ impl RenderViewPass for ToonCustomPipeline {
         for (dst, src) in lights.iter_mut().zip(&self.local_lights) {
             *dst = *src;
         }
-        let ViewMapping::ThreeD(mapping3d) = view.mapping else {
-            return Ok(());
-        };
         let view_proj = mapping3d.world_to_clip_matrix();
         let eye = mapping3d
             .camera_world_position()
@@ -564,55 +581,56 @@ impl RenderViewPass for ToonCustomPipeline {
         let draws_sb = context.upload_buffer(
             "foundry.toon.draws_sb",
             wgpu::BufferUsages::STORAGE,
-            bytemuck::cast_slice(&records),
+            bytemuck::cast_slice(&self.scratch_records),
         )?;
 
-        let color_format = color_target.format;
-        let _ = self.pipeline_for(context.device, color_format, with_normals);
+        let pipeline_key = (color_target.format, with_normals);
+        let _ = self.pipeline_for(context.device, color_target.format, with_normals);
         let (pipeline, layout) = self
             .pipelines
-            .get(&(color_format, with_normals))
+            .get(&pipeline_key)
             .expect("toon pipeline cached");
-
-        let bind_group = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("foundry.toon.bg"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: view_ub.as_entire_binding(),
+        let bind_group = self.bind_groups.get_or_create(
+            &(pipeline_key, view_ub.clone(), draws_sb.clone()),
+            self.frame,
+            || {
+                GpuContext::create_bind_group(
+                    context.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("foundry.toon.bg"),
+                        layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: view_ub.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: draws_sb.as_entire_binding(),
+                            },
+                        ],
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: draws_sb.as_entire_binding(),
-                    },
-                ],
-            });
+                )
+            },
+        );
 
         let color_load = match view.load {
             ViewLoadOp::Clear(c) | ViewLoadOp::ClearViewport(c) => {
                 wgpu::LoadOp::Clear(premultiplied_clear_color(c))
             }
-            ViewLoadOp::Load => wgpu::LoadOp::Clear(wgpu::Color {
-                r: 0.025,
-                g: 0.042,
-                b: 0.075,
-                a: 1.0,
-            }),
+            ViewLoadOp::Load => wgpu::LoadOp::Load,
         };
-        let mut color_attachments = vec![Some(wgpu::RenderPassColorAttachment {
-            view: color_target.view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: color_load,
-                store: wgpu::StoreOp::Store,
-            },
-        })];
-        if let Some(normal) = normal_target {
-            color_attachments.push(Some(wgpu::RenderPassColorAttachment {
+        let color_attachments = [
+            Some(wgpu::RenderPassColorAttachment {
+                view: color_target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: color_load,
+                    store: wgpu::StoreOp::Store,
+                },
+            }),
+            normal_target.map(|normal| wgpu::RenderPassColorAttachment {
                 view: normal.view,
                 depth_slice: None,
                 resolve_target: None,
@@ -620,14 +638,15 @@ impl RenderViewPass for ToonCustomPipeline {
                     load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
                 },
-            }));
-        }
+            }),
+        ];
+        let attachment_count = if with_normals { 2 } else { 1 };
 
         let mut rpass = context
             .encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("foundry.toon.main"),
-                color_attachments: &color_attachments,
+                color_attachments: &color_attachments[..attachment_count],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth_target.view,
                     depth_ops: Some(wgpu::Operations {
@@ -653,26 +672,35 @@ impl RenderViewPass for ToonCustomPipeline {
             view.viewport.physical_height,
         );
         rpass.set_pipeline(pipeline);
-        rpass.set_bind_group(0, &bind_group, &[]);
-        for (draw_index, key) in mesh_keys.iter().enumerate() {
-            if let Some(cached) = self.meshes.get(key) {
-                rpass.set_vertex_buffer(0, cached.vb.slice(..));
-                rpass.set_index_buffer(cached.ib.slice(..), wgpu::IndexFormat::Uint32);
+        rpass.set_bind_group(0, bind_group, &[]);
+        let mut draw_calls = 0usize;
+        for (draw_index, cached) in self.scratch_meshes.iter().enumerate() {
+            if let Some(indices) = &cached.indices {
+                rpass.set_vertex_buffer(0, cached.vertex_buffer.slice(..));
+                rpass.set_index_buffer(indices.buffer.slice(..), indices.format);
                 rpass.draw_indexed(
-                    0..cached.index_count,
+                    0..indices.count,
                     0,
                     draw_index as u32..draw_index as u32 + 1,
                 );
+                draw_calls += 1;
             }
         }
         drop(rpass);
-        context.record_world_instances(mesh_keys.len());
-        context.record_draw_calls(mesh_keys.len());
+        context.record_world_instances(self.scratch_meshes.len());
+        context.record_draw_calls(draw_calls);
         Ok(())
     }
 
+    fn abort_frame(&mut self) {
+        self.scratch_meshes.clear();
+    }
+
     fn clear_caches(&mut self) {
-        self.meshes.clear();
+        self.meshes = None;
         self.pipelines.clear();
+        self.bind_groups.clear();
+        self.scratch_meshes.clear();
+        self.scratch_records.clear();
     }
 }

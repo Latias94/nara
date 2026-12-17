@@ -127,9 +127,9 @@ web = []
     def test_old_showcase_commands_fail_required_features_check(self):
         catalog = CargoCatalog(REPO)
         for command, diagnostic in (
-            ('cargo run --locked --example render_foundry --features "desktop-winit,world-3d,presentation-ui,shader-wesl,gpu-timestamps,debug-hud"', 'missing required features.*ui-source'),
-            ('cargo run --locked --example toon_shrine --features "desktop-winit,render-3d,presentation-ui,gpu-timestamps,debug-hud"', 'missing required features.*ui-source'),
-            ('cargo run --locked --example render_foundry --features "desktop-winit,world-3d,presentation-ui,gpu-timestamps,debug-hud,ui-source"', 'missing required features.*shader-wesl'),
+            ('cargo run --locked --example render_foundry --features "desktop-winit,world-3d,presentation-ui,gpu-timestamps,debug-hud"', 'missing required features.*camera-rig-3d'),
+            ('cargo run --locked --example toon_shrine --features "desktop-winit,render-3d,presentation-ui,gpu-timestamps,debug-hud"', 'missing required features.*camera-rig-3d'),
+            ('cargo run --locked --example render_foundry --features "desktop-winit,camera-rig-3d,presentation-ui,gpu-timestamps,debug-hud"', 'missing required features.*world-3d'),
             ('cargo run --locked --example toon_shrine --features desktop,dev-3d', "unknown Cargo feature 'desktop'"),
         ):
             with self.subTest(command=command), self.assertRaisesRegex(ValueError, diagnostic):
