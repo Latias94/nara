@@ -29,7 +29,12 @@ nara_shader_build.workspace = true
 wgpu = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+crc32fast = { version = "1.5", optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
 pollster = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+image.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 bevy_platform = { workspace = true, features = ["std", "web"], optional = true }
@@ -59,7 +64,7 @@ material = ["dep:bytemuck", "dep:encase", "dep:glam", "dep:naga", "dep:nara_mate
 shader-wesl = ["nara_shader_build/wesl"]
 authoring = ["dep:serde", "nara_asset/authoring"]
 render-prepare = ["image"]
-wgpu = ["runtime", "nara_app/diagnostics", "material", "dep:nara_render_settings", "dep:bcdec_rs", "dep:pollster", "dep:wgpu"]
+wgpu = ["runtime", "nara_app/diagnostics", "material", "dep:nara_render_settings", "dep:bcdec_rs", "dep:crc32fast", "dep:flate2", "dep:pollster", "dep:wgpu"]
 gpu-timestamps = ["timestamp-support"]
 timestamp-support = ["wgpu"]
 render-diagnostics = ["gpu-timestamps"]

@@ -426,20 +426,20 @@ fn tree_glb_round_trips_textured_pbr_materials_through_baozi() {
     let tree =
         ProceduralTree3d::generate(&TreeParams::from_species(TreeSpecies3d::Aspen, 37)).unwrap();
     let bytes = tree.export_glb().unwrap();
-    #[cfg(feature = "render")]
+    // Extract the three embedded stored-DEFLATE PNGs (decoded and CRC-checked by Baozi below)
+    // and assert lossless RGBA8 pixel parity without coupling to `nara_render_core`'s encoder.
+    let embedded_pngs: Vec<(u32, u32, Vec<u8>)> = bytes
+        .windows(8)
+        .enumerate()
+        .filter(|(_, window)| *window == b"\x89PNG\r\n\x1a\n")
+        .map(|(start, _)| decode_stored_rgba8_png(&bytes[start..]))
+        .collect();
+    assert_eq!(embedded_pngs.len(), 3);
     for image in [&tree.bark_albedo, &tree.canopy_albedo, &tree.bark_normal] {
         let extent = image.extent();
-        let png =
-            nara_render_core::gpu::encode_rgba8_png(extent.width, extent.height, image.pixels())
-                .unwrap();
-        let signature = &png[..8];
-        assert!(
-            bytes
-                .windows(8)
-                .enumerate()
-                .filter(|(_, window)| *window == signature)
-                .any(|(start, _)| bytes[start..].starts_with(&png))
-        );
+        assert!(embedded_pngs.iter().any(|(width, height, rgba)| {
+            (*width, *height) == (extent.width, extent.height) && rgba.as_slice() == image.pixels()
+        }));
     }
     let path = AssetSourcePath::new("assets/aspen.glb").unwrap();
     let meta = AssetMeta::from_ron(
@@ -536,6 +536,52 @@ fn tree_glb_round_trips_textured_pbr_materials_through_baozi() {
         }
         assert_eq!(actual, expected, "{name} material factors");
     }
+}
+
+#[cfg(any(unix, windows))]
+fn decode_stored_rgba8_png(png: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut rest = &png[8..];
+    let mut dims = None;
+    let mut zlib = Vec::new();
+    while !rest.is_empty() {
+        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        let kind = &rest[4..8];
+        let data = &rest[8..8 + len];
+        rest = &rest[12 + len..];
+        match kind {
+            b"IHDR" => {
+                assert_eq!(&data[8..13], &[8, 6, 0, 0, 0], "expected RGBA8 PNG");
+                dims = Some((
+                    u32::from_be_bytes(data[..4].try_into().unwrap()),
+                    u32::from_be_bytes(data[4..8].try_into().unwrap()),
+                ));
+            }
+            b"IDAT" => zlib.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+    }
+    let (width, height) = dims.expect("missing IHDR chunk");
+    assert_eq!(&zlib[..2], &[0x78, 0x01], "expected stored zlib stream");
+    let mut stream = &zlib[2..zlib.len() - 4];
+    let mut raw = Vec::new();
+    while !stream.is_empty() {
+        let final_block = stream[0];
+        let len = u16::from_le_bytes(stream[1..3].try_into().unwrap());
+        assert_eq!(!len, u16::from_le_bytes(stream[3..5].try_into().unwrap()));
+        raw.extend_from_slice(&stream[5..5 + usize::from(len)]);
+        stream = &stream[5 + usize::from(len)..];
+        if final_block == 1 {
+            break;
+        }
+    }
+    let stride = width as usize * 4;
+    let mut rgba = Vec::with_capacity(stride * height as usize);
+    for row in raw.chunks_exact(stride + 1) {
+        assert_eq!(row[0], 0, "expected PNG filter None");
+        rgba.extend_from_slice(&row[1..]);
+    }
+    (width, height, rgba)
 }
 
 #[test]

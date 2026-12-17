@@ -1,66 +1,70 @@
 use super::*;
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
-fn png_round_trips_multiple_deflate_blocks_and_idat_chunks() {
+fn png_round_trips_rgba_and_is_deterministic() {
     let (width, height) = (1025, 260);
+    let mut state = 1_u32;
     let rgba: Vec<u8> = (0..width * height * 4)
-        .map(|index| (index % 251) as u8)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
         .collect();
     let png = encode_rgba8_png(width, height, &rgba).unwrap();
-    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    let mut chunks = &png[8..];
-    let mut zlib = Vec::new();
-    let mut kinds = Vec::new();
-    while !chunks.is_empty() {
-        let len = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
-        let (chunk, rest) = chunks[4..].split_at(len + 8);
-        let kind: &[u8; 4] = chunk[..4].try_into().unwrap();
-        kinds.push(kind);
-        assert_eq!(
-            crc32(&chunk[..len + 4]),
-            u32::from_be_bytes(chunk[len + 4..].try_into().unwrap())
-        );
-        match kind {
-            b"IHDR" => assert_eq!(&chunk[4..17], &[0, 0, 4, 1, 0, 0, 1, 4, 8, 6, 0, 0, 0]),
-            b"IDAT" => zlib.extend_from_slice(&chunk[4..len + 4]),
-            b"IEND" => assert_eq!(len, 0),
-            _ => panic!("unexpected PNG chunk {kind:?}"),
-        }
-        chunks = rest;
-    }
-    assert_eq!(kinds, [b"IHDR", b"IDAT", b"IDAT", b"IEND"]);
-    assert_eq!(&zlib[..2], &[0x78, 0x01]);
-    let mut stored = &zlib[2..];
-    let mut decoded = Vec::new();
-    loop {
-        let final_block = stored[0];
-        assert!(final_block <= 1);
-        let len = u16::from_le_bytes(stored[1..3].try_into().unwrap());
-        assert_eq!(!len, u16::from_le_bytes(stored[3..5].try_into().unwrap()));
-        let (block, rest) = stored[5..].split_at(usize::from(len));
-        decoded.extend_from_slice(block);
-        stored = rest;
-        if final_block == 1 {
-            break;
-        }
-    }
-    assert_eq!(stored, adler32(&decoded).to_be_bytes());
-    assert_eq!(decoded.len(), rgba.len() + height as usize);
-    for (filtered, pixels) in decoded
-        .as_chunks::<4101>()
-        .0
-        .iter()
-        .zip(rgba.as_chunks::<4100>().0.iter())
-    {
-        assert_eq!(filtered[0], 0);
-        assert_eq!(&filtered[1..], pixels);
+    assert_eq!(png, encode_rgba8_png(width, height, &rgba).unwrap());
+    let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+    let pixels = decoded.as_rgba8().unwrap();
+    assert_eq!(pixels.dimensions(), (width, height));
+    assert_eq!(pixels.as_raw(), &rgba);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn png_compresses_structured_rgba() {
+    let rgba: Vec<u8> = (0..512)
+        .flat_map(|y| (0..512).flat_map(move |x| [x as u8, y as u8, (x + y) as u8, (x ^ y) as u8]))
+        .collect();
+    let png = encode_rgba8_png(512, 512, &rgba).unwrap();
+    assert!(png.len() < rgba.len() / 4, "{} bytes", png.len());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn wasm_stored_zlib_round_trips_across_block_boundaries() {
+    use std::io::Read;
+    for len in [65_535, 65_536, 131_070] {
+        let raw: Vec<_> = (0..len).map(|index| (index % 251) as u8).collect();
+        let encoded = stored_zlib(&raw).unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(encoded.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, raw);
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
-fn png_checksums_match_reference_values() {
+fn png_reports_write_errors() {
+    assert!(matches!(
+        write_rgba8_png("", 1, 1, &[0; 4]),
+        Err(ReadbackError::Io(_))
+    ));
+}
+
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn png_rejects_unaddressable_rgba() {
+    assert!(matches!(
+        encode_rgba8_png(65_536, 65_536, &[]),
+        Err(ReadbackError::ImageTooLarge)
+    ));
+}
+
+#[test]
+fn png_crc_matches_reference_value() {
     assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-    assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
 }
 
 #[test]
