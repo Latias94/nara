@@ -30,6 +30,16 @@ pub enum ShadowDemand {
     Both,
 }
 
+/// Outline occlusion modes required by a draw or view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OutlineDemand {
+    None,
+    Visible,
+    Occluded,
+    #[default]
+    Both,
+}
+
 /// One exact mesh and lighting configuration. A bare target enumerates all mesh variants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PsoPrewarmDemand {
@@ -39,6 +49,7 @@ pub struct PsoPrewarmDemand {
     pub has_aux: bool,
     pub indirect: bool,
     pub shadows: ShadowDemand,
+    pub outline: OutlineDemand,
     pub cloud_shadow: bool,
     pub wireframe: bool,
     pub specialization: super::PbrSpecialization,
@@ -398,7 +409,13 @@ fn expand(
                     add(DrawPass::Depth(samples, true), mesh, false);
                 }
                 if entry.passes.contains(PsoPassMask::OUTLINE) {
-                    for occluded in [false, true] {
+                    let modes: &[bool] = match demand.map(|d| d.outline) {
+                        None | Some(OutlineDemand::Both) => &[false, true],
+                        Some(OutlineDemand::Visible) => &[false],
+                        Some(OutlineDemand::Occluded) => &[true],
+                        Some(OutlineDemand::None) => &[],
+                    };
+                    for &occluded in modes {
                         add(DrawPass::Outline(samples), mesh, occluded);
                     }
                 }

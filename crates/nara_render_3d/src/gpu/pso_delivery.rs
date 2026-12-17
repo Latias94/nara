@@ -44,7 +44,7 @@ impl From<PsoManifestEntry> for WarmMaterial {
 
 pub(super) struct StartupPrewarm {
     inventory: HashMap<WarmMaterial, Vec<PsoManifestEntry>>,
-    source: RuntimeAssetSource,
+    source: Option<RuntimeAssetSource>,
     unresolved: BTreeSet<AssetProductRef>,
     shaders: HashMap<AssetProductRef, Material3dShaderAsset>,
     target: RefCell<Planned>,
@@ -82,8 +82,16 @@ impl StartupPrewarm {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn shader_counts(&self) -> (usize, usize) {
+        (self.shaders.len(), self.unresolved.len())
+    }
+
     fn resolve_resident(&mut self) {
-        let backend = self.source.backend();
+        let Some(source) = &self.source else {
+            return;
+        };
+        let backend = source.backend();
         self.unresolved.retain(|&reference| {
             match backend.read_resident(reference, Some(NpakEntryKind::Material3dShader)) {
                 Ok(payload) => {
@@ -111,13 +119,33 @@ impl Gpu3dPass {
     /// Queues a delivered manifest for each GPU epoch and newly resident custom shaders.
     /// Only resident products are read so segmented builds keep their on-demand loading policy.
     pub fn set_pso_manifest(&mut self, manifest: PsoManifest, source: &RuntimeAssetSource) {
+        self.install_pso_manifest(manifest, Some(source.clone()), HashMap::new());
+    }
+
+    /// Queues a manifest backed by already-validated custom shaders without re-encoding or
+    /// re-validating them through a [`RuntimeAssetSource`].
+    pub fn set_pso_manifest_with_shaders(
+        &mut self,
+        manifest: PsoManifest,
+        shaders: impl IntoIterator<Item = (AssetProductRef, Material3dShaderAsset)>,
+    ) {
+        self.install_pso_manifest(manifest, None, shaders.into_iter().collect());
+    }
+
+    fn install_pso_manifest(
+        &mut self,
+        manifest: PsoManifest,
+        source: Option<RuntimeAssetSource>,
+        preloaded: HashMap<AssetProductRef, Material3dShaderAsset>,
+    ) {
         self.clear_prewarming();
-        let unresolved = manifest
+        let mut unresolved: BTreeSet<_> = manifest
             .entries()
             .iter()
             .filter_map(|row| row.custom_shader)
             .collect();
         let mut inventory = HashMap::<_, Vec<_>>::new();
+        let mut expected_digests = HashMap::new();
         for &row in manifest.entries() {
             if row.custom_shader.is_none() || row.shader_digest.is_some() {
                 inventory
@@ -125,12 +153,22 @@ impl Gpu3dPass {
                     .or_default()
                     .push(row);
             }
+            if let (Some(reference), Some(digest)) = (row.custom_shader, row.shader_digest) {
+                expected_digests.insert(reference, digest);
+            }
+        }
+        let mut shaders = HashMap::new();
+        for (reference, shader) in preloaded {
+            if expected_digests.get(&reference) == Some(&shader.compiled().digest()) {
+                unresolved.remove(&reference);
+                shaders.insert(reference, shader);
+            }
         }
         self.startup_prewarm = Some(StartupPrewarm {
             inventory,
-            source: source.clone(),
+            source,
             unresolved,
-            shaders: HashMap::new(),
+            shaders,
             target: RefCell::default(),
             waiting: HashMap::new(),
             epoch: None,

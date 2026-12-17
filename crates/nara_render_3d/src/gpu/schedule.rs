@@ -919,9 +919,20 @@ pub(super) fn plan(
         } else {
             super::pipeline::ShadowDemand::Both
         };
+        let outlines_active = graph.has_shared_transient_consumer(Outline3d::MASK_LABEL)
+            && !batches.outlines.is_empty();
         for batch in batches.all() {
             let draw = &renderer.scene.instances.draws[batch.draw];
             let material = renderer.scene.instances.materials.get(draw.material);
+            let outline = if outlines_active {
+                match renderer.scene.outline(batch.draw) {
+                    Some(false) => super::pipeline::OutlineDemand::Visible,
+                    Some(true) => super::pipeline::OutlineDemand::Occluded,
+                    None => super::pipeline::OutlineDemand::None,
+                }
+            } else {
+                super::pipeline::OutlineDemand::None
+            };
             prewarm.plan(
                 graph.format(),
                 samples,
@@ -932,6 +943,7 @@ pub(super) fn plan(
                     has_aux: draw.mesh.0.aux().is_some(),
                     indirect: batch.indirect.is_some(),
                     shadows,
+                    outline,
                     cloud_shadow: cloud,
                     wireframe: batches.shading == crate::CameraShading3d::Wireframe,
                     specialization: spec.with(
