@@ -174,6 +174,19 @@ fn headless_settings_pause_skips_simulation_stages() {
 }
 
 #[test]
+fn zero_time_scale_keeps_update_running_without_fixed_ticks() {
+    let mut app = app_with_stage_trace();
+    app.insert_resource(RuntimeTimeSettings::default().with_time_scale(0.0).unwrap())
+        .unwrap();
+    let frame = app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(!frame.status.simulation_paused);
+    assert_eq!(frame.status.virtual_delta, Duration::ZERO);
+    assert_eq!(frame.status.fixed_steps, 0);
+    let stages = &app.world().resource::<Stages>().0;
+    assert!(stages.contains(&CoreStage::Update));
+}
+
+#[test]
 fn managed_settings_and_host_controls_gate_the_same_frame_stages() {
     let mut runtime = RuntimeInstance::start(app_with_stage_trace()).unwrap();
     runtime
