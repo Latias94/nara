@@ -110,8 +110,7 @@ fn debug_draw_helpers_render_in_their_own_viewports() {
     use nara_core::{Aabb3d, Mat4, Vec2, Vec3, ViewMapping3d, camera::rh::proj::directx};
     use nara_render_core::{
         DebugDraw2d, DebugDraw3d, DebugDrawPlugin, RenderFrameSourceGeneration,
-        build_image_render_frame_packet,
-        gpu::{readback_rgba8, write_rgba8_png},
+        build_image_render_frame_packet, gpu::readback_rgba8,
     };
     let extent = Extent2d::new(768, 384).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -188,7 +187,7 @@ fn debug_draw_helpers_render_in_their_own_viewports() {
             .any(|(index, pixel)| index % 768 < 384 && *pixel == [255; 4])
     );
     if let Some(path) = std::env::var_os("NARA_DEBUG_DRAW_CAPTURE") {
-        write_rgba8_png(path, extent.width, extent.height, &pixels).unwrap();
+        crate::write_rgba8_png(path, extent.width, extent.height, &pixels);
     }
 }
 

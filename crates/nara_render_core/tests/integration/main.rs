@@ -1,8 +1,6 @@
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 mod compute_graph;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-mod offscreen_runner;
-#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 mod persistent_fields;
 #[cfg(all(feature = "wgpu", feature = "runtime", not(target_family = "wasm")))]
 mod renderer;
@@ -16,3 +14,21 @@ use nara_render_core as render_core;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[path = "../support/gpu.rs"]
 mod gpu;
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+pub(crate) fn write_rgba8_png(
+    path: impl AsRef<std::path::Path>,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) {
+    image::save_buffer_with_format(
+        path,
+        rgba,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+}

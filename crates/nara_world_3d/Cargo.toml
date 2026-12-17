@@ -37,5 +37,8 @@ wesl.workspace = true
 [build-dependencies]
 nara_shader_build = { workspace = true, optional = true, features = ["wesl"] }
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nara_render_host = { workspace = true, features = ["offscreen"] }
+
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 nara_import_baozi.workspace = true

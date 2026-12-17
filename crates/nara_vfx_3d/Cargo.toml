@@ -37,6 +37,7 @@ wgpu = [
 
 [dev-dependencies]
 naga.workspace = true
+nara_render_host = { workspace = true, features = ["png"] }
 
 [build-dependencies]
 nara_shader_build = { workspace = true, features = ["wesl"], optional = true }

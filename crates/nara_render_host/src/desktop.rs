@@ -25,19 +25,27 @@ use nara_window::{
     },
 };
 
-use crate::{
-    Extent2d, ExtractedViews, RENDER_PLUGIN_ID, RenderFrame, RenderFrameBuilder,
+#[cfg(feature = "render-diagnostics")]
+use nara_render_core::gpu::RenderDiagnostics;
+#[cfg(not(target_family = "wasm"))]
+use nara_render_core::gpu::{GpuProfilerConfig, render_stats_enabled};
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use nara_render_core::gpu::{retire_on_worker, retire_on_worker_with};
+use nara_render_core::{
+    Extent2d, ExtractedViews, RENDER_PLUGIN_ID, RenderFrame, RenderFrameBuilder, RenderFramePacket,
     RenderFramePacketError, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
     WorldInputMapping2d,
+    gpu::{
+        DeviceLifecycle, DeviceLifecycleState, GpuContext, GpuDeviceRequirements, GpuTelemetry,
+        RenderPassRegistry, RenderShaderErrors, Renderer, WgpuNativeWorkStats, WgpuRenderError,
+    },
     runtime_integration::{clear_presented_window_frame, clear_presented_world_frame},
     world_pointer::publish_managed_world_frame,
 };
+#[cfg(not(target_family = "wasm"))]
+use nara_render_settings::OffscreenDurationSummary;
 
-use super::{
-    DesktopSurface, DeviceLifecycle, DeviceLifecycleState, GpuContext, GpuDeviceRequirements,
-    RenderPassRegistry, Renderer, SurfaceAcquisition, SurfaceError, WgpuNativeWorkStats,
-    WgpuRenderError,
-};
+use crate::surface::{DesktopSurface, SurfaceAcquisition, SurfaceError};
 
 #[cfg(not(target_arch = "wasm32"))]
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -244,7 +252,7 @@ impl DesktopPresentationDriver {
                 self.last_frame = None;
             }
             #[cfg(feature = "render-diagnostics")]
-            if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
+            if let Some(mut diagnostics) = world.get_resource_mut::<RenderDiagnostics>() {
                 diagnostics.collect_timings(renderer);
             }
         }
@@ -512,7 +520,16 @@ impl DesktopPresentationDriver {
         }
         self.image_retries.retain(|id, _| !images.contains(id));
         #[cfg(target_arch = "wasm32")]
-        let prewarm_budget = (!self.web.is_ready()).then_some((16, Duration::from_millis(40)));
+        let mut prewarm_expired = {
+            let start = Instant::now();
+            move || start.elapsed() >= Duration::from_millis(40)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let prewarm_budget =
+            (!self.web.is_ready()).then_some(nara_render_core::gpu::PrewarmBudget {
+                max_steps: 16,
+                expired: &mut prewarm_expired,
+            });
         #[cfg(not(target_arch = "wasm32"))]
         let prewarm_budget = None;
         let renderer = self
@@ -718,9 +735,7 @@ impl DesktopPresentationDriver {
                         stamp,
                     );
                     #[cfg(feature = "render-diagnostics")]
-                    if let Some(mut diagnostics) =
-                        world.get_resource_mut::<super::RenderDiagnostics>()
-                    {
+                    if let Some(mut diagnostics) = world.get_resource_mut::<RenderDiagnostics>() {
                         diagnostics.presented(renderer, packet, &output.report);
                     }
                     let frame = DesktopPresentedFrame {
@@ -896,16 +911,14 @@ impl DesktopPresentationDriver {
             return Ok(false);
         }
         #[cfg(not(target_family = "wasm"))]
-        if super::device::render_stats_enabled() {
+        if render_stats_enabled() {
             let info = context.adapter().get_info();
             eprintln!(
                 "[nara] GPU: {} ({:?}, {:?})",
                 info.name, info.backend, info.device_type
             );
-            world.init_resource::<super::GpuProfilerConfig>();
-            world
-                .resource_mut::<super::GpuProfilerConfig>()
-                .pass_profiling = true;
+            world.init_resource::<GpuProfilerConfig>();
+            world.resource_mut::<GpuProfilerConfig>().pass_profiling = true;
             self.stats = Some(PresentationStats {
                 start: Instant::now(),
                 presents: 0,
@@ -964,8 +977,8 @@ impl DesktopPresentationDriver {
                 .copied();
         }
         #[cfg(feature = "render-diagnostics")]
-        if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
-            diagnostics.revoke_target(crate::RenderTarget::Window(window));
+        if let Some(mut diagnostics) = world.get_resource_mut::<RenderDiagnostics>() {
+            diagnostics.revoke_target(RenderTarget::Window(window));
         }
         if let Some(renderer) = &mut self.renderer {
             renderer.on_surface_invalidated(world, window);
@@ -987,11 +1000,11 @@ impl DesktopPresentationDriver {
         }
         observation.windows.clear();
         observation.latest = None;
-        world.insert_resource(super::GpuTelemetry::default());
-        world.insert_resource(super::RenderShaderErrors::default());
+        world.insert_resource(GpuTelemetry::default());
+        world.insert_resource(RenderShaderErrors::default());
         clear_presented_world_frame(world);
         #[cfg(feature = "render-diagnostics")]
-        if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
+        if let Some(mut diagnostics) = world.get_resource_mut::<RenderDiagnostics>() {
             diagnostics.clear();
         }
         if let Some(renderer) = &mut self.renderer {
@@ -1082,7 +1095,7 @@ impl DesktopPresentationDriver {
                 let wake = self.wake.clone();
                 let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.surface_retirement = Some(retired.clone());
-                super::work::retire_on_worker_with(move || {
+                retire_on_worker_with(move || {
                     drop(surfaces);
                     retired.store(true, std::sync::atomic::Ordering::Release);
                     if let Some(wake) = wake {
@@ -1091,7 +1104,7 @@ impl DesktopPresentationDriver {
                     drop(context);
                 });
             } else {
-                super::work::retire_on_worker(context);
+                retire_on_worker(context);
             }
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -1104,8 +1117,8 @@ impl DesktopPresentationDriver {
             renderer.passes_mut().revoke_image_presentations(world);
             renderer.retire_lost()
         });
-        world.insert_resource(super::GpuTelemetry::default());
-        world.insert_resource(super::RenderShaderErrors::default());
+        world.insert_resource(GpuTelemetry::default());
+        world.insert_resource(RenderShaderErrors::default());
         self.device.restart(epoch);
         self.last_frame = None;
         Ok(())
@@ -1256,10 +1269,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
     }
 }
 
-fn propagate_image_redraws(
-    packets: &[crate::RenderFramePacket],
-    changed: &mut HashSet<RenderTarget>,
-) {
+fn propagate_image_redraws(packets: &[RenderFramePacket], changed: &mut HashSet<RenderTarget>) {
     for packet in packets {
         if packet
             .image_inputs()
@@ -1341,7 +1351,7 @@ fn publish_ime(world: &mut World, handles: &BackendWindowHandles, stamp: WindowP
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../../tests/unit/gpu/desktop.rs"]
+#[path = "../tests/unit/desktop.rs"]
 mod tests;
 
 #[cfg(not(target_family = "wasm"))]
@@ -1399,7 +1409,7 @@ impl PresentPacing {
     }
 
     fn report(&mut self) -> String {
-        let summary = super::OffscreenDurationSummary::from_samples(&self.intervals);
+        let summary = OffscreenDurationSummary::from_samples(&self.intervals);
         self.intervals.clear();
         let (Some(samples), Some((PacingKey { mode, .. }, _))) = (summary, self.last) else {
             return "windowed_present_p50_ms=n/a windowed_present_p95_ms=n/a".into();

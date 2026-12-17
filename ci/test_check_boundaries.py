@@ -383,17 +383,30 @@ class CoreDependencyTests(unittest.TestCase):
         for owner, forbidden in (
             ("nara_render_shaders", "wgpu"),
             ("nara_render_shaders", "nara_render_frame"),
+            ("nara_render_shaders", "nara_render_host"),
             ("nara_render_frame", "wgpu"),
             ("nara_render_frame", "nara_render_core"),
+            ("nara_render_frame", "nara_render_host"),
+            ("nara_render_core", "winit"),
+            ("nara_render_core", "nara_render_host"),
             ("nara_render_core", "nara_ui"),
             ("nara_render_core", "nara_render_2d"),
+            ("nara_render_host", "nara_ui"),
+            ("nara_render_host", "nara_render_3d"),
+            ("nara_render_host", "nara_world_3d"),
+            ("nara_render_2d", "nara_render_host"),
             ("nara_render_2d", "nara_ui"),
             ("nara_render_2d", "nara_post_process_3d"),
+            ("nara_render_3d", "nara_render_host"),
             ("nara_render_3d", "nara_render_2d"),
             ("nara_render_3d", "nara_vfx_3d"),
+            ("nara_vfx_3d", "nara_render_host"),
             ("nara_vfx_3d", "winit"),
+            ("nara_world_3d", "nara_render_host"),
+            ("nara_post_process_3d", "nara_render_host"),
             ("nara_post_process_3d", "nara_ui"),
             ("nara_post_process_3d", "nara_render_2d"),
+            ("nara_ui", "nara_render_host"),
         ):
             with self.subTest(owner=owner, forbidden=forbidden):
                 def graph(*args, edges):
@@ -405,6 +418,40 @@ class CoreDependencyTests(unittest.TestCase):
                 with patch.object(check_boundaries, "packages", side_effect=graph):
                     with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
                         check_boundaries.check_renderer_boundaries()
+
+        for forbidden in ("flate2", "crc32fast"):
+            with self.subTest(owner="nara_render_core/runtime", forbidden=forbidden):
+                def graph(*args, edges):
+                    self.assertEqual(edges, "normal,build")
+                    if args[0:2] == ("-p", "nara_render_core") and "--no-default-features" in args:
+                        return {"nara_render_core", forbidden}
+                    return set()
+
+                with patch.object(check_boundaries, "packages", side_effect=graph):
+                    with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
+                        check_boundaries.check_renderer_boundaries()
+
+    def test_render_core_rejects_direct_host_dependencies_and_cycles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            core = Path(directory)
+            manifest = core / "Cargo.toml"
+            for dep in ("winit", "js-sys", "wasm-bindgen", "flate2", "crc32fast", "bevy_platform", "nara_render_host"):
+                with self.subTest(dep=dep):
+                    manifest.write_text(f'[dependencies]\n"{dep}" = "1"\n', encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, rf"forbidden host dependencies: {dep}$"):
+                        check_boundaries.check_render_core_host_isolation(core)
+            manifest.write_text('[dev-dependencies]\nnara_render_host = "0.1"\n', encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "must not depend on nara_render_host in dev-dependencies"):
+                check_boundaries.check_render_core_host_isolation(core)
+            manifest.write_text("[dependencies]\n", encoding="utf-8")
+
+            def graph(*args, edges):
+                self.assertEqual(edges, "normal,build,dev")
+                return {"nara_render_core", "nara_render_host"}
+
+            with patch.object(check_boundaries, "packages", side_effect=graph):
+                with self.assertRaisesRegex(SystemExit, r"includes forbidden packages: nara_render_host$"):
+                    check_boundaries.check_render_core_host_isolation(core)
 
     def test_headless_physics_profiles_require_their_simulation_packages(self):
         profiles = (
@@ -825,7 +872,7 @@ class PbrBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             core = Path(directory)
             manifest = core / "Cargo.toml"
-            for name in ("material-3d", "scene-3d"):
+            for name in ("material-3d", "scene-3d", "winit"):
                 manifest.write_text(f"[features]\n{name} = []\n", encoding="utf-8")
                 with self.assertRaisesRegex(SystemExit, f"declares retired features: {name}"):
                     check_boundaries.check_pbr_ownership(core, core / "shaders")

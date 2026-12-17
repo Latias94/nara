@@ -75,8 +75,9 @@ fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_dr
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, ViewLoadOp, ViewPipelineId,
         ViewportRect,
-        gpu::{OffscreenRunner, RenderInput, RenderTargetView, Renderer},
+        gpu::{RenderInput, RenderTargetView, Renderer},
     };
+    use nara_render_host::OffscreenRunner;
     use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
     use nara_window::{Window, WindowResolution};
 

@@ -51,6 +51,7 @@ members = [
     "crates/nara_reflect",
     "crates/nara_reflect_derive",
     "crates/nara_render_core",
+    "crates/nara_render_host",
     "crates/nara_render_frame",
     "crates/nara_render_shaders",
     "crates/nara_shader_build",
@@ -113,6 +114,7 @@ nara_render_3d = { version = "0.1.0", path = "crates/nara_render_3d", default-fe
 nara_ibl_3d = { version = "0.1.0", path = "crates/nara_ibl_3d" }
 nara_gi_3d = { version = "0.1.0", path = "crates/nara_gi_3d" }
 nara_render_core = { version = "0.1.0", path = "crates/nara_render_core" }
+nara_render_host = { version = "0.1.0", path = "crates/nara_render_host" }
 nara_render_frame = { version = "0.1.0", path = "crates/nara_render_frame" }
 nara_render_shaders = { version = "0.1.0", path = "crates/nara_render_shaders" }
 nara_shader_build = { version = "0.1.0", path = "crates/nara_shader_build" }
@@ -215,6 +217,7 @@ nara_render_2d = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_3d = { workspace = true, optional = true }
 nara_gi_3d = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true, features = ["runtime"] }
+nara_render_host = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true }
 nara_save = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
@@ -258,9 +261,9 @@ runtime-core = [
 ]
 parallel-executor = ["runtime-core", "nara_app/parallel-executor"]
 profiling = ["runtime-core", "nara_app/profiling"]
-gpu-timestamps = ["render-wgpu", "nara_render_core/gpu-timestamps"]
+gpu-timestamps = ["render-wgpu", "nara_render_core/gpu-timestamps", "nara_render_host/gpu-timestamps"]
 debug-draw = ["render-wgpu", "nara_render_core/debug-draw", "nara_render_2d?/debug-draw", "nara_render_3d?/debug-draw", "nara_physics2d?/debug-draw", "nara_physics3d?/debug-draw"]
-debug-hud = ["presentation-ui", "debug-draw", "gpu-timestamps", "nara_ui/debug-hud", "nara_nav?/debug-draw"]
+debug-hud = ["presentation-ui", "debug-draw", "gpu-timestamps", "nara_render_host/render-diagnostics", "nara_ui/debug-hud", "nara_nav?/debug-draw"]
 replay = ["runtime-input", "nara_input/replay"]
 runtime-input = ["runtime-core", "dep:nara_input"]
 runtime-window = ["runtime-core", "dep:nara_window"]
@@ -308,7 +311,7 @@ asset-watch = ["asset-image-import", "nara_asset/hot-reload"]
 material-authoring = ["dep:nara_render_2d", "nara_render_2d/material-authoring", "dep:nara_render_core", "nara_render_core/material"]
 shader-wesl = ["dep:nara_render_core", "nara_render_core/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
 shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material", "nara_render_2d?/material-authoring", "nara_pbr_shader?/authoring"]
-desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_core?/winit"]
+desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_host?/winit"]
 supervised-play = ["desktop-winit", "nara_window/supervised-play", "nara_scene/serde", "nara_scene/postcard"]
 audio = ["runtime-core", "dep:nara_audio", "nara_ui?/audio"]
 audio-authoring = ["audio", "nara_audio/authoring"]
@@ -321,7 +324,7 @@ nav-3d = ["scene-3d", "nara_nav/3d", "nara_net?/nav-3d"]
 nav-bake-2d = ["nav-2d", "nara_nav/bake-2d"]
 nav-bake-3d = ["nav-3d", "nara_nav/bake-3d"]
 gamepad = ["runtime-input", "nara_input/gamepad"]
-render-wgpu = ["runtime-window", "dep:nara_render_core", "dep:nara_render_data", "nara_render_core/wgpu", "nara_render_2d?/wgpu"]
+render-wgpu = ["runtime-window", "dep:nara_render_core", "dep:nara_render_data", "dep:nara_render_host", "nara_render_core/wgpu", "nara_render_host/offscreen", "nara_render_2d?/wgpu"]
 serde = [
     "nara_asset?/serde",
     "nara_core?/serde",

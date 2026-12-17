@@ -16,20 +16,6 @@ mod compute;
 #[cfg(feature = "debug-draw")]
 mod debug;
 mod descriptor;
-#[cfg(all(
-    feature = "winit",
-    any(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )
-))]
-pub mod desktop;
 mod device;
 #[cfg(feature = "render-diagnostics")]
 mod diagnostics;
@@ -39,8 +25,6 @@ mod frame_graph;
 mod hiz;
 pub mod mesh_asset;
 mod msaa;
-#[cfg(not(target_family = "wasm"))]
-pub(crate) mod offscreen;
 mod output;
 pub mod pass;
 mod pipeline_cache;
@@ -56,14 +40,6 @@ pub use scissor::projected_scissor;
 mod scene_color_mips;
 #[path = "gpu/graph/submission.rs"]
 mod submission;
-#[cfg(all(
-    feature = "winit",
-    any(
-        not(target_family = "wasm"),
-        all(target_arch = "wasm32", target_os = "unknown")
-    )
-))]
-mod surface;
 pub(crate) mod telemetry;
 mod texture_cache;
 #[cfg(feature = "timestamp-support")]
@@ -92,6 +68,8 @@ pub use descriptor::{
     depth_attachment, depth_state, dispatch_compute, material_blend_state, sampled_texture_layout,
     sampler_binding, set_viewport, texture_binding, validate_viewport,
 };
+#[cfg(feature = "timestamp-support")]
+pub use device::render_stats_enabled;
 pub use device::{
     GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuMapBuffer, SharedGpuErrorObserver,
     supports_safe_multi_draw_indirect_count, validate_custom_pipeline,
@@ -107,8 +85,6 @@ pub use frame_graph::{
 pub use hiz::{DepthPyramid, HizPipelines};
 pub use msaa::{MsaaPipelines, multisampled_color_descriptor};
 pub use nara_render_settings::GpuDrivenConfig;
-#[cfg(not(target_family = "wasm"))]
-pub use offscreen::*;
 pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,
@@ -125,25 +101,18 @@ pub use post_process::{
     PostProcessShaderDiagnostic, PostProcessStage, PostProcessViewScope, ScreenFadeSettings,
     SelectionOutline, SharpenSettings, ToneMapping, VignetteSettings,
 };
-pub use readback::{ReadbackError, encode_rgba8_png};
 #[cfg(not(target_family = "wasm"))]
-pub use readback::{TextureReadback, poll_gpu, readback_rgba8, write_rgba8_png};
+pub use readback::{FrameReadback, TextureReadback, poll_gpu, readback_rgba8};
 pub use renderer::{
-    GpuTimingState, RenderFrameOutput, RenderInput, RenderMemoryBudget, RenderReport, Renderer,
+    DesktopSubmission, GpuTimingState, PrewarmBudget, RenderFrameOutput, RenderInput,
+    RenderMemoryBudget, RenderReport, Renderer, SurfaceFrameTarget,
 };
 pub use scene_color_mips::SceneColorMips;
 pub use submission::{SubmissionGraph, SubmissionPassContext, SubmissionPassPlan};
-#[cfg(all(
-    feature = "winit",
-    any(
-        not(target_family = "wasm"),
-        all(target_arch = "wasm32", target_os = "unknown")
-    )
-))]
-pub use surface::{
-    DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame, SurfaceFrameView,
+pub use telemetry::{
+    GpuDrivenMode, GpuDrivenStats, GpuTelemetry, RenderShaderErrors,
+    init_resources as init_telemetry_resources,
 };
-pub use telemetry::{GpuDrivenMode, GpuDrivenStats, GpuTelemetry, RenderShaderErrors};
 pub use texture_cache::{PooledTextureDescriptor, TextureCache, TextureCacheStats, TextureLease};
 #[cfg(feature = "timestamp-support")]
 pub use timing::{
@@ -152,9 +121,14 @@ pub use timing::{
     GpuScopeTimings, GpuTimestampProfiler, GpuTimingScope, MAX_PROFILED_SCOPES,
 };
 pub use work::BindGroupKind;
+#[cfg(not(target_arch = "wasm32"))]
+pub use work::retire_on_worker;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub use work::retire_on_worker_with;
 pub use work::{
-    DeviceLifecycle, DeviceLifecycleState, GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission,
-    GpuWorkStatus, SubmissionTicket, WgpuNativeWorkStats, create_compute_pipeline,
+    DeviceLifecycle, DeviceLifecycleState, GpuBoundary, GpuCallbackHub, GpuEpoch, GpuMap,
+    GpuSubmission, GpuWorkStatus, SubmissionTicket, SurfaceImageLease, WgpuNativeWorkStats,
+    create_compute_pipeline,
 };
 
 use std::time::Duration;

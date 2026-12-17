@@ -45,6 +45,7 @@ nara_app = { workspace = true, features = ["tasks"] }
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 nara_asset = { workspace = true, features = ["hot-reload"] }
+nara_render_host = { workspace = true, features = ["png"] }
 tempfile.workspace = true
 
 [features]

@@ -2272,6 +2272,7 @@ dependencies = [
  "nara_render_3d",
  "nara_render_core",
  "nara_render_data",
+ "nara_render_host",
  "nara_save",
  "nara_scene",
  "nara_ui",
@@ -2678,14 +2679,10 @@ name = "nara_render_core"
 version = "0.1.0"
 dependencies = [
  "bcdec_rs",
- "bevy_platform",
  "blake3",
  "bytemuck",
- "crc32fast",
  "encase",
- "flate2",
  "glam 0.34.3",
- "js-sys",
  "naga",
  "nara_app",
  "nara_asset",
@@ -2700,7 +2697,6 @@ dependencies = [
  "pollster",
  "serde",
  "thiserror 2.0.21",
- "wasm-bindgen",
  "wasm-bindgen-futures",
  "wgpu",
 ]
@@ -2742,6 +2738,28 @@ dependencies = [
  "nara_window",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_render_host"
+version = "0.1.0"
+dependencies = [
+ "bevy_platform",
+ "crc32fast",
+ "flate2",
+ "js-sys",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_render_core",
+ "nara_render_settings",
+ "nara_window",
+ "pollster",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wgpu",
 ]
 
 [[package]]

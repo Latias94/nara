@@ -713,8 +713,9 @@ fn vulkan_renders_all_procedural_meshes() {
     use nara_render_3d::{Camera3d, Mesh3d, Projection3d, Render3dCorePlugin, StandardMaterial};
     use nara_render_core::{
         Extent2d, RenderFrameTarget, RenderPlugin, RenderTarget,
-        gpu::{OffscreenRunner, OffscreenRunnerConfig, post_process::HdrSettings, wgpu},
+        gpu::{post_process::HdrSettings, wgpu},
     };
+    use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
     use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
 
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();

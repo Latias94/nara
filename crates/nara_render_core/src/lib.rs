@@ -30,8 +30,6 @@ pub use nara_render_frame::world_pointer;
 /// Headless rendering, submission reports and native readback helpers.
 #[cfg(feature = "wgpu")]
 pub mod offscreen {
-    #[cfg(not(target_family = "wasm"))]
-    pub use crate::gpu::offscreen::*;
     pub use crate::gpu::{GpuContext, GpuResidencySnapshot, RenderFrameOutput, Renderer};
     pub use crate::gpu::{WgpuNativeWorkStats, WgpuRenderError};
     pub use crate::{Extent2d, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket};
@@ -44,8 +42,6 @@ pub mod prelude {
     pub use crate::frame::RenderFramePacketExt;
     #[cfg(feature = "gpu-timestamps")]
     pub use crate::gpu::GpuProfilerConfig;
-    #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-    pub use crate::gpu::OffscreenRunner;
     #[cfg(feature = "wgpu")]
     pub use crate::gpu::post_process::{
         CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,

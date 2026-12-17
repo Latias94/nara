@@ -1,4 +1,4 @@
-use nara_render_core::gpu::OffscreenRunner;
+use nara_render_host::OffscreenRunner;
 
 use super::*;
 

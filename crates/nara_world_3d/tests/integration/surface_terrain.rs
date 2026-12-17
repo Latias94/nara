@@ -26,10 +26,11 @@ use nara_render_core::{
     RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewPipelineId, ViewportRect,
     build_image_render_frame_packet,
     gpu::{
-        GpuContext, RenderInput, Renderer, SteadyStateBudget, WgpuNativeWorkStats, WgpuRenderError,
-        poll_gpu, readback_rgba8, write_rgba8_png,
+        GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, WgpuRenderError, poll_gpu,
+        readback_rgba8,
     },
 };
+use nara_render_host::{SteadyStateBudget, write_rgba8_png};
 use nara_scene::{
     EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d,
     spatial::{GlobalTransform3d, Transform3d},

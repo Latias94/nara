@@ -4,10 +4,9 @@ use nara_render_3d::{
     DirectionalLight, Material3d, NotShadowCaster, PointLight, Render3dCorePlugin, ShadowConfig3d,
 };
 use nara_render_core::{
-    RenderFrameTarget, RenderPlugin,
-    gpu::{GpuDeviceRequirements, OffscreenRunner},
-    shader::WeslSource,
+    RenderFrameTarget, RenderPlugin, gpu::GpuDeviceRequirements, shader::WeslSource,
 };
+use nara_render_host::OffscreenRunner;
 use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin};
 
 use super::*;

@@ -26,3 +26,6 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 [dev-dependencies]
 nara_asset.workspace = true
 nara_scene = { workspace = true, features = ["runtime"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nara_render_host = { workspace = true, features = ["offscreen"] }

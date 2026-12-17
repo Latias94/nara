@@ -292,10 +292,7 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
         Extent2d, ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin,
         RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
         build_image_render_frame_packet,
-        gpu::{
-            CustomPostProcess, PostProcessStage, RenderInput, Renderer, readback_rgba8,
-            write_rgba8_png,
-        },
+        gpu::{CustomPostProcess, PostProcessStage, RenderInput, Renderer, readback_rgba8},
         material::MaterialParameters,
     };
 
@@ -501,7 +498,7 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
             ("post-reload-last-good-updated-gain.png", dim_red),
             ("post-reload-fixed.png", blue),
         ] {
-            write_rgba8_png(directory.join(name), extent.width, extent.height, &pixels).unwrap();
+            crate::write_rgba8_png(directory.join(name), extent.width, extent.height, &pixels);
         }
     }
     runtime.finish().unwrap();

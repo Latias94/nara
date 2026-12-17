@@ -66,3 +66,49 @@ fn frame_readback_reuses_padded_hdr_and_changes_format_and_extent() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn frame_readback_rgba8_reuses_staging_buffer_and_discards_on_failure() {
+    use crate::prepare_tests::gpu::shared_gpu;
+    let gpu = shared_gpu(None);
+    let mut capture = super::FrameReadback::default();
+    assert!(!capture.has_staging_buffer());
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let timeout = std::time::Duration::from_secs(10);
+    capture.read_texture_rgba8(&gpu, &texture, timeout).unwrap();
+    let first = capture.staging_buffer().expect("staging buffer cached");
+    assert!(capture.has_staging_buffer());
+    capture.read_texture_rgba8(&gpu, &texture, timeout).unwrap();
+    assert_eq!(capture.staging_buffer(), Some(first));
+    // Missing COPY_SRC causes record_reusing to fail and discard the cached staging buffer.
+    let invalid = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    assert!(capture.read_texture_rgba8(&gpu, &invalid, timeout).is_err());
+    assert!(!capture.has_staging_buffer());
+}

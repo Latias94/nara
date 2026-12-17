@@ -21,12 +21,14 @@ use nara_render_core::{
     Extent2d, NormalizedViewport, PostProcessMode, RenderFrameTarget, RenderImage2d,
     RenderImagePacket, RenderImageTargets, RenderPlugin, RenderTarget,
     gpu::{
-        GpuContext, OffscreenRunner, OffscreenRunnerConfig, OffscreenRunnerError,
-        RenderFrameOutput, RenderPass, RenderPassContext, Renderer, WgpuRenderError,
-        readback_rgba8, render_offscreen_frame,
+        GpuContext, RenderFrameOutput, RenderPass, RenderPassContext, Renderer, WgpuRenderError,
+        readback_rgba8,
     },
     graph::PassId,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin},
+};
+use nara_render_host::{
+    OffscreenRunner, OffscreenRunnerConfig, OffscreenRunnerError, render_offscreen_frame,
 };
 use nara_scene::spatial::{ChildOf, SpatialPlugin, Transform2d};
 

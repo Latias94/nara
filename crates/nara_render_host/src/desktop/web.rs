@@ -9,8 +9,9 @@ use nara_window::winit::WinitMaintenanceWake;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 
-use super::{GpuContext, GpuDeviceRequirements, WgpuRenderError};
-use crate::gpu::{GpuEpoch, GpuSubmission, GpuWorkStatus};
+use nara_render_core::gpu::{
+    GpuContext, GpuDeviceRequirements, GpuEpoch, GpuSubmission, GpuWorkStatus, WgpuRenderError,
+};
 
 type DeviceReply = Rc<RefCell<Option<Result<GpuContext, WgpuRenderError>>>>;
 

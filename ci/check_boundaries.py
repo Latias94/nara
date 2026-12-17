@@ -104,16 +104,18 @@ def check_core_dependency_boundaries():
 
 def check_renderer_boundaries():
     for renderer, banned in (
-        ("nara_render_shaders", "wgpu|winit|nara_render_core|nara_render_frame|nara_shader_build|nara_ui|nara_render_2d|nara_render_3d"),
-        ("nara_render_frame", "wgpu|winit|nara_render_core|nara_ui|nara_render_2d|nara_render_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
-        ("nara_render_core", "nara_ui|nara_render_2d|nara_render_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
-        ("nara_render_2d", "nara_ui|nara_render_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
-        ("nara_ibl_3d", "nara_ui|nara_render_2d|nara_render_3d|nara_world_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d|winit"),
-        ("nara_render_3d", "nara_ui|nara_render_2d|nara_vfx_3d|nara_gi_3d"),
-        ("nara_gi_3d", "nara_ui|nara_render_2d|nara_world_3d|nara_post_process_3d|nara_vfx_3d"),
-        ("nara_post_process_3d", "nara_ui|nara_render_2d"),
-        ("nara_vfx_3d", "nara_ui|nara_render_2d|nara_post_process_3d|nara_world_3d|winit"),
-        ("nara_world_3d", "nara_ui|nara_render_2d|winit"),
+        ("nara_render_shaders", "wgpu|winit|nara_render_core|nara_render_frame|nara_render_host|nara_shader_build|nara_ui|nara_render_2d|nara_render_3d"),
+        ("nara_render_frame", "wgpu|winit|nara_render_core|nara_render_host|nara_ui|nara_render_2d|nara_render_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
+        ("nara_render_core", "winit|nara_render_host|nara_ui|nara_render_2d|nara_render_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
+        ("nara_render_host", "nara_ui|nara_render_2d|nara_render_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d|nara_world_3d"),
+        ("nara_render_2d", "nara_render_host|nara_ui|nara_render_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
+        ("nara_ibl_3d", "nara_render_host|nara_ui|nara_render_2d|nara_render_3d|nara_world_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d|winit"),
+        ("nara_render_3d", "nara_render_host|nara_ui|nara_render_2d|nara_vfx_3d|nara_gi_3d"),
+        ("nara_gi_3d", "nara_render_host|nara_ui|nara_render_2d|nara_world_3d|nara_post_process_3d|nara_vfx_3d"),
+        ("nara_post_process_3d", "nara_render_host|nara_ui|nara_render_2d"),
+        ("nara_vfx_3d", "nara_render_host|nara_ui|nara_render_2d|nara_post_process_3d|nara_world_3d|winit"),
+        ("nara_world_3d", "nara_render_host|nara_ui|nara_render_2d|winit"),
+        ("nara_ui", "nara_render_host"),
     ):
         check_dependencies(renderer, re.compile(rf"^(?:{banned})$"), "--all-features", "--target", "all")
     check_dependencies(
@@ -121,11 +123,38 @@ def check_renderer_boundaries():
         re.compile(r"^(?:wgpu|winit|nara_render_core|nara_shader_build|nara_render_shaders)$"),
         "--no-default-features", "--features", "runtime,debug-draw,image,serde", "--target", "all",
     )
+    # `image-import` pulls `nara_asset/image-import -> image -> png -> {flate2, crc32fast}`.
+    check_dependencies(
+        "nara_render_core",
+        re.compile(r"^(?:winit|flate2|crc32fast|nara_render_host)$"),
+        "--no-default-features", "--features", "wgpu,wasm-retire,debug-draw,render-diagnostics,image-runtime,serde",
+        "--target", "all",
+    )
     for profile in ("full-3d", "dev-3d", "3d,gi-3d"):
         check_dependencies(
             "nara", DEPENDENCY_BANS if profile in DEV_PROFILES else SHIPPING_BANS,
             "--no-default-features", "--features", profile, edges="normal", required=("nara_gi_3d",),
         )
+
+
+def check_render_core_host_isolation(core=Path("crates/nara_render_core")):
+    manifest = tomllib.loads((core / "Cargo.toml").read_text(encoding="utf-8"))
+    direct_bans = {"winit", "js-sys", "wasm-bindgen", "flate2", "crc32fast", "bevy_platform", "nara_render_host"}
+    tables = [manifest.get("dependencies", {})]
+    tables.extend(target.get("dependencies", {}) for target in manifest.get("target", {}).values())
+    found = sorted({dep for table in tables for dep in table if dep in direct_bans})
+    if found:
+        raise SystemExit(
+            f"nara_render_core/Cargo.toml declares forbidden host dependencies: {', '.join(found)}"
+        )
+    dev_tables = [manifest.get("dev-dependencies", {})]
+    dev_tables.extend(target.get("dev-dependencies", {}) for target in manifest.get("target", {}).values())
+    if any("nara_render_host" in table for table in dev_tables):
+        raise SystemExit("nara_render_core/Cargo.toml must not depend on nara_render_host in dev-dependencies")
+    check_dependencies(
+        "nara_render_core", re.compile(r"^nara_render_host$"),
+        "--all-features", "--target", "all", edges="normal,build,dev",
+    )
 
 
 def check_webgpu_binding_budgets():
@@ -337,7 +366,7 @@ def check_fret_adr(path=WORKSPACE_ADR):
 
 def check_headless_physics_2d():
     check_dependencies(
-        "nara", re.compile(r"^(?:wgpu|winit|nara_render_2d|nara_window|nara_input)$"),
+        "nara", re.compile(r"^(?:wgpu|winit|nara_render_2d|nara_render_host|nara_window|nara_input)$"),
         "--no-default-features", "--features", "headless,physics-2d", "--target", "all",
         required=("nara_physics2d",),
     )
@@ -345,7 +374,7 @@ def check_headless_physics_2d():
 
 def check_headless_3d_simulation():
     presentation = re.compile(
-        r"^(?:wgpu|winit|nara_pbr_shader|nara_render_3d|nara_render_core|nara_render_2d|nara_window|nara_input)$"
+        r"^(?:wgpu|winit|nara_pbr_shader|nara_render_3d|nara_render_core|nara_render_host|nara_render_2d|nara_window|nara_input)$"
     )
     for profile, required in (
         ("headless,physics-3d", ("nara_physics3d",)),
@@ -381,7 +410,7 @@ def check_pbr_ownership(
     shaders=Path("crates/nara_render_shaders/shaders"),
 ):
     features = tomllib.loads((core / "Cargo.toml").read_text(encoding="utf-8"))["features"]
-    retired = {"material-3d", "scene-3d"} & features.keys()
+    retired = {"material-3d", "scene-3d", "winit"} & features.keys()
     if retired:
         raise SystemExit(f"nara_render_core declares retired features: {', '.join(sorted(retired))}")
     for shader in sorted(shaders.rglob("*.wesl")):
@@ -393,7 +422,7 @@ def check_pbr_ownership(
         "--all-features", "--target", "all",
     )
     check_dependencies(
-        "nara_pbr_shader", re.compile(r"^(?:wgpu|winit|nara_render_core|nara_ecs|bevy_ecs|nara_scene)$"),
+        "nara_pbr_shader", re.compile(r"^(?:wgpu|winit|nara_render_core|nara_render_host|nara_ecs|bevy_ecs|nara_scene)$"),
         "--all-features", "--target", "all", edges="normal,build,dev",
     )
 
@@ -434,7 +463,14 @@ def check_play_graph(graph, arguments, *, development=False):
     if authoring and not development:
         raise SystemExit(f"Unexpected authoring features for {' '.join(arguments)}: {sorted(authoring)}")
     if not development:
-        debug = found & {"nara_ui/debug-hud", "nara_render_core/debug-draw", "nara_render_frame/debug-draw", "nara_render_core/gpu-timestamps"}
+        debug = found & {
+            "nara_ui/debug-hud",
+            "nara_render_core/debug-draw",
+            "nara_render_frame/debug-draw",
+            "nara_render_core/gpu-timestamps",
+            "nara_render_host/gpu-timestamps",
+            "nara_render_host/render-diagnostics",
+        }
         if debug:
             raise SystemExit(f"Unexpected debug features for {' '.join(arguments)}: {sorted(debug)}")
     if "--features" in arguments:
@@ -1132,6 +1168,7 @@ def main(argv=None):
         "all",
     )
     check_renderer_boundaries()
+    check_render_core_host_isolation()
     check_dependencies(
         "nara_editor_core",
         re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:wgpu|winit|dockspace|fret[-_]host|fret[-_]ui[-_]assets)(?:[-_]|$)"),

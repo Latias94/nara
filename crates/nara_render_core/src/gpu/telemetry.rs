@@ -73,7 +73,8 @@ impl RenderShaderErrors {
     }
 }
 
-pub(crate) fn init_resources(app: &mut App) -> Result<(), PluginError> {
+/// Initializes telemetry resources published by desktop and offscreen render hosts.
+pub fn init_resources(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<GpuTelemetry>()?
         .init_resource::<RenderShaderErrors>()?;
     #[cfg(feature = "timestamp-support")]

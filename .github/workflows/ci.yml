@@ -417,17 +417,17 @@ jobs:
       - name: Test WGPU code without an adapter
         if: matrix.suite == 'render'
         run: >-
-          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_vfx_3d -p nara_camera_rig -p nara_picking -p nara_ui --lib --tests
-          --features nara_render_core/winit,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_ui/wgpu
+          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_host -p nara_render_2d -p nara_render_3d -p nara_vfx_3d -p nara_camera_rig -p nara_picking -p nara_ui --lib --tests
+          --features nara_render_host/winit,nara_render_host/offscreen,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_ui/wgpu
           --features nara/debug-hud,nara/nav-3d,nara/render-3d,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara/camera-rig-3d,nara/camera-rig-2d,nara/picking-3d,nara/picking-2d,nara_render_3d/shader-wesl
-          -E 'package(nara_render_3d) | package(nara_vfx_3d) | package(nara_camera_rig) | package(nara_picking) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail
+          -E 'package(nara_render_host) | package(nara_render_3d) | package(nara_vfx_3d) | package(nara_camera_rig) | package(nara_picking) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail
       - name: Test offscreen WGPU passes on software Vulkan
         if: matrix.suite == 'render'
         env:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: >-
-          cargo nextest run --locked --profile ci-sw-gpu -p nara -p nara_render_core -p nara_render_2d -p nara_ibl_3d -p nara_render_3d -p nara_vfx_3d --lib --tests
+          cargo nextest run --locked --profile ci-sw-gpu -p nara -p nara_render_core -p nara_render_host -p nara_render_2d -p nara_ibl_3d -p nara_render_3d -p nara_vfx_3d --lib --tests
           --features nara/render-wgpu,nara/presentation-ui,nara/presentation-2d,nara/render-3d,nara/desktop-winit --run-ignored only
           --features nara/asset-cooked,nara/physics-2d,nara/scene-cook
           --features nara/debug-hud,nara_render_2d/material-authoring,nara_render_2d/shader-wesl

@@ -68,7 +68,7 @@ fn custom_vertex_displacement_samples_periodic_world_wind() {
     assert!((centers[0] - centers[1]).abs() > 12.0, "{centers:?}");
     if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
         let png = std::path::PathBuf::from(directory).join("custom-spatial-wind.png");
-        nara_render_core::gpu::write_rgba8_png(
+        nara_render_host::write_rgba8_png(
             png,
             extent.width,
             extent.height,

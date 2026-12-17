@@ -1,3 +1,10 @@
+use nara_render_core::{
+    Extent2d,
+    gpu::{
+        GpuBoundary, GpuCallbackHub, GpuContext, GpuEpoch, SurfaceFrameTarget, SurfaceImageLease,
+        WgpuRenderError,
+    },
+};
 use nara_window::{
     PresentMode, WindowId,
     backend::{
@@ -5,10 +12,6 @@ use nara_window::{
         WindowSurfaceStamp, WindowTargetError,
     },
 };
-
-use crate::Extent2d;
-
-use super::{GpuCallbackHub, GpuContext, GpuEpoch, WgpuRenderError, work::GpuBoundary};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SurfaceError {
@@ -58,7 +61,7 @@ pub struct SurfaceFrame<'surface> {
     presentation_sequence: u64,
     _surface: &'surface wgpu::Surface<'static>,
     lease: &'surface WindowSurfaceLease,
-    _image: super::work::SurfaceImageLease,
+    _image: SurfaceImageLease,
 }
 
 /// A view tied to its acquired frame. Keep raw view borrows within this lease.
@@ -68,8 +71,30 @@ pub struct SurfaceFrameView<'frame> {
 }
 
 impl SurfaceFrameView<'_> {
-    pub(super) fn view(&self) -> &wgpu::TextureView {
+    pub(crate) fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+}
+
+impl SurfaceFrameTarget for SurfaceFrame<'_> {
+    type View<'a>
+        = SurfaceFrameView<'a>
+    where
+        Self: 'a;
+
+    fn format(&self) -> wgpu::TextureFormat {
+        SurfaceFrame::format(self)
+    }
+
+    fn create_view(&self) -> Self::View<'_> {
+        SurfaceFrame::create_view(self)
+    }
+
+    fn texture_view<'a, 'b>(view: &'a Self::View<'b>) -> &'a wgpu::TextureView
+    where
+        Self: 'b,
+    {
+        view.view()
     }
 }
 
@@ -91,7 +116,8 @@ impl SurfaceFrame<'_> {
     }
 
     /// ```compile_fail
-    /// use nara_render_core::gpu::{DesktopSurface, GpuContext, SurfaceAcquisition};
+    /// use nara_render_core::gpu::GpuContext;
+    /// use nara_render_host::{DesktopSurface, SurfaceAcquisition};
     /// fn present_with_live_view(surface: &mut DesktopSurface, gpu: &GpuContext) {
     ///     if let Ok(SurfaceAcquisition::Ready(frame)) = surface.acquire(gpu) {
     ///         let view = frame.create_view();
@@ -101,7 +127,7 @@ impl SurfaceFrame<'_> {
     /// }
     /// ```
     /// ```compile_fail
-    /// use nara_render_core::gpu::SurfaceFrame;
+    /// use nara_render_host::SurfaceFrame;
     /// fn leak_view(frame: &SurfaceFrame<'_>) -> wgpu::TextureView {
     ///     frame.create_view().view().clone()
     /// }
@@ -139,34 +165,10 @@ impl SurfaceFrame<'_> {
             return Ok(None);
         }
         context.queue().present(self.texture);
-        confirm_presented(context, &owner, self.lease, stamp)
+        context
+            .confirm_presentation_owned(&owner, self.lease, stamp)
             .map(|confirmed| confirmed.then_some(stamp))
     }
-}
-
-impl GpuContext {
-    /// Confirms a frame after a cooperating host hands it off for presentation. The host must
-    /// supply the original window/epoch/geometry stamp and any external texture revision.
-    pub fn confirm_presentation(
-        &self,
-        lease: &WindowSurfaceLease,
-        stamp: WindowPresentationStamp,
-    ) -> Result<bool, WgpuRenderError> {
-        let owner = self.owner()?;
-        let _operation = lease.lock_operations();
-        confirm_presented(self, &owner, lease, stamp)
-    }
-}
-
-fn confirm_presented(
-    context: &GpuContext,
-    owner: &GpuBoundary<'_>,
-    lease: &WindowSurfaceLease,
-    stamp: WindowPresentationStamp,
-) -> Result<bool, WgpuRenderError> {
-    context.check_device_health(owner)?;
-    Ok(stamp.gpu_epoch == context.epoch().nonzero()
-        && lease.publish_presented(stamp, context.unavailable_signal()))
 }
 
 impl DesktopSurface {
@@ -201,7 +203,7 @@ impl DesktopSurface {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn compatible_surface(&self) -> &wgpu::Surface<'static> {
+    pub(crate) fn compatible_surface(&self) -> &wgpu::Surface<'static> {
         &self.handle
     }
 
@@ -255,7 +257,8 @@ impl DesktopSurface {
     /// Acquires a frame that must be presented or dropped before releasing its surface.
     ///
     /// ```compile_fail
-    /// use nara_render_core::gpu::{DesktopSurface, GpuContext, SurfaceAcquisition};
+    /// use nara_render_core::gpu::GpuContext;
+    /// use nara_render_host::{DesktopSurface, SurfaceAcquisition};
     ///
     /// fn release_while_acquired(mut surface: DesktopSurface, gpu: &GpuContext) {
     ///     if let Ok(SurfaceAcquisition::Ready(frame)) = surface.acquire(gpu) {
@@ -283,7 +286,7 @@ impl DesktopSurface {
         )
     }
 
-    pub(super) fn acquire_owned(
+    pub(crate) fn acquire_owned(
         &mut self,
         context: &GpuContext,
         owner: &GpuBoundary<'_>,
@@ -366,12 +369,13 @@ fn acquire_with_boundary<'surface>(
     }))
 }
 
-pub(super) fn transient_occlusion(lease: &WindowSurfaceLease) -> SurfaceAcquisition<'static> {
+pub(crate) fn transient_occlusion(lease: &WindowSurfaceLease) -> SurfaceAcquisition<'static> {
     lease.invalidate_presentation();
     SurfaceAcquisition::Occluded
 }
 
-pub(super) fn configuration_boundary<'hub>(
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn configuration_boundary<'hub>(
     hub: &'hub GpuCallbackHub,
     lease: &WindowSurfaceLease,
 ) -> Result<Option<(WindowSurfaceLifecycle, GpuBoundary<'hub>)>, WgpuRenderError> {
@@ -382,7 +386,8 @@ pub(super) fn configuration_boundary<'hub>(
     Ok(Some((current, owner)))
 }
 
-pub(super) fn acquisition_boundary<'hub>(
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn acquisition_boundary<'hub>(
     hub: &'hub GpuCallbackHub,
     lease: &WindowSurfaceLease,
 ) -> Result<Option<(WindowSurfaceLifecycle, GpuBoundary<'hub>)>, WgpuRenderError> {
@@ -444,5 +449,5 @@ fn configuration(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/gpu/surface.rs"]
+#[path = "../tests/unit/surface.rs"]
 mod tests;

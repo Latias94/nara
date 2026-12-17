@@ -497,7 +497,7 @@ fn image_environment_supplies_the_sky_and_ibl_for_every_slot_kind() {
         if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
             let path =
                 std::path::PathBuf::from(directory).join(format!("image-environment-{name}.png"));
-            nara_render_core::gpu::write_rgba8_png(
+            nara_render_host::write_rgba8_png(
                 path,
                 extent.width,
                 extent.height,
