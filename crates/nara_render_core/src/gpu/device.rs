@@ -234,21 +234,11 @@ impl GpuContext {
         on_adapter: Option<fn()>,
     ) -> Result<Self, WgpuRenderError> {
         #[cfg(target_family = "wasm")]
-        let (force_fallback_adapter, memory_saving) = (false, false);
+        let force_fallback_adapter = false;
         #[cfg(not(target_family = "wasm"))]
-        let (force_fallback_adapter, memory_saving) = {
-            let env_flag = |name: &str| match std::env::var(name).as_deref() {
-                Ok("1") => Ok(true),
-                Ok("0") | Err(std::env::VarError::NotPresent) => Ok(false),
-                _ => Err(WgpuRenderError::Device(format!(
-                    "{name} must be either 0 or 1"
-                ))),
-            };
-            (
-                env_flag("NARA_WGPU_FORCE_FALLBACK")?,
-                env_flag("NARA_WGPU_MEMORY_SAVING")?,
-            )
-        };
+        let env = GpuEnvConfig::from_env()?;
+        #[cfg(not(target_family = "wasm"))]
+        let force_fallback_adapter = env.force_fallback_adapter;
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 compatible_surface,
@@ -314,13 +304,10 @@ impl GpuContext {
                 optional_features,
             )?;
         }
-        let memory_hints = if memory_saving
-            && matches!(requirements.memory_hints, wgpu::MemoryHints::Performance)
-        {
-            wgpu::MemoryHints::MemoryUsage
-        } else {
-            requirements.memory_hints
-        };
+        #[cfg(not(target_family = "wasm"))]
+        let memory_hints = env.resolve_memory_hints(requirements.memory_hints);
+        #[cfg(target_family = "wasm")]
+        let memory_hints = requirements.memory_hints;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("nara_render"),
@@ -797,6 +784,104 @@ pub fn supports_safe_multi_draw_indirect_count(info: &wgpu::AdapterInfo) -> bool
             || info.name.to_ascii_lowercase().contains("llvmpipe")
             || info.name.to_ascii_lowercase().contains("lavapipe"));
     !is_lavapipe
+}
+
+/// Native GPU runtime overrides parsed from `NARA_WGPU_FORCE_FALLBACK` and
+/// `NARA_WGPU_MEMORY_SAVING` (each must be `0`, `1`, or unset).
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuEnvConfig {
+    pub force_fallback_adapter: bool,
+    pub memory_saving: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl GpuEnvConfig {
+    /// Parses `NARA_WGPU_FORCE_FALLBACK` and `NARA_WGPU_MEMORY_SAVING`.
+    pub fn from_env() -> Result<Self, WgpuRenderError> {
+        let env_flag = |name: &str| match std::env::var(name).as_deref() {
+            Ok("1") => Ok(true),
+            Ok("0") | Err(std::env::VarError::NotPresent) => Ok(false),
+            _ => Err(WgpuRenderError::Device(format!(
+                "{name} must be either 0 or 1"
+            ))),
+        };
+        Ok(Self {
+            force_fallback_adapter: env_flag("NARA_WGPU_FORCE_FALLBACK")?,
+            memory_saving: env_flag("NARA_WGPU_MEMORY_SAVING")?,
+        })
+    }
+
+    /// Returns the `wgpu` power preference implied by `force_fallback_adapter`.
+    #[must_use]
+    pub fn power_preference(self) -> wgpu::PowerPreference {
+        power_preference(self.force_fallback_adapter)
+    }
+
+    /// Applies `NARA_WGPU_MEMORY_SAVING=1` by upgrading default `Performance` hints to
+    /// `MemoryUsage` while preserving explicit `MemoryUsage` or `Manual` hints.
+    #[must_use]
+    pub fn resolve_memory_hints(self, requested: wgpu::MemoryHints) -> wgpu::MemoryHints {
+        if self.memory_saving && matches!(requested, wgpu::MemoryHints::Performance) {
+            wgpu::MemoryHints::MemoryUsage
+        } else {
+            requested
+        }
+    }
+}
+
+/// Raw native adapter/device tuple returned by [`request_native_device_raw`].
+#[cfg(not(target_family = "wasm"))]
+pub type NativeDeviceBundle = (
+    wgpu::Adapter,
+    wgpu::Device,
+    wgpu::Queue,
+    wgpu::Features,
+    wgpu::Limits,
+);
+
+/// Requests a native `wgpu` adapter and device using Nara's [`GpuEnvConfig`] contract.
+///
+/// Intended for host shells (such as `nara_editor`) that must attach their own error/device-loss
+/// callbacks onto `device` before wrapping it into a [`GpuContext`].
+#[cfg(not(target_family = "wasm"))]
+pub fn request_native_device_raw(
+    instance: &wgpu::Instance,
+    fallback_on_failure: bool,
+    label: &str,
+    configure: impl FnOnce(&wgpu::Adapter) -> (wgpu::Features, wgpu::Limits),
+    memory_hints: wgpu::MemoryHints,
+) -> Result<NativeDeviceBundle, WgpuRenderError> {
+    let env = GpuEnvConfig::from_env()?;
+    let primary = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: env.power_preference(),
+        compatible_surface: None,
+        force_fallback_adapter: env.force_fallback_adapter,
+        ..Default::default()
+    }));
+    let adapter = match primary {
+        Ok(adapter) => adapter,
+        Err(error) if fallback_on_failure && !env.force_fallback_adapter => {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .map_err(|_| WgpuRenderError::Device(error.to_string()))?
+        }
+        Err(error) => return Err(WgpuRenderError::Device(error.to_string())),
+    };
+    let (required_features, required_limits) = configure(&adapter);
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some(label),
+        required_features,
+        required_limits: required_limits.clone(),
+        memory_hints: env.resolve_memory_hints(memory_hints),
+        ..Default::default()
+    }))
+    .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
+    Ok((adapter, device, queue, required_features, required_limits))
 }
 
 #[cfg(not(target_family = "wasm"))]

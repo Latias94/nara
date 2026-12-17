@@ -5,7 +5,7 @@ use std::{
 
 use super::*;
 use nara_editor_core::{
-    editor_ipc::EditorControlServer,
+    editor_ipc::{EDITOR_IPC_DIR_ENV, EditorControlServer, default_host_runtime_dir},
     play::{
         BatchCapturePolicy, LiveCapabilities, LiveFieldAddress, LiveFieldSample, LiveReply,
         LiveRequestTicket, PendingLiveChange, PlayBaselineSnapshot, PlayModeSession,
@@ -33,11 +33,9 @@ impl Workspace {
             return;
         }
 
-        let runtime_dir = std::env::var_os("NARA_EDITOR_IPC_DIR")
-            .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
-            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let runtime_dir = default_host_runtime_dir();
         if !runtime_dir.is_absolute() {
-            self.warn("NARA_EDITOR_IPC_DIR must be an absolute path");
+            self.warn(format!("{EDITOR_IPC_DIR_ENV} must be an absolute path"));
             return;
         }
         self.bind_control_at(&runtime_dir);

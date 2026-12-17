@@ -1,7 +1,6 @@
 //! Editor Control tools attach to the workspace's authenticated endpoint for each call.
 
 use std::{
-    env,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -18,7 +17,7 @@ use serde_json::{Value, json};
 use super::tools::ToolOutput;
 use crate::workflow::diagnostics::Diagnostic;
 
-const DISCOVERY_ENV: &str = "NARA_EDITOR_IPC_DIR";
+use nara_dev_protocol::editor_ipc::EDITOR_IPC_DIR_ENV as DISCOVERY_ENV;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) fn submit(
@@ -264,9 +263,7 @@ fn with_client(
 }
 
 fn runtime_directory(editor_ipc_dir: Option<&Path>) -> Result<PathBuf, Failure> {
-    let root = editor_ipc_dir
-        .map(Path::to_path_buf)
-        .or_else(|| env::var_os(DISCOVERY_ENV).map(PathBuf::from))
+    let root = nara_dev_protocol::editor_ipc::explicit_client_runtime_dir(editor_ipc_dir)
         .ok_or_else(|| {
             Failure::new(
                 Code::NotFound,

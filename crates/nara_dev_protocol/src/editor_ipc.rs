@@ -1,6 +1,6 @@
 //! Shared wire DTOs for the user-private Editor Control IPC and AI proposal layer.
 //!
-//! Kept in `nara_core` so both `nara_project` (headless CLI / `nara mcp serve`) and
+//! Kept in `nara_dev_protocol` so both `nara_project` (headless CLI / `nara mcp serve`) and
 //! `nara_editor_core` (editor session & `spatial_ai`) share one wire contract without
 //! introducing a `nara_project -> nara_editor_core` dependency cycle.
 //!
@@ -23,6 +23,34 @@ pub mod transport;
 use std::collections::BTreeMap;
 
 use nara_core::{DocumentId, EntityUuid, Quat, Vec3};
+
+/// Environment variable naming the absolute parent directory for Editor Control IPC sockets
+/// and endpoint discovery records.
+pub const EDITOR_IPC_DIR_ENV: &str = "NARA_EDITOR_IPC_DIR";
+
+/// Resolves the runtime parent directory for an editor host (`NARA_EDITOR_IPC_DIR` ->
+/// `XDG_RUNTIME_DIR` -> `std::env::temp_dir()`). Callers must verify the path is absolute.
+#[cfg(any(unix, windows))]
+#[must_use]
+pub fn default_host_runtime_dir() -> std::path::PathBuf {
+    std::env::var_os(EDITOR_IPC_DIR_ENV)
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+}
+
+/// Resolves the runtime parent directory for an attaching client (such as `nara mcp serve`).
+///
+/// Intentionally does **not** fall back to `XDG_RUNTIME_DIR` or `std::env::temp_dir()` so
+/// headless clients only connect to an explicitly targeted runtime directory.
+#[cfg(any(unix, windows))]
+#[must_use]
+pub fn explicit_client_runtime_dir(
+    explicit: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    explicit
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::var_os(EDITOR_IPC_DIR_ENV).map(std::path::PathBuf::from))
+}
 
 /// Wire protocol version for Editor Control IPC.
 pub const EDITOR_IPC_PROTOCOL_VERSION: u32 = 1;

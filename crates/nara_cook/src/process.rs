@@ -10,7 +10,6 @@ mod output;
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::TryLockError,
     io,
     path::Path,
     process::ExitStatus,
@@ -36,21 +35,6 @@ pub fn private_tempdir_in(parent: &Path, prefix: &str) -> io::Result<tempfile::T
         builder.permissions(Permissions::from_mode(0o700));
     }
     builder.tempdir_in(parent)
-}
-
-/// Waits for a file lock while honoring the caller's operation deadline or cancellation.
-pub fn wait_for_lock(
-    mut try_lock: impl FnMut() -> Result<(), TryLockError>,
-    mut stop: impl FnMut() -> bool,
-) -> io::Result<bool> {
-    while !stop() {
-        match try_lock() {
-            Ok(()) => return Ok(true),
-            Err(TryLockError::WouldBlock) => thread::sleep(POLL_INTERVAL),
-            Err(TryLockError::Error(error)) => return Err(error),
-        }
-    }
-    Ok(false)
 }
 
 /// The caller's decision to trust the project, its Cargo configuration, and build dependencies.

@@ -946,7 +946,7 @@ fn export_with_policy(
                 .ok_or(DeliveryError::InvalidExecutableName)?;
             let staged = temporary.path().join(name);
             fs::copy(&executable, &staged)?;
-            fs::File::options().write(true).open(&staged)?.sync_all()?;
+            nara_core::vfs::sync_file_path(&staged)?;
             static_files::stage_extra_files(
                 &project,
                 temporary.path(),

@@ -13,7 +13,7 @@ use nara_render_core as render_core;
 #[path = "../support/gpu.rs"]
 mod gpu;
 
-#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[cfg(all(feature = "wgpu", feature = "runtime", not(target_family = "wasm")))]
 pub(crate) fn write_rgba8_png(
     path: impl AsRef<std::path::Path>,
     width: u32,

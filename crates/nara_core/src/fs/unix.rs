@@ -105,7 +105,16 @@ pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SafeDirEntry>> {
     Ok(entries)
 }
 
-pub(super) fn directory_id(directory: &File) -> io::Result<(u64, u64)> {
+pub(super) type FileId = (u64, u64);
+
+pub(super) fn open_nofollow_options() -> fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut options = fs::OpenOptions::new();
+    options.custom_flags(OFlags::NOFOLLOW.union(OFlags::NONBLOCK).bits() as i32);
+    options
+}
+
+pub(super) fn directory_id(directory: &File) -> io::Result<FileId> {
     Ok(identity(&directory.metadata()?))
 }
 

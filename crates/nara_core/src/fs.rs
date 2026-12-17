@@ -84,9 +84,28 @@ impl SafeDir {
     }
 }
 
+/// Opaque filesystem identity of an open file or directory (`(dev, ino)` on Unix,
+/// `(volume_serial, file_id)` via `FileIdInfo` on Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileIdentity(native::FileId);
+
+impl FileIdentity {
+    /// Reads the filesystem identity of an open file or directory handle.
+    pub fn of(file: &fs::File) -> io::Result<Self> {
+        Ok(Self(native::directory_id(file)?))
+    }
+}
+
+/// Returns [`fs::OpenOptions`] configured not to follow final symlinks/reparse points and
+/// (on Unix) not to block when opening a FIFO.
+#[must_use]
+pub fn open_nofollow_options() -> fs::OpenOptions {
+    native::open_nofollow_options()
+}
+
 /// Compares the filesystem identities of two open files or directories.
 pub fn same_file(left: &fs::File, right: &fs::File) -> io::Result<bool> {
-    Ok(native::directory_id(left)? == native::directory_id(right)?)
+    Ok(FileIdentity::of(left)? == FileIdentity::of(right)?)
 }
 
 pub use crate::vfs::is_link;

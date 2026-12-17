@@ -104,7 +104,9 @@ fn spawn_decoder(
 
 fn reap_decoders() {
     loop {
-        let mut threads = DECODER_THREADS.lock().unwrap();
+        let mut threads = DECODER_THREADS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(index) = threads
             .workers
             .iter()

@@ -3,6 +3,8 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::Duration,
 };
 
 use super::{AssetSource, VfsPath, is_portable_component};
@@ -198,7 +200,16 @@ pub fn write_atomic_ephemeral(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_inner(path, bytes, false)
 }
 
+/// Flushes `path`'s data and metadata to durable storage.
+///
+/// Opens with write access so Windows `FlushFileBuffers` succeeds without `ERROR_ACCESS_DENIED`.
+pub fn sync_file_path(path: &Path) -> io::Result<()> {
+    fs::File::options().write(true).open(path)?.sync_all()
+}
+
 /// Flushes the parent directory entry of `path` to durable storage on Unix (no-op on Windows).
+///
+/// Tolerates `Unsupported` / `InvalidInput` from filesystems that do not support directory `fsync`.
 pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
@@ -206,6 +217,29 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     let parent = fs::canonicalize(parent)?;
     sync_directory(&parent)
+}
+
+/// Waits for a non-blocking file lock while honoring `stop`, using short bounded backoff.
+///
+/// Returns `Ok(true)` once acquired, `Ok(false)` if `stop()` returned `true` first, or any
+/// underlying OS locking error.
+pub fn wait_for_lock(
+    mut try_lock: impl FnMut() -> Result<(), fs::TryLockError>,
+    mut stop: impl FnMut() -> bool,
+) -> io::Result<bool> {
+    const MAX_BACKOFF: Duration = Duration::from_millis(10);
+    let mut delay = Duration::from_millis(1);
+    while !stop() {
+        match try_lock() {
+            Ok(()) => return Ok(true),
+            Err(fs::TryLockError::WouldBlock) => {
+                thread::sleep(delay);
+                delay = (delay * 2).min(MAX_BACKOFF);
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 fn write_atomic_inner(path: &Path, bytes: &[u8], sync_parent: bool) -> io::Result<()> {
@@ -246,9 +280,35 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], sync_parent: bool) -> io::Resul
     Ok(())
 }
 
+#[cfg(any(unix, feature = "native-fs"))]
+pub(crate) fn sync_directory_handle(
+    directory: &fs::File,
+    allow_unsupported: bool,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    match directory.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error)
+            if allow_unsupported
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, allow_unsupported);
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 fn sync_directory(directory: &Path) -> io::Result<()> {
-    fs::File::open(directory)?.sync_all()
+    sync_directory_handle(&fs::File::open(directory)?, true)
 }
 
 #[cfg(not(unix))]

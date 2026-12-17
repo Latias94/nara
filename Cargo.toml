@@ -143,6 +143,7 @@ blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 dockspace = "0.4.1"
 encase = "=0.13.0"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 fret-a11y = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "60ca608fe3e3b53b0a5b9c8034bf4532b96d663d" }
 fret-base = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "60ca608fe3e3b53b0a5b9c8034bf4532b96d663d" }
 fret-compiler = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "60ca608fe3e3b53b0a5b9c8034bf4532b96d663d" }

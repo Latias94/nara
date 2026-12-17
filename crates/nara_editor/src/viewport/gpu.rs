@@ -17,7 +17,7 @@ use nara_editor_gizmo::{
 use nara_render_2d::{gpu::SpriteTilePass, sprite_render::SpriteRenderStats};
 use nara_render_core::gpu::{
     GpuContext, GpuDeviceErrors, RenderInput, RenderReport, Renderer, SharedGpuErrorObserver,
-    TextureCacheStats, WgpuImageOutput, WgpuRenderError, readback_rgba8,
+    TextureCacheStats, WgpuImageOutput, WgpuRenderError, readback_rgba8, request_native_device_raw,
 };
 use nara_render_host::encode_rgba8_png;
 
@@ -119,48 +119,23 @@ impl GpuDeviceErrors for NaraDeviceErrors {
 /// Creates a shared WGPU instance, adapter, device, queue, and unified `DeviceErrorState`
 /// satisfying both Nara's renderer and `fret-host`.
 pub fn create_shared_gpu() -> Result<(SharedGpuConfig, wgpu::Instance)> {
-    let force_fallback = std::env::var_os("NARA_WGPU_FORCE_FALLBACK")
-        .is_some_and(|value| !value.is_empty() && value != "0");
-    let backends = match std::env::var("WGPU_BACKEND").ok().as_deref() {
-        Some("vulkan") => wgpu::Backends::VULKAN,
-        Some("dx12") => wgpu::Backends::DX12,
-        Some("metal") => wgpu::Backends::METAL,
-        _ => wgpu::Backends::all(),
-    };
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = backends;
-    let instance = wgpu::Instance::new(descriptor);
-
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: force_fallback,
-        apply_limit_buckets: false,
-    }))
-    .or_else(|_| {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            apply_limit_buckets: false,
-        }))
-    })
-    .context("No compatible WGPU adapter available for Nara Editor")?;
-
-    let mut required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
-    if adapter.get_info().backend == wgpu::Backend::Dx12 {
-        required_limits.max_non_sampler_bindings =
-            required_limits.max_non_sampler_bindings.min(65_536);
-    }
-    // Both passes target WebGPU core. Wireframe is shader-based, including on software adapters.
-    let required_features = wgpu::Features::empty();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("Nara Editor Shared Device"),
-        required_features,
-        required_limits: required_limits.clone(),
-        memory_hints: wgpu::MemoryHints::Performance,
-        ..Default::default()
-    }))
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let (adapter, device, queue, required_features, required_limits) = request_native_device_raw(
+        &instance,
+        true,
+        "Nara Editor Shared Device",
+        |adapter| {
+            let mut required_limits = wgpu::Limits::default().using_resolution(adapter.limits());
+            if adapter.get_info().backend == wgpu::Backend::Dx12 {
+                required_limits.max_non_sampler_bindings =
+                    required_limits.max_non_sampler_bindings.min(65_536);
+            }
+            // Both passes target WebGPU core. Wireframe is shader-based, including on software adapters.
+            (wgpu::Features::empty(), required_limits)
+        },
+        wgpu::MemoryHints::Performance,
+    )
     .context("Could not create shared WGPU device for Nara Editor")?;
 
     let errors = Arc::new(DeviceErrorState::default());

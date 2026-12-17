@@ -68,6 +68,7 @@ workflow = [
     "dep:nara_asset",
     "nara_asset/heightfield-import",
     "dep:nara_cook",
+    "nara_cook/private-tempdir",
     "dep:nara_dev_protocol",
     "nara_dev_protocol/editor-ipc-transport",
     "dep:nara_physics",

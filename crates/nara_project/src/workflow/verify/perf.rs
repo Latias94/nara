@@ -262,13 +262,14 @@ fn capture_metrics(
         );
         return;
     }
-    let directory = match tempfile::Builder::new().prefix("nara-verify-").tempdir() {
-        Ok(directory) => directory,
-        Err(error) => {
-            report.error("nara.verify.capture_output", error.to_string());
-            return;
-        }
-    };
+    let directory =
+        match nara_cook::process::private_tempdir_in(&std::env::temp_dir(), "nara-verify-") {
+            Ok(directory) => directory,
+            Err(error) => {
+                report.error("nara.verify.capture_output", error.to_string());
+                return;
+            }
+        };
     let mut settings = CaptureSettings::default();
     (settings.width, settings.height, settings.frames) = (320, 180, 3);
     let mut capture = ShotOptions {

@@ -3556,7 +3556,6 @@ dependencies = [
  "nara_render_data",
  "nara_render_host",
  "nara_scene",
- "pollster",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
@@ -3580,7 +3579,6 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

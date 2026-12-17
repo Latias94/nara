@@ -74,6 +74,8 @@ pub use device::{
     GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuMapBuffer, SharedGpuErrorObserver,
     supports_safe_multi_draw_indirect_count, validate_custom_pipeline,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use device::{GpuEnvConfig, NativeDeviceBundle, request_native_device_raw};
 #[cfg(feature = "render-diagnostics")]
 pub use diagnostics::{RenderDiagnostics, RenderFrameDiagnostics};
 pub use error::WgpuRenderError;

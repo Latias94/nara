@@ -47,6 +47,8 @@ mod scaled_time;
 mod states;
 #[cfg(feature = "tasks")]
 pub mod tasks;
+#[cfg(all(feature = "parallel-executor", not(feature = "tasks")))]
+mod tasks;
 mod time;
 
 pub use execution::{ExecutionProfile, ExecutionProfileError, IntoAppObserver};

@@ -8,12 +8,14 @@ mod native;
 mod native_path;
 #[cfg(all(windows, feature = "native-fs"))]
 pub(crate) use native::is_disk_file;
+#[cfg(all(any(unix, windows), feature = "native-fs"))]
+pub(crate) use native::sync_directory_handle;
 #[cfg(windows)]
 pub use native::verify_filesystem_path;
 #[cfg(any(unix, windows))]
 pub use native::{
-    DirAssetSource, open_and_read_bounded, open_regular, read_bounded, sync_parent_directory,
-    write_atomic, write_atomic_ephemeral,
+    DirAssetSource, open_and_read_bounded, open_regular, read_bounded, sync_file_path,
+    sync_parent_directory, wait_for_lock, write_atomic, write_atomic_ephemeral,
 };
 #[cfg(any(unix, windows))]
 pub use native_path::{

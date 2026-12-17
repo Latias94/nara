@@ -33,7 +33,7 @@ delivery = [
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blake3.workspace = true
 brotli = { version = "9", optional = true }
-flate2 = { version = "1", optional = true }
+flate2 = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true, features = ["cook"] }
 nara_asset = { workspace = true, features = ["heightfield-import"] }
 nara_camera_rig = { workspace = true, optional = true }

@@ -7,9 +7,8 @@ use std::{
 
 use nara_scene::authoring::document_digest;
 
-mod identity;
-pub(super) use identity::FileIdentity;
-use identity::{is_link, open_options};
+pub(super) use nara_core::fs::FileIdentity;
+use nara_core::fs::{is_link, open_nofollow_options as open_options};
 
 const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -273,7 +272,7 @@ fn open_regular(path: &Path, target: &Path) -> Result<(File, FileIdentity), Edit
         path,
         &file.metadata().map_err(|error| disk_io(path, error))?,
     )?;
-    let identity = FileIdentity::read(&file).map_err(|error| disk_io(path, error))?;
+    let identity = FileIdentity::of(&file).map_err(|error| disk_io(path, error))?;
     Ok((file, identity))
 }
 
@@ -718,7 +717,7 @@ fn stage_document(
 ) -> Result<StagedDocument, EditorError> {
     let source = scene.to_ron_for_path(path, schemas)?;
     let file = stage_new_file(path, source.as_bytes()).map_err(|error| disk_io(path, error))?;
-    let identity = FileIdentity::read(file.as_file()).map_err(|error| disk_io(path, error))?;
+    let identity = FileIdentity::of(file.as_file()).map_err(|error| disk_io(path, error))?;
     Ok(StagedDocument {
         file,
         digest: document_digest(source.as_bytes()),

@@ -8,6 +8,7 @@ mod play_proxy;
 
 use std::path::Path;
 
+pub use nara_dev_protocol::editor_ipc::{EDITOR_IPC_DIR_ENV, default_host_runtime_dir};
 use nara_dev_protocol::editor_ipc::{
     EDITOR_IPC_PROTOCOL_VERSION, EditorControlRequest, EditorControlResponse,
     EditorIpcEndpointRecord, EditorIpcErrorCode, MAX_PROPOSAL_ID_BYTES,

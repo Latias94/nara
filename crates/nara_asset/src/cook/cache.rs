@@ -5,7 +5,6 @@ use std::{
     io,
     path::Path,
     sync::Arc,
-    thread,
     time::Duration,
 };
 
@@ -524,17 +523,22 @@ fn shared_lock(
 }
 
 fn lock_with_stop(
-    mut try_lock: impl FnMut() -> Result<(), TryLockError>,
+    try_lock: impl FnMut() -> Result<(), TryLockError>,
     options: &mut ImportCacheOptions<'_>,
 ) -> io::Result<()> {
-    loop {
-        options.check_stop()?;
-        match try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::Error(error)) => return Err(error),
-            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+    let mut stop_error = None;
+    let acquired = nara_core::vfs::wait_for_lock(try_lock, || match options.check_stop() {
+        Ok(()) => false,
+        Err(error) => {
+            stop_error = Some(error);
+            true
         }
+    })?;
+    if let Some(error) = stop_error {
+        return Err(error);
     }
+    debug_assert!(acquired);
+    Ok(())
 }
 
 fn coordination_file(directory: &SourceDirectory) -> io::Result<File> {

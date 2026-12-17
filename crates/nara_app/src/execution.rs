@@ -53,9 +53,7 @@ impl ExecutionProfile {
         return Err(ExecutionProfileError::UnsupportedTarget);
         #[cfg(all(feature = "parallel-executor", not(target_arch = "wasm32")))]
         {
-            use bevy_tasks::{ComputeTaskPool, TaskPoolBuilder};
-
-            let pool = ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().build());
+            let pool = crate::tasks::compute_pool();
             if pool.thread_num() == 0 {
                 return Err(ExecutionProfileError::EmptyComputePool);
             }

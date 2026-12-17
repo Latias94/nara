@@ -86,9 +86,7 @@ impl SafeDir {
 
     /// Flushes directory entries on platforms that expose directory fsync.
     pub fn sync_entries(&self) -> io::Result<()> {
-        #[cfg(unix)]
-        self.handle.sync_all()?;
-        Ok(())
+        crate::vfs::sync_directory_handle(&self.handle, false)
     }
 
     /// Opens an existing file with publish/remove rights relative to this directory.

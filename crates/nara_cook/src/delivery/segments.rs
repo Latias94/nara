@@ -26,7 +26,7 @@ use nara_scene::cooked::boot::{BOOT_INDEX_PRODUCT, boot_index_entry, encode_boot
 #[cfg(feature = "web-export")]
 use std::fs;
 
-use crate::process::wait_for_lock;
+use nara_core::vfs::wait_for_lock;
 
 use super::{
     DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, SegmentedDeliveryReport,

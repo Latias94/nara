@@ -1,8 +1,7 @@
 use std::{
-    fs::{self, File, TryLockError},
+    fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -19,7 +18,6 @@ use crate::local_ipc::{ZeroizingBytes, constant_time_eq, zeroize_str};
 const DIRECTORY_NAME: &str = "nara-editor-control";
 const MAX_DISCOVERY_BYTES: u64 = 4096;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
-const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 const HALF_TOKEN_HEX_BYTES: usize = 32;
 
 /// Hashes the canonical workspace directory with BLAKE3 and encodes it as lowercase hex.
@@ -329,14 +327,8 @@ fn lock_workspace(directory: &PrivateDirectory, workspace_hash: &str) -> io::Res
         Err(error) => return Err(error),
     };
     let deadline = Instant::now() + LOCK_TIMEOUT;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(lock),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                thread::sleep(LOCK_RETRY_INTERVAL);
-            }
-            Err(TryLockError::WouldBlock) => return Err(io::ErrorKind::TimedOut.into()),
-            Err(TryLockError::Error(error)) => return Err(error),
-        }
+    if !nara_core::vfs::wait_for_lock(|| lock.try_lock(), || Instant::now() >= deadline)? {
+        return Err(io::ErrorKind::TimedOut.into());
     }
+    Ok(lock)
 }

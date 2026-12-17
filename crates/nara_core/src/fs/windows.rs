@@ -274,7 +274,15 @@ fn status_error(status: i32) -> io::Error {
     io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
 }
 
-pub(super) fn directory_id(directory: &File) -> io::Result<(u64, [u8; 16])> {
+pub(super) type FileId = (u64, [u8; 16]);
+
+pub(super) fn open_nofollow_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    options
+}
+
+pub(super) fn directory_id(directory: &File) -> io::Result<FileId> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: The directory handle is live and the destination matches the FileIdInfo class.
     let success = unsafe {

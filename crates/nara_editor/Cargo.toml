@@ -35,7 +35,6 @@ nara_render_data = { workspace = true, features = ["runtime", "model-scene"] }
 nara_render_core = { workspace = true, features = ["wgpu", "runtime", "debug-draw"] }
 nara_render_host = { workspace = true, features = ["png"] }
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }
-pollster.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v4"] }

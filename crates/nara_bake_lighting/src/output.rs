@@ -10,10 +10,12 @@ use nara_asset::{
 };
 use nara_cook::{
     baked_scene::{BakedSceneFreshness, freshness_filename},
-    process::wait_for_lock,
     source::baked_scene_provenance,
 };
-use nara_core::{AssetId, vfs::write_atomic};
+use nara_core::{
+    AssetId,
+    vfs::{wait_for_lock, write_atomic},
+};
 
 use super::{BakeError, Inspection, invalid, io_at};
 
@@ -57,7 +59,9 @@ pub(super) fn destination(
     let asset_root = nara_core::vfs::join_native_path(project, index.asset_root().as_str());
     let directory = match explicit {
         Some(directory) => {
-            canonical_or_pending(&nara_core::vfs::join_native_path(project, directory))?
+            let joined = nara_core::vfs::join_native_path(project, directory);
+            nara_core::vfs::canonical_path(&joined)
+                .map_err(io_at(&joined, "resolve the bake output directory"))?
         }
         None => asset_root.join("baked-lighting"),
     };
@@ -343,25 +347,6 @@ fn check_meta(meta: &AssetMeta, authored: AssetId, baked: AssetId) -> Result<(),
         )));
     }
     Ok(())
-}
-
-fn canonical_or_pending(path: &Path) -> Result<PathBuf, BakeError> {
-    for ancestor in path.ancestors() {
-        match ancestor.canonicalize() {
-            Ok(parent) => {
-                return Ok(nara_core::vfs::join_native_path(
-                    &parent,
-                    path.strip_prefix(ancestor).map_err(invalid)?,
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_at(ancestor, "resolve the bake output directory")(error)),
-        }
-    }
-    Err(invalid(format!(
-        "cannot resolve bake directory {}",
-        path.display()
-    )))
 }
 
 #[cfg(test)]

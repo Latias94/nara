@@ -109,7 +109,7 @@ pub(super) fn stage(
     };
     validate_startup(staging)?;
     if optimizer_version.is_none() {
-        File::options().write(true).open(&wasm)?.sync_all()?;
+        nara_core::vfs::sync_file_path(&wasm)?;
     }
     let bytes = artifact_size(&wasm)?;
     record_wasm_size(staging, bytes)?;
@@ -189,7 +189,7 @@ fn optimize(
         Ok((status, ()))
     })?;
     artifact_size(&optimized)?;
-    File::options().write(true).open(&optimized)?.sync_all()?;
+    nara_core::vfs::sync_file_path(&optimized)?;
     fs::rename(optimized, wasm)?;
     Ok(())
 }
