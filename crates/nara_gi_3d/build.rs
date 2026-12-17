@@ -1,11 +1,11 @@
 use std::{env, error::Error, path::PathBuf};
 
-use nara_shader_build::build::{BuiltinShader, MultiRootResolver, write_builtins};
+use nara_shader_build::build::{BuiltinShader, MultiRootResolver, write_builtins_dedup};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let shaders = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest dir")?)
         .join("shaders");
-    write_builtins(
+    write_builtins_dedup(
         &MultiRootResolver::new([shaders]),
         &[
             BuiltinShader::stock("SSCS", "gi::sscs"),

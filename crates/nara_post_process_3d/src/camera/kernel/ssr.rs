@@ -42,7 +42,7 @@ impl SsrKernel {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_ssr"),
-            source: wgpu::ShaderSource::Wgsl(crate::builtin::SSR.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::builtin::SSR().into()),
         });
         let pipeline = create_compute_pipeline(
             device,

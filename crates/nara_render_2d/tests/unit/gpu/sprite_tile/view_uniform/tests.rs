@@ -27,7 +27,7 @@ fn view() -> ExtractedView {
 fn packed_view_matches_every_naga_member_offset_and_exact_span() {
     let source = format!(
         "{}\nfn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {{ return sampled * tint; }}",
-        crate::material::__STOCK_QUAD_SHADER_SOURCE,
+        crate::material::__STOCK_QUAD_SHADER_SOURCE(),
     );
     let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap();
     wgpu::naga::valid::Validator::new(

@@ -5,7 +5,7 @@ use super::{input_layout, ssr::ssr_layout_entries};
 
 #[test]
 fn webgpu_core_post_process_layouts() {
-    for &(name, source) in crate::builtin::ALL_BUILTINS {
+    for (name, source) in crate::builtin::all_builtins() {
         assert_webgpu_core(name, source, false);
     }
     let display = assert_webgpu_core(

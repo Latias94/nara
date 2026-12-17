@@ -142,7 +142,7 @@ impl RenderFeature3d for ContactShadows {
             caster: [caster.index + 1, settings.step_count, 0, 0],
         };
         let pipeline = self.pipeline.get_or_insert_with(|| {
-            super::compute_pipeline(gpu.device(), LABEL, crate::shader::SSCS, &ENTRIES)
+            super::compute_pipeline(gpu.device(), LABEL, crate::shader::SSCS(), &ENTRIES)
         });
         let stamp = gpu.frame_packet().presentation_stamp();
         let key = (gpu.frame_packet().target().logical_id(), view.view.id);

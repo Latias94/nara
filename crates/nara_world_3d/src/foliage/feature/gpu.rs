@@ -657,7 +657,7 @@ impl FoliageGpu {
                 bind_group_layouts: &[Some(&compute_layout), Some(&scratch_layout)],
                 immediate_size: 0,
             });
-        let cull_shader = shader(device, "nara_foliage3d_cull", FOLIAGE_CULL_3D);
+        let cull_shader = shader(device, "nara_foliage3d_cull", FOLIAGE_CULL_3D());
         let compute = ["cs_count", "cs_scan", "cs_main"].map(|entry| {
             nara_render_core::gpu::create_compute_pipeline(
                 device,
@@ -698,7 +698,7 @@ impl FoliageGpu {
             compute_layout,
             scratch_layout,
             scratch: None,
-            render_shader: shader(device, "nara_foliage3d", FOLIAGE_3D),
+            render_shader: shader(device, "nara_foliage3d", FOLIAGE_3D()),
             pipeline_layout: None,
             depth_layout,
             lighting,

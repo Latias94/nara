@@ -170,9 +170,9 @@ impl MaterialShaderArtifact {
         if source.trim().is_empty() {
             return Err(ShaderCompileError::EmptySource);
         }
-        let assembled = assemble_shader(__STOCK_QUAD_SHADER_SOURCE, declaration, source)?;
-        let normal_source = assemble_shader(SPRITE_QUAD_NORMAL_MATERIAL, declaration, source)?;
-        let forward_source = assemble_shader(SPRITE_QUAD_FORWARD_MATERIAL, declaration, source)?;
+        let assembled = assemble_shader(__STOCK_QUAD_SHADER_SOURCE(), declaration, source)?;
+        let normal_source = assemble_shader(SPRITE_QUAD_NORMAL_MATERIAL(), declaration, source)?;
+        let forward_source = assemble_shader(SPRITE_QUAD_FORWARD_MATERIAL(), declaration, source)?;
         let (module, info) = compile_module(&assembled)?;
         validate_interface(declaration, &module)?;
         validate_opaque_coverage(declaration, &module, &info)?;

@@ -276,9 +276,9 @@ fn foliage_limits_bound_padded_dispatch_scan_and_both_storage_bindings() {
 #[test]
 fn foliage_scan_matches_compiled_shader_strides_and_lane_requirements() {
     for (shader, group, binding, bytes) in [
-        (FOLIAGE_CULL_3D, 0, 3, BLADE_SIZE),
-        (FOLIAGE_CULL_3D, 1, 0, GROUP_SCAN_SIZE),
-        (FOLIAGE_3D, 0, 1, BLADE_SIZE),
+        (FOLIAGE_CULL_3D(), 0, 3, BLADE_SIZE),
+        (FOLIAGE_CULL_3D(), 1, 0, GROUP_SCAN_SIZE),
+        (FOLIAGE_3D(), 0, 1, BLADE_SIZE),
     ] {
         let module = naga::front::wgsl::parse_str(shader).unwrap();
         let (_, var) = module

@@ -36,7 +36,7 @@ mod shader {
 
     #[test]
     fn builtins_validate() {
-        for &(name, source) in builtin::ALL_BUILTINS {
+        for (name, source) in builtin::all_builtins() {
             let module = naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
             naga::valid::Validator::new(

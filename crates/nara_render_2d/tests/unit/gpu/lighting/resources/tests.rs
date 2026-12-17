@@ -6,7 +6,7 @@ use std::mem::{offset_of, size_of};
 fn storage_and_uniform_layouts_match_rust_packing() {
     for (source, name, size, offsets) in [
         (
-            LIGHTING_2D,
+            LIGHTING_2D(),
             "Lighting",
             size_of::<LightingUniform>(),
             &[
@@ -20,7 +20,7 @@ fn storage_and_uniform_layouts_match_rust_packing() {
             ][..],
         ),
         (
-            LIGHTING_2D,
+            LIGHTING_2D(),
             "LocalLight",
             size_of::<GpuLight>(),
             &[

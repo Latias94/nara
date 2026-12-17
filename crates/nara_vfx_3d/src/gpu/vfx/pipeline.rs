@@ -34,7 +34,7 @@ struct Variant {
 
 impl Variant {
     fn new(device: &wgpu::Device, image: &wgpu::BindGroupLayout, multisampled: bool) -> Self {
-        let wgsl = if multisampled { VFX_MSAA } else { VFX };
+        let wgsl = if multisampled { VFX_MSAA() } else { VFX() };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_3d_vfx"),
             source: wgpu::ShaderSource::Wgsl(wgsl.into()),

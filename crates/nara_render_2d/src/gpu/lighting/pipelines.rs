@@ -66,7 +66,7 @@ impl Pipelines {
             return Ok(());
         }
         let kernel = self.binning.get_or_insert_with(|| {
-            let shader = shader(ctx.device, "nara_2d_tile_lights", TILED_LIGHTS_2D);
+            let shader = shader(ctx.device, "nara_2d_tile_lights", TILED_LIGHTS_2D());
             let stage = wgpu::ShaderStages::COMPUTE;
             ComputeKernel::new(
                 ctx.device,
@@ -245,7 +245,7 @@ struct ShadowKernels {
 
 impl ShadowKernels {
     fn new(ctx: &mut RenderPassContext<'_>) -> Self {
-        let shader = shader(ctx.device, "nara_2d_shadow_field", SHADOW_FIELD_2D);
+        let shader = shader(ctx.device, "nara_2d_shadow_field", SHADOW_FIELD_2D());
         let stage = wgpu::ShaderStages::COMPUTE;
         let params = buffer_layout(1, stage, wgpu::BufferBindingType::Uniform);
         let dest = storage_texture_layout(3, SEED_FORMAT);
@@ -381,7 +381,7 @@ struct CompositePipelines {
 
 impl CompositePipelines {
     fn new(device: &wgpu::Device) -> Self {
-        let shader = shader(device, LABEL, LIGHTING_2D);
+        let shader = shader(device, LABEL, LIGHTING_2D());
         let stage = wgpu::ShaderStages::FRAGMENT;
         let rgb_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),

@@ -17,7 +17,7 @@ mod tests {
 
     #[test]
     fn webgpu_core_world_binding_budget() {
-        for &(name, wgsl) in builtin::ALL_BUILTINS {
+        for (name, wgsl) in builtin::all_builtins() {
             for (entry, counts) in
                 nara_pbr_shader::binding_budget::assert_webgpu_core(name, wgsl, false)
             {
@@ -37,7 +37,7 @@ mod tests {
 
     #[test]
     fn builtin_float_literals_fit_f32() {
-        for &(name, wgsl) in builtin::ALL_BUILTINS {
+        for (name, wgsl) in builtin::all_builtins() {
             nara_shader_build::assert_wgsl_float_literals_fit_f32(name, wgsl);
         }
     }
@@ -45,15 +45,15 @@ mod tests {
     #[test]
     fn builtin_entry_points_survive_lowering() {
         for (name, source, expected) in [
-            ("HYDROLOGY", builtin::HYDROLOGY, &[(Compute, "cs_main")][..]),
+            ("HYDROLOGY", builtin::HYDROLOGY(), &[(Compute, "cs_main")][..]),
             (
                 "SURFACE_ACCUMULATION",
-                builtin::SURFACE_ACCUMULATION,
+                builtin::SURFACE_ACCUMULATION(),
                 &[(Compute, "export_height"), (Compute, "accumulate")][..],
             ),
             (
                 "FOLIAGE_CULL_3D",
-                builtin::FOLIAGE_CULL_3D,
+                builtin::FOLIAGE_CULL_3D(),
                 &[
                     (Compute, "cs_count"),
                     (Compute, "cs_scan"),
@@ -62,22 +62,22 @@ mod tests {
             ),
             (
                 "FOLIAGE_3D",
-                builtin::FOLIAGE_3D,
+                builtin::FOLIAGE_3D(),
                 &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
             ),
             (
                 "TERRAIN_3D",
-                builtin::TERRAIN_3D,
+                builtin::TERRAIN_3D(),
                 &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
             ),
             (
                 "WATER_3D",
-                builtin::WATER_3D,
+                builtin::WATER_3D(),
                 &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
             ),
             (
                 "FFT_OCEAN_3D",
-                builtin::FFT_OCEAN_3D,
+                builtin::FFT_OCEAN_3D(),
                 &[
                     (Compute, "init_h0"),
                     (Compute, "evolve_spectrum"),
@@ -89,12 +89,12 @@ mod tests {
             ),
             (
                 "CLOUDS_NOISE_3D",
-                builtin::CLOUDS_NOISE_3D,
+                builtin::CLOUDS_NOISE_3D(),
                 &[(Compute, "generate_noise")][..],
             ),
             (
                 "CLOUDS_3D",
-                builtin::CLOUDS_3D,
+                builtin::CLOUDS_3D(),
                 &[
                     (Compute, "raymarch"),
                     (Compute, "resolve_history"),
@@ -105,7 +105,7 @@ mod tests {
             ),
             (
                 "GODRAYS_3D",
-                builtin::GODRAYS_3D,
+                builtin::GODRAYS_3D(),
                 &[
                     (Compute, "raymarch"),
                     (Compute, "resolve_history"),
@@ -115,22 +115,22 @@ mod tests {
             ),
             (
                 "FROXEL_INJECT",
-                builtin::FROXEL_INJECT,
+                builtin::FROXEL_INJECT(),
                 &[(Compute, "cs_main")][..],
             ),
             (
                 "FROXEL_LIGHT",
-                builtin::FROXEL_LIGHT,
+                builtin::FROXEL_LIGHT(),
                 &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
             ),
             (
                 "FROXEL_TEMPORAL_INTEGRATE",
-                builtin::FROXEL_TEMPORAL_INTEGRATE,
+                builtin::FROXEL_TEMPORAL_INTEGRATE(),
                 &[(Compute, "cs_main")][..],
             ),
             (
                 "FROXEL_APPLY",
-                builtin::FROXEL_APPLY,
+                builtin::FROXEL_APPLY(),
                 &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
             ),
         ] {

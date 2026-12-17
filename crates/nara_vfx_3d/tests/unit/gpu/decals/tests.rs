@@ -504,8 +504,8 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
 
 #[test]
 fn shader_bindings_match_the_packed_view_and_decal_records() {
-    check_shader_bindings(DECALS, false);
-    check_shader_bindings(DECALS_MSAA, true);
+    check_shader_bindings(DECALS(), false);
+    check_shader_bindings(DECALS_MSAA(), true);
 }
 
 fn check_shader_bindings(wgsl: &str, multisampled: bool) {

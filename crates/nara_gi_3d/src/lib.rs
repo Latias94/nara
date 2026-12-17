@@ -124,8 +124,9 @@ fn webgpu_core_gi_binding_budget() {
         (&ddgi::UPDATE_ENTRIES[..], [5, 0, 1, 2, 1]),
         (&ddgi::RESOLVE_ENTRIES[..], [6, 1, 0, 1, 1]),
     ];
-    assert_eq!(layouts.len(), shader::ALL_BUILTINS.len());
-    for (&(name, wgsl), (entries, expected)) in shader::ALL_BUILTINS.iter().zip(layouts) {
+    let builtins = shader::all_builtins();
+    assert_eq!(layouts.len(), builtins.len());
+    for ((name, wgsl), (entries, expected)) in builtins.into_iter().zip(layouts) {
         nara_render_3d::assert_webgpu_core_layout(name, &[entries]);
         let mut layout = [0; 5];
         for entry in entries {

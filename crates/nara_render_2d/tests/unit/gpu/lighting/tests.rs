@@ -217,10 +217,10 @@ fn window_retirement_preserves_image_lighting_and_single_window_retirement_prese
 #[test]
 fn lighting_kernels_validate_without_extensions() {
     for source in [
-        LIGHTING_2D,
-        TILED_LIGHTS_2D,
-        SHADOW_FIELD_2D,
-        TRAIL_VERTEX_2D,
+        LIGHTING_2D(),
+        TILED_LIGHTS_2D(),
+        SHADOW_FIELD_2D(),
+        TRAIL_VERTEX_2D(),
     ] {
         let module = naga::front::wgsl::parse_str(source).unwrap();
         naga::valid::Validator::new(

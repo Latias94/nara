@@ -29,7 +29,7 @@ pub(super) async fn compile(gpu: GpuContext) -> Result<Rc<[ComputeShader; 3]>, W
     let compile = async |entry_point| {
         ComputePipelineSpec {
             label: LABEL,
-            source: GPU_PARTICLES_2D,
+            source: GPU_PARTICLES_2D(),
             entry_point,
         }
         .compile_async(&gpu)

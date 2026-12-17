@@ -700,7 +700,7 @@ impl DeviceParticles {
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(LABEL),
-            source: wgpu::ShaderSource::Wgsl(GPU_PARTICLES.into()),
+            source: wgpu::ShaderSource::Wgsl(GPU_PARTICLES().into()),
         });
         let (compute_entries, draw_entries) = particle_layout_entries();
         let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

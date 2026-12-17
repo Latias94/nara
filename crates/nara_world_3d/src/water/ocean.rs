@@ -141,7 +141,7 @@ impl OceanCompute {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = shader_module(device, OCEAN_LABEL, FFT_OCEAN_3D);
+        let shader = shader_module(device, OCEAN_LABEL, FFT_OCEAN_3D());
         let pipeline = |entry| compute_pipeline(device, &shader, Some(&pipeline_layout), entry);
         Self {
             layout,

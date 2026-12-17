@@ -215,7 +215,7 @@ impl DeviceKernel {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_camera_post"),
-            source: wgpu::ShaderSource::Wgsl(crate::builtin::CAMERA_POST.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::builtin::CAMERA_POST().into()),
         });
         let pipeline = |entry, format: wgpu::TextureFormat| {
             RasterPipeline {

@@ -267,7 +267,7 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
     assert_eq!(mixed.parameters().byte_size(), 48);
     assert_eq!(mixed.parameters().fields()[2].offset(), 28);
     for (declaration, shader) in [(&tint, &tint_shader), (&mixed, &mixed_shader)] {
-        assert!(shader.source().starts_with(__STOCK_QUAD_SHADER_SOURCE));
+        assert!(shader.source().starts_with(__STOCK_QUAD_SHADER_SOURCE()));
         let module = validated_module(shader.source());
         assert_eq!(module.entry_points.len(), STOCK_ENTRY_POINTS.len());
         assert_eq!(
@@ -906,7 +906,7 @@ fn bounds_supplied_and_assembled_source_before_assembly_allocation() {
     let mut counter = SourceByteCount::new(MAX_SHADER_SOURCE_BYTES);
     write_shader(
         &mut counter,
-        SPRITE_QUAD_NORMAL_MATERIAL,
+        SPRITE_QUAD_NORMAL_MATERIAL(),
         &declaration,
         PASS_THROUGH,
     )

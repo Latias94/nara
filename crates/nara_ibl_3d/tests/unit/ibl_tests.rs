@@ -11,7 +11,7 @@ use crate::{
 fn webgpu_core_atmospheric_cloud_ibl_bindings() {
     let entries = nara_pbr_shader::binding_budget::assert_webgpu_core(
         "Atmospheric IBL",
-        IBL_ATMOSPHERIC_PROJECT,
+        IBL_ATMOSPHERIC_PROJECT(),
         false,
     );
     let (name, counts) = entries
@@ -33,8 +33,8 @@ fn ibl_bake_entry_points_match_dispatch_and_binding_layouts() {
         ("prefilter_specular", &[0, 3, 4]),
         ("integrate_brdf", &[5]),
     ];
-    let module = parse_wgsl(IBL_BAKE).unwrap();
-    let info = validate_wgsl(&module, IBL_BAKE).unwrap();
+    let module = parse_wgsl(IBL_BAKE()).unwrap();
+    let info = validate_wgsl(&module, IBL_BAKE()).unwrap();
     assert_eq!(module.entry_points.len(), expected.len());
     for (name, bindings) in expected {
         let (index, entry) = module

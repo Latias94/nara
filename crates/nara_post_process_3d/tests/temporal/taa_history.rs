@@ -7,6 +7,10 @@ use nara_render_core::gpu::{
 use nara_render_host::OffscreenRunner;
 use wgpu::{BufferUsages, TextureFormat, TextureUsages};
 
+mod builtin {
+    include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
+}
+
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn taa_resolve_saturates_half_float_after_karis_clipping() {
@@ -92,18 +96,20 @@ fn taa_resolve_saturates_half_float_after_karis_clipping() {
     .unwrap();
 
     // Inspect the actual resolve shader's f32 output before the attachment converts to half.
-    let pipeline = ComputePipelineSpec {
-        label: "TAA overflow regression",
-        source: concat!(
-            include_str!(concat!(env!("OUT_DIR"), "/CAMERA_POST.wgsl")),
-            r#"
+    let source = format!(
+        "{}\n{}",
+        builtin::CAMERA_POST(),
+        r#"
 @group(0) @binding(7) var<storage, read_write> resolved_test_color: vec4f;
 @compute @workgroup_size(1)
 fn test_resolve() {
     resolved_test_color = resolve_taa(vec2f(1.5));
 }
 "#,
-        ),
+    );
+    let pipeline = ComputePipelineSpec {
+        label: "TAA overflow regression",
+        source: &source,
         entry_point: "test_resolve",
     }
     .compile(&gpu)

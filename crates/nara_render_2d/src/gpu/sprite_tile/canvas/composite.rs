@@ -47,7 +47,7 @@ impl CanvasComposite {
     pub(in super::super) fn new(device: &wgpu::Device, frame: u64) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_2d_canvas"),
-            source: wgpu::ShaderSource::Wgsl(CANVAS_COMPOSITE_2D.into()),
+            source: wgpu::ShaderSource::Wgsl(CANVAS_COMPOSITE_2D().into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_2d_canvas"),
@@ -303,7 +303,7 @@ impl StencilWriter {
     fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_2d_clip_mask"),
-            source: wgpu::ShaderSource::Wgsl(CLIP_MASK_2D.into()),
+            source: wgpu::ShaderSource::Wgsl(CLIP_MASK_2D().into()),
         });
         let pipeline = nara_render_core::gpu::GpuContext::create_render_pipeline(
             device,

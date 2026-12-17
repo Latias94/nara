@@ -74,7 +74,7 @@ impl GodrayGpu {
         let pass = VolumePass::new::<GodrayUniform>(
             gpu,
             LABEL,
-            shader_module(gpu.device(), LABEL, GODRAYS_3D),
+            shader_module(gpu.device(), LABEL, GODRAYS_3D()),
             wgpu::BlendState {
                 color: additive,
                 alpha: additive,

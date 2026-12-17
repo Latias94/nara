@@ -636,7 +636,7 @@ impl Producer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = crate::gpu::shader_module(device, LABEL, crate::shader::builtin::HYDROLOGY);
+        let shader = crate::gpu::shader_module(device, LABEL, crate::shader::builtin::HYDROLOGY());
         let pipeline = create_compute_pipeline(
             device,
             &wgpu::ComputePipelineDescriptor {

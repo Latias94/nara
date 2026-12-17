@@ -45,8 +45,8 @@ fn water_and_fft_shader_buffer_layouts_match_rust() {
         );
     }
 
-    let water = naga::front::wgsl::parse_str(WATER_3D).unwrap();
-    let fft = naga::front::wgsl::parse_str(FFT_OCEAN_3D).unwrap();
+    let water = naga::front::wgsl::parse_str(WATER_3D()).unwrap();
+    let fft = naga::front::wgsl::parse_str(FFT_OCEAN_3D()).unwrap();
     check(
         &water,
         0,
