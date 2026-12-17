@@ -240,7 +240,9 @@ impl DesktopPresentationDriver {
             gpu_freed =
                 callbacks.completed_serial() != before_serial || !callbacks.has_pending_work();
             #[cfg(target_arch = "wasm32")]
-            self.web.poll_ready();
+            if self.web.poll_ready() {
+                self.last_frame = None;
+            }
             #[cfg(feature = "render-diagnostics")]
             if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
                 diagnostics.collect_timings(renderer);
@@ -316,6 +318,35 @@ impl DesktopPresentationDriver {
             .filter_map(|slot| slot.retry.map(|retry| retry.at))
             .chain(self.image_retries.values().map(|retry| retry.at))
             .min()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn defer_frame(
+        &mut self,
+        eligible: &BTreeMap<WindowId, WindowSurfaceStamp>,
+        images: &HashSet<Handle<RenderImage2d>>,
+        image_packets: &HashMap<Handle<RenderImage2d>, (RenderImagePacket, Option<u64>)>,
+        at: Instant,
+    ) {
+        for (&id, &stamp) in eligible {
+            if let Some(slot) = self.surfaces.get_mut(&id) {
+                slot.retry = SurfaceRetry::after_gpu_busy(stamp, at);
+            }
+        }
+        if let Some(at) = at.checked_add(SURFACE_RETRY_INTERVAL) {
+            for &id in images {
+                let (packet, registration) = image_packets[&id];
+                self.image_retries.insert(
+                    id,
+                    ImageRetry {
+                        packet,
+                        registration,
+                        kind: RetryKind::GpuBusy,
+                        at,
+                    },
+                );
+            }
+        }
     }
 
     fn draw_frame(
@@ -467,10 +498,23 @@ impl DesktopPresentationDriver {
         if eligible.is_empty() && images.is_empty() {
             return Ok(true);
         }
+        #[cfg(target_arch = "wasm32")]
+        let had_renderer = self.renderer.is_some();
         if !self.ensure_renderer(world, instance, eligible.keys().next().copied())? {
             return Ok(false);
         }
+        #[cfg(target_arch = "wasm32")]
+        if !had_renderer && !self.web.is_ready() {
+            self.web
+                .report_progress("shaders", "Preparing shaders…", 0, 0);
+            self.defer_frame(&eligible, &images, &image_packets, Instant::now());
+            return Ok(false);
+        }
         self.image_retries.retain(|id, _| !images.contains(id));
+        #[cfg(target_arch = "wasm32")]
+        let prewarm_budget = (!self.web.is_ready()).then_some((16, Duration::from_millis(40)));
+        #[cfg(not(target_arch = "wasm32"))]
+        let prewarm_budget = None;
         let renderer = self
             .renderer
             .as_mut()
@@ -481,25 +525,7 @@ impl DesktopPresentationDriver {
         // the previous GPU submission is still in flight.
         #[cfg(target_arch = "wasm32")]
         if context.callbacks().has_pending_work() {
-            for (&id, &stamp) in &eligible {
-                if let Some(slot) = self.surfaces.get_mut(&id) {
-                    slot.retry = SurfaceRetry::after_gpu_busy(stamp, now);
-                }
-            }
-            if let Some(at) = now.checked_add(SURFACE_RETRY_INTERVAL) {
-                for id in images {
-                    let (packet, registration) = image_packets[&id];
-                    self.image_retries.insert(
-                        id,
-                        ImageRetry {
-                            packet,
-                            registration,
-                            kind: RetryKind::GpuBusy,
-                            at,
-                        },
-                    );
-                }
-            }
+            self.defer_frame(&eligible, &images, &image_packets, now);
             return Ok(false);
         }
         let mut invalidated = Vec::new();
@@ -545,6 +571,7 @@ impl DesktopPresentationDriver {
                 &frame,
                 &configured,
                 &images,
+                prewarm_budget,
                 |owner, needed| {
                     acquire_called = true;
                     let mut acquired = Vec::with_capacity(needed.len());
@@ -596,10 +623,26 @@ impl DesktopPresentationDriver {
         for error in acquire_errors {
             record_error(world, error);
         }
-        let (rendered, acquired) = match submission {
-            Some(submission) => (submission.output, submission.acquired),
-            None => (None, Vec::new()),
+        let (rendered, acquired, prewarm) = match submission {
+            Some(submission) => (submission.output, submission.acquired, submission.prewarm),
+            None => (None, Vec::new(), None),
         };
+        #[cfg(target_arch = "wasm32")]
+        if let Some((done, total)) = prewarm {
+            debug_assert!(acquired.is_empty());
+            drop((rendered, acquired));
+            if done >= total {
+                self.web
+                    .report_progress("frame", "Rendering first frame…", 0, 0);
+            } else {
+                let text = format!("Compiling shaders… {done} / {total}");
+                self.web.report_progress("shaders", &text, done, total);
+            }
+            self.defer_frame(&eligible, &images, &image_packets, Instant::now());
+            return Ok(false);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = prewarm;
         let mut presented = Vec::new();
         match (rendered, acquired) {
             (Some(Ok(output)), acquired) => {
@@ -837,6 +880,7 @@ impl DesktopPresentationDriver {
                 surface,
                 requirements,
                 wake,
+                None,
             ))
             .map_err(desktop_error)?;
             self.install_renderer(world, context)

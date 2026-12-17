@@ -620,6 +620,14 @@ impl RenderViewPass for Gpu3dPass {
         Ok(())
     }
 
+    fn step_startup_prewarm(
+        &mut self,
+        gpu: &GpuContext,
+        budget: Option<usize>,
+    ) -> Result<Option<(usize, usize)>, WgpuRenderError> {
+        self.step_startup_prewarm(gpu, budget)
+    }
+
     fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,

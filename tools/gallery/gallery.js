@@ -12,6 +12,7 @@ const viewport = $(".stage-viewport");
 const loading = $("#loading");
 const loadingText = $("#loading-text");
 const loadingBar = $("#loading-bar");
+const loadingElapsed = $("#loading-elapsed");
 const notice = $("#notice");
 const dialog = $("#preview");
 const cards = all("[data-card]");
@@ -25,7 +26,20 @@ let playable = false;
 let active = null;
 let frame = null;
 let timer;
+let elapsedTimer;
+let loadingStarted = null;
 let downloaded = 0;
+let lastPhase = "";
+let lastStep = 0;
+let lastMessage = "";
+const PHASE_LABELS = {
+  download: "Downloading…",
+  compile: "Compiling…",
+  init: "Initializing…",
+  gpu: "Starting WebGPU…",
+  shaders: "Compiling shaders…",
+  frame: "Rendering first frame…",
+};
 
 // Upgrade ordinary card anchors and standalone links without a manifest fetch.
 for (const link of all("[data-route]")) link.setAttribute("href", "#" + link.dataset.route);
@@ -106,9 +120,45 @@ document.addEventListener("keydown", event => {
   }
 });
 
+function formatElapsed(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  if (total < 60) return `${total}s`;
+  return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`;
+}
+
+function updateElapsed() {
+  if (!loadingElapsed || loadingStarted === null) return;
+  const seconds = Math.floor((Date.now() - loadingStarted) / 1000);
+  if (seconds >= 2) {
+    loadingElapsed.textContent = formatElapsed(seconds);
+    loadingElapsed.hidden = false;
+  }
+}
+
+function stopElapsed() {
+  if (elapsedTimer !== undefined && typeof clearInterval === "function") clearInterval(elapsedTimer);
+  elapsedTimer = undefined;
+  loadingStarted = null;
+  if (loadingElapsed) {
+    loadingElapsed.hidden = true;
+    loadingElapsed.textContent = "";
+  }
+}
+
+function startElapsed() {
+  stopElapsed();
+  if (!loadingElapsed) return;
+  loadingStarted = Date.now();
+  if (typeof setInterval === "function") elapsedTimer = setInterval(updateElapsed, 1000);
+}
+
 function unload() {
   downloaded = 0;
+  lastPhase = "";
+  lastStep = 0;
+  lastMessage = "";
   clearTimeout(timer);
+  stopElapsed();
   loading.hidden = true;
   if (frame) {
     frame.src = "about:blank";
@@ -131,6 +181,7 @@ function fallback(message) {
 
 function reveal() {
   clearTimeout(timer);
+  stopElapsed();
   loading.hidden = true;
   $("#poster").hidden = true;
   $("#status").textContent = "WebGPU Live";
@@ -146,18 +197,40 @@ function armTimeout(player, ms, message) {
 
 function updateProgress(data) {
   if (loading.hidden) return;
-  if (data.phase === "download") {
+  const phase = typeof data.phase === "string" ? data.phase : "";
+  const text = data.message || "Starting WebGPU demo…";
+  const hasRange = Number.isSafeInteger(data.total) && data.total > 0 &&
+    Number.isSafeInteger(data.loaded) && data.loaded >= 0 && data.loaded <= data.total;
+  const determinate = (phase === "download" || phase === "shaders") && hasRange;
+  let rearm = false;
+  if (phase === "download") {
     // A manifest wait or duplicate notification is not transfer activity.
     if (!Number.isSafeInteger(data.loaded) || data.loaded < downloaded) return;
     if (downloaded > 0 && data.loaded === downloaded) return;
     downloaded = data.loaded;
+    lastPhase = phase;
+    lastStep = data.loaded;
+    lastMessage = text;
+    rearm = downloaded > 0;
+  } else if (phase !== lastPhase) {
+    lastPhase = phase;
+    lastStep = determinate ? data.loaded : 0;
+    lastMessage = text;
+    rearm = true;
+  } else if (phase === "shaders" && lastStep > 0 && (!determinate || data.loaded <= lastStep)) {
+    return;
+  } else if (determinate && data.loaded > lastStep) {
+    lastStep = data.loaded;
+    lastMessage = text;
+    rearm = true;
+  } else if (!determinate && text !== lastMessage) {
+    lastMessage = text;
+    rearm = true;
   }
-  const text = data.message || "Starting WebGPU demo…";
   if (loadingText) loadingText.textContent = text;
-  $("#status").textContent = data.phase === "download" ? "Downloading…" :
-    data.phase === "compile" ? "Compiling…" : "Compiling shaders…";
+  $("#status").textContent = PHASE_LABELS[phase] ?? "Compiling shaders…";
   if (loadingBar) {
-    if (data.phase === "download" && Number.isSafeInteger(data.total) && data.total > 0 && data.loaded <= data.total) {
+    if (determinate) {
       loadingBar.classList.remove("indeterminate");
       loadingBar.style.width = Math.floor((data.loaded / data.total) * 100) + "%";
     } else {
@@ -165,8 +238,8 @@ function updateProgress(data) {
       loadingBar.style.width = "";
     }
   }
-  if (frame && (data.phase !== "download" || downloaded > 0)) {
-    const budget = data.phase === "shaders" ? 90000 : 30000;
+  if (frame && rearm) {
+    const budget = phase === "shaders" || phase === "frame" ? 90000 : 30000;
     armTimeout(frame, budget,
       "WebGPU demo timed out before its first frame — click Reload or view rendered captures");
   }
@@ -198,6 +271,7 @@ function mount() {
     loadingBar.style.width = "";
   }
   loading.hidden = false;
+  startElapsed();
   const player = document.createElement("iframe");
   player.className = "demo-frame";
   player.title = $("#stage-title").textContent;

@@ -205,6 +205,7 @@ footer { font-size: .8rem; border-top: 1px solid var(--line); padding: 1rem 0; m
 .progress-track { width: min(20rem, 78%); height: .36rem; overflow: hidden; border-radius: 999px; background: #ffffff2a; }
 #loading-bar { width: 0%; height: 100%; border-radius: 999px; background: #d8fa89; transition: width 120ms linear; }
 #loading-bar.indeterminate { width: 38%; }
+#loading-elapsed { font-size: .82rem; color: #d4ddd6; font-variant-numeric: tabular-nums; }
 #description { margin: 1.15rem 0; max-width: 82ch; }
 #captures, #local { margin-top: 1.8rem; }
 #captures h3 { margin-bottom: .8rem; }
@@ -251,6 +252,7 @@ figcaption { margin-top: .7rem; font-size: .9rem; }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(280%); } }
+@keyframes pulse-opacity { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: no-preference) {
   #loading::before { animation: spin 1s linear infinite; }
   #loading-bar.indeterminate { animation: slide 1.2s ease-in-out infinite; }
@@ -258,4 +260,8 @@ figcaption { margin-top: .7rem; font-size: .9rem; }
   button, a, .card { transition: color .16s, background-color .16s, border-color .16s; }
   .cover img { transition: transform .35s ease; }
   .cover a:hover img { transform: scale(1.035); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #loading::before { border-color: #d8fa89; animation: pulse-opacity 2s ease-in-out infinite; transform: none; }
+  #loading-bar.indeterminate { width: 100%; animation: pulse-opacity 2s ease-in-out infinite; transform: none; }
 }

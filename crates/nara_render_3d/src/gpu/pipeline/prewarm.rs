@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     task::Poll,
 };
 
@@ -103,6 +103,18 @@ pub(in crate::gpu) struct WarmCapacity {
     depth: usize,
 }
 
+impl WarmCapacity {
+    pub(super) fn insert(&mut self, key: PipelineKey) -> bool {
+        let is_depth = matches!(key.0, PassPipeline::Depth(..) | PassPipeline::Motion(..));
+        if self.keys.insert(key) {
+            self.depth += usize::from(is_depth);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 impl<'a> WarmPlan<'a> {
     pub(in crate::gpu) fn collect(
         &mut self,
@@ -190,9 +202,31 @@ impl<'a> WarmPlan<'a> {
             }
         }
     }
+    pub(super) fn enqueue_into(
+        self,
+        capacity: &mut WarmCapacity,
+        queue: &mut VecDeque<(MaterialPipelineKey, PassPipeline)>,
+    ) -> usize {
+        let mut added = 0;
+        for (key, group) in self.groups {
+            for pass in group.passes {
+                if capacity.insert(PipelineKey(pass, key.clone())) {
+                    queue.push_back((key.clone(), pass));
+                    added += 1;
+                }
+            }
+        }
+        added
+    }
 }
 
 impl Pipelines {
+    fn ensure_prewarm_capacity(&mut self, capacity: &WarmCapacity) {
+        self.depth_entries.ensure_capacity(capacity.depth);
+        self.entries
+            .ensure_capacity(capacity.keys.len() - capacity.depth);
+    }
+
     pub(in crate::gpu) fn submit_prewarm(
         &mut self,
         plan: WarmPlan<'_>,
@@ -202,20 +236,50 @@ impl Pipelines {
         let WarmPlan { groups, mut report } = plan;
         for (key, group) in &groups {
             for &pass in &group.passes {
-                if capacity.keys.insert(PipelineKey(pass, key.clone()))
-                    && matches!(pass, PassPipeline::Depth(..) | PassPipeline::Motion(..))
-                {
-                    capacity.depth += 1;
-                }
+                capacity.insert(PipelineKey(pass, key.clone()));
             }
         }
-        self.depth_entries.ensure_capacity(capacity.depth);
-        self.entries
-            .ensure_capacity(capacity.keys.len() - capacity.depth);
+        self.ensure_prewarm_capacity(capacity);
         for (key, group) in groups {
             self.prewarm_group(key, group, frame, &mut report);
         }
         report
+    }
+
+    pub(in crate::gpu) fn enqueue_prewarm(
+        &mut self,
+        plan: WarmPlan<'_>,
+        capacity: &mut WarmCapacity,
+        queue: &mut VecDeque<(MaterialPipelineKey, PassPipeline)>,
+    ) -> usize {
+        let added = plan.enqueue_into(capacity, queue);
+        self.ensure_prewarm_capacity(capacity);
+        added
+    }
+
+    pub(in crate::gpu) fn prewarm_one(
+        &mut self,
+        key: MaterialPipelineKey,
+        shader: Option<&CompiledMaterial3d>,
+        pass: PassPipeline,
+        frame: u64,
+    ) -> bool {
+        if (key.is_custom() && shader.is_none())
+            || self
+                .cache(pass)
+                .resident(&PipelineKey(pass, key.clone()), frame)
+                .is_some()
+        {
+            return false;
+        }
+        let mut passes = HashSet::from([pass]);
+        let (failed, pending) = self.tracked_prewarm_passes(&key, &mut passes, frame);
+        if failed > 0 || pending > 0 || passes.is_empty() {
+            return false;
+        }
+        let shader = shader.map_or(GroupShader::Stock, GroupShader::Custom);
+        let _ = self.ensure_group(key, shader, passes, None, (frame, true));
+        true
     }
 
     fn prewarm_group(

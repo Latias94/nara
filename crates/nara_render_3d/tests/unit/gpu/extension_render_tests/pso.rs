@@ -343,7 +343,7 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
         );
     let mut pass = Gpu3dPass::default();
     let planned = manifest.entries()[0].into();
-    pass.set_pso_manifest(manifest, &source);
+    pass.set_pso_manifest(manifest.clone(), &source);
     let ready = Rc::new(Cell::new(false));
     let settled = Rc::new(Cell::new(false));
     let waker: Rc<std::cell::RefCell<Option<std::task::Waker>>> = Rc::default();
@@ -440,7 +440,7 @@ fn startup_prewarm_reacts_to_late_residency_once() {
     });
     let mut pass = Gpu3dPass::default();
     let planned = manifest.entries()[0].into();
-    pass.set_pso_manifest(manifest, &source);
+    pass.set_pso_manifest(manifest.clone(), &source);
     drop(source);
     pass.startup_prewarm.as_ref().unwrap().plan(
         wgpu::TextureFormat::Rgba16Float,
@@ -1566,4 +1566,73 @@ fn exact_prewarm_promoted_full_lighting_uses_lean_depth_and_shadow() {
     assert_eq!(pipelines.creations.get(), before);
     assert_eq!(pass.stock_draw_pipeline_misses(), 0);
     renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn step_startup_prewarm_slices_queue_and_skips_cache_hits() {
+    use nara_asset::{NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource};
+
+    let gpu = request_gpu();
+    let (custom_manifest, shader) = custom_inventory();
+    let custom_ref = custom_manifest.entries()[0].custom_shader.unwrap();
+    let stock_row = PsoManifestEntry {
+        passes: PsoPassMask::MESH | PsoPassMask::DEPTH | PsoPassMask::SHADOW,
+        ..stock()
+    };
+    let custom_row = PsoManifestEntry {
+        passes: PsoPassMask::MESH | PsoPassMask::DEPTH,
+        ..custom_manifest.entries()[0]
+    };
+    let manifest = PsoManifest::new([stock_row, custom_row]).unwrap();
+    let source = RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default())
+        .with_product_overrides(
+            [(
+                custom_ref,
+                NpakEntryKind::Material3dShader,
+                shader.encode_cooked().unwrap(),
+            )],
+            None,
+        );
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest(manifest.clone(), &source);
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let demand = crate::gpu::PsoPrewarmDemand::default();
+    for row in [stock_row, custom_row] {
+        pass.startup_prewarm
+            .as_ref()
+            .unwrap()
+            .plan(format, MsaaSamples::Off, demand, row.into());
+    }
+    let mut steps = Vec::new();
+    while let Some(progress) = pass.step_startup_prewarm(&gpu, Some(1)).unwrap() {
+        steps.push(progress);
+        assert!(
+            steps.len() <= 32,
+            "unexpectedly many prewarm steps: {steps:?}"
+        );
+    }
+    assert!(steps.len() >= 3, "expected multiple slices, got {steps:?}");
+    let total = steps[0].1;
+    assert!(total >= steps.len());
+    for pair in steps.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "progress must advance: {steps:?}");
+        assert_eq!(pair[0].1, total);
+    }
+    assert_eq!(steps.last().copied(), Some((total, total)));
+    assert_eq!(pass.step_startup_prewarm(&gpu, Some(1)).unwrap(), None);
+    let prewarm = pass.startup_prewarm.as_ref().unwrap();
+    assert_eq!(prewarm.runs, 1);
+    assert_eq!(prewarm.rows_processed, 2);
+    // Re-installing the manifest with the same warm cache re-enqueues without consuming compile budget.
+    let before = pass.gpu.as_ref().unwrap().pipelines.creations.get();
+    pass.set_pso_manifest(manifest, &source);
+    for row in [stock_row, custom_row] {
+        pass.startup_prewarm
+            .as_ref()
+            .unwrap()
+            .plan(format, MsaaSamples::Off, demand, row.into());
+    }
+    assert_eq!(pass.step_startup_prewarm(&gpu, Some(1)).unwrap(), None);
+    assert_eq!(pass.gpu.as_ref().unwrap().pipelines.creations.get(), before);
 }

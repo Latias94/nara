@@ -34,6 +34,8 @@ impl WebPresentation {
         if self.device_reply.is_some() {
             return;
         }
+        self.report_progress("gpu", "Requesting WebGPU adapter…", 0, 0);
+        let on_adapter = (!self.ready.get()).then_some(report_device_stage as fn());
         let reply = DeviceReply::default();
         self.device_reply = Some(reply.clone());
         self.pending_instance = Some(instance.clone());
@@ -41,9 +43,15 @@ impl WebPresentation {
         spawn_local(async move {
             // Browser adapter selection is independent of the canvas. The driver keeps the
             // surface so it can retire it while the browser is still resolving this request.
-            let result =
-                GpuContext::request_for_epoch(epoch, instance, None, requirements, device_wake)
-                    .await;
+            let result = GpuContext::request_for_epoch(
+                epoch,
+                instance,
+                None,
+                requirements,
+                device_wake,
+                on_adapter,
+            )
+            .await;
             if let Some(reply) = reply.upgrade() {
                 *reply.borrow_mut() = Some(result);
                 if let Some(wake) = wake {
@@ -74,32 +82,48 @@ impl WebPresentation {
         self.pending_instance = None;
     }
 
-    pub(super) fn track_presented_submission(&mut self, submission: &GpuSubmission) {
-        if self.ready.get() || self.first_submission.is_some() {
-            return;
-        }
-        if submission.status() == GpuWorkStatus::Complete {
-            self.notify_ready();
-        } else {
-            self.first_submission = Some(submission.clone());
+    pub(super) fn is_ready(&self) -> bool {
+        self.ready.get()
+    }
+
+    pub(super) fn report_progress(&self, phase: &str, text: &str, done: usize, total: usize) {
+        if !self.ready.get() {
+            emit_progress(phase, text, done, total);
         }
     }
 
-    pub(super) fn poll_ready(&mut self) {
-        if self.ready.get() {
+    pub(super) fn track_presented_submission(&mut self, submission: &GpuSubmission) {
+        let _ = self.poll_ready();
+        if self.ready.get() || self.first_submission.is_some() {
             return;
         }
+        match submission.status() {
+            GpuWorkStatus::Complete => self.notify_ready(),
+            GpuWorkStatus::Pending => {
+                self.first_submission = Some(submission.clone());
+                self.report_progress("frame", "Rendering first frame…", 0, 0);
+            }
+            GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {}
+        }
+    }
+
+    pub(super) fn poll_ready(&mut self) -> bool {
+        if self.ready.get() {
+            return false;
+        }
         let Some(submission) = &self.first_submission else {
-            return;
+            return false;
         };
         match submission.status() {
-            GpuWorkStatus::Pending => {}
+            GpuWorkStatus::Pending => false,
             GpuWorkStatus::Complete => {
                 self.first_submission = None;
                 self.notify_ready();
+                false
             }
             GpuWorkStatus::Failed | GpuWorkStatus::Cancelled => {
                 self.first_submission = None;
+                true
             }
         }
     }
@@ -108,6 +132,25 @@ impl WebPresentation {
         if !self.ready.replace(true) {
             let _ = call_hook("__nara_on_ready", &JsValue::UNDEFINED);
         }
+    }
+}
+
+fn report_device_stage() {
+    emit_progress("gpu", "Creating WebGPU device…", 0, 0);
+}
+
+fn emit_progress(phase: &str, text: &str, done: usize, total: usize) {
+    let Ok(hook) = Reflect::get(&js_sys::global(), &JsValue::from_str("__nara_on_progress")) else {
+        return;
+    };
+    if let Some(hook) = hook.dyn_ref::<Function>() {
+        let _ = hook.call4(
+            &JsValue::UNDEFINED,
+            &JsValue::from_str(phase),
+            &JsValue::from_str(text),
+            &JsValue::from_f64(done as f64),
+            &JsValue::from_f64(total as f64),
+        );
     }
 }
 

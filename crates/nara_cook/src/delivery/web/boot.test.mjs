@@ -77,7 +77,8 @@ function response(bytes, { status = 200, range = null, reads = [], name, type, c
 }
 
 async function harness({ fatal = false, mode = "plain", defaultReader, failSecond = false, missingStart = false,
-                         pso, wasmResponse, wasmBytes, legacy = false, consumeWasm } = {}) {
+                         pso, wasmResponse, wasmBytes, legacy = false, consumeWasm, extraContext = {},
+                         onStart } = {}) {
   const calls = [];
   const gets = [];
   const reads = [];
@@ -85,15 +86,18 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
   const signals = [];
   const received = [];
   const progress = [];
+  const messages = [];
   const phases = [];
   const status = { dataset: {}, hidden: true, setAttribute() {} };
   const download = { removeAttribute(name) { delete this[name]; } };
+  const elapsed = { hidden: true, textContent: "" };
   const saveStatus = { hidden: true, textContent: "" };
   const elements = new Map([["nara-status", status], ["nara-save-status", saveStatus]]);
   if (!legacy) {
     const text = {};
     elements.set("nara-status-text", text);
     elements.set("nara-progress", download);
+    elements.set("nara-status-elapsed", elapsed);
     Object.defineProperty(status, "textContent", { get: () => text.textContent });
   }
   let bootRef;
@@ -111,6 +115,7 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
     window: {
       addEventListener() {}, location: { origin: "https://example.test" },
       parent: { postMessage(data) {
+        messages.push({ ...data, bar: { ...download } });
         if (data.phase) phases.push(data.phase);
         if (data.phase === "download" && data.loaded) progress.push({ ...data, bar: { ...download } });
       } },
@@ -172,6 +177,7 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
         },
         async nara_segmented_start() {
           calls.push("async start");
+          if (onStart) onStart();
           assert.equal(gets.filter(([url]) => url.endsWith(".npak")).length, 0);
           const boot = context.__nara_boot;
           assert.deepEqual(Buffer.from(boot.manifest), Buffer.from(manifest));
@@ -204,10 +210,12 @@ async function harness({ fatal = false, mode = "plain", defaultReader, failSecon
       if (missingStart) delete game.nara_segmented_start;
       return game;
     },
+    ...extraContext,
   };
   await runInNewContext(`(async () => { ${source}\n})()`, context);
-  return { calls, gets, reads, cancels, signals, received, status, saveStatus, requestProduct, progress, phases,
-    boot: context.__nara_boot, bootRef, setSaveStatus: context.__nara_on_save_status,
+  return { calls, gets, reads, cancels, signals, received, status, download, elapsed, saveStatus, requestProduct,
+    progress, messages, phases, boot: context.__nara_boot, bootRef, setSaveStatus: context.__nara_on_save_status,
+    onProgress: context.__nara_on_progress, onReady: context.__nara_on_ready,
     showError: context.__nara_on_error };
 }
 
@@ -270,20 +278,27 @@ for (const [encoding, length, wasmBytes, total, type = "basic"] of [
       },
     }), { headers });
     Object.defineProperty(wasmResponse, "type", { value: type });
-    const { progress, status } = await harness({ wasmResponse, wasmBytes });
+    const canUseLength = encoding === "identity" || (!encoding && type !== "cors");
+    const { progress, messages, status } = await harness({ wasmResponse, wasmBytes });
     assert.equal(wasmResponse.body.locked, false);
     if (type === "cors" && !encoding) assert.equal(progress[0].total, total);
     assert.equal(status.dataset.state, undefined, status.textContent);
     assert.equal(progress.at(-1).total, total);
     assert.equal(progress.at(-1).bar.hidden, false);
+    const compile = messages.find(m => m.phase === "compile");
+    assert.deepEqual([compile.loaded, compile.total, compile.bar.hidden, compile.bar.value, compile.bar.max],
+      [0, 0, false, undefined, undefined]);
     if (total) {
+      const suffix = canUseLength ? "" : ", uncompressed";
       assert.equal(progress[0].bar.max, total);
       assert.equal(progress[0].bar.value, total / 2);
-      assert.equal(progress[0].message, "Downloading WebAssembly… 1.0 MB / 2.0 MB (50%)");
-      assert.equal(progress.at(-1).message, "Downloading WebAssembly… 2.0 MB / 2.0 MB (100%)");
+      assert.equal(progress[0].message, `Downloading WebAssembly… 1.0 MB / 2.0 MB (50%${suffix})`);
+      assert.equal(progress.at(-1).message, `Downloading WebAssembly… 2.0 MB / 2.0 MB (100%${suffix})`);
     } else {
       assert.equal(progress.at(-1).bar.value, undefined);
-      assert.match(progress.at(-1).message, /^Downloading WebAssembly… [12][.]0 MB$/);
+      assert.equal(progress.at(-1).bar.max, undefined);
+      const suffix = canUseLength ? "" : " \\(uncompressed\\)";
+      assert.match(progress.at(-1).message, new RegExp(`^Downloading WebAssembly… [12][.]0 MB${suffix}$`));
     }
   });
 }
@@ -393,4 +408,61 @@ test("Web delivery rejects a game missing the asynchronous entry point", async (
   assert.deepEqual(calls, ["beforeInit", "import game"]);
   assert.equal(gets.some(([url]) => url.endsWith(".npak")), false);
   assert.match(status.textContent, /must export nara_segmented_start/);
+});
+
+test("progress hook, double-rAF yield, elapsed timer, and ready gating", async () => {
+  let clock = 500;
+  let intervalFn = null;
+  let rafCount = 0;
+  let rafAtStart = -1;
+  const result = await harness({
+    onStart() { rafAtStart = rafCount; },
+    extraContext: {
+      Date: { now: () => clock },
+      requestAnimationFrame(fn) {
+        rafCount += 1;
+        queueMicrotask(fn);
+      },
+      setInterval(fn, ms) {
+        assert.equal(ms, 1000);
+        intervalFn = fn;
+        return 7;
+      },
+      clearInterval(id) {
+        if (id === 7) intervalFn = null;
+      },
+    },
+  });
+  assert.equal(rafAtStart, 2, "must double-rAF yield before nara_segmented_start");
+  assert.equal(result.phases.at(-1), "init");
+  assert.equal(result.download.hidden, false);
+  assert.equal(result.download.value, undefined);
+  assert.equal(result.download.max, undefined);
+  result.onProgress("shaders", "Compiling shaders… 1 / 4", 1.8, 4.2);
+  assert.equal(result.download.hidden, false);
+  assert.equal(result.download.value, 1);
+  assert.equal(result.download.max, 4);
+  result.onProgress(" ", "", -3, Infinity);
+  const coerced = result.messages.at(-1);
+  assert.equal(coerced.phase, "shaders");
+  assert.equal(coerced.message, "Initializing WebGPU…");
+  assert.equal(coerced.loaded, 0);
+  assert.equal(coerced.total, 0);
+  assert.equal(result.download.value, undefined);
+  clock += 1999;
+  intervalFn();
+  assert.equal(result.elapsed.hidden, true);
+  clock += 1;
+  intervalFn();
+  assert.equal(result.elapsed.hidden, false);
+  assert.equal(result.elapsed.textContent, "2s");
+  clock += 63000;
+  intervalFn();
+  assert.equal(result.elapsed.textContent, "1m 05s");
+  const beforeReady = result.messages.length;
+  result.onReady();
+  assert.equal(result.elapsed.hidden, true);
+  assert.equal(intervalFn, null);
+  result.onProgress("shaders", "late", 2, 4);
+  assert.equal(result.messages.length, beforeReady + 1, "late progress after ready must be ignored");
 });

@@ -112,10 +112,15 @@ enum JobTarget<'a> {
     },
 }
 
+type PrewarmBudget = (usize, std::time::Duration);
+type PrewarmSlice<'a> = (Option<PrewarmBudget>, &'a mut Option<(usize, usize)>);
+type SelectedImages<'a> = Option<&'a HashSet<Handle<RenderImage2d>>>;
+
 #[cfg(feature = "winit")]
 pub(super) struct DesktopSubmission<'surface> {
     pub(super) output: Option<Result<RenderFrameOutput, WgpuRenderError>>,
     pub(super) acquired: Vec<(WindowId, Extent2d, super::SurfaceFrame<'surface>)>,
+    pub(super) prewarm: Option<(usize, usize)>,
 }
 
 /// Immutable view packet and captured stock camera settings for one destination.
@@ -724,6 +729,7 @@ impl Renderer {
         frame: &RenderFrame,
         windows: &[(WindowId, Extent2d, wgpu::TextureFormat)],
         images: &HashSet<Handle<RenderImage2d>>,
+        prewarm_budget: Option<(usize, std::time::Duration)>,
         acquire: impl FnOnce(
             &super::work::GpuBoundary<'_>,
             &[WindowId],
@@ -744,6 +750,7 @@ impl Renderer {
                         return Ok(DesktopSubmission {
                             output: Some(Err(error)),
                             acquired: Vec::new(),
+                            prewarm: None,
                         });
                     }
                     Some(JobTarget::Deferred { window: id, format })
@@ -752,15 +759,26 @@ impl Renderer {
             };
             jobs.push((input, target));
         }
-        let (output, acquired) =
-            self.submit_with_acquire(world, &jobs, Some(frame), Some(images), |owner, needed| {
+        let mut prewarm = None;
+        let (output, acquired) = self.submit_with_acquire(
+            world,
+            &jobs,
+            Some(frame),
+            Some(images),
+            (prewarm_budget, &mut prewarm),
+            |owner, needed| {
                 if needed.is_empty() {
                     Ok(Vec::new())
                 } else {
                     acquire(owner, needed)
                 }
-            })?;
-        Ok(DesktopSubmission { output, acquired })
+            },
+        )?;
+        Ok(DesktopSubmission {
+            output,
+            acquired,
+            prewarm,
+        })
     }
 
     #[cfg(feature = "winit")]
@@ -1038,10 +1056,15 @@ impl Renderer {
         jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
         frame: Option<&RenderFrame>,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        let (output, ()) =
-            self.submit_with_acquire::<(), WgpuRenderError>(world, jobs, frame, None, |_, _| {
-                Ok(())
-            })?;
+        let mut prewarm = None;
+        let (output, ()) = self.submit_with_acquire::<(), WgpuRenderError>(
+            world,
+            jobs,
+            frame,
+            None,
+            (None, &mut prewarm),
+            |_, _| Ok(()),
+        )?;
         output.ok_or(WgpuRenderError::InvalidTarget("missing render submission"))?
     }
 
@@ -1050,7 +1073,8 @@ impl Renderer {
         world: &World,
         jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
         frame: Option<&RenderFrame>,
-        selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
+        selected_images: SelectedImages<'_>,
+        prewarm_slice: PrewarmSlice<'_>,
         acquire: impl FnOnce(&super::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
     ) -> Result<(Option<Result<RenderFrameOutput, WgpuRenderError>>, A), E>
     where
@@ -1102,7 +1126,7 @@ impl Renderer {
             world,
             jobs,
             (frame.is_some(), frames.is_empty(), submission_id),
-            selected_images,
+            (selected_images, prewarm_slice),
             (&context, &owner),
             acquire,
         );
@@ -1147,7 +1171,7 @@ impl Renderer {
         world: &World,
         jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
         (prepare_overlays, commit_empty, submission_id): (bool, bool, NonZeroU64),
-        selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
+        (selected_images, (prewarm_budget, prewarm)): (SelectedImages<'_>, PrewarmSlice<'_>),
         (context, owner): (&GpuContext, &super::work::GpuBoundary<'_>),
         acquire: impl FnOnce(&super::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
     ) -> Result<(Option<Result<RenderFrameOutput, WgpuRenderError>>, A), E>
@@ -1263,6 +1287,33 @@ impl Renderer {
                 return Ok((Some(Err(error)), A::default()));
             }
         };
+        #[cfg(feature = "winit")]
+        if let Some((max, slice)) = prewarm_budget {
+            let start = bevy_platform::time::Instant::now();
+            let mut progress = None;
+            for _ in 0..max.max(1) {
+                match self.passes.step_startup_prewarm(context, Some(1)) {
+                    Ok(None) => break,
+                    Ok(Some(state)) => {
+                        progress = Some(state);
+                        if state.0 >= state.1 || start.elapsed() >= slice {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        self.passes.abort_frame();
+                        return Ok((Some(Err(err)), A::default()));
+                    }
+                }
+            }
+            if let Some(state) = progress {
+                *prewarm = Some(state);
+                self.passes.abort_frame();
+                return Ok((None, A::default()));
+            }
+        }
+        #[cfg(not(feature = "winit"))]
+        let _ = (prewarm_budget, prewarm);
         let needed: Vec<WindowId> = jobs
             .iter()
             .filter_map(|(_, target)| match *target {
