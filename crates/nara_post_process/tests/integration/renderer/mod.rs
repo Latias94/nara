@@ -4,10 +4,12 @@ use nara_app::{App, RuntimeInstance};
 use nara_core::{Color, Mat3};
 use nara_ecs::{Entity, World};
 use nara_post_process::register_stock_post_process;
+#[cfg(feature = "shader-wesl")]
+use nara_render_core::RenderFrameTarget;
 use nara_render_core::{
-    Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameTarget, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping2d,
-    ViewportRect, WorldCanvas, build_render_frame_packet_with_world_canvas,
+    Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderImage2d, RenderImagePacket,
+    RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping2d, ViewportRect,
+    WorldCanvas, build_render_frame_packet_with_world_canvas,
     gpu::{
         GpuContext, GraphPass, PooledTextureDescriptor, RenderInput, RenderPass, RenderPassContext,
         RenderPassRegistry, RenderReport, RenderTargetView, Renderer, TextureCacheStats, ViewGraph,

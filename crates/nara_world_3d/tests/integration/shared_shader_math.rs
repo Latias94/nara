@@ -12,7 +12,7 @@ fn compiled_math() -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let resolver = MultiRootResolver::new([
         root.join("tests/integration/shaders"),
-        root.join("../nara_render_core/shaders"),
+        root.join("../nara_render_shaders/shaders"),
         root.join("../nara_pbr_shader/shaders"),
     ]);
     let compiled = wesl::compile(
