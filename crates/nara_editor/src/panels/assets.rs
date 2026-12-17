@@ -161,7 +161,7 @@ impl AssetsPanel {
             }
             tiles.push(obj([
                 ("id", UiValue::U64(key)),
-                ("label", file_label.into()),
+                ("label", tile_caption(file_label).into()),
                 ("kind", kind_label.into()),
                 (
                     "icon",
@@ -189,6 +189,21 @@ impl AssetsPanel {
             UiValue::U64(selected_key),
         );
     }
+}
+
+fn tile_caption(name: &str) -> String {
+    let mut width = 0;
+    for (index, glyph) in name.char_indices() {
+        width += match glyph {
+            'i' | 'l' | '.' | ' ' | '-' => 4,
+            'a'..='z' | '0'..='9' => 8,
+            _ => 14,
+        };
+        if width > 92 {
+            return format!("{}…", &name[..index]);
+        }
+    }
+    name.to_owned()
 }
 
 fn file_label(path: &str) -> &'static str {

@@ -42,9 +42,75 @@ impl EditorApp {
         set_str(store, "nara.live.post_play_summary", &ws.post_play_summary);
     }
 
-    pub(super) fn sync_scene_pane(&mut self, store: &mut DataStore) {
+    pub(super) fn sync_chrome(&self, id: SurfaceId, store: &mut DataStore) {
         self.sync_shared_bindings(store);
-        set_bool(store, "nara.palette.open", self.palette_open);
+        if id == HEADER {
+            self.sync_menus(store);
+        }
+        if let Some(ws) = &self.workspace {
+            for (path, command) in [
+                ("nara.scene.can_save", CMD_SAVE),
+                ("nara.scene.can_undo", CMD_UNDO),
+                ("nara.scene.can_redo", CMD_REDO),
+            ] {
+                set_bool(
+                    store,
+                    path,
+                    action(command)
+                        .unwrap()
+                        .enabled(Some(ws), self.inspector_panel.has_drafts()),
+                );
+            }
+            set_bool(
+                store,
+                "nara.scene.dirty",
+                ws.has_dirty_documents() || self.inspector_panel.has_drafts(),
+            );
+            if id == HEADER {
+                return;
+            }
+            set_str(store, "nara.scene.path", ws.scene_path_label());
+            set_str(store, "nara.scene.mode", self.viewport.mode.label());
+            set_str(store, "nara.scene.shading", self.viewport.shading_label());
+            let entities = ws.session().preview_scene().entities.len();
+            if id == INSPECTOR {
+                set_str(
+                    store,
+                    "nara.scene.counts",
+                    format!("{entities} entities · {} assets", ws.assets.entries().len()),
+                );
+                return;
+            }
+            let mut status = if let Some(err) = &self.viewport.last_error {
+                format!("Viewport error: {err}")
+            } else {
+                ws.delivery_summary()
+            };
+            if let Some(issue) = ws.preview_assets().diagnostics().next() {
+                status.push_str(&format!(" · {issue}"));
+            }
+            let proposals = ws.documents.queued_proposals().len();
+            if proposals != 0 {
+                use std::fmt::Write as _;
+                let _ = write!(status, " · {proposals} AI proposal(s) to review");
+            }
+            set_str(store, "nara.status.text", status);
+            let sel_len = ws.session().selection().entities().len();
+            let frames = self.viewport.stats().rendered_frames;
+            set_str(
+                store,
+                "nara.status.metric",
+                format!("{sel_len} selected · {entities} entities · Frame {frames}"),
+            );
+        }
+    }
+
+    fn sync_menus(&self, store: &mut DataStore) {
+        set_value(
+            store,
+            "nara.menu.active",
+            self.open_menu.map_or(UiValue::Null, UiValue::U64),
+        );
         set_value(
             store,
             "nara.scene.menus",
@@ -54,6 +120,12 @@ impl EditorApp {
                 self.viewport.can_cycle_shading_3d(),
             ),
         );
+    }
+
+    pub(super) fn sync_scene_pane(&mut self, store: &mut DataStore) {
+        self.sync_shared_bindings(store);
+        self.sync_menus(store);
+        set_bool(store, "nara.palette.open", self.palette_open);
         let rows = palette_items(
             &mut self.palette_index,
             get_str(store, "nara.palette.query").unwrap_or(""),
@@ -89,6 +161,7 @@ impl EditorApp {
                     self.inspector_panel.has_drafts(),
                     self.viewport.show_grid,
                     self.viewport.show_colliders,
+                    self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
                 ),
             );
             set_value(
@@ -103,6 +176,13 @@ impl EditorApp {
                 "nara.scene.can_shade",
                 self.viewport.can_cycle_shading_3d(),
             );
+            set_str(store, "nara.scene.space", self.viewport.space_label());
+            set_str(
+                store,
+                "nara.scene.projection",
+                self.viewport.projection_label(),
+            );
+            set_bool(store, "nara.scene.snap", self.viewport.snap_3d);
             let badge = if ws.status.is_playing() {
                 format!("PLAYING · {}", ws.status.label())
             } else {
@@ -116,36 +196,6 @@ impl EditorApp {
                 store,
                 "nara.scene.hud_camera",
                 self.viewport.camera_summary(),
-            );
-
-            let mut status = if let Some(err) = &self.viewport.last_error {
-                format!("Viewport error: {err}")
-            } else {
-                ws.delivery_summary()
-            };
-            if let Some(issue) = ws.preview_assets().diagnostics().next() {
-                status.push_str(&format!(" · {issue}"));
-            }
-            let proposals = ws.documents.queued_proposals().len();
-            if proposals != 0 {
-                use std::fmt::Write as _;
-                let _ = write!(status, " · {proposals} AI proposal(s) to review");
-            }
-            set_str(store, "nara.status.text", status);
-            let sel_len = ws.session().selection().entities().len();
-            let metric = match self.viewport.mode {
-                crate::viewport::ViewportMode::TwoD => format!(
-                    "{} sprites",
-                    self.viewport.stats().extraction.extracted_sprites
-                ),
-                crate::viewport::ViewportMode::ThreeD => {
-                    format!("{} entities", ws.session().preview_scene().entities.len())
-                }
-            };
-            set_str(
-                store,
-                "nara.status.metric",
-                format!("{sel_len} selected · {metric}"),
             );
         }
 
@@ -266,11 +316,17 @@ impl EditorApp {
                 }
             }
             self.dirty_panes &= !PANE_BIT_SCENE;
+        } else if matches!(id, HEADER | STATUS_BAR) {
+            self.sync_chrome(id, &mut ui.store);
         } else if let Some(ws) = &self.workspace {
             let bit = pane_bit(id);
             let force = (self.dirty_panes & bit) != 0;
             self.dirty_panes &= !bit;
-            self.sync_shared_bindings(&mut ui.store);
+            if id == INSPECTOR {
+                self.sync_chrome(id, &mut ui.store);
+            } else {
+                self.sync_shared_bindings(&mut ui.store);
+            }
             match id {
                 HIERARCHY => self.hierarchy_panel.sync(&mut ui.store, ws, force),
                 INSPECTOR => {

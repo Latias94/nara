@@ -316,6 +316,14 @@ impl Workspace {
         self.project.manifest().project.name.clone()
     }
 
+    pub(crate) fn scene_path_label(&self) -> String {
+        self.session()
+            .document()
+            .path()
+            .and_then(|path| path.strip_prefix(self.project.directory()).ok())
+            .map_or_else(|| "Untitled".to_owned(), nara_core::vfs::to_slash_path)
+    }
+
     pub fn delivery_summary(&self) -> String {
         if self.has_dirty_untitled() {
             return "Unsaved Untitled · File > Save Untitled As".to_owned();
@@ -326,14 +334,7 @@ impl Workspace {
                 self.active_tab().title
             );
         }
-        let doc = self.session().document();
-        let asset_count = self.project.asset_database().records().count();
-        let entity_count = self.session().preview_scene().entities.len();
-        let path_label = doc
-            .path()
-            .and_then(|p| p.strip_prefix(self.project.directory()).ok())
-            .map_or_else(|| "untitled".to_owned(), |p| p.display().to_string());
-        format!("{path_label} · {entity_count} entities · {asset_count} assets")
+        self.status.label().to_owned()
     }
 
     pub fn outliner_snapshot(&self) -> OutlinerSnapshot {

@@ -41,8 +41,8 @@ use nara_scene::{
 };
 use nara_scene::{
     components::{
-        AmbientLight, Collider3dSource, DirectionalLight, ModelScene3dSource, PointLight,
-        SkyboxSource, SpotLight,
+        AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, ModelScene3dSource,
+        PointLight, SkyboxSource, SpotLight,
     },
     spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d},
 };
@@ -536,6 +536,7 @@ pub(super) struct SpatialMarker {
     pub(super) bounds: Aabb3d,
     pub(super) collider: Option<ColliderOverlay3d>,
     light: Option<LightOverlay3d>,
+    pub(super) camera: bool,
     pub(super) empty: bool,
 }
 
@@ -546,6 +547,7 @@ impl SpatialMarker {
         spot: Option<SpotLight>,
         point: Option<PointLight>,
     ) -> Result<Self, ViewportError> {
+        let camera = typed::<Camera3dSource>(entity)?.is_some();
         let light = if let Some(light) = directional {
             Some(LightOverlay3d::Directional {
                 position: Vec3::ZERO,
@@ -589,6 +591,7 @@ impl SpatialMarker {
                             .expect("unit bounds")
                     }),
                     collider: None,
+                    camera,
                     empty: false,
                     light,
                 });
@@ -633,6 +636,7 @@ impl SpatialMarker {
         Ok(Self {
             bounds,
             collider,
+            camera,
             empty: false,
             light,
         })

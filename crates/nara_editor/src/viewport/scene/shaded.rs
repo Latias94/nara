@@ -198,7 +198,8 @@ impl ShadedScene {
                 continue;
             }
             marker.empty = marker.collider.is_none()
-                && (marker.light.is_some()
+                && (marker.camera
+                    || marker.light.is_some()
                     || row.ambient.is_some()
                     || row.sky.is_some()
                     || row.gradient.is_some());

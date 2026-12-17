@@ -23,7 +23,7 @@ use nara_render_host::encode_rgba8_png;
 
 use crate::{
     blueprints::{find_key, mount_pane_surface},
-    docking::{self, ASSETS, CONSOLE, HIERARCHY, INSPECTOR, PaneItems, SCENE},
+    docking::{self, ASSETS, CONSOLE, HEADER, HIERARCHY, INSPECTOR, PaneItems, SCENE, STATUS_BAR},
     inspector::InspectorPanel,
     panels::{
         assets::AssetsPanel, console::ConsolePanel, get_str, hierarchy::HierarchyPanel, list, obj,
@@ -51,10 +51,35 @@ use menu::*;
 
 pub struct EditorSurfaces {
     pub scene: HostedSurface,
+    pub header: HostedSurface,
+    pub status_bar: HostedSurface,
     pub hierarchy: HostedSurface,
     pub inspector: HostedSurface,
     pub assets: HostedSurface,
     pub console: HostedSurface,
+}
+
+impl EditorSurfaces {
+    pub fn into_host(
+        self,
+        create: impl FnOnce(HostedSurface) -> anyhow::Result<fret_host::HostSession>,
+    ) -> anyhow::Result<fret_host::HostSession> {
+        let mut host = create(self.scene)?;
+        for (id, surface) in [
+            (HIERARCHY, self.hierarchy),
+            (INSPECTOR, self.inspector),
+            (ASSETS, self.assets),
+            (CONSOLE, self.console),
+            (HEADER, self.header),
+            (STATUS_BAR, self.status_bar),
+        ] {
+            anyhow::ensure!(
+                host.add_tab(id, surface, fret_core::behaviors::KeepLifecycle::Keep),
+                "Could not register editor surface {id:?}"
+            );
+        }
+        Ok(host)
+    }
 }
 
 const PANE_BIT_SCENE: u8 = 1 << 0;
@@ -91,6 +116,9 @@ pub struct EditorApp {
     assets_panel: AssetsPanel,
     console_panel: ConsolePanel,
     scene_mount: MountedBlueprint,
+    header_mount: MountedBlueprint,
+    status_mount: MountedBlueprint,
+    open_menu: Option<u64>,
     hierarchy_mount: MountedBlueprint,
     inspector_mount: MountedBlueprint,
     assets_mount: MountedBlueprint,
@@ -148,6 +176,15 @@ impl EditorApp {
                 w.trust == ProjectTrust::Trusted
             });
 
+        let mut mount_chrome = |name| {
+            let mut store = DataStore::new();
+            seed_shared(&mut store, &proj_name, project_open, trusted);
+            seed_scene_store(&mut store);
+            mount_pane_surface(blueprint.clone(), name, store, text)
+        };
+        let (mut header, header_mount) = mount_chrome("EditorHeader")?;
+        let (mut status_bar, status_mount) = mount_chrome("EditorStatusBar")?;
+
         // 1. Scene pane
         let mut scene_store = DataStore::new();
         seed_shared(&mut scene_store, &proj_name, project_open, trusted);
@@ -171,6 +208,7 @@ impl EditorApp {
         // 3. Inspector pane
         let mut inspector_store = DataStore::new();
         seed_shared(&mut inspector_store, &proj_name, project_open, trusted);
+        seed_overview(&mut inspector_store);
         InspectorPanel::seed(&mut inspector_store);
         let (mut inspector, inspector_mount) =
             mount_pane_surface(blueprint.clone(), "InspectorPane", inspector_store, text)?;
@@ -195,6 +233,8 @@ impl EditorApp {
             scale_factor: 1.0,
         };
         for surface in [
+            &mut header,
+            &mut status_bar,
             &mut scene,
             &mut hierarchy,
             &mut inspector,
@@ -226,6 +266,9 @@ impl EditorApp {
             inspector_panel,
             assets_panel,
             console_panel,
+            header_mount,
+            status_mount,
+            open_menu: None,
             scene_mount,
             hierarchy_mount,
             inspector_mount,
@@ -252,6 +295,8 @@ impl EditorApp {
         Ok((
             app,
             EditorSurfaces {
+                header,
+                status_bar,
                 scene,
                 hierarchy,
                 inspector,
@@ -268,7 +313,9 @@ impl EditorApp {
     }
 
     fn all_siblings() -> Vec<SurfaceId> {
-        vec![SCENE, HIERARCHY, INSPECTOR, ASSETS, CONSOLE]
+        vec![
+            SCENE, HEADER, STATUS_BAR, HIERARCHY, INSPECTOR, ASSETS, CONSOLE,
+        ]
     }
 
     fn make_wake(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
@@ -394,6 +441,8 @@ impl EditorApp {
 impl HostApp for EditorApp {
     fn frame_mounts(&mut self, id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
         let mount = match id {
+            HEADER => Some(&mut self.header_mount),
+            STATUS_BAR => Some(&mut self.status_mount),
             SCENE => Some(&mut self.scene_mount),
             HIERARCHY => Some(&mut self.hierarchy_mount),
             INSPECTOR => Some(&mut self.inspector_mount),
@@ -543,7 +592,22 @@ impl HostApp for EditorApp {
     }
 }
 
+fn seed_overview(store: &mut DataStore) {
+    set_str(store, "nara.scene.path", "Untitled");
+    set_str(store, "nara.scene.counts", "");
+    set_str(store, "nara.scene.mode", "2D");
+    set_bool(store, "nara.scene.can_save", false);
+}
+
 pub(crate) fn seed_scene_store(store: &mut DataStore) {
+    seed_overview(store);
+    set_value(store, "nara.menu.active", UiValue::Null);
+    set_bool(store, "nara.scene.can_undo", false);
+    set_bool(store, "nara.scene.can_redo", false);
+    set_bool(store, "nara.scene.dirty", false);
+    set_str(store, "nara.scene.space", "World");
+    set_str(store, "nara.scene.projection", "Persp");
+    set_bool(store, "nara.scene.snap", false);
     set_value(
         store,
         "nara.scene.menus",
@@ -552,11 +616,10 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_value(
         store,
         "nara.scene.tools",
-        toolbar_items(None, false, true, true),
+        toolbar_items(None, false, true, true, false),
     );
     set_value(store, "nara.scene.active_tool", UiValue::U64(TOOL_MOVE));
     set_value(store, "nara.scene.tabs", list([]));
-    set_str(store, "nara.scene.mode", "2D");
     set_str(store, "nara.scene.shading", "Lit");
     set_bool(store, "nara.scene.can_shade", false);
     set_str(store, "nara.scene.hud_badge", "2D · Move");

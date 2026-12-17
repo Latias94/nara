@@ -262,6 +262,12 @@ impl Geometry<'_> {
     fn primitive(&mut self, primitive: OverlayPrimitive3d, dim_alpha: f32) {
         use OverlayPrimitive3d::*;
         match primitive {
+            Orientation {
+                right,
+                up,
+                forward,
+                scale,
+            } => self.orientation(right, up, forward, scale),
             Line {
                 from, to, stroke, ..
             } => self.line([from, to], stroke, dim_alpha),
@@ -318,6 +324,33 @@ impl Geometry<'_> {
             } => {
                 self.cube(center, half_extent, rotation, color, dim_alpha);
             }
+        }
+    }
+
+    fn orientation(&mut self, right: Vec3, up: Vec3, forward: Vec3, scale: f32) {
+        if self.half_size_px.min_element() < 50. * scale {
+            return;
+        }
+        let size = self.half_size_px;
+        let center = Vec2::ONE - Vec2::splat(46. * scale) / size;
+        let clip = |point: Vec2| (center + point * scale / size).extend(0.5).extend(1.);
+        let colors = [
+            Color::rgb(1., 0.13, 0.13),
+            Color::rgb(0.16, 0.92, 0.29),
+            Color::rgb(0.13, 0.44, 1.),
+        ];
+        let mut axes = [0, 1, 2];
+        axes.sort_by(|&a, &b| forward[b].total_cmp(&forward[a]));
+        for axis in axes {
+            let end = Vec2::new(right[axis], up[axis]) * 30.;
+            let stroke = OverlayStroke::new(colors[axis], 2. * scale);
+            self.line_clip([clip(Vec2::ZERO), clip(end)], stroke, 0.);
+            let cap = Vec2::Y * 0.6;
+            self.line_clip(
+                [clip(end - cap), clip(end + cap)],
+                OverlayStroke::new(colors[axis], 6. * scale),
+                0.,
+            );
         }
     }
 

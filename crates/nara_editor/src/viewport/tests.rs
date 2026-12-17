@@ -253,6 +253,29 @@ fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
     }
 }
 
+#[test]
+fn camera_wireframe_has_body_frustum_and_up_triangle() {
+    use nara_editor_gizmo::{OverlayFrame3d, OverlayPrimitive3d};
+    let mut frame = OverlayFrame3d::default();
+    spatial::camera_wireframe(
+        &mut frame,
+        nara_core::Mat4::IDENTITY,
+        OverlayStroke::new(Color::rgb(1., 0.6, 0.), 1.),
+    );
+    assert!(matches!(
+        frame.primitives[0],
+        OverlayPrimitive3d::BoxWire { .. }
+    ));
+    assert_eq!(
+        frame
+            .primitives
+            .iter()
+            .filter(|primitive| matches!(primitive, OverlayPrimitive3d::Line { .. }))
+            .count(),
+        11
+    );
+}
+
 fn scene_pane() -> (
     fret_host::session::HostedSurface,
     fret_data::patch::MountedBlueprint,
