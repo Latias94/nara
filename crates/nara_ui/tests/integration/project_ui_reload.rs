@@ -25,6 +25,7 @@ use nara_ui::{
     },
     mount_ui_asset,
 };
+use skrifa::{FontRef, MetadataProvider};
 
 const HUD_FILE: &str = "hud.fret";
 const STATUS_FILE: &str = "panels/status.fret";
@@ -163,8 +164,9 @@ fn assert_composition(document: &mut UiDocument, ime: &ImeQuery) {
     );
     assert_eq!(document.ime_query().as_ref(), Some(ime));
 
-    let fallback = ttf_parser::Face::parse(CALLSIGN_FONT, 0).unwrap();
-    let expected = ['中', '继'].map(|ch| fallback.glyph_index(ch).unwrap().0);
+    let fallback = FontRef::new(CALLSIGN_FONT).unwrap();
+    let charmap = fallback.charmap();
+    let expected = ['中', '继'].map(|ch| u16::try_from(charmap.map(ch).unwrap().to_u32()).unwrap());
     let drawn: Vec<_> = document
         .draw_list()
         .glyphs()

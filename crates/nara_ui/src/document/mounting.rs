@@ -200,8 +200,19 @@ impl UiDocument {
         template: &str,
         bindings: FretHostBindings,
     ) -> Result<Self, UiAssetError> {
+        let bundle = FretBundle::from_fretb(bytes, &Default::default())?;
+        Self::from_bundle_with_bindings(&bundle, template, bindings)
+    }
+
+    /// Mounts a template from a verified image with an explicit host allowlist.
+    /// Each mount validates the supplied names and owns its tree and data store.
+    pub fn from_bundle_with_bindings(
+        bundle: &FretBundle,
+        template: &str,
+        bindings: FretHostBindings,
+    ) -> Result<Self, UiAssetError> {
         let program = BundleProgram {
-            image: FretBundle::from_fretb(bytes, &Default::default())?,
+            image: bundle.clone(),
             bindings: Arc::new(bindings),
             internal_row_entries: Arc::default(),
         };

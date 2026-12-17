@@ -11,7 +11,7 @@ use fret_core::{
     input::Modifiers,
     observe::{CoreFrameStats, InvalidationCause, UiObserver},
 };
-use fret_data::DataStore;
+use fret_data::{DataStore, runtime::FretBundle};
 use fret_devtools::{FrameCounters, LayoutBlame};
 use nara_app::{
     App, CoreStage, FrameIntent, FrameIntentSet, Plugin, PluginCategory, PluginDeclaration,
@@ -158,9 +158,10 @@ impl Plugin for UiDebugHudPlugin {
             .into(),
             ..Default::default()
         };
-        let metrics = UiDocument::from_fretb_with_bindings(FRETB, "Metrics", bindings.clone())
+        let bundle = FretBundle::from_fretb(FRETB, &Default::default()).map_err(setup_error)?;
+        let metrics = UiDocument::from_bundle_with_bindings(&bundle, "Metrics", bindings.clone())
             .map_err(setup_error)?;
-        let inspector = UiDocument::from_fretb_with_bindings(FRETB, "Inspector", bindings)
+        let inspector = UiDocument::from_bundle_with_bindings(&bundle, "Inspector", bindings)
             .map_err(setup_error)?;
         app.init_resource::<RenderDiagnostics>()?
             .init_resource::<DebugDrawLayers>()?

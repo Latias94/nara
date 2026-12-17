@@ -1,5 +1,46 @@
 use super::*;
-use crate::{FontFace, Ui};
+use crate::{FontFace, FontFaceError, Ui};
+
+#[test]
+fn font_admission_distinguishes_bad_indices_missing_names_and_malformed_tables() {
+    use FontFaceError::{FaceIndexOutOfBounds, Malformed, MissingFamilyName};
+
+    assert_eq!(
+        FontFace::validate_bytes(frame::FIRA_SANS, 1),
+        Err(FaceIndexOutOfBounds {
+            requested: 1,
+            faces: 1
+        })
+    );
+    let mut collection = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+    assert_eq!(FontFace::validate_bytes(&collection, 2), Err(Malformed));
+    collection.extend_from_slice(&[0; 8]);
+    assert_eq!(
+        FontFace::validate_bytes(&collection, 2),
+        Err(FaceIndexOutOfBounds {
+            requested: 2,
+            faces: 2
+        })
+    );
+
+    for (tag, error) in [
+        (b"name", MissingFamilyName),
+        (b"cmap", Malformed),
+        (b"head", Malformed),
+        (b"hhea", Malformed),
+        (b"maxp", Malformed),
+    ] {
+        let mut font = frame::FIRA_SANS.to_vec();
+        let record = font[12..]
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .find(|r| &r[..4] == tag)
+            .unwrap();
+        record[12..16].fill(0); // Truncate just this table in the SFNT directory.
+        assert_eq!(FontFace::validate_bytes(&font, 0), Err(error), "{tag:?}");
+    }
+}
 
 #[test]
 fn global_and_document_font_ids_survive_ten_remounts_and_snapshots() {

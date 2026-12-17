@@ -35,10 +35,9 @@ nara_scene = { workspace = true, optional = true }
 nara_ui_derive = { workspace = true, optional = true }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
 serde = { workspace = true, optional = true }
-swash = { workspace = true, optional = true }
+skrifa = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing = { workspace = true, optional = true }
-ttf-parser = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true, features = ["counters"] }
 
 [dev-dependencies]
@@ -52,10 +51,12 @@ tempfile.workspace = true
 default = ["runtime"]
 a11y = ["runtime", "dep:fret-a11y"]
 audio = ["dep:nara_audio"]
+# Opt in to ICU dictionary segmentation for word boundaries.
+complex-scripts = ["fret-core/complex-scripts"]
 debug-hud = ["wgpu", "dep:fret-devtools", "nara_render_core/debug-draw", "nara_render_core/render-diagnostics"]
-font = ["dep:swash", "dep:ttf-parser"]
+font = ["dep:skrifa"]
 fret-assets = ["dep:fret-data", "dep:nara_asset"]
-fret-source = ["runtime", "fret-data/source", "fret-data/hot-reload"]
+fret-source = ["runtime", "fret-data/source"]
 fret-authoring = [
     "fret-source",
     "fret-data/atlas",

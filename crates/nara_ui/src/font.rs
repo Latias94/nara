@@ -1,7 +1,11 @@
 use std::sync::Arc;
 
+use skrifa::raw::{
+    CollectionRef, FontRef, ReadError, TableProvider,
+    tables::cmap::PlatformId,
+    types::{NameId, Version16Dot16},
+};
 use thiserror::Error;
-use ttf_parser::{Face, FaceParsingError, PlatformId, cmap::Format, name_id};
 
 pub const MAX_FONT_CONTAINER_BYTES: usize = 32 * 1024 * 1024;
 
@@ -105,43 +109,41 @@ fn validate_face(bytes: &[u8], face_index: u32) -> Result<String, FontFaceError>
     if bytes.is_empty() {
         return Err(FontFaceError::Empty);
     }
-    if let Some(face_count) = ttf_parser::fonts_in_collection(bytes) {
-        let table_bytes = usize::try_from(face_count)
-            .ok()
-            .and_then(|count| count.checked_mul(4))
-            .and_then(|length| length.checked_add(12))
-            .ok_or(FontFaceError::Malformed)?;
-        if table_bytes > bytes.len() {
-            return Err(FontFaceError::Malformed);
-        }
-    }
-    let parsed = Face::parse(bytes, face_index).map_err(|error| match error {
-        FaceParsingError::FaceIndexOutOfBounds => FontFaceError::FaceIndexOutOfBounds {
+    let face = FontRef::from_index(bytes, face_index).map_err(|error| match error {
+        ReadError::InvalidCollectionIndex(_) => FontFaceError::FaceIndexOutOfBounds {
             requested: face_index,
-            faces: ttf_parser::fonts_in_collection(bytes).unwrap_or(1),
+            faces: CollectionRef::new(bytes).map_or(1, |collection| collection.len()),
         },
         _ => FontFaceError::Malformed,
     })?;
-    let family_name = preferred_family_name(&parsed).ok_or(FontFaceError::MissingFamilyName)?;
-    swash::FontRef::from_index(bytes, face_index as usize).ok_or(FontFaceError::Malformed)?;
+    // FontRef reads tables lazily. Check the mandatory face metrics before admission.
+    let head = face.head().map_err(|_| FontFaceError::Malformed)?;
+    face.hhea().map_err(|_| FontFaceError::Malformed)?;
+    let maxp = face.maxp().map_err(|_| FontFaceError::Malformed)?;
+    if !(16..=16384).contains(&head.units_per_em())
+        || !matches!(head.index_to_loc_format(), 0 | 1)
+        || !matches!(
+            maxp.version(),
+            Version16Dot16::VERSION_0_5 | Version16Dot16::VERSION_1_0
+        )
+        || maxp.num_glyphs() == 0
+    {
+        return Err(FontFaceError::Malformed);
+    }
+    let family_name = preferred_family_name(&face).ok_or(FontFaceError::MissingFamilyName)?;
     // Fontique needs a nominal character map to register the face for shaping.
-    let has_unicode_cmap = parsed.tables().cmap.is_some_and(|map| {
-        (0..map.subtables.len())
-            .filter_map(|index| map.subtables.get(index))
-            .any(|table| {
-                table.is_unicode()
-                    && (table.platform_id != PlatformId::Unicode
-                        || matches!(table.encoding_id, 0..=4 | 6))
-                    && matches!(
-                        table.format,
-                        Format::ByteEncodingTable(_)
-                            | Format::SegmentMappingToDeltaValues(_)
-                            | Format::TrimmedTableMapping(_)
-                            | Format::TrimmedArray(_)
-                            | Format::SegmentedCoverage(_)
-                            | Format::ManyToOneRangeMappings(_)
-                    )
-            })
+    let cmap = face.cmap().map_err(|_| FontFaceError::Malformed)?;
+    let has_unicode_cmap = cmap.encoding_records().iter().any(|record| {
+        let Ok(table) = record.subtable(cmap.offset_data()) else {
+            return false;
+        };
+        match (record.platform_id(), record.encoding_id()) {
+            (PlatformId::Unicode, 0..=4 | 6) | (PlatformId::Windows, 1) => {
+                matches!(table.format(), 0 | 4 | 6 | 10 | 12 | 13)
+            }
+            (PlatformId::Windows, 10) => matches!(table.format(), 12 | 13),
+            _ => false,
+        }
     });
     if !has_unicode_cmap {
         return Err(FontFaceError::Malformed);
@@ -163,14 +165,34 @@ pub enum FontFaceError {
     ContainerTooLarge { actual: usize, maximum: usize },
 }
 
-fn preferred_family_name(face: &Face<'_>) -> Option<String> {
-    [name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY]
+fn preferred_family_name(face: &FontRef<'_>) -> Option<String> {
+    let names = face.name().ok()?;
+    let data = names.string_data().as_bytes();
+    [NameId::TYPOGRAPHIC_FAMILY_NAME, NameId::FAMILY_NAME]
         .into_iter()
         .find_map(|wanted| {
-            face.names()
-                .into_iter()
-                .filter(|name| name.name_id == wanted)
-                .filter_map(|name| name.to_string())
+            names
+                .name_record()
+                .iter()
+                .filter(|name| name.name_id() == wanted)
+                .filter(|name| {
+                    matches!(
+                        (name.platform_id(), name.encoding_id()),
+                        (0, _) | (3, 0 | 1 | 10)
+                    )
+                })
+                .filter_map(|name| {
+                    // Skip truncated or invalid UTF-16 rather than admitting a lossy family name.
+                    let start = name.string_offset().to_u32() as usize;
+                    let bytes = data.get(start..start + usize::from(name.length()))?;
+                    let (pairs, []) = bytes.as_chunks::<2>() else {
+                        return None;
+                    };
+                    let units = pairs.iter().copied().map(u16::from_be_bytes);
+                    char::decode_utf16(units)
+                        .collect::<Result<String, _>>()
+                        .ok()
+                })
                 .find(|name| !name.trim().is_empty())
         })
 }
