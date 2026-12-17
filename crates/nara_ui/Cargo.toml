@@ -41,6 +41,9 @@ tracing = { workspace = true, optional = true }
 ttf-parser = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true, features = ["counters"] }
 
+[dev-dependencies]
+nara_app = { workspace = true, features = ["tasks"] }
+
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 nara_asset = { workspace = true, features = ["hot-reload"] }
 tempfile.workspace = true
@@ -48,6 +51,7 @@ tempfile.workspace = true
 [features]
 default = ["runtime"]
 a11y = ["runtime", "dep:fret-a11y"]
+audio = ["dep:nara_audio"]
 debug-hud = ["wgpu", "dep:fret-devtools", "nara_render_core/debug-draw", "nara_render_core/render-diagnostics"]
 font = ["dep:swash", "dep:ttf-parser"]
 fret-assets = ["dep:fret-data", "dep:nara_asset"]
@@ -71,7 +75,6 @@ runtime = [
     "dep:fret-core",
     "dep:fret-render",
     "dep:nara_app",
-    "dep:nara_audio",
     "nara_asset/cooked",
     "nara_asset/runtime",
     "dep:nara_core",

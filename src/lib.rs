@@ -327,6 +327,8 @@ pub mod prelude {
         WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
         WorldPartitionPlugin, WorldPartitionState,
     };
+    #[cfg(all(feature = "presentation-ui", feature = "audio"))]
+    pub use nara_ui::UiSounds;
     #[cfg(feature = "debug-hud")]
     pub use nara_ui::{DebugHudConfig, DebugHudModifiers, DebugHudShortcut, UiDebugHudPlugin};
     #[cfg(feature = "runtime-ui")]
@@ -341,9 +343,7 @@ pub mod prelude {
         mount_ui_asset,
     };
     #[cfg(feature = "presentation-ui")]
-    pub use nara_ui::{
-        UiInputSeat, UiInputSeats, UiNavigationRepeatSettings, UiPointerState, UiSounds,
-    };
+    pub use nara_ui::{UiInputSeat, UiInputSeats, UiNavigationRepeatSettings, UiPointerState};
     #[cfg(feature = "ui-source")]
     pub use nara_ui::{compile_fretb, parse_blueprint};
     #[cfg(feature = "render-3d")]

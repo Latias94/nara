@@ -4,6 +4,7 @@ use fret_core::{ChangeSource, InputEvent, PointerId, SeatId, UiAction, input::Ui
 use nara_app::{
     App, CoreStage::First, FrameIntent, PluginError, diagnostics::emit_diagnostic_to_tracing,
 };
+#[cfg(feature = "audio")]
 use nara_audio::{AudioBusId, AudioClip, AudioMixer};
 use nara_core::{Diagnostic, DiagnosticSeverity};
 use nara_ecs::{
@@ -311,9 +312,11 @@ impl ScreenRoutes {
 }
 
 /// Ready audio clips bound to authored Fret cue names.
+#[cfg(feature = "audio")]
 #[derive(Default, Resource)]
 pub struct UiSounds(BTreeMap<String, AudioClip>);
 
+#[cfg(feature = "audio")]
 impl UiSounds {
     pub fn insert(&mut self, name: impl Into<String>, clip: AudioClip) -> Option<AudioClip> {
         self.0.insert(name.into(), clip)
@@ -328,11 +331,12 @@ pub struct UiCueEvent {
 }
 
 pub(crate) fn install(app: &mut App, ui: &Ui) -> Result<(), PluginError> {
+    #[cfg(feature = "audio")]
+    app.init_resource::<UiSounds>()?;
     app.init_resource::<UiInputSeat>()?
         .init_resource::<UiInputSeats>()?
         .init_resource::<UiPointerState>()?
         .init_resource::<UiNavigationRepeatSettings>()?
-        .init_resource::<UiSounds>()?
         .init_resource::<ScreenRoutes>()?
         .init_resource::<world::WorldUiRoutes>()?
         .add_message::<UiCueEvent>()?
@@ -388,7 +392,9 @@ struct Output<'w> {
     commit_origins: Option<ResMut<'w, crate::binding::CommitOrigins>>,
     cues: MessageWriter<'w, UiCueEvent>,
     rumble: MessageWriter<'w, GamepadRumble>,
+    #[cfg(feature = "audio")]
     sounds: Res<'w, UiSounds>,
+    #[cfg(feature = "audio")]
     mixer: Option<ResMut<'w, AudioMixer>>,
 }
 
@@ -456,16 +462,19 @@ impl Output<'_> {
             }
         }
         for cue in document.drain_cues() {
-            let sound = document
+            #[cfg(feature = "audio")]
+            let audio_started = document
                 .resources()
                 .sounds
                 .get(cue.cue.0.as_str())
-                .or_else(|| self.sounds.0.get(cue.cue.0.as_str()));
-            let audio_started = sound.is_some_and(|clip| {
-                self.mixer
-                    .as_mut()
-                    .is_some_and(|mixer| mixer.play_one_shot(clip, &AudioBusId::SFX).is_ok())
-            });
+                .or_else(|| self.sounds.0.get(cue.cue.0.as_str()))
+                .is_some_and(|clip| {
+                    self.mixer
+                        .as_mut()
+                        .is_some_and(|mixer| mixer.play_one_shot(clip, &AudioBusId::SFX).is_ok())
+                });
+            #[cfg(not(feature = "audio"))]
+            let audio_started = false;
             if cue.source_kind == ChangeSource::Gamepad
                 && let Some(command) = gamepad.and_then(|gamepad| haptic_pulse(gamepad, cue.haptic))
             {

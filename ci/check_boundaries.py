@@ -1102,6 +1102,11 @@ def main(argv=None):
         "--features", "desktop",
     )
     check_fret_authoring()
+    check_dependencies(
+        "nara", re.compile(r"^(?:nara_audio|kira|symphonia(?:-.*)?)$"),
+        "--no-default-features", "--features", "presentation-ui", *wasm, edges="normal",
+        required=("nara_ui",),
+    )
     check_dependencies("nara_ui", SHIPPING_BANS, "--no-default-features", "--features", "runtime", "--target", "all")
     check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit|nara_render_data)$"), "--all-features", "--target", "all")
     check_dependencies("nara_scene_data", re.compile(r"^(?:nara_animation|spade|wgpu|winit)$"), "--all-features", "--target", "all")

@@ -204,11 +204,12 @@ fn embedded_binary_mount_binds_externs_and_emits_declared_actions() {
     );
 }
 
-#[test]
-fn runtime_load_rejects_colliding_audio_links_before_decoding_them() {
+fn load_with_audio_links(
+    paths: &[&str],
+) -> Result<nara_asset::Handle<nara_ui::UiDocumentAsset>, nara_asset::AssetLoadError> {
     use nara_app::App;
     use nara_asset::{
-        AssetAppExt, AssetLoadError, AssetPlugin, AssetProductRef, AssetSourcePath, NpakEntryKind,
+        AssetAppExt, AssetPlugin, AssetProductRef, AssetSourcePath, NpakEntryKind,
         RuntimeAssetMode, RuntimeAssetSource,
         fret::{FretAssetLink, FretDocumentAsset},
         load_asset_product_sync,
@@ -219,9 +220,9 @@ fn runtime_load_rejects_colliding_audio_links_before_decoding_them() {
 
     let id = "0193a100-1111-7000-8000-000000000251".parse().unwrap();
     let audio = AssetProductRef::primary("0193a100-1111-7000-8000-000000000252".parse().unwrap());
-    let links = ["audio/click.ogg", "assets/audio/click.wav"]
-        .into_iter()
-        .map(|name| {
+    let links = paths
+        .iter()
+        .map(|&name| {
             (
                 AssetSourcePath::new(name).unwrap(),
                 FretAssetLink {
@@ -252,11 +253,23 @@ fn runtime_load_rejects_colliding_audio_links_before_decoding_them() {
     ))
     .unwrap();
 
-    let error = load_asset_product_sync::<UiDocumentAsset>(
+    load_asset_product_sync::<UiDocumentAsset>(
         app.world_mut().unwrap(),
         AssetProductRef::primary(id),
     )
-    .unwrap_err();
+}
+
+#[cfg(not(feature = "audio"))]
+#[test]
+fn runtime_load_skips_unavailable_audio_products() {
+    load_with_audio_links(&["audio/click.ogg"]).unwrap();
+}
+
+#[test]
+fn runtime_load_rejects_colliding_audio_links_before_decoding_them() {
+    use nara_asset::AssetLoadError;
+
+    let error = load_with_audio_links(&["audio/click.ogg", "assets/audio/click.wav"]).unwrap_err();
     let AssetLoadError::Decode { source, .. } = error else {
         panic!("expected a typed bundle decode error: {error}");
     };
