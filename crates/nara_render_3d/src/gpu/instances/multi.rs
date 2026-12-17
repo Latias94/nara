@@ -279,11 +279,17 @@ impl MultiExtractor {
                 origin,
             };
             let start = table.live;
-            let mut compatible = self.hosts.remove(&entity.id()).filter(|cached| {
-                cached.start == Some(start)
-                    && cached.count == records.len()
-                    && cached.fingerprint == fingerprint
-            });
+            let previous = self.hosts.remove(&entity.id());
+            let (mut compatible, recycled_dense) = match previous {
+                Some(cached)
+                    if cached.start == Some(start)
+                        && cached.count == records.len()
+                        && cached.fingerprint == fingerprint =>
+                {
+                    (Some(cached), None)
+                }
+                other => (None, other.and_then(|cached| cached.dense)),
+            };
             let dirty_spans = compatible.as_ref().map_or_else(
                 || std::iter::once(0..records.len()).collect(),
                 |cached| multi.instances.dirty_spans_since(cached.revision),
@@ -296,10 +302,18 @@ impl MultiExtractor {
                         .geometry_spans_since(cached.geometry_revision)
                 })
                 .unwrap_or_default();
+            let had_geometry_edits = !geometry.is_empty();
             // Pack rigid bounds once. Sparse geometry updates only touch their own slots.
             let mut dense = match &mut compatible {
                 Some(host) => host.dense.take(),
-                None => (deformation.is_none() && records.len() > 1).then(Vec::new),
+                None if deformation.is_none() && records.len() > 1 => {
+                    let mut rows = recycled_dense.unwrap_or_default();
+                    rows.clear();
+                    rows.try_reserve(records.len())
+                        .map_err(|_| "3D culling bounds")?;
+                    Some(rows)
+                }
+                None => None,
             };
             let mut geometry = geometry.as_slice();
             let coverage = compatible
@@ -444,6 +458,15 @@ impl MultiExtractor {
                 table.live = start + records.len();
             }
             let stable = table.live == start + records.len();
+            if stable
+                && dense.is_none()
+                && compatible.is_some()
+                && deformation.is_none()
+                && records.len() > 1
+                && had_geometry_edits
+            {
+                dense = rebuild_dense_bounds(table, start, records.len())?;
+            }
             let cached = compatible.filter(|_| stable);
             // Material and per-instance coverage changes are handled separately.
             // An incompatible fingerprint may also have replaced a proxy or LOD.
@@ -477,6 +500,32 @@ impl MultiExtractor {
         self.hosts.retain(|_, host| host.seen);
         Ok(())
     }
+}
+
+fn rebuild_dense_bounds(
+    table: &InstanceTable,
+    start: usize,
+    count: usize,
+) -> Result<Option<Vec<InstanceBounds>>, &'static str> {
+    let first = table.order[start];
+    let winding = table.draws[first].winding_variant();
+    let uniform = (0..count).all(|ordinal| {
+        let slot = table.order[start + ordinal];
+        slot == first + ordinal && table.draws[slot].winding_variant() == winding
+    });
+    if !uniform {
+        return Ok(None);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve(count).map_err(|_| "3D culling bounds")?;
+    for ordinal in 0..count {
+        let slot = first + ordinal;
+        let Some(row) = InstanceBounds::new(&table.draws[slot], slot as u32, 0) else {
+            return Ok(None);
+        };
+        rows.push(row);
+    }
+    Ok(Some(rows))
 }
 
 // A compatible host retains its material. Stock masks (including transmission)

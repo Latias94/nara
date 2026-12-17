@@ -700,16 +700,27 @@ struct PoseUploadStats {
 fn pose_changes(
     resident: &[DrawData],
     next: &[DrawData],
-    hints: Option<(&[u64], &[u64])>,
+    mut hints: Option<(&mut [u64], &[u64])>,
 ) -> Vec<Range<usize>> {
     let mut spans: Vec<Range<usize>> = Vec::new();
     let mut count = 0;
-    let hints = hints.filter(|(old, new)| old.len() == next.len() && new.len() == next.len());
+    let hints_valid = hints
+        .as_ref()
+        .is_some_and(|(old, new)| old.len() == next.len() && new.len() == next.len());
+    if !hints_valid {
+        hints = None;
+    }
     for (chunk, data) in next.chunks(64).enumerate() {
         let start = 64 * chunk;
         let range = start..start + data.len();
-        if let Some((old, new)) = hints {
-            if old[range.clone()] == new[range.clone()] && !new[range].contains(&0) {
+        if let Some((old, new)) = hints.as_mut() {
+            let old_chunk = &mut old[range.clone()];
+            let new_chunk = &new[range.clone()];
+            let matched = old_chunk == new_chunk;
+            if !matched {
+                old_chunk.copy_from_slice(new_chunk);
+            }
+            if matched && !new_chunk.contains(&0) {
                 continue;
             }
         } else if let Some(old) = resident.get(range)
@@ -735,6 +746,10 @@ fn pose_changes(
                 count += 1;
             }
             if spans.len() > 16 || count > next.len() / 2 {
+                if let Some((old, new)) = hints.as_mut() {
+                    let tail = start + data.len();
+                    old[tail..].copy_from_slice(&new[tail..]);
+                }
                 return std::iter::once(0..next.len()).collect();
             }
         }
@@ -790,10 +805,17 @@ impl PoseMirror {
         revisions: &[u64],
         mut write: impl FnMut(u64, &[u8]),
     ) -> Result<(), WgpuRenderError> {
-        let spans = pose_changes(&self.resident, data, Some((&self.revisions, revisions)));
         self.resident
             .try_reserve(data.len().saturating_sub(self.resident.len()))
             .map_err(|_| HISTORY_CAPACITY)?;
+        let spans = if self.revisions.len() == revisions.len() && revisions.len() == data.len() {
+            pose_changes(&self.resident, data, Some((&mut self.revisions, revisions)))
+        } else {
+            let spans = pose_changes(&self.resident, data, None);
+            self.revisions.clear();
+            self.revisions.extend_from_slice(revisions);
+            spans
+        };
         self.resident.resize(data.len(), DrawData::zeroed());
         self.stats = PoseUploadStats::default();
         for span in spans {
@@ -803,8 +825,6 @@ impl PoseMirror {
             self.stats.write_calls += 1;
             self.resident[span.clone()].copy_from_slice(&data[span]);
         }
-        self.revisions.clear();
-        self.revisions.extend_from_slice(revisions);
         Ok(())
     }
 }
