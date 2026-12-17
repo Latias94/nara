@@ -222,3 +222,50 @@ fn warm_capacity_and_enqueue_deduplicate_and_keep_material_groups_contiguous() {
     assert_eq!(queue.len(), added);
     assert_eq!(capacity.depth, before_depth);
 }
+
+#[test]
+fn outline_demand_filters_occlusion_variants() {
+    let entry = PsoManifestEntry {
+        tier: MaterialLayoutTier::FullPbr,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: None,
+        passes: PsoPassMask::OUTLINE,
+    };
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: vec![MsaaSamples::Off],
+    };
+    let modes = |demand| {
+        let mut out: Vec<bool> = expand(&entry, &target, false, false, demand)
+            .into_iter()
+            .filter_map(|pass| match pass {
+                PassPipeline::Outline(_, _, occluded) => Some(occluded),
+                _ => None,
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let mut all_modes = modes(None);
+    assert_eq!(all_modes.len(), 16);
+    all_modes.dedup();
+    assert_eq!(all_modes, vec![false, true]);
+    for (outline, expected) in [
+        (OutlineDemand::None, vec![]),
+        (OutlineDemand::Visible, vec![false]),
+        (OutlineDemand::Occluded, vec![true]),
+        (OutlineDemand::Both, vec![false, true]),
+    ] {
+        assert_eq!(
+            modes(Some(PsoPrewarmDemand {
+                outline,
+                ..Default::default()
+            })),
+            expected
+        );
+    }
+}

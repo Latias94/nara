@@ -1636,3 +1636,33 @@ fn step_startup_prewarm_slices_queue_and_skips_cache_hits() {
     assert_eq!(pass.step_startup_prewarm(&gpu, Some(1)).unwrap(), None);
     assert_eq!(pass.gpu.as_ref().unwrap().pipelines.creations.get(), before);
 }
+
+#[test]
+fn set_pso_manifest_with_shaders_resolves_matching_digest_only() {
+    let (manifest, shader) = custom_inventory();
+    let custom_ref = manifest.entries()[0].custom_shader.unwrap();
+    let unknown_ref = nara_asset::AssetProductRef::named(
+        "ca6d2c60-9337-4da3-9fec-e65bb7c43824".parse().unwrap(),
+        "other",
+    )
+    .unwrap();
+    let mut mismatched = manifest.entries()[0];
+    mismatched.shader_digest = Some([0xAB; 32]);
+    let mismatched_manifest = PsoManifest::new([mismatched]).unwrap();
+
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest_with_shaders(
+        manifest,
+        [(custom_ref, shader.clone()), (unknown_ref, shader.clone())],
+    );
+    assert_eq!(
+        pass.startup_prewarm.as_ref().unwrap().shader_counts(),
+        (1, 0)
+    );
+
+    pass.set_pso_manifest_with_shaders(mismatched_manifest, [(custom_ref, shader)]);
+    assert_eq!(
+        pass.startup_prewarm.as_ref().unwrap().shader_counts(),
+        (0, 1)
+    );
+}
