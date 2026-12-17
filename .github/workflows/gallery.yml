@@ -47,6 +47,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - bucket: command_deck_3d
+            slugs: command_deck_3d
+            cache_key: gallery-showcases-3d
           - bucket: render_foundry
             slugs: render_foundry
             cache_key: gallery-showcases-3d
