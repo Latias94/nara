@@ -21,7 +21,6 @@ static NEXT_IMAGE_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 pub struct RenderImageRegistration {
     generation: u64,
     live: Weak<AtomicBool>,
-    #[cfg(feature = "wgpu")]
     epoch_unavailable: Option<Weak<AtomicBool>>,
 }
 
@@ -33,7 +32,6 @@ impl RenderImageRegistration {
 
     #[must_use]
     pub fn is_live(&self) -> bool {
-        #[cfg(feature = "wgpu")]
         if self.epoch_unavailable.as_ref().is_some_and(|unavailable| {
             unavailable
                 .upgrade()
@@ -46,8 +44,8 @@ impl RenderImageRegistration {
             .is_some_and(|live| live.load(Ordering::Acquire))
     }
 
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn bind_presentation_to_epoch(&mut self, unavailable: &Arc<AtomicBool>) {
+    /// Retires this registration copy once `unavailable` is signaled or dropped.
+    pub fn bind_presentation_to_epoch(&mut self, unavailable: &Arc<AtomicBool>) {
         self.epoch_unavailable = Some(Arc::downgrade(unavailable));
     }
 }
@@ -76,7 +74,6 @@ impl RegisteredImage {
         let registration = RenderImageRegistration {
             generation,
             live: Arc::downgrade(&live),
-            #[cfg(feature = "wgpu")]
             epoch_unavailable: None,
         };
         Self {
@@ -132,10 +129,8 @@ impl RenderImageTargets {
             .map(|entry| entry.packet)
     }
 
-    pub(crate) fn registration(
-        &self,
-        packet: RenderImagePacket,
-    ) -> Option<RenderImageRegistration> {
+    #[must_use]
+    pub fn registration(&self, packet: RenderImagePacket) -> Option<RenderImageRegistration> {
         self.images
             .iter()
             .find(|entry| entry.packet == packet)
@@ -299,7 +294,6 @@ impl<'a> RenderFrameBuilder<'a> {
                 submission_id: None,
                 target,
                 image_registration: destination.image_registration,
-                #[cfg(feature = "wgpu")]
                 presentation_epoch: None,
                 logical_target,
                 adapted_from_window: None,
@@ -308,11 +302,9 @@ impl<'a> RenderFrameBuilder<'a> {
                 image_inputs: Arc::default(),
                 explicit_image_inputs: Arc::default(),
                 image_input_packets: Arc::default(),
-                #[cfg(feature = "wgpu")]
                 recorded_images: RecordedFrameImages::default(),
                 world_canvas,
                 captured_time: self.views.captured_time(),
-                #[cfg(feature = "wgpu")]
                 fallback_virtual_time: None,
                 world_origin_offset: self.views.world_origin_offset,
             }));
@@ -342,7 +334,7 @@ impl<'a> RenderFrameBuilder<'a> {
 }
 
 /// Resolves both packet-declared and renderer-discovered reads using the same target graph.
-pub(crate) fn order_target_dependencies<'a>(
+pub fn order_target_dependencies<'a>(
     packets: impl Iterator<Item = &'a RenderFramePacket>,
     dependencies: impl IntoIterator<Item = Result<RenderTargetDependency, RenderFramePacketError>>,
 ) -> Result<Vec<(usize, Vec<RenderImagePacket>)>, RenderFramePacketError> {

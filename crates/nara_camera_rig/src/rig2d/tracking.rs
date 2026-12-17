@@ -5,7 +5,7 @@ use nara_ecs::{
     Res, SystemParam, With, Without,
     bevy_ecs::{change_detection::Tick, lifecycle::Remove},
 };
-use nara_render_core::{RenderViewId, ViewportRect, view::orthographic_half_extents};
+use nara_render_frame::{RenderViewId, ViewportRect, view::orthographic_half_extents};
 use nara_scene::{
     SceneManager, SceneMember,
     spatial::{GlobalTransform2d, InheritedVisibility},

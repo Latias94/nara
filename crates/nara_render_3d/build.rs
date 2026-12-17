@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 #[cfg(feature = "wgpu")]
 fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
-    let core = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
+    let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let pbr = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders.clone(), pbr.clone(), core]);
     let out = write_builtins(&resolver, SHADERS)?;

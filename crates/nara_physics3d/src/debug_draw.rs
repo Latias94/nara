@@ -6,7 +6,7 @@ use std::{
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::{Color, Vec3};
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource};
-use nara_render_core::{
+use nara_render_frame::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers,
     DeveloperDebugGeometry,
 };

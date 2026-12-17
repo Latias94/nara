@@ -18,10 +18,10 @@ use nara_core::{Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, ResMut, Resource, With};
 use nara_input::InputPlugin;
 use nara_render_3d::Camera3d;
-use nara_render_core::{
+use nara_render_data::Projection3d;
+use nara_render_frame::{
     ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewMapping3d, ViewportRect,
 };
-use nara_render_data::Projection3d;
 use nara_scene::{
     FloatingOrigin3d, Name, WorldOriginOffset3d,
     spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, SpatialSet, Transform3d, Visibility},

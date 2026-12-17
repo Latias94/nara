@@ -8,7 +8,7 @@ use nara_physics3d::{
     Physics3dPlugin, PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin, PhysicsPose3d,
     PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d, Sleeping3d, draw_physics_world_3d,
 };
-use nara_render_core::{
+use nara_render_frame::{
     DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry,
 };
 use nara_scene::spatial::Transform3d;

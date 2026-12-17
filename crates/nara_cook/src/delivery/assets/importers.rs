@@ -81,7 +81,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     #[cfg(feature = "2d")]
     nara_render_2d::material::register_wesl_importers(&mut importers)?;
     #[cfg(not(feature = "2d"))]
-    nara_render_core::shader::register_post_process_wesl_importer(&mut importers)?;
+    nara_render_frame::shader::register_post_process_wesl_importer(&mut importers)?;
     #[cfg(feature = "3d")]
     nara_pbr_shader::register_material_3d_wesl_importer(&mut importers)?;
     #[cfg(feature = "3d")]

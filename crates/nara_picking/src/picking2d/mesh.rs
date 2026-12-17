@@ -1,8 +1,8 @@
 use nara_asset::Assets;
 use nara_core::{Affine2, Vec2};
 use nara_ecs::{Entity, With, World};
-use nara_render_core::ExtractedView;
 use nara_render_data::{Pickable2d, RenderLayers};
+use nara_render_frame::ExtractedView;
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 
 use nara_render_2d::{

@@ -8,7 +8,7 @@ use nara_input::{
     ButtonTransitionPhase, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
     InputWindowEvent, MouseButton, TouchPhase,
 };
-use nara_render_core::RenderViewId;
+use nara_render_frame::RenderViewId;
 use nara_window::WindowId;
 
 /// The native pointer or touch contact associated with a scene pick.

@@ -381,6 +381,10 @@ class CoreDependencyTests(unittest.TestCase):
 
     def test_renderer_graphs_reject_inverted_ui_and_dimension_edges(self):
         for owner, forbidden in (
+            ("nara_render_shaders", "wgpu"),
+            ("nara_render_shaders", "nara_render_frame"),
+            ("nara_render_frame", "wgpu"),
+            ("nara_render_frame", "nara_render_core"),
             ("nara_render_core", "nara_ui"),
             ("nara_render_core", "nara_render_2d"),
             ("nara_render_2d", "nara_ui"),
@@ -824,16 +828,16 @@ class PbrBoundaryTests(unittest.TestCase):
             for name in ("material-3d", "scene-3d"):
                 manifest.write_text(f"[features]\n{name} = []\n", encoding="utf-8")
                 with self.assertRaisesRegex(SystemExit, f"declares retired features: {name}"):
-                    check_boundaries.check_pbr_ownership(core)
+                    check_boundaries.check_pbr_ownership(core, core / "shaders")
             manifest.write_text("[features]\n", encoding="utf-8")
             shaders = core / "shaders" / "pbr"
             shaders.mkdir(parents=True)
             (shaders / "mesh.wesl").touch()
             with self.assertRaisesRegex(SystemExit, "belongs in nara_pbr_shader"):
-                check_boundaries.check_pbr_ownership(core)
+                check_boundaries.check_pbr_ownership(core, core / "shaders")
 
     def test_pbr_rejects_renderer_and_ecs_dependencies_on_all_edges(self):
-        for forbidden in ("wgpu", "winit", "nara_ecs", "bevy_ecs", "nara_scene"):
+        for forbidden in ("wgpu", "winit", "nara_render_core", "nara_ecs", "bevy_ecs", "nara_scene"):
             with self.subTest(package=forbidden):
                 def graph(*args, edges):
                     if args == ("-p", "nara_pbr_shader", "--all-features", "--target", "all"):

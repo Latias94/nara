@@ -26,7 +26,7 @@ use nara_cook::{
     process::ProjectTrust,
 };
 use nara_ecs::Resource;
-use nara_render_core::shader::{PostProcessShaderAsset, PostProcessShaderLoader};
+use nara_render_frame::shader::{PostProcessShaderAsset, PostProcessShaderLoader};
 
 const PILOT: &str = "0193f300-657f-7000-8000-000000000001";
 const PNG: &str = "0193a100-1111-7000-8000-000000000001";

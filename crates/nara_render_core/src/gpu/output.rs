@@ -29,6 +29,14 @@ impl PartialEq for WgpuImageOutput {
 }
 
 impl WgpuImageOutput {
+    pub(crate) const fn format_for(packet: crate::RenderImagePacket) -> wgpu::TextureFormat {
+        if packet.is_hdr() {
+            Self::HDR_FORMAT
+        } else {
+            Self::FORMAT
+        }
+    }
+
     pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
     pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 

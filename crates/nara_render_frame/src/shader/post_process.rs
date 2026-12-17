@@ -75,8 +75,8 @@ impl PostProcessShaderAsset {
         self.0.interface.parameters.as_ref()
     }
 
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn scene_inputs(&self) -> post_process::PostProcessSceneInputs {
+    #[must_use]
+    pub fn scene_inputs(&self) -> post_process::PostProcessSceneInputs {
         self.0.interface.scene_inputs
     }
 }

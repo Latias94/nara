@@ -143,9 +143,11 @@ impl RenderInput {
 
     /// Captures post-process settings by camera entity in the packet's view order.
     pub fn capture(world: &World, mut packet: RenderFramePacket) -> Self {
-        packet.world_origin_offset = Some(packet.resolve_world_origin(world));
+        let origin = packet.resolve_world_origin(world);
+        packet.set_world_origin_offset(origin);
         if packet.virtual_time().is_none() {
-            packet.fallback_virtual_time = world.get_resource::<nara_app::VirtualTime>().copied();
+            packet
+                .set_fallback_virtual_time(world.get_resource::<nara_app::VirtualTime>().copied());
         }
         let clear = world
             .get_resource::<ClearColor>()
@@ -901,7 +903,10 @@ impl Renderer {
             };
             let lease = self.resources.textures.acquire(
                 &self.context,
-                PooledTextureDescriptor::target(packet.extent(), packet.format()),
+                PooledTextureDescriptor::target(
+                    packet.extent(),
+                    WgpuImageOutput::format_for(packet),
+                ),
                 recording.work,
             )?;
             Some((packet, WgpuImageOutput::new(lease)?))
@@ -915,7 +920,7 @@ impl Renderer {
         let scene_target = bindings.scene_target()?;
         let mut packet = frame.packet.clone();
         if !packet.image_inputs().is_empty() {
-            packet.bind_recorded_images(images);
+            crate::frame::bind_recorded_images(&mut packet, images);
         }
         let views = packet.views();
         let mut pipeline_frames = HashMap::new();
@@ -1221,10 +1226,12 @@ impl Renderer {
             .iter()
             .map(|&(frame, target)| {
                 let mut frame = frame.clone();
-                frame.packet.submission_id = Some(submission_id);
-                frame.packet.presentation_epoch = Some(crate::frame::PresentationEpoch(
-                    Arc::downgrade(context.unavailable_signal()),
-                ));
+                frame.packet.set_submission(
+                    submission_id,
+                    crate::frame::PresentationEpoch::new(Arc::downgrade(
+                        context.unavailable_signal(),
+                    )),
+                );
                 (frame, target)
             })
             .collect();
@@ -1247,7 +1254,7 @@ impl Renderer {
                     #[cfg(feature = "winit")]
                     Some(JobTarget::Deferred { format, .. }) => *format,
                     None => match frame.packet.target() {
-                        RenderFrameTarget::Image(image) => image.format(),
+                        RenderFrameTarget::Image(image) => WgpuImageOutput::format_for(image),
                         RenderFrameTarget::Window(_) => WgpuImageOutput::FORMAT,
                     },
                 };
@@ -1458,14 +1465,14 @@ impl Renderer {
                     continue;
                 }
                 let mut frame = frame.clone();
-                if frame.packet.image_registration.is_none()
+                if frame.packet.image_registration().is_none()
                     && let RenderFrameTarget::Image(image) = frame.packet.target()
                 {
-                    frame.packet.image_registration = world
+                    *frame.packet.image_registration_mut() = world
                         .get_resource::<crate::RenderImageTargets>()
                         .and_then(|targets| targets.registration(image));
                 }
-                if let Some(registration) = &mut frame.packet.image_registration {
+                if let Some(registration) = frame.packet.image_registration_mut() {
                     registration.bind_presentation_to_epoch(context.unavailable_signal());
                 }
                 if prepare_overlays {

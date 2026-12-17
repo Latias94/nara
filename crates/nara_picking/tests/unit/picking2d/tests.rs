@@ -7,12 +7,12 @@ use nara_input::{
     ButtonTransitionPhase, InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId,
     InputSeatId, InputSet, InputWindowEvent, InputWindowId, MouseButton, TouchPhase,
 };
-use nara_render_core::{
+use nara_render_data::RenderLayers;
+use nara_render_frame::{
     Color, ExtractedView, ExtractedViews, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d,
     ViewportRect, WorldInputMapping2d, build_render_frame_packet_with_world_canvas,
     runtime_integration::publish_presented_world_frame,
 };
-use nara_render_data::RenderLayers;
 use nara_scene::spatial::{SpatialPlugin, Transform2d, Visibility};
 use nara_window::{Window, WindowResolution};
 

@@ -4,7 +4,7 @@ use nara_asset::{
     AssetImporter, ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
     SHADER_3D_EXTENSIONS, SHADER_3D_IMPORTER,
 };
-use nara_render_core::shader::{lower_project_wesl_with, wesl_library_fingerprint_with};
+use nara_render_frame::shader::{lower_project_wesl_with, wesl_library_fingerprint_with};
 
 use crate::{
     MATERIAL_3D_HOOK_ABI_VERSION, Material3dOptions, Material3dShaderAsset, MaterialLayoutTier,

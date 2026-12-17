@@ -17,6 +17,7 @@ nara_physics3d = { workspace = true, optional = true }
 nara_pbr_shader = { workspace = true, optional = true }
 nara_render_3d = { workspace = true, optional = true, features = ["wgpu"] }
 nara_render_core = { workspace = true, optional = true, features = ["wgpu"] }
+nara_render_shaders = { workspace = true, optional = true }
 nara_render_data = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["runtime"] }
 thiserror.workspace = true
@@ -25,7 +26,7 @@ wgpu = { workspace = true, optional = true }
 [features]
 default = ["render"]
 physics = ["dep:nara_physics3d"]
-render = ["dep:bytemuck", "dep:nara_pbr_shader", "dep:nara_render_3d", "dep:nara_render_core", "dep:nara_shader_build", "dep:wgpu"]
+render = ["dep:bytemuck", "dep:nara_pbr_shader", "dep:nara_render_3d", "dep:nara_render_core", "dep:nara_render_shaders", "dep:nara_shader_build", "dep:wgpu"]
 
 [dev-dependencies]
 nara_vfx_3d = { workspace = true, features = ["wgpu"] }

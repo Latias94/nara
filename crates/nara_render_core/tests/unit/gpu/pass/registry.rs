@@ -44,7 +44,10 @@ fn pending_window_submissions_are_bounded_and_consumed_by_exact_stamp() {
         let mut builder = RenderFrameBuilder::new(source, 7, &views);
         builder.add_window(&window, true);
         let mut packet = builder.build().unwrap().packets()[0].clone();
-        packet.submission_id = NonZeroU64::new(submission);
+        packet.set_submission(
+            NonZeroU64::new(submission).unwrap(),
+            crate::frame::PresentationEpoch::new(std::sync::Weak::new()),
+        );
         packet
     };
     let other_packet = packet(other, 1);

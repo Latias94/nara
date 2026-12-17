@@ -6,7 +6,7 @@ use naga::{
 };
 
 use super::{Material3dOptions, MaterialLayoutTier, ShaderCompileError};
-use nara_render_core::material::{
+use nara_render_frame::material::{
     MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_UNIFORM_BYTES, MaterialParameterLayout,
     MaterialUniformField,
     shader::{parameter_kind, validate_parameter_uniform},

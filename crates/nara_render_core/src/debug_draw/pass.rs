@@ -62,17 +62,17 @@ impl RenderPass for DebugDrawPass {
         self.draws.clear();
         let lines_2d = world
             .get_resource::<DebugDraw2d>()
-            .map_or(&[][..], |draw| draw.lines.as_slice());
+            .map_or(&[][..], DebugDraw2d::lines);
         let lines_3d = world
             .get_resource::<DebugDraw3d>()
-            .map_or(&[][..], |draw| draw.lines.as_slice());
+            .map_or(&[][..], DebugDraw3d::lines);
         self.project(Some(world), frame, lines_2d, lines_3d);
         if let Some(generated) = world.get_resource::<DeveloperDebugGeometry>() {
             self.project(
                 Some(world),
                 frame,
-                &generated.two_d.lines,
-                &generated.three_d.lines,
+                generated.two_d.lines(),
+                generated.three_d.lines(),
             );
         }
         if !self.draws.is_empty() {
@@ -90,7 +90,7 @@ impl RenderPass for DebugDrawPass {
             self.draws.clear();
         }
         if let Some(draw) = context.shadow_debug.as_ref() {
-            self.project(None, context.frame, &[], &draw.lines);
+            self.project(None, context.frame, &[], draw.lines());
         }
         if self.draws.is_empty() {
             return Ok(());

@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use super::*;
-use nara_render_core::material::{
+use nara_render_frame::material::{
     MaterialParameterKind, MaterialUniformField, shader::validate_wgsl,
 };
 
@@ -193,7 +193,7 @@ fn direct_and_indirect_lighting_hooks_are_independent_and_require_a_lit_tier() {
 #[cfg(feature = "shader-wesl")]
 #[test]
 fn wesl_lighting_hooks_and_parameter_layout_round_trip_cooked_abi_v1() {
-    use nara_render_core::shader::WeslSource;
+    use nara_render_frame::shader::WeslSource;
 
     let source = format!(
         "struct MaterialParameters {{ tint: vec3f }}
@@ -236,7 +236,7 @@ fn wesl_lighting_hooks_and_parameter_layout_round_trip_cooked_abi_v1() {
 #[cfg(feature = "shader-wesl")]
 #[test]
 fn wesl_fragment_hooks_accept_time_and_per_instance_values_on_every_tier() {
-    use nara_render_core::shader::WeslSource;
+    use nara_render_frame::shader::WeslSource;
 
     let source = r"
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {

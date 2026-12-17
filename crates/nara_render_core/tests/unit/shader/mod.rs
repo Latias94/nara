@@ -35,7 +35,7 @@ fn baseline_wgsl_validation_reports_the_operation_and_fix() {
 #[cfg(feature = "shader-wesl")]
 #[test]
 fn assembled_wesl_reports_the_exact_imported_operation_line() {
-    use super::wesl::{WeslSource, lower_wesl};
+    use super::{WeslSource, lower_wesl};
 
     let entry = WeslSource::new(
         "fx/surface.3d.wesl",

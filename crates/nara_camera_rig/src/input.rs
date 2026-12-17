@@ -7,7 +7,7 @@ use nara_input::{
     ButtonTransitionPhase, InputEdgeKind, InputFrame, InputPointerId, InputSeatId, InputSet,
     InputWindowEvent, InputWindowId, KeyCode, MouseButton, MouseWheelUnit, TouchPhase,
 };
-use nara_render_core::{RenderViewId, WorldPointer};
+use nara_render_frame::{RenderViewId, WorldPointer};
 use nara_window::WindowId;
 
 /// Routes stock controls to one window and seat, optionally restricted to a presented view.

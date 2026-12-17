@@ -20,7 +20,7 @@ private-tempdir = ["dep:tempfile"]
 web-export = ["delivery", "dep:brotli", "dep:flate2", "dep:wasmparser"]
 delivery = [
     "dep:nara_animation",
-    "dep:nara_render_core",
+    "dep:nara_render_frame",
     "dep:nara_ui",
     "private-tempdir",
     "nara_asset/cook",
@@ -48,7 +48,7 @@ nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, features = ["serde"] }
 nara_render_2d = { workspace = true, optional = true, features = ["material-authoring", "shader-wesl"] }
-nara_render_core = { workspace = true, optional = true, features = ["authoring", "material", "shader-wesl"] }
+nara_render_frame = { workspace = true, optional = true, features = ["authoring", "material", "shader-wesl"] }
 nara_render_data = { workspace = true, features = ["authoring"] }
 nara_scene = { workspace = true, features = ["authoring", "cooked"] }
 nara_ui = { workspace = true, optional = true, features = ["font", "fret-authoring"] }
@@ -79,7 +79,7 @@ nara_audio = { workspace = true, features = ["scene-runtime"] }
 nara_content = { workspace = true, features = ["runtime"] }
 nara_ecs.workspace = true
 nara_render_2d = { workspace = true, features = ["runtime"] }
-nara_render_core = { workspace = true, features = ["runtime"] }
+nara_render_frame = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["runtime"] }
 tempfile.workspace = true
 

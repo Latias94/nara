@@ -51,6 +51,8 @@ members = [
     "crates/nara_reflect",
     "crates/nara_reflect_derive",
     "crates/nara_render_core",
+    "crates/nara_render_frame",
+    "crates/nara_render_shaders",
     "crates/nara_shader_build",
     "crates/nara_render_data",
     "crates/nara_render_settings",
@@ -111,6 +113,8 @@ nara_render_3d = { version = "0.1.0", path = "crates/nara_render_3d", default-fe
 nara_ibl_3d = { version = "0.1.0", path = "crates/nara_ibl_3d" }
 nara_gi_3d = { version = "0.1.0", path = "crates/nara_gi_3d" }
 nara_render_core = { version = "0.1.0", path = "crates/nara_render_core" }
+nara_render_frame = { version = "0.1.0", path = "crates/nara_render_frame" }
+nara_render_shaders = { version = "0.1.0", path = "crates/nara_render_shaders" }
 nara_shader_build = { version = "0.1.0", path = "crates/nara_shader_build" }
 nara_render_data = { version = "0.1.0", path = "crates/nara_render_data" }
 nara_render_settings = { version = "0.1.0", path = "crates/nara_render_settings" }

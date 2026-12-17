@@ -101,7 +101,7 @@ fn compile_shaders() -> Result<(), Box<dyn Error>> {
             .join("shaders");
     let render_3d_shaders = dependency_shaders_dir("DEP_NARA_RENDER_3D_SHADERS_SHADERS_DIR")?;
     let pbr_shaders = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
-    let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
+    let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders, render_3d_shaders, pbr_shaders, core_shaders]);
     write_builtins(&resolver, SHADERS)?;
     Ok(())

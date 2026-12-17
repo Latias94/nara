@@ -1,0 +1,13 @@
+[package]
+name = "nara_render_shaders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+links = "nara_render_shaders"
+repository.workspace = true
+description = "Shared stock WESL shader sources and public helper catalog for Nara."
+
+[features]
+default = []
+shader-wesl = []

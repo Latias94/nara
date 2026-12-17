@@ -104,6 +104,8 @@ def check_core_dependency_boundaries():
 
 def check_renderer_boundaries():
     for renderer, banned in (
+        ("nara_render_shaders", "wgpu|winit|nara_render_core|nara_render_frame|nara_shader_build|nara_ui|nara_render_2d|nara_render_3d"),
+        ("nara_render_frame", "wgpu|winit|nara_render_core|nara_ui|nara_render_2d|nara_render_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
         ("nara_render_core", "nara_ui|nara_render_2d|nara_render_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
         ("nara_render_2d", "nara_ui|nara_render_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
         ("nara_ibl_3d", "nara_ui|nara_render_2d|nara_render_3d|nara_world_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d|winit"),
@@ -114,6 +116,11 @@ def check_renderer_boundaries():
         ("nara_world_3d", "nara_ui|nara_render_2d|winit"),
     ):
         check_dependencies(renderer, re.compile(rf"^(?:{banned})$"), "--all-features", "--target", "all")
+    check_dependencies(
+        "nara_render_frame",
+        re.compile(r"^(?:wgpu|winit|nara_render_core|nara_shader_build|nara_render_shaders)$"),
+        "--no-default-features", "--features", "runtime,debug-draw,image,serde", "--target", "all",
+    )
     for profile in ("full-3d", "dev-3d", "3d,gi-3d"):
         check_dependencies(
             "nara", DEPENDENCY_BANS if profile in DEV_PROFILES else SHIPPING_BANS,
@@ -214,7 +221,7 @@ def check_navigation_boundaries():
     )
     # The optional developer overlay shares the CPU drawing queues with other domains.
     check_dependencies("nara_nav", re.compile(presentation), "--all-features", "--target", "all",
-                       allowed=("nara_render_core",))
+                       allowed=("nara_render_frame",))
     for features, banned, baker in (
         (("2d",), runtime_bans, None),
         (("3d",), runtime_bans, None),
@@ -369,13 +376,16 @@ def check_camera_and_picking_boundaries():
     )
 
 
-def check_pbr_ownership(core=Path("crates/nara_render_core")):
+def check_pbr_ownership(
+    core=Path("crates/nara_render_core"),
+    shaders=Path("crates/nara_render_shaders/shaders"),
+):
     features = tomllib.loads((core / "Cargo.toml").read_text(encoding="utf-8"))["features"]
     retired = {"material-3d", "scene-3d"} & features.keys()
     if retired:
         raise SystemExit(f"nara_render_core declares retired features: {', '.join(sorted(retired))}")
-    for shader in sorted((core / "shaders").rglob("*.wesl")):
-        parts = shader.relative_to(core / "shaders").parts
+    for shader in sorted(shaders.rglob("*.wesl")):
+        parts = shader.relative_to(shaders).parts
         if any(part.lower().startswith("pbr") for part in parts):
             raise SystemExit(f"{shader} belongs in nara_pbr_shader")
     check_dependencies(
@@ -383,7 +393,7 @@ def check_pbr_ownership(core=Path("crates/nara_render_core")):
         "--all-features", "--target", "all",
     )
     check_dependencies(
-        "nara_pbr_shader", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs|nara_scene)$"),
+        "nara_pbr_shader", re.compile(r"^(?:wgpu|winit|nara_render_core|nara_ecs|bevy_ecs|nara_scene)$"),
         "--all-features", "--target", "all", edges="normal,build,dev",
     )
 
@@ -424,7 +434,7 @@ def check_play_graph(graph, arguments, *, development=False):
     if authoring and not development:
         raise SystemExit(f"Unexpected authoring features for {' '.join(arguments)}: {sorted(authoring)}")
     if not development:
-        debug = found & {"nara_ui/debug-hud", "nara_render_core/debug-draw", "nara_render_core/gpu-timestamps"}
+        debug = found & {"nara_ui/debug-hud", "nara_render_core/debug-draw", "nara_render_frame/debug-draw", "nara_render_core/gpu-timestamps"}
         if debug:
             raise SystemExit(f"Unexpected debug features for {' '.join(arguments)}: {sorted(debug)}")
     if "--features" in arguments:

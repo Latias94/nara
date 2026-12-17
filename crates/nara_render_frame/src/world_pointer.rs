@@ -668,8 +668,8 @@ pub fn publish_presented_world_frame(
     publish_world_frame(world, packet, mapping, None);
 }
 
-#[cfg(feature = "winit")]
-pub(crate) fn publish_managed_world_frame(
+/// Publishes a camera mapping tied to a window backend presentation stamp.
+pub fn publish_managed_world_frame(
     world: &mut World,
     packet: &RenderFramePacket,
     mapping: Option<WorldInputMapping2d>,

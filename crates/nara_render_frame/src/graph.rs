@@ -149,7 +149,7 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
     }
 
     /// Compiles a graph while keeping attachments with non-ordered producers in exclusive slots.
-    pub(crate) fn compile_with_reuse(
+    pub fn compile_with_reuse(
         &self,
         can_reuse: impl Fn(&D) -> bool,
     ) -> Result<CompiledRenderGraph<D, N>, GraphError> {

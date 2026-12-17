@@ -52,10 +52,3 @@ pub enum MaterialBindingError {
     #[error("material_parameters has a typed layout, use set_parameters or set_parameter_values")]
     TypedUniform,
 }
-
-#[cfg(feature = "wgpu")]
-impl From<MaterialBindingError> for crate::gpu::WgpuRenderError {
-    fn from(error: MaterialBindingError) -> Self {
-        Self::Pass(std::sync::Arc::new(error))
-    }
-}

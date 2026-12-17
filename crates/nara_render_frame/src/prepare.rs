@@ -95,7 +95,7 @@ impl RenderResourceContentHash {
 ///
 /// ```compile_fail
 /// use nara_asset::{AssetSlotRevision, AssetVersion, ImportRecipeDigest};
-/// use nara_render_core::{RenderResourceKey, RenderResourceSnapshot};
+/// use nara_render_frame::{RenderResourceKey, RenderResourceSnapshot};
 ///
 /// fn imported_snapshot(
 ///     key: RenderResourceKey,

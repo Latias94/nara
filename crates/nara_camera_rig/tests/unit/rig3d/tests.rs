@@ -9,7 +9,7 @@ use nara_input::{
     InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId, InputSeatId, InputSet,
     InputWindowEvent, InputWindowId, KeyCode, MouseButton, MouseWheelUnit, TouchPhase,
 };
-use nara_render_core::RenderTarget;
+use nara_render_frame::RenderTarget;
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility};
 use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};

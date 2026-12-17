@@ -21,6 +21,7 @@ nara_ecs = { workspace = true, optional = true }
 nara_ibl_3d = { workspace = true, optional = true }
 nara_pbr_shader = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true }
+nara_render_shaders = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
 nara_scene = { workspace = true, optional = true, features = ["runtime"] }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
@@ -40,7 +41,7 @@ runtime = [
 ]
 wgpu = [
     "runtime", "dep:bitflags", "dep:blake3", "dep:bytemuck", "dep:naga", "dep:nara_animation", "dep:nara_ibl_3d", "dep:nara_pbr_shader",
-    "dep:nara_shader_build", "dep:wesl", "dep:wgpu", "dep:js-sys", "dep:wasm-bindgen",
+    "dep:nara_render_shaders", "dep:nara_shader_build", "dep:wesl", "dep:wgpu", "dep:js-sys", "dep:wasm-bindgen",
     "nara_app/diagnostics", "nara_asset/cooked", "nara_render_core/wgpu", "nara_render_core/image-runtime",
     "nara_render_data/model-scene",
 ]
