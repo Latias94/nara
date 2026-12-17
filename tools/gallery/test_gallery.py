@@ -466,8 +466,10 @@ capture_cmd = "cargo test --locked -- --exact {output_dir}"
                                      "--profile", "wasm-release", "--example", "fixture", "--no-default-features",
                                      "--features", "dev,required", "--message-format=json-render-diagnostics"])
             self.assertEqual(Path(bindgen[1]), artifact)
-            self.assertEqual(optimizer[:5], [str(wasm_opt), "-Oz", "--strip-debug", "--strip-dwarf",
-                                             "--strip-producers"])
+            self.assertEqual(optimizer[:7], [
+                str(wasm_opt), "--remove-unused-module-elements", "--duplicate-function-elimination",
+                "--vacuum", "--strip-debug", "--strip-dwarf", "--strip-producers",
+            ])
             self.assertIn(f'data-wasm-bytes="{artifact.stat().st_size}"',
                           (output / "index.html").read_text(encoding="utf-8"))
             self.assertIn('aria-label="A &lt; B &amp; C"', (output / "index.html").read_text(encoding="utf-8"))

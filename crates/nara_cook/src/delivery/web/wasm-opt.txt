@@ -1,4 +1,6 @@
--Oz
+--remove-unused-module-elements
+--duplicate-function-elimination
+--vacuum
 --strip-debug
 --strip-dwarf
 --strip-producers
