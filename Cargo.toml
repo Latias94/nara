@@ -358,12 +358,12 @@ required-features = ["desktop-winit", "render-3d", "debug-hud"]
 [[example]]
 name = "render_foundry"
 path = "examples/render_foundry/main.rs"
-required-features = ["desktop-winit", "world-3d", "camera-rig-3d", "shader-wesl", "debug-hud", "ui-source"]
+required-features = ["desktop-winit", "world-3d", "camera-rig-3d", "debug-hud"]
 
 [[example]]
 name = "toon_shrine"
 path = "examples/toon_shrine/main.rs"
-required-features = ["desktop-winit", "render-3d", "camera-rig-3d", "debug-hud", "ui-source"]
+required-features = ["desktop-winit", "render-3d", "camera-rig-3d", "debug-hud"]
 
 [[example]]
 name = "archipelago_stress"

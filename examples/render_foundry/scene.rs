@@ -882,16 +882,20 @@ pub fn setup_foundry(
     }
 
     // The retained telemetry document follows a depth-tested WorldUi3d entity.
-    let templates = parse_blueprint(include_str!("foundry.fret"))?;
-    let hud_doc = UiDocument::new(
-        templates.clone(),
+    // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
+    let bundle = nara::ui::data::runtime::FretBundle::from_fretb(
+        include_bytes!("foundry.fretb"),
+        &Default::default(),
+    )?;
+    let hud_doc = UiDocument::from_bundle(
+        &bundle,
         if interactive {
             "FoundryHud"
         } else {
             "GalleryTitle"
         },
     )?;
-    let world_doc = UiDocument::new(templates, "ReactorTelemetry")?;
+    let world_doc = UiDocument::from_bundle(&bundle, "ReactorTelemetry")?;
 
     let (hud_id, world_ui_id) = {
         let mut ui = world.non_send_mut::<Ui>();

@@ -6,8 +6,8 @@ use nara::{
     prelude::*,
     render_core::{ExtractedView, RenderFramePacket, graph::PassId},
     render_wgpu::{
-        GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext, WgpuRenderError,
-        begin_color_pass, wgpu,
+        GpuContext, GpuEpoch, GraphPass, PooledTextureDescriptor, PostProcessPass,
+        RenderPassContext, WgpuRenderError, begin_color_pass, post_process::BindingCache, wgpu,
     },
 };
 
@@ -134,6 +134,8 @@ fn build_ring_strip_mesh(
     vertices
 }
 
+type FeaturePipelineKey = (wgpu::TextureFormat, wgpu::TextureFormat, u32);
+
 fn create_feature_pipeline(
     device: &wgpu::Device,
     label: &str,
@@ -181,59 +183,62 @@ fn create_feature_pipeline(
     } else {
         None
     };
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<FeatureVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &[
-                    wgpu::VertexAttribute {
-                        offset: 0,
-                        shader_location: 0,
-                        format: wgpu::VertexFormat::Float32x3,
-                    },
-                    wgpu::VertexAttribute {
-                        offset: 12,
-                        shader_location: 1,
-                        format: wgpu::VertexFormat::Float32x4,
-                    },
-                ],
-            })],
+    let pipeline = GpuContext::create_render_pipeline(
+        device,
+        &wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<FeatureVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(depth_write_enabled),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                ..Default::default()
+            },
+            multiview_mask: None,
+            cache: None,
         },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: depth_format,
-            depth_write_enabled: Some(depth_write_enabled),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: sample_count,
-            ..Default::default()
-        },
-        multiview_mask: None,
-        cache: None,
-    });
+    );
     (pipeline, layout)
 }
 
@@ -243,12 +248,12 @@ fn create_feature_pipeline(
 pub struct ForcefieldRingFeature {
     time: f32,
     enabled: bool,
+    frame: u64,
+    epoch: Option<GpuEpoch>,
     vertex_buffer: Option<wgpu::Buffer>,
     vertex_count: u32,
-    pipelines: HashMap<
-        (wgpu::TextureFormat, wgpu::TextureFormat, u32),
-        (wgpu::RenderPipeline, wgpu::BindGroupLayout),
-    >,
+    pipelines: HashMap<FeaturePipelineKey, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    bind_groups: BindingCache<(FeaturePipelineKey, wgpu::Buffer), wgpu::BindGroup>,
     prepared_bind_groups: Vec<wgpu::BindGroup>,
 }
 
@@ -262,6 +267,9 @@ impl RenderFeature3d for ForcefieldRingFeature {
     }
 
     fn extract(&mut self, world: &World, _: &[&RenderFramePacket]) {
+        self.frame = self.frame.saturating_add(1);
+        self.bind_groups.prune(self.frame);
+        self.prepared_bind_groups.clear();
         if let Some(config) = world.get_resource::<FoundryConfig>() {
             self.time = config.time_seconds;
             self.enabled = config.forcefield_enabled;
@@ -275,6 +283,11 @@ impl RenderFeature3d for ForcefieldRingFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara::render3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let epoch = gpu.gpu_context().epoch();
+        if self.epoch != Some(epoch) {
+            self.clear_caches();
+            self.epoch = Some(epoch);
+        }
         let view = board.attachments();
         self.prepared_bind_groups.clear();
         if self.vertex_buffer.is_none() {
@@ -287,7 +300,7 @@ impl RenderFeature3d for ForcefieldRingFeature {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            gpu.queue().write_buffer(&buffer, 0, bytes);
+            gpu.write_buffer(&buffer, 0, bytes);
             self.vertex_buffer = Some(buffer);
         }
         let key = (view.color_format, view.depth_format, view.sample_count);
@@ -326,14 +339,22 @@ impl RenderFeature3d for ForcefieldRingFeature {
                 wgpu::BufferUsages::UNIFORM,
                 bytemuck::bytes_of(&uniform),
             )?;
-            let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("foundry.forcefield_ring.bg"),
-                layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
-            });
+            let group = self
+                .bind_groups
+                .get_or_create(&(key, buffer.clone()), self.frame, || {
+                    GpuContext::create_bind_group(
+                        gpu.device(),
+                        &wgpu::BindGroupDescriptor {
+                            label: Some("foundry.forcefield_ring.bg"),
+                            layout,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buffer.as_entire_binding(),
+                            }],
+                        },
+                    )
+                })
+                .clone();
             self.prepared_bind_groups.push(group);
         }
         Ok(())
@@ -367,6 +388,7 @@ impl RenderFeature3d for ForcefieldRingFeature {
     fn clear_caches(&mut self) {
         self.vertex_buffer = None;
         self.pipelines.clear();
+        self.bind_groups.clear();
         self.prepared_bind_groups.clear();
     }
 }
@@ -379,12 +401,12 @@ impl RenderFeature3d for ForcefieldRingFeature {
 pub struct ScannerBeamFeature {
     time: f32,
     enabled: bool,
+    frame: u64,
+    epoch: Option<GpuEpoch>,
     vertex_buffer: Option<wgpu::Buffer>,
     vertex_count: u32,
-    pipelines: HashMap<
-        (wgpu::TextureFormat, wgpu::TextureFormat, u32),
-        (wgpu::RenderPipeline, wgpu::BindGroupLayout),
-    >,
+    pipelines: HashMap<FeaturePipelineKey, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    bind_groups: BindingCache<(FeaturePipelineKey, wgpu::Buffer), wgpu::BindGroup>,
     prepared_bind_group: Option<wgpu::BindGroup>,
 }
 
@@ -400,6 +422,9 @@ impl RenderFeature3d for ScannerBeamFeature {
     }
 
     fn extract(&mut self, world: &World, _: &[&RenderFramePacket]) {
+        self.frame = self.frame.saturating_add(1);
+        self.bind_groups.prune(self.frame);
+        self.prepared_bind_group = None;
         if let Some(config) = world.get_resource::<FoundryConfig>() {
             self.time = config.time_seconds;
             self.enabled = config.scanner_enabled;
@@ -413,6 +438,11 @@ impl RenderFeature3d for ScannerBeamFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara::render3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let epoch = gpu.gpu_context().epoch();
+        if self.epoch != Some(epoch) {
+            self.clear_caches();
+            self.epoch = Some(epoch);
+        }
         let view = board.attachments();
         self.prepared_bind_group = None;
         if self.vertex_buffer.is_none() {
@@ -425,7 +455,7 @@ impl RenderFeature3d for ScannerBeamFeature {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            gpu.queue().write_buffer(&buffer, 0, bytes);
+            gpu.write_buffer(&buffer, 0, bytes);
             self.vertex_buffer = Some(buffer);
         }
         let key = (view.color_format, view.depth_format, view.sample_count);
@@ -458,15 +488,23 @@ impl RenderFeature3d for ScannerBeamFeature {
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&uniform),
         )?;
-        self.prepared_bind_group =
-            Some(gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("foundry.scanner_beam.bg"),
-                layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
-            }));
+        self.prepared_bind_group = Some(
+            self.bind_groups
+                .get_or_create(&(key, buffer.clone()), self.frame, || {
+                    GpuContext::create_bind_group(
+                        gpu.device(),
+                        &wgpu::BindGroupDescriptor {
+                            label: Some("foundry.scanner_beam.bg"),
+                            layout,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buffer.as_entire_binding(),
+                            }],
+                        },
+                    )
+                })
+                .clone(),
+        );
         Ok(())
     }
 
@@ -493,6 +531,7 @@ impl RenderFeature3d for ScannerBeamFeature {
     fn clear_caches(&mut self) {
         self.vertex_buffer = None;
         self.pipelines.clear();
+        self.bind_groups.clear();
         self.prepared_bind_group = None;
     }
 }
@@ -577,16 +616,27 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+type EdgeBindGroupKey = (
+    wgpu::TextureFormat,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::Buffer,
+);
+
 /// L2 `BeforeToneMapping` post-process pass consuming Nara's shared `"3d.depth"` & `"3d.normal"`.
 pub struct TacticalEdgePostProcess {
     only_target: RenderTarget,
     time: f32,
     toon_ink: bool,
+    frame: u64,
+    epoch: Option<GpuEpoch>,
     pipeline: Option<(
         wgpu::TextureFormat,
         wgpu::RenderPipeline,
         wgpu::BindGroupLayout,
     )>,
+    bind_groups: BindingCache<EdgeBindGroupKey, wgpu::BindGroup>,
 }
 
 impl TacticalEdgePostProcess {
@@ -597,12 +647,20 @@ impl TacticalEdgePostProcess {
             only_target,
             time: 0.0,
             toon_ink: false,
+            frame: 0,
+            epoch: None,
             pipeline: None,
+            bind_groups: BindingCache::default(),
         }
     }
 }
 
 impl PostProcessPass for TacticalEdgePostProcess {
+    fn begin_frame(&mut self) {
+        self.frame = self.frame.saturating_add(1);
+        self.bind_groups.prune(self.frame);
+    }
+
     fn required_view_transients(&self) -> &[&'static str] {
         &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL]
     }
@@ -632,6 +690,11 @@ impl PostProcessPass for TacticalEdgePostProcess {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
+        let epoch = context.gpu_context().epoch();
+        if self.epoch != Some(epoch) {
+            self.clear_caches();
+            self.epoch = Some(epoch);
+        }
         let color = pass.read(0)?.target;
         let depth = pass.read(1)?.target;
         let normal = pass.read(2)?.target;
@@ -707,9 +770,9 @@ impl PostProcessPass for TacticalEdgePostProcess {
                         bind_group_layouts: &[Some(&layout)],
                         immediate_size: 0,
                     });
-            let pipeline = context
-                .device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pipeline = GpuContext::create_render_pipeline(
+                context.device,
+                &wgpu::RenderPipelineDescriptor {
                     label: Some("foundry.tactical_edge.pipeline"),
                     layout: Some(&pipeline_layout),
                     vertex: wgpu::VertexState {
@@ -733,7 +796,9 @@ impl PostProcessPass for TacticalEdgePostProcess {
                     multisample: Default::default(),
                     multiview_mask: None,
                     cache: None,
-                });
+                },
+            );
+            self.bind_groups.clear();
             self.pipeline = Some((output.format, pipeline, layout));
         }
 
@@ -751,30 +816,43 @@ impl PostProcessPass for TacticalEdgePostProcess {
             bytemuck::bytes_of(&uniform),
         )?;
         let (_, pipeline, layout) = self.pipeline.as_ref().expect("pipeline initialized");
-        let bind_group = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("foundry.tactical_edge.bg"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(color.view),
+        let bind_group = self.bind_groups.get_or_create(
+            &(
+                output.format,
+                color.view.clone(),
+                depth.view.clone(),
+                normal.view.clone(),
+                uniform_buffer.clone(),
+            ),
+            self.frame,
+            || {
+                GpuContext::create_bind_group(
+                    context.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("foundry.tactical_edge.bg"),
+                        layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(color.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(depth.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(normal.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: uniform_buffer.as_entire_binding(),
+                            },
+                        ],
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(depth.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(normal.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: uniform_buffer.as_entire_binding(),
-                    },
-                ],
-            });
+                )
+            },
+        );
         let mut rpass = begin_color_pass(
             context.encoder,
             output.view,
@@ -782,7 +860,7 @@ impl PostProcessPass for TacticalEdgePostProcess {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         );
         rpass.set_pipeline(pipeline);
-        rpass.set_bind_group(0, &bind_group, &[]);
+        rpass.set_bind_group(0, bind_group, &[]);
         rpass.draw(0..3, 0..1);
         drop(rpass);
         context.record_draw_calls(1);
@@ -791,5 +869,6 @@ impl PostProcessPass for TacticalEdgePostProcess {
 
     fn clear_caches(&mut self) {
         self.pipeline = None;
+        self.bind_groups.clear();
     }
 }

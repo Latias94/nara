@@ -6,7 +6,8 @@ use std::{error::Error, f32::consts::TAU, sync::Arc};
 use nara::{prelude::*, render_wgpu::RenderPassRegistry};
 
 use crate::pipeline::{
-    InkCreasePostProcess, TimeOfDay, ToonMaterial, ToonSettings, ToonShrinePipeline, ToonStyle,
+    InkCreasePostProcess, SHADOW_MAP_SIZE, TimeOfDay, ToonMaterial, ToonSettings,
+    ToonShrinePipeline, ToonStyle,
 };
 
 #[derive(Component)]
@@ -77,7 +78,7 @@ fn sync_hud(settings: &ToonSettings, hud: &mut ShrineHudState) {
     hud.style_line = format!("STYLE: {}", settings.style.label());
     hud.time_line = format!("TIME: {}", settings.time_of_day.label());
     hud.pass_line = format!(
-        "Shadows (2048px): {} | Hull+Crease Ink: {} | Bloom+AgX: {} | FXAA: ON",
+        "Shadows ({SHADOW_MAP_SIZE}px): {} | Hull+Crease Ink: {} | Bloom+AgX: {} | FXAA: ON",
         if settings.shadows_enabled {
             "ON"
         } else {
@@ -783,14 +784,18 @@ pub fn setup_shrine(
         },
     ));
 
-    let templates = parse_blueprint(include_str!("shrine.fret"))?;
+    // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
+    let bundle = nara::ui::data::runtime::FretBundle::from_fretb(
+        include_bytes!("shrine.fretb"),
+        &Default::default(),
+    )?;
     let font = FontFace::from_bytes(
         include!("../../tests/integration/builtin_schema_round_trip_font.rs").to_vec(),
         0,
     )?;
-    let mut hud_doc = UiDocument::new(templates.clone(), "ShrineHud")?;
+    let mut hud_doc = UiDocument::from_bundle(&bundle, "ShrineHud")?;
     hud_doc.register_font_face(&font);
-    let mut tablet_doc = UiDocument::new(templates, "ShrineTablet")?;
+    let mut tablet_doc = UiDocument::from_bundle(&bundle, "ShrineTablet")?;
     tablet_doc.register_font_face(&font);
 
     let (hud_id, tablet_id) = {
