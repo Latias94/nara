@@ -27,6 +27,13 @@ pub(crate) struct Acoustics {
     meter: [Entity; METER_SEGMENTS],
 }
 
+#[derive(Resource, Default)]
+pub(crate) struct SignalCache {
+    from_bits: Option<[u32; 3]>,
+    occluded: Option<bool>,
+    lit_segments: Option<usize>,
+}
+
 impl Acoustics {
     pub(crate) fn toggle_listener(self, world: &mut World) {
         let mut transform = world.get_mut::<Transform3d>(self.listener).unwrap();
@@ -40,32 +47,66 @@ impl Acoustics {
 
     pub(crate) fn draw_signal(self, world: &mut World) {
         let from = world.get::<Transform3d>(self.listener).unwrap().translation;
+        let from_bits = from.to_array().map(f32::to_bits);
         let factor = world
             .get::<AudioOcclusion3d>(self.emitter)
             .unwrap()
             .occlusion_factor;
-        let color = if factor > 0.5 {
-            Finish::VioletLight
-        } else {
-            Finish::MintLight
+        let occluded = factor > 0.5;
+        let lit = (0..METER_SEGMENTS)
+            .filter(|&i| factor * METER_SEGMENTS as f32 > i as f32 + 0.5)
+            .count();
+        let (transform_changed, color_changed, prev_lit) = {
+            let cache = world.resource::<SignalCache>();
+            (
+                cache.from_bits != Some(from_bits),
+                cache.occluded != Some(occluded),
+                cache.lit_segments,
+            )
         };
-        for (i, entity) in self.beam.into_iter().enumerate() {
-            let fraction = SIGNAL_SEGMENTS as f32;
-            let a = from.lerp(SOURCE, i as f32 / fraction);
-            let b = from.lerp(SOURCE, (i as f32 + 0.57) / fraction);
-            world
-                .entity_mut(entity)
-                .insert((beam(a, b, 0.025), color.material()));
+        if !transform_changed && !color_changed && prev_lit == Some(lit) {
+            return;
         }
-        for (i, entity) in self.meter.into_iter().enumerate() {
-            let illuminated = factor * METER_SEGMENTS as f32 > i as f32 + 0.5;
-            let color = if illuminated {
-                Finish::VioletLight
+        let beam_material = color_changed.then(|| {
+            if occluded {
+                Finish::VioletLight.material()
             } else {
-                Finish::Purple
-            };
-            world.entity_mut(entity).insert(color.material());
+                Finish::MintLight.material()
+            }
+        });
+        if transform_changed || color_changed {
+            let fraction = SIGNAL_SEGMENTS as f32;
+            for (i, entity) in self.beam.into_iter().enumerate() {
+                let mut item = world.entity_mut(entity);
+                if transform_changed {
+                    let a = from.lerp(SOURCE, i as f32 / fraction);
+                    let b = from.lerp(SOURCE, (i as f32 + 0.57) / fraction);
+                    item.insert(beam(a, b, 0.025));
+                }
+                if let Some(material) = &beam_material {
+                    item.insert(material.clone());
+                }
+            }
         }
+        if prev_lit != Some(lit) {
+            for (i, entity) in self.meter.into_iter().enumerate() {
+                let illuminated = i < lit;
+                if prev_lit.is_some_and(|prev| (i < prev) == illuminated) {
+                    continue;
+                }
+                let color = if illuminated {
+                    Finish::VioletLight
+                } else {
+                    Finish::Purple
+                };
+                world.entity_mut(entity).insert(color.material());
+            }
+        }
+        *world.resource_mut::<SignalCache>() = SignalCache {
+            from_bits: Some(from_bits),
+            occluded: Some(occluded),
+            lit_segments: Some(lit),
+        };
     }
 }
 

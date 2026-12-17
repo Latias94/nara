@@ -35,15 +35,29 @@ struct AtmosphereRig {
     style: Vec2,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Resource)]
 struct LutWarmup {
     camera: Entity,
     image: Handle<RenderImage2d>,
 }
 
-pub fn stage_interactive_luts(world: &mut World, climate: &SeasonClimate) -> DemoResult<()> {
-    // The stock grading pass caches dual-LUT pairs by image content. Render the other pair
-    // alongside the first window frame so the four LUTs are resident before the HUD is usable.
+#[cfg(target_arch = "wasm32")]
+#[derive(Resource, Clone, Copy)]
+enum LutWarmup {
+    Pending,
+    Staged {
+        camera: Entity,
+        image: Handle<RenderImage2d>,
+        after_frame: u64,
+        after_generation: u64,
+    },
+}
+
+fn spawn_lut_warmup(
+    world: &mut World,
+    climate: &SeasonClimate,
+) -> DemoResult<(Entity, Handle<RenderImage2d>)> {
     let image = RenderImage2d::allocate_handle()?;
     let packet = RenderImagePacket::new(
         image,
@@ -72,10 +86,27 @@ pub fn stage_interactive_luts(world: &mut World, climate: &SeasonClimate) -> Dem
         ))
         .id();
     world.resource_mut::<RenderImageTargets>().insert(packet);
+    Ok((camera, image))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stage_interactive_luts(world: &mut World, climate: &SeasonClimate) -> DemoResult<()> {
+    // The stock grading pass caches dual-LUT pairs by image content. Render the other pair
+    // alongside the first window frame so the four LUTs are resident before the HUD is usable.
+    let (camera, image) = spawn_lut_warmup(world, climate)?;
     world.insert_resource(LutWarmup { camera, image });
     Ok(())
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn stage_interactive_luts(world: &mut World, _climate: &SeasonClimate) -> DemoResult<()> {
+    // Defer the extra 8x8 warmup view until after the first canvas frame has presented so
+    // initial WebGPU startup avoids an extra view graph and pipeline batch on Frame 1.
+    world.insert_resource(LutWarmup::Pending);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn retire_lut_warmup(world: &mut World) {
     if world.resource::<DesktopPresentation>().latest().is_some()
         && let Some(warmup) = world.remove_resource::<LutWarmup>()
@@ -84,6 +115,49 @@ pub fn retire_lut_warmup(world: &mut World) {
         world
             .resource_mut::<RenderImageTargets>()
             .remove(warmup.image);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn retire_lut_warmup(world: &mut World) {
+    let Some(warmup) = world.get_resource::<LutWarmup>() else {
+        return;
+    };
+    let Some(presented) = world
+        .get_resource::<DesktopPresentation>()
+        .and_then(DesktopPresentation::latest)
+    else {
+        return;
+    };
+    match *warmup {
+        LutWarmup::Pending => {
+            world.remove_resource::<LutWarmup>();
+            let climate = world
+                .get_resource::<crate::ShowcaseRevisions>()
+                .map(|rev| rev.climate.clone())
+                .unwrap_or_else(|| world.resource::<SeasonController>().climate());
+            if let Ok((camera, image)) = spawn_lut_warmup(world, &climate) {
+                world.insert_resource(LutWarmup::Staged {
+                    camera,
+                    image,
+                    after_frame: presented.frame_index,
+                    after_generation: presented.surface_generation,
+                });
+            }
+        }
+        LutWarmup::Staged {
+            camera,
+            image,
+            after_frame,
+            after_generation,
+        } if presented.frame_index != after_frame
+            || presented.surface_generation != after_generation =>
+        {
+            world.remove_resource::<LutWarmup>();
+            world.despawn(camera);
+            world.resource_mut::<RenderImageTargets>().remove(image);
+        }
+        LutWarmup::Staged { .. } => {}
     }
 }
 

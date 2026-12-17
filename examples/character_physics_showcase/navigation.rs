@@ -28,6 +28,22 @@ pub(crate) struct Court {
     route: [Entity; ROUTE_SEGMENTS],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RouteSegmentState {
+    Unset,
+    Hidden,
+    Visible([[u32; 3]; 2]),
+}
+
+#[derive(Resource)]
+pub(crate) struct RouteCache([RouteSegmentState; ROUTE_SEGMENTS]);
+
+impl Default for RouteCache {
+    fn default() -> Self {
+        Self([RouteSegmentState::Unset; ROUTE_SEGMENTS])
+    }
+}
+
 impl Court {
     pub(crate) fn toggle_barrier(self, world: &mut World) {
         let mut barrier = world.entity_mut(self.barrier);
@@ -51,19 +67,36 @@ impl Court {
         let count = agent.remaining().len().min(ROUTE_SEGMENTS);
         line[0] = feet;
         line[1..1 + count].copy_from_slice(&agent.remaining()[..count]);
-        for (i, entity) in self.route.into_iter().enumerate() {
-            let mut item = world.entity_mut(entity);
-            let visible = i < count && line[i].distance_squared(line[i + 1]) > 0.013;
-            if visible {
-                let lift = Vec3::Y * 0.031;
-                item.insert((
-                    Visibility::Inherited,
-                    beam(line[i] + lift, line[i + 1] + lift, 0.058),
-                ));
-            } else {
-                item.insert(Visibility::Hidden);
+        world.resource_scope(|world, mut cache: Mut<RouteCache>| {
+            for (i, entity) in self.route.into_iter().enumerate() {
+                let visible = i < count && line[i].distance_squared(line[i + 1]) > 0.013;
+                let next = if visible {
+                    RouteSegmentState::Visible([
+                        line[i].to_array().map(f32::to_bits),
+                        line[i + 1].to_array().map(f32::to_bits),
+                    ])
+                } else {
+                    RouteSegmentState::Hidden
+                };
+                if cache.0[i] == next {
+                    continue;
+                }
+                let prev = cache.0[i];
+                cache.0[i] = next;
+                let mut item = world.entity_mut(entity);
+                if visible {
+                    let lift = Vec3::Y * 0.031;
+                    let transform = beam(line[i] + lift, line[i + 1] + lift, 0.058);
+                    if matches!(prev, RouteSegmentState::Visible(_)) {
+                        item.insert(transform);
+                    } else {
+                        item.insert((Visibility::Inherited, transform));
+                    }
+                } else {
+                    item.insert(Visibility::Hidden);
+                }
             }
-        }
+        });
     }
 
     fn enable_when_landed(self, world: &mut World) {

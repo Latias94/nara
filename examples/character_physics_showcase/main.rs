@@ -54,6 +54,8 @@ fn setup(app: &mut App, target: RenderTarget, verify: bool) -> DemoResult<Arena>
         camera,
     };
     world.insert_resource(arena);
+    world.init_resource::<acoustics::SignalCache>();
+    world.init_resource::<navigation::RouteCache>();
     world.insert_resource(stage::Orbit::new(View::Overview));
     app.add_systems(
         FixedUpdate,
@@ -138,12 +140,15 @@ fn interactive_controls(world: &mut World) {
             .unwrap() = input;
     }
     let delta = world.resource::<VirtualTime>().delta_seconds();
-    let mut camera_orbit = world.resource_mut::<stage::Orbit>();
-    if let Some(view) = view {
-        *camera_orbit = stage::Orbit::new(view);
+    let motion = orbit * delta;
+    if view.is_some() || motion != Vec3::ZERO || world.resource::<stage::Orbit>().is_dirty() {
+        let mut camera_orbit = world.resource_mut::<stage::Orbit>();
+        if let Some(view) = view {
+            *camera_orbit = stage::Orbit::new(view);
+        }
+        let camera_transform = camera_orbit.move_camera(motion);
+        *world.get_mut::<Transform3d>(arena.camera).unwrap() = camera_transform;
     }
-    let camera_transform = camera_orbit.move_camera(orbit * delta);
-    *world.get_mut::<Transform3d>(arena.camera).unwrap() = camera_transform;
 }
 
 fn interactive() -> DemoResult {

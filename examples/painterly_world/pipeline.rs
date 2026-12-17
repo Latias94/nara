@@ -91,6 +91,12 @@ pub struct PainterlySettings {
     pub split_screen: bool,
 }
 
+impl PainterlySettings {
+    const fn is_pbr_split(self) -> bool {
+        matches!(self.style, PainterlyStyle::Pbr) && self.split_screen
+    }
+}
+
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 pub struct PainterlyPostProcess {
@@ -98,20 +104,23 @@ pub struct PainterlyPostProcess {
     lanterns: [Vec3; 3],
     settings: PainterlySettings,
     effect: MultiPassEffect,
+    divider: MultiPassEffect,
 }
 
 impl PainterlyPostProcess {
     pub const ID: PassId = PassId("painterly.post_process");
 
     pub fn new(target: RenderTarget, lanterns: [Vec3; 3]) -> Self {
+        let shader = include_str!("painterly_passes.wgsl");
+        let uniform_size = size_of::<Uniform>() as u64;
         Self {
             target,
             lanterns,
             settings: PainterlySettings::default(),
             effect: MultiPassEffect::new(
                 "painterly",
-                include_str!("painterly_passes.wgsl"),
-                size_of::<Uniform>() as u64,
+                shader,
+                uniform_size,
                 &[MultiPassScratchSpec {
                     half_resolution: false,
                     format: HDR_FORMAT,
@@ -140,6 +149,18 @@ impl PainterlyPostProcess {
                 ],
             )
             .expect("valid painterly stages"),
+            divider: MultiPassEffect::new(
+                "painterly",
+                shader,
+                uniform_size,
+                &[],
+                &[MultiPassStage {
+                    fragment_entry: "split_divider",
+                    inputs: &[GraphRead(0, FLOAT)],
+                    output: None,
+                }],
+            )
+            .expect("valid painterly divider stage"),
         }
     }
 }
@@ -167,20 +188,27 @@ impl PostProcessPass for PainterlyPostProcess {
     }
     fn begin_frame(&mut self) {
         self.effect.begin_frame();
+        self.divider.begin_frame();
     }
     fn plan_view_with_gpu(
         &self,
-        _: &World,
+        world: &World,
         _: &RenderFramePacket,
         _: PooledTextureDescriptor,
         _: &GpuContext,
         invocation: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        let pbr_split = world.resource::<PainterlySettings>().is_pbr_split();
         Ok(invocation.view.map(|v| {
-            self.effect.plan(Extent2d {
+            let extent = Extent2d {
                 width: v.viewport.physical_width,
                 height: v.viewport.physical_height,
-            })
+            };
+            if pbr_split {
+                self.divider.plan(extent)
+            } else {
+                self.effect.plan(extent)
+            }
         }))
     }
     fn prepare(&mut self, world: &World, _frame: &RenderFramePacket) {
@@ -198,11 +226,16 @@ impl PostProcessPass for PainterlyPostProcess {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "missing active 3D view metadata",
             ))?;
-        let settings = Uniform::new(metadata, self.settings, self.lanterns);
-        self.effect.record(context, pass, &settings.to_bytes())
+        let bytes = Uniform::new(metadata, self.settings, self.lanterns).to_bytes();
+        if self.settings.is_pbr_split() {
+            self.divider.record(context, pass, &bytes)
+        } else {
+            self.effect.record(context, pass, &bytes)
+        }
     }
     fn clear_caches(&mut self) {
         self.effect.clear_caches();
+        self.divider.clear_caches();
     }
 }
 
@@ -273,4 +306,15 @@ impl Uniform {
         }
         bytes
     }
+}
+
+#[test]
+fn pbr_split_divider_plans_zero_scratch() {
+    let pass = PainterlyPostProcess::new(RenderTarget::PrimaryWindow, [Vec3::ZERO; 3]);
+    let extent = Extent2d {
+        width: 1280,
+        height: 720,
+    };
+    assert!(pass.divider.plan(extent).is_empty());
+    assert_eq!(pass.effect.plan(extent).len(), 2);
 }

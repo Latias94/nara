@@ -194,16 +194,31 @@ pub fn setup(
     interactive: bool,
 ) -> DemoResult<SceneHandles> {
     let field = Arc::new(build_heightfield()?);
-    app.insert_resource(Island {
-        heightfield: Arc::clone(&field),
-        world_position: [0.0; 3],
-    })?
-    .insert_resource(ShadowConfig3d {
+    #[cfg(target_arch = "wasm32")]
+    let shadow_config = {
+        let tier = RenderQualityTier::Medium;
+        ShadowConfig3d {
+            shadow_distance: 210.0 * tier.shadow_distance_scale(),
+            cascade_resolution: ((2048.0 * tier.shadow_resolution_scale()).round() as u32)
+                .clamp(512, 4096),
+            softness: 1.35,
+            ..Default::default()
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let shadow_config = ShadowConfig3d {
         shadow_distance: 210.0,
         cascade_resolution: 2048,
         softness: 1.35,
         ..Default::default()
-    })?;
+    };
+    app.insert_resource(Island {
+        heightfield: Arc::clone(&field),
+        world_position: [0.0; 3],
+    })?
+    .insert_resource(shadow_config)?;
+    #[cfg(target_arch = "wasm32")]
+    app.insert_resource(GpuDrivenConfig::for_quality_tier(RenderQualityTier::Medium))?;
 
     let world = app.world_mut()?;
     world.spawn(WorldWind3d {
@@ -292,7 +307,7 @@ fn spawn_atmosphere(
         },
     ));
     world.spawn(AmbientLight::default());
-    world.spawn(VolumetricClouds3d {
+    let clouds = VolumetricClouds3d {
         planet_radius: 500_000.0,
         base_altitude: 245.0,
         layer_thickness: 175.0,
@@ -309,8 +324,8 @@ fn spawn_atmosphere(
         temporal_blend: 0.85,
         resolution_scale: 0.5,
         ..Default::default()
-    });
-    world.spawn(VolumetricGodrays3d {
+    };
+    let godrays = VolumetricGodrays3d {
         intensity: 0.22,
         density: 0.025,
         anisotropy: 0.82,
@@ -318,7 +333,23 @@ fn spawn_atmosphere(
         dust_strength: 0.45,
         max_distance: 190.0,
         ..Default::default()
-    });
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (clouds, godrays) = {
+        let tier = RenderQualityTier::Medium;
+        let step_scale = tier.cloud_step_scale();
+        let clouds = VolumetricClouds3d {
+            ray_steps: (42.0 * step_scale).round().clamp(16.0, 56.0) as u32,
+            light_steps: (clouds.light_steps as f32 * step_scale)
+                .round()
+                .clamp(2.0, 8.0) as u32,
+            resolution_scale: (0.5 * tier.cloud_resolution_scale()).clamp(0.25, 1.0),
+            ..clouds
+        };
+        (clouds, godrays.with_quality_tier(tier))
+    };
+    world.spawn(clouds);
+    world.spawn(godrays);
     let active = if preset == Preset::Night {
         Shot::Stars
     } else {
@@ -407,6 +438,12 @@ fn spawn_atmosphere(
                 sun_scattering: Color::rgb(0.016, 0.010, 0.007),
                 ..Default::default()
             },
+            #[cfg(target_arch = "wasm32")]
+            GtaoSettings {
+                half_resolution: RenderQualityTier::Medium.gtao_half_resolution(),
+                ..Default::default()
+            },
+            #[cfg(not(target_arch = "wasm32"))]
             GtaoSettings::default(),
         ))
         .id();
@@ -577,7 +614,11 @@ fn spawn_terrain(world: &mut World, field: &Arc<Heightfield3dAsset>) -> Entity {
     terrain.settings.slope_layer = Some(3);
     terrain.settings.slope_start = 0.20;
     terrain.settings.slope_end = 0.56;
-    terrain.settings.ring_grid_resolution = 128;
+    terrain.settings.ring_grid_resolution = if cfg!(target_arch = "wasm32") {
+        RenderQualityTier::Medium.terrain_ring_resolution()
+    } else {
+        128
+    };
     terrain.settings.lod_rings = 4;
 
     let grass = FoliageField3d {
@@ -603,6 +644,20 @@ fn spawn_terrain(world: &mut World, field: &Arc<Heightfield3dAsset>) -> Entity {
             ..Default::default()
         },
         ..FoliageField3d::new(Arc::clone(field))
+    };
+    #[cfg(target_arch = "wasm32")]
+    let grass = {
+        let mut grass = grass;
+        let tier = RenderQualityTier::Medium;
+        let dist_scale = tier.foliage_distance_scale();
+        let density_scale = tier.foliage_density_scale().max(0.1);
+        grass.settings.max_blades = ((grass.settings.max_blades as f32) * density_scale)
+            .round()
+            .max(1024.0) as u32;
+        grass.settings.spacing /= density_scale.sqrt();
+        grass.settings.view_distance *= dist_scale;
+        grass.settings.lod_distance *= dist_scale;
+        grass
     };
     world
         .spawn((

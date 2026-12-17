@@ -194,6 +194,7 @@ pub(crate) struct Orbit {
     yaw: f32,
     pitch: f32,
     radius: f32,
+    dirty: bool,
 }
 
 impl Orbit {
@@ -206,10 +207,16 @@ impl Orbit {
             yaw: offset.x.atan2(offset.z),
             pitch: (offset.y / radius).asin(),
             radius,
+            dirty: true,
         }
     }
 
+    pub(crate) const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     pub(crate) fn move_camera(&mut self, motion: Vec3) -> Transform3d {
+        self.dirty = false;
         self.yaw += motion.x * 0.95;
         self.pitch = (self.pitch + motion.y * 0.78).clamp(0.10, 1.44);
         self.radius = (self.radius * (motion.z * 1.25).exp()).clamp(3.1, 67.0);
