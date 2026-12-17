@@ -177,6 +177,7 @@ fn configure(app: &mut App, target: RenderTarget, preset: Preset, scripted: bool
             Transform2d::from_translation(START),
             PointLight2d::default().with_color(color).with_radius(96.),
             LightShadow2d::default().with_source_radius(2.),
+            Unlit2d,
             ParticleEmitter2d::new(ParticleEmitterConfig {
                 max_particles: 128,
                 lifetime_range: (0.14..=0.36).into(),
