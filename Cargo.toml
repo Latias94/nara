@@ -373,17 +373,17 @@ required-features = ["desktop-winit", "world-3d", "physics-3d", "camera-rig-3d",
 [[example]]
 name = "painterly_world"
 path = "examples/painterly_world/main.rs"
-required-features = ["desktop-winit", "world-3d", "physics-3d", "debug-hud"]
+required-features = ["desktop-winit", "world-3d", "debug-hud"]
 
 [[example]]
 name = "ghibli_seasons"
 path = "examples/ghibli_seasons/main.rs"
-required-features = ["desktop-winit", "shader-wesl", "world-3d", "gi-3d", "camera-rig-3d", "debug-hud"]
+required-features = ["desktop-winit", "world-3d", "gi-3d", "camera-rig-3d", "debug-hud"]
 
 [[example]]
 name = "character_physics_showcase"
 path = "examples/character_physics_showcase/main.rs"
-required-features = ["desktop-winit", "world-3d", "ragdoll", "nav-3d", "audio-occlusion-3d"]
+required-features = ["desktop-winit", "render-3d", "ragdoll", "nav-3d", "audio-occlusion-3d"]
 
 [[example]]
 name = "external_ui_smoke"
