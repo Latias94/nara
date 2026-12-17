@@ -20,11 +20,6 @@ pub use self::native_pipeline_job::NativePipelineJob;
 #[cfg(feature = "wgpu")]
 pub use validation::{PipelineScope, PipelineValidation};
 
-#[cfg(feature = "wgpu")]
-pub(crate) use nara_shader_build::post_process::{
-    POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture,
-};
-
 #[cfg(test)]
 #[path = "../../tests/unit/shader/mod.rs"]
 mod tests;

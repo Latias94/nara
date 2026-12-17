@@ -51,8 +51,8 @@ pub use allocation::{
     SubmissionSequence,
 };
 pub use cache::{
-    GpuImageCache, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload, RenderPipelineCache,
-    SamplerCache,
+    BindingCache, GpuImageCache, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload,
+    RenderPipelineCache, SamplerCache,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use compute::readback_compute_buffer;
@@ -96,10 +96,9 @@ pub use pass::{
 pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{
     BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
-    CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,
-    FullscreenShader, FxaaSettings, HdrSettings, LutDomain, PostProcessInvocation, PostProcessPass,
+    FxaaSettings, HdrSettings, LutDomain, PostProcessInvocation, PostProcessPass,
     PostProcessShaderDiagnostic, PostProcessStage, PostProcessViewScope, ScreenFadeSettings,
-    SelectionOutline, SharpenSettings, ToneMapping, VignetteSettings,
+    SharpenSettings, ToneMapping, VignetteSettings,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use readback::{FrameReadback, TextureReadback, poll_gpu, readback_rgba8};
@@ -121,6 +120,8 @@ pub use timing::{
     GpuScopeTimings, GpuTimestampProfiler, GpuTimingScope, MAX_PROFILED_SCOPES,
 };
 pub use work::BindGroupKind;
+#[cfg(target_family = "wasm")]
+pub use work::ValidationRedraw;
 #[cfg(not(target_arch = "wasm32"))]
 pub use work::retire_on_worker;
 #[cfg(any(target_os = "windows", target_os = "linux"))]

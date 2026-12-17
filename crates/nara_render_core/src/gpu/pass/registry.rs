@@ -91,45 +91,6 @@ impl RenderPassRegistry {
     /// Maximum number of abandoned offscreen image presentations kept before pruning.
     pub const MAX_RETAINED_IMAGE_OUTPUTS: usize = 64;
 
-    pub(in crate::gpu) fn with_stock_effects() -> Self {
-        use crate::gpu::post_process::{
-            COLOR_GRADING_PASS, FXAA_PASS,
-            effects::{ColorGrading, Fxaa},
-        };
-
-        let mut registry = Self::default();
-        registry.post_process.extend([
-            RegisteredEffect {
-                id: COLOR_GRADING_PASS,
-                pipeline: None,
-                stage: PostProcessStage::AfterToneMapping,
-                pass: Box::new(ColorGrading::default()),
-            },
-            RegisteredEffect {
-                id: FXAA_PASS,
-                pipeline: None,
-                stage: PostProcessStage::AfterToneMapping,
-                pass: Box::new(Fxaa::default()),
-            },
-        ]);
-        use crate::gpu::post_process::{CustomPostProcess, MaterialPass};
-        for stage in [
-            PostProcessStage::BeforeTransparent,
-            PostProcessStage::AfterView,
-            PostProcessStage::BeforeToneMapping,
-            PostProcessStage::AfterBloom,
-            PostProcessStage::AfterToneMapping,
-        ] {
-            registry.post_process.push(RegisteredEffect {
-                id: CustomPostProcess::pass_id(stage),
-                pipeline: None,
-                stage,
-                pass: Box::new(MaterialPass::custom(stage)),
-            });
-        }
-        registry
-    }
-
     pub fn register_view_pass(
         &mut self,
         pipeline: ViewPipelineId,
@@ -277,7 +238,8 @@ impl RenderPassRegistry {
         pass.downcast_mut()
     }
 
-    pub(in crate::gpu) fn post_processes(
+    /// Iterates registered post-process passes in registration order.
+    pub fn post_processes(
         &self,
     ) -> impl Iterator<
         Item = (
@@ -389,6 +351,15 @@ impl RenderPassRegistry {
             {
                 pass.prepare(world, frame);
             }
+        }
+    }
+
+    pub(in crate::gpu) fn collect_post_process_errors(
+        &self,
+        errors: &mut Vec<crate::gpu::PostProcessShaderDiagnostic>,
+    ) {
+        for entry in &self.post_process {
+            entry.pass.collect_diagnostics(errors);
         }
     }
 

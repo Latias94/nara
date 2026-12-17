@@ -3,17 +3,19 @@ use std::mem::size_of;
 use nara_app::VirtualTime;
 use nara_core::{Mat4, Vec4};
 
-use crate::{
+use nara_render_core::{
     ViewMapping2d, ViewportRect,
     gpu::{
         GpuAllocationId, GraphPass, RenderPassContext, ViewFrameContext3d, WgpuRenderError,
+        post_process::{DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL},
         texture_layout_entry,
     },
-    shader::{POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture},
+};
+use nara_shader_build::post_process::{
+    POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture,
 };
 
 use super::{LABEL, binding, buffer_layout};
-use crate::gpu::post_process::{DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL};
 
 const VIEW_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(POST_VIEW_SIZE as u64);
 

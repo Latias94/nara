@@ -653,6 +653,7 @@ fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, 
         ))?
         .add_plugins((
             RenderPlugin::default(),
+            nara::post_process::PostProcessPlugin,
             Camera2dPlugin,
             CameraRig2dPlugin,
             ImagePreparePlugin,

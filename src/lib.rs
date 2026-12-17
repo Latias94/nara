@@ -63,6 +63,8 @@ pub use nara_picking as picking;
 pub use nara_render_2d as render2d;
 #[cfg(any(feature = "render-3d", feature = "camera-rig-3d"))]
 pub mod render3d;
+#[cfg(feature = "render-wgpu")]
+pub use nara_post_process as post_process;
 #[cfg(feature = "render-3d")]
 pub use nara_post_process_3d as post_process3d;
 #[cfg(any(
@@ -79,6 +81,11 @@ pub use nara_render_core as render_core;
 pub use nara_render_host as render_host;
 #[cfg(feature = "render-wgpu")]
 pub mod render_wgpu {
+    pub use nara_post_process::{
+        CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,
+        FullscreenShader, PostProcessPlugin, PostProcessRegistryExt, SelectionOutline,
+        register_stock_post_process,
+    };
     pub use nara_render_core::gpu::*;
     #[cfg(all(
         feature = "desktop-winit",
@@ -266,6 +273,12 @@ pub mod prelude {
     pub use nara_physics3d::{builtin_physics3d_schemas, prelude::*};
     #[cfg(any(feature = "picking-2d", feature = "picking-3d"))]
     pub use nara_picking::prelude::*;
+    #[cfg(feature = "render-wgpu")]
+    pub use nara_post_process::{
+        CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,
+        FullscreenShader, PostProcessPlugin, PostProcessRegistryExt, SelectionOutline,
+        register_stock_post_process,
+    };
     pub use nara_reflect::{RegisterSchema, Schema, SchemaValue, prelude::*};
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::prelude::*;

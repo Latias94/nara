@@ -3248,6 +3248,7 @@ dependencies = [
  "nara_physics2d",
  "nara_physics3d",
  "nara_picking",
+ "nara_post_process",
  "nara_post_process_3d",
  "nara_reflect",
  "nara_render_2d",
@@ -3546,6 +3547,7 @@ dependencies = [
  "nara_editor_core",
  "nara_editor_gizmo",
  "nara_import_baozi",
+ "nara_post_process",
  "nara_project",
  "nara_reflect",
  "nara_render_2d",
@@ -3821,6 +3823,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_post_process"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "encase",
+ "glam 0.34.3",
+ "image",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_render_core",
+ "nara_render_settings",
+ "nara_render_shaders",
+ "nara_shader_build",
+ "nara_window",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "nara_post_process_3d"
 version = "0.1.0"
 dependencies = [
@@ -3830,6 +3854,7 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_pbr_shader",
+ "nara_post_process",
  "nara_render_3d",
  "nara_render_core",
  "nara_render_data",
@@ -3919,6 +3944,7 @@ dependencies = [
  "nara_ecs",
  "nara_input",
  "nara_picking",
+ "nara_post_process",
  "nara_reflect",
  "nara_render_core",
  "nara_render_data",
@@ -3954,6 +3980,7 @@ dependencies = [
  "nara_pbr_shader",
  "nara_physics3d",
  "nara_picking",
+ "nara_post_process",
  "nara_post_process_3d",
  "nara_render_core",
  "nara_render_data",

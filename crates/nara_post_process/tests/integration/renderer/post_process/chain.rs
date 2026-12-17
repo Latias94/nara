@@ -1,8 +1,9 @@
+use nara_post_process::{CustomPostProcess, PostProcessRegistryExt, SelectionOutline};
 use nara_render_core::{
     PostProcessMode, RenderFrameBuilder, RenderFrameSourceGeneration, RenderTargetDependency,
     gpu::{
         ColorGradingLut, ColorGradingSettings, FxaaSettings, LutDomain, PostProcessPass,
-        PostProcessStage, PostProcessViewScope, SelectionOutline,
+        PostProcessStage, PostProcessViewScope,
     },
 };
 
@@ -557,7 +558,7 @@ fn overlay_only_packet(extent: Extent2d) -> RenderFramePacket {
 #[ignore = "requires a native WGPU adapter"]
 fn custom_post_process_skips_overlay_only_targets_by_default() {
     use nara_asset::{Assets, allocate_anonymous_handle};
-    use nara_render_core::{gpu::CustomPostProcess, shader::PostProcessShaderAsset};
+    use nara_render_core::shader::PostProcessShaderAsset;
 
     let extent = Extent2d::new(1, 1).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -614,9 +615,7 @@ fn custom_post_process_skips_overlay_only_targets_by_default() {
 #[ignore = "requires a native WGPU adapter"]
 fn custom_post_process_retains_the_last_good_effect_during_rejection() {
     use nara_asset::{Assets, allocate_anonymous_handle};
-    use nara_render_core::{
-        gpu::CustomPostProcess, material::MaterialParameters, shader::PostProcessShaderAsset,
-    };
+    use nara_render_core::{material::MaterialParameters, shader::PostProcessShaderAsset};
 
     #[derive(MaterialParameters)]
     struct Tint {
@@ -773,9 +772,7 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
 fn custom_post_process_checks_binding_capacity_before_creating_a_candidate() {
     use nara_asset::{Assets, allocate_anonymous_handle};
     use nara_render_core::{
-        gpu::{CustomPostProcess, GpuDeviceRequirements},
-        material::MaterialParameters,
-        shader::PostProcessShaderAsset,
+        gpu::GpuDeviceRequirements, material::MaterialParameters, shader::PostProcessShaderAsset,
     };
 
     #[derive(MaterialParameters)]
@@ -812,6 +809,7 @@ fn custom_post_process_checks_binding_capacity_before_creating_a_candidate() {
     let view = packet.views()[0].id;
     let frame = RenderInput::capture(&world, packet);
     let mut renderer = Renderer::new(gpu);
+    register_stock_post_process(renderer.passes_mut());
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     let draw = |renderer: &mut Renderer, world: &World| {
         target.draw_with_world(renderer, world, &frame).0[0]
@@ -1136,7 +1134,7 @@ fn stock_shader_readback<'a>(
     let pipeline = fullscreen_test_pipeline(
         device,
         target.texture.format(),
-        nara_render_core::shader::builtin::POST_EFFECTS,
+        nara_post_process::shader::builtin::POST_EFFECTS,
         ["vs_main", fragment],
     );
     let view = source.create_view(&Default::default());
@@ -1737,9 +1735,8 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
     #[cfg(feature = "shader-wesl")]
     let authored = {
         use nara_asset::{Assets, allocate_anonymous_handle};
-        use nara_render_core::{
-            gpu::CustomPostProcess,
-            shader::{PostProcessShaderAsset, WeslSource, compile_post_process_wesl},
+        use nara_render_core::shader::{
+            PostProcessShaderAsset, WeslSource, compile_post_process_wesl,
         };
 
         let wgsl = compile_post_process_wesl(

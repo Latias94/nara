@@ -6,6 +6,7 @@ use nara_asset::model::{
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, Schedule, World};
+use nara_post_process::{SelectionOutline, register_stock_post_process};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
     RenderFramePacket, RenderFramePacketError, RenderFrameSourceGeneration, RenderImage2d,
@@ -13,8 +14,7 @@ use nara_render_core::{
     build_image_render_frame_packet,
     gpu::{
         GpuContext, GraphPass, PostProcessPass, PostProcessStage, RenderInput, RenderPassContext,
-        RenderReport, Renderer, WgpuRenderError, begin_color_pass,
-        post_process::{HdrSettings, SelectionOutline},
+        RenderReport, Renderer, WgpuRenderError, begin_color_pass, post_process::HdrSettings,
     },
     graph::PassId,
 };
@@ -51,6 +51,7 @@ fn request_gpu() -> GpuContext {
 
 fn renderer(gpu: &GpuContext, pass: Gpu3dPass) -> Renderer {
     let mut renderer = Renderer::new(gpu.clone());
+    register_stock_post_process(renderer.passes_mut());
     pass.register(renderer.passes_mut()).unwrap();
     renderer
 }

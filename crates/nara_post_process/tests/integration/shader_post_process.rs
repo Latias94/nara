@@ -214,7 +214,6 @@ fn lowered_abi_diagnostics_point_to_the_authored_declaration() {
     assert!(diagnostic.contains("only @group(0)"), "{diagnostic}");
 }
 
-#[cfg(feature = "runtime")]
 #[test]
 fn render_plugin_loads_cooked_shaders_and_rejects_bad_wgsl() {
     use nara_app::{App, RuntimeInstance};
@@ -275,7 +274,7 @@ fn render_plugin_loads_cooked_shaders_and_rejects_bad_wgsl() {
     runtime.finish().unwrap();
 }
 
-#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "requires a native Vulkan WGPU adapter"]
 fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_is_ready() {
@@ -288,11 +287,12 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
         reload_asset_product_sync, set_runtime_asset_source,
     };
     use nara_core::{Color, Mat3};
+    use nara_post_process::{CustomPostProcess, register_stock_post_process};
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin,
         RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
         build_image_render_frame_packet,
-        gpu::{CustomPostProcess, PostProcessStage, RenderInput, Renderer, readback_rgba8},
+        gpu::{PostProcessStage, RenderInput, Renderer, readback_rgba8},
         material::MaterialParameters,
     };
 
@@ -359,6 +359,7 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
     let gpu = crate::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
     assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
     let mut renderer = Renderer::new(gpu);
+    register_stock_post_process(renderer.passes_mut());
     let draw = |renderer: &mut Renderer, runtime: &RuntimeInstance| {
         let world = runtime.world();
         let input = RenderInput::capture(world, packet.clone());

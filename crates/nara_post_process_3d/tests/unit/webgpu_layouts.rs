@@ -10,7 +10,7 @@ fn webgpu_core_post_process_layouts() {
     }
     let display = assert_webgpu_core(
         "stock color grading and other display effects",
-        nara_render_core::shader::builtin::POST_EFFECTS,
+        nara_post_process::shader::builtin::POST_EFFECTS,
         false,
     );
     assert_eq!(

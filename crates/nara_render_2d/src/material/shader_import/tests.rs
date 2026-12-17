@@ -10,12 +10,11 @@ use nara_asset::{
     watch::ProjectImportWatchPlugin,
 };
 use nara_core::Color;
+use nara_post_process::{CustomPostProcess, PostProcessRegistryExt, register_stock_post_process};
 use nara_render_core::{
     ClearColor, Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderImageTargets,
     RenderPlugin, RenderTarget, build_image_render_frame_packet,
-    gpu::{
-        CustomPostProcess, GpuContext, PostProcessStage, RenderInput, Renderer, VignetteSettings,
-    },
+    gpu::{GpuContext, PostProcessStage, RenderInput, Renderer, VignetteSettings},
     material::{MaterialParameters, Vec4},
     shader::PostProcessShaderAsset,
 };
@@ -155,6 +154,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
         )
         .unwrap(),
     );
+    register_stock_post_process(renderer.passes_mut());
     let result = renderer.render_to_image(runtime.world(), &input);
     assert!(
         matches!(result, Err(nara_render_core::gpu::WgpuRenderError::Validation(message))

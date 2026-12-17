@@ -195,6 +195,44 @@ impl PluginGroup for DefaultPlugins {
         let wants_render = has_window || self.render_offscreen;
 
         let plugins = PluginGroupBuilder::new().add_group(MinimalPlugins);
+        #[cfg(feature = "render-wgpu")]
+        let plugins = {
+            #[cfg(all(
+                feature = "desktop-winit",
+                any(
+                    windows,
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "dragonfly",
+                    target_os = "netbsd",
+                    target_os = "openbsd",
+                    all(target_arch = "wasm32", target_os = "unknown")
+                )
+            ))]
+            let windowed = self.window.is_some();
+            #[cfg(not(all(
+                feature = "desktop-winit",
+                any(
+                    windows,
+                    target_os = "macos",
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "dragonfly",
+                    target_os = "netbsd",
+                    target_os = "openbsd",
+                    all(target_arch = "wasm32", target_os = "unknown")
+                )
+            )))]
+            let windowed = false;
+            if windowed || self.render_offscreen {
+                plugins
+                    .add_default::<nara_render_core::RenderPlugin>()
+                    .add_default::<nara_post_process::PostProcessPlugin>()
+            } else {
+                plugins
+            }
+        };
         #[cfg(any(
             feature = "runtime-2d",
             feature = "render-3d",
@@ -332,7 +370,6 @@ impl PluginGroup for DefaultPlugins {
                 ));
                 let plugins = plugins
                     .add_definition(nara_window::plugin(Some(window)))
-                    .add_default::<nara_render_core::RenderPlugin>()
                     .add_default::<nara_render_host::desktop::DesktopPresentationPlugin>();
                 #[cfg(feature = "presentation-2d")]
                 let plugins = plugins
@@ -353,7 +390,6 @@ impl PluginGroup for DefaultPlugins {
             return plugins.add_default::<MissingOffscreenRendererPlugin>();
             #[cfg(feature = "render-wgpu")]
             {
-                let plugins = plugins.add_default::<nara_render_core::RenderPlugin>();
                 #[cfg(feature = "presentation-2d")]
                 let plugins = plugins
                     .add_default::<nara_render_core::image::ImagePreparePlugin>()

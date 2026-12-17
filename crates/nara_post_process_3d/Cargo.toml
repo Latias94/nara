@@ -25,6 +25,7 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 
 [dev-dependencies]
 nara_asset.workspace = true
+nara_post_process.workspace = true
 nara_scene = { workspace = true, features = ["runtime"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]

@@ -19,7 +19,9 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 filter = '''
   (binary_id(/^nara_render_(2d|3d|core)$/) & test(/^gpu::/))
   | (binary_id(=nara_ibl_3d) & test(/^(cache::tests::|ibl_tests::)/))
-  | (binary_id(=nara_render_core::integration) & test(/^(compute_graph|persistent_fields|renderer|shader_post_process)::/))
+  | (binary_id(=nara_render_core::integration) & test(/^(compute_graph|persistent_fields|renderer)::/))
+  | (binary_id(=nara_post_process) & test(/^custom::tests::/))
+  | (binary_id(=nara_post_process::integration) & test(/^(renderer|shader_post_process)::/))
   | (binary_id(=nara_render_host) & test(/^desktop::tests::/))
   | (binary_id(=nara_render_host::integration) & test(/^offscreen_runner::/))
   | binary_id(=nara_render_core::history_capacity)
@@ -83,7 +85,9 @@ inherits = "ci"
 filter = '''
   (binary_id(/^nara_render_(2d|3d|core)$/) & test(/^gpu::/))
   | (binary_id(=nara_ibl_3d) & test(/^(cache::tests::|ibl_tests::)/))
-  | (binary_id(=nara_render_core::integration) & test(/^(compute_graph|persistent_fields|renderer|shader_post_process)::/))
+  | (binary_id(=nara_render_core::integration) & test(/^(compute_graph|persistent_fields|renderer)::/))
+  | (binary_id(=nara_post_process) & test(/^custom::tests::/))
+  | (binary_id(=nara_post_process::integration) & test(/^(renderer|shader_post_process)::/))
   | (binary_id(=nara_render_host) & test(/^desktop::tests::/))
   | (binary_id(=nara_render_host::integration) & test(/^offscreen_runner::/))
   | binary_id(=nara_render_core::history_capacity)

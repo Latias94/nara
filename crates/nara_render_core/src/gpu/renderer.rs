@@ -418,7 +418,7 @@ impl Renderer {
             canvas: CanvasPipelines::default(),
             post_process: SceneComposite::default(),
             plans: Vec::new(),
-            passes: RenderPassRegistry::with_stock_effects(),
+            passes: RenderPassRegistry::default(),
         }
     }
 

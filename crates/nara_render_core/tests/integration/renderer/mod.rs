@@ -22,15 +22,14 @@ use nara_ecs::World;
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderFrameTarget,
     gpu::{
-        GpuContext, PooledTextureDescriptor, RenderInput, RenderPassContext, RenderPassRegistry,
-        RenderReport, RenderTargetView, Renderer, TextureCacheStats, WgpuImageOutput,
-        WgpuNativeWorkStats, WgpuRenderError,
-        post_process::{BloomMode, HdrSettings, ToneMapping},
+        PooledTextureDescriptor, RenderInput, RenderPassContext, RenderPassRegistry,
+        RenderTargetView, Renderer, TextureCacheStats, WgpuImageOutput, WgpuRenderError,
+        post_process::{BloomMode, HdrSettings},
     },
 };
 use nara_render_core::{
     ViewDimension,
-    gpu::{GraphPass, RenderPass, ViewGraph},
+    gpu::{RenderPass, ViewGraph},
 };
 use std::sync::Arc;
 
@@ -39,7 +38,6 @@ const EDITOR_PASS: PassId = PassId("test.editor");
 mod batch;
 #[cfg(all(feature = "image-runtime", feature = "render-prepare"))]
 mod image;
-mod post_process;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]

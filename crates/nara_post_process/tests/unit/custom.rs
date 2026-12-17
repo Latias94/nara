@@ -39,7 +39,7 @@ fn registration_uses_the_same_pass_and_stage_in_app_and_registry() {
         );
     }
     assert!(
-        matches!(registry.register_fullscreen_material::<Material>(), Err(WgpuRenderError::Graph(crate::graph::GraphError::DuplicatePass(id))) if id == expected[0].0)
+        matches!(registry.register_fullscreen_material::<Material>(), Err(WgpuRenderError::Graph(nara_render_core::graph::GraphError::DuplicatePass(id))) if id == expected[0].0)
     );
     assert!(app.register_fullscreen_material::<Material>().is_err());
 }
@@ -63,13 +63,13 @@ fn typed_uniform_size_matches_the_reflected_binding() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
-    use crate::{
+    use nara_core::{Color, Mat4};
+    use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
         RenderTarget, ViewMapping3d, ViewportRect, build_image_render_frame_packet,
     };
-    use nara_core::{Color, Mat4};
 
-    let gpu = crate::prepare_tests::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
+    let gpu = crate::test_support::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
     let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
     let mut world = World::new();
     let shader = nara_asset::allocate_anonymous_handle().unwrap();
