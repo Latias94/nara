@@ -9,7 +9,10 @@ use nara_asset::{
 };
 #[cfg(feature = "baozi-importer")]
 use nara_asset::{AssetScanError, ImportContext, ImportDependencyIo, MODEL_IMPORTER};
-use nara_core::{AssetId, vfs::DirAssetSource};
+use nara_core::{
+    AssetId,
+    vfs::{DirAssetSource, to_slash_path},
+};
 #[cfg(feature = "baozi-importer")]
 use nara_import_baozi::{BaoziImportSettings, ModelImportReport, ModelImportWarning};
 use nara_manifest::{DeliveryAsset, ProjectManifest};
@@ -506,10 +509,8 @@ impl Inspection {
                     .any(|entry| {
                         let relative = Path::new(entry)
                             .strip_prefix(self.directory.root())
-                            .ok()
-                            .and_then(Path::to_str)
-                            .unwrap_or(entry)
-                            .replace('\\', "/");
+                            .map(to_slash_path)
+                            .unwrap_or_else(|_| to_slash_path(entry));
                         relevant(&relative, path.as_str(), &sidecar)
                     })
             })

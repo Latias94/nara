@@ -4,7 +4,6 @@ use std::{
     io::{self, PipeReader, PipeWriter, Read},
     mem::{offset_of, size_of, size_of_val},
     os::windows::{
-        ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::ExitStatusExt,
     },
@@ -37,6 +36,8 @@ use windows_sys::Win32::{
         },
     },
 };
+
+use nara_core::vfs::encode_wide_nul;
 
 use crate::windows_command_line::encode_command_line;
 
@@ -181,8 +182,8 @@ pub(super) fn spawn(
     stdout: PipeWriter,
     stderr: PipeWriter,
 ) -> io::Result<Process> {
-    let application = wide(executable.as_os_str())?;
-    let directory = wide(directory.as_os_str())?;
+    let application = encode_wide_nul(executable)?;
+    let directory = encode_wide_nul(directory)?;
     let mut command_line = encode_command_line(executable, arguments)?;
     let environment = (!environment.is_empty())
         .then(|| environment_block(environment))
@@ -264,7 +265,7 @@ fn environment_block(overrides: &[(&str, &OsStr)]) -> io::Result<Vec<u16>> {
     for (mut name, value) in variables {
         name.push("=");
         name.push(value);
-        block.extend(wide(&name)?);
+        block.extend(encode_wide_nul(&name)?);
     }
     block.push(0);
     Ok(block)
@@ -383,18 +384,6 @@ impl Drop for Attributes<'_> {
         // SAFETY: The list is initialized and its storage is still live.
         unsafe { DeleteProcThreadAttributeList(self.pointer) };
     }
-}
-
-fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
-    let mut units: Vec<_> = value.encode_wide().collect();
-    if units.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "process input contains a NUL",
-        ));
-    }
-    units.push(0);
-    Ok(units)
 }
 
 fn check(result: i32) -> io::Result<()> {

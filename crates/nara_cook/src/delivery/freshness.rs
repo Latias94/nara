@@ -10,7 +10,10 @@ use nara_asset::{
     cook::{ContentFingerprint, DependencyFingerprint, DependencyManifest},
     source::{ProjectAssetSource, SourceDirectory, StagedSourceFile},
 };
-use nara_core::{AssetId, vfs::DirAssetSource};
+use nara_core::{
+    AssetId,
+    vfs::{DirAssetSource, to_slash_path},
+};
 use nara_manifest::ProjectDelivery;
 use serde::{Deserialize, Serialize};
 
@@ -493,7 +496,7 @@ fn relative_asset_root(project: &Path, asset_root: &Path) -> io::Result<AssetSou
     } else {
         asset_root
     };
-    AssetSourcePath::new(relative.to_string_lossy().replace('\\', "/")).map_err(io::Error::other)
+    AssetSourcePath::new(to_slash_path(relative)).map_err(io::Error::other)
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {

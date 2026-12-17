@@ -17,9 +17,11 @@ pub use native::{
     DirAssetSource, open_and_read_bounded, open_regular, read_bounded, sync_file_path,
     sync_parent_directory, wait_for_lock, write_atomic, write_atomic_ephemeral,
 };
+#[cfg(windows)]
+pub use native_path::encode_wide_nul;
 #[cfg(any(unix, windows))]
 pub use native_path::{
-    canonical_path, is_link, join_native_path, same_path, strip_verbatim_prefix,
+    canonical_path, is_link, join_native_path, same_path, strip_verbatim_prefix, to_slash_path,
 };
 
 /// Bounds readers without filesystem metadata, including in-memory manifests.

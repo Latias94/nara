@@ -374,3 +374,88 @@ impl Drop for TempFileGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_lock_succeeds_without_retry() {
+        let mut attempts = 0;
+        assert!(
+            wait_for_lock(
+                || {
+                    attempts += 1;
+                    Ok(())
+                },
+                || false,
+            )
+            .unwrap()
+        );
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn wait_for_lock_retries_would_block_then_succeeds() {
+        let mut attempts = 0;
+        assert!(
+            wait_for_lock(
+                || {
+                    attempts += 1;
+                    if attempts <= 2 {
+                        Err(fs::TryLockError::WouldBlock)
+                    } else {
+                        Ok(())
+                    }
+                },
+                || false,
+            )
+            .unwrap()
+        );
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn wait_for_lock_stops_before_trying() {
+        assert!(
+            !wait_for_lock(|| panic!("lock attempt must not run after stop"), || true).unwrap()
+        );
+    }
+
+    #[test]
+    fn wait_for_lock_stops_after_would_block() {
+        let mut attempts = 0;
+        let mut stop_checks = 0;
+        assert!(
+            !wait_for_lock(
+                || {
+                    attempts += 1;
+                    Err(fs::TryLockError::WouldBlock)
+                },
+                || {
+                    stop_checks += 1;
+                    stop_checks > 1
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(attempts, 1);
+        assert_eq!(stop_checks, 2);
+    }
+
+    #[test]
+    fn wait_for_lock_propagates_errors() {
+        let error = wait_for_lock(
+            || {
+                Err(fs::TryLockError::Error(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "lock failed",
+                )))
+            },
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "lock failed");
+    }
+}

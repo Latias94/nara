@@ -2,7 +2,6 @@ use std::{
     fs::{self, File},
     io,
     os::windows::{
-        ffi::OsStrExt as _,
         fs::MetadataExt as _,
         io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
     },
@@ -30,6 +29,8 @@ use windows_sys::Win32::{
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
+
+use nara_core::vfs::encode_wide_nul;
 
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const DRIVE_FIXED: u32 = 3;
@@ -64,7 +65,7 @@ impl PrivateDirectory {
     pub(super) fn open(path: PathBuf, create: bool) -> io::Result<Self> {
         verify_local_volume(&path)?;
         let owner_sid = current_user_sid()?;
-        let wide = wide_path(&path)?;
+        let wide = encode_wide_nul(&path)?;
         if create {
             let security = owner_security(&owner_sid)?;
             // SAFETY: The path is terminated and both the attributes and descriptor stay live.
@@ -92,7 +93,7 @@ impl PrivateDirectory {
     }
 
     pub(super) fn open_file(&self, name: &str) -> io::Result<File> {
-        let wide = wide_path(&self.path.join(name))?;
+        let wide = encode_wide_nul(self.path.join(name))?;
         let file = open_handle(
             &wide,
             GENERIC_READ,
@@ -106,7 +107,7 @@ impl PrivateDirectory {
     }
 
     pub(super) fn create_file(&self, name: &str) -> io::Result<File> {
-        let wide = wide_path(&self.path.join(name))?;
+        let wide = encode_wide_nul(self.path.join(name))?;
         let security = owner_security(&self.owner_sid)?;
         let file = open_handle(
             &wide,
@@ -162,18 +163,6 @@ fn open_handle(
     }
     // SAFETY: On success CreateFileW returns a new owned handle.
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
-}
-
-fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
-    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "control path contains a NUL",
-        ));
-    }
-    wide.push(0);
-    Ok(wide)
 }
 
 struct LocalAllocation(*mut std::ffi::c_void);
@@ -355,7 +344,7 @@ mod tests {
             security_descriptor(&format!("O:{owner}D:P(A;;FA;;;{owner})(A;;FR;;;WD)")).unwrap();
 
         let public_dir = root.join("public");
-        let wide = wide_path(&public_dir).unwrap();
+        let wide = encode_wide_nul(&public_dir).unwrap();
         // SAFETY: The path and owner security descriptor stay live throughout the call.
         assert_ne!(
             unsafe { CreateDirectoryW(wide.as_ptr(), &security.attributes()) },
@@ -366,7 +355,7 @@ mod tests {
 
         let private_path = root.join("private");
         let directory = PrivateDirectory::open(private_path.clone(), true).unwrap();
-        let path = wide_path(&private_path.join("record.json")).unwrap();
+        let path = encode_wide_nul(private_path.join("record.json")).unwrap();
         let file = open_handle(
             &path,
             GENERIC_READ | GENERIC_WRITE,

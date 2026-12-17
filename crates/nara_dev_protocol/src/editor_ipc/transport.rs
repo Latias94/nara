@@ -41,6 +41,7 @@ use self::{
 
 pub use discovery::{discovery_path, workspace_hash};
 
+// Framed editor IPC needs polling headroom beyond the fixed-size Play authentication budget.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_FRAME_TIME: Duration = Duration::from_secs(30);

@@ -15,6 +15,7 @@ pub(super) const MAGIC: &[u8; 4] = b"NDC1";
 pub(super) const TOKEN_BYTES: usize = 32;
 pub(super) const TOKEN_LINE_BYTES: usize = TOKEN_BYTES * 2 + 1;
 pub(super) const PROOF_BYTES: usize = TOKEN_BYTES / 2;
+// Fixed-size Play authentication is quick; framed editor IPC allows a longer polling budget.
 pub(super) const AUTH_TIMEOUT: Duration = Duration::from_millis(500);
 const HANDSHAKE_BYTES: usize = MAGIC.len() + PROOF_BYTES;
 const PENDING_CAPACITY: usize = 8;

@@ -10,7 +10,7 @@ use std::{
 };
 
 use nara_asset::{AssetProductRef, SCENE_IMPORTER, source::LinkedSourceEntry};
-use nara_core::vfs::join_native_path;
+use nara_core::vfs::{join_native_path, to_slash_path};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema};
 use nara_render_data::{LightCookie3d, LightmapAtlas3d, RenderLayers};
@@ -299,14 +299,12 @@ fn bake(
     let assets = if let Some(selector) = &options.scene {
         let path = Path::new(selector);
         let selector = if path.is_absolute() {
-            path.canonicalize()
-                .map_err(io_at(path, "resolve the scene path"))?
-                .strip_prefix(&project)
-                .map_err(invalid)?
-                .to_string_lossy()
-                .replace('\\', "/")
+            let absolute = path
+                .canonicalize()
+                .map_err(io_at(path, "resolve the scene path"))?;
+            to_slash_path(absolute.strip_prefix(&project).map_err(invalid)?)
         } else {
-            selector.replace('\\', "/")
+            to_slash_path(selector)
         };
         vec![index.resolve_scoped(&selector)?]
     } else if let Some(delivery) = manifest
@@ -426,7 +424,7 @@ fn bake(
         };
         if !options.dry_run {
             // Recovery and publication can repair a sidecar orphan observed by the initial scan.
-            let meta = scene.meta.to_string_lossy().replace('\\', "/");
+            let meta = to_slash_path(&scene.meta);
             report.diagnostics.retain(|diagnostic| {
                 diagnostic.code != "nara.assets.orphan_sidecar"
                     || diagnostic.path.as_deref() != Some(&meta)

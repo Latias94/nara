@@ -146,6 +146,7 @@ fn link_error() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::{sync_directory_handle, sync_file_path};
 
     #[test]
     fn publish_dir_noreplace_rejects_existing_empty_directory_and_publishes_fresh() {
@@ -163,5 +164,56 @@ mod tests {
         publish_dir_noreplace(&staging, &target).unwrap();
         assert!(!staging.exists());
         assert_eq!(fs::read(target.join("file.txt")).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn file_identity_and_nofollow_open_distinguish_files() {
+        let root = tempfile::tempdir().unwrap();
+        let first_path = root.path().join("first.txt");
+        let second_path = root.path().join("second.txt");
+        fs::write(&first_path, b"first").unwrap();
+        fs::write(&second_path, b"second").unwrap();
+
+        let first = fs::File::open(&first_path).unwrap();
+        let first_again = fs::File::open(&first_path).unwrap();
+        let second = fs::File::open(&second_path).unwrap();
+        assert_eq!(
+            FileIdentity::of(&first).unwrap(),
+            FileIdentity::of(&first_again).unwrap()
+        );
+        assert!(same_file(&first, &first_again).unwrap());
+        assert_ne!(
+            FileIdentity::of(&first).unwrap(),
+            FileIdentity::of(&second).unwrap()
+        );
+        assert!(!same_file(&first, &second).unwrap());
+
+        let opened = open_nofollow_options()
+            .read(true)
+            .open(&first_path)
+            .unwrap();
+        assert!(opened.metadata().unwrap().is_file());
+    }
+
+    #[test]
+    fn sync_file_path_flushes_existing_file_and_reports_missing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("data.bin");
+        fs::write(&path, b"data").unwrap();
+        sync_file_path(&path).unwrap();
+        assert_eq!(
+            sync_file_path(&root.path().join("missing.bin"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn sync_directory_handle_accepts_real_directory_with_both_policies() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = SafeDir::open_root(root.path()).unwrap();
+        sync_directory_handle(&directory.handle, false).unwrap();
+        sync_directory_handle(&directory.handle, true).unwrap();
     }
 }

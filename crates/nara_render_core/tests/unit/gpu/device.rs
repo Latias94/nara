@@ -43,6 +43,62 @@ fn browser_preserves_supported_requirements_and_rejects_unavailable_ones() {
 }
 
 #[test]
+#[cfg(not(target_family = "wasm"))]
+fn gpu_env_config_resolves_memory_hints() {
+    use wgpu::MemoryHints;
+
+    let saving = GpuEnvConfig {
+        memory_saving: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        saving.resolve_memory_hints(MemoryHints::Performance),
+        MemoryHints::MemoryUsage
+    ));
+    assert!(matches!(
+        saving.resolve_memory_hints(MemoryHints::MemoryUsage),
+        MemoryHints::MemoryUsage
+    ));
+    assert!(matches!(
+        saving.resolve_memory_hints(MemoryHints::Manual {
+            suballocated_device_memory_block_size: 1..2,
+        }),
+        MemoryHints::Manual {
+            suballocated_device_memory_block_size,
+        } if suballocated_device_memory_block_size == (1..2)
+    ));
+    assert!(matches!(
+        GpuEnvConfig::default().resolve_memory_hints(MemoryHints::Performance),
+        MemoryHints::Performance
+    ));
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn gpu_env_config_parses_flags_without_mutating_process_environment() {
+    use std::env::VarError;
+
+    for name in ["NARA_WGPU_FORCE_FALLBACK", "NARA_WGPU_MEMORY_SAVING"] {
+        assert!(!parse_env_flag(name, Err(&VarError::NotPresent)).unwrap());
+        assert!(!parse_env_flag(name, Ok("0")).unwrap());
+        assert!(parse_env_flag(name, Ok("1")).unwrap());
+        for value in ["", "true", "2", " 1", "1 "] {
+            assert!(matches!(
+                parse_env_flag(name, Ok(value)),
+                Err(WgpuRenderError::Device(message))
+                    if message == format!("{name} must be either 0 or 1")
+            ));
+        }
+        let error = VarError::NotUnicode("invalid".into());
+        assert!(matches!(
+            parse_env_flag(name, Err(&error)),
+            Err(WgpuRenderError::Device(message))
+                if message == format!("{name} must be either 0 or 1")
+        ));
+    }
+}
+
+#[test]
 #[ignore = "requires a native WGPU adapter"]
 fn independent_instances_have_distinct_bindings_and_reject_old_map_buffers() {
     let first = isolated_gpu(None, Default::default());

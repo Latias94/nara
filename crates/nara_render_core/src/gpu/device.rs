@@ -799,16 +799,15 @@ pub struct GpuEnvConfig {
 impl GpuEnvConfig {
     /// Parses `NARA_WGPU_FORCE_FALLBACK` and `NARA_WGPU_MEMORY_SAVING`.
     pub fn from_env() -> Result<Self, WgpuRenderError> {
-        let env_flag = |name: &str| match std::env::var(name).as_deref() {
-            Ok("1") => Ok(true),
-            Ok("0") | Err(std::env::VarError::NotPresent) => Ok(false),
-            _ => Err(WgpuRenderError::Device(format!(
-                "{name} must be either 0 or 1"
-            ))),
-        };
         Ok(Self {
-            force_fallback_adapter: env_flag("NARA_WGPU_FORCE_FALLBACK")?,
-            memory_saving: env_flag("NARA_WGPU_MEMORY_SAVING")?,
+            force_fallback_adapter: parse_env_flag(
+                "NARA_WGPU_FORCE_FALLBACK",
+                std::env::var("NARA_WGPU_FORCE_FALLBACK").as_deref(),
+            )?,
+            memory_saving: parse_env_flag(
+                "NARA_WGPU_MEMORY_SAVING",
+                std::env::var("NARA_WGPU_MEMORY_SAVING").as_deref(),
+            )?,
         })
     }
 
@@ -827,6 +826,20 @@ impl GpuEnvConfig {
         } else {
             requested
         }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_env_flag(
+    name: &str,
+    value: Result<&str, &std::env::VarError>,
+) -> Result<bool, WgpuRenderError> {
+    match value {
+        Ok("1") => Ok(true),
+        Ok("0") | Err(std::env::VarError::NotPresent) => Ok(false),
+        _ => Err(WgpuRenderError::Device(format!(
+            "{name} must be either 0 or 1"
+        ))),
     }
 }
 

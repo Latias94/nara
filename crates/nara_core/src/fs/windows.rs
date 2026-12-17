@@ -4,7 +4,7 @@ use std::{
     io,
     mem::{offset_of, size_of},
     os::windows::{
-        ffi::{OsStrExt as _, OsStringExt as _},
+        ffi::OsStringExt as _,
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
@@ -37,6 +37,7 @@ use windows_sys::{
 };
 
 use super::{SafeDirEntry, link_error};
+use crate::vfs::encode_wide_nul;
 
 #[path = "writable/windows.rs"]
 mod writable;
@@ -72,16 +73,8 @@ pub(super) fn open_file(parent: &File, name: &str) -> io::Result<File> {
 }
 
 pub(super) fn publish_dir_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    let wide = |path: &Path| -> io::Result<Vec<u16>> {
-        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-        if units.contains(&0) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        units.push(0);
-        Ok(units)
-    };
-    let source = wide(source)?;
-    let destination = wide(destination)?;
+    let source = encode_wide_nul(source)?;
+    let destination = encode_wide_nul(destination)?;
     // SAFETY: Both buffers are NUL-terminated and live until MoveFileW returns.
     if unsafe { MoveFileW(source.as_ptr(), destination.as_ptr()) } == 0 {
         return Err(io::Error::last_os_error());

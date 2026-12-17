@@ -64,7 +64,9 @@ fn spawn_decoder(
     state: &Arc<DecoderState>,
     run: impl FnOnce(&DecoderState) + Send + 'static,
 ) -> Result<Thread, AudioStreamError> {
-    let mut threads = DECODER_THREADS.lock().unwrap();
+    let mut threads = DECODER_THREADS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if threads.workers.len() + usize::from(threads.joining) >= MAX_DECODER_THREADS {
         return Err(AudioStreamError::DecoderCapacity {
             limit: MAX_DECODER_THREADS,
@@ -120,7 +122,10 @@ fn reap_decoders() {
         threads.joining = true;
         drop(threads);
         let _ = worker.handle.join();
-        DECODER_THREADS.lock().unwrap().joining = false;
+        DECODER_THREADS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .joining = false;
     }
 }
 

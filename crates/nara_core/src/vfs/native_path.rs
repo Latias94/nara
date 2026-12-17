@@ -1,8 +1,31 @@
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
 };
 use std::{fs, io};
+
+/// Converts a native path to the slash-separated spelling used by portable asset paths.
+pub fn to_slash_path(path: impl AsRef<Path>) -> String {
+    path.as_ref().to_string_lossy().replace('\\', "/")
+}
+
+/// Encodes an OS string as NUL-terminated UTF-16, rejecting interior NUL code units.
+#[cfg(windows)]
+pub fn encode_wide_nul(value: impl AsRef<OsStr>) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut units: Vec<_> = value.as_ref().encode_wide().collect();
+    if units.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "value contains an interior NUL",
+        ));
+    }
+    units.push(0);
+    Ok(units)
+}
 
 /// Joins a path that can contain portable separators to a native filesystem path.
 /// Windows verbatim paths require native separators, including in the joined suffix.
@@ -129,5 +152,46 @@ fn drive_and_unc_verbatim_paths_convert_for_external_tools() {
     assert_eq!(
         strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\project")),
         Path::new(r"\\server\share\project")
+    );
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn slash_paths_normalize_backslashes_without_changing_slashes() {
+    assert_eq!(to_slash_path(r"assets\scene/file"), "assets/scene/file");
+    assert_eq!(to_slash_path("assets/scene/file"), "assets/scene/file");
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn wide_nul_encoding_appends_terminator() {
+    assert_eq!(
+        encode_wide_nul("hello").unwrap(),
+        [104, 101, 108, 108, 111, 0]
+    );
+    assert_eq!(encode_wide_nul("").unwrap(), [0]);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn wide_nul_encoding_rejects_interior_nul() {
+    for value in ["\0hello", "he\0llo", "hello\0"] {
+        assert_eq!(
+            encode_wide_nul(value).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn wide_nul_encoding_preserves_os_code_units() {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    let units = [0x4e16, 0xd83d, 0xde80, 0xd800];
+    let value = OsString::from_wide(&units);
+    assert_eq!(
+        encode_wide_nul(value).unwrap(),
+        [0x4e16, 0xd83d, 0xde80, 0xd800, 0]
     );
 }
