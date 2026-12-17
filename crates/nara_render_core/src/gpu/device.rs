@@ -70,6 +70,9 @@ pub struct GpuDeviceRequirements {
     pub required_limits: wgpu::Limits,
     /// Enable immediate data at this byte limit when the selected adapter supports it.
     pub optional_immediate_size: u32,
+    /// Allocator hint passed to `wgpu::DeviceDescriptor`. When left at `Performance` on native,
+    /// `NARA_WGPU_MEMORY_SAVING=1` upgrades it to `MemoryUsage` to shrink suballocation slabs.
+    pub memory_hints: wgpu::MemoryHints,
 }
 
 #[cfg(any(test, target_family = "wasm"))]
@@ -231,16 +234,20 @@ impl GpuContext {
         on_adapter: Option<fn()>,
     ) -> Result<Self, WgpuRenderError> {
         #[cfg(target_family = "wasm")]
-        let force_fallback_adapter = false;
+        let (force_fallback_adapter, memory_saving) = (false, false);
         #[cfg(not(target_family = "wasm"))]
-        let force_fallback_adapter = match std::env::var("NARA_WGPU_FORCE_FALLBACK").as_deref() {
-            Ok("1") => true,
-            Ok("0") | Err(std::env::VarError::NotPresent) => false,
-            _ => {
-                return Err(WgpuRenderError::Device(
-                    "NARA_WGPU_FORCE_FALLBACK must be either 0 or 1".into(),
-                ));
-            }
+        let (force_fallback_adapter, memory_saving) = {
+            let env_flag = |name: &str| match std::env::var(name).as_deref() {
+                Ok("1") => Ok(true),
+                Ok("0") | Err(std::env::VarError::NotPresent) => Ok(false),
+                _ => Err(WgpuRenderError::Device(format!(
+                    "{name} must be either 0 or 1"
+                ))),
+            };
+            (
+                env_flag("NARA_WGPU_FORCE_FALLBACK")?,
+                env_flag("NARA_WGPU_MEMORY_SAVING")?,
+            )
         };
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -307,11 +314,19 @@ impl GpuContext {
                 optional_features,
             )?;
         }
+        let memory_hints = if memory_saving
+            && matches!(requirements.memory_hints, wgpu::MemoryHints::Performance)
+        {
+            wgpu::MemoryHints::MemoryUsage
+        } else {
+            requirements.memory_hints
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("nara_render"),
                 required_features: requirements.required_features,
                 required_limits: requirements.required_limits,
+                memory_hints,
                 ..Default::default()
             })
             .await

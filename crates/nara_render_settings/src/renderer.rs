@@ -237,6 +237,18 @@ impl Default for RenderMemoryBudget {
 
 impl RenderMemoryBudget {
     pub const DEFAULT_IDLE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
+    /// Compact GPU cache limits suited for small offscreen unit and integration tests.
+    pub const fn minimal_test() -> Self {
+        Self {
+            idle_texture_budget_bytes: 32 * 1024 * 1024,
+            max_active_textures: None,
+            staging_bytes_per_frame: Some(4 * 1024 * 1024),
+            max_history_pairs: Some(16),
+            mesh_pool_max_bytes: Some(16 * 1024 * 1024),
+        }
+    }
+
     pub fn for_surfaces(self, max_pixels: u64) -> u64 {
         self.idle_texture_budget_bytes
             .max(max_pixels.saturating_mul(128))

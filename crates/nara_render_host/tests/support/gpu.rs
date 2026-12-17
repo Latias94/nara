@@ -126,8 +126,11 @@ pub(crate) fn shared_gpu(backends: Option<wgpu::Backends>) -> GpuContext {
 /// A fresh device for tests that destroy it, compare devices, or exercise device requirements.
 pub(crate) fn isolated_gpu(
     backends: Option<wgpu::Backends>,
-    requirements: GpuDeviceRequirements,
+    mut requirements: GpuDeviceRequirements,
 ) -> GpuContext {
+    if matches!(requirements.memory_hints, wgpu::MemoryHints::Performance) {
+        requirements.memory_hints = wgpu::MemoryHints::MemoryUsage;
+    }
     GpuContext::request_with_requirements(
         wgpu::Instance::new(instance_descriptor(backends)),
         None,
@@ -160,7 +163,15 @@ pub(crate) fn request_shared_gpu(
 ) -> Option<SharedGpu> {
     let instance = wgpu::Instance::new(descriptor);
     let Some(features) = exact_features else {
-        let gpu = GpuContext::request(instance, None).unwrap();
+        let gpu = GpuContext::request_with_requirements(
+            instance,
+            None,
+            GpuDeviceRequirements {
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         return Some(SharedGpu::new(
             gpu.instance().clone(),
             gpu.adapter().clone(),
@@ -183,6 +194,7 @@ pub(crate) fn request_shared_gpu(
     }
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: features,
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
     }))
     .expect("test device with exact feature set");

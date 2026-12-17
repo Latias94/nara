@@ -896,6 +896,77 @@ def check_packaging_escapes(root=Path(".")):
         raise SystemExit("\n".join(sorted(errors)))
 
 
+def check_nextest_gpu_coverage(root=Path(".")):
+    """Ensure GPU-ignored tests stay bounded by .config/nextest.toml gpu/gpu-sw groups."""
+    root = root.resolve()
+    nextest_path = root / ".config/nextest.toml"
+    data = tomllib.loads(nextest_path.read_text(encoding="utf-8"))
+    group_filters = {}
+    for profile_name, group_name in (("default", "gpu"), ("ci-sw-gpu", "gpu-sw")):
+        overrides = data.get("profile", {}).get(profile_name, {}).get("overrides", [])
+        combined = "\n".join(
+            entry.get("filter", "")
+            for entry in overrides
+            if entry.get("test-group") == group_name
+        )
+        group_filters[group_name] = combined
+
+    gpu_ignore = re.compile(
+        r'#\[ignore\s*=\s*"([^"]*(?:wgpu|vulkan|gpu|adapter|metal|dx12)[^"]*)"\]', re.I
+    )
+    gpu_packages = set()
+    for base in ("crates", "tests", "tools"):
+        base_dir = root / base
+        if not base_dir.is_dir():
+            continue
+        for file in sorted(base_dir.rglob("*.rs")):
+            if "target" in file.parts:
+                continue
+            if gpu_ignore.search(file.read_text(encoding="utf-8", errors="ignore")):
+                if base == "crates":
+                    gpu_packages.add(file.relative_to(base_dir).parts[0])
+                elif base == "tests":
+                    gpu_packages.add("nara")
+                else:
+                    gpu_packages.add(file.relative_to(base_dir).parts[0])
+
+    errors = []
+    for pkg in sorted(gpu_packages):
+        for group_name, flt in group_filters.items():
+            covered = (
+                f"binary_id(={pkg})" in flt
+                or f"binary_id(={pkg}::" in flt
+                or (
+                    pkg in ("nara_render_2d", "nara_render_3d", "nara_render_core")
+                    and "nara_render_(2d|3d|core)" in flt
+                )
+            )
+            if not covered:
+                errors.append(
+                    f"package {pkg} has GPU #[ignore] tests missing from nextest test-group '{group_name}'"
+                )
+
+    for crate in ("nara_render_2d", "nara_render_3d", "nara_world_3d"):
+        integ = root / "crates" / crate / "tests/integration"
+        if not integ.is_dir():
+            continue
+        mods = set()
+        for file in sorted(integ.rglob("*.rs")):
+            if gpu_ignore.search(file.read_text(encoding="utf-8", errors="ignore")):
+                mod = file.relative_to(integ).parts[0].removesuffix(".rs")
+                if mod != "main":
+                    mods.add(mod)
+        for mod in sorted(mods):
+            for group_name, flt in group_filters.items():
+                if not re.search(rf"\b{re.escape(mod)}\b", flt):
+                    errors.append(
+                        f"{crate}::integration::{mod} has GPU #[ignore] tests missing from nextest test-group '{group_name}'"
+                    )
+
+    if errors:
+        raise SystemExit("\n".join(sorted(errors)))
+
+
 def check_rust_sources():
     prohibited = re.compile(
         r"\bpub\s+mod\s+__private\b|\b__RuntimeDriverPort\b|"
@@ -1078,6 +1149,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     check_workspace_manifests()
     check_packaging_escapes()
+    check_nextest_gpu_coverage()
     check_core_dependency_boundaries()
     check_network_boundaries()
     check_tooling_boundaries()

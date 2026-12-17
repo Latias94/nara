@@ -146,6 +146,29 @@ class PackagingEscapeTests(unittest.TestCase):
         )
         check_boundaries.check_packaging_escapes(self.root)
 
+    def test_nextest_gpu_coverage_rejects_unlisted_package_and_module(self):
+        cfg = self.root / ".config/nextest.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(
+            '[[profile.default.overrides]]\n'
+            'filter = "binary_id(=nara_world_3d::integration) & test(/^(alpha)::/)"\n'
+            'test-group = "gpu"\n'
+            '[[profile.ci-sw-gpu.overrides]]\n'
+            'filter = "binary_id(=nara_world_3d::integration) & test(/^(alpha)::/)"\n'
+            'test-group = "gpu-sw"\n',
+            encoding="utf-8",
+        )
+        mod_file = self.root / "crates/nara_world_3d/tests/integration/beta.rs"
+        mod_file.parent.mkdir(parents=True, exist_ok=True)
+        mod_file.write_text('#[ignore = "requires a native WGPU adapter"]\nfn t() {}\n', encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, r"nara_world_3d::integration::beta .* 'gpu'"):
+            check_boundaries.check_nextest_gpu_coverage(self.root)
+        cfg.write_text(
+            cfg.read_text(encoding="utf-8").replace("alpha", "alpha|beta"),
+            encoding="utf-8",
+        )
+        check_boundaries.check_nextest_gpu_coverage(self.root)
+
 
 class FretLockfileTests(unittest.TestCase):
     def assert_rejects_source(self, path, source):
