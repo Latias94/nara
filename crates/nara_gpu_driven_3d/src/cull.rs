@@ -1,20 +1,17 @@
-use nara_render_core::gpu::mesh_asset::{MeshPool, Vertex, index_ranges};
+use nara_render_core::gpu::mesh_asset::index_ranges;
 use nara_render_core::gpu::{compute_pipeline, dispatch_compute, sampled_texture_layout};
 use std::{borrow::Cow, mem::size_of};
 
 use crate::shader::builtin::PBR_CULL;
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Mat4, Vec3};
+use nara_core::{Aabb3d, Mat4, Vec3};
 use nara_render_core::{
     ViewportRect,
     gpu::{RenderPassContext, WgpuRenderError},
 };
 use wgpu::util::DrawIndexedIndirectArgs;
 
-use super::{
-    super::{batch::ViewBatches, scene::Scene},
-    missing_cull_data,
-};
+use super::{IndirectBatch, missing_cull_data};
 
 pub(super) const ARG_STRIDE: u64 = size_of::<DrawIndexedIndirectArgs>() as u64;
 use crate::shader::builtin::{
@@ -67,7 +64,7 @@ impl Params {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(in crate::gpu) struct InstanceBounds {
+pub struct InstanceBounds {
     minimum: [f32; 3],
     draw_slot: u32,
     maximum: [f32; 3],
@@ -75,18 +72,14 @@ pub(in crate::gpu) struct InstanceBounds {
 }
 
 impl InstanceBounds {
-    pub(in crate::gpu) fn new(
-        draw: &super::Draw,
-        draw_slot: u32,
-        lod_group_plus_one: u32,
-    ) -> Option<Self> {
-        let bounds = draw.bounds?;
-        Some(Self {
+    /// Packs an axis-aligned bounding box with its draw slot and LOD group index.
+    pub fn from_aabb(bounds: Aabb3d, draw_slot: u32, lod_group_plus_one: u32) -> Self {
+        Self {
             minimum: bounds.min().to_array(),
             maximum: bounds.max().to_array(),
             draw_slot,
             lod_group_plus_one,
-        })
+        }
     }
 }
 
@@ -110,10 +103,61 @@ struct DrawTemplate {
 }
 
 #[derive(Default)]
-pub(super) struct CullScratch {
-    pub(super) bounds: Vec<InstanceBounds>,
+pub struct CullScratch {
+    pub bounds: Vec<InstanceBounds>,
     templates: Vec<DrawTemplate>,
-    pub(super) slot_stride: u32,
+    pub slot_stride: u32,
+}
+
+impl CullScratch {
+    pub fn clear_templates(&mut self) {
+        self.templates.clear();
+    }
+
+    pub fn reserve_templates(&mut self, count: usize) -> Result<(), WgpuRenderError> {
+        self.templates
+            .try_reserve(count)
+            .map_err(|_| WgpuRenderError::Capacity("3D indexed indirect commands"))
+    }
+
+    pub fn write_commands(
+        &mut self,
+        mesh: &nara_asset::model::MeshAsset,
+        id: IndirectBatch,
+        bounds_base: u32,
+        instances: std::ops::Range<u32>,
+        (base, vertex): (u32, i32),
+        (lod_level, lod_count, transitions): (u32, u32, [[f32; 2]; 2]),
+    ) {
+        let submeshes = index_ranges(mesh).count();
+        let start = id.argument as usize;
+        self.templates.resize(
+            self.templates.len().max(start + submeshes),
+            DrawTemplate::zeroed(),
+        );
+        for (index, range) in index_ranges(mesh).enumerate() {
+            self.templates[start + index] = DrawTemplate {
+                index_count: range.end - range.start,
+                first_index: base + range.start,
+                base_vertex: vertex,
+                bounds_base,
+                slot_base: id.instance_base,
+                instance_count: instances.len() as u32,
+                submesh_count: if index == 0 { submeshes as u32 } else { 0 },
+                view_instance_base: instances.start,
+                lod_level,
+                lod_count,
+                _pad0: 0,
+                _pad1: 0,
+                lod1_transition: transitions[0],
+                lod2_transition: transitions[1],
+            };
+        }
+    }
+
+    pub fn argument_count(&self) -> u32 {
+        self.templates.len() as u32
+    }
 }
 
 pub(super) const INSTANCE_STRIDE: u64 = size_of::<InstanceBounds>() as u64;
@@ -157,7 +201,6 @@ impl Capacities {
 #[derive(Default)]
 pub(super) struct UploadCache {
     pub(super) bytes: Vec<u8>,
-    #[cfg(test)]
     pub(super) writes: usize,
 }
 
@@ -172,10 +215,7 @@ impl UploadCache {
             context.write_buffer(buffer, 0, bytes);
             self.bytes.clear();
             self.bytes.extend_from_slice(bytes);
-            #[cfg(test)]
-            {
-                self.writes += 1;
-            }
+            self.writes += 1;
         }
     }
 }
@@ -195,6 +235,10 @@ pub(super) struct CullBuffers {
 }
 
 impl CullBuffers {
+    pub(super) fn static_upload_counts(&self) -> (usize, usize) {
+        (self.bounds_upload.writes, self.templates_upload.writes)
+    }
+
     pub(super) fn fit<'a>(
         slot: &'a mut Option<Self>,
         context: &mut RenderPassContext<'_>,
@@ -429,5 +473,5 @@ impl CullPipeline {
     }
 }
 #[cfg(test)]
-#[path = "../../../tests/unit/gpu/gpu_driven/cull.rs"]
+#[path = "../tests/unit/cull.rs"]
 mod tests;

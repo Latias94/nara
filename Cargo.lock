@@ -3620,6 +3620,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_gpu_driven_3d"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "naga",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_pbr_shader",
+ "nara_render_core",
+ "nara_render_settings",
+ "nara_scene",
+ "nara_shader_build",
+ "wgpu",
+]
+
+[[package]]
 name = "nara_ibl_3d"
 version = "0.1.0"
 dependencies = [
@@ -3975,6 +3992,7 @@ dependencies = [
  "nara_camera_rig",
  "nara_core",
  "nara_ecs",
+ "nara_gpu_driven_3d",
  "nara_ibl_3d",
  "nara_input",
  "nara_pbr_shader",

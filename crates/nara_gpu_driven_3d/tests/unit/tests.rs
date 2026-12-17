@@ -102,7 +102,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         camera: Entity::PLACEHOLDER,
         viewport: ViewportRect::from_extent(extent).unwrap(),
         extent,
-        samples: MsaaSamples::Off,
+        multisampled: false,
     };
     let stamp = RenderPresentationStamp {
         source_generation: source,
@@ -153,7 +153,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         assert_eq!(
             entry.history.previous_clip(
                 HistoryKey {
-                    samples: MsaaSamples::X4,
+                    multisampled: true,
                     ..key
                 },
                 [0.0; 3],

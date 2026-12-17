@@ -817,7 +817,7 @@ fn multi_mesh_dense_bounds_track_sparse_edits_and_swap_removal() {
         let indices: Vec<_> = slots.iter().map(|&slot| slot as u32).collect();
         if let Some(run) = scene.instances.dense_run(indices[0], &indices) {
             for (row, &slot) in run.iter().zip(&indices) {
-                let expected = crate::gpu::gpu_driven::InstanceBounds::new(
+                let expected = crate::gpu::gpu_driven::instance_bounds(
                     &scene.instances.draws[slot as usize],
                     slot,
                     0,

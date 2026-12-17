@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use crate::gpu::gpu_driven::InstanceBounds;
+use crate::gpu::gpu_driven::{InstanceBounds, instance_bounds};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
 use nara_render_data::{MultiMesh3d, MultiMeshLod3d};
 
@@ -435,7 +435,7 @@ impl MultiExtractor {
                         };
                         if slot == first + ordinal
                             && draw.winding_variant() == table.draws[peer].winding_variant()
-                            && let Some(row) = InstanceBounds::new(draw, slot as u32, 0)
+                            && let Some(row) = instance_bounds(draw, slot as u32, 0)
                         {
                             if ordinal < rows.len() {
                                 rows[ordinal] = row;
@@ -520,7 +520,7 @@ fn rebuild_dense_bounds(
     rows.try_reserve(count).map_err(|_| "3D culling bounds")?;
     for ordinal in 0..count {
         let slot = first + ordinal;
-        let Some(row) = InstanceBounds::new(&table.draws[slot], slot as u32, 0) else {
+        let Some(row) = instance_bounds(&table.draws[slot], slot as u32, 0) else {
             return Ok(None);
         };
         rows.push(row);
