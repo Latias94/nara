@@ -28,7 +28,7 @@ fn coverage_clamps_finite_values_and_replaces_non_finite_values() {
     ";
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("coverage clamp probe"),
-        source: wgpu::ShaderSource::Wgsl(format!("{PBR_FALLBACK_UNLIT}\n{probe}").into()),
+        source: wgpu::ShaderSource::Wgsl(format!("{}\n{probe}", PBR_FALLBACK_UNLIT()).into()),
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: None,

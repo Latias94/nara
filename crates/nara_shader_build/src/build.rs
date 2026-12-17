@@ -19,7 +19,7 @@ use wesl::{
     syntax::{GlobalDeclaration, ModulePath, Statement, TranslationUnit, TypeExpression},
 };
 
-use crate::{lowering, uniformity};
+use crate::{dedup, lowering, uniformity};
 
 /// Resolves package modules from mounted shader roots in search order.
 pub struct MultiRootResolver {
@@ -160,15 +160,139 @@ pub fn write_builtins<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
 ) -> Result<PathBuf, Box<dyn Error>> {
+    let mut catalog = String::from("#[cfg(test)]\npub const ALL_BUILTINS: &[(&str, &str)] = &[\n");
+    let mut compiled = compile_builtins(resolver, shaders, |symbols, _, name, origin| {
+        symbols.insert(
+            name.into(),
+            origin.into(),
+            format!("pub const {name}: &str = include_str!(\"{name}.wgsl\");"),
+        )?;
+        let _ = writeln!(catalog, "    ({name:?}, {name}),");
+        Ok(())
+    })?;
+    catalog.push_str("];\n");
+    compiled.symbols.insert(
+        "ALL_BUILTINS".into(),
+        "generated shader catalog".into(),
+        catalog,
+    )?;
+    for (name, wgsl) in compiled.sources {
+        fs::write(compiled.out.join(format!("{name}.wgsl")), wgsl)?;
+    }
+    fs::write(compiled.out.join("builtins.rs"), compiled.symbols.emit())?;
+    Ok(compiled.out)
+}
+
+/// Writes validated WGSL packed into a deduplicated pool (`builtins.pool.wgsl`) and LEB128 span
+/// stream (`builtins.ops.bin`), exposing lazily reconstructed `&'static str` accessors and
+/// verifying byte-for-byte round-trip equality for every shader during the build.
+pub fn write_builtins_dedup<'a>(
+    resolver: &MultiRootResolver,
+    shaders: impl IntoIterator<Item = &'a BuiltinShader>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let mut catalog = String::from(
+        "#[cfg(test)]\n#[allow(dead_code)]\npub fn all_builtins() -> Vec<(&'static str, &'static str)> {\n    vec![\n",
+    );
+    let mut compiled = compile_builtins(resolver, shaders, |symbols, index, name, origin| {
+        symbols.insert(
+            name.into(),
+            origin.into(),
+            format!(
+                "#[allow(dead_code, non_snake_case)]\npub fn {name}() -> &'static str {{\n    decode({index})\n}}"
+            ),
+        )?;
+        let _ = writeln!(catalog, "        ({name:?}, {name}()),");
+        Ok(())
+    })?;
+    catalog.push_str("    ]\n}\n");
+
+    let names: Vec<&str> = compiled.sources.iter().map(|(name, _)| *name).collect();
+    let texts: Vec<&str> = compiled
+        .sources
+        .iter()
+        .map(|(_, wgsl)| wgsl.as_str())
+        .collect();
+    let encoded = dedup::encode(&texts)?;
+    dedup::verify(&encoded, &names, &texts)?;
+
+    let count = names.len();
+    let offsets_len = encoded.offsets.len();
+    compiled.symbols.insert(
+        "POOL".into(),
+        "generated deduplicated shader pool".into(),
+        "#[allow(dead_code)]\nstatic POOL: &str = include_str!(\"builtins.pool.wgsl\");".into(),
+    )?;
+    compiled.symbols.insert(
+        "OPS".into(),
+        "generated deduplicated shader ops".into(),
+        "#[allow(dead_code)]\nstatic OPS: &[u8] = include_bytes!(\"builtins.ops.bin\");".into(),
+    )?;
+    compiled.symbols.insert(
+        "OFFSETS".into(),
+        "generated deduplicated shader offsets".into(),
+        format!(
+            "#[allow(dead_code)]\nstatic OFFSETS: [u32; {offsets_len}] = {:?};",
+            encoded.offsets
+        ),
+    )?;
+    compiled.symbols.insert(
+        "CACHE".into(),
+        "generated deduplicated shader cache".into(),
+        format!(
+            "#[allow(dead_code)]\nstatic CACHE: [std::sync::OnceLock<String>; {count}] = [const {{ std::sync::OnceLock::new() }}; {count}];"
+        ),
+    )?;
+    compiled.symbols.insert(
+        "pool_decoder".into(),
+        "generated deduplicated shader decoder".into(),
+        format!(
+            "#[allow(dead_code)]\nmod pool_decoder {{\n{}}}",
+            dedup::DECODER_SOURCE
+        ),
+    )?;
+    compiled.symbols.insert(
+        "decode".into(),
+        "generated deduplicated shader accessor".into(),
+        "#[allow(dead_code)]\nfn decode(index: usize) -> &'static str {\n    CACHE[index]\n        .get_or_init(|| {\n            pool_decoder::decode_shader(\n                POOL,\n                OPS,\n                OFFSETS[index] as usize,\n                OFFSETS[index + 1] as usize,\n            )\n        })\n        .as_str()\n}"
+            .into(),
+    )?;
+    compiled.symbols.insert(
+        "all_builtins".into(),
+        "generated shader catalog".into(),
+        catalog,
+    )?;
+
+    for name in &names {
+        let stale = compiled.out.join(format!("{name}.wgsl"));
+        if stale.exists() {
+            fs::remove_file(stale)?;
+        }
+    }
+    fs::write(compiled.out.join("builtins.pool.wgsl"), &encoded.pool)?;
+    fs::write(compiled.out.join("builtins.ops.bin"), &encoded.ops)?;
+    fs::write(compiled.out.join("builtins.rs"), compiled.symbols.emit())?;
+    Ok(compiled.out)
+}
+
+struct CompiledBuiltins {
+    out: PathBuf,
+    symbols: GeneratedSymbols,
+    sources: Vec<(&'static str, String)>,
+}
+
+fn compile_builtins<'a>(
+    resolver: &MultiRootResolver,
+    shaders: impl IntoIterator<Item = &'a BuiltinShader>,
+    mut declare_shader: impl FnMut(&mut GeneratedSymbols, usize, &str, &str) -> Result<(), String>,
+) -> Result<CompiledBuiltins, Box<dyn Error>> {
     for (root, _, _) in &resolver.roots {
         println!("cargo:rerun-if-changed={}", root.display());
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
     let mut symbols = GeneratedSymbols::default();
     let mut sources = Vec::new();
-    let mut catalog = String::from("#[cfg(test)]\npub const ALL_BUILTINS: &[(&str, &str)] = &[\n");
     let mut has_compute = false;
-    for shader in shaders {
+    for (index, shader) in shaders.into_iter().enumerate() {
         let name = shader.name;
         let hooks = shader.hooks;
         let mut options = compiler_options();
@@ -183,11 +307,7 @@ pub fn write_builtins<'a>(
             .display_name(&root)
             .unwrap_or_else(|| shader.entry.to_owned());
         let origin = format!("{name} ({file})");
-        symbols.insert(
-            name.into(),
-            origin.clone(),
-            format!("pub const {name}: &str = include_str!(\"{name}.wgsl\");"),
-        )?;
+        declare_shader(&mut symbols, index, name, &origin)?;
         let mut compiled =
             wesl::compile(&root, &options, resolver).map_err(|error| format!("{name}: {error}"))?;
         let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
@@ -221,7 +341,6 @@ pub fn write_builtins<'a>(
             lowering::emit(&compiled.syntax, |_, _, _| {})
         };
         sources.push((name, wgsl));
-        writeln!(catalog, "    ({name:?}, {name}),")?;
     }
     if has_compute {
         // Renderers consuming the generated catalog only need a build dependency.
@@ -234,17 +353,11 @@ pub fn write_builtins<'a>(
             ),
         )?;
     }
-    catalog.push_str("];\n");
-    symbols.insert(
-        "ALL_BUILTINS".into(),
-        "generated shader catalog".into(),
-        catalog,
-    )?;
-    for (name, wgsl) in sources {
-        fs::write(out.join(format!("{name}.wgsl")), wgsl)?;
-    }
-    fs::write(out.join("builtins.rs"), symbols.emit())?;
-    Ok(out)
+    Ok(CompiledBuiltins {
+        out,
+        symbols,
+        sources,
+    })
 }
 
 #[derive(Default)]

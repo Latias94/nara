@@ -3,6 +3,8 @@
 #[cfg(feature = "wesl")]
 pub mod build;
 #[cfg(feature = "wesl")]
+mod dedup;
+#[cfg(feature = "wesl")]
 pub mod lowering;
 pub mod post_process;
 pub mod uniformity;

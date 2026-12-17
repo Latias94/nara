@@ -48,16 +48,16 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
     ];
     for source in [
         material.shader().source(),
-        PBR,
-        PBR_NO_CLOUD,
-        nara_pbr_shader::builtin::PBR_FALLBACK_FULL,
-        PBR_FALLBACK_LEAN,
-        PBR_FALLBACK_UNLIT,
+        PBR(),
+        PBR_NO_CLOUD(),
+        nara_pbr_shader::builtin::PBR_FALLBACK_FULL(),
+        PBR_FALLBACK_LEAN(),
+        PBR_FALLBACK_UNLIT(),
     ] {
         let module = parse_wgsl(source).unwrap();
         let info = validate_wgsl(&module, source).unwrap();
         let mut expected = expected.to_vec();
-        if matches!(source, PBR | PBR_NO_CLOUD) {
+        if source == PBR() || source == PBR_NO_CLOUD() {
             expected.extend([
                 ("vs_sky", ShaderStage::Vertex),
                 ("fs_sky", ShaderStage::Fragment),
@@ -118,7 +118,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
         )
         .unwrap();
         let gpu = custom.shader().gpu_source(false);
-        let stock = (tier == MaterialLayoutTier::FullPbr).then_some(PBR_NO_CLOUD);
+        let stock = (tier == MaterialLayoutTier::FullPbr).then(PBR_NO_CLOUD);
         for base in [stock_source(tier, true, false, false), &gpu]
             .into_iter()
             .chain(stock)
@@ -206,7 +206,7 @@ fn assert_pbr_entry_budget(
 
 #[test]
 fn pbr_buffer_structs_match_host_sizes() {
-    let module = parse_wgsl(PBR).unwrap();
+    let module = parse_wgsl(PBR()).unwrap();
     for (name, bytes) in [
         ("ViewData", size_of::<ViewData>()),
         ("ViewFog", size_of::<ViewFog>()),

@@ -5,7 +5,7 @@ use crate::{
 
 #[test]
 fn webgpu_core_pbr_binding_budget() {
-    for &(name, source) in builtin::ALL_BUILTINS {
+    for (name, source) in builtin::all_builtins() {
         if name.starts_with("PBR_MATERIAL_") || name.starts_with("PBR_VIEW_") {
             // These bases are linked with hooks in the material matrix below.
             continue;
