@@ -10,22 +10,22 @@ use crate::builtin::{
 fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection() {
     use MaterialLayoutTier::*;
     for (source, tier, cloud, transmission) in [
-        (PBR, FullPbr, true, false),
-        (PBR_NO_CLOUD, FullPbr, false, false),
-        (PBR_TRANSMISSION, FullPbr, true, true),
-        (PBR_TRANSMISSION_NO_CLOUD, FullPbr, false, true),
-        (PBR_FALLBACK_FULL, FullPbr, true, false),
-        (PBR_FALLBACK_FULL_NO_CLOUD, FullPbr, false, false),
-        (PBR_FALLBACK_LEAN, LeanPbr, true, false),
+        (PBR(), FullPbr, true, false),
+        (PBR_NO_CLOUD(), FullPbr, false, false),
+        (PBR_TRANSMISSION(), FullPbr, true, true),
+        (PBR_TRANSMISSION_NO_CLOUD(), FullPbr, false, true),
+        (PBR_FALLBACK_FULL(), FullPbr, true, false),
+        (PBR_FALLBACK_FULL_NO_CLOUD(), FullPbr, false, false),
+        (PBR_FALLBACK_LEAN(), LeanPbr, true, false),
         (
-            crate::builtin::PBR_FALLBACK_LEAN_NO_CLOUD,
+            crate::builtin::PBR_FALLBACK_LEAN_NO_CLOUD(),
             LeanPbr,
             false,
             false,
         ),
-        (crate::builtin::PBR_LEAN, LeanPbr, true, false),
-        (crate::builtin::PBR_LEAN_NO_CLOUD, LeanPbr, false, false),
-        (PBR_FALLBACK_UNLIT, UnlitCustom, false, false),
+        (crate::builtin::PBR_LEAN(), LeanPbr, true, false),
+        (crate::builtin::PBR_LEAN_NO_CLOUD(), LeanPbr, false, false),
+        (PBR_FALLBACK_UNLIT(), UnlitCustom, false, false),
     ] {
         let module = parse_wgsl(source).unwrap();
         let info = validate_wgsl(&module, source).unwrap();

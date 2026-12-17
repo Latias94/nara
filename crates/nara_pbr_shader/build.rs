@@ -1,6 +1,6 @@
 use std::{env, error::Error, path::PathBuf};
 
-use nara_shader_build::build::{MultiRootResolver, dependency_shaders_dir, write_builtins};
+use nara_shader_build::build::{MultiRootResolver, dependency_shaders_dir, write_builtins_dedup};
 
 #[path = "build_shaders/material_3d.rs"]
 mod material_3d;
@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build_shaders");
     let core = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders.clone(), core]);
-    write_builtins(
+    write_builtins_dedup(
         &resolver,
         material_3d::SHADERS
             .iter()

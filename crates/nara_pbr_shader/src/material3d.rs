@@ -44,7 +44,7 @@ const SCENE_COLOR_BINDINGS: &str = "\
 
 type EntryPoints = Vec<(String, ShaderStage)>;
 static MATERIAL_ENTRY_POINTS: LazyLock<Result<EntryPoints, String>> = LazyLock::new(|| {
-    Ok(parse_wgsl(PBR_FALLBACK_FULL)?
+    Ok(parse_wgsl(PBR_FALLBACK_FULL())?
         .entry_points
         .into_iter()
         .map(|entry| (entry.name, entry.stage))
@@ -76,11 +76,11 @@ impl MaterialLayoutTier {
         }
     }
 
-    const fn shader_base(self) -> &'static str {
+    fn shader_base(self) -> &'static str {
         match self {
-            Self::FullPbr => PBR_MATERIAL_FULL,
-            Self::LeanPbr => PBR_MATERIAL_LEAN,
-            Self::UnlitCustom => PBR_MATERIAL_UNLIT,
+            Self::FullPbr => PBR_MATERIAL_FULL(),
+            Self::LeanPbr => PBR_MATERIAL_LEAN(),
+            Self::UnlitCustom => PBR_MATERIAL_UNLIT(),
         }
     }
 
@@ -97,10 +97,10 @@ impl MaterialLayoutTier {
 pub(crate) fn material_3d_bases_fingerprint() -> blake3::Hash {
     let mut fingerprint = blake3::Hasher::new();
     for base in [
-        PBR_MATERIAL_FULL,
-        PBR_MATERIAL_FULL_SCENE,
-        PBR_MATERIAL_LEAN,
-        PBR_MATERIAL_UNLIT,
+        PBR_MATERIAL_FULL(),
+        PBR_MATERIAL_FULL_SCENE(),
+        PBR_MATERIAL_LEAN(),
+        PBR_MATERIAL_UNLIT(),
     ] {
         fingerprint.update(blake3::hash(base.as_bytes()).as_bytes());
     }
@@ -130,7 +130,7 @@ impl Material3dOptions {
 
     fn shader_base(self) -> &'static str {
         if self.supports_transmission() {
-            PBR_MATERIAL_FULL_SCENE
+            PBR_MATERIAL_FULL_SCENE()
         } else {
             self.tier.shader_base()
         }
@@ -246,13 +246,13 @@ impl CompiledMaterial3d {
         let lighting = usize::from(self.hooks.direct_light_custom)
             + 2 * usize::from(self.hooks.indirect_light_custom);
         macro_rules! lit_view {
-            ($name:literal) => {
-                [
-                    include_str!(concat!(env!("OUT_DIR"), "/", $name, "_STOCK_LIGHTING.wgsl")),
-                    include_str!(concat!(env!("OUT_DIR"), "/", $name, "_DIRECT_LIGHT.wgsl")),
-                    include_str!(concat!(env!("OUT_DIR"), "/", $name, "_INDIRECT_LIGHT.wgsl")),
-                    include_str!(concat!(env!("OUT_DIR"), "/", $name, ".wgsl")),
-                ][lighting]
+            ($stock:ident, $direct:ident, $indirect:ident, $both:ident) => {
+                match lighting {
+                    0 => crate::builtin::$stock(),
+                    1 => crate::builtin::$direct(),
+                    2 => crate::builtin::$indirect(),
+                    _ => crate::builtin::$both(),
+                }
             };
         }
         let base = match (
@@ -262,28 +262,80 @@ impl CompiledMaterial3d {
             self.view_resources.wind_field,
             self.options.supports_transmission(),
         ) {
-            (MaterialLayoutTier::FullPbr, false, false, false) => lit_view!("PBR_VIEW_FULL"),
-            (MaterialLayoutTier::FullPbr, true, false, false) => lit_view!("PBR_VIEW_FULL_CLOUD"),
-            (MaterialLayoutTier::FullPbr, false, true, false) => lit_view!("PBR_VIEW_FULL_WIND"),
-            (MaterialLayoutTier::FullPbr, true, true, false) => {
-                lit_view!("PBR_VIEW_FULL_CLOUD_WIND")
-            }
-            (MaterialLayoutTier::FullPbr, false, false, true) => lit_view!("PBR_VIEW_FULL_SCENE"),
-            (MaterialLayoutTier::FullPbr, true, false, true) => {
-                lit_view!("PBR_VIEW_FULL_CLOUD_SCENE")
-            }
-            (MaterialLayoutTier::FullPbr, false, true, true) => {
-                lit_view!("PBR_VIEW_FULL_WIND_SCENE")
-            }
-            (MaterialLayoutTier::FullPbr, true, true, true) => {
-                lit_view!("PBR_VIEW_FULL_CLOUD_WIND_SCENE")
-            }
-            (MaterialLayoutTier::LeanPbr, true, false, _) => lit_view!("PBR_VIEW_LEAN_CLOUD"),
-            (MaterialLayoutTier::LeanPbr, true, true, _) => lit_view!("PBR_VIEW_LEAN_CLOUD_WIND"),
-            (MaterialLayoutTier::LeanPbr, false, false, _) => lit_view!("PBR_VIEW_LEAN"),
-            (MaterialLayoutTier::LeanPbr, false, true, _) => lit_view!("PBR_VIEW_LEAN_WIND"),
-            (MaterialLayoutTier::UnlitCustom, _, false, _) => PBR_VIEW_UNLIT,
-            (MaterialLayoutTier::UnlitCustom, _, true, _) => PBR_VIEW_UNLIT_WIND,
+            (MaterialLayoutTier::FullPbr, false, false, false) => lit_view!(
+                PBR_VIEW_FULL_STOCK_LIGHTING,
+                PBR_VIEW_FULL_DIRECT_LIGHT,
+                PBR_VIEW_FULL_INDIRECT_LIGHT,
+                PBR_VIEW_FULL
+            ),
+            (MaterialLayoutTier::FullPbr, true, false, false) => lit_view!(
+                PBR_VIEW_FULL_CLOUD_STOCK_LIGHTING,
+                PBR_VIEW_FULL_CLOUD_DIRECT_LIGHT,
+                PBR_VIEW_FULL_CLOUD_INDIRECT_LIGHT,
+                PBR_VIEW_FULL_CLOUD
+            ),
+            (MaterialLayoutTier::FullPbr, false, true, false) => lit_view!(
+                PBR_VIEW_FULL_WIND_STOCK_LIGHTING,
+                PBR_VIEW_FULL_WIND_DIRECT_LIGHT,
+                PBR_VIEW_FULL_WIND_INDIRECT_LIGHT,
+                PBR_VIEW_FULL_WIND
+            ),
+            (MaterialLayoutTier::FullPbr, true, true, false) => lit_view!(
+                PBR_VIEW_FULL_CLOUD_WIND_STOCK_LIGHTING,
+                PBR_VIEW_FULL_CLOUD_WIND_DIRECT_LIGHT,
+                PBR_VIEW_FULL_CLOUD_WIND_INDIRECT_LIGHT,
+                PBR_VIEW_FULL_CLOUD_WIND
+            ),
+            (MaterialLayoutTier::FullPbr, false, false, true) => lit_view!(
+                PBR_VIEW_FULL_SCENE_STOCK_LIGHTING,
+                PBR_VIEW_FULL_SCENE_DIRECT_LIGHT,
+                PBR_VIEW_FULL_SCENE_INDIRECT_LIGHT,
+                PBR_VIEW_FULL_SCENE
+            ),
+            (MaterialLayoutTier::FullPbr, true, false, true) => lit_view!(
+                PBR_VIEW_FULL_CLOUD_SCENE_STOCK_LIGHTING,
+                PBR_VIEW_FULL_CLOUD_SCENE_DIRECT_LIGHT,
+                PBR_VIEW_FULL_CLOUD_SCENE_INDIRECT_LIGHT,
+                PBR_VIEW_FULL_CLOUD_SCENE
+            ),
+            (MaterialLayoutTier::FullPbr, false, true, true) => lit_view!(
+                PBR_VIEW_FULL_WIND_SCENE_STOCK_LIGHTING,
+                PBR_VIEW_FULL_WIND_SCENE_DIRECT_LIGHT,
+                PBR_VIEW_FULL_WIND_SCENE_INDIRECT_LIGHT,
+                PBR_VIEW_FULL_WIND_SCENE
+            ),
+            (MaterialLayoutTier::FullPbr, true, true, true) => lit_view!(
+                PBR_VIEW_FULL_CLOUD_WIND_SCENE_STOCK_LIGHTING,
+                PBR_VIEW_FULL_CLOUD_WIND_SCENE_DIRECT_LIGHT,
+                PBR_VIEW_FULL_CLOUD_WIND_SCENE_INDIRECT_LIGHT,
+                PBR_VIEW_FULL_CLOUD_WIND_SCENE
+            ),
+            (MaterialLayoutTier::LeanPbr, true, false, _) => lit_view!(
+                PBR_VIEW_LEAN_CLOUD_STOCK_LIGHTING,
+                PBR_VIEW_LEAN_CLOUD_DIRECT_LIGHT,
+                PBR_VIEW_LEAN_CLOUD_INDIRECT_LIGHT,
+                PBR_VIEW_LEAN_CLOUD
+            ),
+            (MaterialLayoutTier::LeanPbr, true, true, _) => lit_view!(
+                PBR_VIEW_LEAN_CLOUD_WIND_STOCK_LIGHTING,
+                PBR_VIEW_LEAN_CLOUD_WIND_DIRECT_LIGHT,
+                PBR_VIEW_LEAN_CLOUD_WIND_INDIRECT_LIGHT,
+                PBR_VIEW_LEAN_CLOUD_WIND
+            ),
+            (MaterialLayoutTier::LeanPbr, false, false, _) => lit_view!(
+                PBR_VIEW_LEAN_STOCK_LIGHTING,
+                PBR_VIEW_LEAN_DIRECT_LIGHT,
+                PBR_VIEW_LEAN_INDIRECT_LIGHT,
+                PBR_VIEW_LEAN
+            ),
+            (MaterialLayoutTier::LeanPbr, false, true, _) => lit_view!(
+                PBR_VIEW_LEAN_WIND_STOCK_LIGHTING,
+                PBR_VIEW_LEAN_WIND_DIRECT_LIGHT,
+                PBR_VIEW_LEAN_WIND_INDIRECT_LIGHT,
+                PBR_VIEW_LEAN_WIND
+            ),
+            (MaterialLayoutTier::UnlitCustom, _, false, _) => PBR_VIEW_UNLIT(),
+            (MaterialLayoutTier::UnlitCustom, _, true, _) => PBR_VIEW_UNLIT_WIND(),
         };
         let suffix = &self.source[self.options.shader_base().len()..];
         [base, suffix].concat()

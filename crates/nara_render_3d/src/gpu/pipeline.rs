@@ -751,17 +751,17 @@ fn stock_source(
     cloud: bool,
 ) -> &'static str {
     match (tier, fallback, transmission, cloud) {
-        (MaterialLayoutTier::LeanPbr, false, _, true) => PBR_LEAN,
-        (MaterialLayoutTier::LeanPbr, false, _, false) => PBR_LEAN_NO_CLOUD,
-        (MaterialLayoutTier::LeanPbr, true, _, true) => PBR_FALLBACK_LEAN,
-        (MaterialLayoutTier::LeanPbr, true, _, false) => PBR_FALLBACK_LEAN_NO_CLOUD,
-        (MaterialLayoutTier::UnlitCustom, ..) => PBR_FALLBACK_UNLIT,
-        (_, _, true, false) => PBR_TRANSMISSION_NO_CLOUD,
-        (_, _, true, true) => PBR_TRANSMISSION,
-        (_, true, _, false) => PBR_FALLBACK_FULL_NO_CLOUD,
-        (_, true, _, true) => PBR_FALLBACK_FULL,
-        (_, false, _, false) => PBR_NO_CLOUD,
-        (_, false, _, true) => PBR,
+        (MaterialLayoutTier::LeanPbr, false, _, true) => PBR_LEAN(),
+        (MaterialLayoutTier::LeanPbr, false, _, false) => PBR_LEAN_NO_CLOUD(),
+        (MaterialLayoutTier::LeanPbr, true, _, true) => PBR_FALLBACK_LEAN(),
+        (MaterialLayoutTier::LeanPbr, true, _, false) => PBR_FALLBACK_LEAN_NO_CLOUD(),
+        (MaterialLayoutTier::UnlitCustom, ..) => PBR_FALLBACK_UNLIT(),
+        (_, _, true, false) => PBR_TRANSMISSION_NO_CLOUD(),
+        (_, _, true, true) => PBR_TRANSMISSION(),
+        (_, true, _, false) => PBR_FALLBACK_FULL_NO_CLOUD(),
+        (_, true, _, true) => PBR_FALLBACK_FULL(),
+        (_, false, _, false) => PBR_NO_CLOUD(),
+        (_, false, _, true) => PBR(),
     }
 }
 
