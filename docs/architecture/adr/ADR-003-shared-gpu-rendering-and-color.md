@@ -13,11 +13,11 @@ the stock passes on desktop and WebGPU.
 
 ### Device, frame, and resource ownership
 
-- `nara_render_core` owns the canonical `GpuEpoch`, a single WGPU callback hub (device loss,
-  uncaptured errors, queue completion, and buffer map results), logical submission tickets
-  `(GpuEpoch, serial)`, caches, frame extraction, native presentation, and graphs. `nara_render_2d`
-  and `nara_render_3d` own their cameras, materials, and passes using `encase` and Naga.
-  `nara_ui/wgpu` owns game HUD encoding.
+- `nara_render_frame` owns CPU frame, view, target, presentation, material, and debug-draw contracts.
+  `nara_render_core` owns `GpuEpoch`, the WGPU callback hub, submission tickets `(GpuEpoch, serial)`,
+  caches, GPU readback, `SceneComposite`/bloom, and graphs. `nara_render_host` owns presentation,
+  surfaces, `OffscreenRunner`, and PNG encoding. `nara_render_2d` and `nara_render_3d` own cameras,
+  materials, and passes (`encase`/Naga); `nara_ui/wgpu` owns HUD encoding.
 - Nara owns cross-platform GPU and surface lifecycle (`Starting -> Live -> Lost -> Retiring ->
   Starting / Closed` for devices; `SurfaceDetached`, `ZeroExtent`, `Occluded`, `Ready`, `Closing`
   per window) across desktop, WebGPU, future mobile/console hosts, and the editor. Callbacks only
@@ -61,11 +61,11 @@ the stock passes on desktop and WebGPU.
   `has_shared_transient_consumer` requests them. The stock path carries no publication work
   without consumers. `RenderFeature3d` draws at `AfterOpaque` or `AfterTransparent` into the view's
   linear HDR color and writable reverse-Z depth. GTAO uses the stock prepass before `AfterOpaque`.
-- `PostProcessPass` runs in registration order on either side of tone mapping. Each node reads the
-  previous raster and writes a separate pooled attachment. Stock FXAA, 3D LUT grading, vignette,
-  and mask outlines use the same API. Scene images inherit the chain. Auxiliary images can use
-  `PostProcessMode::Disabled`. `ScreenFade2d` runs at final output before screen overlays.
-  `nara_post_process_3d` owns the passes for TAA, SSR, motion blur, and depth of field.
+- `PostProcessPass` (with defaulted `collect_diagnostics`) runs in registration order around tone
+  mapping; each node reads prior color and writes a pooled target. `nara_post_process` owns shared
+  FXAA, 3D LUT grading, mask outlines, and custom fullscreen materials (`PostProcessPlugin` ahead of
+  3D passes); `nara_render_core` keeps `SceneComposite`/bloom. Scene images inherit the chain
+  (`PostProcessMode::Disabled` opts out); `nara_post_process_3d` owns TAA, SSR, motion blur, and DoF.
 - `debug-draw` registers 2D and 3D line overlays with the view and fixed-canvas mapping.
   `gpu-timestamps` reports asynchronous timings on devices with native timestamp queries.
 
@@ -102,9 +102,9 @@ the stock passes on desktop and WebGPU.
 ### Shader Modules
 
 - Shader owners lower their own `shaders/` roots via `nara_shader_build` (WESL `=0.6.0` and
-  Naga `=30.0.2`). Cargo `links` metadata publishes shared `core::*` from `nara_render_core`
-  and `pbr::*` from `nara_pbr_shader`. The latter owns the GPU-free PBR material contract and
-  pipeline manifests and is excluded from pure 2D builds. `nara_cook` emits validated plain WGSL.
+  Naga `=30.0.2`). Cargo `links` metadata publishes shared `core::*`/`post::*` from zero-dep
+  `nara_render_shaders` (direct normal dep) and `pbr::*` from `nara_pbr_shader`. The latter owns the
+  GPU-free PBR material contract and pipeline manifests and is excluded from pure 2D builds. `nara_cook` emits validated plain WGSL.
   `shader-wesl` opts into virtual runtime compilation for development or code-first shaders.
 - Public modules include `nara::core::math`, `nara::core::color`, `nara::pbr::brdf`, and
   `nara::post::fullscreen`. Entry shaders declare explicit roles (`.2d.wesl`/`.2d.wgsl`,

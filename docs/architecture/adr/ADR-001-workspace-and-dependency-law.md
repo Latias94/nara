@@ -79,9 +79,12 @@ profiles enable `save` on every target and provide `IndexedDbSaveBackend` on
 `web-sys`. Native full profiles stay free of `web-sys`. Browser profiles avoid `zstd-sys`.
 
 Compile stock WESL in each owning renderer with GPU-free `nara_shader_build` and ship validated
-WGSL. `nara_render_core` publishes shared core shaders. `nara_pbr_shader` owns the PBR material
-contract and publishes its shader modules. `nara_post_process_3d` supplies stock 3D post-process passes.
-Cook and development source mounts enable `shader-wesl` for runtime compilation.
+WGSL. `nara_render_shaders` (zero-dep) publishes shared core/post WESL roots via Cargo `links`
+(direct normal dep); `nara_render_frame` owns CPU frame/view/presentation/debug-draw contracts;
+`nara_render_core` owns the shared WGPU runtime; `nara_render_host` owns presentation, surfaces,
+`OffscreenRunner`, and PNG encoding; `nara_post_process` owns shared stock 2D/3D post-process and
+custom fullscreen passes. `nara_pbr_shader` owns the PBR contract and `nara_post_process_3d` owns
+3D-only passes. Cook and dev source mounts enable `shader-wesl` for runtime compilation.
 Resolve one crates.io `wgpu = "=30.0.2"` identity per active lockfile across Nara, `nara_editor`,
 and Fret. Check the all-feature workspace consumers with
 `cargo tree --locked --workspace --all-features --invert wgpu --depth 1`. Keep engine and reference
@@ -115,9 +118,10 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   `nara_content`, and all five shipping profiles exclude `tempfile` and `nara_dev_protocol`.
   `headless,physics-2d` excludes `nara_input`, `nara_window`, `nara_render_2d`, `wgpu`, and `winit`.
   `headless,physics-3d` and `headless,ragdoll,world-3d-sim` preserve the same isolation.
-  Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across
-  all features and targets. `nara_animation` excludes `nara_render_data` in every configuration.
-  `nara_render_data` stays free of renderer and native-device crates. Editor core and gizmo stay
+  Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across all
+  features and targets. `nara_render_shaders`, `nara_render_frame`, and `nara_render_data` stay
+  GPU- and window-free; `nara_render_core` excludes `winit`, `nara_render_host`, and
+  `nara_post_process` (and `nara_animation` excludes `nara_render_data`). Editor core and gizmo stay
   free of native UI frameworks and Dockspace. The script also rejects retired Rust patterns,
   raw `.wgsl` files under `crates/`, cross-crate `cargo package` `include_*!`/`#[path]` escapes,
   machine-local paths in release docs, missing MIT or Apache licenses, starter WGPU patches, and
