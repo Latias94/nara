@@ -17,6 +17,7 @@ nara_asset.workspace = true
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
 nara_render_core.workspace = true
+nara_render_shaders.workspace = true
 nara_render_data.workspace = true
 nara_scene = { workspace = true, optional = true }
 nara_window.workspace = true

@@ -135,7 +135,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let shaders =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
             .join("shaders");
-    let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
+    let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders, core_shaders]);
     write_builtins(&resolver, SHADERS)?;
     Ok(())

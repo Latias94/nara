@@ -8,7 +8,7 @@ use nara_physics2d::{
     Physics2dPlugin, PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin, PhysicsPose2d,
     PhysicsWorld2d, RigidBody2d, Sensor2d, Velocity2d, draw_physics_world_2d,
 };
-use nara_render_core::{
+use nara_render_frame::{
     DebugDraw2d, DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry,
 };
 use nara_scene::spatial::Transform2d;

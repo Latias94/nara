@@ -7,7 +7,7 @@ use nara_shader_build::wesl::{
 
 pub use nara_shader_build::wesl::{LoweredWesl, WeslError, WeslSource, validate_shader_wgsl};
 
-include!(concat!(env!("OUT_DIR"), "/nara_modules.rs"));
+use nara_render_shaders::PUBLIC_HELPERS as NARA_MODULES;
 
 fn valid_path(path: &str) -> bool {
     VfsPath::new(path).is_ok()

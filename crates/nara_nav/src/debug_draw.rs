@@ -2,7 +2,7 @@
 
 use nara_core::{Aabb3d, Color, Vec3};
 use nara_ecs::{Entity, World};
-use nara_render_core::DebugDraw3d;
+use nara_render_frame::DebugDraw3d;
 use nara_scene::spatial::GlobalTransform3d;
 
 use crate::{

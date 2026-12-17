@@ -52,9 +52,8 @@ impl PreparedImageResource {
         self.0.pixels()
     }
 
-    #[cfg(feature = "wgpu")]
-    #[cfg(all(feature = "wgpu", feature = "render-prepare"))]
-    pub(crate) fn image(&self) -> &ImageAsset {
+    #[must_use]
+    pub fn image(&self) -> &ImageAsset {
         &self.0
     }
 }
@@ -77,8 +76,8 @@ impl Debug for PreparedImageResource {
 /// Identity and pixels cannot be assembled independently:
 ///
 /// ```compile_fail
-/// use nara_render_core::image::{PreparedImageResource, PreparedImageSnapshot};
-/// use nara_render_core::RenderResourceSnapshot;
+/// use nara_render_frame::image::{PreparedImageResource, PreparedImageSnapshot};
+/// use nara_render_frame::RenderResourceSnapshot;
 /// fn pair(identity: RenderResourceSnapshot, pixels: PreparedImageResource) -> PreparedImageSnapshot {
 ///     PreparedImageSnapshot::new(identity, pixels)
 /// }

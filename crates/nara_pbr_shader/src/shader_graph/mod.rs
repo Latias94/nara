@@ -3,7 +3,7 @@
 //! are reflected vec4 fields named `p{slot}` in binding 0. Callers supply a conservative
 //! `Material3dOptions::vertex_bounds_padding` for animated displacement.
 use nara_core::{Vec2, Vec3, Vec4};
-use nara_render_core::material::MAX_MATERIAL_PARAMETERS;
+use nara_render_frame::material::MAX_MATERIAL_PARAMETERS;
 use std::collections::BTreeMap;
 mod constants;
 mod emit;

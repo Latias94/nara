@@ -6,8 +6,8 @@ use nara_asset::{
 };
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
 use nara_ecs::{Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
-use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d};
 use nara_render_data::{RenderLayers, SkinnedMesh};
+use nara_render_frame::{PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
 
 use super::RayPickHit3d;

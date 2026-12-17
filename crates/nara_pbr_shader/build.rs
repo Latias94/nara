@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .join("shaders");
     println!("cargo:shaders_dir={}", shaders.display());
     println!("cargo:rerun-if-changed=build_shaders");
-    let core = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
+    let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders.clone(), core]);
     write_builtins_dedup(
         &resolver,

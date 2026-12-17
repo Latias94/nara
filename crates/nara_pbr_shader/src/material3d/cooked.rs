@@ -7,7 +7,7 @@ use super::{
     Material3dHooks, Material3dOptions, MaterialLayoutTier, ShaderCompileError,
     bindings::MAX_CUSTOM_BINDINGS, compile_material_3d,
 };
-use nara_render_core::material::{
+use nara_render_frame::material::{
     MAX_MATERIAL_PARAMETERS, MaterialDeclarationError, MaterialParameterKind,
     MaterialParameterLayout, MaterialUniformField,
 };

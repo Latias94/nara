@@ -1,4 +1,4 @@
-use nara_render_core::shader::*;
+use nara_render_frame::shader::*;
 
 #[test]
 fn imports_engine_and_project_modules_with_conditional_translation() {

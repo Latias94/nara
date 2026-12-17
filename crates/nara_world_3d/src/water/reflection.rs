@@ -12,6 +12,7 @@ use nara_render_3d::{
     AtmosphericSky3d, AutoExposure3d, Camera3d, CameraCut3d, CameraEntityExclusions3d,
     CameraLightingCut3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, ProceduralSky, Skybox,
 };
+use nara_render_core::RenderFramePacketExt;
 use nara_render_core::{
     Extent2d, ExtractedView, PostProcessMode, RenderFramePacket, RenderFrameSourceGeneration,
     RenderImage2d, RenderImagePacket, RenderImageTargets, RenderTarget, RenderTargetDependency,

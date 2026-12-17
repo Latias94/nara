@@ -1,4 +1,4 @@
-use nara_render_core::graph::*;
+use nara_render_frame::graph::*;
 
 fn pass_order<D, N>(compiled: &CompiledRenderGraph<D, N>) -> Vec<PassId> {
     compiled.passes().iter().map(|pass| pass.id).collect()

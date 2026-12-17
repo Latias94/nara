@@ -2,16 +2,16 @@
 
 use nara_core::Vec2;
 use nara_ecs::{Component, Entity, With, World};
-use nara_render_core::{ExtractedView, RenderViewId};
 use nara_render_data::RenderLayers;
+use nara_render_frame::{ExtractedView, RenderViewId};
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 
 use nara_render_2d::{
     camera::{CameraLayers2d, parallax},
     sprite::{PainterOrder, Sprite, painter_hierarchy_root},
 };
-pub use nara_render_core::PresentedSpriteHit2d as RayPickHit2d;
-use nara_render_core::PresentedSpritePicks2d;
+pub use nara_render_frame::PresentedSpriteHit2d as RayPickHit2d;
+use nara_render_frame::PresentedSpritePicks2d;
 
 use crate::pointer::{PickHit, PointerPick, PointerPickEvent};
 
@@ -112,8 +112,8 @@ impl RayPickQuery2d {
     #[must_use]
     pub fn pick_presented_pointer(
         world: &World,
-        target: nara_render_core::RenderTarget,
-        stamp: nara_render_core::RenderPresentationStamp,
+        target: nara_render_frame::RenderTarget,
+        stamp: nara_render_frame::RenderPresentationStamp,
         view: RenderViewId,
         screen_position: Vec2,
     ) -> Option<RayPickHit2d> {
@@ -124,7 +124,7 @@ impl RayPickQuery2d {
 }
 
 fn in_viewport(view: &ExtractedView, screen_position: Vec2) -> Option<()> {
-    nara_render_core::view::viewport_contains_pixel(view.viewport, screen_position).then_some(())
+    nara_render_frame::view::viewport_contains_pixel(view.viewport, screen_position).then_some(())
 }
 
 /// A pointer and its 2D hit through a specific displayed camera view.
@@ -150,8 +150,8 @@ mod plugin {
         },
     };
     use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputSet, InputWindowEvent};
-    use nara_render_core::{PresentedPoint2d, RenderPresentationStamp, WorldPointer};
     use nara_render_data::RenderLayers;
+    use nara_render_frame::{PresentedPoint2d, RenderPresentationStamp, WorldPointer};
     use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
     use nara_window::{Window, WindowId};
 

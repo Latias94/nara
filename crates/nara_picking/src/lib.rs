@@ -96,13 +96,13 @@ mod tests {
             InputWindowId, MouseButton,
         };
         use nara_render_2d::sprite::Sprite;
-        use nara_render_core::{
+        use nara_render_data::Mesh3d;
+        use nara_render_frame::{
             Color, ExtractedView, ExtractedViews, RenderTarget, RenderViewId, ViewLoadOp,
             ViewMapping2d, ViewMapping3d, ViewportRect, WorldInputMapping2d,
             build_render_frame_packet_with_world_canvas,
             runtime_integration::publish_presented_world_frame,
         };
-        use nara_render_data::Mesh3d;
         use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin, Transform2d, Transform3d};
         use nara_window::{Window, WindowResolution};
 

@@ -16,6 +16,7 @@ nara_core.workspace = true
 nara_ecs.workspace = true
 nara_pbr_shader.workspace = true
 nara_render_core = { workspace = true, features = ["wgpu", "image-runtime"] }
+nara_render_shaders.workspace = true
 nara_render_data = { workspace = true, features = ["runtime"] }
 thiserror.workspace = true
 wgpu.workspace = true

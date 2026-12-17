@@ -13,9 +13,9 @@ blake3.workspace = true
 naga = { workspace = true, features = ["wgsl-out"] }
 nara_asset.workspace = true
 nara_core.workspace = true
-nara_render_core = { workspace = true, features = ["material"] }
+nara_render_frame = { workspace = true, features = ["material"] }
+nara_render_shaders.workspace = true
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [build-dependencies]
@@ -23,5 +23,5 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 
 [features]
 default = []
-authoring = ["dep:serde", "dep:serde_json", "nara_asset/authoring", "nara_render_core/authoring"]
-shader-wesl = ["nara_render_core/shader-wesl"]
+authoring = ["dep:serde", "nara_asset/authoring", "nara_render_frame/authoring"]
+shader-wesl = ["nara_render_frame/shader-wesl"]

@@ -15,7 +15,7 @@ nara_core.workspace = true
 nara_ecs.workspace = true
 nara_physics.workspace = true
 nara_reflect.workspace = true
-nara_render_core = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
+nara_render_frame = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
 nara_scene = { workspace = true, features = ["cooked"] }
 rapier3d.workspace = true
 thiserror.workspace = true
@@ -25,5 +25,5 @@ nara_input = { workspace = true, features = ["replay"] }
 
 [features]
 ragdoll = ["dep:nara_animation"]
-debug-draw = ["dep:nara_render_core"]
+debug-draw = ["dep:nara_render_frame"]
 scene-runtime = ["nara_scene/runtime"]

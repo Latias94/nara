@@ -8,7 +8,7 @@ use nara_input::{
     ButtonTransitionPhase, InputEdge, InputPlugin, InputPointerId, InputSeatId, InputWindowId,
     MouseButton,
 };
-use nara_render_core::{
+use nara_render_frame::{
     Color, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderTarget, RenderViewId,
     ViewLoadOp, ViewMapping3d, ViewportRect, WorldInputMapping2d,
     build_render_frame_packet_with_world_canvas,
@@ -362,7 +362,7 @@ fn focus_changes_apply_in_input_order_after_window_ingress() {
 #[test]
 fn losing_a_camera_or_view_cancels_a_live_capture_once() {
     use ButtonTransitionPhase::{Pressed, Released};
-    use nara_render_core::runtime_integration::clear_presented_world_frame;
+    use nara_render_frame::runtime_integration::clear_presented_world_frame;
 
     let outside = Vec2::new(60.0, 25.0);
     for lose_camera in [true, false] {
@@ -631,7 +631,7 @@ fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
     use nara_asset::model::AlphaMode;
     use nara_core::Affine3A;
     use nara_ecs::bevy_ecs::system::RunSystemOnce;
-    use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes};
+    use nara_render_frame::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes};
     use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};
 
     let base = 10_000.0;

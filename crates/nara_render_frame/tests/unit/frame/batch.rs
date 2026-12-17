@@ -36,7 +36,6 @@ fn reinserting_an_image_retires_captured_registration_even_at_the_same_extent() 
     assert!(!build(&captured).image_registration().unwrap().is_live());
 }
 
-#[cfg(feature = "wgpu")]
 #[test]
 fn image_presentation_loses_its_epoch_without_retiring_the_logical_registration() {
     let mut images = RenderImageTargets::default();

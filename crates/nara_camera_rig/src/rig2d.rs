@@ -22,7 +22,7 @@ use nara_render_2d::{
     CAMERA_2D_PLUGIN_ID, Camera2d,
     camera::{Camera2dExtractSet, CameraShot2d, CameraShotOverrides2d, CameraViews2d},
 };
-use nara_render_core::view::CameraViewIdentity;
+use nara_render_frame::view::CameraViewIdentity;
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility, SpatialSet};
 use nara_window::PrimaryWindowId;
 

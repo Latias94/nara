@@ -8,7 +8,7 @@ use nara_camera_rig::{
 use nara_core::Vec2;
 use nara_ecs::{Commands, Entity, With};
 use nara_render_2d::{Camera2d, Camera2dPlugin, camera::ParallaxLayer2d};
-use nara_render_core::{
+use nara_render_frame::{
     ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewportRect,
     WorldCanvas,
 };
@@ -644,7 +644,7 @@ fn authored_camera_reload_hydrates_in_paused_tasks_and_preserves_runtime_fields(
     use nara_core::Color;
     use nara_ecs::{Local, Query, schedule::IntoScheduleConfigs};
     use nara_render_2d::camera::CameraSourceHydrationSet;
-    use nara_render_core::ViewLoadOp;
+    use nara_render_frame::ViewLoadOp;
     use nara_scene::components::Camera2dSource;
 
     let mut app = app(false);
@@ -720,7 +720,7 @@ fn authored_camera_reload_hydrates_in_paused_tasks_and_preserves_runtime_fields(
 #[test]
 fn authored_activity_and_inherited_visibility_are_independent() {
     use nara_core::Color;
-    use nara_render_core::ViewLoadOp;
+    use nara_render_frame::ViewLoadOp;
     use nara_scene::{Name, components::Camera2dSource, spatial::Visibility};
 
     let mut app = app(true);

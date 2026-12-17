@@ -15,8 +15,8 @@ use nara_core::Vec4;
 use nara_pbr_shader::Material3dShaderAsset;
 #[cfg(feature = "2d")]
 use nara_render_2d::material::SpriteMaterialAsset;
-use nara_render_core::shader::validate_post_process_wgsl;
 use nara_render_data::{SpriteMaterialData, animation::SpriteAnimationSet};
+use nara_render_frame::shader::validate_post_process_wgsl;
 use nara_scene::cooked::{CookedPrefab, CookedScene, UnknownComponentPolicy};
 
 use super::{

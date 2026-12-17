@@ -16,7 +16,7 @@ nara_input = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_render_2d = { workspace = true, optional = true, features = ["sprites"] }
-nara_render_core = { workspace = true, optional = true, features = ["runtime"] }
+nara_render_frame = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_data = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
@@ -26,4 +26,4 @@ nara_window = { workspace = true, optional = true, features = ["runtime"] }
 3d = ["interaction"]
 physics-2d = ["2d", "dep:nara_physics2d"]
 physics-3d = ["3d", "dep:nara_physics3d"]
-interaction = ["dep:nara_app", "dep:nara_asset", "dep:nara_core", "dep:nara_ecs", "dep:nara_input", "dep:nara_render_core", "dep:nara_render_data", "dep:nara_scene", "dep:nara_window"]
+interaction = ["dep:nara_app", "dep:nara_asset", "dep:nara_core", "dep:nara_ecs", "dep:nara_input", "dep:nara_render_frame", "dep:nara_render_data", "dep:nara_scene", "dep:nara_window"]

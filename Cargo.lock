@@ -3386,8 +3386,8 @@ dependencies = [
  "nara_reflect",
  "nara_render_2d",
  "nara_render_3d",
- "nara_render_core",
  "nara_render_data",
+ "nara_render_frame",
  "nara_scene",
  "nara_window",
 ]
@@ -3457,8 +3457,8 @@ dependencies = [
  "nara_physics3d",
  "nara_reflect",
  "nara_render_2d",
- "nara_render_core",
  "nara_render_data",
+ "nara_render_frame",
  "nara_scene",
  "nara_ui",
  "serde",
@@ -3627,6 +3627,7 @@ dependencies = [
  "nara_pbr_shader",
  "nara_render_core",
  "nara_render_data",
+ "nara_render_shaders",
  "nara_shader_build",
  "thiserror 2.0.21",
  "wgpu",
@@ -3707,7 +3708,7 @@ dependencies = [
  "nara_input",
  "nara_physics3d",
  "nara_reflect",
- "nara_render_core",
+ "nara_render_frame",
  "nara_scene",
  "rerecast",
  "ron",
@@ -3746,10 +3747,10 @@ dependencies = [
  "naga",
  "nara_asset",
  "nara_core",
- "nara_render_core",
+ "nara_render_frame",
+ "nara_render_shaders",
  "nara_shader_build",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -3774,7 +3775,7 @@ dependencies = [
  "nara_input",
  "nara_physics",
  "nara_reflect",
- "nara_render_core",
+ "nara_render_frame",
  "nara_scene",
  "rapier2d",
  "thiserror 2.0.21",
@@ -3792,7 +3793,7 @@ dependencies = [
  "nara_input",
  "nara_physics",
  "nara_reflect",
- "nara_render_core",
+ "nara_render_frame",
  "nara_scene",
  "rapier3d",
  "thiserror 2.0.21",
@@ -3810,8 +3811,8 @@ dependencies = [
  "nara_physics2d",
  "nara_physics3d",
  "nara_render_2d",
- "nara_render_core",
  "nara_render_data",
+ "nara_render_frame",
  "nara_scene",
  "nara_window",
 ]
@@ -3829,6 +3830,7 @@ dependencies = [
  "nara_render_3d",
  "nara_render_core",
  "nara_render_data",
+ "nara_render_shaders",
  "nara_scene",
  "nara_shader_build",
  "thiserror 2.0.21",
@@ -3916,6 +3918,7 @@ dependencies = [
  "nara_reflect",
  "nara_render_core",
  "nara_render_data",
+ "nara_render_shaders",
  "nara_scene",
  "nara_shader_build",
  "nara_window",
@@ -3949,6 +3952,7 @@ dependencies = [
  "nara_post_process_3d",
  "nara_render_core",
  "nara_render_data",
+ "nara_render_shaders",
  "nara_scene",
  "nara_shader_build",
  "nara_vfx_3d",
@@ -3979,7 +3983,9 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_material_derive",
+ "nara_render_frame",
  "nara_render_settings",
+ "nara_render_shaders",
  "nara_shader_build",
  "nara_window",
  "pollster",
@@ -4010,6 +4016,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_render_frame"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "encase",
+ "glam 0.34.3",
+ "naga",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_material_derive",
+ "nara_render_shaders",
+ "nara_shader_build",
+ "nara_window",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nara_render_settings"
 version = "0.1.0"
 dependencies = [
@@ -4021,6 +4048,10 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "nara_render_shaders"
+version = "0.1.0"
 
 [[package]]
 name = "nara_save"
@@ -4158,6 +4189,7 @@ dependencies = [
  "nara_render_3d",
  "nara_render_core",
  "nara_render_data",
+ "nara_render_shaders",
  "nara_scene",
  "nara_shader_build",
  "thiserror 2.0.21",
@@ -4200,6 +4232,7 @@ dependencies = [
  "nara_render_3d",
  "nara_render_core",
  "nara_render_data",
+ "nara_render_shaders",
  "nara_scene",
  "nara_shader_build",
  "nara_vfx_3d",

@@ -7,6 +7,7 @@ use nara_asset::{
     model::MeshAsset,
 };
 
+use crate::frame::RenderFramePacketExt;
 use crate::{
     Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderLayerMask, RenderViewId,
     ViewportRect,

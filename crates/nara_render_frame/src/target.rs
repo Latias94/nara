@@ -91,14 +91,9 @@ impl RenderImagePacket {
         self
     }
 
-    #[cfg(feature = "wgpu")]
-    pub(crate) const fn format(self) -> wgpu::TextureFormat {
-        use crate::gpu::WgpuImageOutput;
-        if self.hdr {
-            WgpuImageOutput::HDR_FORMAT
-        } else {
-            WgpuImageOutput::FORMAT
-        }
+    #[must_use]
+    pub const fn is_hdr(self) -> bool {
+        self.hdr
     }
 
     #[must_use]

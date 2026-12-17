@@ -1,4 +1,4 @@
-use nara_render_core::{Extent2d, NormalizedViewport, ViewportRect};
+use nara_render_frame::{Extent2d, NormalizedViewport, ViewportRect};
 
 fn adjacent(left: f32, shared: f32) {
     let extent = Extent2d::new(1365, 768).unwrap();

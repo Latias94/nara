@@ -12,12 +12,12 @@ use nara_ecs::{
 use nara_input::{INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputSet, InputWindowEvent};
 #[cfg(feature = "physics-3d")]
 use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d};
-use nara_render_core::{
+use nara_render_data::RenderLayers;
+use nara_render_frame::{
     PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d, RenderPresentationStamp, WorldPointer,
     WorldRayHit3d,
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
 };
-use nara_render_data::RenderLayers;
 #[cfg(feature = "physics-3d")]
 use nara_scene::spatial::InheritedVisibility;
 use nara_scene::{
@@ -139,7 +139,7 @@ impl RayPickQuery3d<'_, '_> {
     /// Finds the closest hit through this exact presented view, including submitted RTT images.
     /// Hit points use the current local world origin, even when the presented ray uses an older one.
     ///
-    /// Submitted views require [`nara_render_core::PresentedMeshes3d`] to be initialized before the
+    /// Submitted views require [`nara_render_frame::PresentedMeshes3d`] to be initialized before the
     /// first render submission (automatically registered by [`RayPick3dPlugin`] and
     /// `DefaultPlugins`).
     #[must_use]
@@ -219,7 +219,7 @@ impl RayPickQuery3d<'_, '_> {
 
     /// Returns the nearest solid collider or opaque mesh that can obscure a depth-tested panel.
     ///
-    /// Submitted views require [`nara_render_core::PresentedMeshes3d`] to be initialized before the
+    /// Submitted views require [`nara_render_frame::PresentedMeshes3d`] to be initialized before the
     /// first render submission (automatically registered by [`RayPick3dPlugin`] and
     /// `DefaultPlugins`).
     #[must_use]

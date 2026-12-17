@@ -34,7 +34,7 @@ pub fn derive_material_bindings(input: TokenStream) -> TokenStream {
 /// as well as Nara's `Color` (linear RGBA `vec4<f32>`) and `bool` (`u32` 0 or 1).
 /// Rust type aliases work through the sealed field codec.
 ///
-/// Renamed direct dependencies are detected in this order: `nara_render_core`,
+/// Renamed direct dependencies are detected in this order: `nara_render_frame`, `nara_render_core`,
 /// `nara_render_3d`, `nara_render_2d`, then `nara`. To select an explicit material
 /// module, use `#[material(crate = "engine::render_core::material")]`. The path
 /// must expose material `__macro_support`. Unquoted paths are accepted too.
@@ -271,6 +271,7 @@ fn support_path(explicit: Option<Path>) -> Result<Path> {
         return Ok(parse_quote!(#path::__macro_support));
     }
     let packages = [
+        "nara_render_frame",
         "nara_render_core",
         "nara_render_3d",
         "nara_render_2d",

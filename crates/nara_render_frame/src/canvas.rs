@@ -10,7 +10,7 @@ use crate::{DisplayRect, DisplayScale};
 ///
 /// The finished world uses nearest sampling and integer physical scaling when it fits. Smaller
 /// windows downscale the complete image fractionally. Simulation and camera coordinates remain
-/// fractional. With `runtime`, insert this resource directly or supply it to `nara_render_core::plugin`.
+/// fractional. With `runtime`, insert this resource directly or supply it to `nara_render_frame::plugin`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "runtime", derive(Resource))]
 pub struct WorldCanvas {
@@ -63,10 +63,7 @@ pub struct WorldCanvasFrame {
 
 impl WorldCanvasFrame {
     #[cfg(feature = "runtime")]
-    pub(crate) fn new(
-        canvas: WorldCanvas,
-        resolution: nara_window::WindowResolution,
-    ) -> Option<Self> {
+    pub fn new(canvas: WorldCanvas, resolution: nara_window::WindowResolution) -> Option<Self> {
         let pixels_per_point = resolution.scale_factor as f32;
         let mapping = DisplayMapping2d::fit(
             canvas.extent,

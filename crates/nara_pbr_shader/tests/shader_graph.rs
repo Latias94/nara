@@ -102,7 +102,7 @@ fn webgpu_core_wind_fresnel_two_texture_graph() {
 #[cfg(feature = "shader-wesl")]
 #[test]
 fn webgpu_core_real_wesl_lowering_and_naga_validation() {
-    use nara_render_core::shader::WeslSource;
+    use nara_render_frame::shader::WeslSource;
     for g in [stylized(), math_graph()] {
         let text = g.emit_wesl().unwrap();
         let compiled = nara_pbr_shader::compile_material_3d_wesl(
@@ -342,7 +342,7 @@ fn webgpu_core_dynamic_domains_and_opposite_normal_fallback() {
 
 #[cfg(feature = "shader-wesl")]
 fn lower_and_compile(g: ShaderGraphIr) -> String {
-    use nara_render_core::shader::{WeslSource, lower_wesl};
+    use nara_render_frame::shader::{WeslSource, lower_wesl};
     let text = g.emit_wesl().unwrap();
     let source = || WeslSource::new("materials/audit.3d.wesl", &text);
     let lowered = lower_wesl(source(), |_, _| unreachable!()).unwrap();

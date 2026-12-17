@@ -3,7 +3,7 @@ use std::f32::consts::{PI, TAU};
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::Color;
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource};
-use nara_render_core::{
+use nara_render_frame::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw2d, DebugDrawDeveloperSet, DebugDrawLayers,
     DeveloperDebugGeometry,
 };

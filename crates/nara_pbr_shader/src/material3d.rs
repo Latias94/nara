@@ -13,11 +13,11 @@ use crate::builtin::{
     PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_RESERVED_NAMES,
     PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_RESERVED_NAMES, PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
 };
-use nara_render_core::shader::wgsl;
+use nara_render_frame::shader::wgsl;
 #[cfg(feature = "shader-wesl")]
-use nara_render_core::shader::{LoweredWesl, WeslError, WeslSource, lower_wesl};
+use nara_render_frame::shader::{LoweredWesl, WeslError, WeslSource, lower_wesl};
 
-use nara_render_core::material::{
+use nara_render_frame::material::{
     MaterialParameterLayout,
     shader::{SourceByteCount, has_exact_entry_points, parse_wgsl, write_parameter_uniform},
 };

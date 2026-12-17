@@ -15,7 +15,7 @@ use nara_pbr_shader::{
     stock_shader_digest,
 };
 use nara_render_2d::material::SpriteMaterialAsset;
-use nara_render_core::shader::{PostProcessShaderLoader, wesl_library_fingerprint};
+use nara_render_frame::shader::{PostProcessShaderLoader, wesl_library_fingerprint};
 
 use super::{
     DeliveryError, ExportTarget, MATERIAL, ProjectTrust, SHADER, cook_project,

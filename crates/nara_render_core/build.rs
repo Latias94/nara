@@ -1,7 +1,7 @@
-use std::{env, error::Error, path::PathBuf};
+use std::error::Error;
 
 use nara_shader_build::build::{
-    BuiltinShader, MultiRootResolver, write_builtins, write_public_helpers,
+    BuiltinShader, MultiRootResolver, dependency_shaders_dir, write_builtins, write_public_helpers,
 };
 
 const SHADERS: &[BuiltinShader] = &[
@@ -15,13 +15,11 @@ const SHADERS: &[BuiltinShader] = &[
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let shaders =
-        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
-            .join("shaders");
-    println!("cargo:shaders_dir={}", shaders.display());
+    let shaders = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders.clone()]);
     let out = write_builtins(&resolver, SHADERS)?;
     if cfg!(feature = "shader-wesl") {
+        // Keep build-time isolation validation for the helpers embedded by nara_render_shaders.
         write_public_helpers(
             &shaders,
             &out,

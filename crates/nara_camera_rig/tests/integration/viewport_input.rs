@@ -8,7 +8,7 @@ use nara_input::{
 };
 use nara_render_2d::{Camera2d, Camera2dPlugin};
 use nara_render_3d::Camera3d;
-use nara_render_core::{
+use nara_render_frame::{
     ExtractedViews, RenderPlugin, ViewportRect, WorldInputMapping2d,
     build_render_frame_packet_with_world_canvas,
     runtime_integration::publish_presented_world_frame,
