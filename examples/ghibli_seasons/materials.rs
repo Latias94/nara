@@ -6,7 +6,6 @@ use crate::{
 use nara::{
     asset::{AssetSlot, model::TextureUvSet},
     prelude::*,
-    render_core::shader::WeslSource,
 };
 #[path = "textures.rs"]
 mod textures;
@@ -87,31 +86,28 @@ impl Finish {
     }
 }
 
-fn program(paper: bool, climate: &SeasonClimate) -> DemoResult<Material3d> {
-    let (name, src) = if paper {
-        (
-            "shaders/washi_transmission.3d.wesl",
-            include_str!("shaders/washi_transmission.3d.wesl"),
-        )
-    } else {
-        (
-            "shaders/ghibli_surface.3d.wesl",
-            include_str!("shaders/ghibli_surface.3d.wesl"),
-        )
-    };
-    Ok(Material3d::from_wesl_parameters_with_options(
-        WeslSource::new(name, src),
-        &Finish::Cedar.parameters(climate),
-        Material3dOptions {
-            tier: if paper {
-                MaterialLayoutTier::FullPbr
-            } else {
-                MaterialLayoutTier::LeanPbr
-            },
-            uses_scene_color: paper,
-            vertex_bounds_padding: if paper { 0.16 } else { 0.34 },
+fn program_options(paper: bool) -> Material3dOptions {
+    Material3dOptions {
+        tier: if paper {
+            MaterialLayoutTier::FullPbr
+        } else {
+            MaterialLayoutTier::LeanPbr
         },
-        |path, _| Err(format!("unexpected import {path}")),
+        uses_scene_color: paper,
+        vertex_bounds_padding: if paper { 0.16 } else { 0.34 },
+    }
+}
+
+fn program(paper: bool, climate: &SeasonClimate) -> DemoResult<Material3d> {
+    let src = if paper {
+        include_str!("shaders/washi_transmission.3d.wgsl")
+    } else {
+        include_str!("shaders/ghibli_surface.3d.wgsl")
+    };
+    Ok(Material3d::from_parameters_with_options(
+        src,
+        &Finish::Cedar.parameters(climate),
+        program_options(paper),
     )?)
 }
 
@@ -198,28 +194,25 @@ pub fn build_material_palette(world: &mut World, climate: &SeasonClimate) -> Dem
 }
 
 pub fn sync_material_palette(world: &mut World, _ctrl: &SeasonController, climate: &SeasonClimate) {
-    for kind in Finish::ALL {
-        let next = kind.parameters(climate);
-        let index = kind as usize;
-        let swatch = &world.resource::<GhibliMaterialPalette>().0[index];
-        if swatch.last == next || swatch.draws.is_empty() {
-            continue;
-        }
-        let mut palette = world.resource_mut::<GhibliMaterialPalette>();
-        let swatch = &mut palette.0[index];
-        swatch
-            .hook
-            .set_parameters(&next)
-            .expect("validated paint layout");
-        swatch.last = next;
-        let updated = swatch.hook.clone();
-        for i in 0..swatch.draws.len() {
-            let id = world.resource::<GhibliMaterialPalette>().0[index].draws[i];
-            if let Some(mut material) = world.get_mut::<Material3d>(id) {
-                *material = updated.clone();
+    world.resource_scope(|world, mut palette: Mut<GhibliMaterialPalette>| {
+        for kind in Finish::ALL {
+            let next = kind.parameters(climate);
+            let swatch = &mut palette.0[kind as usize];
+            if swatch.last == next || swatch.draws.is_empty() {
+                continue;
+            }
+            swatch
+                .hook
+                .set_parameters(&next)
+                .expect("validated paint layout");
+            swatch.last = next;
+            for &id in &swatch.draws {
+                if let Some(mut material) = world.get_mut::<Material3d>(id) {
+                    *material = swatch.hook.clone();
+                }
             }
         }
-    }
+    });
 }
 
 #[test]
@@ -227,6 +220,81 @@ fn compile_full_pbr_programs() -> DemoResult<()> {
     let climate = SeasonController::default().climate();
     for paper in [false, true] {
         program(paper, &climate)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "shader-wesl"))]
+#[test]
+fn wgsl_matches_wesl_lowering() -> DemoResult<()> {
+    use nara::{
+        pbr_shader::{compile_material_3d, compile_material_3d_wesl},
+        render_core::shader::WeslSource,
+    };
+
+    fn canonical_functions(tail: &str) -> Vec<String> {
+        let mut stripped = String::from("\n");
+        for line in tail.lines() {
+            stripped.push_str(line.split("//").next().unwrap_or(""));
+            stripped.push('\n');
+        }
+        let mut fns: Vec<String> = stripped
+            .split("\nfn ")
+            .skip(1)
+            .map(|body| {
+                let mut tokens = vec!["fn"];
+                tokens.extend(body.split_whitespace());
+                tokens.join(" ")
+            })
+            .collect();
+        fns.sort();
+        fns
+    }
+
+    let layout = Paint::parameter_layout()?;
+    for (paper, virtual_path, src) in [
+        (
+            false,
+            "shaders/ghibli_surface.3d.wesl",
+            include_str!("shaders/ghibli_surface.3d.wgsl"),
+        ),
+        (
+            true,
+            "shaders/washi_transmission.3d.wesl",
+            include_str!("shaders/washi_transmission.3d.wgsl"),
+        ),
+    ] {
+        let options = program_options(paper);
+        let wgsl = compile_material_3d(src, Some(&layout), options)?;
+        let wesl = compile_material_3d_wesl(
+            WeslSource::new(virtual_path, src),
+            Some(&layout),
+            options,
+            |import, _| Err(format!("unexpected import {import}")),
+        )?;
+        assert_eq!(wgsl.options(), wesl.options());
+        assert_eq!(wgsl.hooks(), wesl.hooks());
+        assert_eq!(wgsl.view_resources(), wesl.view_resources());
+        assert_eq!(wgsl.resource_layout(), wesl.resource_layout());
+        assert_eq!(wgsl.generated_parameters(), wesl.generated_parameters());
+        assert_eq!(wgsl.parameter_layout(), wesl.parameter_layout());
+        // The generated PBR preamble must be byte-identical; WESL's AST printer strips comments,
+        // normalizes whitespace/newlines, and sorts top-level functions alphabetically in the tail.
+        let wgsl_preamble = wgsl
+            .source()
+            .trim_end()
+            .strip_suffix(src.trim_end())
+            .expect("authored WGSL appended verbatim");
+        assert!(
+            wesl.source().starts_with(wgsl_preamble),
+            "{virtual_path} generated preamble mismatch"
+        );
+        let wesl_tail = &wesl.source()[wgsl_preamble.len()..];
+        assert_eq!(
+            canonical_functions(src),
+            canonical_functions(wesl_tail),
+            "{virtual_path} lowered hook body mismatch"
+        );
     }
     Ok(())
 }

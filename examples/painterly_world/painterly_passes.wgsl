@@ -267,6 +267,17 @@ fn night_cafe(p: vec2i, color: vec3f, tensor: vec4f, depth: f32) -> vec3f {
 }
 
 @fragment
+fn split_divider(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let p = vec2i(position.xy) - vec2i(settings.origin.xy);
+    let center = i32(settings.options.z / 2u);
+    if p.x == center - 1 || p.x == center {
+        // Stay below bloom threshold so the divider stays crisp without bleeding into either half.
+        return vec4f(0.92, 0.88, 0.80, 1.);
+    }
+    return sanitize_hdr(textureLoad(scene, vec2i(settings.origin.xy) + p, 0));
+}
+
+@fragment
 fn stylize(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let p = vec2i(position.xy) - vec2i(settings.origin.xy);
     let hdr = sanitize_hdr(textureLoad(scene, vec2i(settings.origin.xy) + p, 0));

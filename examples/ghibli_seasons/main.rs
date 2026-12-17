@@ -44,7 +44,7 @@ use nara::prelude::*;
 use showcase_cli::{Mode, Options};
 
 use crate::{
-    seasons::{SeasonController, SeasonId, TimeOfDay},
+    seasons::{SeasonClimate, SeasonController, SeasonId, TimeOfDay},
     world_layout::{BASIN_WATER_Y, CameraShotKind},
 };
 
@@ -231,13 +231,22 @@ pub fn sync_world_now(world: &mut World) {
     sync_world_step(world, 0.0, true);
 }
 
-#[derive(Resource, PartialEq)]
-struct ShowcaseRevisions {
+#[derive(Clone, Copy, PartialEq)]
+struct RevisionKey {
     season: f32,
     target_season: f32,
     time: TimeOfDay,
     surface: [f32; 4],
     shot: CameraShotKind,
+}
+
+/// Cached revision key and evaluated [`SeasonClimate`] shared with the HUD and web LUT warmup.
+/// Stored inside the existing revision resource (inserted after world spawning) so no extra ECS
+/// resource entity shifts entity-ID-seeded GPU particle emitters.
+#[derive(Resource)]
+pub(crate) struct ShowcaseRevisions {
+    key: RevisionKey,
+    pub(crate) climate: SeasonClimate,
 }
 
 /// Advances [`EnvironmentHistory3d`] by `dt_seconds` (when `> 0`) and syncs all subsystems.
@@ -246,8 +255,7 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
         .get_resource::<SeasonController>()
         .cloned()
         .unwrap_or_default();
-    let climate = ctrl.climate();
-    let next = ShowcaseRevisions {
+    let next = RevisionKey {
         season: ctrl.season_t,
         target_season: ctrl.target_season_t,
         time: ctrl.time_of_day,
@@ -260,11 +268,16 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
         shot: ctrl.active_shot,
     };
     let previous = world.get_resource::<ShowcaseRevisions>();
-    let time_changed = previous.is_some_and(|old| old.time != next.time);
-    let weather = time_changed || previous.is_none_or(|old| old.season != next.season);
-    let climate_changed = weather || previous.is_none_or(|old| old.surface != next.surface);
-    let shot_changed = previous.is_none_or(|old| old.shot != next.shot);
-    let revision_changed = previous != Some(&next);
+    let time_changed = previous.is_some_and(|old| old.key.time != next.time);
+    let weather = time_changed || previous.is_none_or(|old| old.key.season != next.season);
+    let climate_changed = weather || previous.is_none_or(|old| old.key.surface != next.surface);
+    let shot_changed = previous.is_none_or(|old| old.key.shot != next.shot);
+    let revision_changed = previous.is_none_or(|old| old.key != next);
+    let climate = if !climate_changed && let Some(cached) = previous {
+        cached.climate.clone()
+    } else {
+        ctrl.climate()
+    };
     if let Some(mut history) = world.get_resource_mut::<EnvironmentHistory3d>() {
         if snap || (dt_seconds == 0.0 && climate_changed) {
             history.snap_preserving_wind_phase(climate.to_environment_frame());
@@ -279,7 +292,10 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
             .insert(CameraLightingCut3d::default());
     }
     if revision_changed {
-        world.insert_resource(next);
+        world.insert_resource(ShowcaseRevisions {
+            key: next,
+            climate: climate.clone(),
+        });
     }
     if climate_changed {
         materials::sync_material_palette(world, &ctrl, &climate);
@@ -318,7 +334,7 @@ fn tick_showcase_world(world: &mut World) {
     };
     let previous = world
         .get_resource::<ShowcaseRevisions>()
-        .map(|old| (old.season, old.target_season));
+        .map(|old| (old.key.season, old.key.target_season));
     if let Some(mut ctrl) = world.get_resource_mut::<SeasonController>() {
         if !paused {
             ctrl.advance(dt);

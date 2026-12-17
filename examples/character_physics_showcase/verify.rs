@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fs, path::Path, sync::mpsc, time::Duration};
+use std::{collections::HashSet, fs, path::Path};
 
 use nara::{
     audio::AudioOutput,
@@ -6,7 +6,7 @@ use nara::{
     physics3d::ragdoll::Ragdoll3dSet,
     prelude::*,
     render_core::RenderFrameTarget,
-    render_wgpu::{OffscreenRunnerConfig, RenderFrameOutput, poll_gpu, wgpu, write_rgba8_png},
+    render_wgpu::{OffscreenRunnerConfig, RenderFrameOutput, wgpu, write_rgba8_png},
 };
 
 use crate::{
@@ -19,10 +19,6 @@ const EXTENT: Extent2d = Extent2d {
     width: 1280,
     height: 720,
 };
-const ROW_BYTES: u32 = EXTENT.width * 4;
-const READBACK_BYTES: u64 = (ROW_BYTES * EXTENT.height) as u64;
-const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
-const _: () = assert!(ROW_BYTES.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
 const WARMUP: u64 = 36;
 const DROP: u64 = 45;
 const RELEASE: u64 = 88;
@@ -52,12 +48,6 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
         EXTENT.height,
         STEP.as_nanos()
     );
-    let staging = gpu.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Showcase capture staging"),
-        size: READBACK_BYTES,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::offscreen())?;
     let mut builder = OffscreenRunner::builder(
@@ -176,7 +166,7 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
             audio.sample(world, arena.audio, frame)?;
         }
         if let Some(&(_, _, name)) = shot {
-            captures.push(Capture::read(&runner, &output, image, &staging, name)?);
+            captures.push(Capture::read(&runner, &output, image, name)?);
         }
     }
     let world = runner.runtime().world();
@@ -1226,7 +1216,6 @@ impl Capture {
         runner: &OffscreenRunner,
         output: &RenderFrameOutput,
         image: RenderImagePacket,
-        staging: &wgpu::Buffer,
         name: &'static str,
     ) -> DemoResult<Self> {
         let target = RenderFrameTarget::Image(image);
@@ -1245,41 +1234,7 @@ impl Capture {
             .into());
         }
         println!("Capture {name} | {draws} draws | {instances} instances");
-        let (_, source) = output
-            .images
-            .iter()
-            .find(|(packet, _)| packet.image() == image.image())
-            .ok_or("missing showcase image target")?;
-        let texture = source
-            .native_texture()
-            .ok_or("showcase image was retired")?;
-        let gpu = runner.renderer().context();
-        let mut encoder = gpu.device().create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    bytes_per_row: Some(ROW_BYTES),
-                    ..Default::default()
-                },
-            },
-            texture.size(),
-        );
-        gpu.submit([encoder.finish()], std::slice::from_ref(source))?;
-        let (send, receive) = mpsc::channel();
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = send.send(result);
-        });
-        let timeout = crate::showcase_verify::submission_timeout(
-            gpu.adapter().get_info().device_type,
-            READBACK_TIMEOUT,
-        );
-        poll_gpu(gpu, None, timeout)?;
-        receive.recv_timeout(timeout)??;
-        let pixels = slice.get_mapped_range()?.to_vec();
-        staging.unmap();
+        let pixels = runner.readback_primary(output)?;
         Ok(Self { name, pixels })
     }
 }

@@ -869,9 +869,12 @@ mod tests {
         let bodies = dummy
             .proxy_bodies(app.world())
             .ok_or("first tick did not initialize ragdoll proxies")?;
-        assert!(bodies.iter().all(|body| {
-            app.world().get::<RigidBody3d>(*body) == Some(&RigidBody3d::KinematicPosition)
-        }));
+        for body in bodies {
+            let world = app.world();
+            assert_eq!(world.get::<RigidBody3d>(body), Some(&RigidBody3d::Dynamic));
+            assert_eq!(world.get::<Damping3d>(body), Some(&DUMMY_DAMPING));
+            assert_eq!(world.get::<PhysicsMaterial3d>(body), Some(&DUMMY_MATERIAL));
+        }
 
         app.step_fixed(STEP)?;
         assert_eq!(dummy.proxy_bodies(app.world()), Some(bodies));

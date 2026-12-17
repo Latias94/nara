@@ -1,9 +1,11 @@
 //! Transactional Fret season controls and keyboard shortcuts.
 
+use std::fmt::Write as _;
+
 use nara::prelude::*;
 
 use crate::{
-    DemoResult,
+    DemoResult, ShowcaseRevisions,
     seasons::{SeasonController, SeasonId, TimeOfDay, TransitionSpeed},
     world_layout::CameraShotKind,
 };
@@ -85,10 +87,26 @@ pub(crate) struct GhibliHudModel {
     ink_label: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HudReadoutSnapshot {
+    season_t_bits: u32,
+    season: SeasonId,
+    time: TimeOfDay,
+    shot: CameraShotKind,
+    snow_bits: u32,
+    frost_bits: u32,
+    wind_bits: u32,
+    auto_cycle: bool,
+    painterly_enabled: bool,
+    ink_enabled: bool,
+}
+
 #[derive(Resource)]
 pub(crate) struct HudState {
     id: UiId,
     baseline: Option<SeasonController>,
+    snapshot: HudReadoutSnapshot,
+    scratch: String,
 }
 
 pub fn install_hud(app: &mut App) -> DemoResult<()> {
@@ -108,9 +126,24 @@ pub fn install_hud(app: &mut App) -> DemoResult<()> {
     let id = overlay.id();
     app.world_mut()?.spawn(overlay);
     let mut model = GhibliHudModel::default();
-    model.refresh(app.world().resource::<SeasonController>(), false);
+    let mut scratch = String::with_capacity(64);
+    let snapshot = {
+        let ctrl = app.world().resource::<SeasonController>();
+        let wind_speed = app
+            .world()
+            .get_resource::<ShowcaseRevisions>()
+            .map_or_else(|| ctrl.climate().wind.speed, |rev| rev.climate.wind.speed);
+        let snapshot = snapshot_readout(ctrl, model.season_t, false, wind_speed);
+        apply_readout(&mut model, None, snapshot, ctrl, wind_speed, &mut scratch);
+        snapshot
+    };
     app.insert_resource(model)?
-        .insert_resource(HudState { id, baseline: None })?
+        .insert_resource(HudState {
+            id,
+            baseline: None,
+            snapshot,
+            scratch,
+        })?
         .insert_resource(DebugHudConfig {
             metrics: Some(DebugHudShortcut {
                 key: KeyCode::F3,
@@ -273,32 +306,131 @@ fn scrub(ctrl: &mut SeasonController, season_t: f32) {
 
 pub(crate) fn refresh_readout(
     ctrl: Res<SeasonController>,
-    hud: Res<HudState>,
+    revisions: Option<Res<ShowcaseRevisions>>,
+    mut hud: ResMut<HudState>,
     mut model: ResMut<GhibliHudModel>,
 ) {
-    model.refresh(&ctrl, hud.baseline.is_some());
+    let scrubbing = hud.baseline.is_some();
+    let wind_speed = revisions
+        .as_deref()
+        .map_or_else(|| ctrl.climate().wind.speed, |rev| rev.climate.wind.speed);
+    let next = snapshot_readout(&ctrl, model.season_t, scrubbing, wind_speed);
+    if hud.snapshot == next {
+        return;
+    }
+    let prev = hud.snapshot;
+    let hud = &mut *hud;
+    hud.snapshot = next;
+    apply_readout(
+        &mut model,
+        Some(prev),
+        next,
+        &ctrl,
+        wind_speed,
+        &mut hud.scratch,
+    );
 }
 
-impl GhibliHudModel {
-    fn refresh(&mut self, ctrl: &SeasonController, scrubbing: bool) {
-        let climate = ctrl.climate();
-        if !scrubbing && self.season_t.rem_euclid(4.0) != ctrl.season_t {
-            self.season_t = ctrl.season_t;
-        }
-        let season = SeasonId::ALL[ctrl.season_t.round() as usize % SeasonId::ALL.len()];
-        self.season = format!("{}  {:.2}", season.label(), self.season_t);
-        self.time = ctrl.time_of_day.label().into();
-        self.shot = ctrl.active_shot.label().into();
-        self.weather = format!(
+fn snapshot_readout(
+    ctrl: &SeasonController,
+    current_season_t: f32,
+    scrubbing: bool,
+    wind_speed: f32,
+) -> HudReadoutSnapshot {
+    let next_season_t = if !scrubbing && current_season_t.rem_euclid(4.0) != ctrl.season_t {
+        ctrl.season_t
+    } else {
+        current_season_t
+    };
+    let season = SeasonId::ALL[ctrl.season_t.round() as usize % SeasonId::ALL.len()];
+    HudReadoutSnapshot {
+        season_t_bits: next_season_t.to_bits(),
+        season,
+        time: ctrl.time_of_day,
+        shot: ctrl.active_shot,
+        snow_bits: ctrl.snow_state.to_bits(),
+        frost_bits: ctrl.frost_state.to_bits(),
+        wind_bits: wind_speed.to_bits(),
+        auto_cycle: ctrl.auto_cycle,
+        painterly_enabled: ctrl.painterly_enabled,
+        ink_enabled: ctrl.ink_enabled,
+    }
+}
+
+fn replace_str(target: &mut String, next: &str) {
+    if target != next {
+        target.clear();
+        target.push_str(next);
+    }
+}
+
+fn apply_readout(
+    model: &mut GhibliHudModel,
+    prev: Option<HudReadoutSnapshot>,
+    next: HudReadoutSnapshot,
+    ctrl: &SeasonController,
+    wind_speed: f32,
+    scratch: &mut String,
+) {
+    let next_season_t = f32::from_bits(next.season_t_bits);
+    if model.season_t.to_bits() != next.season_t_bits {
+        model.season_t = next_season_t;
+    }
+    if prev.is_none_or(|old| old.season != next.season || old.season_t_bits != next.season_t_bits) {
+        scratch.clear();
+        let _ = write!(scratch, "{}  {:.2}", next.season.label(), next_season_t);
+        replace_str(&mut model.season, scratch);
+    }
+    if prev.is_none_or(|old| old.time != next.time) {
+        replace_str(&mut model.time, next.time.label());
+    }
+    if prev.is_none_or(|old| old.shot != next.shot) {
+        replace_str(&mut model.shot, next.shot.label());
+    }
+    if prev.is_none_or(|old| {
+        old.snow_bits != next.snow_bits
+            || old.frost_bits != next.frost_bits
+            || old.wind_bits != next.wind_bits
+    }) {
+        scratch.clear();
+        let _ = write!(
+            scratch,
             "Snow {:.0}%  /  Frost {:.0}%   ·   Wind {:.1} m/s",
             ctrl.snow_state * 100.0,
             ctrl.frost_state * 100.0,
-            climate.wind.speed
+            wind_speed
         );
-        let on_off = |value| if value { "ON" } else { "OFF" };
-        self.cycle_label = format!("Cycle {}", on_off(ctrl.auto_cycle));
-        self.painterly_label = format!("Painterly {}", on_off(ctrl.painterly_enabled));
-        self.ink_label = format!("Ink {}", on_off(ctrl.ink_enabled));
+        replace_str(&mut model.weather, scratch);
+    }
+    if prev.is_none_or(|old| old.auto_cycle != next.auto_cycle) {
+        replace_str(
+            &mut model.cycle_label,
+            if next.auto_cycle {
+                "Cycle ON"
+            } else {
+                "Cycle OFF"
+            },
+        );
+    }
+    if prev.is_none_or(|old| old.painterly_enabled != next.painterly_enabled) {
+        replace_str(
+            &mut model.painterly_label,
+            if next.painterly_enabled {
+                "Painterly ON"
+            } else {
+                "Painterly OFF"
+            },
+        );
+    }
+    if prev.is_none_or(|old| old.ink_enabled != next.ink_enabled) {
+        replace_str(
+            &mut model.ink_label,
+            if next.ink_enabled {
+                "Ink ON"
+            } else {
+                "Ink OFF"
+            },
+        );
     }
 }
 
