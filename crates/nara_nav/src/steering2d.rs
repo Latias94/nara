@@ -264,12 +264,13 @@ impl NavAgent2d {
 
     #[must_use]
     pub fn remaining_distance(&self, position: Vec2) -> f32 {
+        let precise = self.precise_position(position);
         if let Some(resumed) = &self.resumed {
-            return (position.as_dvec2().distance(resumed.end) + resumed.after_exit) as f32;
+            return (precise.distance(resumed.end) + resumed.after_exit) as f32;
         }
         self.remaining()
             .iter()
-            .fold((0.0, position.as_dvec2()), |(distance, from), &point| {
+            .fold((0.0, precise), |(distance, from), &point| {
                 let point = point.as_dvec2();
                 (distance + from.distance(point), point)
             })

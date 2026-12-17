@@ -567,7 +567,7 @@ fn sample_cel_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, ndotl: f32) 
     if uv.x < 0.002 || uv.x > 0.998 || uv.y < 0.002 || uv.y > 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0 {
         return 1.0;
     }
-    let texel = vec2<f32>(1.0 / 2048.0, 1.0 / 2048.0);
+    let texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(shadow_tex));
     let z = clamp(ndc.z - 0.00045, 0.0, 1.0);
     var sum = 0.0;
     sum += textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + texel * vec2<f32>(-1.0, -1.0), z);

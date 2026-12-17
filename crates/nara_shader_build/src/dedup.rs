@@ -190,16 +190,23 @@ fn longest_match(
     pool_offsets: &[u32],
     cursor: u32,
 ) -> Option<(usize, usize, u32)> {
+    let max_possible = ids.len() - start;
     let mut best: Option<(usize, usize, u32)> = None;
     for &pos in candidates {
+        let limit = max_possible.min(pool_ids.len() - pos);
+        let dist = pool_offsets[pos].abs_diff(cursor);
+        if let Some((_, best_len, best_dist)) = best {
+            if limit < best_len || (limit == best_len && dist >= best_dist) {
+                continue;
+            }
+            if pool_ids[pos + best_len - 1] != ids[start + best_len - 1] {
+                continue;
+            }
+        }
         let mut len = 1;
-        while start + len < ids.len()
-            && pos + len < pool_ids.len()
-            && pool_ids[pos + len] == ids[start + len]
-        {
+        while len < limit && pool_ids[pos + len] == ids[start + len] {
             len += 1;
         }
-        let dist = pool_offsets[pos].abs_diff(cursor);
         let replace = match best {
             None => true,
             Some((_, best_len, best_dist)) => {
@@ -208,6 +215,9 @@ fn longest_match(
         };
         if replace {
             best = Some((pos, len, dist));
+            if len == max_possible && dist == 0 {
+                break;
+            }
         }
     }
     best.map(|(pos, len, _)| (pos, len, pool_offsets[pos + len] - pool_offsets[pos]))

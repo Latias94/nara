@@ -294,7 +294,9 @@ mod tests {
             history.record(990 + step as u64, vec![idx..idx + 1]);
         }
         assert_eq!(history.spans(990, 990 + 128, 50_000), expected);
-        // Sibling snapshot revision not on this lineage safely falls back to 0..len.
+        // A forked branch keeps its own edit chain independently, while an unknown revision
+        // not present on this lineage safely falls back to 0..len.
+        // (Real MultiMesh sibling revisions are covered in tests/integration/multi_mesh_history.rs.)
         let mut sibling = branch;
         sibling.record(990, vec![7..8]);
         assert_eq!(history.spans(9_999, 990 + 128, 50_000), vec![0..50_000]);

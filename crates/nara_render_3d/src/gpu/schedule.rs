@@ -925,10 +925,39 @@ pub(super) fn plan(
             let draw = &renderer.scene.instances.draws[batch.draw];
             let material = renderer.scene.instances.materials.get(draw.material);
             let outline = if outlines_active {
-                match renderer.scene.outline(batch.draw) {
-                    Some(false) => super::pipeline::OutlineDemand::Visible,
-                    Some(true) => super::pipeline::OutlineDemand::Occluded,
-                    None => super::pipeline::OutlineDemand::None,
+                use super::pipeline::OutlineDemand;
+                let slice = &renderer.draws.instances
+                    [batch.instances.start as usize..batch.instances.end as usize];
+                let mut visible = false;
+                let mut occluded = false;
+                if renderer
+                    .scene
+                    .instances
+                    .dense_run(batch.draw as u32, slice)
+                    .is_some_and(|run| run.len() == slice.len())
+                {
+                    match renderer.scene.outline(batch.draw) {
+                        Some(false) => visible = true,
+                        Some(true) => occluded = true,
+                        None => {}
+                    }
+                } else {
+                    for &index in slice {
+                        match renderer.scene.outline(index as usize) {
+                            Some(false) => visible = true,
+                            Some(true) => occluded = true,
+                            None => {}
+                        }
+                        if visible && occluded {
+                            break;
+                        }
+                    }
+                }
+                match (visible, occluded) {
+                    (true, true) => OutlineDemand::Both,
+                    (true, false) => OutlineDemand::Visible,
+                    (false, true) => OutlineDemand::Occluded,
+                    (false, false) => OutlineDemand::None,
                 }
             } else {
                 super::pipeline::OutlineDemand::None

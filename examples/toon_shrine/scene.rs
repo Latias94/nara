@@ -785,10 +785,8 @@ pub fn setup_shrine(
     ));
 
     // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
-    let bundle = nara::ui::data::runtime::FretBundle::from_fretb(
-        include_bytes!("shrine.fretb"),
-        &Default::default(),
-    )?;
+    let bundle =
+        nara::ui::FretBundle::from_fretb(include_bytes!("shrine.fretb"), &Default::default())?;
     let font = FontFace::from_bytes(
         include!("../../tests/integration/builtin_schema_round_trip_font.rs").to_vec(),
         0,
