@@ -9,7 +9,10 @@ use dockspace::{
     UnknownKeyPolicy,
 };
 use fret_dockspace::SolvedSurface;
-use fret_host::{SurfaceId, session::HostSession};
+use fret_host::{
+    SurfaceId,
+    session::{DockChromeTheme, DockMetrics, HostSession, WindowChromeSlots},
+};
 
 pub const DOCK_SURFACE: DockSurfaceId = DockSurfaceId::const_new::<1>();
 
@@ -18,6 +21,26 @@ pub const HIERARCHY: SurfaceId = SurfaceId(2);
 pub const INSPECTOR: SurfaceId = SurfaceId(3);
 pub const ASSETS: SurfaceId = SurfaceId(4);
 pub const CONSOLE: SurfaceId = SurfaceId(5);
+
+pub const HEADER: SurfaceId = SurfaceId(6);
+pub const STATUS_BAR: SurfaceId = SurfaceId(7);
+
+pub(crate) fn chrome_slots() -> WindowChromeSlots {
+    WindowChromeSlots::default()
+        .with_top(HEADER, 38.)
+        .with_bottom(STATUS_BAR, 24.)
+}
+
+pub(crate) fn chrome_theme() -> DockChromeTheme {
+    use fret_render::Color;
+    let mut theme = DockChromeTheme::dark();
+    theme.chrome = Color::from_srgb8(24, 29, 38, 255);
+    theme.selected = Color::from_srgb8(43, 58, 78, 255);
+    theme.ink = Color::from_srgb8(218, 226, 239, 255);
+    theme.hover = Color::from_srgb8(49, 61, 78, 255);
+    theme.focus = Color::from_srgb8(99, 168, 255, 255);
+    theme
+}
 
 pub const ALL_PANES: [(SurfaceId, &str, &str); 5] = [
     (SCENE, "scene", "Scene View"),
@@ -122,6 +145,16 @@ pub fn validate_document_json(json: &[u8]) -> Result<(Dockspace, ItemKeyMap, Pan
 
 /// Installs either a restored `.nara/editor-layout.json` workspace or the default 3-column DCC layout.
 pub fn install_workspace(
+    host: &mut HostSession,
+    saved_layout: Option<&[u8]>,
+) -> Result<(PaneItems, Option<String>)> {
+    let workspace = load_workspace(host, saved_layout)?;
+    host.set_window_chrome_slots(chrome_slots())?;
+    host.set_dock_chrome(Some(chrome_theme()), DockMetrics::default())?;
+    Ok(workspace)
+}
+
+fn load_workspace(
     host: &mut HostSession,
     saved_layout: Option<&[u8]>,
 ) -> Result<(PaneItems, Option<String>)> {

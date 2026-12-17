@@ -4,12 +4,11 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use fret_core::behaviors::KeepLifecycle;
 use fret_host::{HostConfig, HostSession};
 use nara_editor::{
-    app::{DEFAULT_WINDOW_SIZE, EditorApp, EditorSurfaces},
+    app::{DEFAULT_WINDOW_SIZE, EditorApp},
     blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack},
-    docking::{self, ASSETS, CONSOLE, HIERARCHY, INSPECTOR},
+    docking,
     verify::{SharedVerifyOutcome, VerifyConfig},
     viewport::create_shared_gpu,
 };
@@ -115,14 +114,6 @@ fn run_editor(cli: CliOptions) -> Result<()> {
         verify_config.map(|cfg| (cfg, Arc::clone(&verify_outcome))),
     )?;
 
-    let EditorSurfaces {
-        scene,
-        hierarchy,
-        inspector,
-        assets,
-        console,
-    } = surfaces;
-
     let mut host_config = HostConfig::new(
         "Nara Editor",
         DEFAULT_WINDOW_SIZE[0],
@@ -130,20 +121,9 @@ fn run_editor(cli: CliOptions) -> Result<()> {
     );
     host_config.min_size = Some([960, 620]);
 
-    let mut host = HostSession::with_gpu(host_config, scene, gpu_config)
-        .map_err(|error| anyhow::anyhow!("Could not initialize Fret HostSession: {error}"))?;
+    let mut host =
+        surfaces.into_host(|scene| Ok(HostSession::with_gpu(host_config, scene, gpu_config)?))?;
     *host.text_cache_mut() = text;
-
-    for (pane_id, surface, name) in [
-        (HIERARCHY, hierarchy, "Hierarchy"),
-        (INSPECTOR, inspector, "Inspector"),
-        (ASSETS, assets, "Assets"),
-        (CONSOLE, console, "Console"),
-    ] {
-        if !host.add_tab(pane_id, surface, KeepLifecycle::Keep) {
-            bail!("Could not register the {name} dock pane");
-        }
-    }
 
     let saved_layout = if !cli.verify {
         cli.project.as_deref().and_then(|dir| {

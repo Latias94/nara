@@ -244,6 +244,7 @@ pub struct EditorViewport {
     presented_snapshot: Option<Rc<Snapshot>>,
     visible_spatial_count: usize,
     pub tool: ToolMode,
+    pub snap_3d: bool,
     pub show_grid: bool,
     pub show_colliders: bool,
     pub dirty: bool,
@@ -286,6 +287,7 @@ impl EditorViewport {
             presented_snapshot: None,
             visible_spatial_count: 0,
             tool: ToolMode::Move,
+            snap_3d: false,
             show_grid: true,
             show_colliders: true,
             dirty: true,
@@ -1041,8 +1043,11 @@ impl EditorViewport {
                         changed = true;
                     }
                     Some(DragAction::Spatial(drag)) => {
-                        changed =
-                            drag.sample(workspace, drag.layout.local(*point), modifiers.shift);
+                        changed = drag.sample(
+                            workspace,
+                            drag.layout.local(*point),
+                            self.snap_3d || modifiers.shift,
+                        );
                         self.dirty |= changed;
                         response.consumed = true;
                     }
@@ -1082,7 +1087,11 @@ impl EditorViewport {
                     let shift = tree.input_modifiers().shift;
                     match &mut active.action {
                         DragAction::Spatial(drag) => {
-                            drag.sample(workspace, drag.layout.local(*point), shift);
+                            drag.sample(
+                                workspace,
+                                drag.layout.local(*point),
+                                self.snap_3d || shift,
+                            );
                         }
                         DragAction::Marquee { frame, start }
                             if frame.stamp == workspace.preview_revision() =>

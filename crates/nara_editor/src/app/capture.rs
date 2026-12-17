@@ -73,11 +73,12 @@ pub(super) fn compose(
         font_size: 13.,
         ..style.resolve(Direction::Ltr, None, 16.)
     };
-    let [width, height] = DEFAULT_WINDOW_SIZE.map(f64::from);
+    let size = DEFAULT_WINDOW_SIZE.map(|v| v as f32);
+    let work = docking::chrome_slots().work_rect(size);
     let solved = DockChromeState::new().solve(
         &dock,
         docking::DOCK_SURFACE,
-        LogicalRect::new(0., 0., width, height)?,
+        LogicalRect::new(0., work.y.into(), work.width.into(), work.height.into())?,
         LayoutDirection::Ltr,
         &StaticMetrics::default(),
         &mut TabLabelMeasurer::new(text, &mut titles, resolved(), 1.),
@@ -147,9 +148,25 @@ pub(super) fn compose(
             list: &mut list,
             panes: lists,
             labels: TabLabelMeasurer::new(text, &mut titles, resolved(), 1.),
-            theme: DockChromeTheme::dark(),
+            theme: docking::chrome_theme(),
         },
     )?;
+    for (id, ui, y, height) in [
+        (HEADER, &mut panes.header, 0., work.y),
+        (
+            STATUS_BAR,
+            &mut panes.status_bar,
+            work.y + work.height,
+            size[1] - work.y - work.height,
+        ),
+    ] {
+        let input =
+            SurfaceFrameInput::new(ui.root, ViewportMetrics::new([size[0], height]), 1., 0.);
+        app.prepare_frame(id, ui, gpu, input, text);
+        ui.step_with_app(id, input, text, app)?;
+        let bounds = Rect::new(0., y, size[0], height);
+        append_surface(&mut list, ui.draw_list(), bounds, bounds)?;
+    }
     titles.clear(text);
     Ok(list)
 }
@@ -217,13 +234,20 @@ impl DockPainter for Painter<'_> {
             .panes
             .get(&pane.item)
             .ok_or_else(|| anyhow::anyhow!("Missing pane draw list"))?;
-        self.list
-            .push(DrawCmd::PushClip(ClipShape::host_rect(pane.clip)));
-        let offset = Affine2d::translation([pane.layout_bounds.x, pane.layout_bounds.y]).matrix();
-        self.list
-            .append_remapped(source, Some((offset, SnapMode::Pixel)), |slot| slot)
-            .map_err(|_| anyhow::anyhow!("Invalid pane draw list"))?;
-        self.list.push(DrawCmd::PopClip);
-        Ok(())
+        append_surface(self.list, source, pane.clip, pane.layout_bounds)
     }
+}
+
+fn append_surface(
+    list: &mut DrawList,
+    source: &DrawList,
+    clip: Rect,
+    bounds: Rect,
+) -> anyhow::Result<()> {
+    list.push(DrawCmd::PushClip(ClipShape::host_rect(clip)));
+    let offset = Affine2d::translation([bounds.x, bounds.y]).matrix();
+    list.append_remapped(source, Some((offset, SnapMode::Pixel)), |slot| slot)
+        .map_err(|_| anyhow::anyhow!("Invalid surface draw list"))?;
+    list.push(DrawCmd::PopClip);
+    Ok(())
 }

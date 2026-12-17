@@ -78,6 +78,12 @@ impl Default for OverlayGrid3d {
 /// World-space overlay geometry. Stroke widths are measured in physical pixels of the view raster.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OverlayPrimitive3d {
+    Orientation {
+        right: Vec3,
+        up: Vec3,
+        forward: Vec3,
+        scale: f32,
+    },
     Line {
         from: Vec3,
         to: Vec3,
@@ -131,6 +137,7 @@ pub enum OverlayPrimitive3d {
 impl OverlayPrimitive3d {
     fn depth(self) -> DepthMode3d {
         match self {
+            Self::Orientation { .. } => DepthMode3d::AlwaysOnTop,
             Self::Line { depth, .. }
             | Self::Triangle { depth, .. }
             | Self::Quad { depth, .. }

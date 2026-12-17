@@ -21,6 +21,7 @@ mod authoring;
 struct Workbench {
     app: EditorApp,
     scene: HostedSurface,
+    status: HostedSurface,
     inspector: HostedSurface,
     text: TextLayoutCache,
 }
@@ -43,6 +44,7 @@ impl Workbench {
         let mut workbench = Self {
             app,
             scene: surfaces.scene,
+            status: surfaces.status_bar,
             inspector: surfaces.inspector,
             text,
         };
@@ -55,6 +57,7 @@ impl Workbench {
     }
 
     fn frame(&mut self) {
+        self.app.sync_chrome(STATUS_BAR, &mut self.status.store);
         self.app.sync_scene_pane(&mut self.scene.store);
         let input = self.frame_input();
         self.scene
@@ -178,7 +181,12 @@ fn click_pane(
     key: &str,
     button: PointerButton,
 ) {
-    let input = SurfaceFrameInput::new(surface.root, ViewportMetrics::new([376., 868.]), 1., 0.);
+    let size = if id == HEADER {
+        [1440., 38.]
+    } else {
+        [376., 868.]
+    };
+    let input = SurfaceFrameInput::new(surface.root, ViewportMetrics::new(size), 1., 0.);
     surface.step_with_app(id, input, text, app).unwrap();
     let node = find_key(surface, key).unwrap();
     let b = surface.tree.bounds(node).unwrap();
@@ -198,6 +206,61 @@ fn click_pane(
         dispatch_pane(app, surface, text, id, input, event);
     }
     surface.step_with_app(id, input, text, app).unwrap();
+}
+
+#[test]
+fn header_routes_menus_and_palette_to_scene() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut text = editor_text_cache(false);
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::empty();
+        let (mut app, mut panes) = EditorApp::build(
+            compile_editor_blueprint().unwrap(),
+            &mut text,
+            wgpu::Instance::new(descriptor),
+            Arc::default(),
+            Some(project.path()),
+            ProjectTrust::Untrusted,
+            None,
+        )
+        .unwrap();
+        app.sync_chrome(HEADER, &mut panes.header.store);
+        click_pane(
+            &mut app,
+            &mut panes.header,
+            &mut text,
+            HEADER,
+            "menu-trigger",
+            PointerButton::Primary,
+        );
+        assert!(app.open_menu.is_some());
+        app.sync_scene_pane(&mut panes.scene.store);
+        let input =
+            SurfaceFrameInput::new(panes.scene.root, ViewportMetrics::new([800., 600.]), 1., 0.);
+        panes
+            .scene
+            .step_with_app(SCENE, input, &mut text, &mut app)
+            .unwrap();
+        let panel = find_key(&panes.scene, "menu-panel").unwrap();
+        assert!(panes.scene.tree.bounds(panel).unwrap().height > 38.);
+        click_pane(
+            &mut app,
+            &mut panes.header,
+            &mut text,
+            HEADER,
+            "palette-open",
+            PointerButton::Primary,
+        );
+        assert!(app.palette_open && app.open_menu.is_none());
+        app.sync_scene_pane(&mut panes.scene.store);
+        panes
+            .scene
+            .step_with_app(SCENE, input, &mut text, &mut app)
+            .unwrap();
+        assert!(find_key(&panes.scene, "studio_command_palette_panel").is_ok());
+    })
+    .unwrap();
 }
 
 #[test]
@@ -358,7 +421,7 @@ fn save_shortcut_and_project_switch_handle_clean_and_dirty_untitled_tabs() {
         assert!(editor.workspace().has_dirty_untitled());
         assert_eq!(editor.workspace().save(0).dirty_untitled, 1);
         assert!(
-            get_str(&editor.scene.store, "nara.status.text")
+            get_str(&editor.status.store, "nara.status.text")
                 .unwrap()
                 .contains("Save Untitled As")
         );
@@ -511,7 +574,7 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
         assert!(ws.console.entries().back().unwrap().message.contains("Accepted AI proposal"));
         let accepted = ws.session().stamp();
 
-        assert!(get_str(&editor.scene.store, "nara.status.text").unwrap().contains("63 AI proposal"));
+        assert!(get_str(&editor.status.store, "nara.status.text").unwrap().contains("63 AI proposal"));
         assert_eq!(get_str(&editor.scene.store, "nara.proposal.id"), Some("proposal-01"));
         editor.click("proposal-reject");
         let ws = editor.workspace();
@@ -580,6 +643,38 @@ fn ipc_calls(workspace: &mut Workspace, runtime_dir: &Path, calls: &[String]) ->
     let reply = client.join().unwrap();
     assert_eq!(reply.lines().count(), calls.len() + 1);
     reply
+}
+
+#[test]
+fn spatial_toolbar_and_status_follow_the_active_document() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut editor = Workbench::new(project.path());
+        let path = get_str(&editor.status.store, "nara.scene.path").unwrap();
+        assert!(path.ends_with("vault-lighting.scene.ron") && !path.contains('\\'));
+        let tools = editor
+            .scene
+            .store
+            .get(editor.scene.store.find_path("nara.scene.tools").unwrap())
+            .unwrap();
+        assert!(
+            !tools
+                .as_list()
+                .unwrap()
+                .iter()
+                .any(|item| item.as_object().unwrap()["id"].as_u64() == Some(TOOL_BRUSH))
+        );
+        for (key, binding, expected) in [
+            ("space-toggle", "nara.scene.space", "Local"),
+            ("projection-toggle", "nara.scene.projection", "Ortho"),
+        ] {
+            editor.click(key);
+            assert_eq!(get_str(&editor.scene.store, binding), Some(expected));
+        }
+        editor.click("snap-toggle");
+        assert!(editor.app.viewport.snap_3d);
+    })
+    .unwrap();
 }
 
 #[test]

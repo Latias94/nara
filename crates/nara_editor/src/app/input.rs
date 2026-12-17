@@ -38,6 +38,15 @@ impl EditorApp {
         let mut commands = Vec::new();
         let mut mutated = false;
 
+        if self.open_menu.is_some()
+            && (matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape)
+                || (id != HEADER
+                    && id != SCENE
+                    && matches!(event, Some(InputEvent::PointerDown { .. }))))
+        {
+            self.open_menu = None;
+            mutated = true;
+        }
         if id == HIERARCHY
             && let Some(InputEvent::PointerDown {
                 point,
@@ -142,7 +151,19 @@ impl EditorApp {
                     else {
                         continue;
                     };
+                    if name != "nara.menu.toggle" && self.open_menu.take().is_some() {
+                        mutated = true;
+                    }
                     match name.as_str() {
+                        "nara.menu.toggle" => {
+                            let key = payload.as_ref().and_then(UiValue::as_u64);
+                            self.open_menu =
+                                key.filter(|key| *key != 0 && Some(*key) != self.open_menu);
+                            if self.open_menu.is_some() {
+                                commands.push(HostCommand::Show(SCENE));
+                            }
+                            mutated = true;
+                        }
                         "nara.menu.command" | "nara.toolbar.command" => {
                             if let Some(key) = payload.as_ref().and_then(UiValue::as_u64) {
                                 mutated |= self.execute_command(key, &mut commands);
@@ -489,6 +510,15 @@ impl EditorApp {
                                 mutated = true;
                             }
                         }
+                        "nara.console.toggle" => {
+                            if let Some(filter) = payload.as_ref().and_then(UiValue::as_str) {
+                                let path = format!("nara.console.{filter}");
+                                if let Some(enabled) = crate::panels::get_bool(&ui.store, &path) {
+                                    set_bool(&mut ui.store, &path, !enabled);
+                                    mutated = true;
+                                }
+                            }
+                        }
                         "nara.console.clear" => {
                             if let Some(ws) = &mut self.workspace {
                                 ws.console.clear();
@@ -634,6 +664,13 @@ impl EditorApp {
             response.consumed = true;
         }
         if mutated {
+            if id != SCENE
+                && (self.palette_open
+                    || self.file_dialog.is_some()
+                    || self.proposal_review.is_some())
+            {
+                commands.push(HostCommand::Show(SCENE));
+            }
             self.dirty_panes = PANE_BITS_ALL;
             for pane in Self::all_siblings() {
                 commands.push(HostCommand::Redraw(pane));

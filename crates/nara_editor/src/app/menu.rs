@@ -20,16 +20,16 @@ macro_rules! actions {
 }
 actions! {
     CMD_OPEN_PROJECT: OpenProject = 24, "File", "Open Project…", "", [], "";
-    CMD_SAVE: Save = 1, "File", "Save All", "Save", ["Primary+S"], "editor_save";
+    CMD_SAVE: Save = 1, "File", "Save All", "", ["Primary+S"], "editor_save";
     CMD_SAVE_UNTITLED: SaveUntitled = 25, "File", "Save Untitled As…", "", [], "";
     CMD_DISCARD_UNTITLED: DiscardUntitled = 26, "File", "Discard Untitled…", "", [], "";
     CMD_SAVE_LAYOUT: SaveLayout = 21, "File", "Save Editor Layout", "", [], "";
     CMD_QUIT: Quit = 22, "File", "Quit Nara Editor", "", [], "";
-    CMD_UNDO: Undo = 2, "Edit", "Undo", "Undo", ["Primary+Z"], "editor_undo";
-    CMD_REDO: Redo = 3, "Edit", "Redo", "Redo", ["Primary+Shift+Z","Primary+Y"], "editor_redo";
+    CMD_UNDO: Undo = 2, "Edit", "Undo", "", ["Primary+Z"], "editor_undo";
+    CMD_REDO: Redo = 3, "Edit", "Redo", "", ["Primary+Shift+Z","Primary+Y"], "editor_redo";
     CMD_CREATE_ENTITY: CreateEntity = 4, "Edit", "Create Entity", "", [], "";
     CMD_DELETE_SELECTION: DeleteSelection = 5, "Edit", "Delete Selection", "", ["Delete"], "";
-    CMD_PALETTE: Palette = 23, "View", "Command Palette", "", ["Primary+Shift+P"], "editor_palette_open";
+    CMD_PALETTE: Palette = 23, "View", "Command Palette", "", ["Primary+K", "Primary+Shift+P"], "editor_palette_open";
     TOOL_SELECT: Select = 101, "View", "Select", "Select", ["Q"], "";
     TOOL_MOVE: Move = 102, "View", "Move", "Move", ["W"], "";
     TOOL_ROTATE: Rotate = 103, "View", "Rotate", "Rotate", ["E"], "";
@@ -40,6 +40,7 @@ actions! {
     CMD_SHADING_3D: CycleShading3d = 31, "View", "Cycle 3D Shading", "", ["V"], "";
     CMD_PROJECTION: ToggleProjection = 29, "View", "Perspective / Orthographic", "", ["P"], "";
     CMD_GIZMO_SPACE: ToggleSpace = 30, "View", "World / Local Gizmo", "", ["L"], "";
+    CMD_SNAP: ToggleSnap = 32, "View", "Toggle 3D Snap", "", [], "";
     CMD_TOGGLE_GRID: ToggleGrid = 7, "View", "Toggle Grid", "Grid", [], "";
     CMD_TOGGLE_COLLIDERS: ToggleColliders = 8, "View", "Toggle Colliders", "Colliders", [], "";
     CMD_FLOAT_INSPECTOR: FloatInspector = 18, "View", "Float / Dock Inspector", "", [], "";
@@ -193,21 +194,27 @@ pub(super) fn toolbar_items(
     has_drafts: bool,
     grid: bool,
     colliders: bool,
+    spatial: bool,
 ) -> UiValue {
-    list(ACTIONS.iter().filter(|a| !a.tool.is_empty()).map(|a| {
-        let checked = match a.id {
-            CMD_TOGGLE_GRID => Some(grid),
-            CMD_TOGGLE_COLLIDERS => Some(colliders),
-            _ => None,
-        };
-        tool_item(
-            a.id,
-            a.tool,
-            a.shortcuts.first().copied().filter(|key| key.len() == 1),
-            checked,
-            !a.enabled(ws, has_drafts),
-        )
-    }))
+    list(
+        ACTIONS
+            .iter()
+            .filter(|a| !a.tool.is_empty() && !(spatial && a.id == TOOL_BRUSH))
+            .map(|a| {
+                let checked = match a.id {
+                    CMD_TOGGLE_GRID => Some(grid),
+                    CMD_TOGGLE_COLLIDERS => Some(colliders),
+                    _ => None,
+                };
+                tool_item(
+                    a.id,
+                    a.tool,
+                    a.shortcuts.first().copied().filter(|key| key.len() == 1),
+                    checked,
+                    !a.enabled(ws, has_drafts),
+                )
+            }),
+    )
 }
 
 pub(super) fn palette_items(
@@ -331,7 +338,7 @@ mod tests {
             assert_eq!(display_shortcut(binding, false), windows);
             assert_eq!(display_shortcut(binding, true), mac);
         }
-        let tools = toolbar_items(None, false, false, false);
+        let tools = toolbar_items(None, false, false, false, false);
         let keys: Vec<_> = tools
             .as_list()
             .unwrap()
@@ -364,7 +371,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            ids(&toolbar_items(None, false, true, false)),
+            ids(&toolbar_items(None, false, true, false, false)),
             ACTIONS
                 .iter()
                 .filter(|a| !a.tool.is_empty())

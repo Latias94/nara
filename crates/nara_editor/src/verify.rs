@@ -851,6 +851,10 @@ impl VerifyDriver {
         let reloaded = docking::load_layout_bytes(&layout_file)?
             .context("Saved editor-layout.json was not readable")?;
         let (dock, _, items) = docking::validate_document_json(&reloaded)?;
+        ensure!(
+            dock.all_items().len() == docking::ALL_PANES.len(),
+            "Window chrome leaked into the dock layout"
+        );
         let loc = dock
             .item_location(items.inspector)
             .context("Restored layout is missing Inspector pane")?;

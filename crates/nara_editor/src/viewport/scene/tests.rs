@@ -611,6 +611,33 @@ fn spatial_only_components_select_3d_mode() {
 }
 
 #[test]
+fn bare_camera_retains_pick_bounds_without_a_clay_mesh() {
+    let id = entity_id(1);
+    let mut camera = SceneEntity::new(id, "Camera");
+    camera.set(&Camera3dSource::default()).unwrap();
+    let mut scene = PreviewScene::new().unwrap();
+    scene
+        .install_document(&document(vec![camera]), None)
+        .unwrap();
+    let marker = scene.marker(id).unwrap();
+    assert!(marker.camera && marker.empty);
+    assert!(
+        scene
+            .world()
+            .get::<nara_render_3d::Mesh3d>(scene.entities[&id])
+            .is_none()
+    );
+    assert!(
+        nara_editor_core::viewport3d::PickCandidate3D::new(
+            id,
+            marker.bounds,
+            scene.world_3d(id).unwrap()
+        )
+        .is_some()
+    );
+}
+
+#[test]
 fn incremental_lights_replace_studio_and_proxy_geometry_survives_transform_edits() {
     use nara_render_3d::{Mesh3d, ProceduralSky, StandardMaterial};
     let [shape, lamp] = [1, 2].map(entity_id);

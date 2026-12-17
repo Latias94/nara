@@ -172,6 +172,20 @@ impl EditorViewport {
         self.dirty = true;
         true
     }
+    pub(crate) fn space_label(&self) -> &'static str {
+        match self.space() {
+            GizmoSpace::World => "World",
+            GizmoSpace::Local => "Local",
+        }
+    }
+
+    pub(crate) fn projection_label(&self) -> &'static str {
+        match self.camera_3d.projection() {
+            ViewportProjection3D::Perspective { .. } => "Persp",
+            ViewportProjection3D::Orthographic { .. } => "Ortho",
+        }
+    }
+
     fn space(&self) -> GizmoSpace {
         self.manual_space
             .unwrap_or(if self.tool == ToolMode::Scale {
@@ -278,6 +292,9 @@ impl EditorViewport {
             ViewportMode::TwoD => ViewportMode::ThreeD,
             ViewportMode::ThreeD => ViewportMode::TwoD,
         };
+        if self.mode == ViewportMode::ThreeD && self.tool == ToolMode::TileBrush {
+            self.tool = ToolMode::Select;
+        }
         if self.mode == ViewportMode::TwoD
             && let Some(gpu) = &mut self.gpu
         {
@@ -356,6 +373,14 @@ impl EditorViewport {
             let bounds = marker.bounds;
             let is_selected = self.scene.selected_3d(id);
             let selected_stroke = OverlayStroke::new(Color::rgb(1.0, 0.58, 0.12), 1.25);
+            if marker.camera {
+                let stroke = if is_selected {
+                    selected_stroke
+                } else {
+                    OverlayStroke::new(Color::rgb(0.12, 0.79, 1.), 1.5)
+                };
+                camera_wireframe(&mut frame, Mat4::from(world), stroke);
+            }
             if let Some(light) = marker.light(world, is_selected) {
                 frame
                     .primitives
@@ -377,7 +402,7 @@ impl EditorViewport {
                 ));
                 continue;
             }
-            if !is_selected || !marker.empty {
+            if !is_selected || !marker.empty || marker.camera {
                 continue;
             }
             frame.primitives.push(OverlayPrimitive3d::BoxWire {
@@ -398,8 +423,49 @@ impl EditorViewport {
                 0.30,
             ));
         }
+        frame.primitives.push(OverlayPrimitive3d::Orientation {
+            right: snapshot.camera.right(),
+            up: snapshot.camera.up(),
+            forward: snapshot.camera.forward(),
+            scale: snapshot.layout.scale,
+        });
         frame
     }
+}
+
+pub(super) fn camera_wireframe(frame: &mut OverlayFrame3d, transform: Mat4, stroke: OverlayStroke) {
+    let depth = DepthMode3d::DepthTested;
+    frame.primitives.push(OverlayPrimitive3d::BoxWire {
+        min: Vec3::new(-0.21, -0.14, 0.),
+        max: Vec3::new(0.21, 0.14, 0.24),
+        transform,
+        stroke,
+        depth,
+    });
+    let mut edge = |from, to| {
+        frame.primitives.push(OverlayPrimitive3d::Line {
+            from: transform.transform_point3(from),
+            to: transform.transform_point3(to),
+            stroke,
+            depth,
+        })
+    };
+    let corners = [
+        Vec3::new(-0.47, -0.29, -0.74),
+        Vec3::new(0.47, -0.29, -0.74),
+        Vec3::new(0.47, 0.29, -0.74),
+        Vec3::new(-0.47, 0.29, -0.74),
+    ];
+    for (index, corner) in corners.into_iter().enumerate() {
+        edge(Vec3::ZERO, corner);
+        edge(corner, corners[(index + 1) % 4]);
+    }
+    let left = Vec3::new(-0.14, 0.33, -0.74);
+    let right = Vec3::new(0.14, 0.33, -0.74);
+    let tip = Vec3::new(0., 0.48, -0.74);
+    edge(left, right);
+    edge(right, tip);
+    edge(tip, left);
 }
 
 pub(super) struct SpatialDrag {

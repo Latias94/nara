@@ -96,6 +96,7 @@ pub struct InspectorPanel {
 
 impl InspectorPanel {
     pub fn seed(store: &mut DataStore) {
+        set_bool(store, "nara.inspector.empty", true);
         set_str(store, "nara.inspector.title", "Inspector");
         set_str(store, "nara.inspector.subtitle", "");
         set_str(store, "nara.inspector.entity_name", "");
@@ -236,6 +237,7 @@ impl InspectorPanel {
             _ => Vec::new(),
         };
 
+        set_bool(store, "nara.inspector.empty", rows_ref.is_empty());
         match rows_ref.as_slice() {
             [] => {
                 set_str(store, "nara.inspector.title", "Inspector");
@@ -244,11 +246,7 @@ impl InspectorPanel {
                 set_str(store, "nara.inspector.entity_name", "");
             }
             [single] => {
-                set_str(
-                    store,
-                    "nara.inspector.title",
-                    format!("Inspector · {}", single.name),
-                );
+                set_str(store, "nara.inspector.title", single.name.as_str());
                 let subtitle = if session.is_inherited_entity(single.id) {
                     "Prefab instance · overrides highlighted"
                 } else {

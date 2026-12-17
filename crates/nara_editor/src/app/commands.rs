@@ -4,6 +4,10 @@ impl EditorApp {
         let Some(action) = action(cmd_id) else {
             return false;
         };
+        let spatial = self.viewport.mode == crate::viewport::ViewportMode::ThreeD;
+        if (spatial && cmd_id == TOOL_BRUSH) || (!spatial && cmd_id == CMD_SNAP) {
+            return false;
+        }
         if !action.enabled(self.workspace.as_ref(), self.inspector_panel.has_drafts())
             || (self.viewport.dragging()
                 && matches!(
@@ -90,6 +94,10 @@ impl EditorApp {
             Command::CycleShading3d => changed = self.viewport.cycle_shading_3d(),
             Command::ToggleProjection => changed = self.viewport.toggle_projection(),
             Command::ToggleSpace => changed = self.viewport.toggle_space(),
+            Command::ToggleSnap => {
+                self.viewport.snap_3d = !self.viewport.snap_3d;
+                changed = true;
+            }
             Command::ToggleGrid => {
                 self.viewport.show_grid = !self.viewport.show_grid;
                 self.viewport.mark_dirty();
