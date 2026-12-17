@@ -238,7 +238,7 @@ test("decodes exposure texels and the live args from the particle buffer used in
   const indirect = device.createBuffer({ label: "nara_gpu_particles_3d", size: 48, usage: GPUBufferUsage.INDIRECT });
   assert.ok(indirect.usage & GPUBufferUsage.COPY_SRC);
   const args = new DataView(indirect.bytes);
-  for (const [offset, value] of [[0, 6], [4, 317], [16, 1], [20, 322], [24, 6]]) args.setUint32(offset, value, true);
+  for (const [offset, value] of [[0, 6], [4, 317], [20, 1], [24, 322], [28, 6]]) args.setUint32(offset, value, true);
   const draw = new GPURenderPassEncoder();
   draw.setPipeline({ label: "nara_gpu_particles_3d" });
   draw.drawIndirect(indirect, 0);

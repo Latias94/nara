@@ -100,7 +100,6 @@ pub(super) async fn start(mut app: App, playback: Playback) -> Result<(), Box<dy
     app.insert_resource(PrimaryWindowId(window.id))?;
     app.world_mut()?.spawn((window.clone(), PrimaryWindow));
     let mut renderer = Renderer::new(gpu);
-    nara::post_process::register_stock_post_process(renderer.passes_mut());
     renderer.adopt_passes(app.world_mut()?)?;
     let runtime = RuntimeInstance::start(app)?;
     let host = CanvasHost {

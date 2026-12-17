@@ -56,8 +56,7 @@ extern "C" {
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     async {
-        let mut app = crate::boot::app(DefaultPlugins::headless()).await?;
-        app.add_plugins(RenderPlugin::default())?;
+        let mut app = crate::boot::app(DefaultPlugins::offscreen()).await?;
         let manifest = nara::render3d::load_web_pso_manifest()
             .await
             .map_err(|error| error.as_string().unwrap_or_else(|| format!("{error:?}")))?;

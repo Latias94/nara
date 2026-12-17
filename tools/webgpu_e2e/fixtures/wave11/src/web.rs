@@ -4,9 +4,8 @@ use nara::{
     asset::web::{wasm_bindgen, wasm_bindgen_futures},
     ecs::{Local, Single, With},
     prelude::*,
-    render_core::{RenderFrameTarget, ViewPipelineId, image::ImagePreparePlugin},
+    render_core::{RenderFrameTarget, ViewPipelineId},
     render_wgpu::{GpuDeviceRequirements, RenderReport, WgpuRenderError, wgpu},
-    render2d::sprite_render::SpriteRenderPlugin,
     render3d::ViewJitters3d,
 };
 
@@ -53,10 +52,7 @@ extern "C" {
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     async {
-        let mut app = crate::boot::app(DefaultPlugins::headless()).await?;
-        app.add_plugins(RenderPlugin::default())?
-            .add_plugins(ImagePreparePlugin)?
-            .add_plugins(SpriteRenderPlugin)?;
+        let mut app = crate::boot::app(DefaultPlugins::offscreen()).await?;
         let manifest = nara::render3d::load_web_pso_manifest()
             .await
             .map_err(|error| error.as_string().unwrap_or_else(|| format!("{error:?}")))?;

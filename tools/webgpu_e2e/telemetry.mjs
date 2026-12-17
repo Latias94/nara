@@ -8,7 +8,7 @@ export function installTelemetry(scenario, baselineFrame) {
   const state = { ready: 0, raf: 0, collisions: 0, audio, gpu, errors: [] };
   const observe = (callback) => {
     try { callback(); }
-    catch (error) { failure("telemetry", error); }
+    catch (error) { failure("telemetry", error?.stack ? error.stack.split("\n").slice(0, 3).join(" | ") : error); }
   };
   function failure(source, error) {
     let type = "unknown";
@@ -126,6 +126,7 @@ export function installTelemetry(scenario, baselineFrame) {
   });
 
   const adapters = new WeakMap();
+  const queueDevices = new WeakMap();
   function limitsOf(limits) {
     return Object.fromEntries(Object.keys(Object.getPrototypeOf(limits))
       .filter((key) => typeof limits[key] === "number").map((key) => [key, limits[key]]));
@@ -138,6 +139,7 @@ export function installTelemetry(scenario, baselineFrame) {
   wrap(globalThis.GPUAdapter?.prototype, "requestDevice", (native) => async function (...args) {
     const device = await Reflect.apply(native, this, args);
     adapters.set(device, this);
+    queueDevices.set(device.queue, device);
     observe(() => gpu.adapters.push(adapterInfo(this)));
     observe(() => device.addEventListener("uncapturederror", (event) => failure("WebGPU", event.error)));
     void device.lost.then((info) => failure("WebGPU device lost", `${info.reason}: ${info.message}`));
@@ -160,7 +162,6 @@ export function installTelemetry(scenario, baselineFrame) {
   const wave11ReadbackLabel = "nara_e2e_wave11_readback";
   const cloudUniformSize = 560;
   const particleBuffers = new WeakSet();
-  const readbacks = new WeakMap();
   const wave11Encoders = new WeakMap();
   const wave11Commands = new WeakMap();
   const wave11ComputePasses = new WeakMap();
@@ -224,12 +225,29 @@ export function installTelemetry(scenario, baselineFrame) {
     return texture;
   });
   wrap(globalThis.GPUQueue?.prototype, "submit", (native) => function (commands) {
-    const commandBuffers = wave11 ? Array.from(commands) : commands;
+    const commandBuffers = (wave11 || waves) ? Array.from(commands) : commands;
     const start = performance.now();
-    const result = native.call(this, commandBuffers);
     const frame = activeFrame;
     const proof = nextProof.get(this);
     nextProof.delete(this);
+    const canvasSubmit = Boolean(proof && acquired.delete(this));
+    let effectReadback;
+    if (canvasSubmit && frame && waves && !frame.submitted) observe(() => {
+      const { exposure, particles } = activeEffects();
+      const device = queueDevices.get(this);
+      if (!device || exposure.length !== 2 || exposure.some((texture) => !texture) || exposure[0] === exposure[1] || particles.size !== 1) {
+        return failure("effect readback", `Expected two exposure textures and one particle args buffer on frame ${frame.frame} (exposure=${JSON.stringify(exposure.map((texture) => texture ? `${texture.format}:${texture.width}x${texture.height}` : null))}, same=${exposure[0] === exposure[1]}, particles=${particles.size})`);
+      }
+      effectReadback = device.createBuffer({ label: "nara_e2e_readback", size: 64, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const copyEncoder = device.createCommandEncoder({ label: "nara_e2e_readback" });
+      for (const [side, texture] of exposure.entries()) {
+        copyEncoder.copyTextureToBuffer({ texture }, { buffer: effectReadback, offset: side * 16 }, [1, 1, 1]);
+      }
+      const [[indirect, offset]] = particles;
+      copyEncoder.copyBufferToBuffer(indirect, offset, effectReadback, 32, 32);
+      commandBuffers.push(copyEncoder.finish());
+    });
+    const result = native.call(this, commandBuffers);
     if (wave11) {
       const device = canvasDevices.get(wave11Canvas);
       if (!device || this !== device.queue) return result;
@@ -245,7 +263,7 @@ export function installTelemetry(scenario, baselineFrame) {
         if (particleReadback) void readParticles2d(particleReadback, frame).catch((error) => failure("effect readback", error));
       });
     }
-    if (proof && acquired.delete(this)) {
+    if (canvasSubmit) {
       proofs.set(proof, { submittedAt: start, frame, reading: false });
       gpu.submitted += 1;
       gpu.peakInFlight = Math.max(gpu.peakInFlight, gpu.submitted - gpu.completed);
@@ -253,14 +271,8 @@ export function installTelemetry(scenario, baselineFrame) {
         if (frame.submitted) return failure("frame proof", `Multiple canvas submissions for frame ${frame.frame}`);
         frame.submitted = true;
         if (!waves) return;
-        for (const command of commandBuffers) {
-          const readback = readbacks.get(command);
-          if (!readback) continue;
-          readbacks.delete(command);
-          void readEffects(readback, frame).catch((error) => failure("effect readback", error));
-          return;
-        }
-        failure("effect readback", `Missing readback for frame ${frame.frame}`);
+        if (!effectReadback) return failure("effect readback", `Missing readback for frame ${frame.frame}`);
+        void readEffects(effectReadback, frame).catch((error) => failure("effect readback", error));
       });
     }
     return result;
@@ -423,7 +435,7 @@ export function installTelemetry(scenario, baselineFrame) {
       // Two Rgba32Float exposure texels, followed by the particle Indirect struct prefix.
       frame.exposure = [0, 16].map((offset) => ({ multiplier: bytes.getFloat32(offset, true), ev: bytes.getFloat32(offset + 4, true) }));
       frame.particleOutput = { vertices: bytes.getUint32(32, true), live: bytes.getUint32(36, true),
-        virtualFrame: bytes.getUint32(48, true), emitted: bytes.getUint32(52, true), spawned: bytes.getUint32(56, true) };
+        virtualFrame: bytes.getUint32(52, true), emitted: bytes.getUint32(56, true), spawned: bytes.getUint32(60, true) };
     } finally {
       buffer.destroy();
     }
@@ -601,7 +613,7 @@ export function installTelemetry(scenario, baselineFrame) {
             add("froxelComposite");
             wave.froxelStages.push(pipeline.label);
           }
-          if (method === "drawIndexed" && pass.label === "nara_3d_motion_vectors") add("motionVectors");
+          if (pass.label === "nara_3d_motion_vectors") add("motionVectors");
           if (pass.label === "nara_3d_shadow_cascade") add("csm");
           if (method === "drawIndexed" && pass.label === "nara_3d_transparent" &&
             pass.groups[3]?.label === "nara_3d_stock_scene_color" && pass.groups[3].entries.has(2)) add("transmission");
@@ -649,7 +661,6 @@ export function installTelemetry(scenario, baselineFrame) {
   if (waves) {
     const textureViews = new WeakMap();
     const viewIds = new WeakMap();
-    const encoders = new WeakMap();
     let nextViewId = 0;
     wrap(globalThis.GPUTexture?.prototype, "createView", (native) => function (...args) {
       const view = Reflect.apply(native, this, args);
@@ -661,14 +672,16 @@ export function installTelemetry(scenario, baselineFrame) {
       if (descriptor.label === "nara_volumetric_clouds" || descriptor.label === "nara_auto_exposure") observe(() => {
         const entries = new Map(Array.from(descriptor.entries, ({ binding, resource }) => [binding, resource]));
         if (descriptor.label === "nara_auto_exposure") exposureGroups.set(group, textureViews.get(entries.get(4)));
-        if (descriptor.label !== "nara_volumetric_clouds" || !entries.has(9)) return;
+        const geometryBinding = entries.get(7) ? 7 : entries.get(6) ? 6 : null;
+        if (descriptor.label !== "nara_volumetric_clouds" || geometryBinding === null ||
+          ![0, 2, 3, 8, 9].every((binding) => entries.get(binding))) return;
         const id = (binding) => {
           const view = entries.get(binding);
           if (!viewIds.has(view)) viewIds.set(view, ++nextViewId);
           return viewIds.get(view);
         };
         cloudGroups.set(group, { uniform: entries.get(0).buffer, raw: id(2), current: id(3),
-          geometry: id(7), previous: id(8), previousGeometry: id(9) });
+          geometry: id(geometryBinding), previous: id(8), previousGeometry: id(9) });
       });
       return group;
     });
@@ -695,32 +708,10 @@ export function installTelemetry(scenario, baselineFrame) {
     wrap(encoderPrototype, "copyBufferToBuffer", (native) => function (source, from, destination, to, size) {
       const result = Reflect.apply(native, this, arguments);
       // Follow both encoded copies (frame-ring staging to upload, then upload to the bound uniform).
-      if (activeFrame && size === cloudUniformSize && from === 0 && to === 0) uniforms.set(destination, uniforms.get(source));
+      if (activeFrame && size >= cloudUniformSize && from === 0 && to === 0 && uniforms.has(source)) {
+        uniforms.set(destination, uniforms.get(source));
+      }
       return result;
-    });
-    wrap(devicePrototype, "createCommandEncoder", (native) => function (...args) {
-      const encoder = Reflect.apply(native, this, args);
-      if (activeFrame && encoder.label === "nara_frame") encoders.set(encoder, this);
-      return encoder;
-    });
-    wrap(encoderPrototype, "finish", (native) => function (...args) {
-      const device = encoders.get(this);
-      let buffer;
-      if (device) observe(() => {
-        const { exposure, particles } = activeEffects();
-        if (exposure.length !== 2 || exposure.some((texture) => !texture) || exposure[0] === exposure[1] || particles.size !== 1) {
-          return failure("effect readback", `Expected two exposure textures and one particle args buffer on frame ${activeFrame.frame}`);
-        }
-        buffer = device.createBuffer({ label: "nara_e2e_readback", size: 60, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-        for (const [side, texture] of exposure.entries()) {
-          this.copyTextureToBuffer({ texture }, { buffer, offset: side * 16 }, [1, 1, 1]);
-        }
-        const [[indirect, offset]] = particles;
-        this.copyBufferToBuffer(indirect, offset, buffer, 32, 28);
-      });
-      const command = Reflect.apply(native, this, args);
-      if (buffer) readbacks.set(command, buffer);
-      return command;
     });
   }
 
