@@ -259,8 +259,9 @@ impl MultiMesh3dInstances {
             .range(revision, self.revision, self.records.len())
     }
 
-    /// Sorted disjoint changes across the last 32 edits, including hidden instances.
-    /// An edit with more than 64 disjoint spans is retained as one enclosing range.
+    /// Sorted disjoint changes across up to the last 512 edits, including hidden instances,
+    /// capped at 2,048 total stored spans (oldest edits are evicted when either cap is exceeded).
+    /// An edit with more than 256 disjoint spans greedily coalesces its smallest gaps down to 256.
     /// Unknown or expired revisions require the entire current slice.
     #[must_use]
     pub fn dirty_spans_since(&self, revision: u64) -> Vec<Range<usize>> {

@@ -112,7 +112,7 @@ pub use {
 #[cfg(feature = "fret-assets")]
 pub use {
     bundle::load_fret_bundle,
-    fret_data::{self as data, UiValue},
+    fret_data::{self as data, UiValue, runtime::FretBundle},
     nara_asset::fret::FretHostBindings,
 };
 #[cfg(feature = "wgpu")]
