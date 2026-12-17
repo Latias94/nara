@@ -226,10 +226,11 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
             Poll::Pending
         }
     })));
+    let demand = Some(target.view());
     let first = pass
-        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
         .unwrap();
-    let per_group = 128 * (1 + usize::from(pass.driven.supports_indirect()));
+    let per_group = 1;
     assert_eq!(
         (first.compiled, first.skipped, first.failed),
         (per_group, per_group, 0)
@@ -240,7 +241,7 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
         pass.begin_frame(&world, &[]);
     }
     let settled = pass
-        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
         .unwrap();
     assert_eq!(
         (
@@ -254,7 +255,7 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
     );
     pass.clear_prewarming();
     let retried = pass
-        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
         .unwrap();
     assert_eq!(
         (retried.compiled, retried.cache_hits),
@@ -284,15 +285,16 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
             Poll::Pending
         }
     })));
+    let demand = Some(target.view());
     let first = pass
-        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
         .unwrap();
-    let msaa = 32 * (1 + usize::from(pass.driven.supports_indirect()));
-    let single = 4 * msaa;
+    let msaa = 1;
+    let single = 1;
     assert_eq!((first.compiled, first.skipped), (single, single));
     target.sample_counts.push(MsaaSamples::X4);
     let expanded = pass
-        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
         .unwrap();
     assert_eq!(
         (
@@ -311,7 +313,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
         .expect("validation registered a waker")
         .wake();
     let complete = pass
-        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .prewarm_pso_view(&gpu, &manifest, &target, demand, |_| Some(&shader))
         .unwrap();
     assert_eq!(
         (
@@ -760,7 +762,16 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
     );
     let temp = TestTempDir::new("pso-cache");
     let path = temp.path().join("cache.nplc");
-    let manifest = PsoManifest::new([stock()]).unwrap();
+    let manifest = PsoManifest::new([PsoManifestEntry {
+        passes: PsoPassMask::MESH,
+        ..stock()
+    }])
+    .unwrap();
+    let target = PsoPrewarmTarget {
+        sample_counts: vec![MsaaSamples::Off],
+        ..targets()
+    };
+    let demand = Some(target.view());
     let fingerprint = Gpu3dPass::pso_shader_fingerprint(&manifest);
     let load = |gpu: &GpuContext| {
         // SAFETY: The device and adapter belong to this context. This private scratch directory
@@ -774,12 +785,9 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
         let mut pass = Gpu3dPass::default();
         pass.set_pipeline_cache(Some(cache));
         let report = pass
-            .prewarm_pso_manifest(gpu, &manifest, &targets(), |_| None)
+            .prewarm_pso_view(gpu, &manifest, &target, demand, |_| None)
             .unwrap();
-        assert_eq!(
-            report.compiled,
-            312 + 200 * usize::from(pass.driven.supports_indirect())
-        );
+        assert_eq!(report.compiled, 1);
         assert_eq!((report.skipped, report.failed), (0, 0));
         Renderer::new(gpu.clone()).check_errors().unwrap();
     };
@@ -795,7 +803,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
     assert!(cache.pipeline_cache_for(next.device()).is_none());
     let mut pass = Gpu3dPass::default();
     pass.set_pipeline_cache(Some(cache.clone()));
-    pass.prewarm_pso_manifest(&gpu, &manifest, &targets(), |_| None)
+    pass.prewarm_pso_view(&gpu, &manifest, &target, demand, |_| None)
         .unwrap();
     assert!(
         pass.pipeline_cache
@@ -804,12 +812,9 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
             .is_some()
     );
     let report = pass
-        .prewarm_pso_manifest(&next, &manifest, &targets(), |_| None)
+        .prewarm_pso_view(&next, &manifest, &target, demand, |_| None)
         .unwrap();
-    assert_eq!(
-        report.compiled,
-        312 + 200 * usize::from(pass.driven.supports_indirect())
-    );
+    assert_eq!(report.compiled, 1);
     assert!(pass.pipeline_cache.is_none());
     assert_eq!(pass.gpu.as_ref().unwrap().epoch, next.epoch());
     pass.set_pipeline_cache(Some(load(&next)));
