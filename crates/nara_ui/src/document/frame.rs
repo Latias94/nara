@@ -49,7 +49,7 @@ impl UiDocument {
             .values()
             .map(|font| (font.id(), Blob::new(font.shared_bytes())))
             .chain(self.inner.registered_fonts.iter().cloned());
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = std::collections::HashSet::new();
         for (id, font) in extra {
             if id == *FIRA_ID || !seen.insert(id) {
                 continue;

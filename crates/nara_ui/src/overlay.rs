@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     rc::Rc,
 };
 
@@ -57,15 +57,15 @@ impl PanelOrder {
 pub(crate) struct FretOverlay {
     surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
     kind: OverlayKind,
-    gpu: BTreeMap<UiId, SurfaceGpu>,
+    gpu: HashMap<UiId, SurfaceGpu>,
     windows: BTreeSet<WindowId>,
     recorded: Vec<RecordedSurface>,
     pending: HashMap<(WindowId, RenderPresentationStamp), Vec<RecordedSurface>>,
     touched: Vec<UiId>,
     order: Vec<PanelOrder>,
     prepared_frame: Option<RenderFramePacket>,
-    cameras: BTreeMap<RenderViewId, ViewCamera>,
-    projected: BTreeMap<UiId, WorldProjection>,
+    cameras: HashMap<RenderViewId, ViewCamera>,
+    projected: HashMap<UiId, WorldProjection>,
 }
 
 struct RecordedSurface {
@@ -178,15 +178,15 @@ impl FretOverlay {
         Self {
             surfaces: Rc::clone(&ui.surfaces),
             kind,
-            gpu: BTreeMap::new(),
+            gpu: HashMap::new(),
             windows: BTreeSet::new(),
             recorded: Vec::new(),
             pending: HashMap::new(),
             touched: Vec::new(),
             order: Vec::new(),
             prepared_frame: None,
-            cameras: BTreeMap::new(),
-            projected: BTreeMap::new(),
+            cameras: HashMap::new(),
+            projected: HashMap::new(),
         }
     }
 }
@@ -303,8 +303,8 @@ impl RenderPass for FretOverlay {
             self.touched.push(id);
             let before = native_counts(context.device);
             let gpu = match self.gpu.entry(id) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
                     entry.insert(SurfaceGpu::new(context.device, context.adapter)?)
                 }
             };

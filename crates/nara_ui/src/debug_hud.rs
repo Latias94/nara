@@ -1,7 +1,7 @@
 //! Configurable frame metrics and inspection of presented Fret game UI.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -183,7 +183,7 @@ impl Plugin for UiDebugHudPlugin {
         app.world_mut()?.insert_non_send(DebugHud {
             metrics: Panel::new(metrics),
             inspector: Panel::new(inspector),
-            modifiers: BTreeMap::new(),
+            modifiers: HashMap::new(),
             pointer: None,
             observed: None,
             durations: VecDeque::with_capacity(SAMPLE_COUNT),
@@ -238,7 +238,7 @@ impl Panel {
 struct DebugHud {
     metrics: Panel,
     inspector: Panel,
-    modifiers: BTreeMap<(WindowId, InputSeatId), ModifierState>,
+    modifiers: HashMap<(WindowId, InputSeatId), ModifierState>,
     pointer: Option<(WindowId, Vec2)>,
     observed: Option<UiId>,
     durations: VecDeque<Duration>,

@@ -225,6 +225,23 @@ pub enum TimeFrameError {
     Fixed(#[from] FixedTimeError),
 }
 
+/// Controls virtual time and simulation schedules for elapsed-time frames.
+/// The runtime samples these settings before `First`. Changes made by a frame
+/// system take effect on a subsequent frame.
+///
+/// A paused frame advances real time with zero virtual delta. It runs `First`,
+/// `TaskUpdate`, `Extract`, `Prepare`, `Queue`, `Sort`, `Render`, `Cleanup`, `Last`,
+/// then [`FrameCleanup`](crate::FrameCleanup). It skips `PreUpdate`, `FrameIntent`,
+/// `StateTransition`, all fixed ticks (including `FixedPreStep` and `FixedUpdate`),
+/// `Update` and `PostUpdate`.
+///
+/// Handle a resume key in [`First`](crate::CoreStage::First) after input projection
+/// (`InputSet::ProjectInput` with the input plugin). Read the key directly because
+/// action resolution in `PreUpdate` is skipped. To keep handling input in `Update`,
+/// leave pause off and use [`set_time_scale(0.0)`](Self::set_time_scale).
+///
+/// Explicit [fixed steps](crate::App::step_fixed) can still run while paused.
+/// [Display boundaries](crate::App::update_display_boundary) select pause independently.
 #[derive(Clone, Copy, Debug, PartialEq, Resource)]
 pub struct RuntimeTimeSettings {
     paused: bool,
@@ -281,22 +298,34 @@ impl RuntimeTimeSettings {
         Ok(self)
     }
 
+    /// Sets whether elapsed-time frames skip simulation stages, including `Update`.
+    /// See [`RuntimeTimeSettings`] for the stages that can handle resume input.
     pub const fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
     }
 
+    /// Suspends simulation stages while input projection and rendering continue.
+    /// Use [`Self::set_time_scale`] with zero to keep `Update` running.
     pub const fn pause(&mut self) {
         self.set_paused(true);
     }
 
+    /// Re-enables simulation stages at the configured time scale. Call this from
+    /// a stage that runs while paused, such as [`First`](crate::CoreStage::First).
     pub const fn unpause(&mut self) {
         self.set_paused(false);
     }
 
+    /// Toggles simulation stages. A toggle in `Update` can pause the game but
+    /// cannot resume it. Handle both key presses in `First` after input projection.
     pub const fn toggle_pause(&mut self) {
         self.set_paused(!self.paused());
     }
 
+    /// Scales the clamped real delta by a finite, nonnegative factor.
+    /// At zero, unpaused elapsed-time frames have zero virtual delta and run no
+    /// fixed ticks. `PreUpdate`, `Update` and `PostUpdate` still run, so gameplay
+    /// that ignores virtual time can still change state. The pause flag is independent.
     pub fn set_time_scale(&mut self, time_scale: f32) -> Result<(), TimeSettingsError> {
         if !time_scale.is_finite() || time_scale < 0.0 {
             return Err(TimeSettingsError::InvalidTimeScale { value: time_scale });
