@@ -1,0 +1,64 @@
+@fret(1)
+
+extern readonly quad: Bool = "hud.quad"
+extern readonly title: String = "hud.title"
+extern readonly state: String = "hud.state"
+
+skin Tag {
+    margin: 14px
+    pad: 8px
+    pad_start: 11px
+    pad_end: 12px
+    gap: 9px
+    align: .center
+    bg: #061320ed
+    border_width: 1px
+    border_color: #537086
+    radius: 3px
+}
+
+skin Label {
+    font_size: 14px
+    font_weight: 700
+    color: #ecf8ff
+}
+
+export component FeedHud() {
+    row(pad: 9px, gap: 10px, align: .center, bg: #061320ed, hit: .none) {
+        frame(w: 10px, h: 10px, bg: #ff6051, radius: 5px)
+        text("CAM 05  /  GANTRY FEED", font_size: 21px, font_weight: 700, color: #edfcff)
+    }
+}
+
+export component DeckHud() {
+    stack(w: 100vw, h: 100vh, hit: .none) {
+        col(w: 100vw, h: 100vh, display: quad == true ? .auto : .none) {
+            row(w: 100vw, h: 50vh) {
+                frame(w: 50vw, h: 1px)
+                row(skin: Tag) {
+                    frame(w: 4px, h: 14px, bg: #ff60af)
+                    text("CAM 02  /  INTERCEPTOR", skin: Label)
+                }
+            }
+            row(w: 100vw, h: 50vh) {
+                col(w: 50vw) {
+                    row(skin: Tag) {
+                        frame(w: 4px, h: 14px, bg: #ffbe42)
+                        text("CAM 03  /  BAY DECK", skin: Label)
+                    }
+                }
+                row(skin: Tag) {
+                    frame(w: 4px, h: 14px, bg: #78ffdb)
+                    text("CAM 04  /  REACTOR CORE", skin: Label)
+                }
+            }
+        }
+        frame(anchor: .center, w: 100vw, h: 3px, bg: #071724, display: quad == true ? .auto : .none)
+        frame(anchor: .center, w: 3px, h: 100vh, bg: #071724, display: quad == true ? .auto : .none)
+        row(skin: Tag) {
+            frame(w: 4px, h: 14px, bg: #53edff)
+            text(title, skin: Label)
+            text(state, font_size: 12px, color: #6eeeff)
+        }
+    }
+}

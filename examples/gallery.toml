@@ -26,6 +26,24 @@ controls = "WASD Move · Bump the red wall for audio feedback and HUD hit counte
 source = "examples/first_game.rs"
 
 [[example]]
+slug = "command_deck_3d"
+title = "Orbital Drydock Command Deck"
+category = "3D & PBR"
+description = "Track six escorts across four live views of a reactor bay with a gantry video feed, 20,000 telemetry pods and 512 projected markings."
+run = "cargo run --release --locked --example command_deck_3d --no-default-features --features desktop-winit,render-3d,debug-hud"
+features = ["desktop-winit", "render-3d", "debug-hud"]
+primary_capture = "command_deck_quad.png"
+secondary_captures = ["command_deck_decals.png", "command_deck_reactor.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = true
+web_kind = "example"
+web_features = ["desktop-winit", "render-3d", "debug-hud"]
+web_group = "examples-3d-dev"
+controls = "1–4 Solo camera · 0 / Q Quad view · T Heatmap · D Decals · Space Freeze · F3 Debug HUD"
+source = "examples/command_deck_3d/main.rs"
+
+[[example]]
 slug = "render_foundry"
 title = "Neon Foundry"
 category = "3D & PBR"
