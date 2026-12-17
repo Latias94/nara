@@ -27,6 +27,55 @@ pub use mesh::{GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload};
 
 const DEFAULT_STAGING_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
 
+/// Frame-aged bind group cache shared by fullscreen passes.
+pub struct BindingCache<K, V>(HashMap<K, (V, u64)>);
+
+impl<K, V> Default for BindingCache<K, V> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<K: Clone + Eq + Hash, V> BindingCache<K, V> {
+    /// Releases all retained bindings.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Retains only bindings whose key satisfies `keep`.
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.0.retain(|key, _| keep(key));
+    }
+
+    /// Releases entries not used within the last two frames.
+    pub fn prune(&mut self, frame: u64) {
+        // Bind groups keep resources alive. Release working sets that the pool may have evicted.
+        self.0
+            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 2);
+    }
+
+    /// Returns the cached binding for `key`, inserting `create()` when absent.
+    pub fn get_or_create(&mut self, key: &K, frame: u64, create: impl FnOnce() -> V) -> &V {
+        const MAX_CACHED_BINDINGS: usize = 256;
+        if self.0.len() == MAX_CACHED_BINDINGS
+            && !self.0.contains_key(key)
+            && let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+        {
+            self.0.remove(&oldest);
+        }
+        let (value, used) = self
+            .0
+            .entry(key.clone())
+            .or_insert_with(|| (create(), frame));
+        *used = frame;
+        value
+    }
+}
+
 /// Device-local residency for immutable sampled images and image arrays.
 ///
 /// The content digest includes the extent, format, color space, and pixels. Different asset
@@ -667,7 +716,8 @@ impl<K: Clone + Eq + Hash, T: Clone> RenderPipelineCache<K, T> {
         self.pipelines.clear();
     }
 
-    pub(crate) fn prune(&mut self, frame: u64, grace_frames: u64) {
+    /// Evicts cached pipelines unused for more than `grace_frames` frames.
+    pub fn prune(&mut self, frame: u64, grace_frames: u64) {
         self.pipelines
             .retain(|_, used| frame.saturating_sub(used) <= grace_frames);
     }

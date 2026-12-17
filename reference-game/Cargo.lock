@@ -2267,6 +2267,7 @@ dependencies = [
  "nara_physics2d",
  "nara_physics3d",
  "nara_picking",
+ "nara_post_process",
  "nara_reflect",
  "nara_render_2d",
  "nara_render_3d",
@@ -2615,6 +2616,23 @@ dependencies = [
  "nara_render_frame",
  "nara_scene",
  "nara_window",
+]
+
+[[package]]
+name = "nara_post_process"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_render_core",
+ "nara_render_settings",
+ "nara_render_shaders",
+ "nara_shader_build",
+ "wgpu",
 ]
 
 [[package]]

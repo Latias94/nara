@@ -6,17 +6,18 @@ use nara_asset::{
 };
 use nara_ecs::World;
 
-use crate::{
-    Color, Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderViewId, ViewportRect,
+use nara_render_core::{
+    Color, Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderViewId, ViewDimension,
+    ViewportRect,
+    gpu::{
+        BindGroupKind, BindingCache, ColorGradingSettings, FxaaSettings, GpuAllocationId,
+        GraphPass, LutDomain, PooledTextureDescriptor, PostProcessInvocation, PostProcessPass,
+        PostProcessViewScope, RenderPassContext, WgpuRenderError, bind_group_with_kind, binding,
+        post_process::{FullscreenPipeline, HDR_SCENE_FORMAT, buffer_layout},
+        sampler_layout_entry, texture_layout_entry,
+    },
 };
-
-use super::{
-    ColorGradingSettings, FxaaSettings, GraphPass, LutDomain, PooledTextureDescriptor,
-    PostProcessInvocation, PostProcessPass, PostProcessViewScope, RenderPassContext,
-    SceneComposite, WgpuRenderError,
-    pipeline::{BindingCache, FullscreenPipeline, binding, buffer_layout},
-    scene_effects::{finite_or, unit},
-};
+use nara_render_settings::scene_effects::{finite_or, unit};
 
 macro_rules! view_scope_methods {
     ($description:literal) => {
@@ -48,8 +49,9 @@ fn cameras(
     )
 }
 
+/// Fast approximate anti-aliasing pass configured by per-camera [`FxaaSettings`].
 #[derive(Default)]
-pub(in crate::gpu) struct Fxaa {
+pub struct Fxaa {
     settings: FxaaSettings,
     effect: EffectState,
 }
@@ -113,8 +115,9 @@ impl PostProcessPass for Fxaa {
     }
 }
 
+/// Color grading and 3D LUT pass configured by per-camera [`ColorGradingSettings`].
 #[derive(Default)]
-pub(in crate::gpu) struct ColorGrading {
+pub struct ColorGrading {
     settings: ColorGradingSettings,
     images: [Option<ImageAsset>; 2],
     luts: HashMap<LutKey, (GradingLut, (u64, u64))>,
@@ -432,7 +435,7 @@ impl PostProcessPass for SelectionOutline {
                     PostProcessViewScope::Views(ids) => ids.contains(&view.id),
                 };
                 selected
-                    && view.dimension() == crate::ViewDimension::ThreeD
+                    && view.dimension() == ViewDimension::ThreeD
                     && finite_or(width(world, view), 1.0) > 0.0
             });
         }
@@ -604,7 +607,7 @@ fn stock_source<'a>(
     pass: GraphPass<'a>,
 ) -> Result<&'a wgpu::TextureView, WgpuRenderError> {
     let source = pass.read(0)?.target;
-    if source.format != SceneComposite::FORMAT || context.target.format != SceneComposite::FORMAT {
+    if source.format != HDR_SCENE_FORMAT || context.target.format != HDR_SCENE_FORMAT {
         return Err(WgpuRenderError::InvalidTarget(
             "invalid stock post-process format",
         ));
@@ -643,7 +646,7 @@ enum Effect<'a> {
     Fxaa([f32; 8]),
     ColorGrading {
         luts: [&'a wgpu::TextureView; 2],
-        source_id: Option<crate::gpu::GpuAllocationId>,
+        source_id: Option<GpuAllocationId>,
         parameters: [f32; 8],
     },
     SelectionOutline {
@@ -824,9 +827,9 @@ impl EffectState {
             if let Some(viewport) = viewport_uniform {
                 entries.push(binding(6, viewport.as_entire_binding()));
             }
-            crate::gpu::bind_group_with_kind(
+            bind_group_with_kind(
                 device,
-                crate::gpu::BindGroupKind::PostProcess,
+                BindGroupKind::PostProcess,
                 effect.entry().0,
                 &native.layout,
                 &entries,
@@ -848,7 +851,7 @@ struct EffectBinding {
     source: wgpu::TextureView,
     uniform: wgpu::Buffer,
     extra: Vec<wgpu::TextureView>,
-    allocations: [Option<crate::gpu::GpuAllocationId>; 2],
+    allocations: [Option<GpuAllocationId>; 2],
     viewports: Option<OutlineViewports>,
     viewport_uniform: Option<wgpu::Buffer>,
 }
@@ -864,8 +867,6 @@ struct EffectGpu {
 
 impl EffectGpu {
     fn new(device: &wgpu::Device, effect: &Effect<'_>) -> Self {
-        use crate::gpu::{sampler_layout_entry, texture_layout_entry};
-
         let (label, fragment) = effect.entry();
         let mut entries = vec![texture_layout_entry(0)];
         let sampler = effect.uses_sampler().then(|| {
@@ -904,17 +905,17 @@ impl EffectGpu {
             device: device.clone(),
             layout,
             sampler,
-            viewport_uniforms: BindingCache(HashMap::new()),
+            viewport_uniforms: BindingCache::default(),
             pipeline: FullscreenPipeline::new(
                 device,
                 &shader,
                 &pipeline_layout,
-                SceneComposite::FORMAT,
+                HDR_SCENE_FORMAT,
                 label,
                 ["vs_main", fragment],
                 None,
             ),
-            bindings: BindingCache(HashMap::new()),
+            bindings: BindingCache::default(),
         }
     }
 }

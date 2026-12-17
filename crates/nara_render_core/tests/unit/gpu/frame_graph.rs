@@ -130,22 +130,26 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
 
 #[test]
 fn conflicting_effect_adoption_keeps_both_registries() {
+    struct DummyEffect;
+
+    impl crate::gpu::PostProcessPass for DummyEffect {
+        fn record(
+            &mut self,
+            _: &mut crate::gpu::RenderPassContext<'_>,
+            _: crate::gpu::GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
     let id = PassId("post.effect");
     let mut registered = RenderPassRegistry::default();
     let mut pending = RenderPassRegistry::default();
     registered
-        .register_post_process(
-            id,
-            BeforeToneMapping,
-            crate::gpu::post_process::effects::Fxaa::default(),
-        )
+        .register_post_process(id, BeforeToneMapping, DummyEffect)
         .unwrap();
     pending
-        .register_post_process(
-            id,
-            AfterToneMapping,
-            crate::gpu::post_process::effects::Fxaa::default(),
-        )
+        .register_post_process(id, AfterToneMapping, DummyEffect)
         .unwrap();
     assert!(
         matches!(registered.append(&mut pending), Err(WgpuRenderError::Graph(crate::graph::GraphError::DuplicatePass(previous))) if previous == id)

@@ -13,30 +13,29 @@ use nara_app::{App, PluginError, PluginId};
 use nara_asset::{AssetSlotRevision, Assets, Handle, image::SamplerDescriptor};
 use nara_ecs::{Component, Entity, World};
 
-use crate::{
+use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewDimension,
     gpu::{
-        GpuAllocationId, GpuCallbackHub, GpuContext, GraphPass, GraphTexture,
-        PooledTextureDescriptor, RenderPassContext, RenderPassRegistry, RenderPipelineCache,
-        WgpuRenderError, sampler_layout_entry, texture_layout_entry,
+        BindGroupKind, GpuAllocationId, GpuCallbackHub, GpuContext, GraphPass, GraphTexture,
+        PooledTextureDescriptor, PostProcessInvocation, PostProcessPass,
+        PostProcessShaderDiagnostic, PostProcessStage, PostProcessViewScope, RenderPassContext,
+        RenderPassRegistry, RenderPipelineCache, ResidencyBindGroupCache, WgpuRenderError,
+        bind_group_with_kind, binding,
+        post_process::{MOTION_VECTORS_DEMAND, buffer_layout, create_fullscreen_pipeline},
+        sampler_layout_entry, texture_layout_entry,
     },
     graph::PassId,
     material::{MaterialDeclarationError, MaterialParameterLayout, MaterialParameters},
-    shader::{PostProcessSceneInputs, PostProcessShaderAsset, ShaderAssetFailure, builtin},
+    shader::{PipelineValidation, PostProcessShaderAsset, ShaderAssetFailure, builtin},
 };
+use nara_shader_build::post_process::{PostProcessSceneInputs, PostProcessSceneTexture};
 
-use super::{
-    MOTION_VECTORS_DEMAND, PostProcessInvocation, PostProcessPass, PostProcessStage,
-    PostProcessViewScope,
-    pipeline::{binding, buffer_layout, create_fullscreen_pipeline},
-};
 use scene::SceneBindings;
 
-#[cfg(not(target_family = "wasm"))]
-use crate::gpu::validate_custom_pipeline;
 #[cfg(target_family = "wasm")]
-use crate::gpu::work::ValidationRedraw;
-use crate::shader::PipelineValidation;
+use nara_render_core::gpu::ValidationRedraw;
+#[cfg(not(target_family = "wasm"))]
+use nara_render_core::gpu::validate_custom_pipeline;
 
 const LABEL: &str = "nara_fullscreen_material";
 const PIPELINE_CAPACITY: usize = 8;
@@ -55,7 +54,7 @@ pub enum FullscreenShader {
 /// A camera component that draws one fullscreen pass using typed uniform data.
 ///
 /// Register the type once through [`FullscreenMaterialAppExt`] or
-/// [`RenderPassRegistry::register_fullscreen_material`]. Insert the component on each camera
+/// [`PostProcessRegistryExt::register_fullscreen_material`]. Insert the component on each camera
 /// that should draw the effect. Binding 2 uses the WGSL uniform layout, including alignment and
 /// padding. Use `()` for shaders without a parameter uniform. The shader operates on premultiplied
 /// linear RGBA and receives full-raster pixel coordinates in `fs_main`.
@@ -95,17 +94,30 @@ impl FullscreenMaterialAppExt for App {
     }
 }
 
-impl RenderPassRegistry {
+/// Registers and inspects fullscreen materials on a [`RenderPassRegistry`].
+pub trait PostProcessRegistryExt {
     /// Registers a typed camera effect in this renderer's pass order.
-    pub fn register_fullscreen_material<M: FullscreenMaterial>(
+    fn register_fullscreen_material<M: FullscreenMaterial>(
+        &mut self,
+    ) -> Result<(), WgpuRenderError>;
+
+    /// Returns the latest GPU or uniform validation failure for this camera effect.
+    fn custom_post_process_error(
+        &self,
+        view: RenderViewId,
+        effect: &CustomPostProcess,
+    ) -> Option<WgpuRenderError>;
+}
+
+impl PostProcessRegistryExt for RenderPassRegistry {
+    fn register_fullscreen_material<M: FullscreenMaterial>(
         &mut self,
     ) -> Result<(), WgpuRenderError> {
         let pass = MaterialPass::typed::<M>()?;
         Ok(self.register_post_process(PassId(type_name::<M>()), M::STAGE, pass)?)
     }
 
-    /// Returns the latest GPU or uniform validation failure for this camera effect.
-    pub fn custom_post_process_error(
+    fn custom_post_process_error(
         &self,
         view: RenderViewId,
         effect: &CustomPostProcess,
@@ -119,17 +131,6 @@ impl RenderPassRegistry {
             .iter()
             .find(|error| error.view == view && error.shader == Some(effect.shader))
             .map(|error| error.error.clone())
-    }
-
-    pub(in crate::gpu) fn collect_post_process_errors(
-        &self,
-        errors: &mut Vec<PostProcessShaderDiagnostic>,
-    ) {
-        for (_, _, _, _, pass) in self.post_processes() {
-            if let Some(pass) = (pass as &dyn std::any::Any).downcast_ref::<MaterialPass>() {
-                errors.extend(pass.errors.borrow().iter().cloned());
-            }
-        }
     }
 }
 
@@ -214,19 +215,6 @@ impl CustomPostProcess {
 #[derive(Clone, Default, Component)]
 pub struct CustomPostProcessStack(pub Vec<CustomPostProcess>);
 
-/// Latest validation failure for one camera and fullscreen effect invocation.
-#[derive(Clone, Debug)]
-pub struct PostProcessShaderDiagnostic {
-    pub target: RenderTarget,
-    pub view: RenderViewId,
-    pub camera: Entity,
-    pub pass: PassId,
-    pub stage: PostProcessStage,
-    pub invocation: usize,
-    pub shader: Option<Handle<PostProcessShaderAsset>>,
-    pub error: WgpuRenderError,
-}
-
 #[derive(Clone)]
 struct Parameters {
     layout: Arc<MaterialParameterLayout>,
@@ -300,7 +288,8 @@ enum MaterialKind {
     Custom,
 }
 
-pub(in crate::gpu) struct MaterialPass {
+/// Executes typed [`FullscreenMaterial`] or asset-backed [`CustomPostProcess`] shaders.
+pub struct MaterialPass {
     id: PassId,
     stage: PostProcessStage,
     kind: MaterialKind,
@@ -377,7 +366,9 @@ impl MaterialPass {
         ))
     }
 
-    pub(in crate::gpu) fn custom(stage: PostProcessStage) -> Self {
+    /// Creates the stock pass executing [`CustomPostProcess`] entries at `stage`.
+    #[must_use]
+    pub fn custom(stage: PostProcessStage) -> Self {
         Self::new(
             CustomPostProcess::pass_id(stage),
             stage,
@@ -635,9 +626,7 @@ impl PostProcessPass for MaterialPass {
     }
 
     fn view_demands(&self) -> &'static [&'static str] {
-        if self.last_inputs.get().textures
-            [crate::shader::PostProcessSceneTexture::Velocity as usize]
-        {
+        if self.last_inputs.get().textures[PostProcessSceneTexture::Velocity as usize] {
             &[MOTION_VECTORS_DEMAND]
         } else {
             &[]
@@ -747,6 +736,10 @@ impl PostProcessPass for MaterialPass {
         Ok(())
     }
 
+    fn collect_diagnostics(&self, errors: &mut Vec<PostProcessShaderDiagnostic>) {
+        errors.extend(self.errors.borrow().iter().cloned());
+    }
+
     fn clear_caches(&mut self) {
         self.programs.get_mut().clear();
         self.errors.get_mut().clear();
@@ -756,7 +749,7 @@ impl PostProcessPass for MaterialPass {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/gpu/post_process/custom.rs"]
+#[path = "../tests/unit/custom.rs"]
 mod tests;
 
 fn validate_uniform(
@@ -825,7 +818,7 @@ impl CustomState {
         shader: &PostProcessShaderAsset,
         format: wgpu::TextureFormat,
         frame: u64,
-        target: crate::RenderTarget,
+        target: RenderTarget,
         callbacks: Option<&GpuCallbackHub>,
     ) -> Result<bool, WgpuRenderError> {
         let size = shader
@@ -904,7 +897,7 @@ struct CustomGpu {
     pipeline_layout: wgpu::PipelineLayout,
     parameter_size: Option<u32>,
     scene_inputs: PostProcessSceneInputs,
-    bindings: crate::gpu::ResidencyBindGroupCache<[Option<GpuAllocationId>; 6]>,
+    bindings: ResidencyBindGroupCache<[Option<GpuAllocationId>; 6]>,
 }
 
 impl CustomGpu {
@@ -970,7 +963,7 @@ impl CustomGpu {
         shader: &PostProcessShaderAsset,
         key: PipelineKey,
         frame: u64,
-        (_target, callbacks, _replacement): (crate::RenderTarget, Option<&GpuCallbackHub>, bool),
+        (_target, callbacks, _replacement): (RenderTarget, Option<&GpuCallbackHub>, bool),
     ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
         use std::task::Poll;
 
@@ -1073,9 +1066,9 @@ impl CustomGpu {
                 ));
             }
             scene.append_entries(&mut entries);
-            crate::gpu::bind_group_with_kind(
+            bind_group_with_kind(
                 context.device,
-                crate::gpu::BindGroupKind::PostProcess,
+                BindGroupKind::PostProcess,
                 LABEL,
                 &self.layout,
                 &entries,

@@ -2,10 +2,7 @@ use nara::{
     ecs::schedule::IntoScheduleConfigs,
     prelude::*,
     render_core::{graph::PassId, view::RenderExtractSet},
-    render_wgpu::{
-        RenderPassRegistry,
-        post_process::{PostProcessStage, SelectionOutline},
-    },
+    render_wgpu::{PostProcessStage, RenderPassRegistry, SelectionOutline},
     render3d::SelectionMask3dPass,
     window::{PrimaryWindowId, Window},
 };

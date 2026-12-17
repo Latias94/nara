@@ -1,12 +1,15 @@
-use std::{collections::HashMap, hash::Hash, mem::size_of};
+use std::mem::size_of;
 
-use crate::gpu::{RenderPassContext, begin_color_pass, sampler_layout_entry, texture_layout_entry};
+use crate::gpu::{
+    BindingCache, RenderPassContext, begin_color_pass, sampler_layout_entry, texture_layout_entry,
+};
 
 use super::Settings;
 
 const SETTINGS_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(size_of::<Settings>() as u64);
 
-pub(super) fn buffer_layout(
+/// Builds a fragment-visible buffer bind group layout entry without dynamic offsets.
+pub fn buffer_layout(
     binding: u32,
     ty: wgpu::BufferBindingType,
     min_binding_size: Option<wgpu::BufferSize>,
@@ -161,13 +164,14 @@ pub(super) struct PostProcessBindings {
 }
 
 impl PostProcessBindings {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    /// Compiles a fullscreen triangle pipeline reading both entry points from `shader`.
+    pub fn new(device: &wgpu::Device) -> Self {
         Self {
             layouts: Layouts::new(device),
-            textures: BindingCache(HashMap::new()),
-            unfiltered_textures: BindingCache(HashMap::new()),
-            uniforms: BindingCache(HashMap::new()),
-            mips: BindingCache(HashMap::new()),
+            textures: BindingCache::default(),
+            unfiltered_textures: BindingCache::default(),
+            uniforms: BindingCache::default(),
+            mips: BindingCache::default(),
             frame: 0,
         }
     }
@@ -243,58 +247,14 @@ pub(super) struct BoundMip {
     pub(super) group: wgpu::BindGroup,
 }
 
-/// Frame-aged bind group cache shared by fullscreen passes.
-pub struct BindingCache<K, V>(pub(super) HashMap<K, (V, u64)>);
-
-impl<K, V> Default for BindingCache<K, V> {
-    fn default() -> Self {
-        Self(HashMap::new())
-    }
-}
-
-impl<K: Clone + Eq + Hash, V> BindingCache<K, V> {
-    /// Releases all retained bindings.
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
-        self.0.retain(|key, _| keep(key));
-    }
-
-    pub fn prune(&mut self, frame: u64) {
-        // Bind groups keep resources alive. Release working sets that the pool may have evicted.
-        self.0
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 2);
-    }
-
-    pub fn get_or_create(&mut self, key: &K, frame: u64, create: impl FnOnce() -> V) -> &V {
-        const MAX_CACHED_BINDINGS: usize = 256;
-        if self.0.len() == MAX_CACHED_BINDINGS
-            && !self.0.contains_key(key)
-            && let Some(oldest) = self
-                .0
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(key, _)| key.clone())
-        {
-            self.0.remove(&oldest);
-        }
-        let (value, used) = self
-            .0
-            .entry(key.clone())
-            .or_insert_with(|| (create(), frame));
-        *used = frame;
-        value
-    }
-}
-
-pub(super) struct FullscreenPipeline {
+/// Fullscreen triangle render pipeline paired with its debug label.
+pub struct FullscreenPipeline {
     label: &'static str,
     pipeline: wgpu::RenderPipeline,
 }
 
-pub(in crate::gpu) fn create_fullscreen_pipeline(
+/// Creates a fullscreen triangle render pipeline with explicit vertex and fragment stages.
+pub fn create_fullscreen_pipeline(
     device: &wgpu::Device,
     label: &str,
     layout: Option<&wgpu::PipelineLayout>,
@@ -311,7 +271,8 @@ pub(in crate::gpu) fn create_fullscreen_pipeline(
 }
 
 impl FullscreenPipeline {
-    pub(super) fn new(
+    /// Compiles a fullscreen triangle pipeline reading both entry points from `shader`.
+    pub fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         layout: &wgpu::PipelineLayout,
@@ -336,7 +297,8 @@ impl FullscreenPipeline {
         Self { label, pipeline }
     }
 
-    pub(super) fn begin<'a>(
+    /// Begins a single-attachment color pass targeting `target` with `load`.
+    pub fn begin<'a>(
         &self,
         encoder: &'a mut wgpu::CommandEncoder,
         target: &'a wgpu::TextureView,
@@ -345,7 +307,8 @@ impl FullscreenPipeline {
         begin_color_pass(encoder, target, self.label, load)
     }
 
-    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, groups: &[&wgpu::BindGroup]) {
+    /// Binds this pipeline and `groups`, then draws a single fullscreen triangle.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, groups: &[&wgpu::BindGroup]) {
         pass.set_pipeline(&self.pipeline);
         for (index, group) in groups.iter().enumerate() {
             pass.set_bind_group(index as u32, *group, &[]);
@@ -353,7 +316,8 @@ impl FullscreenPipeline {
         pass.draw(0..3, 0..1);
     }
 
-    pub(super) fn draw_to(
+    /// Clears `target` to transparent black and draws a single fullscreen triangle.
+    pub fn draw_to(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,

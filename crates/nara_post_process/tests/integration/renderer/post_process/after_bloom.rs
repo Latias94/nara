@@ -203,7 +203,8 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
 #[ignore = "requires a native Vulkan WGPU adapter"]
 fn fused_bloom_applies_exposure_before_materializing_half_float_radiance() {
     use nara_asset::{Assets, allocate_anonymous_handle};
-    use nara_render_core::{gpu::CustomPostProcess, shader::PostProcessShaderAsset};
+    use nara_post_process::CustomPostProcess;
+    use nara_render_core::shader::PostProcessShaderAsset;
 
     struct FixedExposure(wgpu::TextureView);
 

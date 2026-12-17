@@ -40,6 +40,7 @@ nara_scene = { workspace = true, features = ["cook"] }
 uuid.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nara_post_process.workspace = true
 nara_render_host = { workspace = true, features = ["offscreen"] }
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]

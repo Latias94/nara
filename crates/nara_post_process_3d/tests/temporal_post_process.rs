@@ -56,6 +56,7 @@ fn fixture() -> OffscreenRunnerBuilder {
         SpatialPlugin,
         Spatial3dPlugin,
         RenderPlugin::default(),
+        nara_post_process::PostProcessPlugin,
         Render3dCorePlugin,
         nara_post_process_3d::PostProcess3dPlugin,
     ))
@@ -649,13 +650,10 @@ fn disabled_and_zero_radius_camera_effects_skip_the_render_graph() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn fullscreen_velocity_binding_enables_motion_vectors_on_its_camera() {
-    use nara_render_core::{
-        gpu::{
-            CustomPostProcess, FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader,
-            PostProcessStage,
-        },
-        shader::PostProcessShaderAsset,
+    use nara_post_process::{
+        CustomPostProcess, FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader,
     };
+    use nara_render_core::{gpu::PostProcessStage, shader::PostProcessShaderAsset};
 
     const SHADER: &str = r"
         @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -726,12 +724,11 @@ fn fullscreen_velocity_binding_enables_motion_vectors_on_its_camera() {
 #[derive(nara_ecs::Component)]
 struct BloomHighlight([f32; 4]);
 
-impl nara_render_core::gpu::FullscreenMaterial for BloomHighlight {
+impl nara_post_process::FullscreenMaterial for BloomHighlight {
     const STAGE: nara_render_core::gpu::PostProcessStage =
         nara_render_core::gpu::PostProcessStage::BeforeToneMapping;
-    const SHADER: nara_render_core::gpu::FullscreenShader =
-        nara_render_core::gpu::FullscreenShader::Wgsl(
-            r"
+    const SHADER: nara_post_process::FullscreenShader = nara_post_process::FullscreenShader::Wgsl(
+        r"
             @group(0) @binding(0) var scene: texture_2d<f32>;
             @group(0) @binding(1) var linear_sampler: sampler;
             struct Highlight { color: vec4f }
@@ -742,7 +739,7 @@ impl nara_render_core::gpu::FullscreenMaterial for BloomHighlight {
                 return vec4f(0.02, 0.02, 0.02, 1.0);
             }
         ",
-        );
+    );
     type Uniform = [f32; 4];
 
     fn uniform(&self) -> Self::Uniform {
@@ -753,7 +750,7 @@ impl nara_render_core::gpu::FullscreenMaterial for BloomHighlight {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn taa_resolved_bloom_keeps_a_static_highlight_stable_through_eight_jitter_samples() {
-    use nara_render_core::gpu::FullscreenMaterialAppExt;
+    use nara_post_process::FullscreenMaterialAppExt;
 
     let mut builder = fixture();
     builder
@@ -807,7 +804,7 @@ fn taa_resolved_bloom_keeps_a_static_highlight_stable_through_eight_jitter_sampl
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn bloom_recovers_from_nan_and_signed_infinity_and_preserves_finite_hdr() {
-    use nara_render_core::gpu::FullscreenMaterialAppExt;
+    use nara_post_process::FullscreenMaterialAppExt;
 
     let mut builder = fixture();
     builder

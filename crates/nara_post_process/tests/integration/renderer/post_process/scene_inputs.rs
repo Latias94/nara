@@ -1,5 +1,6 @@
 use nara_asset::{Assets, allocate_anonymous_handle};
 use nara_core::{Mat4, Vec2, Vec3, Vec4};
+use nara_post_process::{CustomPostProcess, CustomPostProcessStack};
 use nara_render_core::{
     RenderFrameSourceGeneration, ViewMapping3d, build_image_render_frame_packet,
     gpu::{
@@ -7,7 +8,6 @@ use nara_render_core::{
         begin_raster_pass, depth_attachment,
         post_process::{DEPTH_LABEL, NORMAL_LABEL},
     },
-    prelude::CustomPostProcess,
     shader::{PostProcessShaderAsset, WeslSource},
 };
 
@@ -250,7 +250,7 @@ fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
 #[ignore = "requires a native Vulkan adapter"]
 fn two_dimensional_stack_reads_view_uniforms_and_runs_in_vector_order() {
     use nara_app::VirtualTime;
-    use nara_render_core::{gpu::CustomPostProcessStack, material::MaterialParameters};
+    use nara_render_core::material::MaterialParameters;
 
     #[derive(MaterialParameters)]
     struct Adjustment {

@@ -385,9 +385,8 @@ fn custom_post_process_uses_the_captured_eye_and_material_clock() {
 
     use nara_app::VirtualTime;
     use nara_asset::{Assets, allocate_anonymous_handle};
-    use nara_render_core::{
-        ViewLoadOp, prelude::CustomPostProcess, shader::PostProcessShaderAsset,
-    };
+    use nara_post_process::CustomPostProcess;
+    use nara_render_core::{ViewLoadOp, shader::PostProcessShaderAsset};
 
     let gpu = request_gpu();
     let image = image_target(32, 32);
@@ -488,7 +487,8 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
 #[ignore = "requires a native WGPU adapter"]
 fn late_velocity_effect_requests_motion_unless_the_camera_disables_it() {
     use nara_asset::{Assets, allocate_anonymous_handle};
-    use nara_render_core::{prelude::CustomPostProcess, shader::PostProcessShaderAsset};
+    use nara_post_process::CustomPostProcess;
+    use nara_render_core::shader::PostProcessShaderAsset;
 
     let gpu = request_gpu();
     let image = image_target(32, 16);

@@ -31,7 +31,9 @@ fn post_process_presets_select_tone_mapping_and_default_effects() {
 fn vulkan_renderer() -> Renderer {
     let context = crate::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
     assert_eq!(context.adapter().get_info().backend, wgpu::Backend::Vulkan);
-    Renderer::new(context)
+    let mut renderer = Renderer::new(context);
+    register_stock_post_process(renderer.passes_mut());
+    renderer
 }
 
 #[test]

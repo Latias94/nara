@@ -8,8 +8,9 @@ use nara_asset::{AssetAppExt, AssetLoadSet, AssetServer};
 use nara_ecs::{
     IntoScheduleConfigs, With, bevy_ecs::schedule::common_conditions::any_match_filter,
 };
+use nara_post_process::SelectionOutline;
 use nara_render_core::{
-    gpu::{PostProcessStage, RenderPassRegistry, SelectionOutline, WgpuRenderError},
+    gpu::{PostProcessStage, RenderPassRegistry, WgpuRenderError},
     graph::PassId,
     runtime_integration::RenderExtractSet,
 };

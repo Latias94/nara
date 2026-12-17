@@ -7,7 +7,6 @@ use nara_shader_build::build::{
 const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("CANVAS", "post::canvas"),
     BuiltinShader::stock("POST_PROCESS", "post::composite"),
-    BuiltinShader::stock("POST_EFFECTS", "post::effects"),
     BuiltinShader::stock("DEBUG_LINES", "core::debug_lines"),
     BuiltinShader::stock("DEPTH_PYRAMID", "core::depth_pyramid"),
     BuiltinShader::stock("MSAA_DEPTH", "core::msaa"),

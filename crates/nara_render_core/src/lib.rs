@@ -43,10 +43,7 @@ pub mod prelude {
     #[cfg(feature = "gpu-timestamps")]
     pub use crate::gpu::GpuProfilerConfig;
     #[cfg(feature = "wgpu")]
-    pub use crate::gpu::post_process::{
-        CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,
-        FullscreenShader, PostProcessStage, SelectionOutline,
-    };
+    pub use crate::gpu::post_process::PostProcessStage;
     #[cfg(feature = "wgpu")]
     pub use crate::gpu::{GpuTelemetry, RenderMemoryBudget, RenderShaderErrors};
     #[cfg(feature = "runtime")]
@@ -75,8 +72,6 @@ pub use frame::{
     RenderPresentationStamp, RenderTargetDependency, build_image_render_frame_packet,
     build_render_frame_packet, build_render_frame_packet_with_world_canvas,
 };
-#[cfg(feature = "wgpu")]
-pub use gpu::{FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader};
 pub use nara_core::{Color, RenderLayerMask};
 #[cfg(feature = "runtime")]
 pub use nara_render_frame::{

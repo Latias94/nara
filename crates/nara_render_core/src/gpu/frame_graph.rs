@@ -1440,7 +1440,8 @@ pub struct GraphPass<'a> {
 }
 
 impl<'a> GraphPass<'a> {
-    pub(super) fn read_view_indices(self, index: usize) -> &'a [usize] {
+    /// Returns the frame view indices that wrote the shared transient bound at read slot `index`.
+    pub fn read_view_indices(self, index: usize) -> &'a [usize] {
         self.reads
             .get(index)
             .and_then(|resource| {

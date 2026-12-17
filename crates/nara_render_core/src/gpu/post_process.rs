@@ -4,35 +4,31 @@
 pub use super::readback::FrameReadback;
 
 pub(super) mod bloom;
-mod custom;
-pub(super) mod effects;
 pub(super) mod pipeline;
 use nara_render_settings::scene_effects;
 
 use std::{any::Any, collections::HashMap};
 
-use nara_ecs::World;
+use nara_asset::Handle;
+use nara_ecs::{Entity, World};
 
 use crate::{
-    Extent2d, ExtractedView, RenderFramePacket, RenderViewId, ViewportRect, WorldCanvasFrame,
-    graph::{PassIndex, RenderGraph, ResourceId},
+    Extent2d, ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewportRect,
+    WorldCanvasFrame,
+    graph::{PassId, PassIndex, RenderGraph, ResourceId},
+    shader::PostProcessShaderAsset,
 };
 
+pub use super::cache::BindingCache;
 use super::{
     GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, RenderTargetView,
     WgpuRenderError, frame_graph::FrameNode, premultiplied_clear_color,
 };
 use bloom::BloomPipelines;
-pub use pipeline::BindingCache;
-use pipeline::{FullscreenPipeline, PostProcessBindings};
+use pipeline::PostProcessBindings;
+pub use pipeline::{FullscreenPipeline, buffer_layout, create_fullscreen_pipeline};
 use scene_effects::{nonnegative, unit};
 
-pub(super) use custom::MaterialPass;
-pub use custom::{
-    CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,
-    FullscreenShader, PostProcessShaderDiagnostic,
-};
-pub use effects::SelectionOutline;
 pub use nara_render_settings::{
     BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
     FxaaSettings, HdrSettings, LutDomain, ScreenFadeSettings, SharpenSettings, ToneMapping,
@@ -40,9 +36,23 @@ pub use nara_render_settings::{
 };
 pub(super) use scene_effects::CameraPostProcess;
 
-pub(super) const COLOR_GRADING_PASS: crate::graph::PassId =
-    crate::graph::PassId("nara.color_grading");
-pub(super) const FXAA_PASS: crate::graph::PassId = crate::graph::PassId("nara.fxaa");
+/// Pass identifier for the stock color grading pass.
+pub const COLOR_GRADING_PASS: PassId = PassId("nara.color_grading");
+/// Pass identifier for the stock FXAA pass.
+pub const FXAA_PASS: PassId = PassId("nara.fxaa");
+
+/// Latest validation failure for one camera and fullscreen effect invocation.
+#[derive(Clone, Debug)]
+pub struct PostProcessShaderDiagnostic {
+    pub target: RenderTarget,
+    pub view: RenderViewId,
+    pub camera: Entity,
+    pub pass: PassId,
+    pub stage: PostProcessStage,
+    pub invocation: usize,
+    pub shader: Option<Handle<PostProcessShaderAsset>>,
+    pub error: WgpuRenderError,
+}
 
 /// Graph label for the resolved reverse-Z depth texture of a 3D view.
 pub const DEPTH_LABEL: &str = "3d.depth";
@@ -237,6 +247,9 @@ pub trait PostProcessPass: Any {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError>;
+
+    /// Appends the latest shader or uniform validation diagnostics for this pass.
+    fn collect_diagnostics(&self, _errors: &mut Vec<PostProcessShaderDiagnostic>) {}
 
     /// Discards results from a rejected submission.
     fn abort_frame(&mut self) {}

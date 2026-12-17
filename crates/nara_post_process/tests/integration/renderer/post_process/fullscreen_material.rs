@@ -1,8 +1,9 @@
 use nara_ecs::Component;
-use nara_render_core::{
-    RenderFrameBuilder, RenderFrameSourceGeneration,
-    gpu::{FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader, PostProcessStage},
+use nara_post_process::{
+    CustomPostProcess, FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader,
+    PostProcessRegistryExt,
 };
+use nara_render_core::{RenderFrameBuilder, RenderFrameSourceGeneration, gpu::PostProcessStage};
 
 use super::*;
 
@@ -188,7 +189,7 @@ fn wrong_uniform_abi_is_rejected_at_registration() {
 #[ignore = "requires a native Vulkan adapter"]
 fn two_dimensional_camera_reports_an_unsupported_scene_texture() {
     use nara_asset::{Assets, allocate_anonymous_handle};
-    use nara_render_core::gpu::{CustomPostProcess, RenderShaderErrors};
+    use nara_render_core::gpu::RenderShaderErrors;
     use nara_render_core::shader::PostProcessShaderAsset;
 
     let mut world = World::new();

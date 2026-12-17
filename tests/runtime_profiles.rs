@@ -321,6 +321,40 @@ mod native {
         app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     }
 
+    #[cfg(feature = "render-3d")]
+    #[test]
+    fn default_plugins_registers_stock_post_process_before_3d_passes() {
+        use nara::{
+            post_process::{COLOR_GRADING_PASS, FXAA_PASS},
+            prelude::{App, CustomPostProcess, DefaultPlugins, PostProcessStage},
+            render_wgpu::RenderPassRegistry,
+            render3d::SELECTION_OUTLINE_3D_PASS_ID,
+        };
+
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::offscreen()).unwrap();
+        let ids: Vec<_> = app
+            .world()
+            .non_send::<RenderPassRegistry>()
+            .post_processes()
+            .map(|(_, id, _, _, _)| id)
+            .collect();
+        let expected_prefix = [
+            COLOR_GRADING_PASS,
+            FXAA_PASS,
+            CustomPostProcess::pass_id(PostProcessStage::BeforeTransparent),
+            CustomPostProcess::pass_id(PostProcessStage::AfterView),
+            CustomPostProcess::pass_id(PostProcessStage::BeforeToneMapping),
+            CustomPostProcess::pass_id(PostProcessStage::AfterBloom),
+            CustomPostProcess::pass_id(PostProcessStage::AfterToneMapping),
+            SELECTION_OUTLINE_3D_PASS_ID,
+        ];
+        assert!(
+            ids.starts_with(&expected_prefix),
+            "expected stock post-process passes before 3D passes, got {ids:?}"
+        );
+    }
+
     #[cfg(feature = "animation-3d")]
     #[test]
     fn gameplay_facade_exposes_the_fixed_animation_clock() {

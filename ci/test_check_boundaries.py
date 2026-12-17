@@ -384,17 +384,32 @@ class CoreDependencyTests(unittest.TestCase):
             ("nara_render_shaders", "wgpu"),
             ("nara_render_shaders", "nara_render_frame"),
             ("nara_render_shaders", "nara_render_host"),
+            ("nara_render_shaders", "nara_post_process"),
             ("nara_render_frame", "wgpu"),
             ("nara_render_frame", "nara_render_core"),
             ("nara_render_frame", "nara_render_host"),
+            ("nara_render_frame", "nara_post_process"),
             ("nara_render_core", "winit"),
             ("nara_render_core", "nara_render_host"),
+            ("nara_render_core", "nara_post_process"),
             ("nara_render_core", "nara_ui"),
             ("nara_render_core", "nara_render_2d"),
+            ("nara_render_host", "nara_post_process"),
             ("nara_render_host", "nara_ui"),
             ("nara_render_host", "nara_render_3d"),
             ("nara_render_host", "nara_world_3d"),
+            ("nara_post_process", "winit"),
+            ("nara_post_process", "nara_render_host"),
+            ("nara_post_process", "nara_render_2d"),
+            ("nara_post_process", "nara_render_3d"),
+            ("nara_post_process", "nara_post_process_3d"),
+            ("nara_post_process", "nara_ibl_3d"),
+            ("nara_post_process", "nara_gi_3d"),
+            ("nara_post_process", "nara_vfx_3d"),
+            ("nara_post_process", "nara_world_3d"),
+            ("nara_post_process", "nara_ui"),
             ("nara_render_2d", "nara_render_host"),
+            ("nara_render_2d", "nara_post_process"),
             ("nara_render_2d", "nara_ui"),
             ("nara_render_2d", "nara_post_process_3d"),
             ("nara_render_3d", "nara_render_host"),
@@ -433,25 +448,48 @@ class CoreDependencyTests(unittest.TestCase):
 
     def test_render_core_rejects_direct_host_dependencies_and_cycles(self):
         with tempfile.TemporaryDirectory() as directory:
-            core = Path(directory)
+            root = Path(directory)
+            core = root / "core"
+            post = root / "post"
+            core.mkdir()
+            post.mkdir()
             manifest = core / "Cargo.toml"
-            for dep in ("winit", "js-sys", "wasm-bindgen", "flate2", "crc32fast", "bevy_platform", "nara_render_host"):
+            post_manifest = post / "Cargo.toml"
+            post_manifest.write_text('[dependencies]\nnara_render_shaders = "0.1"\n', encoding="utf-8")
+            for dep in (
+                "winit", "js-sys", "wasm-bindgen", "flate2", "crc32fast",
+                "bevy_platform", "nara_render_host", "nara_post_process",
+            ):
                 with self.subTest(dep=dep):
                     manifest.write_text(f'[dependencies]\n"{dep}" = "1"\n', encoding="utf-8")
                     with self.assertRaisesRegex(SystemExit, rf"forbidden host dependencies: {dep}$"):
-                        check_boundaries.check_render_core_host_isolation(core)
-            manifest.write_text('[dev-dependencies]\nnara_render_host = "0.1"\n', encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, "must not depend on nara_render_host in dev-dependencies"):
-                check_boundaries.check_render_core_host_isolation(core)
+                        check_boundaries.check_render_core_host_isolation(core, post)
+            for forbidden_dev in ("nara_render_host", "nara_post_process"):
+                with self.subTest(dev_dep=forbidden_dev):
+                    manifest.write_text(f'[dev-dependencies]\n{forbidden_dev} = "0.1"\n', encoding="utf-8")
+                    with self.assertRaisesRegex(
+                        SystemExit, f"must not depend on {forbidden_dev} in dev-dependencies"
+                    ):
+                        check_boundaries.check_render_core_host_isolation(core, post)
             manifest.write_text("[dependencies]\n", encoding="utf-8")
 
-            def graph(*args, edges):
-                self.assertEqual(edges, "normal,build,dev")
-                return {"nara_render_core", "nara_render_host"}
+            for forbidden in ("nara_render_host", "nara_post_process"):
+                def graph(*args, edges, forbidden=forbidden):
+                    self.assertEqual(edges, "normal,build,dev")
+                    return {"nara_render_core", forbidden}
 
-            with patch.object(check_boundaries, "packages", side_effect=graph):
-                with self.assertRaisesRegex(SystemExit, r"includes forbidden packages: nara_render_host$"):
-                    check_boundaries.check_render_core_host_isolation(core)
+                with self.subTest(graph_forbidden=forbidden), patch.object(
+                    check_boundaries, "packages", side_effect=graph
+                ):
+                    with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
+                        check_boundaries.check_render_core_host_isolation(core, post)
+
+            post_manifest.write_text('[build-dependencies]\nnara_render_shaders = "0.1"\n', encoding="utf-8")
+            with patch.object(check_boundaries, "packages", return_value={"nara_render_core"}):
+                with self.assertRaisesRegex(
+                    SystemExit, "must declare nara_render_shaders as a direct normal dependency"
+                ):
+                    check_boundaries.check_render_core_host_isolation(core, post)
 
     def test_headless_physics_profiles_require_their_simulation_packages(self):
         profiles = (
@@ -838,7 +876,7 @@ class HeadlessPhysics2dGraphTests(unittest.TestCase):
         )
 
     def test_rejects_gpu_window_renderer_and_input_dependencies(self):
-        for package in ("wgpu", "winit", "nara_render_2d", "nara_window", "nara_input"):
+        for package in ("wgpu", "winit", "nara_render_2d", "nara_post_process", "nara_window", "nara_input"):
             with self.subTest(package=package):
                 with patch.object(check_boundaries, "packages", return_value={"nara", "nara_physics2d", package}):
                     with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {package}$"):
@@ -884,7 +922,7 @@ class PbrBoundaryTests(unittest.TestCase):
                 check_boundaries.check_pbr_ownership(core, core / "shaders")
 
     def test_pbr_rejects_renderer_and_ecs_dependencies_on_all_edges(self):
-        for forbidden in ("wgpu", "winit", "nara_render_core", "nara_ecs", "bevy_ecs", "nara_scene"):
+        for forbidden in ("wgpu", "winit", "nara_render_core", "nara_post_process", "nara_ecs", "bevy_ecs", "nara_scene"):
             with self.subTest(package=forbidden):
                 def graph(*args, edges):
                     if args == ("-p", "nara_pbr_shader", "--all-features", "--target", "all"):

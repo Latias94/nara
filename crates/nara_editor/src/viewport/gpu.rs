@@ -210,6 +210,7 @@ impl ViewportGpu {
             errors,
         );
         let mut renderer = Renderer::new(gpu.clone());
+        nara_post_process::register_stock_post_process(renderer.passes_mut());
         SpriteTilePass::register(renderer.passes_mut())?;
         let (pass, overlay) = EditorOverlayPass::new();
         pass.register(renderer.passes_mut())

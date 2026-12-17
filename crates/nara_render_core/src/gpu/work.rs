@@ -346,17 +346,20 @@ impl std::task::Wake for RedrawWake {
     }
 }
 
+/// Wakes the host to redraw targets waiting on asynchronous pipeline validation.
 #[cfg(any(test, target_family = "wasm"))]
 #[derive(Default)]
-pub(super) struct ValidationRedraw(Arc<Mutex<HashSet<RenderTarget>>>);
+pub struct ValidationRedraw(Arc<Mutex<HashSet<RenderTarget>>>);
 
 #[cfg(any(test, target_family = "wasm"))]
 impl ValidationRedraw {
-    pub(super) fn insert(&self, target: RenderTarget) {
+    /// Records `target` to be redrawn when the validation future completes.
+    pub fn insert(&self, target: RenderTarget) {
         lock(&self.0).insert(target);
     }
 
-    pub(super) fn waker(&self, hub: &GpuCallbackHub) -> std::task::Waker {
+    /// Returns a waker that schedules recorded targets on `hub`.
+    pub fn waker(&self, hub: &GpuCallbackHub) -> std::task::Waker {
         std::task::Waker::from(Arc::new(ValidationWake {
             ingress: Arc::downgrade(&hub.ingress),
             targets: Arc::downgrade(&self.0),
