@@ -22,35 +22,35 @@ const FINALIZE_WG: [u32; 3] = PBR_SHADOW_CULL_FINALIZE_SHADOW_ARGS_WORKGROUP_SIZ
 const SHADOW_COMMAND_BYTES: u64 = 2 * ARG_STRIDE;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::gpu) enum ShadowTarget {
+pub enum ShadowTarget {
     Csm,
     Atlas,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(in crate::gpu) struct ShadowCullParams {
-    pub(in crate::gpu) instance_count: u32,
-    pub(in crate::gpu) command_count: u32,
-    pub(in crate::gpu) layer_count: u32,
-    pub(in crate::gpu) slots_per_layer: u32,
-    pub(in crate::gpu) camera_origin: [f32; 3],
-    pub(in crate::gpu) lod_distance_scale: f32,
+pub struct ShadowCullParams {
+    pub instance_count: u32,
+    pub command_count: u32,
+    pub layer_count: u32,
+    pub slots_per_layer: u32,
+    pub camera_origin: [f32; 3],
+    pub lod_distance_scale: f32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(in crate::gpu) struct ShadowLayerCamera {
-    pub(in crate::gpu) clip: [[f32; 4]; 4],
-    pub(in crate::gpu) origin: [f32; 3],
-    pub(in crate::gpu) min_texels: f32,
-    pub(in crate::gpu) resolution: [f32; 2],
-    pub(in crate::gpu) lod_bias: u32,
-    pub(in crate::gpu) source_layer: u32,
+pub struct ShadowLayerCamera {
+    pub clip: [[f32; 4]; 4],
+    pub origin: [f32; 3],
+    pub min_texels: f32,
+    pub resolution: [f32; 2],
+    pub lod_bias: u32,
+    pub source_layer: u32,
 }
 
 impl ShadowLayerCamera {
-    pub(in crate::gpu) fn new(
+    pub fn new(
         source_layer: u32,
         clip: Mat4,
         origin: Vec3,
@@ -71,15 +71,15 @@ impl ShadowLayerCamera {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(in crate::gpu) struct ShadowInstanceBounds {
-    pub(in crate::gpu) minimum: [f32; 3],
-    pub(in crate::gpu) draw_slot: u32,
-    pub(in crate::gpu) maximum: [f32; 3],
-    pub(in crate::gpu) group_index: u32,
+pub struct ShadowInstanceBounds {
+    pub minimum: [f32; 3],
+    pub draw_slot: u32,
+    pub maximum: [f32; 3],
+    pub group_index: u32,
 }
 
 impl ShadowInstanceBounds {
-    pub(in crate::gpu) fn new(bounds: Aabb3d, draw_slot: u32, group_index: u32) -> Self {
+    pub fn new(bounds: Aabb3d, draw_slot: u32, group_index: u32) -> Self {
         Self {
             minimum: bounds.min().to_array(),
             draw_slot,
@@ -91,34 +91,34 @@ impl ShadowInstanceBounds {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(in crate::gpu) struct ShadowHostGroup {
-    pub(in crate::gpu) lod_commands: [u32; 4],
-    pub(in crate::gpu) lod_slot_bases: [u32; 4],
-    pub(in crate::gpu) lod_thresholds: [f32; 2],
-    pub(in crate::gpu) proxy_command: u32,
-    pub(in crate::gpu) proxy_padding: f32,
+pub struct ShadowHostGroup {
+    pub lod_commands: [u32; 4],
+    pub lod_slot_bases: [u32; 4],
+    pub lod_thresholds: [f32; 2],
+    pub proxy_command: u32,
+    pub proxy_padding: f32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(in crate::gpu) struct ShadowDrawTemplate {
-    pub(in crate::gpu) index_count: u32,
-    pub(in crate::gpu) first_index: u32,
-    pub(in crate::gpu) base_vertex: i32,
-    pub(in crate::gpu) submesh_count: u32,
+pub struct ShadowDrawTemplate {
+    pub index_count: u32,
+    pub first_index: u32,
+    pub base_vertex: i32,
+    pub submesh_count: u32,
 }
 
 #[derive(Default)]
-pub(in crate::gpu) struct ShadowCullScratch {
-    pub(in crate::gpu) layers: Vec<ShadowLayerCamera>,
-    pub(in crate::gpu) bounds: Vec<ShadowInstanceBounds>,
-    pub(in crate::gpu) groups: Vec<ShadowHostGroup>,
-    pub(in crate::gpu) templates: Vec<ShadowDrawTemplate>,
-    pub(in crate::gpu) slots_per_layer: u32,
+pub struct ShadowCullScratch {
+    pub layers: Vec<ShadowLayerCamera>,
+    pub bounds: Vec<ShadowInstanceBounds>,
+    pub groups: Vec<ShadowHostGroup>,
+    pub templates: Vec<ShadowDrawTemplate>,
+    pub slots_per_layer: u32,
 }
 
 impl ShadowCullScratch {
-    pub(in crate::gpu) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.layers.clear();
         self.bounds.clear();
         self.groups.clear();
@@ -126,7 +126,7 @@ impl ShadowCullScratch {
         self.slots_per_layer = 0;
     }
 
-    pub(in crate::gpu) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.bounds.is_empty() || self.templates.is_empty() || self.layers.is_empty()
     }
 }
@@ -480,14 +480,14 @@ impl ShadowCullPipeline {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::gpu) struct ShadowIndirectView<'a> {
-    pub(in crate::gpu) cascade_work: [[u32; 3]; 3],
+pub struct ShadowIndirectView<'a> {
+    pub cascade_work: [[u32; 3]; 3],
     args: &'a wgpu::Buffer,
     slots: &'a wgpu::Buffer,
     command_count: u32,
     layer_count: u32,
     slots_per_layer: u32,
-    pub(in crate::gpu) clear_custom_group: bool,
+    pub clear_custom_group: bool,
     multi_draw: bool,
 }
 
@@ -524,7 +524,7 @@ impl<'a> ShadowIndirectView<'a> {
         }
     }
 
-    pub(in crate::gpu) fn draw(
+    pub fn draw(
         self,
         pass: &mut wgpu::RenderPass<'_>,
         layer: u32,
@@ -548,5 +548,5 @@ impl<'a> ShadowIndirectView<'a> {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/gpu/gpu_driven/shadow_cull_tests.rs"]
+#[path = "../tests/unit/shadow_cull_tests.rs"]
 mod tests;

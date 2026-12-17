@@ -764,11 +764,7 @@ impl DrawBatch {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct IndirectBatch {
-    pub(super) argument: u32,
-    pub(super) instance_base: u32,
-}
+pub(super) use nara_gpu_driven_3d::IndirectBatch;
 
 fn outline_batches(
     scene: &Scene,

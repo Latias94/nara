@@ -30,24 +30,7 @@ use crate::{
     gpu::readback::{ImageReadback, capture_pixels, wait_for_submission},
 };
 
-use super::{GpuDriven, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
-
-impl GpuDriven {
-    fn test_buffers(
-        &self,
-        target: RenderTarget,
-        id: RenderViewId,
-    ) -> Option<(&wgpu::Buffer, &wgpu::Buffer, usize, usize)> {
-        let entry = self.views.get(&(target, id))?;
-        let buffers = entry.buffers.as_ref()?;
-        Some((
-            &buffers.arguments,
-            &buffers.flags,
-            entry.argument_count as usize,
-            entry.instance_count as usize,
-        ))
-    }
-}
+use super::{GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
 
 #[path = "appearance.rs"]
 mod appearance;
@@ -286,11 +269,10 @@ fn gpu_driven_hiz_recovers_disocclusions_and_reuses_gpu_allocations() {
     let resident = probe.assert_warm_indirect(turned, 3);
     probe.assert_cull_counts(turned, 3, 2, 2);
 
-    let uploads = probe.driven().views[&(turned.target, turned.id)]
-        .buffers
-        .as_ref()
-        .unwrap()
-        .static_uploads();
+    let uploads = probe
+        .driven()
+        .view_static_uploads(turned.target, turned.id)
+        .unwrap();
     for frame in 1..=8 {
         let output = probe.render(&world, [(image, turned)]);
         assert_eq!(
@@ -303,11 +285,10 @@ fn gpu_driven_hiz_recovers_disocclusions_and_reuses_gpu_allocations() {
         );
         probe.finish(output);
         assert_eq!(
-            probe.driven().views[&(turned.target, turned.id)]
-                .buffers
-                .as_ref()
-                .unwrap()
-                .static_uploads(),
+            probe
+                .driven()
+                .view_static_uploads(turned.target, turned.id)
+                .unwrap(),
             uploads
         );
         let stats = probe.assert_warm_indirect(turned, 3);
@@ -455,17 +436,17 @@ fn gpu_driven_one_shot_rtt_leases_bound_view_residency() {
             assert!(
                 probe
                     .driven()
-                    .test_buffers(RenderTarget::Image(image.image()), id)
+                    .cull_buffers(RenderTarget::Image(image.image()), id)
                     .is_some()
             );
             drop(lease.replace(output));
         }
     }
     assert_eq!(
-        probe.driven().views.len(),
+        probe.driven().view_count(),
         nara_render_core::gpu::RenderPassRegistry::MAX_RETAINED_IMAGE_OUTPUTS
     );
-    assert!(!probe.driven().views.contains_key(&(view.target, view.id)));
+    assert!(!probe.driven().has_view(view.target, view.id));
     probe.renderer.check_errors().unwrap();
 }
 
@@ -776,11 +757,10 @@ fn gpu_driven_hiz_seed_groups_reuse_alternating_depth_attachments() {
     propagate_scene(&mut world);
     let bindings = |probe: &mut Probe| {
         views.map(|view| {
-            probe.driven().views[&(view.target, view.id)]
-                .pyramid
-                .as_ref()
+            probe
+                .driven()
+                .view_pyramid_seed_bind_groups(view.target, view.id)
                 .unwrap()
-                .seed_bind_groups_created()
         })
     };
     let mut render = |probe: &mut Probe, frame| {
@@ -907,13 +887,10 @@ fn indirect_shadow_culling_matches_direct_for_csm_atlas_and_multimesh_lods() {
     assert_eq!(steady.report.work.created_other_bind_group_calls, 0);
     assert_eq!(steady.report.work.created_pipeline_calls, 0);
     let indirect_shadow = probe.pixels(&readback, &steady, image);
-    let state = &probe.driven().views[&(view.target, view.id)];
+    let (has_csm, has_atlas) = probe.driven().view_has_shadow_buffers(view.target, view.id);
+    assert!(has_csm, "CSM pass must execute GPU indirect shadow culling");
     assert!(
-        state.csm_shadow.is_some(),
-        "CSM pass must execute GPU indirect shadow culling"
-    );
-    assert!(
-        state.atlas_shadow.is_some(),
+        has_atlas,
         "Local Shadow Atlas pass must execute GPU indirect shadow culling"
     );
     assert_pixel_parity(
@@ -1255,7 +1232,7 @@ impl Probe {
             .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
             .driven
-            .test_buffers(view.target, view.id)
+            .cull_buffers(view.target, view.id)
             .expect("view has culling buffers");
         let args_bytes = 2 * args_per_region * size_of::<DrawIndexedIndirectArgs>();
         let flags_bytes = candidates * size_of::<u32>();

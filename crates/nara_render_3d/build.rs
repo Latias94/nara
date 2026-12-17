@@ -48,8 +48,6 @@ const SHADERS: &[BuiltinShader] = &[
         capabilities: BuiltinCapabilities::Default,
     },
     BuiltinShader::stock("AUTO_EXPOSURE", "pbr::auto_exposure"),
-    BuiltinShader::stock("PBR_CULL", "pbr::cull"),
-    BuiltinShader::stock("PBR_SHADOW_CULL", "pbr::shadow_cull"),
     BuiltinShader::stock("GTAO", "pbr::gtao"),
     BuiltinShader::stock("SELECTION", "pbr::selection"),
     BuiltinShader::stock("SSR_RESOLVE", "pbr::reflectance_resolve"),

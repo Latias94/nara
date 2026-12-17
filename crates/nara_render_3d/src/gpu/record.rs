@@ -184,8 +184,12 @@ impl Gpu3dPass {
                 .select_materials(&self.scene, |entity, material| {
                     gpu.pipelines.frame_material(entity, material)
                 });
-            self.driven
-                .record_counts(context.frame, &self.draws, &self.scene);
+            super::gpu_driven::record_counts(
+                &mut self.driven,
+                context.frame,
+                &self.draws,
+                &self.scene,
+            );
             self.selected_for_target = true;
         }
         if step == schedule::PROBE_CAPTURE {
@@ -530,7 +534,8 @@ impl Gpu3dPass {
 
         match step {
             schedule::CULL_MAIN => {
-                return self.driven.cull_main(
+                return super::gpu_driven::cull_main(
+                    &mut self.driven,
                     context,
                     (view, samples),
                     (batches, &self.scene, &self.draws.instances),
@@ -546,7 +551,9 @@ impl Gpu3dPass {
             schedule::HIZ_PASS_ONE | schedule::HIZ_HISTORY => {
                 let depth = pass.read(texture::DEPTH)?;
                 let input = (depth.target, depth.allocation_id);
-                return self.driven.record_hiz(context, view.id, input, samples);
+                return self
+                    .driven
+                    .record_hiz(context, view.id, input, samples == MsaaSamples::X4);
             }
             schedule::GTAO | schedule::GTAO_BLUR => {
                 let pipelines = gpu
