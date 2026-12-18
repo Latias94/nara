@@ -96,8 +96,16 @@ impl AnimationInspector {
         set_bool(store, "nara.anim.can_undo", editor.can_undo());
         set_bool(store, "nara.anim.can_redo", editor.can_redo());
         set_str(store, "nara.anim.mode", format!("{:?}", editor.mode()));
-        set_str(store, "nara.anim.duration", format!("{} ms", editor.duration_ms()));
-        set_str(store, "nara.anim.playhead", format!("{} ms", editor.playhead_ms()));
+        set_str(
+            store,
+            "nara.anim.duration",
+            format!("{} ms", editor.duration_ms()),
+        );
+        set_str(
+            store,
+            "nara.anim.playhead",
+            format!("{} ms", editor.playhead_ms()),
+        );
         let tracks = editor.track_summaries();
         let selected = editor.selected_track_index();
         let active = selected.and_then(|i| tracks.get(i));
@@ -281,7 +289,10 @@ fn edit(
             };
             let name = loop {
                 let name = format!("Marker {number}");
-                if !markers.iter().any(|m| m.time_ms == time_ms && m.name == name) {
+                if !markers
+                    .iter()
+                    .any(|m| m.time_ms == time_ms && m.name == name)
+                {
                     break name;
                 }
                 number += 1;

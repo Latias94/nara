@@ -19,7 +19,11 @@ fn animation_actions_round_trip_the_selected_asset() {
         drop(initial);
         let mut ui = Workbench::new(project.path());
         let asset = VfsPath::new("phase-eight.anim.ron").unwrap();
-        let path = ui.workspace().project.asset_directory().join(asset.as_str());
+        let path = ui
+            .workspace()
+            .project
+            .asset_directory()
+            .join(asset.as_str());
         fs::write(
             &path,
             r#"PropertyAnimationClip(
@@ -113,9 +117,8 @@ fn console_profiler_records_workbench_frames_and_respects_pause_and_clear() {
         drop(initial);
         let mut ui = Workbench::new(project.path());
         ui.timed_frame();
-        let active = |ui: &Workbench| {
-            get_bool(&ui.console.store, "nara.console.profiler_active").unwrap()
-        };
+        let active =
+            |ui: &Workbench| get_bool(&ui.console.store, "nara.console.profiler_active").unwrap();
         let bars = |ui: &Workbench| rows(&ui.console.store, "nara.profiler.bars");
         assert!(!active(&ui));
         ui.console_tap("console-tab-profiler");
@@ -155,7 +158,7 @@ fn console_profiler_records_workbench_frames_and_respects_pause_and_clear() {
         ui.command(CMD_TAB_CONSOLE);
         ui.console_frame();
         assert!(!active(&ui));
-        assert!(find_key(&ui.console, "search").is_some());
+        assert!(find_key(&ui.console, "search").is_ok());
     })
     .unwrap();
 }

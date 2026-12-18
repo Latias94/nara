@@ -115,7 +115,10 @@ impl ConsolePanel {
                     "warning",
                     UiValue::Bool(bar.severity == ProfilerSeverity::Warn),
                 ),
-                ("over", UiValue::Bool(bar.severity == ProfilerSeverity::Over)),
+                (
+                    "over",
+                    UiValue::Bool(bar.severity == ProfilerSeverity::Over),
+                ),
             ])
         });
         set_value(store, "nara.profiler.bars", list(rows));

@@ -21,8 +21,8 @@ const NS_PER_SECOND: i128 = 1_000_000_000;
 
 #[must_use]
 pub fn ns_to_tick(ns: u64) -> Tick {
-    let ticks = (i128::from(ns) * i128::from(FLICKS_PER_SECOND) + NS_PER_SECOND / 2)
-        / NS_PER_SECOND;
+    let ticks =
+        (i128::from(ns) * i128::from(FLICKS_PER_SECOND) + NS_PER_SECOND / 2) / NS_PER_SECOND;
     Tick::new(ticks.min(i128::from(i64::MAX)) as i64)
 }
 
@@ -698,7 +698,9 @@ impl AnimationTimelineSession {
                 key_index,
             } => {
                 let mut keys = self.track(track_index)?.keyframes().to_vec();
-                let key = keys.get_mut(key_index).ok_or(Error::MissingKey(key_index))?;
+                let key = keys
+                    .get_mut(key_index)
+                    .ok_or(Error::MissingKey(key_index))?;
                 if key.tangents.is_some() || channels(&key.value) == 0 {
                     return Err(Error::FixedInterpolation);
                 }
@@ -728,9 +730,7 @@ impl AnimationTimelineSession {
                 // Dopesheet orders simultaneous markers by ID, Nara by name.
                 let found = self
                     .markers()?
-                    .find(|m| {
-                        m.payload.0 == value.time.as_nanos() as u64 && m.label == value.name
-                    })
+                    .find(|m| m.payload.0 == value.time.as_nanos() as u64 && m.label == value.name)
                     .ok_or(Error::InvalidBinding)?;
                 ops.push(EditOp::RemoveMarker {
                     track: self.markers,
@@ -902,7 +902,10 @@ mod tests {
         assert!(!editor.apply(upsert(5.0)).unwrap());
         assert_eq!(editor.selected_track_keys().len(), 3);
         assert!(editor.undo().unwrap());
-        assert_eq!(editor.selected_track_keys()[2].value, KeyframeValue::F32(4.0));
+        assert_eq!(
+            editor.selected_track_keys()[2].value,
+            KeyframeValue::F32(4.0)
+        );
         assert!(editor.undo().unwrap());
         assert_eq!(editor.duration_ms(), 1000);
         assert!(!editor.is_dirty());
@@ -925,7 +928,10 @@ mod tests {
     fn duration_changes_validate_endpoints_and_restore_exact_nanoseconds() {
         let mut editor = session();
         assert!(editor.apply(SetDurationMs(500)).unwrap());
-        assert_eq!(editor.to_clip().unwrap().duration(), Duration::from_millis(500));
+        assert_eq!(
+            editor.to_clip().unwrap().duration(),
+            Duration::from_millis(500)
+        );
         assert!(editor.apply(SetDurationMs(499)).is_err());
         assert!(editor.undo().unwrap());
         assert_eq!(editor.to_clip().unwrap(), editor.source);
@@ -1036,7 +1042,10 @@ mod tests {
             track_index: 0,
             key_index: 0,
         };
-        assert!(matches!(editor.apply(cycle), Err(Error::FixedInterpolation)));
+        assert!(matches!(
+            editor.apply(cycle),
+            Err(Error::FixedInterpolation)
+        ));
         editor.apply(upsert(9.0)).unwrap();
         assert_eq!(editor.to_clip().unwrap(), editor.current);
         editor.undo().unwrap();
