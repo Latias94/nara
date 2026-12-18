@@ -28,11 +28,12 @@ use nara::{
     },
     render_core::RenderViewId,
     render_data::{
-        AmbientCubeGrid3d, BloomSettings, CloudWeatherMap3d, ColorGradingSettings, DdgiVolume3d,
-        FogVolume3d, FoliageField3dSource, FxaaSettings, GiDirtyRegion3d, GiEmissiveProxy3d,
-        HdrSettings, HeroCloudVolume3d, InkCreaseSettings3d, Lightmap3dSource, MotionVectors3d,
-        OutlineSettings3d, PainterlySettings3d, River3d, ScreenFadeSettings, SharpenSettings,
-        SscsSettings, SsilSettings, SurfaceAccumulation3d, SurfaceAccumulationOverrides3d,
+        AmbientCubeGrid3d, BackBufferCopy2d, BackBufferSprite2d, BloomSettings, CloudWeatherMap3d,
+        ColorGradingSettings, DdgiVolume3d, FogVolume3d, FoliageField3dSource, FxaaSettings,
+        GiDirtyRegion3d, GiEmissiveProxy3d, HdrSettings, HeroCloudVolume3d, InkCreaseSettings3d,
+        Lightmap3dSource, MotionVectors3d, OutlineSettings3d, PainterlySettings3d, River3d,
+        ScreenFadeSettings, SharpenSettings, SpriteMask2d, SpriteMaskReceiver2d, SscsSettings,
+        SsilSettings, SurfaceAccumulation3d, SurfaceAccumulationOverrides3d,
         SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d, TemporalJitter3d,
         Terrain3dSource, VignetteSettings, VolumetricClouds3d, VolumetricFog3d,
         VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d,
@@ -173,6 +174,10 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         RenderLayers,
         CanvasGroup2d,
         ClipMask2d,
+        BackBufferCopy2d,
+        BackBufferSprite2d,
+        SpriteMask2d,
+        SpriteMaskReceiver2d,
         MultiMesh2d,
         AreaLight3d,
         LightCookie3d,
@@ -297,7 +302,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 131);
+    assert_eq!(ids.len(), 135);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {
