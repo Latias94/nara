@@ -214,7 +214,17 @@ impl VerifyDriver {
                 let doc = workspace.session().document().scene();
                 let ready = if stats.rendered_frames >= 2 {
                     self.is_night_relay = workspace.is_night_relay();
-                    if self.is_night_relay {
+                    if viewport.capture_tile_hover {
+                        nara_editor_core::viewport::selected_tilemap(workspace.session())
+                            .is_some_and(|(_, map)| {
+                                workspace
+                                    .preview_assets()
+                                    .tilesets
+                                    .contains_key(&map.tileset)
+                            })
+                            && viewport.brush_pointer.is_some()
+                            && viewport.last_error.is_none()
+                    } else if self.is_night_relay {
                         stats.extraction.extracted_sprites > 16
                     } else {
                         !doc.entities.is_empty()

@@ -342,9 +342,7 @@ impl EditorViewport {
             ViewportMode::TwoD => ViewportMode::ThreeD,
             ViewportMode::ThreeD => ViewportMode::TwoD,
         };
-        if self.mode == ViewportMode::ThreeD && self.tool == ToolMode::TileBrush {
-            self.tool = ToolMode::Select;
-        }
+        self.check_brush_mode();
         if self.mode == ViewportMode::TwoD
             && let Some(gpu) = &mut self.gpu
         {

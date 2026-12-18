@@ -1,6 +1,12 @@
 use super::*;
 impl EditorApp {
     pub(super) fn execute_command(&mut self, cmd_id: u64, commands: &mut Vec<HostCommand>) -> bool {
+        if (106..=109).contains(&cmd_id) {
+            return self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| self.viewport.brush_command(ws, cmd_id));
+        }
         let Some(action) = action(cmd_id) else {
             return false;
         };

@@ -214,6 +214,9 @@ extern readonly snap_angle_deg: String = "nara.scene.snap_angle_deg"
 extern readonly scene_snap: Bool = "nara.scene.snap"
 extern readonly editor_menus: List<studio::MenuItem> = "nara.scene.menus"
 extern readonly editor_tools: List<studio::ToolItem> = "nara.scene.tools"
+extern readonly tile_index: String = "nara.scene.tile_index"
+extern readonly tile_hint: String = "nara.scene.tile_hint"
+extern readonly tile_erase: Bool = "nara.scene.tile_erase"
 extern readonly editor_active_tool: RowKey? = "nara.scene.active_tool"
 extern readonly editor_tabs: List<DocumentTabItem> = "nara.scene.tabs"
 extern readonly scene_mode: String = "nara.scene.mode"
@@ -680,6 +683,28 @@ export component ScenePane() {
                 }
             }
             ViewportToolbar()
+            if scene_mode == "2D" && editor_active_tool == 105u64 {
+                row(skin: SubBarSkin, gap: 5dp, align_y: .center) {
+                    button(key: "tile-prev", skin: TabChipSkin(), a11y_label: "Previous tile") {
+                        on click => emit editor_toolbar_command(106u64)
+                        text("−", selectable: false)
+                    }
+                    text(f"Tile {tile_index}", font_numeric: .tabular, font_size: $Studio.font.size_sm, selectable: false)
+                    button(key: "tile-next", skin: TabChipSkin(), a11y_label: "Next tile") {
+                        on click => emit editor_toolbar_command(107u64)
+                        text("+", selectable: false)
+                    }
+                    button(key: "tile-paint", skin: TabChipSkin(active: !tile_erase), radius: $Studio.radius.pill, a11y_label: "Paint tiles") {
+                        on click => emit editor_toolbar_command(108u64)
+                        text("Paint", selectable: false)
+                    }
+                    button(key: "tile-erase", skin: TabChipSkin(active: tile_erase), radius: $Studio.radius.pill, a11y_label: "Erase tiles") {
+                        on click => emit editor_toolbar_command(109u64)
+                        text("Erase", selectable: false)
+                    }
+                    text(tile_hint, w: 1fr, pad_x: 5dp, truncate: true, font_numeric: .tabular, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+                }
+            }
 
             // Live zero-copy Scene Viewport + corner telemetry pill
             stack(w: .fill, h: 1fr, bg: $Studio.surface.viewport) {

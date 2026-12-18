@@ -277,6 +277,23 @@ impl PlayModeSession {
         Self::launch(project, &executable, trust, prepared)
     }
 
+    /// Supervise an already built external game using the same trust and process
+    /// lifetime rules as the project build workflow.
+    pub fn launch_external(
+        project: &Path,
+        executable: &Path,
+        arguments: &[OsString],
+        trust: ProjectTrust,
+    ) -> Result<Self, PlayError> {
+        if trust != ProjectTrust::Trusted {
+            return Err(PlayError::Untrusted);
+        }
+        Ok(Self::new(
+            PlayProcess::launch(project, executable, arguments, trust)?,
+            None,
+        ))
+    }
+
     fn launch(
         project: &Path,
         executable: &Path,
@@ -284,10 +301,7 @@ impl PlayModeSession {
         baseline: Option<PlayBaselineSnapshot>,
     ) -> Result<Self, PlayError> {
         match baseline {
-            None => {
-                let process = PlayProcess::launch(project, executable, &[], trust)?;
-                Ok(Self::new(process, None))
-            }
+            None => Self::launch_external(project, executable, &[], trust),
             Some(baseline) => {
                 let snapshot = tempfile::Builder::new()
                     .prefix("nara-editor-play-")

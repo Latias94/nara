@@ -224,6 +224,7 @@ fn rebind_history_rows<'a>(
 
 #[derive(Clone, Default)]
 pub(super) struct ScenePatch {
+    tiles: Option<Box<TilePatch>>,
     entities: BTreeSet<EntityUuid>,
     before: Vec<SceneEntity>,
     after: Vec<SceneEntity>,
@@ -241,8 +242,59 @@ struct AssetPatch {
     after: AssetBindings,
 }
 
+/// A uniform stroke stores only changed indices and their previous packed values.
+#[derive(Clone)]
+pub(super) struct TilePatch {
+    pub entity: EntityUuid,
+    pub originals: BTreeMap<usize, u16>,
+    pub value: u16,
+    pub extent: (u32, u32),
+    pub origin: (i32, i32),
+    pub tileset: nara_core::AssetId,
+}
+
+impl TilePatch {
+    pub(super) fn cells(row: &mut SceneEntity) -> Option<&mut [u16]> {
+        use nara_reflect::{ComponentTypeId, ComponentValue, Schema};
+        use nara_scene::components::TilemapSource;
+        let component = row
+            .components
+            .get_mut(&ComponentTypeId::new(TilemapSource::COMPONENT_ID))?;
+        let ComponentValue::Map(fields) = component.value_mut()? else {
+            return None;
+        };
+        let ComponentValue::PackedU16(cells) = fields.get_mut("cells")? else {
+            return None;
+        };
+        Some(cells)
+    }
+    pub(super) fn apply(&self, row: &mut SceneEntity, forward: bool) {
+        let cells = Self::cells(row).expect("validated authored tilemap");
+        for (&index, &original) in &self.originals {
+            cells[index] = if forward { self.value } else { original };
+        }
+    }
+}
+
 impl ScenePatch {
+    pub(super) fn tiles(tiles: TilePatch) -> Self {
+        if tiles.originals.is_empty() {
+            return Self::default();
+        }
+        Self {
+            entities: BTreeSet::from([tiles.entity]),
+            tiles: Some(Box::new(tiles)),
+            ..Default::default()
+        }
+    }
     pub(super) fn label(&self) -> &'static str {
+        if let Some(tiles) = &self.tiles {
+            return if tiles.value == 0 {
+                "Erase Tiles"
+            } else {
+                "Paint Tiles"
+            };
+        }
         match self.before.len().cmp(&self.after.len()) {
             std::cmp::Ordering::Less => "Create Entities",
             std::cmp::Ordering::Greater => "Delete Entities",
@@ -342,6 +394,11 @@ impl ScenePatch {
 
     pub(super) fn apply(&self, scene: &mut SceneDocument, forward: bool) {
         if self.is_empty() {
+            return;
+        }
+        if let Some(tiles) = &self.tiles {
+            let index = super::row_index(scene, tiles.entity).expect("validated stroke entity");
+            tiles.apply(&mut scene.entities[index], forward);
             return;
         }
         let rows = if forward { &self.after } else { &self.before };

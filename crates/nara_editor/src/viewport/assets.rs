@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use nara_asset::tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset};
 use nara_asset::{
     AssetPathScope, AssetProductRef, AssetRecord, AssetSourceKind, AssetSourcePath,
     ProjectAssetDatabase,
@@ -16,6 +17,7 @@ use nara_core::{
 };
 use nara_render_2d::material::{Material2dBinding, SpriteMaterialAsset};
 use nara_scene::authoring::{SceneDocument, SpriteSource};
+use nara_scene::components::TilemapSource;
 use nara_scene::components::{ModelScene3dSource, SkyboxSource};
 
 use super::{ViewportError, ViewportImageDecodeError, ViewportMaterialError, scene::typed};
@@ -45,6 +47,7 @@ pub struct PreviewAssets {
     pub(super) models: HashMap<AssetProductRef, Arc<PreparedModel>>,
     pub(super) errors: std::collections::BTreeMap<AssetProductRef, Arc<ViewportError>>,
     pub(crate) root: Option<PathBuf>,
+    pub(crate) tilesets: HashMap<AssetId, TileSetAsset>,
     pub(crate) images: HashMap<AssetId, ImageAsset>,
     pub(crate) materials: HashMap<AssetId, PreparedMaterial>,
 }
@@ -131,6 +134,25 @@ impl PreviewAssets {
                         assets.errors.insert(key, Arc::new(error));
                     }
                 }
+            }
+            if let Some(map) = typed::<TilemapSource>(row)? {
+                let set = match assets.tilesets.entry(map.tileset) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let path =
+                            material_path(database, map.tileset, nara_asset::TILESET_IMPORTER)?;
+                        let text = read_text(source, path, MAX_TILESET_SOURCE_BYTES as u64)?;
+                        let set = TileSetAsset::from_ron(&text)
+                            .map_err(|error| ViewportError::Tilemap(format!("{path}: {error}")))?;
+                        if let Entry::Vacant(image) = assets.images.entry(set.image) {
+                            image.insert(read_png(source, image_record(database, set.image)?)?);
+                        }
+                        entry.insert(set)
+                    }
+                };
+                map.validate()
+                    .and_then(|()| map.validate_tile_indices(set.tiles.len()))
+                    .map_err(|error| ViewportError::Tilemap(error.to_string()))?;
             }
             let Some(sprite) = typed::<SpriteSource>(row)? else {
                 continue;
@@ -247,6 +269,7 @@ impl PreviewAssets {
                     .errors
                     .iter()
                     .map(|(key, error)| (key, error.to_string())))
+            && self.tilesets == other.tilesets
             && self.images.len() == other.images.len()
             && self.materials.len() == other.materials.len()
             && self

@@ -405,22 +405,44 @@ impl GpuContext {
         self.poll_owned(&self.owner()?)
     }
 
+    fn validate_owner(&self, owner: &GpuBoundary<'_>) -> Result<(), WgpuRenderError> {
+        const { assert!(size_of::<GpuBoundary<'_>>() == size_of::<&GpuCallbackHub>()) };
+        // SAFETY: work::GpuBoundary contains only a shared GpuCallbackHub reference.
+        // The size assertion leaves no space for padding before or after that field.
+        // Read only the pointer for comparison, without moving the guard or
+        // dereferencing the pointer. Revisit if the private field type changes.
+        let hub = unsafe {
+            std::ptr::from_ref(owner)
+                .cast::<*const GpuCallbackHub>()
+                .read_unaligned()
+        };
+        if !std::ptr::eq(hub, self.callbacks()) {
+            return Err(WgpuRenderError::Validation(
+                "GPU boundary belongs to a different callback hub".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn poll_owned(
         &self,
         owner: &GpuBoundary<'_>,
     ) -> Result<wgpu::PollStatus, WgpuRenderError> {
+        self.validate_owner(owner)?;
         self.bridge_shared_error();
         owner.poll_once(|| self.device_removed(), |mode| self.device().poll(mode))
     }
 
     /// Drains queued GPU callback events while holding the owner boundary.
     pub fn collect(&self, owner: &GpuBoundary<'_>) -> Result<(), WgpuRenderError> {
+        self.validate_owner(owner)?;
         self.bridge_shared_error();
         owner.collect_checking(|| self.device_removed())
     }
 
     /// Checks whether the device epoch is still live and records device loss if removed.
     pub fn check_device_health(&self, owner: &GpuBoundary<'_>) -> Result<(), WgpuRenderError> {
+        self.validate_owner(owner)?;
         owner.check_live()?;
         if self.device_removed() {
             self.callbacks().ingress.device_lost();
@@ -611,6 +633,7 @@ impl GpuContext {
         mode: wgpu::MapMode,
         gates_submission: bool,
     ) -> Result<GpuMap, WgpuRenderError> {
+        self.validate_owner(owner)?;
         let epoch = self.epoch();
         if buffer.epoch != epoch {
             return Err(WgpuRenderError::StaleSubmission);

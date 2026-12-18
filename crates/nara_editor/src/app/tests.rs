@@ -983,6 +983,9 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
                     &dir.join("workbench_console.png"),
                 )
                 .unwrap();
+                if mode == ViewportMode::TwoD {
+                    capture_tile_brush(&mut app, &mut panes, &mut gpu, &mut text, &dir);
+                }
             }
         }
     })
@@ -1492,6 +1495,80 @@ fn mounted_stale_scrub_reports_conflict_and_preserves_scene() {
             "{:?}",
             state.issue()
         );
+    })
+    .unwrap();
+}
+
+fn capture_tile_brush(
+    app: &mut EditorApp,
+    panes: &mut EditorSurfaces,
+    gpu: &mut SharedGpuContext,
+    text: &mut TextLayoutCache,
+    dir: &Path,
+) {
+    app.prepare_tile_capture("sector-2.scene.ron").unwrap();
+    let ws = app.workspace.as_mut().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ws.preview_assets().tilesets.is_empty() {
+        ws.poll_background(false);
+        assert!(Instant::now() < deadline, "{:?}", ws.console.entries());
+        thread::yield_now();
+    }
+    app.viewport.sync_workspace(ws);
+    for (erase, name) in [(false, "tile_brush.png"), (true, "tile_erase.png")] {
+        app.viewport.brush.erase = erase;
+        app.viewport.mark_dirty();
+        app.capture_workbench_composite_png(panes, gpu, text, ASSETS, &dir.join(name))
+            .unwrap();
+    }
+    let ws = app.workspace.as_mut().unwrap();
+    let document = ws.active_tab().id;
+    app.viewport.brush.erase = false;
+    let mut stroke = nara_editor_core::viewport::TileStroke::begin(
+        &mut ws.documents,
+        document,
+        app.viewport.brush,
+        Some(2),
+    )
+    .unwrap()
+    .unwrap();
+    for cell in [(6, 3), (14, 3)] {
+        stroke.sample(&mut ws.documents, Some(cell)).unwrap();
+    }
+    assert!(stroke.finish(&mut ws.documents, true).unwrap());
+    assert!(ws.session().is_dirty());
+    app.capture_workbench_composite_png(panes, gpu, text, ASSETS, &dir.join("tile_stroke.png"))
+        .unwrap();
+    let ws = app.workspace.as_mut().unwrap();
+    assert!(ws.undo());
+    assert!(!ws.session().is_dirty());
+}
+
+#[test]
+fn tile_brush_strip_routes_index_and_mode_without_a_map() {
+    with_workbench_stack(|| {
+        let (root, _ws) = fixture();
+        let mut ui = Workbench::new(root.path());
+        ui.command(TOOL_BRUSH);
+        assert!(ui.app.viewport.brushing());
+        assert_eq!(
+            ui.app
+                .viewport
+                .brush_hint(ui.app.workspace.as_ref().unwrap().session()),
+            "Select a Tilemap entity to paint"
+        );
+        ui.click("tile-next");
+        assert_eq!(ui.app.viewport.brush.active_tile, 1);
+        ui.click("tile-prev");
+        assert_eq!(ui.app.viewport.brush.active_tile, 0);
+        ui.click("tile-erase");
+        assert!(ui.app.viewport.brush.erase);
+        ui.click("tile-paint");
+        assert!(!ui.app.viewport.brush.erase);
+        ui.command(CMD_TOGGLE_MODE);
+        assert_eq!(ui.app.viewport.tool, ToolMode::Select);
+        assert!(!ui.app.execute_command(TOOL_BRUSH, &mut Vec::new()));
+        assert!(!ui.workspace().session().is_dirty());
     })
     .unwrap();
 }

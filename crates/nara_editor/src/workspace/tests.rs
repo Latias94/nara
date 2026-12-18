@@ -321,11 +321,20 @@ pub(crate) fn stage_post_play_review(ws: &mut Workspace, entity: EntityUuid) {
 }
 
 #[test]
-fn native_workspace_polls_the_published_editor_control_endpoint() {
+fn native_workspace_services_ipc_on_request_wakes_only() {
     use nara_project::workflow::mcp::{McpOptions, serve_io};
     let (_copy, mut ws) = fixture();
     let runtime = tempfile::tempdir().unwrap();
+    let (notify, events) = std::sync::mpsc::channel();
+    let finish = notify.clone();
+    ws.wake = Some(std::sync::Arc::new(move || {
+        let _ = notify.send(true);
+    }));
     ws.bind_control_at(runtime.path());
+    assert!(matches!(
+        events.recv_timeout(std::time::Duration::from_millis(250)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
     let server = ws.ipc.as_ref().unwrap();
     let path = server.discovery_path().to_owned();
     let nonce = server.endpoint().owner_nonce.clone();
@@ -348,12 +357,17 @@ fn native_workspace_polls_the_published_editor_control_endpoint() {
             &mut output,
         )
         .unwrap();
+        finish.send(false).unwrap();
         String::from_utf8(output).unwrap()
     });
-    while !client.is_finished() {
-        ws.poll_control();
-        std::thread::yield_now();
+    let mut dispatched = false;
+    while events
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+    {
+        dispatched |= ws.poll_control();
     }
+    assert!(dispatched);
     let reply = client.join().unwrap();
     assert!(
         reply.contains(&nonce) && reply.contains(r#""active":false"#),

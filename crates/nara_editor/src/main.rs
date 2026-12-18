@@ -20,6 +20,7 @@ struct CliOptions {
     verify: bool,
     capture_screenshot: Option<PathBuf>,
     capture_frames: Option<u32>,
+    tile_scene: Option<String>,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliOptions> {
@@ -28,6 +29,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliOptions> {
     let mut verify = false;
     let mut capture_screenshot = None;
     let mut capture_frames = None;
+    let mut tile_scene = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--project" => {
@@ -41,6 +43,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliOptions> {
                     .next()
                     .context("--capture-screenshot requires an output directory")?;
                 capture_screenshot = Some(PathBuf::from(path));
+            }
+            "--capture-tile-brush" => {
+                tile_scene = Some(
+                    args.next()
+                        .context("--capture-tile-brush requires a scene asset path")?,
+                )
             }
             "--capture-frames" => {
                 let raw = args
@@ -56,7 +64,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliOptions> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: nara_editor [--trusted] [--project <dir> [--verify] [--capture-screenshot <dir>] [--capture-frames <n>]]"
+                    "Usage: nara_editor [--trusted] [--project <dir> [--verify] [--capture-screenshot <dir> [--capture-tile-brush <scene>]] [--capture-frames <n>]]"
                 );
                 std::process::exit(0);
             }
@@ -66,7 +74,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliOptions> {
     if project.is_none() && (verify || capture_frames.is_some() || capture_screenshot.is_some()) {
         bail!("--verify, --capture-frames and --capture-screenshot require --project <dir>");
     }
+    if tile_scene.is_some() && capture_screenshot.is_none() {
+        bail!("--capture-tile-brush requires --capture-screenshot");
+    }
     Ok(CliOptions {
+        tile_scene,
         project,
         trusted,
         verify,
@@ -124,6 +136,9 @@ fn run_editor(cli: CliOptions) -> Result<()> {
         verify_config.map(|cfg| (cfg, Arc::clone(&verify_outcome))),
     )?;
 
+    if let Some(scene) = cli.tile_scene {
+        app.prepare_tile_capture(&scene)?;
+    }
     let mut host_config = HostConfig::new(
         "Nara Editor",
         DEFAULT_WINDOW_SIZE[0],

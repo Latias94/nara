@@ -1,28 +1,24 @@
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use nara_editor_core::{
     editor_ipc::{EDITOR_IPC_DIR_ENV, EditorControlServer, default_host_runtime_dir},
     play::{
         BatchCapturePolicy, LiveCapabilities, LiveFieldAddress, LiveFieldSample, LiveReply,
-        LiveRequestTicket, PendingLiveChange, PlayBaselineSnapshot, PlayModeSession,
-        PostPlayReview,
+        PendingLiveChange, PlayBaselineSnapshot, PostPlayReview,
     },
 };
 use nara_reflect::FieldScope;
 
-const TIMEOUT: Duration = Duration::from_secs(2);
 type FieldKey = (EntityUuid, ComponentTypeId, ComponentFieldPath);
 
 #[derive(Default)]
 pub(super) struct LiveInspector {
-    pub(super) play: Option<jobs::SharedPlay>,
+    pub(super) play: Option<std::sync::mpsc::Sender<jobs::PlayRequest>>,
     baseline: Option<PlayBaselineSnapshot>,
     capabilities: Option<LiveCapabilities>,
-    ticket: Option<LiveRequestTicket>,
+    waiting: bool,
+    pub(super) sample: Option<jobs::InspectorSample>,
     next: usize,
     last_error: Option<String>,
 }
@@ -49,8 +45,18 @@ impl Workspace {
             EPOCH.fetch_add(1, Ordering::Relaxed),
         ) {
             Ok(server) => {
-                self.info("Editor IPC ready");
-                self.ipc = Some(server);
+                let wake = self.wake.clone();
+                match server.into_background(move || {
+                    if let Some(wake) = &wake {
+                        wake()
+                    }
+                }) {
+                    Ok(inbox) => {
+                        self.ipc = Some(inbox);
+                        self.info("Editor IPC ready");
+                    }
+                    Err(error) => self.warn(format!("Could not start Editor IPC: {error}")),
+                }
             }
             Err(error) => {
                 eprintln!("Editor Control unavailable: {error}");
@@ -71,28 +77,37 @@ impl Workspace {
     }
 
     pub(super) fn poll_control(&mut self) -> bool {
-        let Some(shared) = self.live.play.clone() else {
-            if let Some(ipc) = &mut self.ipc {
-                ipc.poll(&mut self.documents, None);
-            }
-            return false;
-        };
-        // Don't block the UI while the worker drains process output or stops the child.
-        let Ok(mut play) = shared.try_lock() else {
-            return false;
-        };
-        if let Some(ipc) = &mut self.ipc {
-            ipc.poll(&mut self.documents, Some(&mut play));
-        }
+        let _ = self.documents.poll_gizmo_lease();
+        let active = self
+            .live
+            .play
+            .as_ref()
+            .filter(|_| self.status != JobStatus::Stopping);
+        let changed = self.ipc.as_ref().is_some_and(|ipc| {
+            ipc.poll(&mut self.documents, |request| {
+                if let Some(tx) = active {
+                    if let Err(std::sync::mpsc::SendError(jobs::PlayRequest::Ipc(request))) =
+                        tx.send(jobs::PlayRequest::Ipc(request))
+                    {
+                        request.inactive();
+                    }
+                } else {
+                    request.inactive();
+                }
+            })
+        });
         if !matches!(self.status, JobStatus::Running | JobStatus::Paused) {
-            return false;
+            return changed;
         }
-        match self.sample_inspector(&mut play) {
-            Ok(changed) => changed,
+        let Some(play) = active.cloned() else {
+            return changed;
+        };
+        match self.sample_inspector(&play) {
+            Ok(sampled) => changed || sampled,
             Err(error) => {
                 let message = format!("Live Inspector: {error:#}");
                 if self.live.last_error.as_ref() == Some(&message) {
-                    return false;
+                    return changed;
                 }
                 self.live.last_error = Some(message.clone());
                 self.warn(message);
@@ -101,43 +116,55 @@ impl Workspace {
         }
     }
 
-    fn sample_inspector(&mut self, play: &mut PlayModeSession) -> Result<bool> {
-        if let Some(ticket) = self.live.ticket {
-            let Some(reply) = play.take_live_reply(ticket) else {
+    fn sample_inspector(
+        &mut self,
+        play: &std::sync::mpsc::Sender<jobs::PlayRequest>,
+    ) -> Result<bool> {
+        if self.live.waiting {
+            let Some(sample) = self.live.sample.take() else {
                 return Ok(false);
             };
-            self.live.ticket = None;
-            match reply? {
+            self.live.waiting = false;
+            match sample.reply.map_err(anyhow::Error::msg)? {
                 LiveReply::Capabilities(capabilities) => {
-                    self.live.baseline = play.play_baseline().cloned();
+                    self.live.baseline = sample.baseline;
                     self.live.capabilities = Some(capabilities);
                 }
                 LiveReply::Field(sample) => {
-                    let Some(id) = self.live_document() else {
-                        return Ok(false);
-                    };
-                    let baseline = self.live.baseline.as_ref().expect("bound baseline");
-                    let (initial, current) =
-                        baseline.compared_values(self.documents.session(id)?, &sample)?;
-                    let key = field_key(&sample);
-                    if sample.value == initial || sample.value == current {
-                        return Ok(self.live_deltas.remove(&key).is_some());
-                    }
-                    if self
-                        .live_deltas
-                        .get(&key)
-                        .is_some_and(|delta| delta.live == sample.value)
-                    {
-                        return Ok(false);
-                    }
-                    self.live_deltas.insert(key, delta(initial, sample));
-                    return Ok(true);
+                    let changed = self.observe_field(sample)?;
+                    self.request_field(play)?;
+                    return Ok(changed);
                 }
                 _ => {}
             }
         }
+        self.request_field(play)
+    }
+
+    fn observe_field(&mut self, sample: LiveFieldSample) -> Result<bool> {
+        let Some(id) = self.live_document() else {
+            return Ok(false);
+        };
+        let baseline = self.live.baseline.as_ref().expect("bound baseline");
+        let (initial, current) = baseline.compared_values(self.documents.session(id)?, &sample)?;
+        let key = field_key(&sample);
+        if sample.value == initial || sample.value == current {
+            return Ok(self.live_deltas.remove(&key).is_some());
+        }
+        if self
+            .live_deltas
+            .get(&key)
+            .is_some_and(|delta| delta.live == sample.value)
+        {
+            return Ok(false);
+        }
+        self.live_deltas.insert(key, delta(initial, sample));
+        Ok(true)
+    }
+
+    fn request_field(&mut self, play: &std::sync::mpsc::Sender<jobs::PlayRequest>) -> Result<bool> {
         let Some(capabilities) = &self.live.capabilities else {
-            self.live.ticket = Some(play.describe_live_capabilities(TIMEOUT)?);
+            self.live.waiting = play.send(jobs::PlayRequest::Describe).is_ok();
             return Ok(false);
         };
         let Some(baseline) = &self.live.baseline else {
@@ -183,15 +210,16 @@ impl Workspace {
         if !fields.is_empty() {
             let (component, path) = fields[self.live.next % fields.len()];
             self.live.next = self.live.next.wrapping_add(1);
-            self.live.ticket = Some(play.read_live_field(
-                provenance.session_epoch,
-                LiveFieldAddress {
-                    target: provenance.target,
-                    component: component.clone(),
-                    path: path.clone(),
-                },
-                TIMEOUT,
-            )?);
+            self.live.waiting = play
+                .send(jobs::PlayRequest::Read(
+                    provenance.session_epoch,
+                    LiveFieldAddress {
+                        target: provenance.target,
+                        component: component.clone(),
+                        path: path.clone(),
+                    },
+                ))
+                .is_ok();
         }
         Ok(false)
     }
