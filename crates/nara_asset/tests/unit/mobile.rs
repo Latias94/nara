@@ -25,6 +25,42 @@ const VOID: [u8; 16] = [
     252, 253, 255, 255, 255, 255, 255, 255, 0, 17, 1, 99, 2, 201, 3, 251,
 ];
 
+#[cfg(feature = "mip-bake")]
+#[test]
+fn compress_preserves_flags_and_encodes_every_partial_mip_in_the_source_color_space() {
+    use crate::image::{ImageFlags, ImageMipFilter};
+    let extent = ImageExtent {
+        width: 7,
+        height: 5,
+    };
+    for format in ENCODABLE {
+        let color = format.mobile_color_space().unwrap();
+        let other = match color {
+            ImageColorSpace::Linear => ImageColorSpace::Srgb,
+            ImageColorSpace::Srgb => ImageColorSpace::Linear,
+        };
+        let source = |space| ImageAsset::new(extent, Rgba8, space, (0..140).collect()).unwrap();
+        assert!(matches!(
+            source(other).compress(format),
+            Err(Error::InvalidColor { .. })
+        ));
+        let original = source(color)
+            .with_flags(ImageFlags::PREMULTIPLIED_ALPHA)
+            .generate_mips(ImageMipFilter::Color)
+            .unwrap();
+        let baked = original.clone().compress(format).unwrap();
+        assert_eq!(baked.flags(), original.flags());
+        assert_eq!(baked.mip_level_count(), extent.mip_level_count());
+        for (rgba, packed) in original.mips().zip(baked.mips()) {
+            assert_eq!(rgba.extent, packed.extent);
+            assert_eq!(
+                packed.bytes,
+                encode_rgba8_to_mobile_mip(format, rgba.extent, rgba.bytes).unwrap()
+            );
+        }
+    }
+}
+
 #[test]
 fn encoders_preserve_representable_solids_and_rgb8_discards_alpha() {
     for format in ENCODABLE {

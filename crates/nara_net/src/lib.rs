@@ -13,6 +13,11 @@ pub mod replication;
 pub mod rollback;
 pub mod sim_transport;
 pub mod transport;
+#[cfg(not(target_family = "wasm"))]
+pub mod udp;
+
+#[cfg(not(target_family = "wasm"))]
+pub use udp::{UdpConfig, UdpPeerTransport, UdpServerHub, UdpTransportStats};
 
 pub use error::NetError;
 pub use protocol::{
@@ -20,11 +25,14 @@ pub use protocol::{
     NetEntityId, NetGeneration, NetHandshake, NetMessage, NetPacket, NetSessionId, NetTick,
 };
 
-/// Common rollback types for fixed simulation and shared-world presentation.
-#[cfg(feature = "rollback")]
+/// Common transports and fixed simulation types.
 pub mod prelude {
+    #[cfg(feature = "rollback")]
     pub use crate::rollback::{
         RollbackConfig, RollbackDriver, RollbackLocal, RollbackSession, RollbackTracked,
         RollbackWorldRunner,
     };
+    pub use crate::transport::{NetChannel, NetTransport, TransportPacket};
+    #[cfg(not(target_family = "wasm"))]
+    pub use crate::{UdpConfig, UdpPeerTransport, UdpServerHub, UdpTransportStats};
 }

@@ -15,6 +15,82 @@ fn peer(seat: InputSeatId) -> RollbackDriver {
     )
     .unwrap()
 }
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_polling() {
+    use nara_net::UdpPeerTransport;
+    use std::{net::UdpSocket, time::Instant};
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut a = UdpPeerTransport::bind(
+        "127.0.0.1:0",
+        socket.local_addr().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut b =
+        UdpPeerTransport::from_socket(socket, a.local_addr().unwrap(), Default::default()).unwrap();
+    let driver = |seat| {
+        RollbackDriver::new(
+            NetSessionId(7),
+            session_with_live_input(),
+            vec![seat],
+            NonZeroU32::MIN,
+        )
+        .unwrap()
+    };
+    let (mut left, mut right) = (driver(LOCAL), driver(REMOTE));
+    let mut reference = session_with_live_input();
+    let mut rewound = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for tick in 1..=18 {
+        let input = if tick % 3 == 1 {
+            held(REMOTE, "move")
+        } else {
+            RecordedActions::default()
+        };
+        left.submit(RecordedActions::default()).unwrap();
+        right.submit(input.clone()).unwrap();
+        reference
+            .submit_inputs([
+                (REMOTE, NetTick(tick), input),
+                (LOCAL, NetTick(tick), RecordedActions::default()),
+            ])
+            .unwrap();
+        reference.advance().unwrap();
+        left.advance().unwrap();
+        right.advance().unwrap();
+        loop {
+            rewound |= left.poll(&mut a).unwrap().is_some();
+            right.poll(&mut b).unwrap();
+            if [&left, &right]
+                .iter()
+                .all(|driver| driver.session().verified_through() == NetTick(tick))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "unverified UDP frame {tick}");
+            std::thread::yield_now();
+        }
+        let truth = reference
+            .digest_record(NetTick(tick))
+            .unwrap()
+            .confirmed
+            .unwrap();
+        for driver in [&left, &right] {
+            assert_eq!(
+                driver
+                    .session()
+                    .digest_record(NetTick(tick))
+                    .unwrap()
+                    .confirmed,
+                Some(truth)
+            );
+        }
+    }
+    assert!(rewound);
+    assert!(a.stats().rtt_ms_ema.is_some() && b.stats().rtt_ms_ema.is_some());
+}
+
 #[test]
 fn lossy_reordered_link_converges_and_retires_acks() {
     let (mut net, mut a, mut b) = SimulatedNetwork::pair(

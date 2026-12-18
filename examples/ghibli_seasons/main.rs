@@ -58,15 +58,19 @@ Usage:
                  [--time noon|golden|blue_hour|moonlight]
                  [--shot panorama|creek_walk|closeup|witness|orbit]
                  [--quality low|medium|high|ultra] [--lite]
-                 [--skip LIST] [--raw-pbr]
+                 [--skip LIST] [--raw-pbr] [--dyn-res] [--target-fps N]
   ghibli_seasons --verify [--output-dir DIR | --out-dir DIR]
   ghibli_seasons --full-matrix [--output-dir DIR]
   ghibli_seasons --bench [--frames N] [--resolution WxH]
                  [--season SEASON] [--time TIME] [--shot SHOT]
                  [--quality TIER] [--lite] [--skip LIST] [--raw-pbr]
+                 [--dyn-res] [--target-fps N]
   ghibli_seasons --help
 
 --bench reports offscreen GPU-equivalent throughput from median GPU timestamps.
+--dyn-res adapts the benchmark image or interactive planar reflection to frame time.
+--target-fps N sets its target (default 60, clamped to 20–240). Scaling is opt-in.
+Without GPU timestamps, ema_gpu_ms uses elapsed frame time including CPU work.
 Run interactively with NARA_RENDER_STATS=1 for primary-window Present interval
 P50/P95 in ms, including CPU work and swapchain pacing.
 
@@ -83,6 +87,8 @@ Controls:
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShowcaseQuality {
     pub tier: RenderQualityTier,
+    pub dyn_res: bool,
+    pub target_fps: u32,
     pub skip_grass: bool,
     pub skip_forest: bool,
     pub skip_tree_shadows: bool,
@@ -101,6 +107,8 @@ pub struct ShowcaseQuality {
 impl Default for ShowcaseQuality {
     fn default() -> Self {
         Self {
+            dyn_res: false,
+            target_fps: 60,
             tier: if cfg!(target_arch = "wasm32") {
                 RenderQualityTier::Medium
             } else {
@@ -124,6 +132,32 @@ impl Default for ShowcaseQuality {
 }
 
 impl ShowcaseQuality {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn parse_resolution_flag(
+        &mut self,
+        flag: &str,
+        args: &mut showcase_cli::Arguments<'_>,
+    ) -> DemoResult<()> {
+        match flag {
+            "--dyn-res" => self.dyn_res = true,
+            "--target-fps" => {
+                self.target_fps = args
+                    .unsigned(flag, "--target-fps requires an unsigned integer")?
+                    .clamp(20, 240)
+            }
+            _ => unreachable!("undeclared resolution flag"),
+        }
+        Ok(())
+    }
+
+    fn resolution_config(self) -> DynamicResolutionConfig {
+        DynamicResolutionConfig {
+            enabled: self.dyn_res,
+            target_frame_time_ms: 1000.0 / self.target_fps as f32,
+            ..self.tier.dynamic_resolution_defaults()
+        }
+    }
+
     pub fn apply_skip(&mut self, list: &str) -> DemoResult<()> {
         for raw in list.split(',') {
             let token = raw.trim().to_ascii_lowercase();
@@ -178,6 +212,13 @@ pub fn setup_world(
     app.insert_resource(initial_ctrl.clone())?
         .insert_resource(quality)?
         .insert_resource(env_history)?;
+    if quality.dyn_res {
+        app.insert_resource(quality.resolution_config())?
+            .insert_resource(DynamicResolutionController::default())?;
+        if install_interactive_hud {
+            app.add_systems(Update, adapt_reflection.before(hud::refresh_readout))?;
+        }
+    }
 
     let camera_entity = {
         let world = app.world_mut()?;
@@ -223,6 +264,44 @@ pub fn setup_world(
         app.add_systems(Update, tick_showcase_world)?;
     }
     Ok(camera_entity)
+}
+
+fn scaled_extent(controller: &DynamicResolutionController, base: Extent2d) -> Extent2d {
+    let (width, height) = controller.scaled_extent(base.width, base.height);
+    Extent2d { width, height }
+}
+
+fn adapt_reflection(
+    quality: Res<ShowcaseQuality>,
+    config: Res<DynamicResolutionConfig>,
+    mut controller: ResMut<DynamicResolutionController>,
+    telemetry: Res<GpuTelemetry>,
+    time: Res<RealTime>,
+    mut last_frame: Local<Option<u64>>,
+    mut rigs: Query<&mut WaterPlanarReflectionRig3d>,
+) {
+    let elapsed = match telemetry.frame_timing.filter(|t| !t.duration.is_zero()) {
+        Some(timing) => {
+            if *last_frame == Some(timing.frame_index) {
+                return;
+            }
+            *last_frame = Some(timing.frame_index);
+            timing.duration
+        }
+        None if last_frame.is_none() && !time.delta().is_zero() => time.delta(),
+        None => return,
+    };
+    controller.record_gpu_frame_ms(&config, elapsed.as_secs_f32() * 1000.0);
+    let extent = scaled_extent(&controller, quality.reflection_extent());
+    for mut rig in &mut rigs {
+        let target = rig.target;
+        if target.extent() != extent {
+            rig.target = RenderImagePacket::new(target.image(), extent)
+                .expect("scaled dimensions are nonzero")
+                .with_hdr()
+                .with_post_process_mode(target.post_process_mode());
+        }
+    }
 }
 
 /// Immediately pushes the current [`SeasonController`] state into `EnvironmentHistory3d` and every
@@ -394,6 +473,8 @@ fn main() -> DemoResult<()> {
             "--shot",
             "--raw-pbr",
             "--quality",
+            "--dyn-res",
+            "--target-fps",
             "--lite",
             "--skip",
         ],
@@ -421,6 +502,7 @@ fn main() -> DemoResult<()> {
             }
             "--raw-pbr" => raw_pbr = true,
             "--quality" => quality.tier = args.text(flag)?.parse()?,
+            "--dyn-res" | "--target-fps" => quality.parse_resolution_flag(flag, args)?,
             "--lite" => quality.tier = RenderQualityTier::Medium,
             "--skip" => quality.apply_skip(&args.text(flag)?)?,
             _ => unreachable!("undeclared showcase option {flag}"),
@@ -480,6 +562,67 @@ fn interactive(
     )?;
     app.run()?;
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod resolution_tests {
+    use super::*;
+
+    fn parse(words: &[&str]) -> DemoResult<ShowcaseQuality> {
+        let mut quality = ShowcaseQuality::default();
+        showcase_cli::parse_args(
+            words.iter().map(std::ffi::OsString::from),
+            Options {
+                scene_flags: &["--dyn-res", "--target-fps"],
+                benchmark_warmup: Some(runner::WARMUP_FRAMES),
+                ..Default::default()
+            },
+            |flag, args| quality.parse_resolution_flag(flag, args),
+        )?;
+        Ok(quality)
+    }
+
+    #[test]
+    fn resolution_flags_are_opt_in_and_clamp_fps() {
+        assert!(!parse(&[]).unwrap().dyn_res);
+        assert_eq!(parse(&["--dyn-res"]).unwrap().target_fps, 60);
+        let off = parse(&["--target-fps", "5"]).unwrap();
+        assert!(!off.dyn_res);
+        assert_eq!(off.target_fps, 20);
+        let on = parse(&["--bench", "--target-fps", "999", "--dyn-res"]).unwrap();
+        assert!(on.dyn_res);
+        assert_eq!(on.resolution_config().target_frame_time_ms, 1000.0 / 240.0);
+        for invalid in [
+            ["--verify", "--dyn-res"],
+            ["--dyn-res", "--dyn-res"],
+            ["--target-fps", "NaN"],
+        ] {
+            assert!(parse(&invalid).is_err());
+        }
+        assert!(parse(&["--target-fps"]).is_err());
+    }
+
+    #[test]
+    fn scaling_uses_the_original_extent_and_quality_floor() {
+        let quality = parse(&["--dyn-res", "--target-fps", "120"]).unwrap();
+        let config = quality.resolution_config();
+        let mut controller = DynamicResolutionController::default();
+        let base = quality.reflection_extent();
+        for _ in 0..120 {
+            controller.record_gpu_frame_ms(&config, 15.0);
+        }
+        assert_eq!(
+            controller.current_scale(),
+            quality.tier.dynamic_resolution_defaults().min_scale
+        );
+        let reduced = scaled_extent(&controller, base);
+        assert!(reduced.width < base.width && reduced.height < base.height);
+        assert_eq!((reduced.width % 2, reduced.height % 2), (0, 0));
+        for _ in 0..180 {
+            controller.record_gpu_frame_ms(&config, 1.0);
+        }
+        assert_eq!(scaled_extent(&controller, base), base);
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

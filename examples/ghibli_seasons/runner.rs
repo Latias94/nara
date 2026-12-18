@@ -233,7 +233,7 @@ pub fn run_bench(
         raw: raw_pbr,
         ..Preset::new(season, time, shot)
     };
-    let (mut runner, _) = build_runner(extent, preset, quality)?;
+    let (mut runner, target) = build_runner(extent, preset, quality)?;
     let cpu_device =
         runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
     let warmup_frames = if cpu_device {
@@ -250,11 +250,27 @@ pub fn run_bench(
         extent.height,
         quality.tier,
     );
-    runner.step_frames(warmup_frames, STEP)?;
+    let mut resize_warmup = 0;
+    if quality.dyn_res {
+        for _ in 0..warmup_frames {
+            adaptive_step(&mut runner, target, extent, &mut resize_warmup)?;
+        }
+    } else {
+        runner.step_frames(warmup_frames, STEP)?;
+    }
     let mut totals = [0; 5];
     let mut peaks = [0; 5];
     for _ in 0..frames {
-        let work = runner.step(STEP)?.report.work;
+        let output = if quality.dyn_res {
+            while resize_warmup > 0 {
+                runner.warm_up_again(resize_warmup);
+                adaptive_step(&mut runner, target, extent, &mut resize_warmup)?;
+            }
+            adaptive_step(&mut runner, target, extent, &mut resize_warmup)?
+        } else {
+            runner.step(STEP)?
+        };
+        let work = output.report.work;
         let counts = [
             work.created_buffer_calls,
             work.created_texture_calls,
@@ -269,6 +285,17 @@ pub fn run_bench(
     }
     let timing = runner.timing_summary();
     println!("Offscreen | {timing}");
+    if let Some(controller) = runner
+        .runtime()
+        .world()
+        .get_resource::<DynamicResolutionController>()
+    {
+        println!(
+            "dyn_res_scale={:.3} ema_gpu_ms={:.2}",
+            controller.current_scale(),
+            controller.ema_frame_time_ms().unwrap_or_default()
+        );
+    }
     if let Some(gpu) = timing.gpu.filter(|gpu| !gpu.median.is_zero()) {
         let gpu_ms = gpu.median.as_secs_f64() * 1000.0;
         println!(
@@ -295,6 +322,56 @@ pub fn run_bench(
         println!("  {label}: {total} total, {peak} peak/frame");
     }
     Ok(runner.finish()?)
+}
+
+fn adaptive_step(
+    runner: &mut OffscreenRunner,
+    target: RenderTarget,
+    base: Extent2d,
+    resize_warmup: &mut u64,
+) -> DemoResult<RenderFrameOutput> {
+    let start = Instant::now();
+    let output = runner.step(STEP)?;
+    // step waits for completion, so elapsed time also covers GPU work on untimed adapters.
+    let elapsed = runner
+        .renderer()
+        .gpu_timings_for_submission(output.report.ticket.ticket())
+        .map(|(timing, _)| timing.duration)
+        .filter(|d| !d.is_zero())
+        .unwrap_or_else(|| start.elapsed());
+    let RenderTarget::Image(image) = target else {
+        return Err("benchmark requires an image target".into());
+    };
+    let change = runner.runtime_mut().with_driver_scope(|scope| {
+        scope.with_world_mut(|world| {
+            let config = *world.resource::<DynamicResolutionConfig>();
+            let mut controller = world.resource_mut::<DynamicResolutionController>();
+            controller.record_gpu_frame_ms(&config, elapsed.as_secs_f32() * 1000.0);
+            let extent = crate::scaled_extent(&controller, base);
+            let mut targets = world.resource_mut::<RenderImageTargets>();
+            if targets
+                .get(image)
+                .is_some_and(|current| current.extent() == extent)
+            {
+                return false;
+            }
+            targets.insert(
+                RenderImagePacket::new(image, extent).expect("scaled dimensions are nonzero"),
+            );
+            true
+        })
+    })?;
+    if let Some(fault) = change.post_operation_fault {
+        return Err(nara::app::RuntimeScopeError::Faulted { fault }.into());
+    }
+    // Both frames of temporal history can allocate after a resize. Count these
+    // against any remaining initial warmup before excluding extra submissions.
+    *resize_warmup = if change.output {
+        2
+    } else {
+        resize_warmup.saturating_sub(1)
+    };
+    Ok(output)
 }
 
 fn build_runner(
