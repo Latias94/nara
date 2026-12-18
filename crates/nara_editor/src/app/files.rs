@@ -243,7 +243,7 @@ impl EditorApp {
                 drop(self.workspace.take());
                 ws.bind_control();
                 self.inspector_panel.reset_project();
-                self.assets_panel = AssetsPanel::default();
+                self.assets_panel.reset_project();
                 self.rename_requested = false;
                 self.proposal_review = None;
                 self.viewport

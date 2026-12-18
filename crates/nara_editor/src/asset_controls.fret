@@ -1,0 +1,120 @@
+action import_edit(String) = "nara.import.edit"
+action assets_manage(String) = "nara.assets.manage"
+extern readonly import_visible: Bool = "nara.import.visible"
+extern readonly import_dirty: Bool = "nara.import.dirty"
+extern readonly import_can_apply: Bool = "nara.import.can_apply"
+extern readonly import_image: Bool = "nara.import.image"
+extern readonly import_path: String = "nara.import.path"
+extern readonly import_identity: String = "nara.import.identity"
+extern readonly import_settings: String = "nara.import.settings"
+extern readonly import_filter: String = "nara.import.filter"
+extern readonly import_color: String = "nara.import.color"
+extern readonly import_mips: String = "nara.import.mips"
+extern readonly import_format: String = "nara.import.format"
+extern readonly import_error: String = "nara.import.error"
+extern readonly asset_operation: String = "nara.assets.operation"
+extern asset_filename: String = "nara.assets.filename"
+
+component ImportSettings() {
+    col(w: .fill, pad: 10dp, gap: 8dp) {
+        text(import_path, w: .fill, truncate: true, font_weight: 600, selectable: true)
+        text(import_identity, w: .fill, overflow_wrap: .anywhere, selectable: true,
+            font_size: $Studio.font.size_sm, color: $Studio.text.secondary)
+        row(w: .fill, align_y: .center) {
+            text("Import Settings", w: 1fr, font_weight: 600, selectable: false)
+            if import_dirty {
+                text("Unapplied", color: $Studio.status.warning, selectable: false)
+            }
+        }
+        if import_image {
+            row(w: .fill, align_y: .center) {
+                text("Filter", w: 1fr, selectable: false)
+                button(key: "import-filter", skin: ActionButtonSkin(), a11y_label: "Filter") {
+                    on click => emit import_edit("filter")
+                    text(import_filter, selectable: false)
+                }
+            }
+            row(w: .fill, align_y: .center) {
+                text("Color space", w: 1fr, selectable: false)
+                button(key: "import-color", skin: ActionButtonSkin(), a11y_label: "Color space") {
+                    on click => emit import_edit("color")
+                    text(import_color, selectable: false)
+                }
+            }
+            row(w: .fill, align_y: .center) {
+                text("Mipmaps", w: 1fr, selectable: false)
+                button(key: "import-mips", skin: ActionButtonSkin(), a11y_label: "Mipmaps") {
+                    on click => emit import_edit("mips")
+                    text(import_mips, selectable: false)
+                }
+            }
+            row(w: .fill, align_y: .center) {
+                text("Compression", w: 1fr, selectable: false)
+                button(key: "import-format", skin: ActionButtonSkin(), a11y_label: "Compression") {
+                    on click => emit import_edit("format")
+                    text(import_format, selectable: false)
+                }
+            }
+        } else {
+            text(import_settings, w: .fill, overflow_wrap: .anywhere, selectable: true)
+        }
+        if import_error != "" {
+            text(import_error, w: .fill, color: $Studio.status.warning, selectable: true)
+        }
+        row(w: .fill, gap: 6dp) {
+            button(key: "import-apply", skin: ActionButtonSkin(accent: true),
+                disabled: !import_can_apply, a11y_label: "Apply import settings") {
+                on click => emit import_edit("apply")
+                text("Apply", selectable: false)
+            }
+            button(key: "import-revert", skin: ActionButtonSkin(), a11y_label: "Revert settings") {
+                on click => emit import_edit("revert")
+                text("Revert", selectable: false)
+            }
+        }
+    }
+}
+
+component AssetActions() {
+    if assets_selected_label != "" {
+        row(skin: SubBarSkin) {
+            if asset_operation == "" {
+                button(key: "asset-rename", skin: ActionButtonSkin(), a11y_label: "Rename asset") {
+                    on click => emit assets_manage("rename")
+                    text("Rename…", selectable: false)
+                }
+                button(key: "asset-delete", skin: ActionButtonSkin(), a11y_label: "Delete asset") {
+                    on click => emit assets_manage("delete")
+                    text("Delete", selectable: false)
+                }
+            } else {
+                if asset_operation == "rename" {
+                    text_input(key: "asset-filename", w: 1fr, skin: SmallInputSkin,
+                        value <=> asset_filename using .change, a11y_label: "New filename") {
+                        on submit => emit assets_manage("confirm")
+                    }
+                } else {
+                    text(f"Delete {asset_filename}?", w: 1fr, truncate: true, selectable: false)
+                }
+                button(key: "asset-confirm", skin: ActionButtonSkin(), a11y_label: "Confirm") {
+                    on click => emit assets_manage("confirm")
+                    text(asset_operation == "rename" ? "Rename" : "Delete", selectable: false)
+                }
+                button(key: "asset-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel") {
+                    on click => emit assets_manage("cancel")
+                    text("Cancel", selectable: false)
+                }
+            }
+        }
+    }
+}
+
+component ThumbnailTile(item: AssetTileItem) {
+    row(anchor: .top_start, offset_x: 5dp, offset_y: 3dp, w: 114dp, h: 48dp,
+        align_x: .center, align_y: .center, gap: 4dp, hit: .none, bg: $Studio.surface.input) {
+        viewport(key: "asset-thumbnail", interactive: false, w: 44dp, h: 44dp,
+            fit: .contain, hit: .none, a11y_label: item.path)
+        text(item.dimensions, w: 1fr, font_size: $Studio.font.size_2xs,
+            color: $Studio.text.secondary, selectable: false, truncate: true)
+    }
+}

@@ -8,10 +8,14 @@ use nara_editor_core::AssetKind;
 use super::{get_str, list, obj, set_bool, set_i64, set_str, set_value};
 use crate::{viewport::ViewportMode, workspace::Workspace};
 
+mod thumbnails;
+
 pub const ASSET_DRAG_KIND: i64 = 0x4E41_5241;
 
 #[derive(Default)]
 pub struct AssetsPanel {
+    thumbnails: thumbnails::Thumbnails,
+    pending: Option<(VfsPath, nara_core::AssetId)>,
     key_to_path: HashMap<u64, VfsPath>,
     folder_key_to_path: HashMap<u64, String>,
     current_folder: String,
@@ -26,6 +30,8 @@ pub struct AssetsPanel {
 
 impl AssetsPanel {
     pub fn seed(store: &mut DataStore) {
+        set_str(store, "nara.assets.operation", "");
+        set_str(store, "nara.assets.filename", "");
         set_str(store, "nara.assets.query", "");
         set_str(store, "nara.assets.type_filter", "all");
         set_value(
@@ -124,6 +130,86 @@ impl AssetsPanel {
         }
     }
 
+    pub fn manage(&mut self, store: &mut DataStore, ws: &mut Workspace, action: &str) {
+        if let Err(error) = self.edit_file(store, ws, action) {
+            ws.warn(format!("Asset action failed: {error:#}"));
+        }
+    }
+
+    fn edit_file(
+        &mut self,
+        store: &mut DataStore,
+        ws: &mut Workspace,
+        action: &str,
+    ) -> anyhow::Result<()> {
+        use nara_editor_core::{delete_project_asset, rename_project_asset};
+
+        let Some(path) = ws.selected_asset.clone() else {
+            return Ok(());
+        };
+        let asset = ws
+            .project
+            .asset_reference(&path)
+            .ok_or_else(|| anyhow::anyhow!("Refresh Assets and select a file"))?;
+        let relative = path.as_str();
+        let (folder, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+        let target = (path.clone(), asset.id);
+        if matches!(action, "rename" | "delete") {
+            self.pending = Some(target);
+            set_str(store, "nara.assets.operation", action);
+            set_str(store, "nara.assets.filename", name);
+            return Ok(());
+        }
+        let operation = get_str(store, "nara.assets.operation")
+            .unwrap_or("")
+            .to_owned();
+        set_str(store, "nara.assets.operation", "");
+        if self.pending.take() != Some(target) || action != "confirm" {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            ws.project.manifest().paths.assets == "assets",
+            "Expected assets folder"
+        );
+        anyhow::ensure!(
+            !ws.tabs.iter().any(|tab| tab.opened_asset == Some(asset.id)),
+            "Close the open document before changing {relative}"
+        );
+        let root = ws.project.directory();
+        let current = nara_editor_core::AssetImportDraft::load(root, relative)?;
+        anyhow::ensure!(
+            current.meta().id() == asset.id,
+            "The asset changed on disk. Refresh Assets and try again."
+        );
+        match operation.as_str() {
+            "rename" => {
+                let filename = get_str(store, "nara.assets.filename").unwrap_or("");
+                let new = VfsPath::new(join_folder(folder, filename))?;
+                rename_project_asset(root, relative, new.as_str())?;
+                ws.info(format!("Renamed {relative} to {new}"));
+                ws.asset_files_changed(Some(new));
+            }
+            "delete" => {
+                for tab in &ws.tabs {
+                    let session = ws.documents.session(tab.id)?;
+                    if session.is_dirty() || session.gesture_active() {
+                        let source = session.preview_scene().to_ron()?;
+                        anyhow::ensure!(
+                            !source.contains(relative) && !source.contains(&asset.id.to_string()),
+                            "Delete blocked by unsaved references in {}",
+                            tab.title
+                        );
+                    }
+                }
+                delete_project_asset(root, relative, false)?;
+                ws.info(format!("Deleted {relative} and its import settings"));
+                ws.asset_files_changed(None);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn sync(&mut self, store: &mut DataStore, workspace: &Workspace, force: bool) {
         self.sync_mode(store, workspace, force, ViewportMode::TwoD);
     }
@@ -142,6 +228,10 @@ impl AssetsPanel {
             .unwrap_or("all")
             .to_owned();
         let scan_rev = workspace.asset_scan_revision;
+        if self.last_selected != workspace.selected_asset || self.last_scan_revision != scan_rev {
+            self.pending = None;
+            set_str(store, "nara.assets.operation", "");
+        }
         if !force
             && self.last_mode == Some(mode)
             && self.last_scan_revision == scan_rev
@@ -211,6 +301,7 @@ impl AssetsPanel {
         set_value(store, "nara.assets.folders", list(folder_rows));
 
         self.key_to_path.clear();
+        self.thumbnails.begin();
         let mut tiles = Vec::new();
         let mut selected_key = 0u64;
         let mut selected_label = String::new();
@@ -269,7 +360,9 @@ impl AssetsPanel {
                 can_open_selected = can_open;
                 can_place_selected = can_place;
             }
+            let dimensions = self.thumbnails.preview(workspace, path_str);
             tiles.push(obj([
+                ("dimensions", dimensions.into()),
                 ("id", UiValue::U64(key)),
                 ("label", tile_caption(file_label).into()),
                 ("kind", kind_label.into()),

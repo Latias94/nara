@@ -175,7 +175,7 @@ impl StaticCollisionScene {
         max_clearance: f32,
         filter: StaticQueryFilter<'_>,
     ) -> Result<StaticShapeContacts<Vec3>, CollisionError> {
-        if !max_clearance.is_finite() || max_clearance < 0.0 {
+        if !nara_physics::valid_query_distance(max_clearance) {
             return Err(CollisionError::InvalidClearance);
         }
         if !valid_pose(&pose) {
@@ -205,7 +205,7 @@ impl StaticCollisionScene {
                     continue;
                 }
                 let scale = size.max(collider_bounds.extents().max_element());
-                let prediction = contact_prediction(max_clearance, scale);
+                let prediction = nara_physics::contact_prediction(max_clearance, scale);
                 match shape_contact(&query, collider, shape, &pose, prediction, id) {
                     Ok(Some(contact)) if contact.surface_clearance <= max_clearance => {
                         results.contacts.push(contact);
@@ -246,8 +246,7 @@ impl StaticCollisionScene {
         run: impl FnOnce(QueryPipeline<'_>) -> T,
     ) -> T {
         let include = |handle, collider: &Collider| {
-            (filter.include_sensors || !collider.is_sensor())
-                && !filter.exclude.contains(&self.ids[&handle])
+            filter.includes(self.ids[&handle], collider.is_sensor())
         };
         run(self.queries(QueryFilter::default().predicate(&include)))
     }
@@ -263,12 +262,6 @@ fn finite_bounds(bounds: &Aabb) -> bool {
         && bounds.maxs.is_finite()
         && extents.is_finite()
         && extents.min_element() >= 0.0
-}
-
-/// Accounts for the native solver's strict prediction boundary before enforcing the exact limit.
-fn contact_prediction(max_clearance: f32, scale: f32) -> f32 {
-    let padding = f32::EPSILON * scale.max(max_clearance);
-    (max_clearance + padding).next_up().min(f32::MAX)
 }
 
 /// Native composite dispatch can swallow an unsupported part and return no hit.

@@ -2,6 +2,11 @@ use super::*;
 
 impl InspectorPanel {
     pub fn review_drafts(&mut self, ws: &mut Workspace) {
+        if self.import.dirty() {
+            self.follow_selection();
+            ws.select([]);
+            return;
+        }
         let Some(((selection, _), draft)) =
             self.pending_drafts
                 .iter()

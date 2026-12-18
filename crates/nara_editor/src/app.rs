@@ -533,6 +533,10 @@ impl HostApp for EditorApp {
                 .sync(runtime.frame.store, ws, self.inspector_floating, true);
         }
         runtime.flush_with_mount_deltas(self.frame_mounts(id), |_, _, _, _| {})?;
+        if id == ASSETS {
+            self.assets_panel
+                .bind_thumbnails(runtime.frame.tree, self.assets_mount.root());
+        }
         if id == INSPECTOR && self.rename_requested {
             let tree = &mut *runtime.frame.tree;
             let mut pending = vec![self.inspector_mount.root()];
@@ -572,6 +576,7 @@ impl HostApp for EditorApp {
     }
 
     fn purge_gpu_resources(&mut self) {
+        self.assets_panel.reset_textures();
         self.viewport.purge_gpu_resources();
     }
 

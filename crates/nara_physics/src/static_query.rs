@@ -10,6 +10,25 @@ pub struct StaticQueryFilter<'a> {
     pub include_sensors: bool,
 }
 
+impl StaticQueryFilter<'_> {
+    #[must_use]
+    pub fn includes(&self, id: StaticColliderId, sensor: bool) -> bool {
+        (self.include_sensors || !sensor) && !self.exclude.contains(&id)
+    }
+}
+
+#[must_use]
+pub fn valid_query_distance(distance: f32) -> bool {
+    distance.is_finite() && distance >= 0.0
+}
+
+/// Allow roundoff in strict native bounds before testing the inclusive caller limit.
+#[must_use]
+pub fn contact_prediction(max_clearance: f32, scale: f32) -> f32 {
+    let padding = f32::EPSILON * scale.max(max_clearance);
+    (max_clearance + padding).next_up().min(f32::MAX)
+}
+
 /// The first surface hit on one collider by a world-space ray.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StaticRayHit<V> {

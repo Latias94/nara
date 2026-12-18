@@ -45,6 +45,19 @@ mod cached_query;
 
 pub use prelude::*;
 
+/// Component hooks and lifecycle patterns for observers such as `On<Add<Player>>`.
+/// Bevy calls the pre-replacement (including removal) pattern `Discard`.
+pub mod lifecycle {
+    pub use bevy_ecs::lifecycle::{
+        Add, ComponentHooks, Despawn, Discard, Discard as Replace, HookContext, Insert, Remove,
+    };
+}
+
+/// Relationship components and their inverse collections.
+pub mod relationship {
+    pub use bevy_ecs::relationship::{Relationship, RelationshipTarget};
+}
+
 /// The return type of a fallible system or command.
 pub type SystemResult<T = ()> = bevy_ecs::error::Result<T>;
 
@@ -165,6 +178,38 @@ mod tests {
 
     #[derive(Resource, Default)]
     struct Total(u32);
+
+    #[derive(Component, Default)]
+    struct Alive;
+
+    #[derive(Component)]
+    #[require(Alive)]
+    struct Player;
+
+    #[test]
+    fn required_components_are_installed_by_both_batch_paths() {
+        let mut world = World::new();
+        let players: Vec<_> = world.spawn_batch([Player, Player]).collect();
+        assert_eq!(players.len(), 2);
+        assert!(players.iter().all(|&id| world.get::<Alive>(id).is_some()));
+        world.commands().spawn_batch([Player, Player]);
+        world.flush();
+        let mut query = world.query_filtered::<Entity, (With<Player>, With<Alive>)>();
+        assert_eq!(query.iter(&world).count(), 4);
+    }
+
+    #[test]
+    fn add_observer_ignores_replacement() {
+        use crate::lifecycle::Add;
+
+        let mut world = World::new();
+        world.init_resource::<Total>();
+        world.add_observer(|_: On<Add<Player>>, mut total: ResMut<Total>| {
+            total.0 += 1;
+        });
+        world.spawn(Player).insert(Player);
+        assert_eq!(world.resource::<Total>().0, 1);
+    }
 
     #[test]
     fn prelude_derives_events_for_global_and_targeted_observers() {

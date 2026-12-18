@@ -109,19 +109,15 @@ impl PhysicsWorld3d {
         geometry: ContactGeometry,
     ) -> Option<ContactPair<Vec3>> {
         let (a, b) = (self.collider_entity(first)?, self.collider_entity(second)?);
-        let forward = self.entity_order(a) <= self.entity_order(b);
-        Some(ContactPair {
-            a: if forward { a } else { b },
-            b: if forward { b } else { a },
+        let pair = ContactPair {
+            a,
+            b,
             point: geometry.point,
-            normal: if forward {
-                geometry.normal
-            } else {
-                -geometry.normal
-            },
+            normal: geometry.normal,
             penetration: geometry.penetration,
             is_sensor,
-        })
+        };
+        Some(pair.ordered_by(|entity| self.entity_order(entity)))
     }
 }
 
@@ -220,10 +216,10 @@ impl RapierEvents {
     ) {
         self.contacts.append(&mut physics.pending_rebase_contacts);
         self.collect_contacts(physics);
-        // CCD may emit several transitions for a pair in one tick. Keep their temporal order.
-        self.contacts
-            .sort_by_key(|(pair, _)| (physics.entity_order(pair.a), physics.entity_order(pair.b)));
-        messages.write_contacts(self.contacts.drain(..));
+        let contacts = nara_physics::drain_contact_transitions(&mut self.contacts, |entity| {
+            physics.entity_order(entity)
+        });
+        messages.write_contacts(contacts);
 
         self.forces
             .extend(self.contact_force_recv.try_iter().filter_map(|force| {

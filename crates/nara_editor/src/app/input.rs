@@ -590,13 +590,44 @@ impl EditorApp {
                                 mutated = true;
                             }
                         }
+                        "nara.import.edit" => {
+                            if let (Some(action), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                self.inspector_panel.edit_import(action, ws);
+                                mutated = true;
+                            }
+                        }
+                        "nara.assets.manage" => {
+                            if let (Some(action), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                if self.inspector_panel.import_pending() {
+                                    ws.warn("Apply or revert import settings first");
+                                } else {
+                                    self.assets_panel.manage(&mut ui.store, ws, action);
+                                }
+                                mutated = true;
+                            }
+                        }
                         "nara.assets.select" => {
                             if let (Some(key), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_u64),
                                 &mut self.workspace,
                             ) && let Some(path) = self.assets_panel.path_for_key(key).cloned()
                             {
-                                ws.selected_asset = Some(path);
+                                if self.inspector_panel.import_pending()
+                                    && ws.selected_asset.as_ref() != Some(&path)
+                                {
+                                    ws.warn("Apply or revert import settings first");
+                                } else {
+                                    ws.selected_asset = Some(path);
+                                }
+                                if !self.inspector_panel.pinned {
+                                    ws.select([]);
+                                }
                                 mutated = true;
                             }
                         }

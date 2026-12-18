@@ -28,6 +28,54 @@ entry = "src/editor.fret"
 const THEME_FRET: &str = include_str!("../ui/theme.fret");
 const EDITOR_FRET: &str = include_str!("../ui/editor.fret");
 
+// Compose the asset controls alongside the generated shortcut bindings. Fail explicitly if
+// the shell template changes so a missing insertion never silently disables an action.
+fn workbench_source() -> anyhow::Result<String> {
+    let mut source = crate::app::editor_source(EDITOR_FRET);
+    for (anchor, replacement) in [
+        (
+            "struct AssetTileItem {",
+            "struct AssetTileItem {\n    dimensions: String",
+        ),
+        (
+            "export component InspectorPane() {",
+            concat!(
+                include_str!("asset_controls.fret"),
+                "\nexport component InspectorPane() {",
+            ),
+        ),
+        (
+            "inspector_empty ? \"Scene Overview\" : inspector_title",
+            concat!(
+                "import_visible ? \"Asset Details\" : ",
+                "(inspector_empty ? \"Scene Overview\" : inspector_title)",
+            ),
+        ),
+        (
+            "if inspector_empty && project_open {",
+            "if import_visible { ImportSettings() } else if inspector_empty && project_open {",
+        ),
+        (
+            "scroll_view(key: \"assets-scroll\"",
+            "AssetActions()\n                scroll_view(key: \"assets-scroll\"",
+        ),
+        (
+            "frame(w: 3dp, h: 88dp, hit: .none, bg: asset.kind",
+            concat!(
+                "if asset.dimensions != \"\" { ThumbnailTile(item: asset) }\n",
+                "frame(w: 3dp, h: 88dp, hit: .none, bg: asset.kind",
+            ),
+        ),
+    ] {
+        anyhow::ensure!(
+            source.matches(anchor).count() == 1,
+            "Invalid UI anchor {anchor}"
+        );
+        source = source.replacen(anchor, replacement, 1);
+    }
+    Ok(source)
+}
+
 const INTER_FONT_URI: &str = "@fret_ui/app/fonts/InterVariable.ttf";
 const MONO_FONT_URI: &str = "@fret_ui/app/fonts/JetBrainsMonoVariable.ttf";
 
@@ -55,7 +103,7 @@ pub fn compile_editor_blueprint() -> anyhow::Result<UiBlueprint> {
         ),
         (
             "nara-editor/src/editor.fret".into(),
-            crate::app::editor_source(EDITOR_FRET).into_bytes(),
+            workbench_source()?.into_bytes(),
         ),
     ];
 
