@@ -399,8 +399,11 @@ impl NavAgent2d {
         ))
     }
 
-    fn entry_tolerance(&self, start: DVec2) -> f64 {
-        start.abs().max_element().max(1.) * f64::from(f32::EPSILON) * 2.
+    fn within_entry_tolerance(target: DVec2, offset: DVec2) -> bool {
+        // Each coordinate was rounded independently to f32. A distant X must
+        // never relax the Y bound at a corner or an off-mesh link.
+        let tolerance = target.abs().max(DVec2::ONE) * f64::from(f32::EPSILON);
+        offset.abs().cmple(tolerance).all()
     }
 
     fn link_entry(&self) -> Option<Vec2> {
@@ -418,15 +421,14 @@ impl NavAgent2d {
             self.retreat = None;
         }
         while let Some(&target) = self.remaining().first() {
-            let tolerance =
+            let target = target.as_dvec2();
+            let reached =
                 if self.remaining().len() == 1 && self.next != 0 && self.link_entry().is_none() {
-                    nonnegative(self.arrival_distance)
+                    target.distance(position) <= nonnegative(self.arrival_distance)
                 } else {
-                    // Interior corners and link takeoffs stay on the route even with a wide
-                    // arrival threshold. Only admit the rounding of world-space poses here.
-                    f64::from(target.abs().max_element()) * f64::from(f32::EPSILON) * 2.0
+                    Self::within_entry_tolerance(target, target - position)
                 };
-            if target.as_dvec2().distance(position) > tolerance {
+            if !reached {
                 break;
             }
             if self.next == 0 {

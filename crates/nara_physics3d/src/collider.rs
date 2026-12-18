@@ -372,7 +372,7 @@ pub(super) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<()
     if bounds.mins.is_finite()
         && bounds.maxs.is_finite()
         && bounds.center().is_finite()
-        && extents.length_squared().is_finite()
+        && nara_physics::has_finite_squared_length(extents.to_array())
         && extents.min_element() >= 0.0
         && extents.cmpgt(Vector::ZERO).bitmask().count_ones() >= required_axes
     {

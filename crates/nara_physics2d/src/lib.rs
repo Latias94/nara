@@ -109,7 +109,7 @@ pub use query::{
     PhysicsQueryFilter2d, PointProjection2d, PreparedShape2d, RayHit2d, ShapeHit2d,
     TopDownCharacter,
 };
-pub use shape::Collider2d;
+pub use shape::{Collider2d, resolve_authored_collider};
 pub use simulation::{
     ColliderGeometry2d, ColliderSpec as CommittedCollider2d, CompoundColliderGeometry2d,
     Physics2dConfig, PhysicsCheckpoint2d, PhysicsWorld2d,
@@ -452,7 +452,7 @@ pub enum PhysicsError2d {
         "a ray needs a finite origin, direction, and endpoint, a nonzero direction, and a nonnegative range"
     )]
     InvalidRay,
-    #[error("the shape displacement and its endpoint must be finite")]
+    #[error("the shape displacement must have a finite length and endpoint")]
     InvalidDisplacement,
     #[error("the character's separation margin must be finite and positive")]
     InvalidMargin,
@@ -493,7 +493,8 @@ fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsEr
     let line = shape.as_segment().is_some() || shape.as_polyline().is_some();
     if bounds.mins.is_finite()
         && bounds.maxs.is_finite()
-        && extents.is_finite()
+        && bounds.center().is_finite()
+        && nara_physics::has_finite_squared_length(extents.to_array())
         && (extents.min_element() > 0.0 || (line && extents.max_element() > 0.0))
     {
         Ok(())

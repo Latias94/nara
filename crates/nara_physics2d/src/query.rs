@@ -653,7 +653,8 @@ pub(super) fn validate_sweep(
 ) -> Result<Pose, PhysicsError2d> {
     let pose = origin.native()?;
     let destination = origin.translation + displacement;
-    if !displacement.is_finite() || !destination.is_finite() {
+    if !nara_physics::has_finite_squared_length(displacement.to_array()) || !destination.is_finite()
+    {
         return Err(PhysicsError2d::InvalidDisplacement);
     }
     validate_shape_pose(shape, &pose)?;

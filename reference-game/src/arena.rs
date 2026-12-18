@@ -165,22 +165,10 @@ impl<'a> SceneRow<'a> {
         let pose = self.pose.unwrap_or_default();
         let collider = self
             .collider
-            .map(|collider| {
-                let scale = pose.scale.abs();
-                if let Some(radius) = collider.radius {
-                    let radius = radius * scale.max_element();
-                    if radius.is_finite() && radius > 0.0 {
-                        return Ok(Collider2d::Circle { radius });
-                    }
-                } else {
-                    let half_extents = collider.half_extents * scale;
-                    if half_extents.is_finite() && half_extents.min_element() > 0.0 {
-                        return Ok(Collider2d::Box { half_extents });
-                    }
-                }
-                Err(format!("{} has invalid collider dimensions", self.name))
-            })
-            .transpose()?;
+            .as_ref()
+            .map(|source| nara::physics2d::resolve_authored_collider(source, &pose))
+            .transpose()
+            .map_err(|_| format!("{} has invalid collider dimensions", self.name))?;
         Ok(BoundRow {
             pose,
             visibility: self.visibility.unwrap_or_default(),

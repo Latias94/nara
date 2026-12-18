@@ -10,6 +10,7 @@ use thiserror::Error;
 #[cfg(feature = "cooked")]
 mod cooked;
 mod interpolation;
+pub(crate) use interpolation::cubic_sample;
 #[cfg(feature = "runtime")]
 mod loader;
 #[cfg(feature = "authoring")]
@@ -271,11 +272,11 @@ impl PropertyTrack {
         let seconds = (end.time - start.time).as_secs_f64();
         let progress = (time - start.time).as_secs_f64() / seconds;
         if let (Some(start_tangents), Some(end_tangents)) = (&start.tangents, &end.tangents)
-            && let Some(value) = interpolation::cubic_sample(
+            && let Some(value) = cubic_sample(
                 &start.value,
                 &end.value,
                 &start_tangents.outgoing,
-                &end_tangents.incoming,
+                Some(&end_tangents.incoming),
                 progress,
                 seconds,
             )

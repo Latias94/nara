@@ -1,14 +1,14 @@
 use std::{borrow::Cow, collections::BTreeMap, time::Duration};
 
 use nara_asset::{Assets, Handle, allocate_anonymous_handle};
-use nara_core::{Color, EntityUuid, Quat, Vec2, Vec3, Vec4};
+use nara_core::EntityUuid;
 use nara_ecs::{Entity, World};
 use uuid::Uuid;
 
 use crate::timeline::{TimelineAsset, TimelineInterpolation, TimelineKeyframe, TimelineTrack};
 use crate::{
     AnimationTargetEntities, Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe,
-    PropertyPlaybackMode, PropertyTangents, PropertyTrack,
+    PropertyPlaybackMode, PropertyTrack, clip::cubic_sample,
 };
 
 use super::{TimelinePlaybackError, resolve_target};
@@ -135,7 +135,19 @@ fn sample_keyframes(keys: &[TimelineKeyframe], time: f64) -> Cow<'_, KeyframeVal
             ) as f32,
         ),
         TimelineInterpolation::Hermite(tangents) => {
-            hermite(start, end, tangents, progress, seconds).map_or_else(
+            let incoming = match &end.interpolation {
+                TimelineInterpolation::Hermite(next) => Some(&next.incoming),
+                _ => None,
+            };
+            cubic_sample(
+                &start.value,
+                &end.value,
+                &tangents.outgoing,
+                incoming,
+                progress,
+                seconds,
+            )
+            .map_or_else(
                 || start.value.interpolate(&end.value, progress as f32),
                 Cow::Owned,
             )
@@ -155,94 +167,4 @@ fn bezier(progress: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
         }
     }
     at(f64::midpoint(low, high), y1, y2)
-}
-
-fn hermite(
-    start: &TimelineKeyframe,
-    end: &TimelineKeyframe,
-    tangents: &PropertyTangents,
-    t: f64,
-    seconds: f64,
-) -> Option<KeyframeValue> {
-    use KeyframeValue as Value;
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let (incoming, incoming_basis) = match &end.interpolation {
-        TimelineInterpolation::Hermite(next) => (&next.incoming, (t3 - t2) * seconds),
-        // Reuse the derivative's variant. Its contribution is zero with no incoming tangent.
-        _ => (&tangents.outgoing, 0.0),
-    };
-    let blend = |a, b, out, incoming| {
-        (2.0 * t3 - 3.0 * t2 + 1.0) * f64::from(a)
-            + (-2.0 * t3 + 3.0 * t2) * f64::from(b)
-            + (t3 - 2.0 * t2 + t) * seconds * f64::from(out)
-            + incoming_basis * f64::from(incoming)
-    };
-    let channel = |a, b, out, incoming| {
-        blend(a, b, out, incoming).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
-    };
-    let rgba = |value: &Color| [value.r, value.g, value.b, value.a];
-    Some(
-        match (&start.value, &end.value, &tangents.outgoing, incoming) {
-            (Value::F32(a), Value::F32(b), Value::F32(out), Value::F32(incoming)) => {
-                Value::F32(channel(*a, *b, *out, *incoming))
-            }
-            (Value::Vec2(a), Value::Vec2(b), Value::Vec2(out), Value::Vec2(incoming)) => {
-                Value::Vec2(Vec2::from_array(channels(
-                    a.to_array(),
-                    b.to_array(),
-                    out.to_array(),
-                    incoming.to_array(),
-                    channel,
-                )))
-            }
-            (Value::Vec3(a), Value::Vec3(b), Value::Vec3(out), Value::Vec3(incoming)) => {
-                Value::Vec3(Vec3::from_array(channels(
-                    a.to_array(),
-                    b.to_array(),
-                    out.to_array(),
-                    incoming.to_array(),
-                    channel,
-                )))
-            }
-            (Value::Vec4(a), Value::Vec4(b), Value::Vec4(out), Value::Vec4(incoming)) => {
-                Value::Vec4(Vec4::from_array(channels(
-                    a.to_array(),
-                    b.to_array(),
-                    out.to_array(),
-                    incoming.to_array(),
-                    channel,
-                )))
-            }
-            (Value::Color(a), Value::Color(b), Value::Color(out), Value::Color(incoming)) => {
-                let [r, g, b, a] = channels(rgba(a), rgba(b), rgba(out), rgba(incoming), channel);
-                Value::Color(Color::rgba(r, g, b, a))
-            }
-            (Value::Quat(a), Value::Quat(b), Value::Vec4(out), Value::Vec4(incoming)) => {
-                let raw = channels(
-                    a.to_array(),
-                    b.to_array(),
-                    out.to_array(),
-                    incoming.to_array(),
-                    blend,
-                );
-                let norm = raw.iter().map(|value| value * value).sum::<f64>().sqrt();
-                if norm == 0.0 {
-                    return None;
-                }
-                Value::Quat(Quat::from_array(raw.map(|value| (value / norm) as f32)))
-            }
-            _ => return None,
-        },
-    )
-}
-
-fn channels<T, const N: usize>(
-    a: [f32; N],
-    b: [f32; N],
-    outgoing: [f32; N],
-    incoming: [f32; N],
-    blend: impl Fn(f32, f32, f32, f32) -> T,
-) -> [T; N] {
-    std::array::from_fn(|i| blend(a[i], b[i], outgoing[i], incoming[i]))
 }

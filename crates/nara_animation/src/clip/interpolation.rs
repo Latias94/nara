@@ -14,20 +14,24 @@ pub(super) fn valid_tangent(value: &Value, tangent: &Value) -> bool {
         )
 }
 
-pub(super) fn cubic_sample(
+pub(crate) fn cubic_sample(
     start: &Value,
     end: &Value,
     outgoing: &Value,
-    incoming: &Value,
+    incoming: Option<&Value>,
     t: f64,
     seconds: f64,
 ) -> Option<Value> {
+    // Timeline segments may end at a non-Hermite key. Its incoming derivative
+    // contributes zero to both the sample and the limiting rotation at a zero.
+    let incoming_seconds = if incoming.is_some() { seconds } else { 0.0 };
+    let incoming = incoming.unwrap_or(outgoing);
     let t2 = t * t;
     let t3 = t2 * t;
     let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
     let h01 = -2.0 * t3 + 3.0 * t2;
     let h10 = (t3 - 2.0 * t2 + t) * seconds;
-    let h11 = (t3 - t2) * seconds;
+    let h11 = (t3 - t2) * incoming_seconds;
     let hermite = |a, b, out, into| {
         h00 * f64::from(a) + h01 * f64::from(b) + h10 * f64::from(out) + h11 * f64::from(into)
     };
@@ -89,14 +93,14 @@ pub(super) fn cubic_sample(
                 [
                     6.0 * t2 - 6.0 * t,
                     (3.0 * t2 - 4.0 * t + 1.0) * seconds,
-                    (3.0 * t2 - 2.0 * t) * seconds,
+                    (3.0 * t2 - 2.0 * t) * incoming_seconds,
                 ],
                 [
                     12.0 * t - 6.0,
                     (6.0 * t - 4.0) * seconds,
-                    (6.0 * t - 2.0) * seconds,
+                    (6.0 * t - 2.0) * incoming_seconds,
                 ],
-                [12.0, 6.0 * seconds, 6.0 * seconds],
+                [12.0, 6.0 * seconds, 6.0 * incoming_seconds],
             ];
             let rotation =
                 derivatives
