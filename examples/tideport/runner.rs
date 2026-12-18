@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Instant};
 
 use nara::{
     prelude::*,
@@ -53,13 +53,17 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     runner.renderer_mut().set_idle_texture_budget_bytes(
         raster_bytes.max(nara::render_wgpu::TextureCache::DEFAULT_IDLE_BUDGET_BYTES),
     );
-    // Warm up Harbor storm close-up (trees/sky/cull buffers) and Overview within the warmup window.
+    // Warm each camera and weather combination within the initial 16 submissions.
     runner.runtime_mut().apply_command(|world: &mut World| {
-        set_capture_state(world, true);
+        set_capture_state(world, true, 2);
     })?;
-    drop(runner.step_frames(4, FixedTime::DEFAULT_TIMESTEP)?);
+    runner.step_frames(4, FixedTime::DEFAULT_TIMESTEP)?;
     runner.runtime_mut().apply_command(|world: &mut World| {
-        set_capture_state(world, false);
+        set_capture_state(world, true, 1);
+    })?;
+    runner.step_frames(4, FixedTime::DEFAULT_TIMESTEP)?;
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        set_capture_state(world, false, 1);
     })?;
     let overview = runner.step_frames(WARMUP_FRAMES, FixedTime::DEFAULT_TIMESTEP)?;
     let overview_pixels = runner.readback_primary(&overview)?;
@@ -78,21 +82,30 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
         .into());
     }
     runner.runtime_mut().apply_command(|world: &mut World| {
-        set_capture_state(world, true);
+        set_capture_state(world, true, 1);
     })?;
     let bridge = runner.step_frames(8, FixedTime::DEFAULT_TIMESTEP)?;
     let bridge_pixels = runner.readback_primary(&bridge)?;
     save_capture(out_dir, "bridge_action.png", &bridge_pixels)?;
+    drop(bridge);
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        world
+            .resource_mut::<simulation::TideportSimulation>()
+            .camera_preset = 2;
+    })?;
+    let harbor = runner.step_frames(8, FixedTime::DEFAULT_TIMESTEP)?;
+    let pixels = runner.readback_primary(&harbor)?;
+    save_capture(out_dir, "harbor_closeup.png", &pixels)?;
     println!(
-        "Verified deterministic 512-resident round trip, Sim-LOD migration, two Vulkan readbacks, and zero steady allocations"
+        "Verified deterministic 512-resident round trip, Sim-LOD migration, three readbacks, and zero steady allocations"
     );
     println!("{}", runner.timing_summary());
     runner.finish()?;
     Ok(())
 }
 
-fn set_capture_state(world: &mut World, raised: bool) {
-    let seconds = if raised { 560.0 } else { 0.0 };
+fn set_capture_state(world: &mut World, raised: bool, preset: u8) {
+    let seconds = if raised { 555.0 } else { 0.0 };
     {
         let mut simulation = world.resource_mut::<simulation::TideportSimulation>();
         simulation.sim_seconds = seconds;
@@ -100,10 +113,24 @@ fn set_capture_state(world: &mut World, raised: bool) {
         simulation.bridge.target_closed = raised;
         simulation
             .bridge
-            .set_progress(if raised { 0.5 } else { 0.0 });
-        simulation.train.distance = if raised { 34.0 } else { 0.0 };
-        simulation.ferry.distance = if raised { 44.0 } else { 0.0 };
-        simulation.camera_preset = 1;
+            .set_progress(if raised { 1.0 } else { 0.0 });
+        simulation.train.distance = if raised {
+            simulation::TRAIN_HOLD_DISTANCE
+        } else {
+            22.0
+        };
+        simulation.ferry.distance = if raised { 63.0 } else { 0.0 };
+        simulation.train_status = if raised {
+            simulation::TRAIN_WAITING
+        } else {
+            simulation::TRAIN_APPROACHING
+        };
+        simulation.ferry_status = if raised {
+            simulation::FERRY_SAILING
+        } else {
+            simulation::FERRY_WAITING
+        };
+        simulation.camera_preset = preset;
     }
     simulation::step_bridge(world, 0.0);
     crate::world::update_weather(world, seconds);
@@ -111,7 +138,7 @@ fn set_capture_state(world: &mut World, raised: bool) {
     crate::scene_visuals::update_camera(world);
 }
 
-pub fn run_bench(extent: Extent2d, frames: u64) -> DemoResult {
+pub fn run_bench(extent: Extent2d, frames: u64, resolution: DynamicResolutionConfig) -> DemoResult {
     let gpu = OffscreenRunner::request_gpu(None, None)?;
     let info = gpu.adapter().get_info();
     println!(
@@ -137,7 +164,11 @@ pub fn run_bench(extent: Extent2d, frames: u64) -> DemoResult {
     runner.renderer_mut().set_idle_texture_budget_bytes(
         raster_bytes.max(nara::render_wgpu::TextureCache::DEFAULT_IDLE_BUDGET_BYTES),
     );
-    let output = runner.step_frames(frames, FixedTime::DEFAULT_TIMESTEP)?;
+    if resolution.enabled {
+        adaptive_bench(&mut runner, image, frames, resolution)?;
+    } else {
+        runner.step_frames(frames, FixedTime::DEFAULT_TIMESTEP)?;
+    }
     let timing = runner.timing_summary();
     println!("{timing}");
     #[cfg(feature = "gpu-timestamps")]
@@ -146,8 +177,66 @@ pub fn run_bench(extent: Extent2d, frames: u64) -> DemoResult {
     }
     #[cfg(not(feature = "gpu-timestamps"))]
     println!("gpu_equivalent_fps=unavailable (GPU timestamps disabled)");
-    drop(output);
     runner.finish()?;
+    Ok(())
+}
+
+fn adaptive_bench(
+    runner: &mut OffscreenRunner,
+    image: RenderImagePacket,
+    frames: u64,
+    resolution: DynamicResolutionConfig,
+) -> DemoResult {
+    let extent = image.extent();
+    let mut controller = DynamicResolutionController::default();
+    let mut current = extent;
+    let mut warmup_until = WARMUP_FRAMES;
+    let mut measured = 0;
+    while measured < frames {
+        let start = Instant::now();
+        let output = runner.step(FixedTime::DEFAULT_TIMESTEP)?;
+        if runner.frame_index() > warmup_until {
+            measured += 1;
+        }
+        // step waits for submission completion, including on untimed adapters.
+        #[cfg(feature = "gpu-timestamps")]
+        let gpu = runner
+            .renderer()
+            .gpu_timings_for_submission(output.report.ticket.ticket())
+            .map(|(timing, _)| timing.duration)
+            .filter(|duration| !duration.is_zero());
+        #[cfg(not(feature = "gpu-timestamps"))]
+        let gpu = None;
+        drop(output);
+        let elapsed = gpu.unwrap_or_else(|| start.elapsed());
+        controller.record_gpu_frame_ms(&resolution, elapsed.as_secs_f32() * 1000.0);
+        let (width, height) = controller.scaled_extent(extent.width, extent.height);
+        let next = Extent2d { width, height };
+        if current != next && measured < frames {
+            let packet =
+                RenderImagePacket::new(image.image(), next).expect("nonzero scaled extent");
+            let change = runner
+                .runtime_mut()
+                .apply_command(move |world: &mut World| {
+                    world.resource_mut::<RenderImageTargets>().insert(packet);
+                })?;
+            if let Some(fault) = change.post_operation_fault {
+                return Err(nara::app::RuntimeScopeError::Faulted { fault }.into());
+            }
+            current = next;
+            // Both temporal history images may need new storage.
+            warmup_until = warmup_until.max(runner.frame_index() + 2);
+            let remaining = warmup_until - runner.frame_index();
+            runner.warm_up_again(remaining);
+        }
+    }
+    println!(
+        "dyn_res_scale={:.3} ema_gpu_ms={:.2} extent={}x{}",
+        controller.current_scale(),
+        controller.ema_frame_time_ms().unwrap_or_default(),
+        current.width,
+        current.height
+    );
     Ok(())
 }
 

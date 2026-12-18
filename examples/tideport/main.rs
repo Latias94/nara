@@ -27,13 +27,19 @@ use crate::{hud::TideportHud, sim_lod::ResidentEntities};
 pub type DemoResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[cfg(not(target_arch = "wasm32"))]
-const HELP: &str = "Tideport — The Last Train\n\nUsage:\n  tideport\n  tideport --verify [--out DIR]\n  tideport --bench [--frames N] [--resolution WxH]\n\nControls:\n  Space toggle drawbridge, 1-4 camera presets, +/- time scale, F5/F9 save/load\n  V render quality, H HUD, WASD overview orbit";
+const HELP: &str = "Tideport — The Last Train\n\nUsage:\n  tideport\n  tideport --verify [--out DIR]\n  tideport --bench [--frames N] [--resolution WxH] [--dyn-res] [--target-fps N] (default 60, range 20-240)\n\nControls:\n  Space toggle drawbridge, 1-4 camera presets, +/- time scale, F5/F9 save/load\n  V render quality, H HUD, WASD overview orbit";
 
 #[cfg(not(target_arch = "wasm32"))]
 enum CliMode {
     Interactive,
-    Verify { output_dir: Option<PathBuf> },
-    Bench { extent: Extent2d, frames: u32 },
+    Verify {
+        output_dir: Option<PathBuf>,
+    },
+    Bench {
+        extent: Extent2d,
+        frames: u32,
+        resolution: DynamicResolutionConfig,
+    },
 }
 
 pub fn install_app(app: &mut App, target: RenderTarget, with_hud: bool) -> DemoResult {
@@ -57,7 +63,11 @@ fn main() -> DemoResult {
     };
     match mode {
         CliMode::Verify { output_dir } => runner::run_verify(output_dir.as_deref()),
-        CliMode::Bench { extent, frames } => runner::run_bench(extent, u64::from(frames)),
+        CliMode::Bench {
+            extent,
+            frames,
+            resolution,
+        } => runner::run_bench(extent, u64::from(frames), resolution),
         CliMode::Interactive => {
             let mut app = App::new();
             app.add_plugins(
@@ -75,7 +85,15 @@ fn main() -> DemoResult {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn parse_cli() -> DemoResult<Option<CliMode>> {
-    let mut arguments = env::args_os().skip(1);
+    parse_args(env::args_os().skip(1))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_args(
+    mut arguments: impl Iterator<Item = std::ffi::OsString>,
+) -> DemoResult<Option<CliMode>> {
+    let mut dyn_res = false;
+    let mut target_fps = None;
     let mut verify = false;
     let mut bench = false;
     let mut output_dir = None;
@@ -92,6 +110,13 @@ fn parse_cli() -> DemoResult<Option<CliMode>> {
             }
             "--verify" => verify = true,
             "--bench" => bench = true,
+            "--dyn-res" => dyn_res = true,
+            "--target-fps" => {
+                let value = arguments
+                    .next()
+                    .ok_or("--target-fps requires an unsigned integer")?;
+                target_fps = Some(value.to_string_lossy().parse::<u32>()?.clamp(20, 240));
+            }
             "--out" | "--output-dir" => {
                 output_dir = Some(PathBuf::from(
                     arguments.next().ok_or("--out requires a directory")?,
@@ -137,6 +162,9 @@ fn parse_cli() -> DemoResult<Option<CliMode>> {
     if (frames.is_some() || extent.is_some()) && !bench {
         return Err("--frames and --resolution require --bench".into());
     }
+    if (dyn_res || target_fps.is_some()) && !bench {
+        return Err("--dyn-res and --target-fps require --bench".into());
+    }
     if verify {
         return Ok(Some(CliMode::Verify { output_dir }));
     }
@@ -151,6 +179,11 @@ fn parse_cli() -> DemoResult<Option<CliMode>> {
                 height: 1080,
             }),
             frames,
+            resolution: DynamicResolutionConfig {
+                enabled: dyn_res,
+                target_frame_time_ms: 1000.0 / target_fps.unwrap_or(60) as f32,
+                ..RenderQualityTier::High.dynamic_resolution_defaults()
+            },
         }));
     }
     Ok(Some(CliMode::Interactive))

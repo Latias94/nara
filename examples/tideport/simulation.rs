@@ -7,6 +7,8 @@ use crate::{
     world,
 };
 
+// The locomotive stops 10 m short of the west trunnion until it has clearance.
+pub const TRAIN_HOLD_DISTANCE: f32 = 48.0;
 pub const TRAIN_APPROACHING: u8 = 0;
 pub const TRAIN_WAITING: u8 = 1;
 pub const TRAIN_CROSSING: u8 = 2;
@@ -20,7 +22,6 @@ pub struct TideportSimulation {
     pub sim_seconds: f32,
     pub tide_height: f32,
     pub bridge: OffMeshLinkController3d,
-    corridor: CorridorInterlock,
     pub time_scale: f32,
     pub camera_preset: u8,
     pub quality_tier: RenderQualityTier,
@@ -47,7 +48,6 @@ impl TideportSimulation {
             sim_seconds: 0.0,
             tide_height: 0.0,
             bridge,
-            corridor: CorridorInterlock::new(0.16, 0.84).expect("separate transit lanes"),
             time_scale: 1.0,
             camera_preset: 1,
             quality_tier: RenderQualityTier::High,
@@ -67,11 +67,19 @@ impl TideportSimulation {
         }
     }
 
+    pub fn grant(&self) -> CorridorGrant {
+        // Derive the indication even on the first frame or immediately after restore.
+        CorridorInterlock::new(0.16, 0.84)
+            .expect("separate transit lanes")
+            .update(self.bridge.progress())
+    }
+
     pub fn bridge_label(&self) -> &'static str {
         match self.bridge.progress() {
             progress if progress < 0.02 => "LOWERED",
             progress if progress > 0.98 => "RAISED",
-            _ => "RAISING",
+            _ if self.bridge.target_closed => "RAISING",
+            _ => "LOWERING",
         }
     }
 
@@ -96,6 +104,10 @@ pub fn tick(world: &mut World) {
         .get_resource::<FixedTime>()
         .map_or(1.0 / 60.0, FixedTime::delta_seconds)
         * world.resource::<TideportSimulation>().time_scale;
+    step(world, delta);
+}
+
+pub(crate) fn step(world: &mut World, delta: f32) {
     if delta <= 0.0 {
         return;
     }
@@ -133,8 +145,16 @@ pub fn step_bridge(world: &mut World, delta: f32) {
 pub(crate) fn update_transit(world: &mut World, delta: f32) {
     world.resource_scope(|world, mut simulation: Mut<TideportSimulation>| {
         let routes = world.resource::<TransitRoutes>();
-        let progress = simulation.bridge.progress();
-        let grant = simulation.corridor.update(progress);
+        let grant = simulation.grant();
+        if (536.0..540.0).contains(&simulation.sim_seconds) {
+            let stop = TRAIN_HOLD_DISTANCE.min(routes.train.total_length());
+            simulation.train.advance_with_clearance(
+                &routes.train,
+                delta,
+                false,
+                stop..=routes.train.total_length(),
+            );
+        }
         if (540.0..660.0).contains(&simulation.sim_seconds) {
             let clear = grant == CorridorGrant::LaneA;
             let step = simulation.train.advance_with_clearance(
@@ -174,6 +194,7 @@ pub(crate) fn update_residents(world: &mut World, delta: f32) {
     world.resource_scope(|world, mut simulation: Mut<TideportSimulation>| {
         let mut evacuated = 0_u32;
         let mut stranded = 0_u32;
+        let mut local_stalls = 0_u32;
         let sim_seconds = simulation.sim_seconds;
         let bridge = simulation.bridge;
         let entities = world.resource::<sim_lod::ResidentEntities>();
@@ -192,15 +213,20 @@ pub(crate) fn update_residents(world: &mut World, delta: f32) {
                         .and_then(NavAgent3d::active_off_mesh_link)
                         .is_some_and(|crossing| crossing.id == bridge.link));
             if record.tier == TIER_LIVE && state != ResidentState::Evacuated {
+                let before = record.route_progress;
                 if allowed {
                     advance_resident(record, delta);
                 } else if sim_seconds > 570.0 {
                     record.state = ResidentState::Stranded.as_u8();
                 }
+                if !crosses_bank && delta > 0. && record.route_progress <= before {
+                    local_stalls += 1;
+                }
             }
             evacuated += u32::from(record.state == ResidentState::Evacuated.as_u8());
             stranded += u32::from(record.state == ResidentState::Stranded.as_u8());
         }
+        simulation.local_bank_stalls = simulation.local_bank_stalls.saturating_add(local_stalls);
         simulation.evacuated = evacuated;
         simulation.stranded = stranded;
         sync_live_resident_poses(world, &simulation.residents);
