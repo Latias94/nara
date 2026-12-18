@@ -461,13 +461,46 @@ impl EditorViewport {
         self.pending_frame = false;
     }
 
+    pub fn reset_camera(&mut self) {
+        self.cancel_initial_frame();
+        match self.mode {
+            ViewportMode::ThreeD => {
+                self.camera_3d = ViewportCamera3D::new(
+                    self.camera_3d.panel_size(),
+                    Vec3::new(6., 5., 8.),
+                    Vec3::ZERO,
+                    ViewportProjection3D::default(),
+                )
+                .expect("valid default camera")
+            }
+            ViewportMode::TwoD => {
+                self.camera_2d =
+                    ViewportCamera2D::new(self.camera_2d.panel_size(), WorldPoint(Vec2::ZERO), 1.)
+                        .expect("valid default camera")
+            }
+        }
+        self.frame_selection(&[]);
+        self.dirty = true;
+    }
+
     pub fn frame_selection(&mut self, selection: &[EntityUuid]) {
         if self.mode == ViewportMode::ThreeD {
             self.cancel_initial_frame();
             self.frame_3d(selection);
             return;
         }
-        if let Some([min, max]) = self.scene.scene_bounds(selection) {
+        let bounds = self.scene.scene_bounds(selection).or_else(|| {
+            if selection.is_empty() {
+                return None;
+            }
+            let mut positions = selection
+                .iter()
+                .filter_map(|&id| self.scene.world_affine(id).map(|affine| affine.translation))
+                .filter(|position| position.is_finite());
+            let first = positions.next()?;
+            Some(positions.fold([first, first], |[min, max], p| [min.min(p), max.max(p)]))
+        });
+        if let Some([min, max]) = bounds {
             let center = (min + max) * 0.5;
             let span = (max - min).max(Vec2::splat(64.0));
             let panel = self.camera_2d.panel_size().as_vec2();

@@ -235,6 +235,7 @@ extern readonly prefab_modal_detail: String = "nara.prefab.detail"
 extern readonly prefab_modal_blocked: Bool = "nara.prefab.blocked"
 
 // ---- Hierarchy Bindings ----
+extern readonly hierarchy_presets: List<studio::MenuItem> = "nara.hierarchy.presets"
 extern readonly context_x: Number = "nara.hierarchy.context_x"
 extern readonly context_y: Number = "nara.hierarchy.context_y"
 extern readonly hierarchy_more: Bool = "nara.hierarchy.more"
@@ -955,6 +956,7 @@ component EntityContextMenu(inout open: Bool) wraps headless::ContextMenu {
 
 // ---- 2. Hierarchy Outliner Pane ----
 export component HierarchyPane() {
+    state presets_open: Bool = false
     state context_open: Bool = false
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
@@ -983,7 +985,7 @@ export component HierarchyPane() {
                 text("Prefabs", font_size: $Studio.font.size_sm, selectable: false)
             }
             button(key: "hierarchy-create", skin: ActionButtonSkin(), a11y_label: "Create Entity") {
-                on click => emit hierarchy_create()
+                on click => set presets_open = !presets_open
                 Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
             }
             button(key: "hierarchy-create-child", skin: ActionButtonSkin(), a11y_label: "Create Child Entity") {
@@ -993,6 +995,16 @@ export component HierarchyPane() {
             button(key: "hierarchy-delete", skin: ActionButtonSkin(), a11y_label: "Delete Selected") {
                 on click => emit hierarchy_delete()
                 Icon(glyph: $Icons.trash, size: 12dp, color: null, a11y: .decorative)
+            }
+        }
+        if presets_open {
+            col(w: .fill, pad: 4dp, bg: $Studio.surface.panel) {
+                for preset in hierarchy_presets key preset.id {
+                    button(skin: ToolSkin(), w: .fill, h: 24dp, a11y_label: preset.label) {
+                        on click => { set presets_open = false; emit editor_menu_command(preset.id) }
+                        text(preset.label, selectable: false)
+                    }
+                }
             }
         }
         if hierarchy_back || hierarchy_more {

@@ -47,6 +47,10 @@ impl AssetsPanel {
         self.key_to_path.get(&key)
     }
 
+    pub fn current_folder(&self) -> &str {
+        &self.current_folder
+    }
+
     pub fn set_folder_by_index(&mut self, index: u64) {
         if index == 0 {
             self.current_folder.clear();

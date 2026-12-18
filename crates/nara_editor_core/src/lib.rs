@@ -24,8 +24,8 @@ pub mod viewport_common;
 pub use document::{CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary};
 pub use document::{
     DocumentRevision, DocumentStamp, DocumentWorkspace, EditorCommand, EditorDocument, EditorError,
-    EditorGesture, EditorSession, PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan,
-    PrefabFieldOverride, SceneChangeSet, UndoActionStatus,
+    EditorGesture, EditorSession, EntityPreset, PairedHistoryBlockReason, PairedTransactionId,
+    PrefabApplyPlan, PrefabFieldOverride, SceneChangeSet, UndoActionStatus,
 };
 pub use inspector::{
     AccessState, AggregateState, BaselineDiff, CookDiagnostic, EditorRegistry, EditorRegistryError,

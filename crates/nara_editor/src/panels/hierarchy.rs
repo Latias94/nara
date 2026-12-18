@@ -54,6 +54,7 @@ impl Default for HierarchyPanel {
 
 impl HierarchyPanel {
     pub fn seed(store: &mut DataStore) {
+        set_value(store, "nara.hierarchy.presets", list([]));
         set_value(store, "nara.hierarchy.context_x", UiValue::F64(0.));
         set_value(store, "nara.hierarchy.context_y", UiValue::F64(0.));
         set_bool(store, "nara.hierarchy.more", false);

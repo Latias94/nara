@@ -39,11 +39,14 @@ pub const DEFAULT_WINDOW_SIZE: [u32; 2] = [1440, 900];
 mod capture;
 mod close;
 mod commands;
+mod desktop;
 mod files;
 mod frame;
 mod input;
 mod menu;
+mod platform;
 mod proposals;
+pub use platform::platform_services;
 #[cfg(test)]
 mod tests;
 pub(crate) use menu::editor_source;
@@ -118,6 +121,9 @@ pub struct EditorApp {
     scene_mount: MountedBlueprint,
     header_mount: MountedBlueprint,
     status_mount: MountedBlueprint,
+    services: fret_host::services::PlatformServices,
+    pending_dialog: Option<files::PendingDialog>,
+    native_menu: platform::EditorMenu,
     open_menu: Option<u64>,
     hierarchy_mount: MountedBlueprint,
     inspector_mount: MountedBlueprint,
@@ -220,6 +226,12 @@ impl EditorApp {
         AssetsPanel::seed(&mut assets_store);
         let (mut assets, assets_mount) =
             mount_pane_surface(blueprint.clone(), "AssetsPane", assets_store, text)?;
+        assets.tree.set_drop_target(
+            assets.root,
+            Some(fret_core::input::DropTarget::new(
+                fret_core::input::DragKindId::EXTERNAL_FILES,
+            )),
+        );
 
         // 5. Console pane
         let mut console_store = DataStore::new();
@@ -269,6 +281,9 @@ impl EditorApp {
             console_panel,
             header_mount,
             status_mount,
+            services: Default::default(),
+            pending_dialog: None,
+            native_menu: Default::default(),
             open_menu: None,
             scene_mount,
             hierarchy_mount,
@@ -442,6 +457,12 @@ impl EditorApp {
 }
 
 impl HostApp for EditorApp {
+    fn install_platform_services(&mut self, services: fret_host::services::PlatformServices) {
+        self.services.cancel_pending();
+        self.pending_dialog = None;
+        self.services = services;
+    }
+
     fn flush_surface_mounts(
         &mut self,
         id: SurfaceId,
@@ -642,7 +663,7 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_value(
         store,
         "nara.scene.menus",
-        menu_bar_items(None, false, false),
+        menu_bar_items(None, false, false, false),
     );
     set_value(
         store,
@@ -662,7 +683,7 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_value(
         store,
         "nara.palette.rows",
-        palette_items(&mut Default::default(), "", None, false, false),
+        palette_items(&mut Default::default(), "", None, false, false, false),
     );
     set_bool(store, "nara.close.open", false);
     set_str(store, "nara.close.title", "");

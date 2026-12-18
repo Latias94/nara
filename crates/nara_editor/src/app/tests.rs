@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod authoring;
+mod phase_three;
 mod phase_two;
 
 struct Workbench {
@@ -433,7 +434,7 @@ fn save_shortcut_and_project_switch_handle_clean_and_dirty_untitled_tabs() {
         assert!(
             get_str(&editor.status.store, "nara.status.text")
                 .unwrap()
-                .contains("Save Untitled As")
+                .contains("Save Scene As")
         );
 
         editor.command(CMD_OPEN_PROJECT);
@@ -443,7 +444,8 @@ fn save_shortcut_and_project_switch_handle_clean_and_dirty_untitled_tabs() {
         editor.click("close-cancel");
         assert!(editor.workspace().has_dirty_untitled());
 
-        editor.command(CMD_SAVE_UNTITLED);
+        assert!(editor.workspace().switch_tab(untitled));
+        editor.command(CMD_SAVE_AS);
         editor.file_path("sector-2.scene.ron");
         assert!(editor.app.file_dialog.is_some());
         assert!(editor.workspace().has_dirty_untitled());

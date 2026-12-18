@@ -112,7 +112,8 @@ impl EditorApp {
             } else if has_drafts {
                 draft_close_detail(ws, self.inspector_panel.draft_count())
             } else if has_untitled {
-                "Untitled has unsaved edits. Cancel to use Save Untitled As, or discard all changes.".to_owned()
+                "Untitled has unsaved edits. Cancel to use Save Scene As, or discard all changes."
+                    .to_owned()
             } else {
                 "Save or discard changes to your scenes and prefabs.".to_owned()
             };

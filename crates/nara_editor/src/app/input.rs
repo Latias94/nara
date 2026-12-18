@@ -145,6 +145,16 @@ impl EditorApp {
                         );
                     }
                 }
+                UiAction::ExternalFileDrop { paths, .. } if id == ASSETS => {
+                    if let Some(ws) = &mut self.workspace {
+                        let folder = self.assets_panel.current_folder().to_owned();
+                        let imported = ws.import_external_files(&folder, paths);
+                        if !imported.is_empty() || !paths.is_empty() {
+                            self.dirty_panes |= PANE_BIT_ASSETS | PANE_BIT_CONSOLE;
+                            mutated = true;
+                        }
+                    }
+                }
                 UiAction::Trigger {
                     action: action_id,
                     payload,
