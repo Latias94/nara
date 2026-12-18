@@ -26,11 +26,9 @@ use crate::{
     RenderTargetDependency, ViewLoadOp, frame::order_target_dependencies, graph::CompiledPass,
 };
 
+use super::debug::{self, GpuScopeKind, ScopeContext, ScopeParts};
 #[cfg(feature = "timestamp-support")]
-use super::timing::{
-    self, CounterRecording, GpuCounterPool, GpuScopeKind, GpuScopeTimings, ScopeContext,
-    TimestampRecording,
-};
+use super::timing::{self, CounterRecording, GpuCounterPool, GpuScopeTimings, TimestampRecording};
 use super::{
     GpuContext, GpuFrameResources, GpuSubmission, GpuTelemetry, GraphResourceKey,
     PooledTextureDescriptor, RenderPassContext, RenderPassRegistry, RenderShaderErrors,
@@ -250,12 +248,9 @@ struct SubmissionRecording<'a> {
 
 impl SubmissionRecording<'_> {
     fn record_frame<R>(&mut self, grouped: bool, record: impl FnOnce(&mut Self) -> R) -> R {
-        #[cfg(feature = "timestamp-support")]
         if grouped {
-            return timing::record_scope(self, GpuScopeKind::Frame, record);
+            return debug::record_scope(self, GpuScopeKind::Frame, record);
         }
-        #[cfg(not(feature = "timestamp-support"))]
-        let _ = grouped;
         record(self)
     }
 
@@ -264,22 +259,17 @@ impl SubmissionRecording<'_> {
         id: crate::graph::PassId,
         record: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        #[cfg(feature = "timestamp-support")]
-        {
-            timing::record_scope(self, GpuScopeKind::Pass(id), record)
-        }
-        #[cfg(not(feature = "timestamp-support"))]
-        {
-            let _ = id;
-            record(self)
-        }
+        debug::record_scope(self, GpuScopeKind::Pass(id), record)
     }
 }
 
-#[cfg(feature = "timestamp-support")]
 impl ScopeContext for SubmissionRecording<'_> {
-    fn scope_parts(&mut self) -> (&mut wgpu::CommandEncoder, Option<&mut TimestampRecording>) {
-        (self.encoder, self.timing.as_deref_mut())
+    fn scope_parts(&mut self) -> ScopeParts<'_> {
+        ScopeParts {
+            encoder: self.encoder,
+            #[cfg(feature = "timestamp-support")]
+            timing: self.timing.as_deref_mut(),
+        }
     }
 }
 
@@ -1366,12 +1356,7 @@ impl Renderer {
             drop(views);
             return Ok((None, acquired));
         }
-        let mut encoder =
-            self.context
-                .device()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("nara_frame"),
-                });
+        let mut encoder = self.context.create_command_encoder("nara_frame");
         #[cfg(feature = "timestamp-support")]
         let profiling = world.get_resource::<super::GpuProfilerConfig>();
         #[cfg(feature = "timestamp-support")]
@@ -1420,10 +1405,7 @@ impl Renderer {
         #[cfg(feature = "timestamp-support")]
         if isolate_targets && timing.is_some() {
             commands.push(encoder.finish());
-            encoder = self
-                .context
-                .device()
-                .create_command_encoder(&Default::default());
+            encoder = self.context.create_command_encoder("nara_frame");
         }
         let mut recording = SubmissionRecording {
             encoder: &mut encoder,
@@ -1454,7 +1436,7 @@ impl Renderer {
             let fields = submission_plan.bindings(&self.resources)?;
             if isolate_targets && !submission_plan.graph.passes().is_empty() {
                 // Recoverable target retries can discard their encoder independently.
-                let next = context.device().create_command_encoder(&Default::default());
+                let next = context.create_command_encoder("nara_frame");
                 commands.push(std::mem::replace(recording.encoder, next).finish());
             }
             for ((frame, target), plan) in active_jobs.iter().zip(&active_plans) {
@@ -1486,8 +1468,8 @@ impl Renderer {
                 self.passes.begin_view_target(world, frame.packet());
                 // A target can discover an image dependency in a pass. Keep its commands
                 // private until the whole target is ready, so siblings can still present.
-                let mut target_encoder = isolate_targets
-                    .then(|| context.device().create_command_encoder(&Default::default()));
+                let mut target_encoder =
+                    isolate_targets.then(|| context.create_command_encoder("nara_target_encoder"));
                 let retained_checkpoint = self.resources.retained.len();
                 #[cfg(feature = "timestamp-support")]
                 let prior_scopes = recording
@@ -1730,41 +1712,31 @@ fn record_graph_nodes<'a>(
     let mut record_nodes = |context: &mut RenderPassContext<'a>,
                             nodes: &'a [CompiledPass<FrameNode>]| {
         for node in nodes {
-            context.record_profiled(
-                #[cfg(feature = "timestamp-support")]
-                GpuScopeKind::Pass(node.id),
-                |context| record(context, node),
-            )?;
+            context
+                .record_profiled(GpuScopeKind::Pass(node.id), |context| record(context, node))?;
         }
         Ok::<(), WgpuRenderError>(())
     };
     context.record_profiled(
-        #[cfg(feature = "timestamp-support")]
         GpuScopeKind::Target(context.frame.target().logical_id()),
         |context| {
-            #[cfg(feature = "timestamp-support")]
-            {
-                // The compiled graph can return to a view later in the same target.
-                // Group contiguous nodes so the trace follows actual encoder order.
-                for nodes in nodes.chunk_by(|a, b| scope_view(a.node) == scope_view(b.node)) {
-                    if let Some(view) = scope_view(nodes[0].node) {
-                        let id = context.frame.views()[view].id;
-                        context.record_profiled(GpuScopeKind::View(id), |context| {
-                            record_nodes(context, nodes)
-                        })?;
-                    } else {
-                        record_nodes(context, nodes)?;
-                    }
+            // The compiled graph can return to a view later in the same target.
+            // Group contiguous nodes so the trace follows actual encoder order.
+            for nodes in nodes.chunk_by(|a, b| scope_view(a.node) == scope_view(b.node)) {
+                if let Some(view) = scope_view(nodes[0].node) {
+                    let id = context.frame.views()[view].id;
+                    context.record_profiled(GpuScopeKind::View(id), |context| {
+                        record_nodes(context, nodes)
+                    })?;
+                } else {
+                    record_nodes(context, nodes)?;
                 }
-                Ok(())
             }
-            #[cfg(not(feature = "timestamp-support"))]
-            record_nodes(context, nodes)
+            Ok(())
         },
     )
 }
 
-#[cfg(feature = "timestamp-support")]
 fn scope_view(node: FrameNode) -> Option<usize> {
     match node {
         FrameNode::Clear(view) | FrameNode::Effect { view, .. } => view,

@@ -526,7 +526,7 @@ impl GpuContext {
                 .map_err(|error| WgpuRenderError::Device(error.to_string()))?
                 .copy_from_slice(&[1; 4]);
             proof.unmap();
-            let mut encoder = self.device().create_command_encoder(&Default::default());
+            let mut encoder = self.create_command_encoder("nara_device_sync");
             encoder.clear_buffer(&proof, 0, None);
             let commands = commands.into_iter().chain([encoder.finish()]);
             (commands, proof)

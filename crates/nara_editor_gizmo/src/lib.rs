@@ -238,6 +238,7 @@ impl RenderPass for EditorOverlayPass {
             &mut geometry.resident,
         )?;
         let pipeline = pipelines.variant(context.target.format, pipeline::create);
+        context.insert_debug_marker("editor.gizmo.overlay");
         let mut pass = context.begin_color_pass("nara_editor_overlay", wgpu::LoadOp::Load);
         pass.set_scissor_rect(x, y, width, height);
         pass.set_pipeline(pipeline);

@@ -116,10 +116,12 @@ impl Gpu3dPass {
             let settings = self.scene.views.get(&view.id);
             let color = pass.read(GraphResourceKey::SCENE_COLOR)?.target;
             if let Some(exposure) = settings.and_then(|settings| settings.auto_exposure) {
-                self.device_data(context.gpu_context())
-                    .auto_exposure
-                    .get_or_insert_with(|| auto_exposure::Exposure::new(context.device))
-                    .record(context, view, color.view, temporal, exposure)?;
+                context.record_scope("3d.auto_exposure", |context| {
+                    self.device_data(context.gpu_context())
+                        .auto_exposure
+                        .get_or_insert_with(|| auto_exposure::Exposure::new(context.device))
+                        .record(context, view, color.view, temporal, exposure)
+                })?;
             }
             return Ok(());
         }
@@ -252,6 +254,7 @@ impl Gpu3dPass {
             )
         };
         if step == schedule::MOTION_BACKGROUND {
+            context.insert_debug_marker("3d.motion.background");
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             return gpu.record_motion_background(
                 context,
@@ -556,6 +559,7 @@ impl Gpu3dPass {
                     .record_hiz(context, view.id, input, samples == MsaaSamples::X4);
             }
             schedule::GTAO | schedule::GTAO_BLUR => {
+                context.insert_debug_marker("3d.gtao");
                 let pipelines = gpu
                     .gtao
                     .get_or_insert_with(|| GtaoPipelines::new(context.device));
@@ -810,14 +814,18 @@ impl Gpu3dPass {
             schedule::SHADING_NORMALS => {
                 gpu.record_surface_replay(context, record, pass, SurfaceReplay::Normals)
             }
-            schedule::MOTION_SEED | schedule::MOTION => gpu.record_motion(
-                context,
-                record,
-                pass,
-                motion_inputs(),
-                &mut self.motion,
-                step == schedule::MOTION_SEED,
-            ),
+            schedule::MOTION_SEED | schedule::MOTION => {
+                context.record_scope("3d.motion", |context| {
+                    gpu.record_motion(
+                        context,
+                        record,
+                        pass,
+                        motion_inputs(),
+                        &mut self.motion,
+                        step == schedule::MOTION_SEED,
+                    )
+                })
+            }
             schedule::CSM | schedule::ATLAS => unreachable!("shadow steps handled above"),
             schedule::DEPTH | schedule::DEPTH_LOAD => gpu.record_depth(
                 context,

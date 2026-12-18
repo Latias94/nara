@@ -110,7 +110,7 @@ mod native {
             timeout: Duration,
             retained: Vec<Box<dyn Send + Sync>>,
         ) -> Result<Vec<u8>, WgpuRenderError> {
-            let mut encoder = gpu.device().create_command_encoder(&Default::default());
+            let mut encoder = gpu.create_command_encoder("nara_readback");
             let staging =
                 TextureReadback::record_reusing(gpu, &mut encoder, texture, self.0.take())?;
             let submission = {
@@ -174,7 +174,7 @@ mod native {
                 .map(|old| old.buffer)
                 .unwrap_or_else(|| {
                     gpu.device().create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("nara texture readback"),
+                        label: Some("nara_texture_readback"),
                         size,
                         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                         mapped_at_creation: false,

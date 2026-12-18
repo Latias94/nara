@@ -5,9 +5,8 @@
 
 ## Context & Decision Drivers
 
-2D, 3D, and UI share display targets, offscreen outputs, and GPU resources. The renderer must
-validate resource hazards, preserve color and coverage, and expose extension points that reuse
-the stock passes on desktop and WebGPU.
+2D, 3D, and UI share GPU targets and resources. Desktop and WebGPU extensions reuse stock
+passes with validated hazards, color and coverage.
 
 ## Decision Outcome
 
@@ -68,6 +67,9 @@ the stock passes on desktop and WebGPU.
   (`PostProcessMode::Disabled` opts out); `nara_post_process_3d` owns TAA, SSR, motion blur, and DoF.
 - `debug-draw` registers 2D and 3D line overlays with the view and fixed-canvas mapping.
   `gpu-timestamps` reports asynchronous timings on devices with native timestamp queries.
+- **GPU Debug Annotations**. Label GPU objects and encoders `nara_<domain>_<subject>` and preserve
+  telemetry labels. Use static `<domain>.<pass>[.<substage>]` markers and RAII groups from
+  `nara_render_core::gpu` on every backend. Only timing queries depend on timestamp support.
 
 ### 2D and 3D passes
 

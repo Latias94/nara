@@ -989,7 +989,7 @@ def check_rust_sources():
                 raise SystemExit(f"{path}:{number} uses a retired pattern: {line.strip()}")
 
 
-def rust_test_lines(sources):
+def rust_test_ranges(sources):
     # Match the test-only attributes used in this workspace. Mixed production and test cfgs
     # count as production unless the item itself has a test-only attribute.
     test_item = re.compile(
@@ -1006,7 +1006,7 @@ def rust_test_lines(sources):
     external_module = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
     test_files = set()
     test_directories = set()
-    counts = {}
+    ranges = {}
 
     def module_directory(path):
         return path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.with_suffix("")
@@ -1014,7 +1014,7 @@ def rust_test_lines(sources):
     for path, source in sources.items():
         # Keep line breaks and offsets while excluding delimiters inside comments and literals.
         syntax = non_code.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
-        lines = set()
+        ranges[path] = []
         for item in test_item.finditer(syntax):
             if item["inner"]:
                 test_files.add(path)
@@ -1041,18 +1041,70 @@ def rust_test_lines(sources):
                 elif symbol in "})]":
                     depth -= 1
                 if depth == 0 and symbol in "};":
-                    first = source.count("\n", 0, item.start())
-                    last = source.count("\n", 0, token.end())
-                    lines.update(range(first, last + 1))
+                    ranges[path].append((item.start(), token.end()))
                     break
-        counts[path] = len(lines)
 
-    return sum(
-        len(source.splitlines())
-        if path in test_files or any(parent in test_directories for parent in path.parents)
-        else counts[path]
-        for path, source in sources.items()
+    for path, source in sources.items():
+        if path in test_files or any(parent in test_directories for parent in path.parents):
+            ranges[path] = [(0, len(source))]
+    return ranges
+
+
+def rust_test_lines(sources):
+    total = 0
+    for path, ranges in rust_test_ranges(sources).items():
+        source = sources[path]
+        lines = set()
+        for start, end in ranges:
+            first = source.count("\n", 0, start)
+            lines.update(range(first, first + len(source[start:end].splitlines())))
+        total += len(lines)
+    return total
+
+
+def check_gpu_debug_annotations(root=Path(".")):
+    gpu = root / "crates/nara_render_core/src/gpu"
+    group_owners = {gpu / "debug.rs", gpu / "timing.rs"}
+    candidates = re.compile(r"create_command_encoder|CommandEncoderDescriptor|debug_group|\blabel\s*:")
+    gpu_descriptor = re.compile(
+        r"(?:BindGroup(?:Layout)?|Buffer(?:Init)?|CommandEncoder|Compute(?:Pass|Pipeline)|Device|"
+        r"Pipeline(?:Layout|Cache)|QuerySet|Render(?:Bundle(?:Encoder)?|Pass|Pipeline)|Sampler|"
+        r"ShaderModule|Texture(?:View)?|Tlas|Blas)Descriptor"
     )
+    for directory in sorted((root / "crates").glob("*/src")):
+        sources = read_rust_sources(directory)
+        paths = [path for path, source in sources.items() if candidates.search(source)]
+        if not paths:
+            continue
+        tests = rust_test_ranges(sources)
+        for path in paths:
+            source = sources[path]
+            tokens = list(rust_tokens(source))
+            words = [word for word, _ in tokens]
+            owners = []
+            for index, (word, offset) in enumerate(tokens):
+                if word == "{":
+                    owners.append(words[index - 4:index - 1] == ["wgpu", ":", ":"]
+                                  or bool(gpu_descriptor.fullmatch(words[index - 1])))
+                    continue
+                elif word == "}" and owners:
+                    owners.pop()
+                    continue
+                elif word == "CommandEncoderDescriptor" and words[index + 1:index + 5] == [":", ":", "default", "("]:
+                    reason = "default CommandEncoderDescriptor"
+                elif word == "create_command_encoder" and words[index + 1:index + 8] == ["(", "&", "Default", ":", ":", "default", "("]:
+                    reason = "anonymous command encoder"
+                elif (word in ("push_debug_group", "pop_debug_group") and path not in group_owners
+                      and words[index - 1] == "." and words[index + 1:index + 2] == ["("]):
+                    reason = "raw debug group outside RAII helpers"
+                elif (word == "label" and words[index + 1:index + 3] == [":", "None"]
+                      and owners and owners[-1]):
+                    reason = "unlabeled GPU descriptor"
+                else:
+                    continue
+                if not any(start <= offset < end for start, end in tests[path]):
+                    line = source.count("\n", 0, offset) + 1
+                    raise SystemExit(f"{path}:{line} uses {reason}")
 
 
 def read_rust_sources(directory):
@@ -1297,6 +1349,7 @@ def main(argv=None):
     check_locked_versions()
     check_fret_adr()
     check_rust_sources()
+    check_gpu_debug_annotations()
     check_source_size()
     check_release_files()
     check_linux_audio()

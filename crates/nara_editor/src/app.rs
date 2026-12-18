@@ -371,7 +371,8 @@ impl EditorApp {
             height: size[1] as f32,
             scale_factor: 1.0,
         };
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut encoder =
+            nara_render_core::gpu::create_command_encoder(&gpu.device, "nara_editor_frame");
         // Native presentation schedules another frame when the atlas defers work.
         // An offscreen capture must settle that same queue before its single readback.
         for _ in 0..32 {

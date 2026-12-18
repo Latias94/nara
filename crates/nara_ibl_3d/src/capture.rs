@@ -419,6 +419,7 @@ impl IblCache {
             )
         });
         let base = storage_view(radiance, wgpu::TextureViewDimension::D2Array, 0);
+        context.insert_debug_marker("3d.ibl.probe_capture");
         project.record(
             context,
             square(CUBE_SIZE, CUBE_LAYERS),

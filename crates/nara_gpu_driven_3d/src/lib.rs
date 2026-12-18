@@ -538,7 +538,9 @@ impl GpuDriven {
             ),
         );
         buffers.bind(device, cull, &pyramid.view);
-        cull.dispatch(context, buffers, (instance_count, argument_count), false)?;
+        context.record_scope("3d.cull.pass1", |context| {
+            cull.dispatch(context, buffers, (instance_count, argument_count), false)
+        })?;
         entry.instance_count = instance_count;
         entry.slot_stride = slot_stride;
         entry.argument_count = argument_count;
@@ -563,13 +565,15 @@ impl GpuDriven {
         let (_, hiz) = self.pipelines.as_ref().ok_or(missing_cull_data())?;
         let buffers = entry.buffers.as_ref().ok_or(missing_cull_data())?;
         let pyramid = entry.pyramid.as_mut().ok_or(missing_cull_data())?;
-        pyramid.record(
-            context,
-            hiz,
-            (depth.view, residency),
-            multisampled,
-            &buffers.params,
-        );
+        context.record_scope("3d.hiz.downsample", |context| {
+            pyramid.record(
+                context,
+                hiz,
+                (depth.view, residency),
+                multisampled,
+                &buffers.params,
+            )
+        });
         Ok(())
     }
 
@@ -584,12 +588,14 @@ impl GpuDriven {
             .get_mut(&(context.frame.target().logical_id(), id))
             .ok_or(missing_cull_data())?;
         let buffers = entry.buffers.as_ref().ok_or(missing_cull_data())?;
-        cull.dispatch(
-            context,
-            buffers,
-            (entry.instance_count, entry.argument_count),
-            true,
-        )?;
+        context.record_scope("3d.cull.recover", |context| {
+            cull.dispatch(
+                context,
+                buffers,
+                (entry.instance_count, entry.argument_count),
+                true,
+            )
+        })?;
         if let Some((_, stats)) = &mut entry.recorded {
             stats.hiz_pass2_active = true;
         }

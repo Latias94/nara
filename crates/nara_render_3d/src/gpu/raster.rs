@@ -606,11 +606,28 @@ impl DeviceData {
             pass = attachments.begin(context.encoder, label);
             set_viewport(&mut pass, record.view.viewport);
         }
+        let transparent = matches!(layer, ColorLayer::Transparent { .. });
+        if transparent {
+            pass.insert_debug_marker("3d.transparent.draw");
+        }
+        let mut previous_mask = None;
         pass.set_bind_group(1, &record.data.geometry, &[]);
         let mut state = crate::gpu::draw::DrawState::default();
         let mut bound_view = None;
         for (command, batch) in self.commands.iter().zip(batches) {
             let draw = &record.scene.instances.draws[batch.draw];
+            if !transparent {
+                let masked = record.scene.instances.materials.get(draw.material).alpha
+                    == nara_pbr_shader::PsoAlphaMode::Mask;
+                if previous_mask != Some(masked) {
+                    pass.insert_debug_marker(if masked {
+                        "3d.masked.draw"
+                    } else {
+                        "3d.opaque.draw"
+                    });
+                    previous_mask = Some(masked);
+                }
+            }
             if let ColorLayer::Transparent { vfx: Some(vfx), .. } = &mut layer {
                 draws += vfx.draw_before(&mut pass, record.batches.camera.distance(draw.center));
                 // External encoders may change bindings even when they emit no draws.

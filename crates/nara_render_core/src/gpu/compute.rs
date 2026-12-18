@@ -858,7 +858,7 @@ impl GpuComputeGraph {
         for image in self.passes.iter().flat_map(|dispatch| &dispatch.images) {
             image.texture_for_submission(gpu)?;
         }
-        let mut encoder = gpu.device().create_command_encoder(&Default::default());
+        let mut encoder = gpu.create_command_encoder("nara_compute");
         self.encode(&mut encoder);
         gpu.submit_owned(
             &owner,
@@ -923,7 +923,7 @@ async fn readback(
     buffer.require_usage(wgpu::BufferUsages::COPY_SRC)?;
     let staging = validated_creation(gpu, || {
         gpu.create_map_buffer(&wgpu::BufferDescriptor {
-            label: Some("compute readback"),
+            label: Some("nara_compute_readback"),
             size: buffer.raw.size(),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -934,7 +934,7 @@ async fn readback(
     let (map, submission) = {
         let owner = gpu.owner()?;
         gpu.collect(&owner)?;
-        let mut encoder = gpu.device().create_command_encoder(&Default::default());
+        let mut encoder = gpu.create_command_encoder("nara_compute_readback");
         encoder.copy_buffer_to_buffer(&buffer.raw, 0, staging.buffer(), 0, buffer.raw.size());
         let (ticket, submission) = gpu.submit_owned(&owner, [encoder.finish()], Vec::new())?;
         let map = gpu.map_buffer_owned(&owner, &ticket, &staging, wgpu::MapMode::Read)?;

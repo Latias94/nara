@@ -13,7 +13,6 @@ mod allocation;
 mod cache;
 mod canvas;
 mod compute;
-#[cfg(feature = "debug-draw")]
 mod debug;
 mod descriptor;
 mod device;
@@ -46,6 +45,8 @@ mod texture_cache;
 mod timing;
 mod work;
 
+#[cfg(feature = "debug-draw")]
+pub use crate::{DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};
 pub use allocation::{
     GpuAllocation, GpuAllocationId, GpuByteBudget, GpuByteReservation, ResidencyBindGroupCache,
     SubmissionSequence,
@@ -60,8 +61,11 @@ pub use compute::{
     ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePingPongBuffer,
     ComputePipelineSpec, ComputeShader, GpuComputeGraph, readback_compute_buffer_async,
 };
-#[cfg(feature = "debug-draw")]
-pub use debug::{DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};
+pub use debug::{
+    GpuScopeKind, compute_pass_group, create_command_encoder, encoder_group,
+    insert_compute_pass_marker, insert_encoder_marker, insert_render_pass_marker,
+    render_pass_group,
+};
 pub use descriptor::{
     RasterPipeline, begin_depth_pass_with_load, begin_raster_pass, bind_group,
     bind_group_with_kind, binding, buffer_binding, color_attachment, compute_pipeline,
@@ -118,8 +122,8 @@ pub use texture_cache::{PooledTextureDescriptor, TextureCache, TextureCacheStats
 #[cfg(feature = "timestamp-support")]
 pub use timing::{
     GPU_COUNTER_COUNT, GpuCounterRange, GpuCounterReservationError, GpuCounterSample,
-    GpuFrameTiming, GpuPassTiming, GpuPassTimings, GpuProfilerConfig, GpuScopeKind,
-    GpuScopeTimings, GpuTimestampProfiler, GpuTimingScope, MAX_PROFILED_SCOPES,
+    GpuFrameTiming, GpuPassTiming, GpuPassTimings, GpuProfilerConfig, GpuScopeTimings,
+    GpuTimestampProfiler, GpuTimingScope, MAX_PROFILED_SCOPES,
 };
 pub use work::BindGroupKind;
 #[cfg(target_family = "wasm")]

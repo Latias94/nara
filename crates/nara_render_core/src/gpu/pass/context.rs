@@ -24,8 +24,9 @@ use super::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, ViewTemporalCamera,
     ViewTemporalContext, create_sampled_texture, resources::TemporalSample,
 };
+use crate::gpu::debug::{self, GpuScopeKind, ScopeContext, ScopeParts};
 #[cfg(feature = "timestamp-support")]
-use crate::gpu::timing::{self, CounterRecording, GpuScopeKind, ScopeContext, TimestampRecording};
+use crate::gpu::timing::{CounterRecording, TimestampRecording};
 
 /// Shared attachments and GPU services for encoding one pass.
 pub struct RenderPassContext<'a> {
@@ -116,30 +117,19 @@ impl<'a> RenderPassContext<'a> {
         label: &'static str,
         record: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        #[cfg(feature = "timestamp-support")]
-        {
-            timing::record_scope(self, GpuScopeKind::Subpass(label), record)
-        }
-        #[cfg(not(feature = "timestamp-support"))]
-        {
-            let _ = label;
-            record(self)
-        }
+        self.record_profiled(GpuScopeKind::Subpass(label), record)
+    }
+
+    pub fn insert_debug_marker(&mut self, label: &str) {
+        debug::insert_encoder_marker(self.encoder, label);
     }
 
     pub(in crate::gpu) fn record_profiled<R>(
         &mut self,
-        #[cfg(feature = "timestamp-support")] kind: GpuScopeKind,
+        kind: GpuScopeKind,
         record: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        #[cfg(feature = "timestamp-support")]
-        {
-            timing::record_scope(self, kind, record)
-        }
-        #[cfg(not(feature = "timestamp-support"))]
-        {
-            record(self)
-        }
+        debug::record_scope(self, kind, record)
     }
 
     /// Binds the submission's shared `array<atomic<u32>>` counter bank. The first access
@@ -602,10 +592,13 @@ impl<'a> RenderPassContext<'a> {
     }
 }
 
-#[cfg(feature = "timestamp-support")]
 impl ScopeContext for RenderPassContext<'_> {
-    fn scope_parts(&mut self) -> (&mut wgpu::CommandEncoder, Option<&mut TimestampRecording>) {
-        (self.encoder, self.timing.as_deref_mut())
+    fn scope_parts(&mut self) -> ScopeParts<'_> {
+        ScopeParts {
+            encoder: self.encoder,
+            #[cfg(feature = "timestamp-support")]
+            timing: self.timing.as_deref_mut(),
+        }
     }
 }
 

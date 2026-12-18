@@ -487,6 +487,7 @@ impl RenderFeature3d for GpuParticles {
                         size_of::<u32>() as u64,
                     );
                 }
+                context.insert_debug_marker("3d.particles.simulate");
                 let mut compute = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(LABEL),
                     timestamp_writes: None,
@@ -568,6 +569,9 @@ impl RenderFeature3d for GpuParticles {
         pass: &mut wgpu::RenderPass<'_>,
         _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        if !self.draws.is_empty() {
+            pass.insert_debug_marker("3d.particles.draw");
+        }
         for draw in &self.draws {
             pass.set_pipeline(&draw.pipeline);
             pass.set_bind_group(0, &draw.binding, &[]);

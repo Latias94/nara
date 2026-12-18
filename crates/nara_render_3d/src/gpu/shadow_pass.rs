@@ -234,6 +234,7 @@ impl DeviceData {
                 }
             }
             let depth = graph.write(texture::ATLAS)?.target.view;
+            context.insert_debug_marker("3d.shadow_atlas");
             let mut pass = begin_depth_pass(context.encoder, "nara_3d_local_shadow_atlas", depth);
             for i in 0..cameras.len() {
                 let tile = tile(i);
@@ -253,6 +254,13 @@ impl DeviceData {
                 if dirty & (1 << i) == 0 {
                     continue;
                 }
+                const CASCADE_LABELS: [&str; 4] = [
+                    "3d.csm.cascade_0",
+                    "3d.csm.cascade_1",
+                    "3d.csm.cascade_2",
+                    "3d.csm.cascade_3",
+                ];
+                context.insert_debug_marker(CASCADE_LABELS[i]);
                 let cascade = cascade(i);
                 let enabled =
                     |slot: usize| cache.features[i][slot] != crate::ShadowStability::Inactive;

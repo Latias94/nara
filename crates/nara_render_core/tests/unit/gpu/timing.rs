@@ -75,7 +75,7 @@ mod native {
     use super::*;
     use crate::{
         Color, Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameTarget,
-        RenderImage2d, RenderImagePacket, ViewLoadOp, ViewMapping2d, ViewportRect,
+        RenderImage2d, RenderImagePacket, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
         gpu::{
             RenderInput, RenderPass, RenderPassContext, RenderReport, RenderViewPass, Renderer,
             ViewGraph,

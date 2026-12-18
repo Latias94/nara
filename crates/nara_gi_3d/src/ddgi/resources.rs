@@ -34,13 +34,13 @@ impl ViewGpu {
         let stride =
             (size_of::<Update>().max(size_of::<Resolve>()) as u64).div_ceil(alignment) * alignment;
         let uniforms = gpu.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("DDGI view uniforms"),
+            label: Some("nara_ddgi_view_uniforms"),
             size: stride * 3,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let influences = gpu.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("DDGI dirty regions and emissive proxies"),
+            label: Some("nara_ddgi_dirty_regions_and_emissive_proxies"),
             size: size_of::<Influences>() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -109,6 +109,7 @@ impl ViewGpu {
             entries.push(buffer_binding(8, &self.influences, 0, None));
             bind_group(device, UPDATE, &pipeline.get_bind_group_layout(0), &entries)
         });
+        gpu.insert_debug_marker("3d.ddgi.update");
         dispatch_compute(gpu.encoder(), Some(UPDATE), pipeline, &group, workgroups);
     }
 
@@ -146,6 +147,7 @@ impl ViewGpu {
                 &entries,
             )
         });
+        gpu.insert_debug_marker("3d.ddgi.resolve");
         dispatch_compute(gpu.encoder(), Some(RESOLVE), pipeline, &group, workgroups);
     }
 }

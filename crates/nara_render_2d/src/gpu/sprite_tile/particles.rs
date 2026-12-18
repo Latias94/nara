@@ -412,6 +412,7 @@ impl SimulationFrame {
             // Claim the target before any fallible encoding so a discarded encoder rolls back
             // earlier emitters too.
             self.target = Some(super::pick_key(ctx.frame));
+            ctx.insert_debug_marker("2d.particles.simulate");
             if recorded.reset {
                 resident.record_reset(ctx.encoder);
             }

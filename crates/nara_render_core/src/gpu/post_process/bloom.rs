@@ -170,6 +170,13 @@ impl BloomPipelines {
         velocity: Option<GraphTexture<'_>>,
         settings: &TargetSettings,
     ) -> Result<(), WgpuRenderError> {
+        context.insert_debug_marker(match step {
+            BloomStep::Extract { .. } => "post.bloom.extract",
+            BloomStep::Horizontal => "post.bloom.horizontal",
+            BloomStep::Vertical => "post.bloom.vertical",
+            BloomStep::Downsample { .. } => "post.bloom.downsample",
+            BloomStep::Upsample { .. } => "post.bloom.upsample",
+        });
         let device = context.device;
         match step {
             BloomStep::Extract { mode, .. } => {

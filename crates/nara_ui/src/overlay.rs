@@ -426,6 +426,11 @@ impl RenderPass for FretOverlay {
                 } else {
                     context.begin_color_pass("fret.ui", wgpu::LoadOp::Load)
                 };
+                pass.insert_debug_marker(if draw.depth {
+                    "fret.ui.world"
+                } else {
+                    "fret.ui.screen"
+                });
                 if let Some((_, projection)) = draw.view {
                     pass.set_viewport(x, y, width, height, 0.0, 1.0);
                     let [left, top, width, height] = scissor;

@@ -910,6 +910,7 @@ impl RenderFeature3d for WaterFeature3d {
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
         if !self.draws.is_empty() {
+            pass.insert_debug_marker("world.water.draw");
             let grid_defaults = &self
                 .gpu
                 .as_ref()

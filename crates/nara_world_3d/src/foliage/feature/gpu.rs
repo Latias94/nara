@@ -929,11 +929,21 @@ impl FoliageGpu {
         });
         pass.set_bind_group(0, &*bindings, &[]);
         pass.set_bind_group(1, &scratch.bindings, &[]);
-        for (pipeline, [x, y, z]) in self.compute.iter().zip([
-            [workgroups, 1, 1],
-            dispatch::dispatch_workgroups_1d(1, FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE),
-            [workgroups, 1, 1],
-        ]) {
+        for ((pipeline, [x, y, z]), label) in self
+            .compute
+            .iter()
+            .zip([
+                [workgroups, 1, 1],
+                dispatch::dispatch_workgroups_1d(1, FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE),
+                [workgroups, 1, 1],
+            ])
+            .zip([
+                "world.foliage.cull",
+                "world.foliage.scan",
+                "world.foliage.emit",
+            ])
+        {
+            pass.insert_debug_marker(label);
             pass.set_pipeline(pipeline);
             pass.dispatch_workgroups(x, y, z);
         }
