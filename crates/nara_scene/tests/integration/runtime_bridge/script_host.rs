@@ -263,7 +263,12 @@ fn lifecycle_and_transactional_reload() {
         ScriptLifecycleEvent::UiAction { name: "go".into() },
         ScriptLifecycleEvent::EntityDespawned { entity },
     ] {
-        assert!(host.dispatch_event(world, &event).unwrap().faults.is_empty());
+        assert!(
+            host.dispatch_event(world, &event)
+                .unwrap()
+                .faults
+                .is_empty()
+        );
     }
     let update = host.step_update(world, Duration::from_millis(20)).unwrap();
     assert!(update.faults.is_empty());
@@ -281,7 +286,10 @@ fn lifecycle_and_transactional_reload() {
     module.name = "bad";
     module.fail_restore = true;
     let result = host.reload_module(&id, Box::new(module.clone()), Default::default(), 0, world);
-    assert_eq!(result, Err(GuestScriptError::Guest("restore".into()).into()));
+    assert_eq!(
+        result,
+        Err(GuestScriptError::Guest("restore".into()).into())
+    );
     fixed(&mut host, world, &Default::default()).unwrap();
     module.name = "second";
     module.fail_restore = false;
@@ -321,7 +329,9 @@ fn failed_snapshot_keeps_the_original_module_and_state() {
     let replacement = Box::<Observer>::default();
     assert_eq!(
         host.reload_module(&id, replacement, Default::default(), 1, world),
-        Err(ScriptHostError::Guest(GuestScriptError::Guest("snapshot".into())))
+        Err(ScriptHostError::Guest(GuestScriptError::Guest(
+            "snapshot".into()
+        )))
     );
     fixed(&mut host, world, &Default::default()).unwrap();
     assert_eq!(*log.borrow(), ["counter 1", "counter 2"]);
@@ -346,8 +356,13 @@ fn action_chain_short_circuits_and_falls_back_once_on_fault() {
             intercept: Some(decision),
             ..observer.clone()
         };
-        host.register_module(script_id(name), Box::new(module), Default::default(), priority)
-            .unwrap();
+        host.register_module(
+            script_id(name),
+            Box::new(module),
+            Default::default(),
+            priority,
+        )
+        .unwrap();
     }
     let invoke = |host: &mut GuestScriptHost, world: &mut World| {
         observer.log.borrow_mut().clear();
@@ -359,7 +374,8 @@ fn action_chain_short_circuits_and_falls_back_once_on_fault() {
         Ok(ComponentValue::Bool(true))
     );
     assert_eq!(*observer.log.borrow(), ["before", "override"]);
-    host.unregister_module(&script_id("override"), world).unwrap();
+    host.unregister_module(&script_id("override"), world)
+        .unwrap();
     assert_eq!(
         invoke(&mut host, world).result,
         Err(RuntimeActionError::Handler("blocked".into()))
@@ -414,8 +430,13 @@ fn script_id(name: &str) -> ScriptModuleId {
 }
 
 fn register(host: &mut GuestScriptHost, module: Gameplay) {
-    host.register_module(script_id("gameplay"), Box::new(module), Default::default(), 0)
-        .unwrap();
+    host.register_module(
+        script_id("gameplay"),
+        Box::new(module),
+        Default::default(),
+        0,
+    )
+    .unwrap();
 }
 
 fn reload(

@@ -77,7 +77,10 @@ fn sample_log() -> ReplayLog {
 
 #[test]
 fn log_constructors_and_validation_require_the_current_version() {
-    assert_eq!(ReplayLog::default().schema_version, REPLAY_LOG_SCHEMA_VERSION);
+    assert_eq!(
+        ReplayLog::default().schema_version,
+        REPLAY_LOG_SCHEMA_VERSION
+    );
     assert_eq!(ReplayLog::new().schema_version, REPLAY_LOG_SCHEMA_VERSION);
     let mut log = sample_log();
     for version in [0, 99] {

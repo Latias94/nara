@@ -438,7 +438,9 @@ impl GuestScriptHost {
         world: &mut World,
         delta: Duration,
     ) -> Result<ScriptBatchReport, ScriptHostError> {
-        self.run(world, None, |module, client| module.on_update(delta, client))
+        self.run(world, None, |module, client| {
+            module.on_update(delta, client)
+        })
     }
 
     pub fn dispatch_event(

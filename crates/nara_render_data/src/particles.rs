@@ -58,7 +58,12 @@ impl EmissionState {
         rate: f32,
         max_spawn: u32,
     ) -> EmissionBatch {
-        self.accumulate(delta.as_secs_f64(), delta.as_nanos() as f64, rate, max_spawn)
+        self.accumulate(
+            delta.as_secs_f64(),
+            delta.as_nanos() as f64,
+            rate,
+            max_spawn,
+        )
     }
 
     fn accumulate(&mut self, dt: f64, nanos: f64, rate: f32, max_spawn: u32) -> EmissionBatch {

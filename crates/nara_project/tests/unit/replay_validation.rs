@@ -226,11 +226,12 @@ fn native_probe_helper() {
 
 #[test]
 fn validation_rejects_contradictory_incomplete_and_exhausted_reports() {
-    let log: ReplayLog = serde_json::from_value(serde_json::json!({"schema_version": 1, "ticks": [{
-        "tick": 1, "delta": {"secs": 0, "nanos": 16}, "digest": vec![0; 32],
-        "actions": {"held": [], "edges": []},
-    }]}))
-    .unwrap();
+    let log: ReplayLog =
+        serde_json::from_value(serde_json::json!({"schema_version": 1, "ticks": [{
+            "tick": 1, "delta": {"secs": 0, "nanos": 16}, "digest": vec![0; 32],
+            "actions": {"held": [], "edges": []},
+        }]}))
+        .unwrap();
     let mut report = ReplayVerificationReport {
         schema_version: REPLAY_REPORT_SCHEMA_VERSION,
         tier: ReplayVerificationTier::BitExact,

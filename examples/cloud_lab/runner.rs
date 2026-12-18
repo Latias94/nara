@@ -211,7 +211,13 @@ pub fn verify(dir: Option<PathBuf>) -> Result {
         let mut studio = Studio::new(family, rig);
         studio.paused = true;
         studio.compare = compare;
-        let pixels = run(gpu.clone(), extent, studio, 24, true)?;
+        let frames =
+            if gpu.adapter().get_info().device_type == nara::render_wgpu::wgpu::DeviceType::Cpu {
+                WARMUP + 2
+            } else {
+                24
+            };
+        let pixels = run(gpu.clone(), extent, studio, frames, true)?;
         if pixels.len() != 1280 * 720 * 4 {
             return Err("unexpected capture extent".into());
         }

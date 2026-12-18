@@ -65,6 +65,9 @@ jobs:
           - bucket: ghibli_seasons
             slugs: ghibli_seasons
             cache_key: gallery-showcases-3d
+          - bucket: cloud_lab
+            slugs: cloud_lab
+            cache_key: gallery-showcases-3d
           - bucket: character_physics_showcase
             slugs: character_physics_showcase
             cache_key: gallery-showcases-3d
