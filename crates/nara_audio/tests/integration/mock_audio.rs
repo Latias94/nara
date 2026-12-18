@@ -1749,7 +1749,12 @@ fn bank_slots_follow_voices_through_handle_drop_stop_and_completion() {
     assert!(muted.play_one_shot(&mut mixer, &clips).unwrap().is_none());
     let mut unlimited = AudioClipBank::new([clip]);
     for _ in 0..4 {
-        assert!(unlimited.play_one_shot(&mut mixer, &clips).unwrap().is_some());
+        assert!(
+            unlimited
+                .play_one_shot(&mut mixer, &clips)
+                .unwrap()
+                .is_some()
+        );
     }
 }
 

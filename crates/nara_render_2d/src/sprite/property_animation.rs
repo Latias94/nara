@@ -107,15 +107,16 @@ fn read_sprite_rest(
     field: SpriteField,
 ) -> Result<KeyframeValue, PropertyAnimationError> {
     let hydrated;
-    let sprite = if let Some(sprite) = world.get::<Sprite>(entity) {
-        sprite
-    } else {
-        let source = world.get::<SpriteSource>(entity).ok_or(
-            PropertyAnimationError::MissingComponent(SPRITE_COMPONENT_ID),
-        )?;
-        hydrated = super::hydration::authored_sprite(source);
-        &hydrated
-    };
+    let sprite =
+        if let Some(sprite) = world.get::<Sprite>(entity) {
+            sprite
+        } else {
+            let source = world.get::<SpriteSource>(entity).ok_or(
+                PropertyAnimationError::MissingComponent(SPRITE_COMPONENT_ID),
+            )?;
+            hydrated = super::hydration::authored_sprite(source);
+            &hydrated
+        };
     Ok(match field {
         SpriteField::Size(_) => KeyframeValue::Vec2(sprite.size),
         SpriteField::Tint(_) => KeyframeValue::Color(sprite.material.tint),
@@ -124,11 +125,11 @@ fn read_sprite_rest(
         SpriteField::Layer(_) => KeyframeValue::I64(sprite.layer.into()),
         SpriteField::SortKey(_) => KeyframeValue::I64(sprite.sort_key.into()),
         SpriteField::Anchor(_) => KeyframeValue::Vec2(sprite.anchor.normalized),
-        SpriteField::TextureRegion(_) => KeyframeValue::Vec4(
-            sprite.texture_region.map_or(Vec4::ZERO, |uv| {
+        SpriteField::TextureRegion(_) => {
+            KeyframeValue::Vec4(sprite.texture_region.map_or(Vec4::ZERO, |uv| {
                 Vec4::new(uv.min.x, uv.min.y, uv.size.x, uv.size.y)
-            }),
-        ),
+            }))
+        }
     })
 }
 
@@ -160,12 +161,12 @@ fn prepare_sprite(
                     .set_if_neq(tint),
                 SpriteField::FlipX(x) => sprite.map_unchanged(|s| &mut s.flip_x).set_if_neq(x),
                 SpriteField::FlipY(y) => sprite.map_unchanged(|s| &mut s.flip_y).set_if_neq(y),
-                SpriteField::Layer(layer) => sprite
-                    .map_unchanged(|s| &mut s.layer)
-                    .set_if_neq(layer),
-                SpriteField::SortKey(key) => sprite
-                    .map_unchanged(|s| &mut s.sort_key)
-                    .set_if_neq(key),
+                SpriteField::Layer(layer) => {
+                    sprite.map_unchanged(|s| &mut s.layer).set_if_neq(layer)
+                }
+                SpriteField::SortKey(key) => {
+                    sprite.map_unchanged(|s| &mut s.sort_key).set_if_neq(key)
+                }
                 SpriteField::Anchor(normalized) => sprite
                     .map_unchanged(|s| &mut s.anchor)
                     .set_if_neq(SpriteAnchor { normalized }),

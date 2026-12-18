@@ -742,6 +742,10 @@ impl Drop for GpuCallbackHub {
 pub struct GpuBoundary<'hub>(&'hub GpuCallbackHub);
 
 impl GpuBoundary<'_> {
+    pub(super) fn belongs_to(&self, hub: &GpuCallbackHub) -> bool {
+        std::ptr::eq(self.0, hub)
+    }
+
     /// Checks that the owning epoch has neither been lost nor closed.
     pub fn check_live(&self) -> Result<(), WgpuRenderError> {
         self.0.check_live()

@@ -586,8 +586,14 @@ impl PhysicsWorld2d {
             let order = EntityOrderKey::new(owner, identity);
             if let Some(entry) = self.joints.get_mut(&owner)
                 && entry.spec == joint
-                && self.bodies.get(&joint.first).is_some_and(|body| !body.parked)
-                && self.bodies.get(&joint.second).is_some_and(|body| !body.parked)
+                && self
+                    .bodies
+                    .get(&joint.first)
+                    .is_some_and(|body| !body.parked)
+                && self
+                    .bodies
+                    .get(&joint.second)
+                    .is_some_and(|body| !body.parked)
                 && self.native.impulse_joints.contains(entry.handle)
             {
                 entry.order = order;

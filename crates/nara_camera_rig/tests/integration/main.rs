@@ -40,7 +40,10 @@ fn assert_cut_buffered(app: &nara_app::App, clock: nara_app::SimClock) {
         let messages = world.resource::<Messages<FixedMessage<TimelineCameraCutEvent>>>();
         assert_eq!(messages.len(), 1);
     } else {
-        assert_eq!(world.resource::<Messages<TimelineCameraCutEvent>>().len(), 1);
+        assert_eq!(
+            world.resource::<Messages<TimelineCameraCutEvent>>().len(),
+            1
+        );
     }
 }
 

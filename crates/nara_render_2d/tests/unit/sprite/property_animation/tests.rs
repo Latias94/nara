@@ -30,8 +30,14 @@ fn sprite_rest_before_hydration_matches_the_authored_flip_and_layer() {
         (SpriteField::FlipY(false), KeyframeValue::Bool(true)),
         (SpriteField::Layer(1), KeyframeValue::I64(-8)),
         (SpriteField::SortKey(1), KeyframeValue::I64(0)),
-        (SpriteField::Anchor(Vec2::ONE), KeyframeValue::Vec2(Vec2::ZERO)),
-        (SpriteField::TextureRegion(None), KeyframeValue::Vec4(Vec4::ZERO)),
+        (
+            SpriteField::Anchor(Vec2::ONE),
+            KeyframeValue::Vec2(Vec2::ZERO),
+        ),
+        (
+            SpriteField::TextureRegion(None),
+            KeyframeValue::Vec4(Vec4::ZERO),
+        ),
     ] {
         assert_eq!(read_sprite_rest(&world, entity, field).unwrap(), expected);
     }

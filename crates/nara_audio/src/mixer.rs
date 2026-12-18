@@ -48,8 +48,8 @@ use ducking::{BusFader, BusFaderControl, DuckingInput};
 pub use sends::{AudioSendId, MAX_SEND_TRACKS, ReverbSendConfig, SendPoolConfig};
 use sends::{SendPool, SendRouteControls, SendTap};
 pub use voice::AudioClockMode;
-pub(super) use voice::{RoutedVoice, VoiceActivity};
 use voice::{ClockGate, PauseGate, VoiceConfig, VoiceSlots};
+pub(super) use voice::{RoutedVoice, VoiceActivity};
 
 /// Maximum number of buses below master, including the three built-in buses.
 pub const MAX_AUDIO_BUSES: usize = 128;

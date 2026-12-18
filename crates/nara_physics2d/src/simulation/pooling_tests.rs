@@ -41,7 +41,10 @@ fn parked_body_reuses_both_handles_and_resets_history_across_rollback() {
     let initial = physics.body_pose(entity).unwrap();
     app.world_mut().unwrap().entity_mut(entity).insert(Disabled);
     app.step_fixed(STEP).unwrap();
-    let checkpoint = app.world().resource::<PhysicsWorld2d>().capture_checkpoint();
+    let checkpoint = app
+        .world()
+        .resource::<PhysicsWorld2d>()
+        .capture_checkpoint();
     let timeline = app.capture_fixed_timeline().unwrap();
     let destination = Vec2::new(80.0, 40.0);
     let mut result = None;
@@ -140,10 +143,9 @@ fn repeated_parking_reuses_the_same_slots_and_applies_new_velocity_on_resume() {
             .set_gravity(Vec2::new(0.0, x))
             .unwrap();
         assert!(world.resource::<PhysicsWorld2d>().native.bodies[slots.0].is_sleeping());
-        world.entity_mut(entity).insert((
-            Transform2d::from_xy(x, 0.0),
-            Velocity2d::linear(Vec2::X),
-        ));
+        world
+            .entity_mut(entity)
+            .insert((Transform2d::from_xy(x, 0.0), Velocity2d::linear(Vec2::X)));
         world.entity_mut(entity).remove::<Disabled>();
         app.step_fixed(STEP).unwrap();
         let physics = app.world().resource::<PhysicsWorld2d>();
@@ -182,14 +184,19 @@ fn parking_closes_contacts_sensors_and_areas_once() {
         .id();
     app.step_fixed(STEP).unwrap();
     let world = app.world();
-    assert_eq!(world.resource::<PhysicsWorld2d>().contacts_with(body).len(), 2);
+    assert_eq!(
+        world.resource::<PhysicsWorld2d>().contacts_with(body).len(),
+        2
+    );
     let mut collisions = world
         .resource::<Messages<CollisionEvent2d>>()
         .get_cursor_current();
     let mut sensors = world
         .resource::<Messages<SensorEvent2d>>()
         .get_cursor_current();
-    let mut areas = world.resource::<Messages<PhysicsAreaEvent2d>>().get_cursor();
+    let mut areas = world
+        .resource::<Messages<PhysicsAreaEvent2d>>()
+        .get_cursor();
     assert_eq!(
         areas.read(world.resource()).copied().collect::<Vec<_>>(),
         [PhysicsAreaEvent2d::Entered { area, body }]
@@ -201,8 +208,14 @@ fn parking_closes_contacts_sensors_and_areas_once() {
     assert!(physics.contacts_with(body).is_empty());
     assert!(physics.committed_contacts().is_empty());
     assert!(physics.native.bodies[physics.bodies[&body].handle].is_sleeping());
-    let stopped = collisions.read(world.resource()).copied().collect::<Vec<_>>();
-    assert!(matches!(stopped.as_slice(), [CollisionEvent2d::Stopped { .. }]));
+    let stopped = collisions
+        .read(world.resource())
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        stopped.as_slice(),
+        [CollisionEvent2d::Stopped { .. }]
+    ));
     assert!(stopped[0].matches_pair(body, floor));
     let exited = sensors.read(world.resource()).copied().collect::<Vec<_>>();
     assert!(matches!(exited.as_slice(), [SensorEvent2d::Exited { .. }]));
@@ -250,7 +263,9 @@ fn removing_pooled_components_or_despawning_retires_every_slot() {
     world
         .entity_mut(pooled[3])
         .insert(PhysicsDisablePolicy2d::Retire);
-    world.entity_mut(pooled[4]).remove::<PhysicsDisablePolicy2d>();
+    world
+        .entity_mut(pooled[4])
+        .remove::<PhysicsDisablePolicy2d>();
     app.step_fixed(STEP).unwrap();
     let physics = app.world().resource::<PhysicsWorld2d>();
     assert!(physics.bodies.is_empty());

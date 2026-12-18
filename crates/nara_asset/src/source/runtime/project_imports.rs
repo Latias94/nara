@@ -157,11 +157,14 @@ impl ProjectImports {
                 max_entries: usize::MAX,
                 stop: &mut || Instant::now() >= deadline,
             };
-            match cache.get_or_import_bundle_bounded(&self.registry, bytes, context, &mut options) {
-                Ok((bundle, dependencies, hit)) => {
-                    if !hit && dependencies.is_some() {
-                        disk.gc.request(cache);
-                    }
+            match cache.get_or_import_bundle_observed_with_options(
+                &self.registry,
+                bytes,
+                context,
+                || disk.gc.request(cache),
+                &mut options,
+            ) {
+                Ok((bundle, dependencies, _hit)) => {
                     return Ok((bundle, dependencies));
                 }
                 Err(ImportCacheError::Produce(source)) => {

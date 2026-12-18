@@ -406,17 +406,7 @@ impl GpuContext {
     }
 
     fn validate_owner(&self, owner: &GpuBoundary<'_>) -> Result<(), WgpuRenderError> {
-        const { assert!(size_of::<GpuBoundary<'_>>() == size_of::<&GpuCallbackHub>()) };
-        // SAFETY: work::GpuBoundary contains only a shared GpuCallbackHub reference.
-        // The size assertion leaves no space for padding before or after that field.
-        // Read only the pointer for comparison, without moving the guard or
-        // dereferencing the pointer. Revisit if the private field type changes.
-        let hub = unsafe {
-            std::ptr::from_ref(owner)
-                .cast::<*const GpuCallbackHub>()
-                .read_unaligned()
-        };
-        if !std::ptr::eq(hub, self.callbacks()) {
+        if !owner.belongs_to(self.callbacks()) {
             return Err(WgpuRenderError::Validation(
                 "GPU boundary belongs to a different callback hub".into(),
             ));

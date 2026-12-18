@@ -299,24 +299,7 @@ impl ImportCache {
         self.get_or_import_bundle_observed_with_options(registry, bytes, context, || {}, options)
     }
 
-    pub(crate) fn get_or_import_bundle_observed(
-        &self,
-        registry: &ImporterRegistry,
-        bytes: &[u8],
-        context: &ImportContext<'_>,
-        after_publish: impl FnOnce(),
-    ) -> Result<(ImportedBundle, Option<DependencyManifest>, bool), ImportCacheError<ImportError>>
-    {
-        self.get_or_import_bundle_observed_with_options(
-            registry,
-            bytes,
-            context,
-            after_publish,
-            &mut ImportCacheOptions::unbounded(&mut || false),
-        )
-    }
-
-    fn get_or_import_bundle_observed_with_options(
+    pub(crate) fn get_or_import_bundle_observed_with_options(
         &self,
         registry: &ImporterRegistry,
         bytes: &[u8],

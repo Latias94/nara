@@ -13,6 +13,21 @@ type DisabledBodies<'w, 's> = Query<
     With<nara_ecs::Disabled>,
 >;
 
+type DropThroughs<'w, 's> = Query<'w, 's, (Entity, &'static mut OneWayPassThrough2d)>;
+type StepQueries<'w, 's> = (
+    Query<'w, 's, BodyInput, BodyFilter>,
+    DisabledBodies<'w, 's>,
+    AreaInputs<'w, 's>,
+    DropThroughs<'w, 's>,
+);
+type StepScratch<'w, 's> = (
+    Local<'s, RapierEvents>,
+    Local<'s, Vec<Entity>>,
+    Local<'s, Vec<RigidBodyHandle>>,
+    Local<'s, RejectionWarnings>,
+    &'w Entities,
+);
+
 // Keep the solver's runtime fallback in ECS index order, including slot reuse.
 pub(super) fn registration_order(key: BodyOrder) -> (Option<u32>, BodyOrder) {
     let index = match key.0 {
@@ -25,22 +40,11 @@ pub(super) fn registration_order(key: BodyOrder) -> (Option<u32>, BodyOrder) {
 pub(crate) fn step_physics(
     (time, settings): (Res<FixedTime>, Res<PhysicsInterpolationSettings>),
     (mut physics, mut edits): (ResMut<PhysicsWorld2d>, dirty::BodyEdits),
-    (bodies, disabled, area_inputs, mut drop_throughs): (
-        Query<BodyInput, BodyFilter>,
-        DisabledBodies,
-        AreaInputs,
-        Query<(Entity, &mut OneWayPassThrough2d)>,
-    ),
+    (bodies, disabled, area_inputs, mut drop_throughs): StepQueries,
     joints: Query<(Entity, &Joint2d, Option<&EntityIdentity>)>,
     mut messages: PhysicsMessages2d<'_>,
     mut commands: Commands,
-    (mut events, mut ordered, mut parked, mut warnings, entities): (
-        Local<RapierEvents>,
-        Local<Vec<Entity>>,
-        Local<Vec<RigidBodyHandle>>,
-        Local<RejectionWarnings>,
-        &Entities,
-    ),
+    (mut events, mut ordered, mut parked, mut warnings, entities): StepScratch,
 ) {
     let physics = &mut *physics;
     let changes = edits.collect(physics, &bodies, settings.is_changed());

@@ -83,7 +83,9 @@ fn sprite_clip_and_override_layer_apply_and_restore_every_runtime_field() {
         texture_region: Some(region),
         ..rest.clone()
     };
-    let direct = world.spawn((rest.clone(), AnimationPlayer::new(handle))).id();
+    let direct = world
+        .spawn((rest.clone(), AnimationPlayer::new(handle)))
+        .id();
     let base = clip(
         world,
         vec![track(
