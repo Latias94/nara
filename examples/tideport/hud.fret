@@ -1,0 +1,78 @@
+@fret(1)
+
+extern readonly countdown: String = "tideport.countdown"
+extern readonly tide: String = "tideport.tide"
+extern readonly bridge: String = "tideport.bridge"
+extern readonly train: String = "tideport.train"
+extern readonly ferry: String = "tideport.ferry"
+extern readonly residents: String = "tideport.residents"
+extern readonly lod: String = "tideport.lod"
+extern readonly controls: String = "tideport.controls"
+
+action bridge_toggle() = "tideport.bridge_toggle"
+action camera_overview() = "tideport.camera_overview"
+action camera_bridge() = "tideport.camera_bridge"
+action camera_train() = "tideport.camera_train"
+action camera_resident() = "tideport.camera_resident"
+
+skin Panel {
+    margin: 16px
+    w: 390px
+    pad: 14px
+    gap: 6px
+    bg: #101c27e8
+    border_width: 1px
+    border_color: #91b7c2
+    radius: 8px
+    color: #edf6f4
+}
+
+skin Button {
+    bg: #263d4a
+    color: #edf6f4
+    border_width: 1px
+    border_color: #668894
+    radius: 4px
+    font_size: 12px
+    when .hover { bg: #385c6b }
+    when .pressed { bg: #4f7d8b }
+}
+
+component Label(value: String) {
+    text(value, color: #edf6f4, font_size: 12px, hit: .none)
+}
+
+export component TideportHud() {
+    col(skin: Panel) {
+        row(gap: 9px) {
+            text("TIDEPORT", color: #f3c876, font_size: 17px, font_weight: 700)
+            text(countdown, color: #f3c876, font_size: 17px, font_weight: 700)
+        }
+        Label(value: tide)
+        Label(value: bridge)
+        Label(value: train)
+        Label(value: ferry)
+        Label(value: residents)
+        Label(value: lod)
+        row(gap: 5px) {
+            button(key: "bridge", label: "Bridge", skin: Button, w: 82px, h: 25px) {
+                on click => emit bridge_toggle()
+            }
+            button(key: "overview", label: "1 Overview", skin: Button, w: 92px, h: 25px) {
+                on click => emit camera_overview()
+            }
+            button(key: "bridge_view", label: "2 Harbor", skin: Button, w: 82px, h: 25px) {
+                on click => emit camera_bridge()
+            }
+            button(key: "train_view", label: "3 Train", skin: Button, w: 74px, h: 25px) {
+                on click => emit camera_train()
+            }
+        }
+        row(gap: 5px) {
+            button(key: "resident_view", label: "4 Resident", skin: Button, w: 92px, h: 25px) {
+                on click => emit camera_resident()
+            }
+            Label(value: controls)
+        }
+    }
+}
