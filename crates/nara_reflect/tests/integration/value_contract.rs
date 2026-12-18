@@ -737,6 +737,61 @@ fn member_writes_keep_native_runtime_state_through_staged_updates() {
     );
 }
 
+#[test]
+fn erased_writes_validate_the_complete_candidate_before_mutating_the_world() {
+    use nara_ecs::World;
+    use nara_reflect::SchemaPropertyOps;
+
+    #[derive(Component, Schema)]
+    #[schema(id = "nara.test.Interval", version = 1, validate = Self::validate)]
+    struct Interval {
+        low: u32,
+        high: u32,
+        #[schema(skip)]
+        cache: u32,
+    }
+
+    impl Interval {
+        fn validate(&self) -> Result<(), ComponentCodecError> {
+            if self.low > self.high {
+                return Err(ComponentCodecError::Message("inverted interval".into()));
+            }
+            Ok(())
+        }
+    }
+
+    const OPS: SchemaPropertyOps = SchemaPropertyOps::of::<Interval>();
+    let mut world = World::new();
+    let entity = world
+        .spawn(Interval {
+            low: 1,
+            high: 2,
+            cache: 42,
+        })
+        .id();
+    let low: ComponentFieldPath = "low".parse().unwrap();
+    let high: ComponentFieldPath = "high".parse().unwrap();
+    let before = OPS.capture_restore(&world, entity).unwrap();
+    assert!(
+        OPS.write_field(&mut world, entity, &low, ComponentValue::U64(3))
+            .is_err()
+    );
+    let mut edits = [
+        (low.clone(), ComponentValue::U64(3)),
+        (high, ComponentValue::U64(4)),
+    ];
+    OPS.write_fields(&mut world, entity, &edits).unwrap();
+    edits[0].1 = ComponentValue::U64(6);
+    edits[1].1 = ComponentValue::U64(5);
+    assert!(OPS.write_fields(&mut world, entity, &edits).is_err());
+    let current = world.get::<Interval>(entity).unwrap();
+    assert_eq!((current.low, current.high, current.cache), (3, 4, 42));
+    world.entity_mut(entity).remove::<Interval>();
+    before(&mut world);
+    let restored = world.get::<Interval>(entity).unwrap();
+    assert_eq!((restored.low, restored.high, restored.cache), (1, 2, 0));
+}
+
 #[derive(SchemaValue)]
 enum RangedPayload {
     #[schema(discriminant = 1)]

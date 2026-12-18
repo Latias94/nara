@@ -50,38 +50,57 @@ impl RegisterSchema for App {
     fn register_schema<T: Component + Schema>(
         &mut self,
     ) -> Result<&mut Self, SchemaRegistrationError> {
-        let mut registry = self
-            .world_mut()?
-            .get_resource_mut::<RegisteredSchemas>()
-            .ok_or(SchemaRegistrationError::MissingRegistry)?;
-        let schema = T::type_schema()?;
-        if schema.id().as_str() != T::COMPONENT_ID {
-            return Err(SchemaRegistrationError::ComponentIdMismatch {
-                expected: T::COMPONENT_ID,
-                actual: schema.id().clone(),
-            });
-        }
-        registry.0.insert(schema)?;
-        Ok(self)
+        register_schema(self, T::COMPONENT_ID, T::type_schema)
     }
 
     fn ensure_schema<T: Component + Schema>(
         &mut self,
     ) -> Result<&mut Self, SchemaRegistrationError> {
-        let catalog =
-            component_registry(self.world()).ok_or(SchemaRegistrationError::MissingRegistry)?;
-        if let Some(existing) = catalog.get(T::COMPONENT_ID) {
-            let mut expected = T::type_schema()?;
-            expected.canonicalize();
-            if *existing == expected {
-                return Ok(self);
-            }
-            return Err(ComponentRegistryError::DuplicateComponentId(existing.id().clone()).into());
-        }
-        self.register_schema::<T>()
+        ensure_schema(self, T::COMPONENT_ID, T::type_schema)
     }
 }
 
+type BuildSchema = fn() -> Result<crate::TypeSchema, ComponentCodecError>;
+
+#[inline(never)]
+fn register_schema<'a>(
+    app: &'a mut App,
+    id: &'static str,
+    build: BuildSchema,
+) -> Result<&'a mut App, SchemaRegistrationError> {
+    let mut registry = app
+        .world_mut()?
+        .get_resource_mut::<RegisteredSchemas>()
+        .ok_or(SchemaRegistrationError::MissingRegistry)?;
+    let schema = build()?;
+    if schema.id().as_str() != id {
+        return Err(SchemaRegistrationError::ComponentIdMismatch {
+            expected: id,
+            actual: schema.id().clone(),
+        });
+    }
+    registry.0.insert(schema)?;
+    Ok(app)
+}
+
+#[inline(never)]
+fn ensure_schema<'a>(
+    app: &'a mut App,
+    id: &'static str,
+    build: BuildSchema,
+) -> Result<&'a mut App, SchemaRegistrationError> {
+    let catalog =
+        component_registry(app.world()).ok_or(SchemaRegistrationError::MissingRegistry)?;
+    if let Some(existing) = catalog.get(id) {
+        let mut expected = build()?;
+        expected.canonicalize();
+        if *existing == expected {
+            return Ok(app);
+        }
+        return Err(ComponentRegistryError::DuplicateComponentId(existing.id().clone()).into());
+    }
+    register_schema(app, id, build)
+}
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaRegistrationError {
     #[error("the app has no component registry")]

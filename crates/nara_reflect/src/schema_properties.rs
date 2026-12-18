@@ -57,37 +57,95 @@ impl<T: Schema> SchemaPropertyValues for T {
         staged: &mut Option<ComponentValue>,
         defer_validation: bool,
     ) -> Result<(), ComponentCodecError> {
-        let schema = T::type_schema()?;
-        if defer_validation {
-            self.prepare_field_write_unvalidated(path, value, &schema, staged)?;
-        } else {
-            self.prepare_field_write(path, value, &schema, staged)?;
-        }
-        Ok(())
+        stage_field(self, path, value, staged, defer_validation)
     }
 }
 
-type ReadComponent = fn(&World, Entity) -> Option<&dyn SchemaPropertyValues>;
+// Native codecs additionally provide a snapshot and preparation against a shared schema.
+pub(crate) trait NativeValues: SchemaPropertyValues {
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError>;
+    fn check(
+        &self,
+        edit: Edit<'_>,
+        schema: &TypeSchema,
+        staged: &mut Option<ComponentValue>,
+    ) -> Result<(), ComponentCodecError>;
+}
+
+impl<T: Schema> NativeValues for T {
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        self.encode_component()
+    }
+
+    fn check(
+        &self,
+        edit: Edit<'_>,
+        schema: &TypeSchema,
+        staged: &mut Option<ComponentValue>,
+    ) -> Result<(), ComponentCodecError> {
+        edit.prepare(self, schema, staged).map(drop)
+    }
+}
+
+pub(crate) struct Edit<'a> {
+    path: &'a ComponentFieldPath,
+    value: ComponentValue,
+    deferred: bool,
+}
+
+impl Edit<'_> {
+    fn prepare<T: Schema>(
+        self,
+        component: &T,
+        schema: &TypeSchema,
+        staged: &mut Option<ComponentValue>,
+    ) -> Result<Option<crate::authoring::PreparedValueWrite<T>>, ComponentCodecError> {
+        let prepare = if self.deferred {
+            T::prepare_field_write_unvalidated
+        } else {
+            T::prepare_field_write
+        };
+        prepare(component, self.path, self.value, schema, staged)
+    }
+}
+
+#[inline(never)]
+fn stage_field(
+    component: &dyn NativeValues,
+    path: &ComponentFieldPath,
+    value: ComponentValue,
+    staged: &mut Option<ComponentValue>,
+    deferred: bool,
+) -> Result<(), ComponentCodecError> {
+    let schema = component.schema()?;
+    component.check(
+        Edit {
+            path,
+            value,
+            deferred,
+        },
+        &schema,
+        staged,
+    )
+}
+
+type ReadComponent = fn(&World, Entity) -> Option<&dyn NativeValues>;
 type RestoreComponent = Box<dyn FnOnce(&mut World)>;
-type CaptureRestore = fn(&World, Entity) -> Result<RestoreComponent, SchemaPropertyError>;
-type ValidateCandidate = fn(&ComponentValue) -> Result<(), SchemaPropertyError>;
-type WriteField =
-    fn(&mut World, Entity, &ComponentFieldPath, ComponentValue) -> Result<(), SchemaPropertyError>;
-type WriteFields = fn(
-    &mut World,
-    Entity,
-    &[(ComponentFieldPath, ComponentValue)],
-) -> Result<(), SchemaPropertyError>;
+type DecodeRestore = fn(Entity, &ComponentValue) -> Result<RestoreComponent, ComponentCodecError>;
+enum Edits<'a> {
+    Single(&'a ComponentFieldPath, ComponentValue),
+    Batch(&'a [(ComponentFieldPath, ComponentValue)]),
+}
+type Write = fn(&mut World, Entity, Edits<'_>) -> Result<(), SchemaPropertyError>;
 
 /// Type-erased native access to the fields of a registered Schema component.
 #[derive(Clone, Copy)]
 pub struct SchemaPropertyOps {
     component: &'static str,
     read: ReadComponent,
-    capture: CaptureRestore,
-    validate: ValidateCandidate,
-    write: WriteField,
-    write_batch: WriteFields,
+    restore: DecodeRestore,
+    schema: fn() -> Result<TypeSchema, ComponentCodecError>,
+    write: Write,
 }
 
 impl SchemaPropertyOps {
@@ -96,10 +154,9 @@ impl SchemaPropertyOps {
         Self {
             component: T::COMPONENT_ID,
             read: |world, entity| world.get::<T>(entity).map(|value| value as _),
-            capture: capture_restore::<T>,
-            validate: validate_candidate::<T>,
-            write: write_field::<T>,
-            write_batch: write_fields::<T>,
+            restore: decode_restore::<T>,
+            schema: T::type_schema,
+            write: write_native::<T>,
         }
     }
 
@@ -108,7 +165,9 @@ impl SchemaPropertyOps {
         world: &World,
         entity: Entity,
     ) -> Result<&dyn SchemaPropertyValues, SchemaPropertyError> {
-        (self.read)(world, entity).ok_or(SchemaPropertyError::MissingComponent(self.component))
+        let native = (self.read)(world, entity)
+            .ok_or(SchemaPropertyError::MissingComponent(self.component))?;
+        Ok(native)
     }
 
     /// Captures the encoded component for reinsertion if a subsequent hook removes it.
@@ -117,12 +176,16 @@ impl SchemaPropertyOps {
         world: &World,
         entity: Entity,
     ) -> Result<RestoreComponent, SchemaPropertyError> {
-        (self.capture)(world, entity)
+        let component = (self.read)(world, entity)
+            .ok_or(SchemaPropertyError::MissingComponent(self.component))?;
+        Ok((self.restore)(entity, &component.encode()?)?)
     }
 
     /// Validates a staged candidate value against this component's native Schema.
     pub fn validate_candidate(self, candidate: &ComponentValue) -> Result<(), SchemaPropertyError> {
-        (self.validate)(candidate)
+        let schema = (self.schema)()?;
+        validate_component_value(&schema, candidate)?;
+        Ok(())
     }
 
     pub fn write_field(
@@ -132,7 +195,7 @@ impl SchemaPropertyOps {
         path: &ComponentFieldPath,
         value: ComponentValue,
     ) -> Result<(), SchemaPropertyError> {
-        (self.write)(world, entity, path, value)
+        (self.write)(world, entity, Edits::Single(path, value))
     }
 
     /// Validates the combined candidate against the live component, then commits its fields.
@@ -142,22 +205,15 @@ impl SchemaPropertyOps {
         entity: Entity,
         entries: &[(ComponentFieldPath, ComponentValue)],
     ) -> Result<(), SchemaPropertyError> {
-        (self.write_batch)(world, entity, entries)
+        (self.write)(world, entity, Edits::Batch(entries))
     }
 }
 
-fn validate_candidate<T: Schema>(candidate: &ComponentValue) -> Result<(), SchemaPropertyError> {
-    let schema = T::type_schema()?;
-    validate_component_value(&schema, candidate)?;
-    Ok(())
-}
-
-fn capture_restore<T: Component + Schema>(
-    world: &World,
+fn decode_restore<T: Component + Schema>(
     entity: Entity,
-) -> Result<RestoreComponent, SchemaPropertyError> {
-    let component = native::<T>(world, entity)?;
-    let before = T::decode_component((&component.encode_component()?).into())?;
+    encoded: &ComponentValue,
+) -> Result<RestoreComponent, ComponentCodecError> {
+    let before = T::decode_component(encoded.into())?;
     Ok(Box::new(move |world| {
         if let Ok(mut target) = world.get_entity_mut(entity)
             && !target.contains::<T>()
@@ -167,43 +223,33 @@ fn capture_restore<T: Component + Schema>(
     }))
 }
 
-fn write_field<T: Component + Schema>(
+// Keep typed closures together. Erasing each prepared write individually
+// would add a second box and a downcast per animation field.
+fn write_native<T: Component + Schema>(
     world: &mut World,
     entity: Entity,
-    path: &ComponentFieldPath,
-    value: ComponentValue,
+    edits: Edits<'_>,
 ) -> Result<(), SchemaPropertyError> {
-    let component = native::<T>(world, entity)?;
-    let schema = T::type_schema()?;
-    if let Some(write) = component.prepare_field_write(path, value, &schema, &mut None)? {
-        apply_native::<T>(world, entity, write)?;
-    }
-    Ok(())
-}
-
-fn write_fields<T: Component + Schema>(
-    world: &mut World,
-    entity: Entity,
-    entries: &[(ComponentFieldPath, ComponentValue)],
-) -> Result<(), SchemaPropertyError> {
-    let component = native::<T>(world, entity)?;
-    let schema = T::type_schema()?;
-    let mut staged = Some(component.encode_component()?);
-    let mut writes = Vec::with_capacity(entries.len());
-    for (path, value) in entries {
-        writes.extend(component.prepare_field_write_unvalidated(
-            path,
-            value.clone(),
-            &schema,
-            &mut staged,
-        )?);
-    }
-    if let Some(candidate) = staged.as_ref() {
-        validate_component_value(&schema, candidate)?;
-    }
-    if !writes.is_empty() {
+    let component = world
+        .get::<T>(entity)
+        .ok_or(SchemaPropertyError::MissingComponent(T::COMPONENT_ID))?;
+    // A single edit needs no allocation beyond its prepared closure.
+    let mut first = None;
+    let mut rest = Vec::new();
+    prepare_edits(component, edits, &mut |edit, schema, staged| {
+        if let Some(write) = edit.prepare(component, schema, staged)? {
+            if first.is_none() {
+                first = Some(write);
+            } else {
+                rest.push(write);
+            }
+        }
+        Ok(())
+    })?;
+    if let Some(first) = first {
         apply_native::<T>(world, entity, move |component| {
-            for write in writes {
+            first(component);
+            for write in rest {
                 write(component);
             }
         })?;
@@ -211,10 +257,45 @@ fn write_fields<T: Component + Schema>(
     Ok(())
 }
 
-fn native<T: Component + Schema>(world: &World, entity: Entity) -> Result<&T, SchemaPropertyError> {
-    world
-        .get::<T>(entity)
-        .ok_or(SchemaPropertyError::MissingComponent(T::COMPONENT_ID))
+type Prepare<'a> = dyn FnMut(Edit<'_>, &TypeSchema, &mut Option<ComponentValue>) -> Result<(), ComponentCodecError>
+    + 'a;
+
+#[inline(never)]
+fn prepare_edits(
+    component: &dyn NativeValues,
+    edits: Edits<'_>,
+    prepare: &mut Prepare<'_>,
+) -> Result<(), ComponentCodecError> {
+    let schema = component.schema()?;
+    match edits {
+        Edits::Single(path, value) => prepare(
+            Edit {
+                path,
+                value,
+                deferred: false,
+            },
+            &schema,
+            &mut None,
+        ),
+        Edits::Batch(entries) => {
+            let mut staged = Some(component.encode()?);
+            for (path, value) in entries {
+                prepare(
+                    Edit {
+                        path,
+                        value: value.clone(),
+                        deferred: true,
+                    },
+                    &schema,
+                    &mut staged,
+                )?;
+            }
+            if let Some(candidate) = staged.as_ref() {
+                validate_component_value(&schema, candidate)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 fn apply_native<T: Component + Schema>(

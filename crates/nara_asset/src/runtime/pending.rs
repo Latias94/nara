@@ -214,6 +214,17 @@ impl AssetServer {
         check_kind: bool,
         retry_failed: bool,
     ) -> Result<Handle<T>, AssetError> {
+        self.check_product_loader(reference, check_kind, TypeId::of::<T>(), type_name::<T>())?;
+        self.enqueue_validated_product(reference, retry_failed)
+    }
+
+    fn check_product_loader(
+        &self,
+        reference: AssetProductRef,
+        check_kind: bool,
+        asset_type: TypeId,
+        name: &'static str,
+    ) -> Result<(), AssetError> {
         let source = self
             .runtime
             .source
@@ -223,8 +234,8 @@ impl AssetServer {
             .runtime
             .registry
             .loaders
-            .get(&TypeId::of::<T>())
-            .ok_or(AssetError::MissingLoader(type_name::<T>()))?;
+            .get(&asset_type)
+            .ok_or(AssetError::MissingLoader(name))?;
         if (check_kind || source.backend().has_verified_product_kinds())
             && let Some(expected) = loader.0.cooked_kind()
         {
@@ -232,7 +243,7 @@ impl AssetServer {
                 .backend()
                 .validate_product_kind(reference, expected)?;
         }
-        self.enqueue_validated_product(reference, retry_failed)
+        Ok(())
     }
 
     pub(crate) fn enqueue_validated_product<T: Asset>(
@@ -241,29 +252,31 @@ impl AssetServer {
         retry_failed: bool,
     ) -> Result<Handle<T>, AssetError> {
         let handle = self.reserve_product(reference)?;
-        let retry_failed = retry_failed
-            || self
-                .runtime
-                .requests
-                .get(&handle.id())
-                .is_some_and(|request| request.retry_failed);
-        let refresh = self
-            .runtime
-            .requests
-            .get(&handle.id())
-            .is_some_and(|request| request.refresh);
+        self.queue_request(reference, handle.id(), TypeId::of::<T>(), retry_failed);
+        Ok(handle)
+    }
+
+    fn queue_request(
+        &mut self,
+        reference: AssetProductRef,
+        handle: AssetHandleId,
+        asset_type: TypeId,
+        retry_failed: bool,
+    ) {
+        let previous = self.runtime.requests.get(&handle);
+        let retry_failed = retry_failed || previous.is_some_and(|request| request.retry_failed);
+        let refresh = previous.is_some_and(|request| request.refresh);
         self.runtime.requests.insert(
-            handle.id(),
+            handle,
             Request {
                 reference,
-                handle: handle.id(),
-                asset_type: TypeId::of::<T>(),
+                handle,
+                asset_type,
                 requested_at: AssetStates::removal_epoch(),
                 retry_failed,
                 refresh,
             },
         );
-        Ok(handle)
     }
 
     /// Resolves a logical path through the configured source before requesting its UUID.

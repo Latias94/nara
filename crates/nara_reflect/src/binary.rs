@@ -155,6 +155,8 @@ impl PostcardElementBudget {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn field_error(&self, field: &str, error: postcard::Error) -> ComponentCodecError {
         if self.exceeded {
             ElementBudgetExceeded.at_field(field)
@@ -418,6 +420,42 @@ impl<T: Ord + PostcardField> PostcardField for BTreeSet<T> {
     }
 }
 
+/// Object-safe projection of the typed writer used by derived component codecs.
+#[doc(hidden)]
+pub trait WritePostcardField {
+    fn write_field(
+        &self,
+        bytes: &mut Vec<u8>,
+        id: &str,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<(), ComponentCodecError>;
+}
+
+impl<T: PostcardField> WritePostcardField for T {
+    fn write_field(
+        &self,
+        bytes: &mut Vec<u8>,
+        id: &str,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<(), ComponentCodecError> {
+        write_postcard_field_with_budget(bytes, self, id, budget)
+    }
+}
+
+#[doc(hidden)]
+#[inline(never)]
+pub fn encode_postcard_fields(
+    fields: &[(&str, &dyn WritePostcardField)],
+    limits: PostcardLimits,
+) -> Result<Vec<u8>, ComponentCodecError> {
+    let mut bytes = Vec::new();
+    let mut budget = PostcardElementBudget::with_limit(limits.max_elements);
+    for &(id, value) in fields {
+        value.write_field(&mut bytes, id, &mut budget)?;
+    }
+    Ok(bytes)
+}
+
 pub fn write_postcard_field<T: PostcardField>(
     bytes: &mut Vec<u8>,
     value: &T,
@@ -496,8 +534,20 @@ pub fn visit_postcard_field_references_with_demand<T: PostcardField>(
     if !T::HAS_REFERENCES {
         return Ok(());
     }
+    visit_with_demand(&|visitor| value.visit_references(visitor), demand, visit)
+}
+
+type VisitReferences<'a> =
+    dyn Fn(&mut dyn FnMut(PostcardReference)) -> Result<(), ComponentCodecError> + 'a;
+
+#[inline(never)]
+fn visit_with_demand(
+    references: &VisitReferences<'_>,
+    demand: Option<AssetReferenceDemand>,
+    visit: &mut dyn FnMut(PostcardReference),
+) -> Result<(), ComponentCodecError> {
     match demand {
-        Some(override_demand) => value.visit_references(&mut |reference| {
+        Some(override_demand) => references(&mut |reference| {
             let reference = match reference {
                 PostcardReference::Asset { reference, .. } => {
                     PostcardReference::asset(reference, override_demand)
@@ -506,10 +556,12 @@ pub fn visit_postcard_field_references_with_demand<T: PostcardField>(
             };
             visit(reference);
         }),
-        None => value.visit_references(visit),
+        None => references(visit),
     }
 }
 
+#[cold]
+#[inline(never)]
 fn binary_error(field: &str, error: postcard::Error) -> ComponentCodecError {
     ComponentCodecError::invalid_field(field, format!("a typed Postcard value ({error})"))
 }

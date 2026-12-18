@@ -51,6 +51,7 @@ mod authoring;
 #[cfg(feature = "postcard")]
 mod binary;
 mod codec;
+mod descriptors;
 #[cfg(feature = "serde")]
 mod format;
 mod numeric_interval;
@@ -128,11 +129,12 @@ pub mod __macro_support {
     #[cfg(feature = "postcard")]
     pub use crate::binary::{
         PostcardElementBudget, PostcardField, PostcardLimits, PostcardReference, WriteField,
-        check_postcard_choice, finish_postcard, read_postcard_field,
-        read_postcard_field_with_budget, read_tuple_field, visit_postcard_field_references,
-        visit_postcard_field_references_with_demand, write_postcard_field,
-        write_postcard_field_with_budget,
+        WritePostcardField, check_postcard_choice, encode_postcard_fields, finish_postcard,
+        read_postcard_field, read_postcard_field_with_budget, read_tuple_field,
+        visit_postcard_field_references, visit_postcard_field_references_with_demand,
+        write_postcard_field, write_postcard_field_with_budget,
     };
+    pub use crate::descriptors::*;
     pub use crate::{
         AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentEnumVariant,
         ComponentFieldEditorHint, ComponentFieldId, ComponentFieldPath, ComponentFieldPathSegment,

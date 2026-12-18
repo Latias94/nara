@@ -213,14 +213,7 @@ pub enum RuntimeAccessRegistrationError {
     Access(#[from] RuntimeAccessError),
 }
 
-type ReadComponent =
-    fn(&World, Entity, &TypeSchema, &FieldScope) -> Result<ComponentValue, RuntimeAccessError>;
-type ReadField = fn(
-    &World,
-    Entity,
-    &TypeSchema,
-    &ComponentFieldPath,
-) -> Result<ComponentValue, RuntimeAccessError>;
+type ReadComponent = fn(&World, Entity) -> Option<&dyn crate::schema_properties::NativeValues>;
 type WriteField = fn(
     &mut World,
     Entity,
@@ -238,7 +231,6 @@ struct RegisteredComponent {
     permissions: RuntimeComponentPermissions,
     contains: fn(&World, Entity) -> bool,
     read_component: ReadComponent,
-    read_field: ReadField,
     write_field: WriteField,
     insert: InsertComponent,
     remove: RemoveComponent,
@@ -301,9 +293,19 @@ impl RuntimeCapabilities {
         operation: RuntimeAccessOperation,
         fields: &[ComponentFieldPath],
     ) -> Result<ComponentTypeId, RuntimeAccessError> {
-        let component = ComponentTypeId::new(T::COMPONENT_ID);
+        self.check_access(T::COMPONENT_ID, TypeId::of::<T>(), operation, fields)
+    }
+
+    fn check_access(
+        &self,
+        id: &'static str,
+        type_id: TypeId,
+        operation: RuntimeAccessOperation,
+        fields: &[ComponentFieldPath],
+    ) -> Result<ComponentTypeId, RuntimeAccessError> {
+        let component = ComponentTypeId::new(id);
         let allowed = self.components.get(&component).is_some_and(|entry| {
-            if entry.type_id != TypeId::of::<T>() {
+            if entry.type_id != type_id {
                 return false;
             }
             let scope = match operation {
@@ -366,7 +368,8 @@ impl RuntimeCapabilities {
     ) -> Result<ComponentValue, RuntimeAccessError> {
         let entry = self.authorized(world, component, RuntimeAccessOperation::Read, None)?;
         check_entity(world, entity)?;
-        (entry.read_component)(world, entity, &entry.schema, &entry.permissions.read)
+        let native = entry.native(world, entity)?;
+        read_component(native, &entry.schema, &entry.permissions.read)
     }
 
     pub fn read_field(
@@ -379,7 +382,10 @@ impl RuntimeCapabilities {
         let entry = self.authorized(world, component, RuntimeAccessOperation::Read, Some(path))?;
         declared_field(&entry.schema, path)?;
         check_entity(world, entity)?;
-        (entry.read_field)(world, entity, &entry.schema, path)
+        entry
+            .native(world, entity)?
+            .read_field(path)
+            .map_err(|error| codec_error(&entry.schema, error))
     }
 
     pub fn write_field(
@@ -491,35 +497,52 @@ impl RegisteredComponent {
         permissions: RuntimeComponentPermissions,
     ) -> Result<Self, RuntimeAccessRegistrationError> {
         let schema = T::type_schema()?;
-        if schema.id().as_str() != T::COMPONENT_ID {
-            return Err(RuntimeAccessRegistrationError::ComponentIdMismatch {
-                expected: T::COMPONENT_ID,
-                actual: schema.id().clone(),
-            });
-        }
-        validate_schema(&schema)?;
-        if let FieldScope::AllowList(paths) = &permissions.read {
-            for path in paths {
-                declared_field(&schema, path)?;
-            }
-        }
-        if let FieldScope::AllowList(paths) = &permissions.write {
-            for path in paths {
-                editable_field(&schema, path)?;
-            }
-        }
+        validate_registration(T::COMPONENT_ID, &schema, &permissions)?;
         Ok(Self {
             type_id: TypeId::of::<T>(),
             schema,
             permissions,
             contains: |world, entity| world.get::<T>(entity).is_some(),
-            read_component: read_component::<T>,
-            read_field: read_field::<T>,
+            read_component: |world, entity| world.get::<T>(entity).map(|value| value as _),
             write_field: write_field::<T>,
             insert: insert_component::<T>,
             remove: remove_component::<T>,
         })
     }
+
+    fn native<'a>(
+        &self,
+        world: &'a World,
+        entity: Entity,
+    ) -> Result<&'a dyn crate::schema_properties::NativeValues, RuntimeAccessError> {
+        (self.read_component)(world, entity)
+            .ok_or_else(|| RuntimeAccessError::MissingComponent(self.schema.id().clone()))
+    }
+}
+
+fn validate_registration(
+    id: &'static str,
+    schema: &TypeSchema,
+    permissions: &RuntimeComponentPermissions,
+) -> Result<(), RuntimeAccessRegistrationError> {
+    if schema.id().as_str() != id {
+        return Err(RuntimeAccessRegistrationError::ComponentIdMismatch {
+            expected: id,
+            actual: schema.id().clone(),
+        });
+    }
+    validate_schema(schema)?;
+    if let FieldScope::AllowList(paths) = &permissions.read {
+        for path in paths {
+            declared_field(schema, path)?;
+        }
+    }
+    if let FieldScope::AllowList(paths) = &permissions.write {
+        for path in paths {
+            editable_field(schema, path)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_entity(world: &World, entity: Entity) -> Result<(), RuntimeAccessError> {
@@ -554,21 +577,17 @@ fn editable_field(
     Ok(())
 }
 
-fn read_component<T: Component + Schema>(
-    world: &World,
-    entity: Entity,
+fn read_component(
+    component: &dyn crate::schema_properties::NativeValues,
     schema: &TypeSchema,
     scope: &FieldScope,
 ) -> Result<ComponentValue, RuntimeAccessError> {
-    let component = world
-        .get::<T>(entity)
-        .ok_or_else(|| RuntimeAccessError::MissingComponent(schema.id().clone()))?;
     if let FieldScope::AllowList(paths) = scope {
         let values = paths
             .iter()
             .map(|path| {
                 component
-                    .get_field(path)
+                    .read_field(path)
                     .map(|value| (path.to_string(), value))
             })
             .collect::<Result<BTreeMap<_, _>, _>>()
@@ -576,20 +595,7 @@ fn read_component<T: Component + Schema>(
         return Ok(ComponentValue::Map(values));
     }
     component
-        .encode_component()
-        .map_err(|error| codec_error(schema, error))
-}
-
-fn read_field<T: Component + Schema>(
-    world: &World,
-    entity: Entity,
-    schema: &TypeSchema,
-    path: &ComponentFieldPath,
-) -> Result<ComponentValue, RuntimeAccessError> {
-    world
-        .get::<T>(entity)
-        .ok_or_else(|| RuntimeAccessError::MissingComponent(schema.id().clone()))?
-        .get_field(path)
+        .encode()
         .map_err(|error| codec_error(schema, error))
 }
 
@@ -605,21 +611,30 @@ fn write_field<T: Component<Mutability = Mutable> + Schema>(
         .ok_or_else(|| RuntimeAccessError::MissingComponent(schema.id().clone()))?;
     let prepared = component
         .prepare_field_write(path, value, schema, &mut None)
-        .map_err(|error| match error {
-            ComponentCodecError::ReadOnlyField { .. } => RuntimeAccessError::ReadOnlyField {
-                component: schema.id().clone(),
-                path: path.clone(),
-            },
-            ComponentCodecError::InvalidField { .. }
-            | ComponentCodecError::MissingField { .. }
-            | ComponentCodecError::Shape(_)
-            | ComponentCodecError::FieldPath(_) => validation_error(schema, error),
-            _ => codec_error(schema, error),
-        })?;
+        .map_err(|error| write_error(schema, path, error))?;
     if let Some(write) = prepared {
         write(&mut component);
     }
     Ok(())
+}
+
+#[cold]
+fn write_error(
+    schema: &TypeSchema,
+    path: &ComponentFieldPath,
+    error: ComponentCodecError,
+) -> RuntimeAccessError {
+    match error {
+        ComponentCodecError::ReadOnlyField { .. } => RuntimeAccessError::ReadOnlyField {
+            component: schema.id().clone(),
+            path: path.clone(),
+        },
+        ComponentCodecError::InvalidField { .. }
+        | ComponentCodecError::MissingField { .. }
+        | ComponentCodecError::Shape(_)
+        | ComponentCodecError::FieldPath(_) => validation_error(schema, error),
+        _ => codec_error(schema, error),
+    }
 }
 
 fn insert_component<T: Component + Schema>(

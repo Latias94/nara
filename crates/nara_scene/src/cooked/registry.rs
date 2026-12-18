@@ -64,6 +64,36 @@ pub struct CookedRegistry {
     entries: BTreeMap<u64, Entry>,
 }
 
+/// Type-specific operations for a single column.
+pub(crate) struct ComponentRegistration {
+    pub(crate) component: &'static str,
+    schema: fn() -> Result<TypeSchema, ComponentCodecError>,
+    decode: DecodeColumn,
+    #[cfg(feature = "runtime")]
+    native_type: std::any::TypeId,
+    #[cfg(feature = "runtime")]
+    properties: SchemaPropertyOps,
+    #[cfg(feature = "runtime")]
+    pub(crate) cached_schema:
+        fn() -> Result<std::borrow::Cow<'static, TypeSchema>, ComponentCodecError>,
+}
+
+impl ComponentRegistration {
+    pub(crate) const fn of<T: Component + Schema>() -> Self {
+        Self {
+            component: T::COMPONENT_ID,
+            schema: T::type_schema,
+            decode: decode_column::<T>,
+            #[cfg(feature = "runtime")]
+            native_type: std::any::TypeId::of::<T>(),
+            #[cfg(feature = "runtime")]
+            properties: SchemaPropertyOps::of::<T>(),
+            #[cfg(feature = "runtime")]
+            cached_schema: T::cached_type_schema,
+        }
+    }
+}
+
 impl CookedRegistry {
     #[must_use]
     pub fn new() -> Self {
@@ -71,27 +101,41 @@ impl CookedRegistry {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn contains<T: Component + Schema>(&self) -> bool {
+    pub(crate) fn contains_registration(&self, registration: &ComponentRegistration) -> bool {
         self.entries
-            .get(&wire::type_hash(T::COMPONENT_ID))
-            .is_some_and(|entry| entry.native_type == std::any::TypeId::of::<T>())
+            .get(&wire::type_hash(registration.component))
+            .is_some_and(|entry| entry.native_type == registration.native_type)
+    }
+
+    #[cfg(all(feature = "runtime", test))]
+    pub(crate) fn contains<T: Component + Schema>(&self) -> bool {
+        self.contains_registration(&ComponentRegistration::of::<T>())
     }
 
     /// Registers one native schema with a declared Postcard codec under its stable component ID.
     pub fn register<T: Component + Schema>(&mut self) -> Result<&mut Self, CookedSceneError> {
-        let registration = self.prepare_registration::<T>()?;
+        self.register_native(&ComponentRegistration::of::<T>())
+    }
+
+    #[inline(never)]
+    fn register_native(
+        &mut self,
+        native: &ComponentRegistration,
+    ) -> Result<&mut Self, CookedSceneError> {
+        let registration = self.prepare_registration(native)?;
         self.insert_registration(registration);
         Ok(self)
     }
 
-    pub(crate) fn prepare_registration<T: Component + Schema>(
+    pub(crate) fn prepare_registration(
         &self,
+        native: &ComponentRegistration,
     ) -> Result<(u64, Entry), CookedSceneError> {
-        let component = T::COMPONENT_ID;
+        let component = native.component;
         let type_hash = wire::type_hash(component);
         self.check_available(type_hash, component)?;
         let schema =
-            T::type_schema().map_err(|source| CookedSceneError::Schema { component, source })?;
+            (native.schema)().map_err(|source| CookedSceneError::Schema { component, source })?;
         if schema.id().as_str() != component {
             return Err(CookedSceneError::SchemaIdMismatch {
                 expected: component,
@@ -111,16 +155,16 @@ impl CookedRegistry {
             Entry {
                 component,
                 #[cfg(feature = "runtime")]
-                native_type: std::any::TypeId::of::<T>(),
+                native_type: native.native_type,
                 schema_hash: *schema.postcard_schema_hash().as_bytes(),
                 has_references: schema.fields().iter().any(|field| {
                     field.has_capability(ComponentCapability::AssetRef)
                         || field.has_capability(ComponentCapability::EntityRef)
                 }),
                 schema: Arc::new(schema.clone()),
-                decode: decode_column::<T>,
+                decode: native.decode,
                 #[cfg(feature = "runtime")]
-                properties: SchemaPropertyOps::of::<T>(),
+                properties: native.properties,
             },
         ))
     }
@@ -322,18 +366,48 @@ fn decode_column<T: Component + Schema>(
     entry: &Entry,
     prefab: Option<&PrefabPreparation<'_>>,
 ) -> Result<Box<dyn ReadyColumn>, CookedSceneError> {
-    Ok(Box::new(TypedColumn(decode_rows::<T>(
-        scene, column, entry, prefab,
-    )?)))
+    let mut values = TypedColumn::<T>(wire::reserved(column.row_count)?);
+    decode_rows(scene, column, entry, prefab, &mut values)?;
+    Ok(Box::new(values))
 }
 
-fn decode_rows<T: Schema>(
+// Keep rows contiguous and typed. Only the codec and the destination depend on T.
+trait RowDecoder {
+    fn push(&mut self, index: usize, payload: &[u8]) -> Result<(), ComponentCodecError>;
+    fn visit(&self, visit: &mut dyn FnMut(PostcardReference)) -> Result<(), ComponentCodecError>;
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError>;
+    fn replace(&mut self, payload: &[u8]) -> Result<(), ComponentCodecError>;
+}
+
+impl<T: Schema> RowDecoder for TypedColumn<T> {
+    fn push(&mut self, index: usize, payload: &[u8]) -> Result<(), ComponentCodecError> {
+        self.0.push((index, T::decode_postcard(payload)?));
+        Ok(())
+    }
+    fn visit(&self, visit: &mut dyn FnMut(PostcardReference)) -> Result<(), ComponentCodecError> {
+        self.0
+            .last()
+            .expect("decoded row")
+            .1
+            .visit_postcard_references(visit)
+    }
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        self.0.last().expect("decoded row").1.encode_component()
+    }
+    fn replace(&mut self, payload: &[u8]) -> Result<(), ComponentCodecError> {
+        self.0.last_mut().expect("decoded row").1 = T::decode_postcard(payload)?;
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn decode_rows(
     scene: &CookedRows<'_>,
     column: &Column<'_>,
     entry: &Entry,
     prefab: Option<&PrefabPreparation<'_>>,
-) -> Result<Vec<(usize, T)>, CookedSceneError> {
-    let mut values = wire::reserved(column.row_count)?;
+    rows: &mut dyn RowDecoder,
+) -> Result<(), CookedSceneError> {
     let remap = prefab.and_then(|prefab| prefab.remap.as_ref());
     column.read_rows(scene.entities.len(), |index, payload| {
         let entity = scene.entities[index].id;
@@ -342,56 +416,55 @@ fn decode_rows<T: Schema>(
             entity,
             source,
         };
-        let mut component = T::decode_postcard(payload).map_err(invalid)?;
+        rows.push(index, payload).map_err(invalid)?;
         let mount_fields = prefab.and_then(|prefab| prefab.mount_fields(column.type_hash, index));
         let mut missing = None;
         let mut changed = false;
         if entry.has_references {
-            component
-                .visit_postcard_references(&mut |reference| {
-                    if missing.is_some() {
-                        return;
+            rows.visit(&mut |reference| {
+                if missing.is_some() {
+                    return;
+                }
+                missing = match reference {
+                    PostcardReference::Asset {
+                        reference: asset,
+                        demand,
+                    } => {
+                        let listed = match demand {
+                            AssetReferenceDemand::Immediate => {
+                                scene.assets.binary_search(&asset).is_ok()
+                            }
+                            AssetReferenceDemand::Deferred => {
+                                scene.assets.binary_search(&asset).is_ok()
+                                    || scene.deferred_assets.binary_search(&asset).is_ok()
+                            }
+                        };
+                        (!listed).then_some(CookedSceneError::MissingAssetReference {
+                            component: entry.component,
+                            entity,
+                            asset,
+                        })
                     }
-                    missing = match reference {
-                        PostcardReference::Asset {
-                            reference: asset,
-                            demand,
-                        } => {
-                            let listed = match demand {
-                                AssetReferenceDemand::Immediate => {
-                                    scene.assets.binary_search(&asset).is_ok()
-                                }
-                                AssetReferenceDemand::Deferred => {
-                                    scene.assets.binary_search(&asset).is_ok()
-                                        || scene.deferred_assets.binary_search(&asset).is_ok()
-                                }
-                            };
-                            (!listed).then_some(CookedSceneError::MissingAssetReference {
-                                component: entry.component,
-                                entity,
-                                asset,
-                            })
-                        }
-                        PostcardReference::Entity(target) if !scene.contains_entity(target) => {
-                            Some(CookedSceneError::MissingEntityReference {
-                                component: entry.component,
-                                entity,
-                                target,
-                            })
-                        }
-                        PostcardReference::Entity(target) => {
-                            changed |= remap.is_some_and(|remap| remap.ids[&target] != target);
-                            None
-                        }
-                    };
-                })
-                .map_err(invalid)?;
+                    PostcardReference::Entity(target) if !scene.contains_entity(target) => {
+                        Some(CookedSceneError::MissingEntityReference {
+                            component: entry.component,
+                            entity,
+                            target,
+                        })
+                    }
+                    PostcardReference::Entity(target) => {
+                        changed |= remap.is_some_and(|remap| remap.ids[&target] != target);
+                        None
+                    }
+                };
+            })
+            .map_err(invalid)?;
             if let Some(error) = missing {
                 return Err(error);
             }
         }
         if changed || mount_fields.is_some() {
-            let mut value = component.encode_component().map_err(invalid)?;
+            let mut value = rows.encode().map_err(invalid)?;
             if let Some(remap) = remap {
                 visit_entity_references_mut(&mut value, |id| {
                     if let Some(&derived) = remap.ids.get(id) {
@@ -425,11 +498,9 @@ fn decode_rows<T: Schema>(
                     .schema
                     .encode_postcard_value(&value)
                     .map_err(invalid)?;
-                component = T::decode_postcard(&payload).map_err(invalid)?;
+                rows.replace(&payload).map_err(invalid)?;
             }
         }
-        values.push((index, component));
         Ok(())
-    })?;
-    Ok(values)
+    })
 }
