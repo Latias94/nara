@@ -11,12 +11,14 @@ pub mod diagnostics;
 #[cfg(feature = "delivery")]
 pub mod external_importer;
 mod heightfield;
+pub mod import_2d;
 #[cfg(feature = "delivery")]
 pub mod preview;
 pub mod process;
 pub mod project;
 pub mod schema;
 pub mod source;
+pub mod sprite_atlas;
 mod tabular;
 #[cfg(feature = "test-fixtures")]
 pub mod test_fixtures;

@@ -1,0 +1,210 @@
+//! Bounded import of embedded 2D authoring data. No paths in a document are opened.
+//!
+//! Inputs are limited to 8 MiB and 524,288 JSON values. Each grid admits at most
+//! 262,144 cells and dimensions up to 16,384. No allocation is sized from declared
+//! dimensions or tile counts until their geometry has been validated.
+
+use nara_asset::{
+    image::SamplerDescriptor,
+    tilemap::{MAX_TILESET_TILES, TileAtlasLayout, TileDefinition, TileSetAsset},
+};
+use nara_core::{AssetId, Vec2};
+use nara_render_data::animation::{ClipError, MAX_CLIPS, MAX_TOTAL_FRAMES};
+use serde::{
+    Deserialize,
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+};
+use std::fmt;
+
+mod aseprite;
+mod ldtk;
+mod tiled;
+pub use aseprite::*;
+pub use ldtk::*;
+pub use tiled::*;
+
+pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ELEMENTS: usize = 524_288;
+const MAX_CELLS: usize = 262_144;
+const MAX_SIDE: u32 = 16_384;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Import2dError {
+    #[error("JSON source exceeds {MAX_SOURCE_BYTES} bytes")]
+    SourceTooLarge,
+    #[error("invalid authoring JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid 2D data: {0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Animation(#[from] ClipError),
+}
+
+use Import2dError::Invalid;
+
+// Count the complete tree (including ignored fields and arbitrary entity values) before
+// allocating collections. This also bounds many individually small nested arrays.
+struct Budget<'a> {
+    remaining: &'a mut usize,
+    limit: usize,
+    depth: u8,
+}
+
+impl<'de> DeserializeSeed<'de> for Budget<'_> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        if self.depth > 48 {
+            return Err(de::Error::custom("JSON nesting limit exceeded"));
+        }
+        *self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| de::Error::custom("JSON element budget exceeded"))?;
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Budget<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("bounded JSON")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut count = 0;
+        while seq
+            .next_element_seed(Budget {
+                remaining: self.remaining,
+                limit: MAX_CELLS,
+                depth: self.depth + 1,
+            })?
+            .is_some()
+        {
+            count += 1;
+            if count > self.limit {
+                return Err(de::Error::custom("array length limit exceeded"));
+            }
+        }
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut count = 0;
+        while let Some(key) = map.next_key::<String>()? {
+            count += 1;
+            if count > self.limit || key.len() > 4096 {
+                return Err(de::Error::custom("object limit exceeded"));
+            }
+            let limit = match key.as_str() {
+                "frames" => MAX_TOTAL_FRAMES,
+                "frameTags" => MAX_CLIPS,
+                "layers" | "layerInstances" | "tilesets" | "levels" | "properties"
+                | "fieldInstances" => 1024,
+                "slices" | "keys" => 4096,
+                "objects" | "entityInstances" => 16_384,
+                _ => MAX_CELLS,
+            };
+            map.next_value_seed(Budget {
+                remaining: self.remaining,
+                limit,
+                depth: self.depth + 1,
+            })?;
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+fn parse<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, Import2dError> {
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(Import2dError::SourceTooLarge);
+    }
+    let mut remaining = MAX_ELEMENTS;
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    Budget {
+        remaining: &mut remaining,
+        limit: MAX_CELLS,
+        depth: 0,
+    }
+    .deserialize(&mut parser)?;
+    parser.end()?;
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+fn dimensions(w: u32, h: u32) -> Result<(), Import2dError> {
+    if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
+        return Err(Invalid("dimensions outside 1..=16384"));
+    }
+    Ok(())
+}
+
+fn cells(w: u32, h: u32) -> Result<usize, Import2dError> {
+    dimensions(w, h)?;
+    if (w * h) as usize > MAX_CELLS {
+        return Err(Invalid("layer exceeds cell budget"));
+    }
+    Ok((w * h) as usize)
+}
+
+/// Regular grid geometry shared by embedded Tiled and LDtk tilesets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TilesetGrid {
+    pub tile_size: [u32; 2],
+    pub columns: u32,
+    pub rows: u32,
+    pub tile_count: u32,
+    pub margin: u32,
+    pub spacing: u32,
+}
+
+impl TilesetGrid {
+    fn layout(&self) -> Result<TileAtlasLayout, Import2dError> {
+        let [w, h] = self.tile_size;
+        dimensions(w, h)?;
+        dimensions(self.columns, self.rows)?;
+        if self.margin > MAX_SIDE
+            || self.spacing > MAX_SIDE
+            || self.tile_count == 0
+            || self.tile_count as usize > MAX_TILESET_TILES
+            || self.tile_count > self.columns * self.rows
+        {
+            return Err(Invalid("tileset geometry or tile count"));
+        }
+        let layout = TileAtlasLayout::new(Vec2::new(w as f32, h as f32), self.columns, self.rows)
+            .and_then(|v| v.try_with_margin(Vec2::splat(self.margin as f32)))
+            .and_then(|v| v.try_with_spacing(Vec2::splat(self.spacing as f32)))
+            .filter(|v| v.atlas_size().max_element() <= MAX_SIDE as f32)
+            .ok_or(Invalid("invalid or oversized tile atlas"))?;
+        Ok(layout)
+    }
+    fn asset(&self, image: AssetId) -> Result<TileSetAsset, Import2dError> {
+        let layout = self.layout()?;
+        Ok(TileSetAsset {
+            image,
+            layout,
+            sampler: SamplerDescriptor::NEAREST_CLAMP,
+            tiles: vec![TileDefinition::default(); self.tile_count as usize],
+            terrains: Vec::new(),
+            rules: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/import_2d.rs"]
+mod tests;

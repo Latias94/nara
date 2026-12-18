@@ -6,7 +6,7 @@ use std::{fmt, sync::Arc};
 mod cooked;
 mod mobile;
 pub use mobile::{decode_block_compressed_to_rgba8, decode_mobile_block_rgba8};
-#[cfg(any(feature = "image-import", feature = "cook"))]
+#[cfg(any(feature = "image-import", feature = "heightfield-import"))]
 mod decode;
 #[cfg(all(feature = "image-import", any(unix, windows)))]
 mod load;
@@ -24,8 +24,8 @@ pub use cooked::{
     CookedImageError, CookedImageHeader, CookedImageMip, NimgCompression, NimgEncodeOptions,
     NimgPayloadCodec,
 };
-#[cfg(any(feature = "image-import", feature = "cook"))]
-pub use decode::ImageDecodeError;
+#[cfg(any(feature = "image-import", feature = "heightfield-import"))]
+pub use decode::{ImageDecodeError, ImageEncodeError, encode_rgba8_png};
 #[cfg(all(feature = "image-import", any(unix, windows)))]
 pub use load::{ImageLoadError, ImageSourceDirectory, load_image};
 #[cfg(feature = "runtime")]

@@ -14,6 +14,31 @@ const MAX_PNG_PIXEL_BUFFER_BYTES: u64 =
     MAX_IMPORT_PIXELS * (RGBA16_BYTES_PER_PIXEL + RGBA8_BYTES_PER_PIXEL);
 
 #[derive(Debug, thiserror::Error)]
+pub enum ImageEncodeError {
+    #[error(
+        "expected tightly packed RGBA8 pixels with nonempty dimensions up to {MAX_IMPORT_DIMENSION}"
+    )]
+    InvalidBuffer,
+    #[error("PNG encoding failed: {0}")]
+    Encode(#[from] ::image::ImageError),
+}
+
+/// Encodes a tightly packed RGBA8 surface without copying or converting its pixels.
+pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, ImageEncodeError> {
+    use ::image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    if !(1..=MAX_IMPORT_DIMENSION).contains(&width)
+        || !(1..=MAX_IMPORT_DIMENSION).contains(&height)
+        || rgba.len() as u64 != u64::from(width) * u64::from(height) * RGBA8_BYTES_PER_PIXEL
+    {
+        return Err(ImageEncodeError::InvalidBuffer);
+    }
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(rgba, width, height, ExtendedColorType::Rgba8)?;
+    Ok(png)
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum ImageDecodeError {
     #[error("encoded PNG exceeds the {limit}-byte limit")]
     EncodedTooLarge { limit: usize },
