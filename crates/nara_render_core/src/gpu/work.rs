@@ -504,7 +504,40 @@ mod native_retirement {
     }
 
     fn run(retire: Retirement) {
-        let _ = catch_unwind(AssertUnwindSafe(retire));
+        if catch_unwind(AssertUnwindSafe(retire)).is_err() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "GPU resource retirement panicked");
+        }
+    }
+
+    #[test]
+    fn unwind_notifies_completion_and_worker_runs_the_next_job() {
+        use std::time::Duration;
+
+        struct Completion(mpsc::Sender<bool>);
+        impl Drop for Completion {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::panicking());
+            }
+        }
+
+        let worker = RetirementWorker::start().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let first = Completion(sender.clone());
+        let second = Completion(sender);
+        let jobs: [Retirement; 2] = [
+            Box::new(move || {
+                let _completion = first;
+                panic!("surface drop");
+            }),
+            Box::new(move || drop(second)),
+        ];
+        for job in jobs {
+            assert!(worker.0.send(job).is_ok());
+        }
+        for expected in [true, false] {
+            assert_eq!(receiver.recv_timeout(Duration::from_secs(5)), Ok(expected));
+        }
     }
 
     pub(super) fn enqueue(retire: impl FnOnce() + Send + 'static) {

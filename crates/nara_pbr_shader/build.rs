@@ -32,6 +32,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             capabilities: spec.capabilities,
         })
         .collect();
-    write_builtins_dedup(&resolver, specs.iter())?;
+    let out = write_builtins_dedup(&resolver, specs.iter())?;
+    material_3d::write_view_selector(&out, &specs)?;
     Ok(())
 }

@@ -106,6 +106,9 @@ impl EditorApp {
                 use std::fmt::Write as _;
                 let _ = write!(status, " · {proposals} AI proposal(s) to review");
             }
+            if ws.session().has_autosave_recovery() {
+                status = "Autosave available · Recover or discard in Command Palette".into();
+            }
             let dirty = if ws.session().is_dirty() { " *" } else { "" };
             set_str(
                 store,

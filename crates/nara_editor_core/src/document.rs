@@ -25,10 +25,16 @@ use crate::{
     viewport_common::{GizmoLease, GizmoLeaseInfo},
 };
 
+#[cfg(any(unix, windows))]
+mod autosave;
 mod changes;
+mod clipboard;
 #[cfg(any(unix, windows))]
 mod disk;
+#[cfg(any(unix, windows))]
+pub use autosave::{AutosaveRecovery, detect_autosave_recovery};
 pub use changes::SceneChangeSet;
+pub use clipboard::EditorClipboard;
 mod duplicate;
 mod edits;
 mod gesture;
@@ -179,6 +185,11 @@ pub enum EditorError {
     FieldPath(#[from] ComponentFieldPathError),
     #[error("entity {0} does not exist")]
     MissingEntity(EntityUuid),
+    #[error("could not generate a new entity UUID")]
+    EntityIdUnavailable,
+    #[cfg(any(unix, windows))]
+    #[error("autosave failed: {0}")]
+    Autosave(#[from] std::io::Error),
     #[error("entity {0} already exists")]
     DuplicateEntity(EntityUuid),
     #[error("an entity name must contain visible text")]
@@ -336,6 +347,9 @@ pub struct EditorSession {
     projection: SceneProjection,
     registry: EditorRegistry,
     selection: SelectionState,
+    clipboard: EditorClipboard,
+    #[cfg(any(unix, windows))]
+    autosave: Option<autosave::AutosaveManager>,
     history: CommandHistory,
     gesture: Option<ActiveGesture>,
     saved_revision: Option<u64>,
@@ -414,6 +428,9 @@ impl EditorSession {
             projection,
             registry,
             selection: SelectionState::default(),
+            clipboard: EditorClipboard::default(),
+            #[cfg(any(unix, windows))]
+            autosave: None,
             history: CommandHistory::default(),
             gesture: None,
             saved_revision,
@@ -515,6 +532,9 @@ impl EditorSession {
             projection: self.projection.clone(),
             registry: self.registry.clone(),
             selection: self.selection.clone(),
+            clipboard: self.clipboard.clone(),
+            #[cfg(any(unix, windows))]
+            autosave: self.autosave.clone(),
             history: self.history.clone(),
             gesture: self.gesture.clone(),
             saved_revision: self.saved_revision,
@@ -565,6 +585,7 @@ impl EditorSession {
 
     /// Preserves a live selection when an asynchronously prepared session is published.
     pub fn keep_selection_from(&mut self, current: &Self) {
+        self.clipboard.clone_from(&current.clipboard);
         self.selection.clone_from(&current.selection);
         self.prune_selection();
     }
@@ -583,8 +604,19 @@ impl EditorSession {
         }
         self.require_idle_for_edit()?;
         let expanded = prefabs::expand(&document.scene, &prefabs, &self.registry)?;
+        #[cfg(any(unix, windows))]
+        self.clear_clean_autosave()?;
+        #[cfg(any(unix, windows))]
+        let autosave = self.autosave.take();
+        let clipboard = std::mem::take(&mut self.clipboard);
         let registry = std::mem::take(&mut self.registry);
         *self = Self::new(document, registry);
+        #[cfg(any(unix, windows))]
+        {
+            self.autosave = autosave;
+            self.refresh_autosave_path();
+        }
+        self.clipboard = clipboard;
         self.prefabs = prefabs;
         self.projection = SceneProjection::admitted(expanded);
         Ok(())

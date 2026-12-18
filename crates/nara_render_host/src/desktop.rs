@@ -155,13 +155,29 @@ pub struct DesktopPresentationDriver {
     device: DeviceLifecycle,
     recovery_passes: Option<RenderPassRegistry>,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
-    surface_retirement: Option<Arc<std::sync::atomic::AtomicBool>>,
+    surface_retirement: Option<std::sync::mpsc::Receiver<bool>>,
     wake: Option<WinitMaintenanceWake>,
     windows: Option<QueryState<&'static Window>>,
     last_frame: Option<u64>,
     pending_registration_error: Option<String>,
     #[cfg(target_arch = "wasm32")]
     web: web::WebPresentation,
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+struct SurfaceRetirement {
+    finished: std::sync::mpsc::Sender<bool>,
+    wake: Option<WinitMaintenanceWake>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+impl Drop for SurfaceRetirement {
+    fn drop(&mut self) {
+        let _ = self.finished.send(std::thread::panicking());
+        if let Some(wake) = &self.wake {
+            let _ = wake.notify();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -214,6 +230,25 @@ struct ImageRetry {
 }
 
 impl DesktopPresentationDriver {
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn retirement_pending(&mut self) -> Result<bool, AppRunError> {
+        use std::sync::mpsc::TryRecvError;
+
+        let Some(receiver) = &self.surface_retirement else {
+            return Ok(false);
+        };
+        let failed = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return Ok(true),
+            Err(TryRecvError::Disconnected) => true,
+            Ok(panicked) => panicked,
+        };
+        self.surface_retirement = None;
+        if failed {
+            return Err(desktop_error("GPU surface retirement failed"));
+        }
+        Ok(false)
+    }
+
     fn maintain_frame(
         &mut self,
         world: &mut World,
@@ -222,14 +257,11 @@ impl DesktopPresentationDriver {
         now: Instant,
     ) -> Result<WinitPresentationProgress, AppRunError> {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
-        if let Some(retired) = &self.surface_retirement {
-            if !retired.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok(WinitPresentationProgress {
-                    next_wake: now.checked_add(SURFACE_RETRY_INTERVAL),
-                    ..Default::default()
-                });
-            }
-            self.surface_retirement = None;
+        if self.retirement_pending()? {
+            return Ok(WinitPresentationProgress {
+                next_wake: now.checked_add(SURFACE_RETRY_INTERVAL),
+                ..Default::default()
+            });
         }
         let mut redraw_targets = self.sync_surfaces(world, handles)?;
         let mut gpu_freed = false;
@@ -1092,15 +1124,15 @@ impl DesktopPresentationDriver {
         {
             let surfaces = std::mem::take(&mut self.surfaces);
             if surfaces.values().any(|slot| slot.surface.is_some()) {
-                let wake = self.wake.clone();
-                let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                self.surface_retirement = Some(retired.clone());
+                let (finished, receiver) = std::sync::mpsc::channel();
+                self.surface_retirement = Some(receiver);
+                let completion = SurfaceRetirement {
+                    finished,
+                    wake: self.wake.clone(),
+                };
                 retire_on_worker_with(move || {
                     drop(surfaces);
-                    retired.store(true, std::sync::atomic::Ordering::Release);
-                    if let Some(wake) = wake {
-                        let _ = wake.notify();
-                    }
+                    drop(completion);
                     drop(context);
                 });
             } else {
@@ -1224,13 +1256,12 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         _now: Instant,
     ) -> Result<bool, AppRunError> {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
-        if self
-            .surface_retirement
-            .as_ref()
-            .is_some_and(|retired| !retired.load(std::sync::atomic::Ordering::Acquire))
-        {
-            return Ok(false);
-        }
+        let mut completion = match self.retirement_pending() {
+            Ok(true) => return Ok(false),
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let mut completion = Ok(());
         #[cfg(target_arch = "wasm32")]
         self.web.cancel_device_request();
@@ -1458,4 +1489,28 @@ impl PresentationStats {
             timing.frame.duration.as_secs_f64() * 1000.
         );
     }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[test]
+fn surface_unwind_reports_failure_once_and_releases_the_retirement_gate() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let (finished, receiver) = std::sync::mpsc::channel();
+    let mut driver = DesktopPresentationDriver {
+        surface_retirement: Some(receiver),
+        ..Default::default()
+    };
+    assert!(driver.retirement_pending().unwrap());
+    let completion = SurfaceRetirement {
+        finished,
+        wake: None,
+    };
+    let result = catch_unwind(AssertUnwindSafe(move || {
+        let _completion = completion;
+        panic!("surface drop");
+    }));
+    assert!(result.is_err());
+    assert!(driver.retirement_pending().is_err());
+    assert!(!driver.retirement_pending().unwrap());
 }

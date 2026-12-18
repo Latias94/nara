@@ -47,6 +47,10 @@ impl EditorApp {
                         | Command::ToggleSpace
                         | Command::CreateEntity
                         | Command::CreateChild
+                        | Command::Copy
+                        | Command::Paste
+                        | Command::Recover
+                        | Command::DiscardRecovery
                         | Command::Duplicate
                         | Command::Rename
                         | Command::Unparent
@@ -147,6 +151,36 @@ impl EditorApp {
                             spatial,
                         )
                         .is_some();
+                }
+            }
+            Command::Copy | Command::Paste => {
+                if let Some(ws) = &mut self.workspace {
+                    let id = ws.active_tab().id;
+                    let result = if cmd_id == CMD_COPY {
+                        ws.documents.copy_selected_entities(id)
+                    } else {
+                        ws.documents.paste_clipboard_entities(id).map(|roots| {
+                            self.inspector_panel.follow_selection();
+                            ws.request_preview_assets();
+                            !roots.is_empty()
+                        })
+                    };
+                    changed = result.unwrap_or_else(|error| {
+                        ws.warn(error.to_string());
+                        true
+                    });
+                }
+            }
+            Command::Recover => {
+                if let Some(ws) = &mut self.workspace {
+                    ws.recover_autosave();
+                    changed = true;
+                }
+            }
+            Command::DiscardRecovery => {
+                if let Some(ws) = &mut self.workspace {
+                    ws.discard_autosave();
+                    changed = true;
                 }
             }
             Command::Duplicate => {

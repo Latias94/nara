@@ -11,6 +11,7 @@ use std::{
     path::Path,
     process::ExitStatus,
     ptr::{null, null_mut},
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
@@ -30,7 +31,7 @@ use windows_sys::Win32::{
         Threading::{
             CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-            INFINITE, InitializeProcThreadAttributeList, OpenProcess,
+            InitializeProcThreadAttributeList, OpenProcess,
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES,
             STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
@@ -89,9 +90,15 @@ impl Drop for Process {
             }
             drop(job);
         }
-        let _ = wait_for_exit(&self.leader, INFINITE);
-        for member in &self.terminating_members {
-            let _ = wait_for_exit(member, INFINITE);
+        // Closing the last Job handle requests termination. Share one grace period across
+        // the entire process tree, even if the supervisor already timed out killing it.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for process in std::iter::once(&self.leader).chain(&self.terminating_members) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = wait_for_exit(process, remaining.as_millis() as u32);
         }
     }
 }

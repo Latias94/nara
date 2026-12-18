@@ -30,11 +30,15 @@ pub mod viewport3d;
 pub mod viewport_common;
 
 #[cfg(any(unix, windows))]
-pub use document::{CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary};
 pub use document::{
-    DocumentRevision, DocumentStamp, DocumentWorkspace, EditorCommand, EditorDocument, EditorError,
-    EditorGesture, EditorSession, EntityPreset, PairedHistoryBlockReason, PairedTransactionId,
-    PrefabApplyPlan, PrefabFieldOverride, SceneChangeSet, UndoActionStatus,
+    AutosaveRecovery, CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary,
+    detect_autosave_recovery,
+};
+pub use document::{
+    DocumentRevision, DocumentStamp, DocumentWorkspace, EditorClipboard, EditorCommand,
+    EditorDocument, EditorError, EditorGesture, EditorSession, EntityPreset,
+    PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan, PrefabFieldOverride,
+    SceneChangeSet, UndoActionStatus,
 };
 pub use extensions::{
     EditorAssetAction, EditorExtensionBundle, EditorExtensionCommand, EditorExtensionError,

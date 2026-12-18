@@ -1,0 +1,391 @@
+use std::{
+    io::{self, Write},
+    sync::atomic::AtomicU8,
+};
+
+use nara_core::{
+    fs::SafeDir,
+    vfs::{read_bounded, to_slash_path},
+};
+use nara_scene::authoring::document_digest;
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
+const HEADER: &str = "// nara-autosave-v1 ";
+const MAX_HEADER: usize = 16 * 1024;
+const EMPTY: u8 = 0;
+const PENDING: u8 = 1;
+const OWNED: u8 = 2;
+
+/// The metadata and scene body are published together so a crash cannot mix generations.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AutosaveRecovery {
+    pub scene_path: String,
+    pub base_hash: [u8; 32],
+    pub document: DocumentId,
+    body_hash: [u8; 32],
+}
+
+pub(super) struct AutosaveManager {
+    root: PathBuf,
+    relative: VfsPath,
+    state: AtomicU8,
+}
+
+// Staged workspace edits must not consume the live session's pending recovery on failure.
+impl Clone for AutosaveManager {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            relative: self.relative.clone(),
+            state: AtomicU8::new(self.state.load(Ordering::Acquire)),
+        }
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn filename(relative: &VfsPath) -> String {
+    let digest = document_digest(relative.as_str().as_bytes());
+    let prefix = u128::from_be_bytes(*digest.first_chunk().expect("32-byte digest"));
+    format!("{prefix:032x}.scene.ron")
+}
+
+fn directory(root: &Path) -> io::Result<SafeDir> {
+    SafeDir::open_root(root)?
+        .open_dir(".nara")?
+        .open_dir("autosave")
+}
+
+fn read(root: &Path, relative: &VfsPath) -> io::Result<(AutosaveRecovery, String)> {
+    let mut file = directory(root)?.open_file(&filename(relative))?;
+    let bytes = read_bounded(&mut file, disk::DOCUMENT_BYTE_LIMIT as usize + MAX_HEADER)?;
+    let mut text = String::from_utf8(bytes).map_err(|_| invalid("invalid autosave encoding"))?;
+    let (line, body) = text
+        .split_once('\n')
+        .filter(|(line, _)| line.len() < MAX_HEADER)
+        .ok_or_else(|| invalid("missing autosave header"))?;
+    let header = line
+        .strip_prefix(HEADER)
+        .ok_or_else(|| invalid("unknown autosave version"))?;
+    let metadata: AutosaveRecovery = ron::from_str(header).map_err(io::Error::other)?;
+    if metadata.scene_path != relative.as_str()
+        || metadata.body_hash != document_digest(body.as_bytes())
+    {
+        return Err(invalid("autosave path or checksum mismatch"));
+    }
+    let offset = line.len() + 1;
+    text.replace_range(..offset, "");
+    Ok((metadata, text))
+}
+
+/// Looks up a scene by its project-relative path, including the asset directory.
+pub fn detect_autosave_recovery(
+    project_root: &Path,
+    scene_rel_path: impl AsRef<Path>,
+) -> Option<AutosaveRecovery> {
+    let relative = VfsPath::new(to_slash_path(scene_rel_path)).ok()?;
+    read(project_root, &relative).ok().map(|(header, _)| header)
+}
+
+impl EditorSession {
+    /// Bind a path-backed scene to the project's private recovery directory.
+    pub fn enable_autosave(&mut self, root: &Path) -> Result<(), EditorError> {
+        let path = self.document.path().ok_or(EditorError::NoPath)?;
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| invalid("scene outside project"))?;
+        let relative = VfsPath::new(to_slash_path(relative))?;
+        let state = match directory(root).and_then(|dir| dir.file_entry(&filename(&relative))) {
+            Ok(_) => PENDING,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => EMPTY,
+            Err(error) => return Err(error.into()),
+        };
+        self.autosave = Some(AutosaveManager {
+            root: root.to_owned(),
+            relative,
+            state: AtomicU8::new(state),
+        });
+        Ok(())
+    }
+
+    pub(super) fn refresh_autosave_path(&mut self) {
+        if let Some(manager) = self.autosave.take()
+            && self.document.path().is_some()
+            && let Err(error) = self.enable_autosave(&manager.root)
+        {
+            eprintln!("Could not rebind autosave: {error}");
+        }
+    }
+
+    pub fn has_autosave_recovery(&self) -> bool {
+        self.autosave
+            .as_ref()
+            .is_some_and(|manager| manager.state.load(Ordering::Acquire) == PENDING)
+    }
+
+    pub fn can_autosave(&self) -> bool {
+        self.autosave.is_some() && !self.has_autosave_recovery() && self.is_dirty()
+    }
+
+    pub fn write_autosave(&self) -> Result<bool, EditorError> {
+        if !self.can_autosave() || self.gesture_active() {
+            return Ok(false);
+        }
+        let manager = self.autosave.as_ref().ok_or(EditorError::NoPath)?;
+        let scene = self.document.scene();
+        let body = scene.to_ron_with(self.registry.catalog().components())?;
+        if body.len() as u64 > disk::DOCUMENT_BYTE_LIMIT {
+            return Err(invalid("autosave exceeds the scene size limit").into());
+        }
+        let metadata = AutosaveRecovery {
+            scene_path: manager.relative.to_string(),
+            base_hash: self.document.baseline_hash.ok_or(EditorError::NoPath)?,
+            document: scene.id,
+            body_hash: document_digest(body.as_bytes()),
+        };
+        let header = ron::to_string(&metadata).map_err(io::Error::other)?;
+        if HEADER.len() + header.len() >= MAX_HEADER {
+            return Err(invalid("autosave header too large").into());
+        }
+        let dir = SafeDir::open_root(&manager.root)?
+            .ensure_dir(".nara")?
+            .ensure_dir("autosave")?;
+        let mut stage = dir.stage_file(false)?;
+        writeln!(stage.file(), "{HEADER}{header}")?;
+        stage.file().write_all(body.as_bytes())?;
+        stage.file().sync_all()?;
+        let replace = manager.state.load(Ordering::Acquire) == OWNED;
+        stage.publish(&filename(&manager.relative), replace)?;
+        manager.state.store(OWNED, Ordering::Release);
+        dir.sync_entries()?;
+        Ok(true)
+    }
+
+    pub fn clear_autosave(&self) -> Result<(), EditorError> {
+        let Some(manager) = &self.autosave else {
+            return Ok(());
+        };
+        if manager.state.load(Ordering::Acquire) == EMPTY {
+            return Ok(());
+        }
+        let remove = || -> io::Result<()> {
+            let dir = directory(&manager.root)?;
+            dir.open_publish_file(&filename(&manager.relative))?
+                .remove()?;
+            dir.sync_entries()
+        };
+        if let Err(error) = remove()
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        manager.state.store(EMPTY, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn clear_clean_autosave(&self) -> Result<(), EditorError> {
+        if !self.is_dirty() && !self.has_autosave_recovery() {
+            self.clear_autosave()?;
+        }
+        Ok(())
+    }
+
+    pub fn discard_autosave_recovery(&self) -> Result<(), EditorError> {
+        if self.has_autosave_recovery() {
+            self.clear_autosave()?;
+        }
+        Ok(())
+    }
+
+    pub fn restore_autosave_recovery(&mut self) -> Result<bool, EditorError> {
+        self.restore_autosave_with(None)
+    }
+
+    pub(super) fn restore_autosave_with(
+        &mut self,
+        project: Option<&crate::EditorProject>,
+    ) -> Result<bool, EditorError> {
+        self.require_idle_for_edit()?;
+        if !self.has_autosave_recovery() || self.is_dirty() {
+            return Ok(false);
+        }
+        let manager = self.autosave.as_ref().ok_or(EditorError::NoPath)?;
+        let (metadata, body) = read(&manager.root, &manager.relative)?;
+        let path = self.document.path().ok_or(EditorError::NoPath)?;
+        if Some(metadata.base_hash) != self.document.baseline_hash {
+            return Err(EditorError::ExternalModification(path.to_owned()));
+        }
+        // Recovery never publishes to the source, so do not create a save lock beside it.
+        disk::verify_version(path, path, metadata.base_hash, None)?;
+        let mut scene = SceneDocument::parse_with(&body, self.registry.catalog().components())?;
+        if metadata.document != self.document.scene.id || scene.id != metadata.document {
+            return Err(EditorError::ReloadedDocumentId);
+        }
+        scene.entities.sort_unstable_by_key(|row| row.id);
+        // A mount added after the last save may be absent from the reopened scene's library.
+        let mut additions = BTreeMap::new();
+        if let Some(project) = project
+            && scene.entities.iter().any(|row| {
+                row.prefab
+                    .as_ref()
+                    .is_some_and(|mount| !self.prefabs.contains_key(&mount.asset))
+            })
+        {
+            additions = project
+                .load_prefabs(&scene, self.registry.catalog().components())
+                .map_err(io::Error::other)?;
+            additions.retain(|asset, _| !self.prefabs.contains_key(asset));
+        }
+        let projection = prefabs::expand_resolving(&scene, &self.registry, |asset| {
+            self.prefabs.get(&asset).or_else(|| additions.get(&asset))
+        })?;
+        let patch = ScenePatch::between(&self.document.scene, &scene);
+        if !self.history.push(patch) {
+            self.clear_autosave()?;
+            return Ok(false);
+        }
+        self.document.scene = scene;
+        self.prefabs.extend(additions);
+        self.projection = SceneProjection::admitted(projection);
+        manager.state.store(OWNED, Ordering::Release);
+        self.advance_revision();
+        self.prune_selection();
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const SCENE: &str = "assets/level.scene.ron";
+
+    fn setup() -> tempfile::TempDir {
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir(project.path().join("assets")).unwrap();
+        let scene = SceneDocument::new("ed031eb8-e6c7-431b-bed0-a9837a7566fb".parse().unwrap());
+        scene.write(project.path().join(SCENE)).unwrap();
+        project
+    }
+
+    fn open(root: &Path) -> EditorSession {
+        let document = EditorDocument::open(root.join(SCENE)).unwrap();
+        let mut session = EditorSession::new(document, EditorRegistry::default());
+        session.enable_autosave(root).unwrap();
+        session
+    }
+
+    fn add(session: &mut EditorSession) {
+        let entity = SceneEntity::new(EntityUuid::try_random().unwrap(), "New");
+        session.apply(EditorCommand::Create(entity)).unwrap();
+    }
+
+    #[test]
+    fn recovery_is_atomic_undoable_and_cleared_only_after_commit() {
+        let project = setup();
+        let root = project.path();
+        let original = fs::read(root.join(SCENE)).unwrap();
+        let mut session = open(root);
+        assert!(!session.write_autosave().unwrap());
+        add(&mut session);
+        assert!(session.write_autosave().unwrap());
+        add(&mut session);
+        assert!(session.write_autosave().unwrap());
+        assert_eq!(fs::read_dir(root.join(".nara/autosave")).unwrap().count(), 1);
+        let metadata = detect_autosave_recovery(root, SCENE).unwrap();
+        assert_eq!(metadata.scene_path, SCENE);
+        assert_eq!(metadata.base_hash, document_digest(&original));
+        let expected = session.document().scene().clone();
+        drop(session);
+
+        let mut session = open(root);
+        assert!(session.has_autosave_recovery());
+        assert!(session.restore_autosave_recovery().unwrap());
+        assert!(session.is_dirty());
+        assert_eq!(session.document().scene(), &expected);
+        assert_eq!(fs::read(root.join(SCENE)).unwrap(), original);
+        assert_eq!(fs::read_dir(root.join("assets")).unwrap().count(), 1);
+        assert!(session.undo().unwrap());
+        assert!(!session.is_dirty());
+        assert!(session.redo().unwrap());
+        session.save().unwrap();
+        assert!(detect_autosave_recovery(root, SCENE).is_none());
+        assert_eq!(open(root).document().scene(), &expected);
+    }
+
+    #[test]
+    fn stale_recovery_blocks_overwrite_and_can_be_discarded() {
+        let project = setup();
+        let root = project.path();
+        let mut session = open(root);
+        add(&mut session);
+        session.write_autosave().unwrap();
+        drop(session);
+        let path = root.join(SCENE);
+        let mut already_open = open(root);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.push(b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            already_open.restore_autosave_recovery(),
+            Err(EditorError::ExternalModification(_))
+        ));
+        let mut reopened = open(root);
+        assert!(matches!(
+            reopened.restore_autosave_recovery(),
+            Err(EditorError::ExternalModification(_))
+        ));
+        assert!(!reopened.is_dirty());
+        reopened.clear_clean_autosave().unwrap();
+        add(&mut reopened);
+        assert!(!reopened.write_autosave().unwrap());
+        assert!(detect_autosave_recovery(root, SCENE).is_some());
+        reopened.discard_autosave_recovery().unwrap();
+        assert!(detect_autosave_recovery(root, SCENE).is_none());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn corrupt_snapshot_is_never_applied_or_silently_replaced() {
+        let project = setup();
+        let root = project.path();
+        let mut session = open(root);
+        add(&mut session);
+        session.write_autosave().unwrap();
+        drop(session);
+        let file = root
+            .join(".nara/autosave")
+            .join(filename(&VfsPath::new(SCENE).unwrap()));
+        let mut bytes = fs::read(&file).unwrap();
+        bytes.push(b' ');
+        fs::write(&file, &bytes).unwrap();
+        let mut reopened = open(root);
+        assert!(detect_autosave_recovery(root, SCENE).is_none());
+        assert!(reopened.restore_autosave_recovery().is_err());
+        assert!(!reopened.is_dirty());
+        add(&mut reopened);
+        assert!(!reopened.write_autosave().unwrap());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        reopened.discard_autosave_recovery().unwrap();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn closing_a_clean_tab_removes_its_own_snapshot() {
+        let project = setup();
+        let root = project.path();
+        let mut session = open(root);
+        add(&mut session);
+        session.write_autosave().unwrap();
+        session.undo().unwrap();
+        let mut workspace = DocumentWorkspace::new();
+        let id = workspace.open_scene(session).unwrap();
+        workspace.close_document(id).unwrap();
+        assert!(detect_autosave_recovery(root, SCENE).is_none());
+    }
+}

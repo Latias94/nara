@@ -30,21 +30,29 @@ impl EditorCommand {
             if let Some(parent) = copy.parent.and_then(|parent| remap.get(&parent)) {
                 copy.parent = Some(*parent);
             }
-            for record in copy.components.values_mut().chain(
-                copy.prefab
-                    .iter_mut()
-                    .flat_map(|mount| mount.added_components.values_mut()),
-            ) {
-                if let Some(value) = record.value_mut() {
-                    prefabs::remap_references(value, &mut |reference| {
-                        Ok(remap.get(&reference).copied().unwrap_or(reference))
-                    })?;
-                }
-            }
+            remap_component_references(&mut copy, &remap)?;
             commands.push(Self::Create(copy));
         }
         Ok(Self::Batch(commands))
     }
+}
+
+pub(super) fn remap_component_references(
+    row: &mut SceneEntity,
+    remap: &BTreeMap<EntityUuid, EntityUuid>,
+) -> Result<(), EditorError> {
+    for record in row.components.values_mut().chain(
+        row.prefab
+            .iter_mut()
+            .flat_map(|mount| mount.added_components.values_mut()),
+    ) {
+        if let Some(value) = record.value_mut() {
+            prefabs::remap_references(value, &mut |reference| {
+                Ok(remap.get(&reference).copied().unwrap_or(reference))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

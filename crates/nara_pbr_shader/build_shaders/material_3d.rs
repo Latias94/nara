@@ -197,3 +197,58 @@ pub(super) const LIT_VIEW_VARIANTS: &[[BuiltinShader; 4]] = &[
     lit_view_variants!("PBR_VIEW_LEAN", LEAN, false, false),
     lit_view_variants!("PBR_VIEW_LEAN_WIND", LEAN, false, true),
 ];
+
+// Derive dispatch from the exact flags passed to WESL. Missing arms fail exhaustiveness checks.
+pub(super) fn write_view_selector(
+    out: &std::path::Path,
+    specs: &[BuiltinShader],
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut file = std::fs::File::create(out.join("view_selector.rs"))?;
+    writeln!(
+        file,
+        "fn view_shader(key: ViewKey) -> &'static str {{ match key {{"
+    )?;
+    let mut cases = Vec::new();
+    for spec in specs.iter().filter(|s| s.name.starts_with("PBR_VIEW_")) {
+        let flag = |key: &str| {
+            spec.features
+                .iter()
+                .find(|&&(name, _)| name == key)
+                .expect("missing PBR feature")
+                .1
+        };
+        let full = flag("PBR_FULL");
+        let lit = flag("PBR_LIT");
+        let tier = match (full, lit) {
+            (true, true) => "FullPbr",
+            (false, true) => "LeanPbr",
+            (false, false) => "UnlitCustom",
+            (true, false) => unreachable!("invalid PBR tier"),
+        };
+        let cloud = flag("VIEW_CLOUD_SHADOW");
+        let wind = flag("VIEW_WIND_FIELD");
+        let scene = flag("PBR_TRANSMISSION");
+        let direct = flag("DIRECT_LIGHT_HOOK");
+        let indirect = flag("INDIRECT_LIGHT_HOOK");
+        let key = format!(
+            "MaterialLayoutTier::{tier}, {cloud}, {wind}, {scene}, {direct}, {indirect}"
+        );
+        let pattern = if !lit {
+            format!("MaterialLayoutTier::{tier}, _, {wind}, _, _, _")
+        } else if !full {
+            format!("MaterialLayoutTier::{tier}, {cloud}, {wind}, _, {direct}, {indirect}")
+        } else {
+            key.clone()
+        };
+        writeln!(file, "({pattern}) => crate::builtin::{}(),", spec.name)?;
+        cases.push(format!("(({key}), {:?}),", spec.name));
+    }
+    writeln!(file, "}} }}")?;
+    writeln!(file, "#[cfg(test)] const VIEW_CASES: &[(ViewKey, &str)] = &[")?;
+    for case in cases {
+        writeln!(file, "{case}")?;
+    }
+    writeln!(file, "];")
+}

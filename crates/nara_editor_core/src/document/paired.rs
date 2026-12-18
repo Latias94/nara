@@ -94,6 +94,7 @@ pub struct DocumentWorkspace {
     sources: BTreeMap<AssetId, DocumentId>,
     pairs: BTreeMap<PairedTransactionId, ApplyTarget>,
     proposals: ProposalStore,
+    clipboard: super::EditorClipboard,
     #[cfg(any(unix, windows))]
     obligations: BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), ApplyTarget>,
 }
@@ -106,6 +107,7 @@ impl Default for DocumentWorkspace {
             sources: BTreeMap::new(),
             pairs: BTreeMap::new(),
             proposals: ProposalStore::default(),
+            clipboard: super::EditorClipboard::default(),
             #[cfg(any(unix, windows))]
             obligations: BTreeMap::new(),
         }
@@ -267,6 +269,63 @@ impl DocumentWorkspace {
         Ok(self.session_mut(document)?.selection_mut())
     }
 
+    pub fn has_clipboard_entities(&self) -> bool {
+        !self.clipboard.is_empty()
+    }
+
+    pub fn copy_selected_entities(&mut self, document: DocumentId) -> Result<bool, EditorError> {
+        let Some(snapshot) = super::EditorClipboard::capture(self.session(document)?)? else {
+            return Ok(false);
+        };
+        self.clipboard = snapshot;
+        Ok(true)
+    }
+
+    pub fn paste_clipboard_entities(
+        &mut self,
+        document: DocumentId,
+    ) -> Result<Vec<EntityUuid>, EditorError> {
+        let clipboard = self.clipboard.clone();
+        let mut roots = Vec::new();
+        self.edit_local(document, |session| {
+            roots = clipboard.paste(session)?;
+            Ok(!roots.is_empty())
+        })?;
+        if !roots.is_empty() {
+            self.proposals.invalidate_consumer_conflicts();
+        }
+        Ok(roots)
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn enable_autosave(
+        &mut self,
+        document: DocumentId,
+        root: &std::path::Path,
+    ) -> Result<(), EditorError> {
+        self.session_mut(document)?.enable_autosave(root)
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn restore_autosave_recovery(
+        &mut self,
+        document: DocumentId,
+        project: &crate::EditorProject,
+    ) -> Result<bool, EditorError> {
+        let changed = self.edit_local(document, |session| {
+            session.restore_autosave_with(Some(project))
+        })?;
+        if changed {
+            self.proposals.invalidate_consumer_conflicts();
+        }
+        Ok(changed)
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn discard_autosave_recovery(&mut self, document: DocumentId) -> Result<(), EditorError> {
+        self.session(document)?.discard_autosave_recovery()
+    }
+
     pub fn apply(
         &mut self,
         document: DocumentId,
@@ -397,6 +456,8 @@ impl DocumentWorkspace {
             return Err(EditorError::WorkspaceManagedDocument);
         }
         let projections = self.validate(&self.sources, &[], Some(document), true)?;
+        #[cfg(any(unix, windows))]
+        self.session(document)?.clear_clean_autosave()?;
         self.sessions.remove(&document);
         self.proposals.close_document(document);
         self.sources.retain(|_, id| *id != document);

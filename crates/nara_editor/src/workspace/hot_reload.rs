@@ -27,6 +27,7 @@ const WATCH_BATCH: Duration = Duration::from_millis(110);
 enum WatchCommand {
     Files,
     Retry(Instant),
+    Autosave(Option<Instant>),
     Stop,
 }
 
@@ -134,8 +135,13 @@ impl HotReload {
                 let mut files: Option<Instant> = None;
                 let mut trailing = None;
                 let mut retry = None;
+                let mut autosave = None;
                 loop {
                     let now = Instant::now();
+                    if autosave.is_some_and(|at| now >= at) {
+                        autosave = None;
+                        fire_wake(&w_wake);
+                    }
                     if retry.is_some_and(|at| now >= at) {
                         retry = None;
                         fire_wake(&w_wake);
@@ -162,7 +168,8 @@ impl HotReload {
                             }
                         }
                     }
-                    let command = if let Some(at) = files.into_iter().chain(retry).min() {
+                    let deadline = files.into_iter().chain(retry).chain(autosave).min();
+                    let command = if let Some(at) = deadline {
                         match events.recv_timeout(at.saturating_duration_since(Instant::now())) {
                             Ok(command) => command,
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -183,6 +190,7 @@ impl HotReload {
                             }
                         }
                         WatchCommand::Retry(at) => retry = Some(at),
+                        WatchCommand::Autosave(at) => autosave = at,
                         WatchCommand::Stop => break,
                     }
                 }
@@ -236,6 +244,10 @@ impl HotReload {
             loader_thread: Some(loader_thread),
             in_flight: None,
         })
+    }
+
+    pub(super) fn autosave_at(&self, at: Option<Instant>) {
+        let _ = self.commands.send(WatchCommand::Autosave(at));
     }
 
     pub fn retry_at(&self, at: Instant) {
@@ -571,6 +583,10 @@ fn idle_watch_sleeps_until_native_change_or_explicit_deadline() {
     // An immediate deadline is also a startup barrier for both native watchers.
     watch.retry_at(Instant::now());
     rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    watch.autosave_at(Some(Instant::now()));
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    watch.autosave_at(Some(Instant::now() + Duration::from_millis(100)));
+    watch.autosave_at(None);
     assert!(matches!(
         rx.recv_timeout(Duration::from_millis(250)),
         Err(mpsc::RecvTimeoutError::Timeout)

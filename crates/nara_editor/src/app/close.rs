@@ -192,7 +192,12 @@ fn decide_close(workspace: Option<&mut Workspace>, drafts: usize, choice: &str) 
         }
         other => match choice {
             "save" => save_and_close(other, drafts),
-            "discard" => CloseDecision::Allow,
+            "discard" => {
+                if let Some(ws) = other {
+                    ws.clear_autosaves(true);
+                }
+                CloseDecision::Allow
+            }
             _ => CloseDecision::Cancel,
         },
     }

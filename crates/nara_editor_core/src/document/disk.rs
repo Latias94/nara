@@ -10,7 +10,7 @@ use nara_scene::authoring::document_digest;
 pub(super) use nara_core::fs::FileIdentity;
 use nara_core::fs::{is_link, open_nofollow_options as open_options};
 
-const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
+pub(super) const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 
 use super::*;
 
@@ -218,7 +218,7 @@ pub(super) fn read_scene(
     Ok((SceneDocument::parse_with(text, schemas)?, digest, identity))
 }
 
-fn verify_version(
+pub(super) fn verify_version(
     path: &Path,
     target: &Path,
     expected: [u8; 32],
@@ -427,7 +427,12 @@ impl EditorSession {
         }
         let conflict_changed = self.document.reload_conflict != conflict;
         self.document.reload_conflict = conflict;
-        Ok(reload.publish(&mut self.document) || changed || conflict_changed)
+        let old_path = self.document.path.clone();
+        let published = reload.publish(&mut self.document);
+        if old_path != self.document.path {
+            self.refresh_autosave_path();
+        }
+        Ok(published || changed || conflict_changed)
     }
 
     /// Stages a replacement session only when its authored cut, baseline, or conflict changed.
@@ -454,6 +459,9 @@ impl EditorSession {
         }
         staged.document.reload_conflict = conflict;
         reload.publish(&mut staged.document);
+        if staged.document.path != self.document.path {
+            staged.refresh_autosave_path();
+        }
         staged.advance_revision();
         Ok((Some(staged), lock))
     }
@@ -595,7 +603,12 @@ impl EditorSession {
     }
 
     fn record_save(&mut self, path: &Path, digest: [u8; 32], identity: FileIdentity) {
+        // Publication has committed. A cache cleanup failure must not roll back the baseline.
+        if let Err(error) = self.clear_autosave() {
+            eprintln!("Could not remove saved scene recovery: {error}");
+        }
         self.document.set_saved(path.to_owned(), digest, identity);
+        self.refresh_autosave_path();
         self.saved_revision = Some(self.history.revision());
     }
 }
