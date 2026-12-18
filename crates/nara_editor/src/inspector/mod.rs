@@ -3,6 +3,7 @@ mod color;
 mod controls;
 mod drafts;
 mod import;
+mod flipbook;
 mod numeric;
 mod stops;
 mod target;
@@ -80,6 +81,7 @@ impl BoundField {
 #[derive(Default)]
 pub struct InspectorPanel {
     import: import::ImportInspector,
+    flipbook: flipbook::FlipbookInspector,
     shape_override: Option<PrefabFieldOverride>,
     active_asset_picker: Option<String>,
     last_picker_query: String,
@@ -105,6 +107,7 @@ pub struct InspectorPanel {
 impl InspectorPanel {
     pub fn seed(store: &mut DataStore) {
         import::ImportInspector::seed(store);
+        flipbook::FlipbookInspector::seed(store);
         set_i64(
             store,
             "nara.assets.drag_kind",
@@ -210,6 +213,7 @@ impl InspectorPanel {
         let live_count = workspace.live_deltas.len();
         self.import
             .sync(store, workspace, active_selection.is_empty());
+        self.sync_flipbook(store, workspace);
         let assets = (
             workspace.preview_revision().assets,
             workspace.asset_scan_revision,

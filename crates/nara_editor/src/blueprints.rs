@@ -47,13 +47,13 @@ fn workbench_source() -> anyhow::Result<String> {
         (
             "inspector_empty ? \"Scene Overview\" : inspector_title",
             concat!(
-                "import_visible ? \"Asset Details\" : ",
-                "(inspector_empty ? \"Scene Overview\" : inspector_title)",
+                "flipbook_visible ? \"Flipbook\" : (import_visible ? \"Asset Details\" : ",
+                "(inspector_empty ? \"Scene Overview\" : inspector_title))",
             ),
         ),
         (
             "if inspector_empty && project_open {",
-            "if import_visible { ImportSettings() } else if inspector_empty && project_open {",
+            "if flipbook_visible { FlipbookDopeSheet() } else if import_visible { ImportSettings() } else if inspector_empty && project_open {",
         ),
         (
             "scroll_view(key: \"assets-scroll\"",

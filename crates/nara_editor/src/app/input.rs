@@ -611,6 +611,15 @@ impl EditorApp {
                                 mutated = true;
                             }
                         }
+                        "nara.flipbook.edit" => {
+                            if let (Some(action), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                self.inspector_panel.edit_flipbook(action, ws);
+                                mutated = true;
+                            }
+                        }
                         "nara.assets.manage" => {
                             if let (Some(action), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_str),
