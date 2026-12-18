@@ -1,6 +1,11 @@
 //! Headless authoring state for the Nara editor.
 
 pub mod actions;
+pub mod animation_timeline;
+pub use animation_timeline::{
+    AnimationKeySummary, AnimationMarkerSummary, AnimationTimelineCommand, AnimationTimelineError,
+    AnimationTimelineSession, AnimationTrackSummary, ns_to_tick, tick_to_ns,
+};
 #[cfg(any(unix, windows))]
 mod asset_files;
 #[cfg(any(unix, windows))]
@@ -20,6 +25,10 @@ pub mod flipbook;
 mod inspector;
 mod models;
 pub mod outliner;
+pub mod profiler;
+pub use profiler::{
+    ProfilerBar, ProfilerFrameSample, ProfilerHistory, ProfilerSeverity, ProfilerSummary,
+};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod play;
 #[cfg(any(unix, windows))]

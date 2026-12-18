@@ -1,3 +1,4 @@
+mod animation;
 mod assets;
 mod color;
 mod controls;
@@ -80,6 +81,7 @@ impl BoundField {
 
 #[derive(Default)]
 pub struct InspectorPanel {
+    animation: animation::AnimationInspector,
     import: import::ImportInspector,
     flipbook: flipbook::FlipbookInspector,
     shape_override: Option<PrefabFieldOverride>,
@@ -106,6 +108,7 @@ pub struct InspectorPanel {
 
 impl InspectorPanel {
     pub fn seed(store: &mut DataStore) {
+        animation::AnimationInspector::seed(store);
         import::ImportInspector::seed(store);
         flipbook::FlipbookInspector::seed(store);
         set_i64(
@@ -143,17 +146,20 @@ impl InspectorPanel {
     }
 
     pub fn draft_count(&self) -> usize {
-        self.pending_drafts.len() + usize::from(self.import.dirty())
+        self.pending_drafts.len()
+            + usize::from(self.import.dirty())
+            + usize::from(self.animation_pending())
     }
 
     pub fn has_drafts(&self) -> bool {
-        !self.pending_drafts.is_empty() || self.import.dirty()
+        !self.pending_drafts.is_empty() || self.import.dirty() || self.animation_pending()
     }
 
     pub fn cancel_drafts(&mut self, store: &mut DataStore, all: bool) -> bool {
         let count = self.draft_count();
         if all {
             self.import = import::ImportInspector::default();
+            self.animation = animation::AnimationInspector::default();
         }
         self.pending_drafts.retain(|(selection, _), _| {
             !all && Some(selection) != self.selection_snapshot.as_ref()
@@ -211,6 +217,8 @@ impl InspectorPanel {
             session.selection().entities()
         };
         let live_count = workspace.live_deltas.len();
+        self.animation
+            .sync(store, workspace, active_selection.is_empty());
         self.import
             .sync(store, workspace, active_selection.is_empty());
         self.flipbook

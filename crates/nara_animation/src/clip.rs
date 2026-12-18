@@ -38,7 +38,7 @@ pub use nara_scene_data::Easing;
 
 /// A scalar or aggregate value that can be assigned to a component field.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
 pub enum KeyframeValue {
     F32(f32),
     Vec2(Vec2),
@@ -150,7 +150,7 @@ pub struct PropertyKeyframe {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct PropertyTangents {
@@ -326,7 +326,7 @@ pub struct PropertyMarker {
 
 /// How a player advances a clip's local clock.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
 #[repr(u8)]
 pub enum PropertyPlaybackMode {
     #[default]
@@ -519,6 +519,9 @@ pub enum PropertyAnimationClipError {
     #[cfg(feature = "authoring")]
     #[error(transparent)]
     Ron(#[from] ron::error::SpannedError),
+    #[cfg(feature = "authoring")]
+    #[error("could not serialize property animation: {0}")]
+    Serialize(#[from] ron::Error),
     #[cfg(feature = "cooked")]
     #[error("invalid NPAN property animation: {0}")]
     InvalidCooked(&'static str),

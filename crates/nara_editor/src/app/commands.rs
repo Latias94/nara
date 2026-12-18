@@ -1,5 +1,18 @@
 use super::*;
 impl EditorApp {
+    pub(super) fn animation_command(
+        &mut self,
+        action: &str,
+        payload: Option<&str>,
+        store: &mut DataStore,
+    ) -> bool {
+        let Some(ws) = &mut self.workspace else {
+            return false;
+        };
+        self.inspector_panel
+            .edit_animation(action, payload, store, ws)
+    }
+
     pub(super) fn execute_command(&mut self, cmd_id: u64, commands: &mut Vec<HostCommand>) -> bool {
         if (106..=109).contains(&cmd_id) {
             return self
@@ -317,6 +330,20 @@ impl EditorApp {
                 } else {
                     HostCommand::FloatPane(INSPECTOR)
                 });
+                changed = true;
+            }
+            Command::TabConsole | Command::TabProfiler => {
+                self.console_panel.profiler_active = cmd_id == CMD_TAB_PROFILER;
+                commands.push(HostCommand::Show(CONSOLE));
+                changed = true;
+            }
+            Command::ProfilerPause => {
+                let history = &mut self.console_panel.profiler;
+                history.set_paused(!history.is_paused());
+                changed = true;
+            }
+            Command::ProfilerClear => {
+                self.console_panel.profiler.clear();
                 changed = true;
             }
             Command::FloatConsole => {

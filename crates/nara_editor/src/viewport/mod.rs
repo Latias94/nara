@@ -169,6 +169,7 @@ pub struct ViewportStats {
     pub created_buffer_calls: u64,
     pub gpu_recoveries: u64,
     pub last_work: WgpuNativeWorkStats,
+    pub draw_calls: usize,
     pub texture_cache: TextureCacheStats,
     pub extraction: SpriteRenderStats,
     pub residency: Option<nara_render_core::gpu::GpuResidencySnapshot>,
@@ -721,6 +722,7 @@ impl EditorViewport {
             Ok((rendered, imported)) => {
                 self.stats.rendered_frames += 1;
                 self.stats.last_work = rendered.report.work;
+                self.stats.draw_calls = rendered.report.draw_calls(input.packet().target());
                 self.stats.created_texture_calls += rendered.report.work.created_texture_calls;
                 self.stats.created_buffer_calls += rendered.report.work.created_buffer_calls;
                 self.stats.texture_cache = rendered.texture_cache;

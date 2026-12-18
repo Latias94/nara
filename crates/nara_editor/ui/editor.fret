@@ -79,6 +79,19 @@ action inspector_clear_asset() = "nara.inspector.clear_asset"
 action inspector_asset_drop(String) = "nara.inspector.asset_drop"
 action inspector_float_toggle() = "nara.inspector.float_toggle"
 action inspector_pin_toggle() = "nara.inspector.pin_toggle"
+action anim_change_mode() = "nara.inspector.anim.mode"
+action anim_key() = "nara.inspector.anim.key"
+action anim_tangent() = "nara.inspector.anim.tangent"
+action anim_marker() = "nara.inspector.anim.marker"
+action anim_undo() = "nara.inspector.anim.undo"
+action anim_redo() = "nara.inspector.anim.redo"
+action anim_save() = "nara.inspector.anim.save"
+action anim_revert() = "nara.inspector.anim.revert"
+action anim_track(String) = "nara.inspector.anim.track"
+action anim_seek(String) = "nara.inspector.anim.seek"
+action anim_cycle(String) = "nara.inspector.anim.cycle"
+action anim_remove_key(String) = "nara.inspector.anim.remove_key"
+action anim_remove_marker(String) = "nara.inspector.anim.remove_marker"
 
 // ---- Asset Browser Actions ----
 action assets_select(RowKey) = "nara.assets.select"
@@ -94,8 +107,66 @@ action assets_create(String) = "nara.assets.create"
 action console_toggle(String) = "nara.console.toggle"
 action console_clear() = "nara.console.clear"
 action console_float_toggle() = "nara.console.float_toggle"
+action console_tab_console() = "nara.console.tab.console"
+action console_tab_profiler() = "nara.console.tab.profiler"
+action profiler_toggle_pause() = "nara.profiler.toggle_pause"
+action profiler_clear() = "nara.profiler.clear"
 
 // ---- Data Structs ----
+struct AnimationTrackItem {
+    id: String
+    label: String
+    count: String
+    selected: Bool
+}
+struct AnimationKeyItem {
+    id: String
+    time: String
+    value: String
+    badge: String
+    active: Bool
+}
+struct AnimationMarkerItem {
+    id: String
+    time: String
+    name: String
+}
+struct ProfilerBarItem {
+    id: RowKey
+    height_px: Number
+    warning: Bool
+    over: Bool
+}
+
+extern readonly anim_visible: Bool = "nara.anim.visible"
+extern readonly anim_ready: Bool = "nara.anim.ready"
+extern readonly anim_dirty: Bool = "nara.anim.dirty"
+extern readonly anim_can_undo: Bool = "nara.anim.can_undo"
+extern readonly anim_can_redo: Bool = "nara.anim.can_redo"
+extern readonly anim_scalar: Bool = "nara.anim.scalar"
+extern readonly anim_can_cycle: Bool = "nara.anim.can_cycle"
+extern readonly anim_path: String = "nara.anim.path"
+extern readonly anim_mode: String = "nara.anim.mode"
+extern readonly anim_duration: String = "nara.anim.duration"
+extern readonly anim_playhead: String = "nara.anim.playhead"
+extern readonly anim_counts: String = "nara.anim.counts"
+extern readonly anim_error: String = "nara.anim.error"
+extern anim_time_input: String = "nara.anim.time_input"
+extern anim_value_input: String = "nara.anim.value_input"
+extern readonly anim_tracks: List<AnimationTrackItem> = "nara.anim.tracks"
+extern readonly anim_keys: List<AnimationKeyItem> = "nara.anim.keys"
+extern readonly anim_markers: List<AnimationMarkerItem> = "nara.anim.markers"
+
+extern readonly console_profiler_active: Bool = "nara.console.profiler_active"
+extern readonly profiler_paused: Bool = "nara.profiler.paused"
+extern readonly profiler_fps: String = "nara.profiler.fps"
+extern readonly profiler_cpu_p50: String = "nara.profiler.cpu_p50"
+extern readonly profiler_cpu_p95: String = "nara.profiler.cpu_p95"
+extern readonly profiler_cpu_p99: String = "nara.profiler.cpu_p99"
+extern readonly profiler_vram_label: String = "nara.profiler.vram_label"
+extern readonly profiler_counts_label: String = "nara.profiler.counts_label"
+extern readonly profiler_bars: List<ProfilerBarItem> = "nara.profiler.bars"
+
 struct HistoryItem {
     id: RowKey
     label: String
@@ -1346,12 +1417,109 @@ component AddComponentPopover() wraps headless::Popover {
 
 // Include asset_controls.fret
 
+component AnimationTimeline() {
+    col(skin: DetailCardSkin, gap: 7dp) {
+        row(w: .fill, gap: 6dp, align_y: .center) {
+            Icon(glyph: $Icons.keyframe, size: 14dp, color: $Studio.accent.text, a11y: .decorative)
+            text(anim_path, w: 1fr, font_weight: 600, truncate: true, selectable: true)
+            if anim_ready && anim_dirty {
+                frame(w: 7dp, h: 7dp, radius: 4dp, bg: $Studio.status.warning, a11y_label: "Unsaved animation")
+            }
+        }
+        if anim_error != "" { text(anim_error, w: .fill, color: $Studio.status.warning, selectable: true) }
+        if anim_ready {
+            row(w: .fill, gap: 8dp, align_y: .center) {
+                text(anim_mode, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
+                text(f"{anim_playhead} / {anim_duration}", w: 1fr, font_numeric: .tabular, truncate: true, selectable: false)
+            }
+            text(anim_counts, color: $Studio.text.secondary, font_size: $Studio.font.size_sm, selectable: false)
+            row(w: .fill, gap: 4dp) {
+                text_input(key: "anim-time", skin: SmallInputSkin, placeholder: "Time (ms) · auto", value <=> anim_time_input using .change, a11y_label: "Key or marker time in milliseconds")
+                text_input(key: "anim-value", skin: SmallInputSkin, disabled: !anim_scalar, placeholder: "Scalar value", value <=> anim_value_input using .change, a11y_label: "Scalar key value")
+            }
+            row(w: .fill, gap: 4dp) {
+                button(key: "anim-mode", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, a11y_label: "Animation Mode") {
+                    on click => emit anim_change_mode()
+                    text("Mode", selectable: false)
+                }
+                button(key: "anim-key", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_scalar, a11y_label: "Animation + Key") {
+                    on click => emit anim_key()
+                    text("+ Key", selectable: false)
+                }
+                button(key: "anim-tangent", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_can_cycle, a11y_label: "Animation Tangent") {
+                    on click => emit anim_tangent()
+                    text("Tangent", selectable: false)
+                }
+                button(key: "anim-marker", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, a11y_label: "Animation + Marker") {
+                    on click => emit anim_marker()
+                    text("+ Marker", selectable: false)
+                }
+            }
+            row(w: .fill, gap: 4dp) {
+                button(key: "anim-undo", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_can_undo, a11y_label: "Animation Undo") {
+                    on click => emit anim_undo()
+                    text("Undo", selectable: false)
+                }
+                button(key: "anim-redo", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_can_redo, a11y_label: "Animation Redo") {
+                    on click => emit anim_redo()
+                    text("Redo", selectable: false)
+                }
+                button(key: "anim-save", skin: ActionButtonSkin(accent: true), w: 1fr, pad_x: 4dp, disabled: !anim_dirty, a11y_label: "Animation Save") {
+                    on click => emit anim_save()
+                    text("Save", selectable: false)
+                }
+                button(key: "anim-revert", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_dirty, a11y_label: "Animation Revert") {
+                    on click => emit anim_revert()
+                    text("Revert", selectable: false)
+                }
+            }
+            text("Tracks", font_weight: 600, color: $Studio.text.secondary, selectable: false)
+            for track in anim_tracks key track.id {
+                button(key: "anim-track", w: .fill, skin: TabChipSkin(active: track.selected), a11y_label: track.label) {
+                    on click => emit anim_track(track.id)
+                    text(track.label, w: 1fr, truncate: true, selectable: false)
+                    text(track.count, font_numeric: .tabular, selectable: false)
+                }
+            }
+            text("Keyframes", font_weight: 600, color: $Studio.text.secondary, selectable: false)
+            for k in anim_keys key k.id {
+                row(w: .fill, h: 28dp, pad_x: 4dp, gap: 4dp, align_y: .center, bg: $Studio.surface.input, radius: 4dp) {
+                    button(key: "anim-seek", skin: ToolSkin(active: k.active), a11y_label: "Seek to key") {
+                        on click => emit anim_seek(k.id)
+                        text(k.time, font_numeric: .tabular, selectable: false)
+                    }
+                    text(k.value, w: 1fr, truncate: true, font_numeric: .tabular, selectable: true)
+                    button(key: "anim-cycle", disabled: !anim_can_cycle, skin: ToolSkin(), a11y_label: "Cycle key easing") {
+                        on click => emit anim_cycle(k.id)
+                        text(k.badge, color: $Studio.accent.text, selectable: false)
+                    }
+                    button(key: "anim-remove-key", disabled: len(anim_keys) == 1, skin: ToolSkin(), a11y_label: "Remove key") {
+                        on click => emit anim_remove_key(k.id)
+                        Icon(glyph: $Icons.minus, size: 12dp, color: null, a11y: .decorative)
+                    }
+                }
+            }
+            text("Markers", font_weight: 600, color: $Studio.text.secondary, selectable: false)
+            for marker in anim_markers key marker.id {
+                row(w: .fill, h: 26dp, pad_x: 6dp, gap: 8dp, align_y: .center, bg: $Studio.surface.input, radius: 4dp) {
+                    text(marker.time, color: $Studio.status.warning, font_numeric: .tabular, selectable: false)
+                    text(marker.name, w: 1fr, truncate: true, selectable: true)
+                    button(key: "anim-remove-marker", skin: ToolSkin(), a11y_label: "Remove marker") {
+                        on click => emit anim_remove_marker(marker.id)
+                        Icon(glyph: $Icons.minus, size: 12dp, color: null, a11y: .decorative)
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- 3. Schema-Driven Inspector Pane ----
 export component InspectorPane() {
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         row(skin: BarSkin) {
-            text(flipbook_visible ? "Flipbook" : (import_visible ? "Asset Details" : (inspector_empty ? "Scene Overview" : inspector_title)), w: 1fr, font_weight: 600, truncate: true, selectable: false)
+            text(anim_visible ? "Animation Timeline (Dopesheet)" : (flipbook_visible ? "Flipbook" : (import_visible ? "Asset Details" : (inspector_empty ? "Scene Overview" : inspector_title))), w: 1fr, font_weight: 600, truncate: true, selectable: false)
             button(
                 key: "inspector-pin",
                 disabled: inspector_empty,
@@ -1457,7 +1625,9 @@ export component InspectorPane() {
         }
         scroll_view(key: "inspector-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
             col(w: .fill, pad: $Studio.space.xs, gap: $Studio.space.xs) {
-                if flipbook_visible {
+                if anim_visible {
+                    AnimationTimeline()
+                } else if flipbook_visible {
                     FlipbookDopeSheet()
                 } else if import_visible {
                     ImportSettings()
@@ -1802,56 +1972,112 @@ export component AssetsPane() {
     }
 }
 
+component ProfilerCard() {
+    scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain, a11y_label: "Viewport profiler") {
+        col(w: .fill, pad: 6dp) {
+            col(skin: DetailCardSkin, pad: 8dp, gap: 6dp) {
+                row(w: .fill, gap: 12dp, align_y: .center) {
+                    text(f"~{profiler_fps} FPS", color: $Studio.accent.text, font_weight: 600, font_numeric: .tabular, selectable: false)
+                    text(f"P50  {profiler_cpu_p50}", font_numeric: .tabular, selectable: false)
+                    text(f"P95  {profiler_cpu_p95}", font_numeric: .tabular, selectable: false)
+                    text(f"P99  {profiler_cpu_p99}", font_numeric: .tabular, selectable: false)
+                    text(profiler_vram_label, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+                }
+                row(key: "profiler-chart", w: .fill, h: 56dp, pad: 4dp, gap: 2dp, radius: 4dp, bg: $Studio.surface.track, a11y_label: "CPU frame times, 16.67 ms budget") {
+                    if len(profiler_bars) == 0 {
+                        text("Waiting for a viewport frame", pad: 8dp, color: $Studio.text.muted, selectable: false)
+                    }
+                    for bar in profiler_bars key bar.id {
+                        col(w: 1fr, h: .fill) {
+                            frame(w: .fill, h: 1fr)
+                            frame(w: .fill, h: bar.height_px * 1dp, radius: 1dp,
+                                bg: bar.over ? $Studio.status.danger : (bar.warning ? $Studio.status.warning : $Studio.accent.primary))
+                        }
+                    }
+                }
+                text(profiler_counts_label, w: .fill, truncate: true, color: $Studio.text.secondary,
+                    font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
+            }
+        }
+    }
+}
+
 // ---- 5. Virtualized Console & Diagnostics Pane ----
 export component ConsolePane() {
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
-        row(skin: BarSkin) {
-            if let count = console_severity_counts.info {
-                button(skin: TabChipSkin(active: console_info), a11y_label: "Filter info") {
-                    on click => emit console_toggle("info")
-                    text(f"Info {count.raw}", font_numeric: .tabular, selectable: false)
+        row(skin: BarSkin, gap: 4dp) {
+            row(skin: CapsuleSkin) {
+                button(key: "console-tab-console", skin: ToolSkin(active: !console_profiler_active), a11y_label: "Console") {
+                    on click => emit console_tab_console()
+                    text("Console", selectable: false)
+                }
+                button(key: "console-tab-profiler", skin: ToolSkin(active: console_profiler_active), a11y_label: "Profiler") {
+                    on click => emit console_tab_profiler()
+                    text("Profiler", selectable: false)
                 }
             }
-            if let count = console_severity_counts.warning {
-                button(skin: TabChipSkin(active: console_warning), a11y_label: "Filter warning") {
-                    on click => emit console_toggle("warning")
-                    text(f"Warn {count.raw}", font_numeric: .tabular, selectable: false)
+            if console_profiler_active {
+                text("Viewport CPU · 16.67 ms budget", w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+                button(key: "profiler-pause", skin: TabChipSkin(active: profiler_paused), a11y_label: "Pause or resume sampling") {
+                    on click => emit profiler_toggle_pause()
+                    text(profiler_paused ? "Resume" : "Pause", selectable: false)
                 }
-            }
-            if let count = console_severity_counts.error {
-                button(skin: TabChipSkin(active: console_error), a11y_label: "Filter error") {
-                    on click => emit console_toggle("error")
-                    text(f"Error {count.raw}", font_numeric: .tabular, selectable: false)
+                button(key: "profiler-clear", skin: ActionButtonSkin(), a11y_label: "Clear profiler") {
+                    on click => emit profiler_clear()
+                    text("Clear", selectable: false)
                 }
-            }
-            if let count = console_severity_counts.success {
-                button(skin: TabChipSkin(active: console_success), a11y_label: "Filter success") {
-                    on click => emit console_toggle("success")
-                    text(f"OK {count.raw}", font_numeric: .tabular, selectable: false)
+            } else {
+                if let count = console_severity_counts.info {
+                    button(skin: TabChipSkin(active: console_info), a11y_label: "Filter info") {
+                        on click => emit console_toggle("info")
+                        text(f"Info {count.raw}", font_numeric: .tabular, selectable: false)
+                    }
                 }
-            }
-            text_input(key: "search", skin: SmallInputSkin, placeholder: "Search…", value <=> console_search using .change, a11y_label: "Search console")
-            button(skin: TabChipSkin(active: console_collapse), a11y_label: "Collapse repeated messages") {
-                on click => emit console_toggle("collapse")
-                text("Collapse", selectable: false)
-            }
-            button(skin: ActionButtonSkin(), a11y_label: "Clear console") {
-                on click => emit console_clear()
-                text("Clear", selectable: false)
+                if let count = console_severity_counts.warning {
+                    button(skin: TabChipSkin(active: console_warning), a11y_label: "Filter warning") {
+                        on click => emit console_toggle("warning")
+                        text(f"Warn {count.raw}", font_numeric: .tabular, selectable: false)
+                    }
+                }
+                if let count = console_severity_counts.error {
+                    button(skin: TabChipSkin(active: console_error), a11y_label: "Filter error") {
+                        on click => emit console_toggle("error")
+                        text(f"Error {count.raw}", font_numeric: .tabular, selectable: false)
+                    }
+                }
+                if let count = console_severity_counts.success {
+                    button(skin: TabChipSkin(active: console_success), a11y_label: "Filter success") {
+                        on click => emit console_toggle("success")
+                        text(f"OK {count.raw}", font_numeric: .tabular, selectable: false)
+                    }
+                }
+                text_input(key: "search", skin: SmallInputSkin, placeholder: "Search…", value <=> console_search using .change, a11y_label: "Search console")
+                button(skin: TabChipSkin(active: console_collapse), a11y_label: "Collapse repeated messages") {
+                    on click => emit console_toggle("collapse")
+                    text("Collapse", selectable: false)
+                }
+                button(skin: ActionButtonSkin(), a11y_label: "Clear console") {
+                    on click => emit console_clear()
+                    text("Clear", selectable: false)
+                }
             }
             button(key: "console-float", skin: ActionButtonSkin(), a11y_label: console_floating_label) {
                 on click => emit console_float_toggle()
                 Icon(glyph: $Icons.dock_float, size: 12dp, color: null, a11y: .decorative)
             }
         }
-        scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain, a11y_label: "Console") {
-            col(w: .fill, gap: 2dp) {
-                if len(console_rows) == 0 {
-                    text("No messages", pad: 10dp, color: $Studio.text.muted, selectable: false)
-                }
-                for entry in console_rows key entry.id {
-                    studio::LogRow(entry: entry, w: .fill)
+        if console_profiler_active {
+            ProfilerCard()
+        } else {
+            scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain, a11y_label: "Console") {
+                col(w: .fill, gap: 2dp) {
+                    if len(console_rows) == 0 {
+                        text("No messages", pad: 10dp, color: $Studio.text.muted, selectable: false)
+                    }
+                    for entry in console_rows key entry.id {
+                        studio::LogRow(entry: entry, w: .fill)
+                    }
                 }
             }
         }

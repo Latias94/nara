@@ -625,7 +625,9 @@ impl EditorApp {
                                 payload.as_ref().and_then(UiValue::as_str),
                                 &mut self.workspace,
                             ) {
-                                if self.inspector_panel.import_pending() {
+                                if self.inspector_panel.animation_pending() {
+                                    ws.warn("Save or revert the animation first");
+                                } else if self.inspector_panel.import_pending() {
                                     ws.warn("Apply or revert import settings first");
                                 } else {
                                     self.assets_panel.manage(&mut ui.store, ws, action);
@@ -639,7 +641,11 @@ impl EditorApp {
                                 &mut self.workspace,
                             ) && let Some(path) = self.assets_panel.path_for_key(key).cloned()
                             {
-                                if self.inspector_panel.import_pending()
+                                if self.inspector_panel.animation_pending()
+                                    && ws.selected_asset.as_ref() != Some(&path)
+                                {
+                                    ws.warn("Save or revert the animation first");
+                                } else if self.inspector_panel.import_pending()
                                     && ws.selected_asset.as_ref() != Some(&path)
                                 {
                                     ws.warn("Apply or revert import settings first");
@@ -707,6 +713,18 @@ impl EditorApp {
                                 mutated |= self.assets_panel.create_asset(ws, kind);
                             }
                         }
+                        "nara.console.tab.console" => {
+                            mutated |= self.execute_command(CMD_TAB_CONSOLE, &mut commands);
+                        }
+                        "nara.console.tab.profiler" => {
+                            mutated |= self.execute_command(CMD_TAB_PROFILER, &mut commands);
+                        }
+                        "nara.profiler.toggle_pause" => {
+                            mutated |= self.execute_command(CMD_PROFILER_PAUSE, &mut commands);
+                        }
+                        "nara.profiler.clear" => {
+                            mutated |= self.execute_command(CMD_PROFILER_CLEAR, &mut commands);
+                        }
                         "nara.console.toggle" => {
                             if let Some(filter) = payload.as_ref().and_then(UiValue::as_str) {
                                 let path = format!("nara.console.{filter}");
@@ -724,6 +742,15 @@ impl EditorApp {
                         }
                         "nara.console.float_toggle" => {
                             mutated |= self.execute_command(CMD_FLOAT_CONSOLE, &mut commands);
+                        }
+                        name if id == INSPECTOR => {
+                            if let Some(action) = name.strip_prefix("nara.inspector.anim.") {
+                                mutated |= self.animation_command(
+                                    action,
+                                    payload.as_ref().and_then(UiValue::as_str),
+                                    &mut ui.store,
+                                );
+                            }
                         }
                         _ => {}
                     }
