@@ -172,7 +172,47 @@ impl serde::Serialize for RecordedTick {
     }
 }
 
+pub(super) fn check_version(version: u32) -> Result<(), ReplayError> {
+    if version != super::REPLAY_LOG_SCHEMA_VERSION {
+        return Err(ReplayError::UnsupportedSchemaVersion(version));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "serde")]
+pub(super) fn serialize_version<S: serde::Serializer>(
+    version: &u32,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    check_version(*version).map_err(serde::ser::Error::custom)?;
+    serializer.serialize_u32(*version)
+}
+
+#[cfg(feature = "serde")]
+pub(super) fn deserialize_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let version = serde::Deserialize::deserialize(deserializer)?;
+    check_version(version).map_err(serde::de::Error::custom)?;
+    Ok(version)
+}
+
+impl Default for ReplayLog {
+    fn default() -> Self {
+        Self {
+            schema_version: super::REPLAY_LOG_SCHEMA_VERSION,
+            ticks: Vec::new(),
+            metadata: ReplayMetadata::default(),
+        }
+    }
+}
+
 impl ReplayLog {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Maximum number of ticks in one recording or playback session.
     pub const MAX_TICKS: usize = 1_000_000;
     /// Maximum total number of zero-step display frames in a session.
@@ -198,6 +238,7 @@ impl ReplayLog {
             .binary_search_by_key(&tick, |entry| entry.tick)
             .map_err(|_| ReplayError::TickNotRecorded { tick })?;
         Ok(Self {
+            schema_version: self.schema_version,
             ticks: self.ticks[index..].to_vec(),
             metadata: self.metadata.clone(),
         })
@@ -240,6 +281,7 @@ impl ReplayLog {
         same_frame_continuation: bool,
         preceding_empty_frames: Vec<ReplayEmptyFrame>,
     ) -> Result<(), ReplayError> {
+        check_version(self.schema_version)?;
         if self.ticks.len() == Self::MAX_TICKS
             || preceding_empty_frames.len() > Self::MAX_EMPTY_FRAMES
             || !actions.within_limits()
@@ -277,12 +319,15 @@ impl ReplayLog {
     }
 
     pub fn validate(&self) -> Result<(), ReplayError> {
+        check_version(self.schema_version)?;
         self.metadata.validate()?;
         self.validate_ticks().map_err(|_| ReplayError::InvalidLog)
     }
 
     pub(super) fn validate_ticks(&self) -> Result<(), Option<u64>> {
-        if !(1..=Self::MAX_TICKS).contains(&self.ticks.len()) {
+        if check_version(self.schema_version).is_err()
+            || !(1..=Self::MAX_TICKS).contains(&self.ticks.len())
+        {
             return Err(None);
         }
         let mut previous: Option<&RecordedTick> = None;

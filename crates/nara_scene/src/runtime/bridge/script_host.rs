@@ -1,5 +1,7 @@
 //! Optional guest adapters own their VM, compilation and CPU/fuel policy. This host only
 //! lends a value client for the duration of one exclusive, metered world step.
+use std::{cmp::Reverse, collections::btree_map::Entry, fmt, time::Duration};
+
 use super::*;
 use nara_reflect::RuntimeComponentPermissions;
 use transforms::PackedTransform;
@@ -47,6 +49,7 @@ impl ScriptGrantRequirements {
     fn verify(&self, world: &World) -> Result<(), ScriptHostError> {
         let components = world
             .get_resource::<RuntimeCapabilities>()
+            .filter(|_| !self.components.is_empty())
             .map(RuntimeCapabilities::describe_components)
             .unwrap_or_default();
         for (id, need) in &self.components {
@@ -63,6 +66,7 @@ impl ScriptGrantRequirements {
         }
         let actions = world
             .get_resource::<RuntimeActionRegistry>()
+            .filter(|_| !self.actions.is_empty())
             .map(RuntimeActionRegistry::describe_actions)
             .unwrap_or_default();
         if let Some(id) = self
@@ -148,19 +152,74 @@ pub enum GuestScriptError {
 pub enum ScriptHostError {
     #[error("capability {0} was not granted by the game")]
     UnauthorizedCapability(String),
-    #[error("no guest module is active")]
-    Inactive,
+    #[error("a script module ID cannot be blank")]
+    InvalidModuleId,
+    #[error("script module {0} is already registered")]
+    DuplicateModule(ScriptModuleId),
+    #[error("unknown script module {0}")]
+    UnknownModule(ScriptModuleId),
     #[error(transparent)]
     Guest(#[from] GuestScriptError),
     #[error(transparent)]
     Bridge(#[from] RuntimeBridgeError),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScriptModuleId(String);
+
+impl ScriptModuleId {
+    pub fn new(id: impl Into<String>) -> Result<Self, ScriptHostError> {
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err(ScriptHostError::InvalidModuleId);
+        }
+        Ok(Self(id))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ScriptModuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScriptReloadDiagnostic {
-    pub candidate: String,
-    pub retained: Option<String>,
+pub struct ScriptModuleFault {
+    pub id: ScriptModuleId,
     pub error: ScriptHostError,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct ScriptBatchReport {
+    pub faults: Vec<ScriptModuleFault>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptLifecycleEvent {
+    EntitySpawned { entity: Entity },
+    EntityDespawned { entity: Entity },
+    AnimationEvent { entity: Entity, name: String },
+    UiAction { name: String },
+    Custom { topic: String, payload: Vec<u8> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptActionIntercept {
+    Continue,
+    Override(ComponentValue),
+    Reject(String),
+}
+
+#[derive(Debug, PartialEq)]
+#[must_use]
+pub struct ScriptActionReport {
+    pub result: Result<ComponentValue, RuntimeActionError>,
+    pub faults: Vec<ScriptModuleFault>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -170,7 +229,6 @@ pub struct GuestStepContext {
 }
 
 pub trait GuestScriptModule {
-    fn id(&self) -> &str;
     fn declared_grants(&self) -> ScriptGrantRequirements;
     /// Compile and initialize candidate-local state without access to the live world.
     fn initialize(&mut self) -> Result<(), GuestScriptError> {
@@ -181,6 +239,57 @@ pub trait GuestScriptModule {
         ctx: &GuestStepContext,
         bridge: &mut ScriptBridgeClient<'_>,
     ) -> Result<(), GuestScriptError>;
+
+    fn on_spawn(
+        &mut self,
+        _entity: Entity,
+        _client: &mut ScriptBridgeClient<'_>,
+    ) -> Result<(), GuestScriptError> {
+        Ok(())
+    }
+
+    fn on_despawn(
+        &mut self,
+        _entity: Entity,
+        _client: &mut ScriptBridgeClient<'_>,
+    ) -> Result<(), GuestScriptError> {
+        Ok(())
+    }
+
+    fn on_event(
+        &mut self,
+        _event: &ScriptLifecycleEvent,
+        _client: &mut ScriptBridgeClient<'_>,
+    ) -> Result<(), GuestScriptError> {
+        Ok(())
+    }
+
+    fn on_update(
+        &mut self,
+        _delta: Duration,
+        _client: &mut ScriptBridgeClient<'_>,
+    ) -> Result<(), GuestScriptError> {
+        Ok(())
+    }
+
+    fn on_shutdown(&mut self) {}
+
+    fn snapshot_state(&self) -> Result<Vec<u8>, GuestScriptError> {
+        Ok(Vec::new())
+    }
+
+    fn restore_state(&mut self, _state: &[u8]) -> Result<(), GuestScriptError> {
+        Ok(())
+    }
+
+    fn intercept_action(
+        &mut self,
+        _action: &RuntimeActionId,
+        _args: &BTreeMap<String, ComponentValue>,
+        _client: &mut ScriptBridgeClient<'_>,
+    ) -> Result<ScriptActionIntercept, GuestScriptError> {
+        Ok(ScriptActionIntercept::Continue)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -193,17 +302,54 @@ pub enum ScriptTransport {
     Postcard,
 }
 
-struct Active {
+struct ScriptModuleEntry {
     module: Box<dyn GuestScriptModule>,
     grants: ScriptGrantRequirements,
+    limits: ScriptStepLimits,
+    priority: i32,
+    initialized: bool,
 }
 
-/// One last-good module bound to an existing world session. Opening a new session invalidates it.
+impl ScriptModuleEntry {
+    fn new(module: Box<dyn GuestScriptModule>, limits: ScriptStepLimits, priority: i32) -> Self {
+        Self {
+            grants: module.declared_grants(),
+            module,
+            limits,
+            priority,
+            initialized: false,
+        }
+    }
+
+    fn bind(&mut self, world: &World) -> Result<(), ScriptHostError> {
+        self.grants.verify(world)?;
+        if !self.initialized {
+            self.module.initialize()?;
+            self.initialized = true;
+        }
+        Ok(())
+    }
+
+    fn budget(&self, cap: ScriptStepLimits) -> ScriptStepLimits {
+        ScriptStepLimits {
+            max_batches: self.limits.max_batches.min(cap.max_batches),
+            max_ops_per_step: self.limits.max_ops_per_step.min(cap.max_ops_per_step),
+            max_response_bytes: self.limits.max_response_bytes.min(cap.max_response_bytes),
+        }
+    }
+}
+
+impl Drop for ScriptModuleEntry {
+    fn drop(&mut self) {
+        self.module.on_shutdown();
+    }
+}
+
+/// Modules share one live session. Opening a new session invalidates this host.
 pub struct GuestScriptHost {
     session: u64,
     transport: ScriptTransport,
-    active: Option<Active>,
-    diagnostic: Option<ScriptReloadDiagnostic>,
+    modules: BTreeMap<ScriptModuleId, ScriptModuleEntry>,
 }
 
 impl GuestScriptHost {
@@ -214,61 +360,186 @@ impl GuestScriptHost {
         Ok(Self {
             session,
             transport,
-            active: None,
-            diagnostic: None,
+            modules: BTreeMap::new(),
         })
     }
 
-    pub fn reload_diagnostic(&self) -> Option<&ScriptReloadDiagnostic> {
-        self.diagnostic.as_ref()
+    /// Grants are verified against the live world before initialization on first dispatch.
+    pub fn register_module(
+        &mut self,
+        id: ScriptModuleId,
+        module: Box<dyn GuestScriptModule>,
+        limits: ScriptStepLimits,
+        priority: i32,
+    ) -> Result<(), ScriptHostError> {
+        match self.modules.entry(id) {
+            Entry::Occupied(entry) => Err(ScriptHostError::DuplicateModule(entry.key().clone())),
+            Entry::Vacant(entry) => {
+                entry.insert(ScriptModuleEntry::new(module, limits, priority));
+                Ok(())
+            }
+        }
     }
 
-    pub fn stage_candidate(
+    pub fn unregister_module(
         &mut self,
+        id: &ScriptModuleId,
+        world: &mut World,
+    ) -> Result<bool, ScriptHostError> {
+        check_stamp(world, self.session, None)?;
+        Ok(self.modules.remove(id).is_some())
+    }
+
+    pub fn module_ids(&self) -> Vec<&ScriptModuleId> {
+        self.modules.keys().collect()
+    }
+
+    pub fn has_module(&self, id: &ScriptModuleId) -> bool {
+        self.modules.contains_key(id)
+    }
+
+    pub fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+
+    pub fn reload_module(
+        &mut self,
+        id: &ScriptModuleId,
+        replacement: Box<dyn GuestScriptModule>,
+        limits: ScriptStepLimits,
+        priority: i32,
         world: &World,
-        mut candidate: impl GuestScriptModule + 'static,
     ) -> Result<(), ScriptHostError> {
-        let grants = candidate.declared_grants();
-        let checked = check_stamp(world, self.session, None)
-            .map_err(ScriptHostError::from)
-            .and_then(|_| grants.verify(world))
-            .and_then(|()| candidate.initialize().map_err(Into::into));
-        if let Err(error) = checked {
-            self.diagnostic = Some(ScriptReloadDiagnostic {
-                candidate: candidate.id().into(),
-                retained: self.active.as_ref().map(|a| a.module.id().into()),
-                error: error.clone(),
-            });
-            return Err(error);
-        }
-        self.active = Some(Active {
-            module: Box::new(candidate),
-            grants,
-        });
-        self.diagnostic = None;
+        check_stamp(world, self.session, None)?;
+        let current = self
+            .modules
+            .get_mut(id)
+            .ok_or_else(|| ScriptHostError::UnknownModule(id.clone()))?;
+        let mut candidate = ScriptModuleEntry::new(replacement, limits, priority);
+        candidate.bind(world)?;
+        let snapshot = current.module.snapshot_state()?;
+        candidate.module.restore_state(&snapshot)?;
+        *current = candidate;
         Ok(())
     }
 
-    pub fn step(
+    pub fn step_fixed(
         &mut self,
         world: &mut World,
         ctx: &GuestStepContext,
-    ) -> Result<(), ScriptHostError> {
-        let active = self.active.as_mut().ok_or(ScriptHostError::Inactive)?;
-        let limits = check_stamp(world, self.session, ctx.expected_revision)?;
-        let mut client = ScriptBridgeClient {
-            world,
-            session: self.session,
-            expected_revision: ctx.expected_revision,
-            grants: &active.grants,
-            transport: self.transport,
-            limits,
-            remaining: limits.script,
-            failure: None,
+    ) -> Result<ScriptBatchReport, ScriptHostError> {
+        self.run(world, ctx.expected_revision, |module, client| {
+            module.step(ctx, client)
+        })
+    }
+
+    pub fn step_update(
+        &mut self,
+        world: &mut World,
+        delta: Duration,
+    ) -> Result<ScriptBatchReport, ScriptHostError> {
+        self.run(world, None, |module, client| module.on_update(delta, client))
+    }
+
+    pub fn dispatch_event(
+        &mut self,
+        world: &mut World,
+        event: &ScriptLifecycleEvent,
+    ) -> Result<ScriptBatchReport, ScriptHostError> {
+        self.run(world, None, |module, client| match event {
+            ScriptLifecycleEvent::EntitySpawned { entity } => module.on_spawn(*entity, client),
+            ScriptLifecycleEvent::EntityDespawned { entity } => module.on_despawn(*entity, client),
+            _ => module.on_event(event, client),
+        })
+    }
+
+    /// Only modules granted this action see its arguments. A fault continues the chain.
+    /// The native handler runs once if no healthy interceptor overrides or rejects the call.
+    pub fn invoke_action_with_intercepts(
+        &mut self,
+        world: &mut World,
+        action: &RuntimeActionId,
+        args: BTreeMap<String, ComponentValue>,
+    ) -> Result<ScriptActionReport, ScriptHostError> {
+        let (report, decision) = self.visit(world, None, Some(action), |module, client| {
+            module.intercept_action(action, &args, client)
+        })?;
+        let result = match decision {
+            ScriptActionIntercept::Continue => {
+                check_stamp(world, self.session, None)?;
+                RuntimeActionRegistry::invoke_action(world, action, args)
+            }
+            ScriptActionIntercept::Override(value) => Ok(value),
+            ScriptActionIntercept::Reject(reason) => Err(RuntimeActionError::Handler(reason)),
         };
-        let result = active.module.step(ctx, &mut client);
-        client.failure.map_or(result, Err)?;
-        Ok(())
+        Ok(ScriptActionReport {
+            result,
+            faults: report.faults,
+        })
+    }
+
+    fn run(
+        &mut self,
+        world: &mut World,
+        expected_revision: Option<u64>,
+        mut callback: impl FnMut(
+            &mut dyn GuestScriptModule,
+            &mut ScriptBridgeClient<'_>,
+        ) -> Result<(), GuestScriptError>,
+    ) -> Result<ScriptBatchReport, ScriptHostError> {
+        self.visit(world, expected_revision, None, |module, client| {
+            callback(module, client)?;
+            Ok(ScriptActionIntercept::Continue)
+        })
+        .map(|(report, _)| report)
+    }
+
+    fn visit(
+        &mut self,
+        world: &mut World,
+        expected_revision: Option<u64>,
+        action: Option<&RuntimeActionId>,
+        mut callback: impl FnMut(
+            &mut dyn GuestScriptModule,
+            &mut ScriptBridgeClient<'_>,
+        ) -> Result<ScriptActionIntercept, GuestScriptError>,
+    ) -> Result<(ScriptBatchReport, ScriptActionIntercept), ScriptHostError> {
+        let limits = check_stamp(world, self.session, expected_revision)?;
+        let mut ordered: Vec<_> = self.modules.iter_mut().collect();
+        // Stable sort preserves the BTreeMap's lexical ID order for equal priorities.
+        ordered.sort_by_key(|(_, entry)| Reverse(entry.priority));
+        let mut report = ScriptBatchReport::default();
+        for (id, entry) in ordered {
+            if action.is_some_and(|id| !entry.grants.actions.contains(id)) {
+                continue;
+            }
+            let result = check_stamp(world, self.session, expected_revision)
+                .map_err(ScriptHostError::from)
+                .and_then(|_| entry.bind(world))
+                .and_then(|()| {
+                    let mut client = ScriptBridgeClient {
+                        world,
+                        session: self.session,
+                        expected_revision,
+                        grants: &entry.grants,
+                        transport: self.transport,
+                        limits,
+                        remaining: entry.budget(limits.script),
+                        failure: None,
+                    };
+                    let result = callback(entry.module.as_mut(), &mut client);
+                    client.failure.map_or(result, Err).map_err(Into::into)
+                });
+            match result {
+                Ok(ScriptActionIntercept::Continue) => {}
+                Ok(decision) => return Ok((report, decision)),
+                Err(error) => report.faults.push(ScriptModuleFault {
+                    id: id.clone(),
+                    error,
+                }),
+            }
+        }
+        Ok((report, ScriptActionIntercept::Continue))
     }
 }
 

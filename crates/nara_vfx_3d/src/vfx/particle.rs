@@ -6,6 +6,7 @@ use std::{
 use nara_asset::{AssetSlot, image::ImageAsset, model::MeshAsset};
 use nara_core::{Affine3A, Color, Quat, Vec3, try_decompose_affine_trs};
 use nara_ecs::Component;
+use nara_render_data::EmissionState;
 use nara_scene::spatial::Transform3d;
 
 use super::{LifetimeCurve, nonnegative};
@@ -154,7 +155,7 @@ pub struct ParticleEmitter3d {
     pub flipbook: Option<(u32, u32)>,
     particles: Vec<Particle>,
     previous_origin: Option<[f64; 3]>,
-    credit: f64,
+    emission: EmissionState,
     pending: usize,
     sequence: u64,
     paused: bool,
@@ -198,7 +199,7 @@ impl ParticleEmitter3d {
     pub fn clear(&mut self) {
         self.particles.clear();
         self.previous_origin = None;
-        self.credit = 0.0;
+        self.emission = EmissionState::default();
         self.pending = 0;
     }
 
@@ -251,16 +252,24 @@ impl ParticleEmitter3d {
             .retain_mut(|particle| particle.advance(delta, motion));
         self.particles.truncate(limit);
 
-        let rate = f64::from(nonnegative(settings.rate));
-        let credit = self.credit + rate * delta;
-        self.credit = if rate > 0.0 { credit.fract() } else { 0.0 };
-        let burst = std::mem::take(&mut self.pending).min(limit - self.particles.len());
+        let rate = nonnegative(settings.rate);
+        if rate == 0.0 {
+            self.emission.clear_credit();
+        }
+        let free = (limit - self.particles.len()) as u32;
+        let pending = std::mem::take(&mut self.pending) as u32;
+        let burst = if pending > 0 {
+            self.emission.emit_burst(pending, free)
+        } else {
+            0
+        };
+        let batch = self.emission.advance_seconds(delta, rate, free - burst);
         let lifetime = f64::from(nonnegative(settings.lifetime));
         if self.previous_origin.is_none() || lifetime == 0.0 || !settings.velocity.is_finite() {
             return;
         }
 
-        let continuous = (credit.floor() as usize).min(limit - self.particles.len() - burst);
+        let continuous = batch.spawn_count;
         if continuous == 0 && burst == 0 {
             return;
         }
@@ -295,8 +304,9 @@ impl ParticleEmitter3d {
                 lifetime,
             }
         };
+        let credit = self.emission.fractional_credit();
         for index in (0..continuous).rev() {
-            let age = ((index as f64 + self.credit) / rate).min(delta);
+            let age = ((f64::from(index) + credit) / f64::from(rate)).min(delta);
             if age >= lifetime {
                 continue;
             }

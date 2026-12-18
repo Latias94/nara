@@ -8,9 +8,12 @@ use nara_reflect::{Schema, SchemaValue};
 use nara_scene::spatial::Transform2d;
 
 use crate::gpu_particle_playback::sync_attached_emitters;
-use crate::{AlphaMode, GpuParticleDimension, GpuParticlePlayback, TextureRegion};
+use crate::{
+    AlphaMode, EmissionBatch, EmissionState, GpuParticleDimension, GpuParticlePlayback,
+    TextureRegion,
+};
 
-pub const MAX_GPU_PARTICLES_PER_EMITTER_2D: u32 = 131_072;
+pub const MAX_GPU_PARTICLES_PER_EMITTER_2D: u32 = crate::particles::MAX_GPU_POOL_SIZE;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, SchemaValue)]
 pub enum GpuParticleSpawnShape2d {
@@ -115,11 +118,52 @@ impl Default for GpuParticleEmitter2d {
 }
 
 impl GpuParticleEmitter2d {
+    /// Headless birth budget for one running step. The GPU applies the live free-slot limit
+    /// in its compute pass and keeps its own fractional clock.
+    pub fn advance_emission(
+        &self,
+        state: &mut EmissionState,
+        dt: f32,
+        extra_burst: u32,
+    ) -> EmissionBatch {
+        let rate = if self.one_shot {
+            0.0
+        } else {
+            self.emission_rate
+        };
+        state.advance_gpu(
+            f64::from(dt),
+            rate,
+            self.capacity(),
+            self.initial_burst,
+            extra_burst,
+        )
+    }
+
     pub const fn capacity(&self) -> u32 {
         if self.max_particles > MAX_GPU_PARTICLES_PER_EMITTER_2D {
             MAX_GPU_PARTICLES_PER_EMITTER_2D
         } else {
             self.max_particles
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_and_explicit_gpu_bursts_share_capacity() {
+        let emitter = GpuParticleEmitter2d {
+            max_particles: 5,
+            initial_burst: 4,
+            one_shot: true,
+            ..Default::default()
+        };
+        let mut state = EmissionState::default();
+        assert_eq!(emitter.advance_emission(&mut state, 0.0, 0).spawn_count, 0);
+        assert_eq!(emitter.advance_emission(&mut state, 1.0, 3).spawn_count, 5);
+        assert_eq!(emitter.advance_emission(&mut state, 1.0, 2).spawn_count, 2);
     }
 }

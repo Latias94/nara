@@ -85,6 +85,8 @@ pub(crate) struct Campaign {
     pub(crate) save: Option<ManagedSaveSlot<SaveSnapshot>>,
     #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
     pub(crate) checkpoint_pending: bool,
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
+    pub(crate) save_notice: Option<&'static str>,
 }
 
 impl Campaign {
@@ -99,11 +101,34 @@ impl Campaign {
             save: Some(save),
             ..Self::default()
         };
+        campaign.refresh_save_notice();
         campaign.sector = campaign.latest_unlocked();
         Ok(campaign)
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
+    pub fn save_notice(&self) -> Option<&'static str> {
+        self.save_notice
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
+    fn refresh_save_notice(&mut self) {
+        let Some(save) = &self.save else {
+            return;
+        };
+        self.save_notice = match (save.request_state(), save.status()) {
+            (SaveRequestState::Rejected(_), _) | (_, SaveSlotStatus::ReadOnly(_)) => {
+                Some("Progress not saved.")
+            }
+            (SaveRequestState::Retrying { .. }, _) | (_, SaveSlotStatus::Error(_)) => {
+                Some("Retrying save…")
+            }
+            (_, SaveSlotStatus::Ready) if !save.has_pending_write() => None,
+            _ => self.save_notice,
+        };
+    }
+
+    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
     pub(crate) fn poll_save(&mut self, delta: Duration) -> bool {
         let Some(save) = &mut self.save else {
             return false;
@@ -113,6 +138,8 @@ impl Campaign {
         if let Some(saved) = save.snapshot() {
             self.progress = self.progress.merged(*saved);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refresh_save_notice();
         self.progress != before
     }
 
@@ -160,11 +187,18 @@ impl Campaign {
         if std::mem::take(&mut self.checkpoint_pending)
             && let Some(save) = &mut self.save
         {
-            if let Err(error) = save.checkpoint(self.progress) {
+            let result = save.checkpoint(self.progress);
+            if let Err(error) = &result {
                 eprintln!("Night Relay could not save progress: {error}");
             }
             if let Some(saved) = save.snapshot() {
                 self.progress = self.progress.merged(*saved);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if result.is_err() {
+                self.save_notice = Some("Progress not saved.");
+            } else {
+                self.refresh_save_notice();
             }
         }
     }
@@ -265,6 +299,52 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn desktop_save_notice_clears_after_a_blocked_checkpoint_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("saves");
+        let mut campaign = Campaign::load(SaveStore::in_dir(&directory), "progress").unwrap();
+        assert_eq!(campaign.save_notice(), None);
+
+        // A regular file prevents the backend from creating the slot directory.
+        std::fs::write(&directory, b"blocked").unwrap();
+        campaign.clear(Duration::from_secs(4));
+        campaign.checkpoint();
+        assert!(campaign.save.as_mut().unwrap().flush_blocking().is_err());
+        campaign.poll_save(Duration::ZERO);
+        assert_eq!(campaign.save_notice(), Some("Retrying save…"));
+        assert!(campaign.save.as_ref().unwrap().has_pending_write());
+
+        std::fs::remove_file(&directory).unwrap();
+        campaign.poll_save(Duration::from_secs(1));
+        campaign.save.as_mut().unwrap().flush_blocking().unwrap();
+        campaign.poll_save(Duration::ZERO);
+        assert_eq!(campaign.save_notice(), None);
+        assert_eq!(
+            campaign.save.as_ref().unwrap().snapshot(),
+            Some(&campaign.progress)
+        );
+    }
+
+    #[test]
+    fn rejected_checkpoint_does_not_promise_a_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let config = progress_config("progress")
+            .unwrap()
+            .with_limits(SaveLimits::new(0, 0).unwrap());
+        let slot = ManagedSaveSlot::with_store_blocking(config, SaveStore::in_dir(root.path()));
+        let mut campaign = Campaign {
+            save: Some(slot),
+            ..Default::default()
+        };
+        campaign.clear(Duration::from_secs(4));
+        campaign.checkpoint();
+        assert!(campaign.save.as_mut().unwrap().flush_blocking().is_err());
+        campaign.poll_save(Duration::from_secs(1));
+        assert_eq!(campaign.save_notice(), Some("Progress not saved."));
+        assert!(!campaign.save.as_ref().unwrap().has_pending_write());
+    }
 
     #[test]
     fn desktop_progress_merges_bests_and_retries_a_stale_revision() {

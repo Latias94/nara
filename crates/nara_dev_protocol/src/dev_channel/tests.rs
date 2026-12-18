@@ -286,12 +286,30 @@ fn idle_peers_cannot_evict_a_progressed_handshake() {
     let mut legit = TcpStream::connect(host.address()).unwrap();
     legit.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
     legit.write_all(MAGIC).unwrap();
-    thread::sleep(Duration::from_millis(20));
+    // A rejected peer is a fence in the listener's accept queue. Waiting for its EOF
+    // proves that the host has processed all earlier connections, even under load.
+    let address = host.address();
+    let wait_for_accepts = || {
+        let mut marker = TcpStream::connect_timeout(&address, TEST_TIMEOUT).unwrap();
+        marker.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        marker.write_all(b"!").unwrap();
+        assert_eq!(marker.read(&mut [0]).unwrap(), 0);
+    };
+    wait_for_accepts();
 
-    let _flood: Vec<_> = (0..12)
-        .map(|_| TcpStream::connect(host.address()).unwrap())
-        .collect();
-    thread::sleep(Duration::from_millis(20));
+    let (ready, processed) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut idle: Vec<_> = (0..12)
+            .map(|_| TcpStream::connect_timeout(&address, TEST_TIMEOUT).unwrap())
+            .collect();
+        // The first idle socket must actually have been evicted before proof completion.
+        idle[0].set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        assert_eq!(idle[0].read(&mut [0]).unwrap(), 0);
+        ready.send(idle).unwrap();
+    });
+    let _flood = processed.recv_timeout(TEST_TIMEOUT).unwrap();
+    worker.join().unwrap();
+    wait_for_accepts();
 
     legit.write_all(&token[..PROOF_BYTES]).unwrap();
     let mut reply = [0; MAGIC.len() + PROOF_BYTES];

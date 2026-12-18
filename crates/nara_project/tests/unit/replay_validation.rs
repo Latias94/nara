@@ -131,7 +131,7 @@ fn replay_keeps_a_one_shot_cancellation() {
     let log = fixture.path().join("input.json");
     std::fs::write(
         &log,
-        serde_json::to_vec(&serde_json::json!({"ticks": [{
+        serde_json::to_vec(&serde_json::json!({"schema_version": 1, "ticks": [{
             "tick": 1, "delta": {"secs": 0, "nanos": 16}, "digest": vec![0; 32],
             "actions": {"held": [], "edges": []},
         }]}))
@@ -226,7 +226,7 @@ fn native_probe_helper() {
 
 #[test]
 fn validation_rejects_contradictory_incomplete_and_exhausted_reports() {
-    let log: ReplayLog = serde_json::from_value(serde_json::json!({"ticks": [{
+    let log: ReplayLog = serde_json::from_value(serde_json::json!({"schema_version": 1, "ticks": [{
         "tick": 1, "delta": {"secs": 0, "nanos": 16}, "digest": vec![0; 32],
         "actions": {"held": [], "edges": []},
     }]}))
