@@ -1,4 +1,5 @@
 use super::*;
+use nara_editor_core::actions::TileBrushAction;
 
 impl DragAction {
     pub(super) fn sample_tiles(&mut self, ws: &mut Workspace, point: [f32; 2]) {
@@ -48,16 +49,18 @@ impl EditorViewport {
         let (_, map) = self.brush_map(ws.session())?;
         Some(ws.preview_assets().tilesets.get(&map.tileset)?.tiles.len())
     }
-    pub(crate) fn brush_command(&mut self, ws: &Workspace, id: u64) -> bool {
+    pub(crate) fn brush_command(&mut self, ws: &Workspace, action: TileBrushAction) -> bool {
         if !self.brushing() || self.dragging() {
             return false;
         }
-        match id {
-            106 => self.brush.active_tile = self.brush.active_tile.saturating_sub(1),
-            107 => self.brush.active_tile = self.brush.active_tile.saturating_add(1),
-            108 => self.brush.erase = false,
-            109 => self.brush.erase = true,
-            _ => return false,
+        match action {
+            TileBrushAction::Previous => {
+                self.brush.active_tile = self.brush.active_tile.saturating_sub(1);
+            }
+            TileBrushAction::Next => {
+                self.brush.active_tile = self.brush.active_tile.saturating_add(1);
+            }
+            TileBrushAction::Mode(mode) => self.brush.mode = mode,
         }
         self.brush.clamp(self.tile_count(ws));
         self.dirty = true;
@@ -70,11 +73,19 @@ impl EditorViewport {
     fn hover_cell(&self, grid: TileGrid) -> Option<(u32, u32)> {
         grid.cell(self.camera_2d.panel_to_world(self.brush_pointer?)?)
     }
+    pub(crate) fn brush_label(&self) -> &'static str {
+        match self.brush.mode {
+            TileBrushMode::Paint => "Paint",
+            TileBrushMode::Erase => "Erase",
+            TileBrushMode::FloodFill => "Fill",
+            TileBrushMode::Autotile4Bit => "Auto",
+        }
+    }
     pub(crate) fn brush_hint(&self, session: &EditorSession) -> String {
         let Some((_, map)) = self.brush_map(session) else {
             return "Select a Tilemap entity to paint".into();
         };
-        let mut text = format!("{} × {}", map.width, map.height);
+        let mut text = format!("{} · {} × {}", self.brush_label(), map.width, map.height);
         if let Some((x, y)) = self
             .brush_grid(session)
             .and_then(|grid| self.hover_cell(grid))
@@ -94,7 +105,7 @@ impl EditorViewport {
         };
         let erase = match self.drag.as_ref().map(|d| &d.action) {
             Some(DragAction::Tiles { stroke, .. }) => stroke.erasing(),
-            _ => self.brush.erase || self.quick_erase,
+            _ => self.brush.mode == TileBrushMode::Erase || self.quick_erase,
         };
         let color = if erase {
             Color::rgba(1., 0.1, 0.08, 1.)
@@ -146,7 +157,7 @@ impl EditorViewport {
             {
                 self.brush = TileBrushState {
                     active_tile: u32::from(tile),
-                    erase: false,
+                    mode: TileBrushMode::Paint,
                 };
                 self.brush.clamp(self.tile_count(ws));
             }
@@ -154,9 +165,9 @@ impl EditorViewport {
         }
         let count = self.tile_count(ws);
         let id = ws.active_tab().id;
-        let mut brush = self.brush;
-        brush.erase |= button == PointerButton::Secondary || self.quick_erase;
-        let mut stroke = match TileStroke::begin(&mut ws.documents, id, brush, count) {
+        let erase = button == PointerButton::Secondary || self.quick_erase;
+        let started = TileStroke::begin_with_erase(&mut ws.documents, id, self.brush, count, erase);
+        let mut stroke = match started {
             Ok(Some(stroke)) => stroke,
             Ok(None) => return,
             Err(error) => {

@@ -10,10 +10,19 @@ use nara_scene::{authoring::SceneComponent, components::TilemapSource};
 
 type Cell = (u32, u32);
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileBrushMode {
+    #[default]
+    Paint,
+    Erase,
+    FloodFill,
+    Autotile4Bit,
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub struct TileBrushState {
     pub active_tile: u32,
-    pub erase: bool,
+    pub mode: TileBrushMode,
 }
 
 impl TileBrushState {
@@ -93,11 +102,82 @@ impl TileGrid {
     }
 }
 
+// Rows grow along local +Y (north). Never wrap east/west across row boundaries.
+fn neighbors(i: usize, width: usize, len: usize) -> [Option<usize>; 4] {
+    [
+        i.checked_add(width).filter(|&n| n < len),
+        (!(i + 1).is_multiple_of(width)).then_some(i + 1),
+        i.checked_sub(width),
+        (!i.is_multiple_of(width)).then(|| i - 1),
+    ]
+}
+
+// The caller validates the packed map and seed. Marking on enqueue bounds the
+// queue to one entry per cell and lets it double as the sparse Undo patch.
+fn flood_fill_tilemap(map: &mut TilemapSource, seed: usize, value: u16) -> Vec<usize> {
+    let cells = &mut map.cells.0;
+    let old = cells[seed];
+    if old == value {
+        return Vec::new();
+    }
+    cells[seed] = value;
+    let mut queue = vec![seed];
+    let mut cursor = 0;
+    while cursor < queue.len() {
+        let adjacent = neighbors(queue[cursor], map.width as usize, cells.len());
+        for i in adjacent.into_iter().flatten() {
+            if cells[i] == old {
+                cells[i] = value;
+                queue.push(i);
+            }
+        }
+        cursor += 1;
+    }
+    queue
+}
+
+pub const fn autotile_mask(north: bool, east: bool, south: bool, west: bool) -> u8 {
+    north as u8 | (east as u8) << 1 | (south as u8) << 2 | (west as u8) << 3
+}
+
+// Stored tile IDs are one-based. Only tiles in the selected block connect.
+fn apply_autotile_cell(
+    map: &mut TilemapSource,
+    target: usize,
+    base: u16,
+    limit: u16,
+    erase: bool,
+) -> bool {
+    let cells = &mut map.cells.0;
+    let width = map.width as usize;
+    let last = base.saturating_add(15).min(limit);
+    let connects = |tile| (base..=last).contains(&tile);
+    let original = cells[target];
+    cells[target] = if erase { 0 } else { base };
+    let mut changed = false;
+    let adjacent = neighbors(target, width, cells.len());
+    for i in std::iter::once(target).chain(adjacent.into_iter().flatten()) {
+        if !connects(cells[i]) {
+            continue;
+        }
+        let [n, e, s, w] = neighbors(i, width, cells.len())
+            .map(|neighbor| neighbor.is_some_and(|j| connects(cells[j])));
+        let mask = autotile_mask(n, e, s, w);
+        let tile = base.saturating_add(u16::from(mask)).min(last);
+        changed |= i != target && cells[i] != tile;
+        cells[i] = tile;
+    }
+    changed || original != cells[target]
+}
+
 #[must_use = "finish the stroke to commit or cancel the gesture"]
 pub struct TileStroke {
     document: DocumentId,
     entity: EntityUuid,
     lease: GizmoLease,
+    mode: TileBrushMode,
+    base: u16,
+    limit: u16,
     value: u16,
     last: Option<Cell>,
 }
@@ -106,26 +186,38 @@ impl TileStroke {
     pub fn begin(
         documents: &mut DocumentWorkspace,
         document: DocumentId,
+        brush: TileBrushState,
+        count: Option<usize>,
+    ) -> Result<Option<Self>, EditorError> {
+        Self::begin_with_erase(documents, document, brush, count, false)
+    }
+
+    /// Secondary input erases with the current tool, including fill and autotile.
+    pub fn begin_with_erase(
+        documents: &mut DocumentWorkspace,
+        document: DocumentId,
         mut brush: TileBrushState,
         count: Option<usize>,
+        quick_erase: bool,
     ) -> Result<Option<Self>, EditorError> {
         let Some((entity, _)) = selected_tilemap(documents.session(document)?) else {
             return Ok(None);
         };
-        if count == Some(0) && !brush.erase {
+        let erase = quick_erase || brush.mode == TileBrushMode::Erase;
+        if count == Some(0) && !erase {
             return Ok(None);
         }
         brush.clamp(count);
+        let base = brush.active_tile as u16 + 1;
         let lease = documents.begin_gizmo_gesture(document, [entity])?;
         Ok(Some(Self {
             document,
             entity,
             lease,
-            value: if brush.erase {
-                0
-            } else {
-                brush.active_tile as u16 + 1
-            },
+            mode: brush.mode,
+            base,
+            limit: count.unwrap_or(usize::MAX).min(u16::MAX as usize) as u16,
+            value: if erase { 0 } else { base },
             last: None,
         }))
     }
@@ -139,7 +231,7 @@ impl TileStroke {
         documents: &mut DocumentWorkspace,
         cell: Option<Cell>,
     ) -> Result<bool, EditorError> {
-        if self.last == cell {
+        if self.last == cell || (self.mode == TileBrushMode::FloodFill && self.last.is_some()) {
             return Ok(false);
         }
         let Some((entity, mut map)) = selected_tilemap(documents.session(self.document)?) else {
@@ -152,16 +244,25 @@ impl TileStroke {
             self.last = None;
             return Ok(false);
         };
+        let width = map.width as usize;
+        let index = |(x, y): Cell| y as usize * width + x as usize;
         let mut edits = Vec::new();
-        line(self.last.unwrap_or(end), end, |(x, y)| {
-            let i = y as usize * map.width as usize + x as usize;
-            let old = map.cells.0[i];
-            if old != self.value {
-                edits.push(i);
-                map.cells.0[i] = self.value;
-            }
-        });
-        if edits.is_empty() {
+        let mut retiled = false;
+        if self.mode == TileBrushMode::FloodFill {
+            edits = flood_fill_tilemap(&mut map, index(end), self.value);
+        } else {
+            line(self.last.unwrap_or(end), end, |cell| {
+                let i = index(cell);
+                if self.mode == TileBrushMode::Autotile4Bit {
+                    retiled |=
+                        apply_autotile_cell(&mut map, i, self.base, self.limit, self.erasing());
+                } else if map.cells.0[i] != self.value {
+                    edits.push(i);
+                    map.cells.0[i] = self.value;
+                }
+            });
+        }
+        if edits.is_empty() && !retiled {
             self.last = Some(end);
             return Ok(false);
         }
@@ -171,14 +272,16 @@ impl TileStroke {
             .registry()
             .editable(&component)?
             .version();
-        if documents.paint_local_cells(
-            self.document,
-            &self.lease,
-            entity,
-            &map,
-            self.value,
-            &edits,
-        )? {
+        if !retiled
+            && documents.paint_local_cells(
+                self.document,
+                &self.lease,
+                entity,
+                &map,
+                self.value,
+                &edits,
+            )?
+        {
             self.last = Some(end);
             return Ok(true);
         }
@@ -283,6 +386,95 @@ mod tests {
         (ws, doc, dir)
     }
     #[test]
+    fn fill_respects_edges_diagonals_and_existing_values() {
+        let mut grid = map();
+        grid.cells.0 = vec![1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1];
+        assert_eq!(flood_fill_tilemap(&mut grid, 0, 0), [0, 5, 1]);
+        assert_eq!(grid.cells.0, [0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1]);
+        assert!(flood_fill_tilemap(&mut grid, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn fill_and_secondary_fill_are_single_seed_single_history_edits() {
+        let (mut ws, id, _dir) = fixture(true);
+        let brush = TileBrushState {
+            active_tile: 3,
+            mode: TileBrushMode::FloodFill,
+        };
+        let cells =
+            |ws: &DocumentWorkspace| selected_tilemap(ws.session(id).unwrap()).unwrap().1.cells.0;
+        for (erase, old, new) in [(false, 0, 4), (true, 4, 0)] {
+            let mut stroke = TileStroke::begin_with_erase(&mut ws, id, brush, Some(4), erase)
+                .unwrap()
+                .unwrap();
+            assert!(!stroke.sample(&mut ws, Some((5, 0))).unwrap());
+            assert!(stroke.sample(&mut ws, Some((4, 2))).unwrap());
+            assert!(!stroke.sample(&mut ws, Some((0, 0))).unwrap());
+            assert!(stroke.finish(&mut ws, true).unwrap());
+            assert_eq!(cells(&ws), vec![new; 15]);
+            assert!(ws.undo(id).unwrap());
+            assert_eq!(cells(&ws), vec![old; 15]);
+            assert!(ws.redo(id).unwrap());
+            assert_eq!(cells(&ws), vec![new; 15]);
+        }
+        let mut same = TileStroke::begin_with_erase(&mut ws, id, brush, None, true)
+            .unwrap()
+            .unwrap();
+        assert!(!same.sample(&mut ws, Some((0, 0))).unwrap());
+        assert!(!same.finish(&mut ws, true).unwrap());
+        assert_eq!(ws.undo_status(id).depth, 2);
+    }
+
+    #[test]
+    fn cardinal_runs_junctions_and_small_tilesets() {
+        let mut grid = map();
+        for (i, mask) in [(7, 0), (6, 8), (8, 10), (12, 11), (2, 15)] {
+            assert!(apply_autotile_cell(&mut grid, i, 17, 32, false));
+            assert_eq!(grid.cells.0[7], 17 + mask);
+        }
+        assert_eq!([grid.cells.0[2], grid.cells.0[12]], [18, 21]);
+        for i in [6, 8] {
+            assert!(apply_autotile_cell(&mut grid, i, 17, 32, true));
+        }
+        assert_eq!(grid.cells.0[7], 17 + 5);
+        assert!(apply_autotile_cell(&mut grid, 7, 17, 32, true));
+        assert_eq!([grid.cells.0[2], grid.cells.0[7], grid.cells.0[12]], [17, 0, 17]);
+        for i in [6, 7, 8] {
+            apply_autotile_cell(&mut grid, i, 1, 2, false);
+        }
+        assert_eq!(&grid.cells.0[6..9], &[2, 2, 2]);
+        assert_eq!(grid.cells.0[12], 17);
+    }
+
+    #[test]
+    fn autotile_drag_and_erase_restore_every_neighbor_together() {
+        let (mut ws, id, _dir) = fixture(true);
+        let brush = TileBrushState {
+            mode: TileBrushMode::Autotile4Bit,
+            ..Default::default()
+        };
+        let cells =
+            |ws: &DocumentWorkspace| selected_tilemap(ws.session(id).unwrap()).unwrap().1.cells.0;
+        for (erase, expected) in [(false, [3, 11, 11, 11, 9]), (true, [3, 9, 0, 3, 9])] {
+            let before = cells(&ws);
+            let mut stroke = TileStroke::begin_with_erase(&mut ws, id, brush, Some(16), erase)
+                .unwrap()
+                .unwrap();
+            let xs = if erase { [2, 2, 2] } else { [0, 1, 4] };
+            for x in xs {
+                stroke.sample(&mut ws, Some((x, 1))).unwrap();
+            }
+            assert!(stroke.finish(&mut ws, true).unwrap());
+            let after = cells(&ws);
+            assert_eq!(&after[5..10], &expected);
+            assert!(ws.undo(id).unwrap());
+            assert_eq!(cells(&ws), before);
+            assert!(ws.redo(id).unwrap());
+            assert_eq!(cells(&ws), after);
+        }
+    }
+
+    #[test]
     fn rotated_scaled_negative_origin_and_half_open_edges() {
         let a = Affine2::from_cols(Vec2::new(0., -2.), Vec2::new(-3., 0.), Vec2::new(50., 12.));
         let grid = TileGrid::new(&map(), a).unwrap();
@@ -309,7 +501,7 @@ mod tests {
             id,
             TileBrushState {
                 active_tile: 999,
-                erase: false,
+                mode: TileBrushMode::Paint,
             },
             Some(2),
         )
@@ -334,7 +526,7 @@ mod tests {
             id,
             TileBrushState {
                 active_tile: 1,
-                erase: false,
+                mode: TileBrushMode::Paint,
             },
             Some(2),
         )
@@ -343,7 +535,7 @@ mod tests {
         assert!(!same.sample(&mut ws, Some((0, 0))).unwrap());
         assert!(!same.finish(&mut ws, true).unwrap());
         let erase = TileBrushState {
-            erase: true,
+            mode: TileBrushMode::Erase,
             ..Default::default()
         };
         for commit in [false, true] {
@@ -369,7 +561,7 @@ mod tests {
                 &mut ws,
                 id,
                 TileBrushState {
-                    erase: true,
+                    mode: TileBrushMode::Erase,
                     ..Default::default()
                 },
                 None,

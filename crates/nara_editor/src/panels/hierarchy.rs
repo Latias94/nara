@@ -9,7 +9,7 @@ use nara_editor_core::outliner::{
 use nara_editor_core::{DocumentStamp, HierarchyModel};
 
 use super::{get_str, list, obj, set_bool, set_str, set_value};
-use crate::workspace::{OutlinerLensKind, Workspace};
+use crate::workspace::{JobStatus, OutlinerLensKind, Workspace};
 
 pub const HIERARCHY_DRAG_KIND: i64 = 0x4E41_5248;
 const MAX_VISIBLE_ROWS: usize = 200;
@@ -63,6 +63,11 @@ impl HierarchyPanel {
         set_bool(store, "nara.hierarchy.back", false);
         set_str(store, "nara.hierarchy.query", "");
         set_str(store, "nara.hierarchy.lens", "spatial");
+        set_str(store, "nara.hierarchy.tab", "tree");
+        set_bool(store, "nara.hierarchy.remote_active", false);
+        set_bool(store, "nara.hierarchy.remote_empty", true);
+        set_str(store, "nara.hierarchy.remote_status", "");
+        set_value(store, "nara.hierarchy.remote_rows", list([]));
         set_str(store, "nara.hierarchy.summary", "0 entities");
         set_value(store, "nara.hierarchy.rows", list([]));
     }
@@ -130,6 +135,11 @@ impl HierarchyPanel {
         let query = get_str(store, "nara.hierarchy.query")
             .unwrap_or("")
             .to_owned();
+        let remote = workspace.outliner_lens == OutlinerLensKind::Remote;
+        let playing = matches!(
+            workspace.status,
+            JobStatus::Starting | JobStatus::Running | JobStatus::Paused
+        );
         let stamp = workspace.session().stamp();
         let selection = workspace.session().selection().entities();
         let rebuild = self.snapshot.as_ref().is_none_or(|(key, _)| *key != stamp);
@@ -144,7 +154,7 @@ impl HierarchyPanel {
             self.query = Some(OutlinerQuery::new(workspace.outliner_lens(&query)));
             self.pages.clear();
             self.folds = workspace.hierarchy.clone();
-        } else if !force && !self.page_changed && self.last_selection == selection {
+        } else if !remote && !force && !self.page_changed && self.last_selection == selection {
             return;
         }
         self.page_changed = false;
@@ -152,12 +162,39 @@ impl HierarchyPanel {
         self.last_query = query.clone();
         self.last_selection = selection.to_vec();
 
-        let lens_name = match workspace.outliner_lens {
-            OutlinerLensKind::Spatial => "spatial",
-            OutlinerLensKind::Prefab => "prefab",
+        let (lens_name, tab) = match workspace.outliner_lens {
+            OutlinerLensKind::Spatial => ("spatial", "tree"),
+            OutlinerLensKind::Prefab => ("prefab", "prefabs"),
+            OutlinerLensKind::Remote => ("remote", "remote"),
         };
+        set_str(store, "nara.hierarchy.tab", tab);
+        set_bool(store, "nara.hierarchy.remote_active", remote);
         set_str(store, "nara.hierarchy.lens", lens_name);
 
+        self.row_to_entity.clear();
+        self.ordered_entities.clear();
+        if remote {
+            let waiting = if !playing && workspace.live_deltas.is_empty() {
+                Some("Start Play to inspect live runtime entities")
+            } else if workspace.live_document().is_none() {
+                Some("Waiting for the Play scene…")
+            } else if workspace.live_document() != Some(workspace.active_tab().id) {
+                Some("Open the Play scene to inspect its entities")
+            } else {
+                None
+            };
+            if let Some(message) = waiting {
+                self.pages.clear();
+                self.next = None;
+                set_bool(store, "nara.hierarchy.more", false);
+                set_bool(store, "nara.hierarchy.back", false);
+                set_bool(store, "nara.hierarchy.remote_empty", true);
+                set_str(store, "nara.hierarchy.remote_status", message);
+                set_value(store, "nara.hierarchy.remote_rows", list([]));
+                return;
+            }
+        }
+        let fields = remote.then(|| workspace.remote_fields());
         let snapshot = &self.snapshot.as_ref().expect("cached snapshot").1;
         let query_ref = self.query.as_ref().expect("prepared lens");
         let filter = query.to_lowercase();
@@ -166,8 +203,6 @@ impl HierarchyPanel {
         let mut scanned = start.map_or(0, |p| p.scanned);
         let mut matched = start.map_or(0, |p| p.matched);
         let scan_limit = scanned + 10_000;
-        self.row_to_entity.clear();
-        self.ordered_entities.clear();
         let mut rows = Vec::new();
         loop {
             let budget = OutlinerScanBudget {
@@ -187,6 +222,33 @@ impl HierarchyPanel {
                     && !item.name.to_lowercase().contains(&filter)
                     && !item.asset.to_string().contains(&filter)
                 {
+                    continue;
+                }
+                if let Some(fields) = &fields {
+                    let OutlinerRow::SpatialTree(item) = row else {
+                        continue;
+                    };
+                    if !workspace.tracks_runtime_entity(item.entity) {
+                        continue;
+                    }
+                    matched += 1;
+                    let key = matched as u64;
+                    let (count, summary) = fields.get(&item.entity).copied().unwrap_or_default();
+                    let badge = if count == 0 {
+                        String::new()
+                    } else {
+                        format!("{count} live")
+                    };
+                    self.row_to_entity.insert(key, item.entity);
+                    self.ordered_entities.push(item.entity);
+                    rows.push(obj([
+                        ("id", UiValue::U64(key)),
+                        ("label", item.name.into()),
+                        ("indent_px", UiValue::F64(item.depth.min(8) as f64 * 12.0)),
+                        ("badge", badge.into()),
+                        ("summary", summary.into()),
+                        ("selected", UiValue::Bool(selection.contains(&item.entity))),
+                    ]));
                     continue;
                 }
                 matched += 1;
@@ -292,7 +354,20 @@ impl HierarchyPanel {
         set_bool(store, "nara.hierarchy.back", !self.pages.is_empty());
         let total_label = format!("{matched} matched · {scanned} scanned");
         set_str(store, "nara.hierarchy.summary", total_label);
-        set_value(store, "nara.hierarchy.rows", list(rows));
+        if remote {
+            let status = if rows.is_empty() {
+                "No matching runtime entities"
+            } else if playing {
+                "Live · select an entity to sample its fields"
+            } else {
+                "Post-Play · pending changes"
+            };
+            set_bool(store, "nara.hierarchy.remote_empty", rows.is_empty());
+            set_str(store, "nara.hierarchy.remote_status", status);
+            set_value(store, "nara.hierarchy.remote_rows", list(rows));
+        } else {
+            set_value(store, "nara.hierarchy.rows", list(rows));
+        }
     }
 }
 #[cfg(test)]

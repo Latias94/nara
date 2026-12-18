@@ -2,35 +2,6 @@ action import_edit(String) = "nara.import.edit"
 action assets_manage(String) = "nara.assets.manage"
 action flipbook_edit(String) = "nara.flipbook.edit"
 
-struct FlipbookFrameItem {
-    id: String
-    time: String
-    event: String
-}
-extern readonly import_visible: Bool = "nara.import.visible"
-extern readonly import_dirty: Bool = "nara.import.dirty"
-extern readonly import_can_apply: Bool = "nara.import.can_apply"
-extern readonly import_image: Bool = "nara.import.image"
-extern readonly import_path: String = "nara.import.path"
-extern readonly import_identity: String = "nara.import.identity"
-extern readonly import_settings: String = "nara.import.settings"
-extern readonly import_filter: String = "nara.import.filter"
-extern readonly import_color: String = "nara.import.color"
-extern readonly import_mips: String = "nara.import.mips"
-extern readonly import_format: String = "nara.import.format"
-extern readonly import_error: String = "nara.import.error"
-extern readonly flipbook_visible: Bool = "nara.flipbook.visible"
-extern readonly flipbook_dirty: Bool = "nara.flipbook.dirty"
-extern readonly flipbook_can_undo: Bool = "nara.flipbook.can_undo"
-extern readonly flipbook_can_redo: Bool = "nara.flipbook.can_redo"
-extern readonly flipbook_clip: String = "nara.flipbook.clip"
-extern readonly flipbook_mode: String = "nara.flipbook.mode"
-extern readonly flipbook_duration: String = "nara.flipbook.duration"
-extern readonly flipbook_error: String = "nara.flipbook.error"
-extern readonly flipbook_rows: List<FlipbookFrameItem> = "nara.flipbook.rows"
-extern readonly asset_operation: String = "nara.assets.operation"
-extern asset_filename: String = "nara.assets.filename"
-
 component ImportSettings() {
     col(skin: DetailCardSkin) {
         text(import_path, w: .fill, truncate: true, font_weight: 600, selectable: true)
@@ -196,7 +167,7 @@ component AssetCard(asset: AssetTileItem) {
         col(w: .fill, pad_x: 6dp, hit: .none) {
             text(asset.label, w: .fill, max_lines: 1, truncate: true, font_weight: 500,
                 font_size: $Studio.font.size_sm, color: $Studio.text.primary, selectable: false)
-            text(asset.dimensions != "" ? f"{asset.kind} · {asset.dimensions}" : asset.kind,
+            text(asset.dimensions == "" ? asset.kind : (asset.kind == "Image" ? f"Image · {asset.dimensions}" : asset.dimensions),
                 w: .fill, max_lines: 1, truncate: true, font_size: $Studio.font.size_2xs,
                 color: $Studio.text.muted, selectable: false)
         }

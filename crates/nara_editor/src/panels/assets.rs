@@ -22,6 +22,7 @@ pub struct AssetsPanel {
     last_folder: String,
     folders: BTreeMap<String, usize>,
     last_scan_revision: u64,
+    last_thumbnail_revision: u64,
     last_query: String,
     last_type_filter: String,
     last_mode: Option<ViewportMode>,
@@ -235,6 +236,7 @@ impl AssetsPanel {
         if !force
             && self.last_mode == Some(mode)
             && self.last_scan_revision == scan_rev
+            && self.last_thumbnail_revision == workspace.thumbnail_revision
             && self.last_query == query
             && self.last_type_filter == type_filter
             && self.last_folder == self.current_folder
@@ -250,6 +252,7 @@ impl AssetsPanel {
         }
         self.last_mode = Some(mode);
         self.last_scan_revision = scan_rev;
+        self.last_thumbnail_revision = workspace.thumbnail_revision;
         self.last_query = query.clone();
         self.last_type_filter = type_filter.clone();
         self.last_folder.clone_from(&self.current_folder);
@@ -301,7 +304,8 @@ impl AssetsPanel {
         set_value(store, "nara.assets.folders", list(folder_rows));
 
         self.key_to_path.clear();
-        self.thumbnails.begin();
+        self.thumbnails.begin(workspace);
+        let mount = nara_core::fs::SafeDir::open_root(workspace.project.asset_directory()).ok();
         let mut tiles = Vec::new();
         let mut selected_key = 0u64;
         let mut selected_label = String::new();
@@ -360,7 +364,10 @@ impl AssetsPanel {
                 can_open_selected = can_open;
                 can_place_selected = can_place;
             }
-            let dimensions = self.thumbnails.preview(workspace, path_str);
+            let dimensions = mount
+                .as_ref()
+                .map(|root| self.thumbnails.preview(workspace, root, entry.id, path_str))
+                .unwrap_or_default();
             tiles.push(obj([
                 ("dimensions", dimensions.into()),
                 ("id", UiValue::U64(key)),
@@ -473,6 +480,8 @@ fn file_label(path: &str) -> &'static str {
     };
     match importer {
         MODEL_IMPORTER => "Model",
+        PROPERTY_ANIMATION_IMPORTER => "Anim",
+        SPRITE_ANIMATION_IMPORTER => "Flipbook",
         AUDIO_IMPORTER | AUDIO_MIX_IMPORTER => "Audio",
         MATERIAL_IMPORTER | MATERIAL_3D_IMPORTER => "Material",
         SHADER_IMPORTER | WESL_SHADER_IMPORTER => "2D shader",

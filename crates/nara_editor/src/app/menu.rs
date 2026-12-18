@@ -68,6 +68,7 @@ actions! {
     CMD_TOGGLE_COLLIDERS: ToggleColliders = 8, "View", "Toggle Colliders", "Colliders", [], "";
     CMD_FLOAT_INSPECTOR: FloatInspector = 18, "View", "Float / Dock Inspector", "", [], "";
     CMD_FLOAT_CONSOLE: FloatConsole = 19, "View", "Float / Dock Console", "", [], "";
+    CMD_TAB_REMOTE: TabRemote = 62, "View", "Remote Scene Tree", "", [], "";
     CMD_TAB_CONSOLE: TabConsole = 58, "View", "Show Console", "", [], "";
     CMD_TAB_PROFILER: TabProfiler = 59, "View", "Show Profiler", "", [], "";
     CMD_PROFILER_PAUSE: ProfilerPause = 60, "View", "Pause / Resume Profiler", "", [], "";
@@ -137,6 +138,14 @@ impl ActionDescriptor {
     pub(super) fn visible(&self, spatial: bool) -> bool {
         self.preset(spatial)
             .is_none_or(|p| p.is_spatial() == spatial)
+    }
+
+    fn palette_label(&self, label: &str) -> String {
+        if self.id == CMD_TAB_REMOTE {
+            format!("{}: {label}", self.group)
+        } else {
+            format!("{} · {label}", self.group)
+        }
     }
 
     pub(super) fn live_label(&self, ws: Option<&Workspace>, spatial: bool) -> String {
@@ -430,7 +439,7 @@ pub(super) fn palette_items(
         || {
             ACTIONS
                 .iter()
-                .map(|a| format!("{} · {}", a.group, a.label))
+                .map(|a| a.palette_label(a.label))
                 .collect()
         },
         query,
@@ -450,7 +459,7 @@ pub(super) fn palette_items(
                 ("id", UiValue::U64(a.id)),
                 (
                     "label",
-                    format!("{} · {}", a.group, a.live_label(ws, spatial)).into(),
+                    a.palette_label(&a.live_label(ws, spatial)).into(),
                 ),
                 (
                     "disabled",

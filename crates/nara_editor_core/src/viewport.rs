@@ -9,7 +9,9 @@ mod picking;
 mod tests;
 mod tile_brush;
 mod transform;
-pub use tile_brush::{TileBrushState, TileGrid, TileStroke, selected_tilemap};
+pub use tile_brush::{
+    TileBrushMode, TileBrushState, TileGrid, TileStroke, autotile_mask, selected_tilemap,
+};
 
 use nara_core::{Mat3, Vec2};
 

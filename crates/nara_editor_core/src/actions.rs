@@ -2,7 +2,28 @@
 
 use std::collections::BTreeMap;
 
-use crate::viewport::ToolMode;
+use crate::viewport::{TileBrushMode, ToolMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileBrushAction {
+    Previous,
+    Next,
+    Mode(TileBrushMode),
+}
+
+impl TileBrushAction {
+    pub fn from_command(id: u64) -> Option<Self> {
+        Some(match id {
+            106 => Self::Previous,
+            107 => Self::Next,
+            108 => Self::Mode(TileBrushMode::Paint),
+            109 => Self::Mode(TileBrushMode::Erase),
+            110 => Self::Mode(TileBrushMode::FloodFill),
+            111 => Self::Mode(TileBrushMode::Autotile4Bit),
+            _ => return None,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ActionContext {

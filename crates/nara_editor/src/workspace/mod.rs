@@ -141,6 +141,7 @@ pub struct Workspace {
     pub steps: u64,
     pub trust: ProjectTrust,
     pub asset_scan_revision: u64,
+    pub(crate) thumbnail_revision: u64,
     preview_assets_revision: AssetRevision,
     pub outliner_lens: OutlinerLensKind,
     pub live_deltas: BTreeMap<(EntityUuid, ComponentTypeId, ComponentFieldPath), LiveFieldDelta>,
@@ -163,6 +164,7 @@ pub struct Workspace {
 pub enum OutlinerLensKind {
     Spatial,
     Prefab,
+    Remote,
 }
 
 fn validate_asset_path(relative: &str) -> Result<()> {
@@ -256,6 +258,7 @@ impl Workspace {
             steps: 0,
             trust,
             asset_scan_revision: 1,
+            thumbnail_revision: 1,
             preview_assets_revision: AssetRevision(1),
             outliner_lens: OutlinerLensKind::Spatial,
             live_deltas: BTreeMap::new(),
@@ -531,6 +534,10 @@ impl Workspace {
             OutlinerLensKind::Spatial => OutlinerLens::SpatialTree {
                 text: query.to_owned(),
                 folds: self.hierarchy.clone(),
+            },
+            OutlinerLensKind::Remote => OutlinerLens::SpatialTree {
+                text: query.to_owned(),
+                folds: HierarchyModel::default(),
             },
             OutlinerLensKind::Prefab => OutlinerLens::PrefabSource { asset: None },
         }
@@ -1583,17 +1590,17 @@ impl Workspace {
         }
         let index_changed = prepared.project.asset_database() != self.project.asset_database();
         let assets_changed = !self.preview_assets().same_content(&prepared.assets);
-        let scene_changed = if flags & (hot_reload::EXTERNAL | hot_reload::DISCOVER) != 0 {
-            match self
+        let sources_changed = flags & (hot_reload::EXTERNAL | hot_reload::DISCOVER) != 0;
+        if sources_changed {
+            if let Err(error) = self
                 .documents
                 .reload_open_sources(prepared.disks, prepared.prefabs)
             {
-                Ok(changed) => changed,
-                Err(error) => return self.retry_reload(flags, error.to_string()),
+                return self.retry_reload(flags, error.to_string());
             }
-        } else {
-            false
-        };
+            // A glTF buffer can change independently of its model and the scene preview.
+            self.thumbnail_revision = self.thumbnail_revision.wrapping_add(1);
+        }
         self.retry_reload_after = None;
         if index_changed {
             let selected = self.selected_asset_id();
@@ -1606,7 +1613,7 @@ impl Workspace {
         if assets_changed {
             self.preview_assets_revision.0 = self.preview_assets_revision.0.wrapping_add(1);
         }
-        index_changed || assets_changed || scene_changed
+        index_changed || assets_changed || sources_changed
     }
 
     fn selected_asset_id(&self) -> Option<AssetId> {
