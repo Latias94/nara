@@ -1,0 +1,687 @@
+use super::*;
+
+/// One texture for each image output or exclusive slot, plus the largest working set of
+/// each reusable descriptor across the sequential target graphs.
+struct SubmissionLeases {
+    reusable: Vec<PooledTextureDescriptor>,
+    count: usize,
+}
+
+impl SubmissionLeases {
+    fn include_target(&mut self, slots: &[PooledTextureDescriptor]) {
+        let mut remaining = self.reusable.len();
+        for slot in slots {
+            let descriptor = slot.normalized();
+            if descriptor.can_alias() {
+                // Each existing lease covers at most one slot in this target.
+                if let Some(index) = self.reusable[..remaining]
+                    .iter()
+                    .position(|entry| *entry == descriptor)
+                {
+                    remaining -= 1;
+                    self.reusable.swap(index, remaining);
+                    continue;
+                }
+                self.reusable.push(descriptor);
+            }
+            self.count += 1;
+        }
+    }
+}
+
+impl Renderer {
+    pub(super) fn submit(
+        &mut self,
+        world: &World,
+        jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
+        frame: Option<&RenderFrame>,
+    ) -> Result<RenderFrameOutput, WgpuRenderError> {
+        let mut prewarm = None;
+        let (output, ()) = self.submit_with_acquire::<(), WgpuRenderError>(
+            world,
+            jobs,
+            frame,
+            None,
+            (None, &mut prewarm),
+            |_, _| Ok(()),
+        )?;
+        output.ok_or(WgpuRenderError::InvalidTarget("missing render submission"))?
+    }
+
+    pub(super) fn submit_with_acquire<A, E>(
+        &mut self,
+        world: &World,
+        jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
+        frame: Option<&RenderFrame>,
+        selected_images: SelectedImages<'_>,
+        prewarm_slice: PrewarmSlice<'_, '_>,
+        acquire: impl FnOnce(&crate::gpu::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
+    ) -> Result<(Option<Result<RenderFrameOutput, WgpuRenderError>>, A), E>
+    where
+        A: AcquiredSurfaceFrames,
+    {
+        if let Err(error) = self.check_errors() {
+            return Ok((Some(Err(error)), A::default()));
+        }
+        for (input, _) in jobs {
+            if let RenderFrameTarget::Window(window) = input.packet.target() {
+                let pixels = u64::from(window.resolution.physical_width)
+                    * u64::from(window.resolution.physical_height);
+                self.surface_pixels.insert(window.id, pixels);
+            }
+        }
+        self.refresh_memory_budget(world.get_resource());
+        self.prune_image_presentations(world);
+        #[cfg(feature = "timestamp-support")]
+        if self.counters.is_none()
+            && world
+                .get_resource::<crate::gpu::GpuProfilerConfig>()
+                .is_some_and(crate::gpu::GpuProfilerConfig::uses_counters)
+        {
+            match GpuCounterPool::new(&self.context) {
+                Ok(pool) => self.counters = Some(pool),
+                Err(error) => return Ok((Some(Err(error)), A::default())),
+            }
+        }
+        let submission_id = match next_presentation_id() {
+            Ok(id) => id,
+            Err(error) => return Ok((Some(Err(error)), A::default())),
+        };
+        let context = self.context.clone();
+        let owner = match context.owner() {
+            Ok(owner) => owner,
+            Err(error) => return Ok((Some(Err(error)), A::default())),
+        };
+        if let Err(error) = context.collect(&owner) {
+            return Ok((Some(Err(error)), A::default()));
+        }
+        let native_work = crate::gpu::work::FrameWorkScope::begin(context.device());
+        let frames: Vec<_> = frame.map_or_else(
+            || jobs.iter().map(|(input, _)| input.packet()).collect(),
+            |frame| frame.packets().iter().collect(),
+        );
+        self.passes
+            .begin_frame_extraction(&self.context, world, &frames, frame.is_some());
+        let encoded = self.encode_submission(
+            world,
+            jobs,
+            (frame.is_some(), frames.is_empty(), submission_id),
+            (selected_images, prewarm_slice),
+            (&context, &owner),
+            acquire,
+        );
+        let (result, acquired) = match encoded {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.passes.finish_frame_extraction(false);
+                return Err(error);
+            }
+        };
+        let committed = result.as_ref().is_some_and(|res| {
+            res.as_ref()
+                .is_ok_and(|output| frames.is_empty() || !output.report.targets.is_empty())
+        });
+        self.passes.finish_frame_extraction(committed);
+        let Some(result) = result else {
+            return Ok((None, acquired));
+        };
+        let mut output = match result {
+            Ok(output) => output,
+            Err(error) => return Ok((Some(Err(error)), acquired)),
+        };
+        for target in &output.report.targets {
+            let image = target.image_output.map(|index| &output.images[index].1);
+            self.passes.on_submitted(world, &target.packet, image);
+        }
+        self.prune_image_presentations(world);
+        native_work.collect(&mut output.report.work);
+        self.native_work = Some((output.report.ticket.ticket(), output.report.work));
+        Ok((Some(Ok(output)), acquired))
+    }
+
+    fn prune_image_presentations(&mut self, world: &World) {
+        self.passes.prune_image_presentations(world, |image| {
+            self.resources
+                .retire_history(|target| target == RenderTarget::Image(image));
+        });
+    }
+
+    fn encode_submission<A, E>(
+        &mut self,
+        world: &World,
+        jobs: &[(&RenderInput, Option<JobTarget<'_>>)],
+        (prepare_overlays, commit_empty, submission_id): (bool, bool, NonZeroU64),
+        (selected_images, (prewarm_budget, prewarm)): (SelectedImages<'_>, PrewarmSlice<'_, '_>),
+        (context, owner): (&GpuContext, &crate::gpu::work::GpuBoundary<'_>),
+        acquire: impl FnOnce(&crate::gpu::work::GpuBoundary<'_>, &[WindowId]) -> Result<A, E>,
+    ) -> Result<(Option<Result<RenderFrameOutput, WgpuRenderError>>, A), E>
+    where
+        A: AcquiredSurfaceFrames,
+    {
+        let mut requirements =
+            self.inspect_requirements(world, jobs.iter().map(|(input, _)| *input));
+        let order = match self.resolve_frame_image_order(
+            world,
+            jobs.iter().map(|(input, _)| input.packet()),
+            &requirements,
+        ) {
+            Ok(order) => order,
+            Err(error) => return Ok((Some(Err(error)), A::default())),
+        };
+        let ordered_inputs = order.map(|order| {
+            order
+                .into_iter()
+                .map(|(index, images)| {
+                    let mut input = jobs[index].0.clone();
+                    input.packet = input.packet.with_image_inputs(images);
+                    (index, input)
+                })
+                .collect::<Vec<_>>()
+        });
+        let reordered_jobs = ordered_inputs.as_ref().map(|inputs| {
+            inputs
+                .iter()
+                .map(|(index, input)| (input, jobs[*index].1))
+                .collect::<Vec<_>>()
+        });
+        let jobs = reordered_jobs.as_deref().unwrap_or(jobs);
+        let mut needs_fresh_extraction = HashSet::new();
+        let filtered_jobs = selected_images
+            .map(|images| retry_jobs(world, jobs, images, &mut needs_fresh_extraction));
+        let jobs = filtered_jobs.as_deref().unwrap_or(jobs);
+        for (input, target) in jobs {
+            if target.is_none()
+                && let Err(error) = self.validate_extent(input, input.packet.target().extent())
+            {
+                return Ok((Some(Err(error)), A::default()));
+            }
+        }
+        let outputs = jobs.iter().filter(|(_, target)| target.is_none()).count();
+        let jobs: Vec<_> = jobs
+            .iter()
+            .map(|&(frame, target)| {
+                let mut frame = frame.clone();
+                frame.packet.set_submission(
+                    submission_id,
+                    crate::frame::PresentationEpoch::new(Arc::downgrade(
+                        context.unavailable_signal(),
+                    )),
+                );
+                (frame, target)
+            })
+            .collect();
+        let frames: Vec<_> = jobs.iter().map(|(frame, _)| frame.packet()).collect();
+        self.passes.begin_view_frame(world, &frames);
+        let mut leases = SubmissionLeases {
+            reusable: Vec::new(),
+            count: outputs,
+        };
+        // Validate every graph, submission field update, and the combined lease budget before
+        // acquiring any swapchain surface texture, preparing overlays, or recording commands.
+        let plans = (|| {
+            context.callbacks().check_submission_capacity()?;
+            let submission = self.passes.plan_submission(world, &frames)?;
+            submission.check_updates(&mut self.resources, world.id(), context.epoch())?;
+            let mut plans = Vec::with_capacity(jobs.len());
+            for (frame, target) in &jobs {
+                let format = match target {
+                    Some(JobTarget::Attached(view)) => view.format,
+                    Some(JobTarget::Deferred { format, .. }) => *format,
+                    None => match frame.packet.target() {
+                        RenderFrameTarget::Image(image) => WgpuImageOutput::format_for(image),
+                        RenderFrameTarget::Window(_) => WgpuImageOutput::FORMAT,
+                    },
+                };
+                let plan = self.compile_target_plan(
+                    world,
+                    frame,
+                    format,
+                    Some(&submission),
+                    requirements
+                        .remove(&frame.packet().target().logical_id())
+                        .ok_or(WgpuRenderError::InvalidTarget("missing frame requirements"))?,
+                )?;
+                leases.include_target(plan.frame.graph.slot_descriptors());
+                plans.push(plan);
+            }
+            self.resources.textures.check_available(leases.count)?;
+            self.resources.plan_history(
+                context,
+                world.id(),
+                plans
+                    .iter()
+                    .flat_map(|plan| &plan.frame.declaration.history),
+            )?;
+            Ok((submission, plans))
+        })();
+        let (submission_plan, plans) = match plans {
+            Ok(plans) => plans,
+            Err(error) => {
+                let error = self
+                    .context
+                    .check_signal(&mut self.error_cursor)
+                    .err()
+                    .unwrap_or(error);
+                if invalidates_gpu_caches(&error) {
+                    self.discard_caches();
+                }
+                return Ok((Some(Err(error)), A::default()));
+            }
+        };
+        if let Some(budget) = prewarm_budget {
+            let mut progress = None;
+            for _ in 0..budget.max_steps.max(1) {
+                match self.passes.step_startup_prewarm(context, Some(1)) {
+                    Ok(None) => break,
+                    Ok(Some(state)) => {
+                        progress = Some(state);
+                        if state.0 >= state.1 || (budget.expired)() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        self.passes.abort_frame();
+                        return Ok((Some(Err(err)), A::default()));
+                    }
+                }
+            }
+            if let Some(state) = progress {
+                *prewarm = Some(state);
+                self.passes.abort_frame();
+                return Ok((None, A::default()));
+            }
+        }
+        let needed: Vec<WindowId> = jobs
+            .iter()
+            .filter_map(|(_, target)| match *target {
+                Some(JobTarget::Deferred { window, .. }) => Some(window),
+                _ => None,
+            })
+            .collect();
+        let acquired = match acquire(owner, &needed) {
+            Ok(acquired) => acquired,
+            Err(error) => {
+                self.passes.abort_frame();
+                return Err(error);
+            }
+        };
+        let views = acquired.create_views();
+        let mut active_jobs = Vec::with_capacity(jobs.len());
+        let mut active_plans = Vec::with_capacity(plans.len());
+        for ((frame, target), plan) in jobs.into_iter().zip(plans) {
+            let resolved = match target {
+                None => Some(None),
+                Some(JobTarget::Attached(view)) => Some(Some(view)),
+                Some(JobTarget::Deferred { window, .. }) => {
+                    A::target_view(&views, window).map(Some)
+                }
+            };
+            if let Some(view) = resolved {
+                active_jobs.push((frame, view));
+                active_plans.push(plan);
+            } else {
+                self.passes.finish_unpresented_target(frame.packet(), false);
+            }
+        }
+        if active_jobs.is_empty() && !commit_empty {
+            self.passes.abort_frame();
+            drop(active_jobs);
+            drop(views);
+            return Ok((None, acquired));
+        }
+        let mut encoder = self.context.create_command_encoder("nara_frame");
+        #[cfg(feature = "timestamp-support")]
+        let profiling = world.get_resource::<crate::gpu::GpuProfilerConfig>();
+        #[cfg(feature = "timestamp-support")]
+        let mut timing = active_jobs.first().and_then(|(frame, _)| {
+            let pass_profiling = profiling.is_some_and(|config| config.pass_profiling);
+            #[cfg(feature = "render-diagnostics")]
+            let pass_profiling = pass_profiling
+                || world
+                    .get_resource::<crate::gpu::RenderDiagnostics>()
+                    .is_some_and(crate::gpu::RenderDiagnostics::is_enabled);
+            self.timing
+                .as_ref()?
+                .begin_recording(
+                    &mut encoder,
+                    pass_profiling,
+                    profiling.is_some_and(|config| config.scope_profiling),
+                )
+                .map(|recording| (recording, frame.packet()))
+        });
+        #[cfg(feature = "timestamp-support")]
+        let mut counters = self
+            .counters
+            .as_mut()
+            .filter(|_| profiling.is_some_and(crate::gpu::GpuProfilerConfig::uses_counters))
+            .and_then(|pool| pool.begin(context.epoch()));
+        self.resources
+            .images
+            .set_asset_source(world.get_resource::<RuntimeAssetSource>());
+        self.resources.scope_history(world.id());
+        self.resources.begin_frame(context.epoch());
+        self.resources
+            .submission_fields
+            .begin(world.id(), context.epoch());
+        self.passes.begin_overlays();
+        self.post_process.begin_frame();
+        let mut work = WgpuNativeWorkStats::default();
+        let mut targets = Vec::with_capacity(active_jobs.len());
+        let mut images: Vec<(RenderImagePacket, WgpuImageOutput)> = Vec::with_capacity(outputs);
+        // A frame can commit a subset of destinations. Direct renders propagate retries.
+        let isolate_targets = prepare_overlays;
+        let mut commands = Vec::with_capacity(if isolate_targets {
+            active_jobs.len() + 2
+        } else {
+            1
+        });
+        #[cfg(feature = "timestamp-support")]
+        if isolate_targets && timing.is_some() {
+            commands.push(encoder.finish());
+            encoder = self.context.create_command_encoder("nara_frame");
+        }
+        let mut recording = SubmissionRecording {
+            encoder: &mut encoder,
+            work: &mut work,
+            #[cfg(feature = "timestamp-support")]
+            timing: timing.as_mut().map(|(recording, _)| recording),
+            #[cfg(feature = "timestamp-support")]
+            counters: counters.as_mut(),
+            #[cfg(feature = "debug-draw")]
+            debug_shadows: world
+                .get_resource::<crate::gpu::DebugDrawLayers>()
+                .is_some_and(|layers| layers.shadow_frustums),
+        };
+        let encoded = recording.record_frame(!isolate_targets, |recording| {
+            submission_plan.prepare(&mut self.resources, context, recording.work)?;
+            for pass in submission_plan.graph.passes() {
+                recording.record_pass(pass.id, |recording| {
+                    self.passes.record_submission(&mut SubmissionPassContext {
+                        encoder: recording.encoder,
+                        gpu: context,
+                        resources: &mut self.resources,
+                        work: recording.work,
+                        plan: &submission_plan,
+                        pass,
+                    })
+                })?;
+            }
+            let fields = submission_plan.bindings(&self.resources)?;
+            if isolate_targets && !submission_plan.graph.passes().is_empty() {
+                // Recoverable target retries can discard their encoder independently.
+                let next = context.create_command_encoder("nara_frame");
+                commands.push(std::mem::replace(recording.encoder, next).finish());
+            }
+            for ((frame, target), plan) in active_jobs.iter().zip(&active_plans) {
+                let target = *target;
+                if isolate_targets
+                    && frame
+                        .packet
+                        .image_inputs()
+                        .iter()
+                        .any(|input| !images.iter().any(|(packet, _)| packet.image() == *input))
+                {
+                    // A producer in this submission is still waiting for its own image upload.
+                    continue;
+                }
+                let mut frame = frame.clone();
+                if frame.packet.image_registration().is_none()
+                    && let RenderFrameTarget::Image(image) = frame.packet.target()
+                {
+                    *frame.packet.image_registration_mut() = world
+                        .get_resource::<crate::RenderImageTargets>()
+                        .and_then(|targets| targets.registration(image));
+                }
+                if let Some(registration) = frame.packet.image_registration_mut() {
+                    registration.bind_presentation_to_epoch(context.unavailable_signal());
+                }
+                if prepare_overlays {
+                    self.passes.prepare(world, frame.packet());
+                }
+                self.passes.begin_view_target(world, frame.packet());
+                // A target can discover an image dependency in a pass. Keep its commands
+                // private until the whole target is ready, so siblings can still present.
+                let mut target_encoder =
+                    isolate_targets.then(|| context.create_command_encoder("nara_target_encoder"));
+                let retained_checkpoint = self.resources.retained.len();
+                #[cfg(feature = "timestamp-support")]
+                let prior_scopes = recording
+                    .timing
+                    .as_deref()
+                    .map(TimestampRecording::checkpoint);
+                #[cfg(feature = "timestamp-support")]
+                let prior_counter_use = recording
+                    .counters
+                    .as_deref()
+                    .is_some_and(|counters| counters.used);
+                let mut target_recording = SubmissionRecording {
+                    encoder: target_encoder.as_mut().unwrap_or(recording.encoder),
+                    work: recording.work,
+                    #[cfg(feature = "timestamp-support")]
+                    timing: recording.timing.as_deref_mut(),
+                    #[cfg(feature = "timestamp-support")]
+                    counters: recording.counters.as_deref_mut(),
+                    #[cfg(feature = "debug-draw")]
+                    debug_shadows: recording.debug_shadows,
+                };
+                let result = target_recording.record_frame(isolate_targets, |recording| {
+                    self.record_target(
+                        world,
+                        &frame,
+                        target,
+                        (plan, &fields),
+                        &mut images,
+                        recording,
+                    )
+                });
+                let (world_instances, draw_calls) = match result {
+                    Ok(recorded) => recorded,
+                    Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
+                        drop(target_encoder.take());
+                        self.resources.retained.truncate(retained_checkpoint);
+                        self.resources.discard_target_history(frame.packet());
+                        self.passes.finish_unpresented_target(frame.packet(), false);
+                        #[cfg(feature = "timestamp-support")]
+                        {
+                            if let Some((timing, checkpoint)) =
+                                recording.timing.as_deref_mut().zip(prior_scopes)
+                            {
+                                timing.discard_target(checkpoint);
+                            }
+                            if let Some(counters) = recording.counters.as_deref_mut() {
+                                counters.used = prior_counter_use;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(encoder) = target_encoder {
+                    commands.push(encoder.finish());
+                }
+                self.resources.stage_target(frame.packet.temporal_target());
+                targets.push(TargetReport {
+                    views: frame.packet.views().len(),
+                    packet: frame.packet,
+                    image_output: target.is_none().then(|| images.len() - 1),
+                    world_instances,
+                    draw_calls,
+                    passes: Arc::clone(&plan.frame.pass_ids),
+                    shared_outputs: Arc::clone(&plan.frame.shared_outputs),
+                });
+            }
+            Ok(())
+        });
+        #[cfg(feature = "timestamp-support")]
+        if let Some((recording, _)) = &mut timing {
+            recording.end_frame(&mut encoder);
+        }
+        let encoded = encoded.map(|()| {
+            #[cfg(feature = "timestamp-support")]
+            if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing) {
+                profiler.resolve_recording(recording, &mut encoder);
+            }
+            #[cfg(feature = "timestamp-support")]
+            if let (Some(recording), Some(pool)) = (&counters, &self.counters) {
+                pool.resolve(recording, &mut encoder);
+            }
+            commands.push(encoder.finish());
+        });
+        let mut retired_submission = None;
+        let rendered = (|| {
+            if let Err(error) = self
+                .context
+                .check_signal(&mut self.error_cursor)
+                .and(encoded)
+            {
+                drop(commands);
+                // Retire queued staging writes after dropping the failed commands.
+                if work.issued_buffer_write_calls != 0 || work.issued_texture_write_calls != 0 {
+                    retired_submission = context
+                        .submit_owned(owner, [], Vec::new())
+                        .ok()
+                        .map(|(ticket, _)| ticket);
+                }
+                return Err(error);
+            }
+            let mut retained = std::mem::take(&mut self.resources.retained);
+            if !images.is_empty() {
+                retained.push(Box::new(images.clone()) as Box<dyn Send + Sync>);
+            }
+            self.resources.retain_transients(&mut retained);
+            submission_plan.retain(&self.resources, &mut retained);
+            #[cfg(feature = "timestamp-support")]
+            let submitted_at = timing
+                .as_ref()
+                .map(|_| nara_app::profiling::TraceInstant::now());
+            let (ticket, submission, staging_maps) = context.submit_owned_with_staging(
+                owner,
+                commands,
+                retained,
+                self.resources.uploads.recording_staging(),
+            )?;
+            self.resources.uploads.finish_mapped(staging_maps);
+            for target in &targets {
+                if let Some(index) = target.image_output {
+                    images[index]
+                        .1
+                        .mark_produced(&ticket, target.packet.presentation_stamp());
+                }
+            }
+            #[cfg(feature = "timestamp-support")]
+            if let (Some((recording, packet)), Some(profiler), Some(submitted_at)) =
+                (timing, &mut self.timing, submitted_at)
+            {
+                profiler.submit_recording(
+                    recording,
+                    (packet, submitted_at),
+                    context,
+                    owner,
+                    &ticket,
+                );
+            }
+            #[cfg(feature = "timestamp-support")]
+            if let (Some(recording), Some(pool)) = (counters, &mut self.counters) {
+                pool.submit(recording, context, owner, &ticket);
+            }
+            self.context.check_signal(&mut self.error_cursor)?;
+            work.created_buffer_calls = work
+                .created_buffer_calls
+                .saturating_add(context.take_compute_buffer_creations());
+            Ok(RenderReport {
+                ticket,
+                submission,
+                work,
+                submission_passes: submission_plan
+                    .graph
+                    .passes()
+                    .iter()
+                    .map(|pass| pass.id)
+                    .collect(),
+                targets,
+                needs_fresh_extraction,
+            })
+        })();
+        let report = rendered.as_ref().ok();
+        self.resources.end_frame(
+            context,
+            owner,
+            report
+                .filter(|report| commit_empty || !report.targets.is_empty())
+                .map(|report| &report.ticket),
+            report
+                .map(|report| &report.ticket)
+                .or(retired_submission.as_ref()),
+        );
+        if rendered.is_err() {
+            self.passes.abort_frame();
+            for (_, output) in &images {
+                output.0.discard();
+            }
+        }
+        if rendered.as_ref().is_err_and(invalidates_gpu_caches) {
+            self.discard_caches();
+        }
+        drop(active_jobs);
+        drop(views);
+        let output = rendered.map(|report| RenderFrameOutput { report, images });
+        Ok((Some(output), acquired))
+    }
+}
+
+pub(super) fn retry_jobs<'a, 'view>(
+    world: &World,
+    jobs: &[(&'a RenderInput, Option<JobTarget<'view>>)],
+    selected_images: &HashSet<Handle<RenderImage2d>>,
+    needs_fresh_extraction: &mut HashSet<RenderTarget>,
+) -> Vec<(&'a RenderInput, Option<JobTarget<'view>>)> {
+    let registry = world.get_resource::<crate::RenderImageTargets>();
+    let mut live = HashSet::new();
+    let mut ready = Vec::with_capacity(jobs.len());
+    // The inputs are producer-first. Exclude an entire dependency chain as soon as a
+    // captured producer is no longer part of the current registration generation.
+    for &(input, attachment) in jobs {
+        let packet = input.packet();
+        if !packet
+            .image_inputs()
+            .iter()
+            .all(|image| live.contains(image))
+        {
+            needs_fresh_extraction.insert(packet.target().logical_id());
+            continue;
+        }
+        if let RenderFrameTarget::Image(image) = packet.target() {
+            let captured = packet.image_registration();
+            if captured.is_some_and(|registration| !registration.is_live())
+                || registry
+                    .is_some_and(|registry| registry.registration(image).as_ref() != captured)
+            {
+                needs_fresh_extraction.insert(packet.target().logical_id());
+                continue;
+            }
+            live.insert(image.image());
+        }
+        ready.push((input, attachment));
+    }
+    let mut required = selected_images.clone();
+    ready.reverse();
+    ready.retain(|(input, _)| {
+        if let RenderFrameTarget::Image(image) = input.packet.target()
+            && !required.contains(&image.image())
+        {
+            return false;
+        }
+        required.extend(input.packet.image_inputs().iter().copied());
+        true
+    });
+    ready.reverse();
+    ready
+}
+
+fn next_presentation_id() -> Result<NonZeroU64, WgpuRenderError> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
+        .and_then(NonZeroU64::new)
+        .ok_or(WgpuRenderError::Capacity("render presentation IDs"))
+}

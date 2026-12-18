@@ -5,7 +5,7 @@ use crate::material::Material2dBinding;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterState2d};
 use crate::sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode, sanitize_normal_scale};
 use crate::tilemap::{TileSet, Tilemap};
-use crate::trail::{Trail2d, Trail2dState};
+use crate::trail::{Trail2d, Trail2dRamps, Trail2dState};
 use nara_asset::{AssetServer, AssetStates, Assets, Handle, TextureRef};
 use nara_core::Vec2;
 use nara_ecs::{
@@ -44,6 +44,7 @@ pub(crate) struct SpriteSource {
     tilemap: Option<&'static Tilemap>,
     emitter: Option<(&'static ParticleEmitter2d, &'static ParticleEmitterState2d)>,
     trail: Option<(&'static Trail2d, &'static Trail2dState)>,
+    ramps: Option<&'static Trail2dRamps>,
     binding: Option<&'static Material2dBinding>,
     global: Option<&'static GlobalTransform2d>,
     visibility: Option<&'static InheritedVisibility>,
@@ -226,6 +227,7 @@ pub(crate) fn extract_sprites(
             sprite,
             tilemap,
             trail,
+            ramps,
             emitter,
             binding,
             global: Some(global),
@@ -257,7 +259,7 @@ pub(crate) fn extract_sprites(
             );
         }
         if let Some((trail, state)) = trail {
-            extract_trail(scratch, entity, trail, state, global, style);
+            extract_trail(scratch, entity, trail, state, ramps, global, style);
         }
         let mut material = None;
         if let Some(binding) = binding.filter(|_| sprite.is_some() || tilemap.is_some()) {
@@ -458,10 +460,11 @@ fn extract_trail(
     entity: Entity,
     trail: &Trail2d,
     state: &Trail2dState,
+    ramps: Option<&Trail2dRamps>,
     global: &GlobalTransform2d,
     style: SourceStyle,
 ) {
-    for [start, end] in state.segments(trail) {
+    for [start, end] in state.segments(trail, ramps) {
         scratch.sprites.push(ExtractedSprite {
             entity,
             layers: style.layers,

@@ -1,0 +1,223 @@
+use super::*;
+
+impl Renderer {
+    pub(super) fn record_target(
+        &mut self,
+        world: &World,
+        frame: &RenderInput,
+        target: Option<RenderTargetView<'_>>,
+        (plan, submission): (&TargetPlan, &SubmissionBindings),
+        images: &mut Vec<(RenderImagePacket, WgpuImageOutput)>,
+        recording: &mut SubmissionRecording<'_>,
+    ) -> Result<(usize, usize), WgpuRenderError> {
+        let graph = &plan.frame.graph;
+        let slots = self.resources.graph_textures(
+            &self.context,
+            graph.slot_descriptors(),
+            recording.work,
+        )?;
+        let output = if target.is_none() {
+            let RenderFrameTarget::Image(packet) = frame.packet.target() else {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "missing window attachment for frame",
+                ));
+            };
+            let lease = self.resources.textures.acquire(
+                &self.context,
+                PooledTextureDescriptor::target(
+                    packet.extent(),
+                    WgpuImageOutput::format_for(packet),
+                ),
+                recording.work,
+            )?;
+            Some((packet, WgpuImageOutput::new(lease)?))
+        } else {
+            None
+        };
+        let target = target
+            .or_else(|| output.as_ref().and_then(|(_, output)| output.target()))
+            .ok_or(WgpuRenderError::DeviceLost)?;
+        let bindings = GraphBindings::new(&plan.frame, &slots, target, submission);
+        let scene_target = bindings.scene_target()?;
+        let mut packet = frame.packet.clone();
+        if !packet.image_inputs().is_empty() {
+            crate::frame::bind_recorded_images(&mut packet, images);
+        }
+        let views = packet.views();
+        let mut pipeline_frames = HashMap::new();
+        let routes = || views.iter().map(|view| view.pipeline(world));
+        let mut pipelines = routes();
+        if let Some(first) = pipelines.next()
+            && pipelines.any(|pipeline| pipeline != first)
+        {
+            for pipeline in routes() {
+                pipeline_frames
+                    .entry(pipeline)
+                    .or_insert_with(|| packet.for_pipeline(world, pipeline));
+            }
+        }
+        let mut context = RenderPassContext::new(
+            &self.context,
+            recording.encoder,
+            scene_target,
+            &packet,
+            recording.work,
+            &mut self.resources,
+        );
+        #[cfg(feature = "timestamp-support")]
+        context.set_recorders(
+            recording.timing.as_deref_mut(),
+            recording.counters.as_deref_mut(),
+        );
+        #[cfg(feature = "debug-draw")]
+        if recording.debug_shadows {
+            context.shadow_debug = Some(crate::DebugDraw3d::default());
+        }
+
+        self.post_process.begin_target();
+        let recorded = record_graph_nodes(&mut context, graph.passes(), |context, compiled| {
+            let pass = bindings.pass(compiled);
+            match compiled.node {
+                FrameNode::ClearTransparent => {
+                    context.set_node(pass.write(0)?.target, None, None, None);
+                    context.clear(Color::TRANSPARENT);
+                }
+                FrameNode::Clear(view) => {
+                    let view = view.map(|index| views[index]);
+                    let clear = match view.map(|view| view.load) {
+                        Some(ViewLoadOp::Clear(clear) | ViewLoadOp::ClearViewport(clear)) => clear,
+                        _ => frame.clear,
+                    };
+                    context.set_node(pass.write(0)?.target, view, None, None);
+                    if let Some(view) =
+                        view.filter(|view| matches!(view.load, ViewLoadOp::ClearViewport(_)))
+                    {
+                        self.canvas.clear_viewport(
+                            context,
+                            view.viewport,
+                            clear,
+                            !compiled.reads.is_empty(),
+                        )?;
+                    } else {
+                        context.clear(clear);
+                    }
+                }
+                FrameNode::View {
+                    pipeline,
+                    view,
+                    step,
+                    keys_start,
+                    scene,
+                } => {
+                    context.set_node(bindings.bind(scene)?.target, Some(views[view]), None, None);
+                    if let Some(scoped) = pipeline_frames.get(&pipeline) {
+                        context.frame = scoped;
+                    }
+                    let result = self.passes.record_view(
+                        context,
+                        (pipeline, &views[view]),
+                        step,
+                        bindings.view_pass(compiled, keys_start),
+                    );
+                    context.frame = &packet;
+                    result?;
+                }
+                FrameNode::ViewOverlay {
+                    view,
+                    overlay,
+                    depth,
+                } => {
+                    let depth = depth
+                        .then(|| pass.read(1).map(|depth| depth.target))
+                        .transpose()?;
+                    context.set_node(pass.write(0)?.target, Some(views[view]), depth, Some(pass));
+                    self.passes.record_overlay(overlay, true, context)?;
+                }
+                FrameNode::PostProcess { step, view } => {
+                    context.set_node(target, view.map(|index| views[index]), None, None);
+                    self.post_process.record(
+                        context,
+                        step,
+                        pass,
+                        view.map(|index| frame.camera_post_process(index)),
+                    )?;
+                }
+                FrameNode::Effect {
+                    index,
+                    invocation,
+                    view,
+                } => {
+                    context
+                        .set_effect_target(pass.write(0)?.target, view.map(|index| views[index]));
+                    self.passes
+                        .record_post_process(index, invocation, world, context, pass)?;
+                }
+                FrameNode::BlitScene => {
+                    context.set_node(pass.write(0)?.target, None, None, None);
+                    self.canvas.composite(
+                        context,
+                        pass.read(0)?.target.view,
+                        frame.packet.world_canvas(),
+                    )?;
+                }
+                FrameNode::Overlay(overlay) => {
+                    context.set_node(pass.write(0)?.target, None, None, Some(pass));
+                    self.passes.record_overlay(overlay, false, context)?;
+                }
+            }
+            Ok(())
+        })
+        .map(|()| (context.world_instances, context.draw_calls));
+        if recorded.is_ok() {
+            images.extend(output);
+        } else if let Some((_, output)) = output {
+            output.0.discard();
+        }
+        recorded
+    }
+}
+
+fn record_graph_nodes<'a>(
+    context: &mut RenderPassContext<'a>,
+    nodes: &'a [CompiledPass<FrameNode>],
+    mut record: impl FnMut(
+        &mut RenderPassContext<'a>,
+        &'a CompiledPass<FrameNode>,
+    ) -> Result<(), WgpuRenderError>,
+) -> Result<(), WgpuRenderError> {
+    let mut record_nodes = |context: &mut RenderPassContext<'a>,
+                            nodes: &'a [CompiledPass<FrameNode>]| {
+        for node in nodes {
+            context
+                .record_profiled(GpuScopeKind::Pass(node.id), |context| record(context, node))?;
+        }
+        Ok::<(), WgpuRenderError>(())
+    };
+    context.record_profiled(
+        GpuScopeKind::Target(context.frame.target().logical_id()),
+        |context| {
+            // The compiled graph can return to a view later in the same target.
+            // Group contiguous nodes so the trace follows actual encoder order.
+            for nodes in nodes.chunk_by(|a, b| scope_view(a.node) == scope_view(b.node)) {
+                if let Some(view) = scope_view(nodes[0].node) {
+                    let id = context.frame.views()[view].id;
+                    context.record_profiled(GpuScopeKind::View(id), |context| {
+                        record_nodes(context, nodes)
+                    })?;
+                } else {
+                    record_nodes(context, nodes)?;
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+fn scope_view(node: FrameNode) -> Option<usize> {
+    match node {
+        FrameNode::Clear(view) | FrameNode::Effect { view, .. } => view,
+        FrameNode::View { view, .. } | FrameNode::ViewOverlay { view, .. } => Some(view),
+        FrameNode::PostProcess { view, .. } => view,
+        FrameNode::ClearTransparent | FrameNode::BlitScene | FrameNode::Overlay(_) => None,
+    }
+}

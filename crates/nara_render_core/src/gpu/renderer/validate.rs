@@ -1,0 +1,148 @@
+use super::*;
+
+impl Renderer {
+    /// Resolves image-target dependency order when re-driving redraws on an existing frame.
+    pub fn redraw_packets(
+        &mut self,
+        world: &World,
+        frame: &RenderFrame,
+    ) -> Result<Option<Vec<RenderFramePacket>>, WgpuRenderError> {
+        let context = self.context.clone();
+        let _owner = context.owner()?;
+        let frames: Vec<_> = frame.packets().iter().collect();
+        self.passes
+            .begin_frame_extraction(&context, world, &frames, true);
+        let inputs = RenderInput::capture_batch(world, frame);
+        let requirements = self.inspect_requirements(world, inputs.iter());
+        let result = self.resolve_frame_image_order(world, frames.iter().copied(), &requirements);
+        self.passes.finish_frame_extraction(false);
+        Ok(result?.map(|ordered| {
+            ordered
+                .into_iter()
+                .map(|(index, inputs)| frames[index].clone().with_image_inputs(inputs))
+                .collect()
+        }))
+    }
+
+    pub(super) fn validate_attachment(
+        &self,
+        input: &RenderInput,
+        target: RenderTargetView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if target.view.texture().sample_count() != 1 {
+            return Err(WgpuRenderError::InvalidTarget(
+                "external render attachments must be single-sampled",
+            ));
+        }
+        self.validate_extent(input, target.extent)
+    }
+
+    pub(super) fn validate_extent(
+        &self,
+        input: &RenderInput,
+        target: Extent2d,
+    ) -> Result<(), WgpuRenderError> {
+        if target.is_empty() || input.packet.target().extent() != target {
+            return Err(WgpuRenderError::InvalidTarget(
+                "attachment extent differs from the extracted frame",
+            ));
+        }
+        let limit = self.context.device().limits().max_texture_dimension_2d;
+        let too_large = |extent: Extent2d| extent.width > limit || extent.height > limit;
+        if too_large(target)
+            || input
+                .packet
+                .world_canvas()
+                .is_some_and(|canvas| too_large(canvas.extent()))
+        {
+            return Err(WgpuRenderError::Capacity("scene attachment size"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn compile_target_plan(
+        &mut self,
+        world: &World,
+        frame: &RenderInput,
+        format: wgpu::TextureFormat,
+        submission: Option<&SubmissionPlan>,
+        requirements: FrameRequirements,
+    ) -> Result<TargetPlan, WgpuRenderError> {
+        let declaration = FrameDeclaration::new(
+            world,
+            frame,
+            &self.context,
+            format,
+            &mut self.passes,
+            submission,
+            requirements,
+        )?;
+        if let Some(plan) = self
+            .plans
+            .iter()
+            .find(|plan| plan.declaration == declaration)
+        {
+            return Ok(TargetPlan {
+                frame: Arc::clone(plan),
+            });
+        }
+        let plan = declaration.compile()?;
+        for slot in plan.graph.slot_descriptors() {
+            slot.validate_on(&self.context)?;
+        }
+        let plan = Arc::new(plan);
+        if self.plans.len() == 8 {
+            self.plans.remove(0);
+        }
+        self.plans.push(Arc::clone(&plan));
+        Ok(TargetPlan { frame: plan })
+    }
+
+    pub(super) fn inspect_requirements<'a>(
+        &self,
+        world: &World,
+        inputs: impl Iterator<Item = &'a RenderInput>,
+    ) -> HashMap<RenderTarget, FrameRequirements> {
+        inputs
+            .map(|input| {
+                (
+                    input.packet().target().logical_id(),
+                    FrameRequirements::inspect(world, input, &self.context, &self.passes),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn resolve_frame_image_order<'a>(
+        &mut self,
+        world: &World,
+        packets: impl Iterator<Item = &'a RenderFramePacket> + Clone,
+        requirements: &HashMap<RenderTarget, FrameRequirements>,
+    ) -> Result<Option<FrameImageOrder>, WgpuRenderError> {
+        let mut reads = Vec::new();
+        for frame in packets.clone() {
+            let consumer = frame.target().logical_id();
+            self.passes.frame_image_reads(
+                world,
+                frame,
+                &self.context,
+                &requirements[&consumer].shared_consumers,
+                |producer| {
+                    let dependency = RenderTargetDependency { producer, consumer };
+                    if !reads.contains(&dependency) {
+                        reads.push(dependency);
+                    }
+                },
+            )?;
+        }
+        if reads.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(order_target_dependencies(
+            packets,
+            reads.into_iter().map(Ok),
+        )?))
+    }
+}
+
+type FrameImageOrder = Vec<(usize, Vec<RenderImagePacket>)>;

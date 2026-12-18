@@ -142,7 +142,9 @@ fn webgpu_core_sprite_tile_mesh_skin_canvas_mask_and_back_buffer() {
         let hooked;
         let source = if name.ends_with("_MATERIAL") {
             hooked = format!(
-                "{source}\nfn material_fragment(sampled:vec4f,tint:vec4f,uv:vec2f)->vec4f{{return sampled*tint;}}"
+                "{source}\nfn material_fragment(sampled:vec4f,tint:vec4f,uv:vec2f)->vec4f{{
+                    return sampled*tint;
+                }}"
             );
             &hooked
         } else {
@@ -164,4 +166,19 @@ fn webgpu_core_gpu_particle_compute_and_draw() {
     let (compute, draw) = check("particles", builtin::GPU_PARTICLES_2D());
     assert_eq!(compute, 3);
     assert!(draw >= 3);
+}
+
+#[test]
+fn webgpu_core_combat_material_variants() {
+    for binding in crate::material::combat_fx::samples() {
+        let generation = binding.generation();
+        let shader = generation.shader();
+        for source in [
+            shader.source(),
+            shader.normal_shader_source(),
+            shader.forward_shader_source(),
+        ] {
+            assert!(check(generation.declaration().id(), source).1 > 0);
+        }
+    }
 }
