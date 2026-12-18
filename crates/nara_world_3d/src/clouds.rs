@@ -385,6 +385,7 @@ impl CloudGpu {
 
     fn generate_noise(&self, gpu: &mut RenderFeature3dPrepare<'_, '_>) {
         self.initialization.run(gpu, |gpu| {
+            gpu.insert_debug_marker("world.clouds.noise");
             let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(NOISE_LABEL),
                 timestamp_writes: None,
@@ -451,6 +452,7 @@ impl CloudGpu {
             self.pass.uniform(),
             uniform,
         )?;
+        gpu.insert_debug_marker("world.clouds.project_shadow");
         let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(crate::CLOUD_LIGHT_MASK.name),
             timestamp_writes: None,
@@ -846,6 +848,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
         state.select_weather(gpu, self.authored.weather.as_ref())?;
         state.generate_noise(gpu);
+        gpu.insert_debug_marker("world.clouds.raymarch");
         state.pass.prepare(
             view,
             gpu,

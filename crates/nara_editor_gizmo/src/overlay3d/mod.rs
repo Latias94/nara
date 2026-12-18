@@ -520,6 +520,7 @@ impl RenderPass for EditorOverlay3dPass {
         } else {
             context.begin_color_pass(label, wgpu::LoadOp::Load)
         };
+        pass.insert_debug_marker("editor.gizmo.3d");
         set_viewport(&mut pass, viewport);
 
         let mut draws = 0;

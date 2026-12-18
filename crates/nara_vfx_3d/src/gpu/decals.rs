@@ -374,6 +374,7 @@ impl GpuDecals {
             groups.push(group);
         }
         {
+            context.insert_debug_marker("3d.decals");
             let mut pass = begin_pass(context.encoder, color, resolve, preserve_color);
             set_viewport(&mut pass, view.viewport);
             pass.set_pipeline(&pipeline);

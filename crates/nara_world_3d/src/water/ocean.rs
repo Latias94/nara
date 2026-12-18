@@ -299,6 +299,7 @@ impl OceanMaps {
             FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE, dispatch,
         };
         let extent = [self.resolution, self.resolution, CASCADE_COUNT];
+        gpu.insert_debug_marker("world.water.ocean_fft");
         if initialize {
             let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("nara_ocean_init"),

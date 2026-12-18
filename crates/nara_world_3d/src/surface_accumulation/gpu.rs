@@ -181,7 +181,13 @@ impl Compute {
         height: u32,
         layers: u32,
     ) {
-        let mut pass = gpu.encoder.begin_compute_pass(&Default::default());
+        gpu.encoder.insert_debug_marker("world.surface_accum");
+        let mut pass = gpu
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nara_world_surface_accum"),
+                timestamp_writes: None,
+            });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
         let [x, y, z] =
@@ -249,7 +255,7 @@ impl AccumulationGpu {
     pub fn new(gpu: &SubmissionPassContext<'_>, scope: nara_render_3d::WorldFieldScope) -> Self {
         let device = gpu.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("world surface accumulation"),
+            label: Some("nara_world_surface_accumulation"),
             source: wgpu::ShaderSource::Wgsl(SHADER().into()),
         });
         let height = Compute::new(
@@ -269,7 +275,7 @@ impl AccumulationGpu {
             size_of::<AccumulationParams>(),
         );
         let empty = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("empty world field"),
+            label: Some("nara_world_empty_field"),
             size: wgpu::Extent3d {
                 width: 1,
                 height: 1,
@@ -410,7 +416,7 @@ impl AccumulationGpu {
                 return Err(WgpuRenderError::Capacity("terrain height export samples"));
             }
             let buffer = device.create_buffer_init(&BufferInitDescriptor {
-                label: Some("terrain height export samples"),
+                label: Some("nara_terrain_height_export_samples"),
                 contents,
                 usage: wgpu::BufferUsages::STORAGE,
             });

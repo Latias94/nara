@@ -431,6 +431,7 @@ impl DeviceData {
                     (Some(&lighting), None),
                 )
             })?;
+            context.insert_debug_marker("3d.ibl.probe_capture");
             let mut pass = begin_raster_pass(
                 context.encoder,
                 "nara_3d_probe_face",

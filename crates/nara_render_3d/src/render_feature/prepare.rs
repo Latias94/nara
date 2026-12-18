@@ -107,6 +107,10 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
         self.context.record_draw_calls(draws);
     }
 
+    pub fn insert_debug_marker(&mut self, label: &str) {
+        self.context.insert_debug_marker(label);
+    }
+
     /// Records a named scope on the frame encoder. Enable scope profiling to sample it.
     pub fn record_scope<R>(
         &mut self,

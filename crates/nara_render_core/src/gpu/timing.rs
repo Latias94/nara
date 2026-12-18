@@ -5,7 +5,7 @@ use nara_app::profiling::{ChromeTraceRecorder, GpuTraceSpan, TraceInstant};
 use std::num::NonZeroU32;
 
 use crate::{
-    RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, RenderViewId, graph::PassId,
+    RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, gpu::GpuScopeKind, graph::PassId,
 };
 
 use super::{
@@ -103,28 +103,6 @@ impl GpuPassTimings {
         self.scopes.trace_spans(recorder, |scope| {
             matches!(scope.kind, GpuScopeKind::Pass(_))
         })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GpuScopeKind {
-    Frame,
-    Target(RenderTarget),
-    View(RenderViewId),
-    Pass(PassId),
-    Subpass(&'static str),
-}
-
-impl GpuScopeKind {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Frame => "Frame",
-            Self::Target(RenderTarget::Window(_) | RenderTarget::PrimaryWindow) => "Window target",
-            Self::Target(RenderTarget::Image(_)) => "Image target",
-            Self::View(_) => "View",
-            Self::Pass(id) => id.0,
-            Self::Subpass(label) => label,
-        }
     }
 }
 
@@ -303,6 +281,20 @@ pub(super) struct TimestampRecording {
 }
 
 impl TimestampRecording {
+    pub(super) fn begin_nested_scope(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        kind: GpuScopeKind,
+    ) -> Option<u16> {
+        if kind == GpuScopeKind::Frame
+            || self.active.is_none()
+            || (!self.profile_subpasses && matches!(kind, GpuScopeKind::Subpass(_)))
+        {
+            return None;
+        }
+        self.begin_scope(encoder, kind)
+    }
+
     fn begin_scope(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -334,7 +326,7 @@ impl TimestampRecording {
         Some(index)
     }
 
-    fn end_scope(&mut self, encoder: &mut wgpu::CommandEncoder, index: u16) {
+    pub(super) fn end_scope(&mut self, encoder: &mut wgpu::CommandEncoder, index: u16) {
         if let Some(scope) = self.scopes.get_mut(usize::from(index)) {
             scope.cpu_duration = TraceInstant::now().saturating_duration_since(scope.cpu_start);
             self.active = scope.parent;
@@ -361,46 +353,6 @@ impl TimestampRecording {
 
     pub(super) fn discard_target(&mut self, checkpoint: usize) {
         self.scopes.truncate(checkpoint);
-    }
-}
-
-pub(super) trait ScopeContext {
-    fn scope_parts(&mut self) -> (&mut wgpu::CommandEncoder, Option<&mut TimestampRecording>);
-}
-
-/// Passes a reborrow into the closure so the guard always owns encoder cleanup.
-pub(super) fn record_scope<T: ScopeContext, R>(
-    context: &mut T,
-    kind: GpuScopeKind,
-    record: impl FnOnce(&mut T) -> R,
-) -> R {
-    let (encoder, timing) = context.scope_parts();
-    encoder.push_debug_group(kind.label());
-    // The frame's timestamp interval can span several command buffers. Its debug groups
-    // open and close in the command buffers that contain the work.
-    let index = timing
-        .filter(|timing| {
-            kind != GpuScopeKind::Frame
-                && timing.active.is_some()
-                && (timing.profile_subpasses || !matches!(kind, GpuScopeKind::Subpass(_)))
-        })
-        .and_then(|timing| timing.begin_scope(encoder, kind));
-    let guard = ScopeGuard { context, index };
-    record(guard.context)
-}
-
-struct ScopeGuard<'a, T: ScopeContext> {
-    context: &'a mut T,
-    index: Option<u16>,
-}
-
-impl<T: ScopeContext> Drop for ScopeGuard<'_, T> {
-    fn drop(&mut self) {
-        let (encoder, timing) = self.context.scope_parts();
-        if let (Some(index), Some(timing)) = (self.index, timing) {
-            timing.end_scope(encoder, index);
-        }
-        encoder.pop_debug_group();
     }
 }
 

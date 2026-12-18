@@ -144,7 +144,7 @@ impl Snapshot {
         let needed = history_size(joints.len() as u64, bytes, limit)?;
         if self.displacement.as_ref().is_none_or(|b| b.size() < needed) {
             self.displacement = Some(context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("3D displacement history"),
+                label: Some("nara_3d_displacement_history"),
                 size: needed.next_power_of_two().min(limit),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
@@ -780,7 +780,7 @@ impl PoseBuffer {
             .is_none_or(|buffer| buffer.size() < bytes)
         {
             self.buffer = Some(context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("3D previous poses"),
+                label: Some("nara_3d_previous_poses"),
                 size: bytes.next_power_of_two().min(limit),
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST

@@ -137,6 +137,7 @@ fn draw_run(
     } else {
         begin_color_pass(encoder, target, "nara_sprite_tile", load)
     };
+    pass.insert_debug_marker("2d.sprite_tile.draw");
     let ViewportRect {
         physical_x,
         physical_y,
@@ -215,7 +216,10 @@ fn draw_run(
                 pass.set_index_buffer(indices.buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..indices.count, 0, draw.instances.clone());
             }
-            DrawGeometry::Indirect { args, .. } => pass.draw_indirect(args, 0),
+            DrawGeometry::Indirect { args, .. } => {
+                pass.insert_debug_marker("2d.particles.draw");
+                pass.draw_indirect(args, 0);
+            }
         }
     }
 }

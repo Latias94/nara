@@ -835,6 +835,11 @@ impl EffectState {
                 &entries,
             )
         });
+        context.insert_debug_marker(match effect {
+            Effect::Fxaa(_) => "post.fxaa",
+            Effect::ColorGrading { .. } => "post.color_grading",
+            Effect::SelectionOutline { .. } => "post.selection_outline",
+        });
         let mut pass = context.begin_color_pass(
             effect.entry().0,
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),

@@ -313,8 +313,10 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             )
         });
 
+        gpu.insert_debug_marker("world.froxel_fog");
         dispatch(
             gpu,
+            "nara_froxel_injection",
             &pipelines.inject,
             &resources.inject,
             crate::shader::builtin::dispatch::dispatch_workgroups_3d(
@@ -347,6 +349,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         }
         dispatch(
             gpu,
+            "nara_froxel_integration",
             &pipelines.integrate,
             &integrate,
             crate::shader::builtin::dispatch::dispatch_workgroups_2d(
@@ -585,7 +588,7 @@ impl FogTargets {
         let [width, height, slices] = dimensions;
         let uniform = uniform_buffer::<FogParameters>(gpu, "froxel parameters");
         let volumes = gpu.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("froxel local volumes"),
+            label: Some("nara_froxel_local_volumes"),
             size: (MAX_FOG_VOLUMES * size_of::<GpuFogVolume>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -846,7 +849,7 @@ impl FogPipelines {
                 )
             });
         let linear = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("froxel trilinear clamp"),
+            label: Some("nara_froxel_trilinear_clamp"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
@@ -960,11 +963,15 @@ fn bound_buffer(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_>
 
 fn dispatch(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    label: &'static str,
     pipeline: &wgpu::ComputePipeline,
     group: &wgpu::BindGroup,
     count: [u32; 3],
 ) {
-    let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+    let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
     pass.dispatch_workgroups(count[0], count[1], count[2]);

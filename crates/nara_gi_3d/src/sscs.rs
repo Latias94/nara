@@ -191,6 +191,7 @@ impl RenderFeature3d for ContactShadows {
                 )
             },
         );
+        gpu.insert_debug_marker("3d.sscs");
         let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(LABEL),
             ..Default::default()

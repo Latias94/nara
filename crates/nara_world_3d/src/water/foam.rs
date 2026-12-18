@@ -103,6 +103,7 @@ impl FoamCompute {
         bindings: &wgpu::BindGroup,
         offsets: [u32; 2],
     ) {
+        gpu.insert_debug_marker("world.water.foam");
         let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(FOAM_LABEL),
             timestamp_writes: None,

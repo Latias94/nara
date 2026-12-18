@@ -216,7 +216,13 @@ impl Exposure {
                 ),
             ),
         ] {
-            nara_render_core::gpu::dispatch_compute(context.encoder, None, pipeline, group, groups);
+            nara_render_core::gpu::dispatch_compute(
+                context.encoder,
+                Some("nara_auto_exposure"),
+                pipeline,
+                group,
+                groups,
+            );
         }
         context.mark_history_written(view.id, slot);
         context.publish_view_exposure(view.id, current);

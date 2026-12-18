@@ -974,6 +974,7 @@ impl RenderFeature3d for TerrainFeature3d {
 impl TerrainFeature3d {
     fn draw_surface(&self, pass: &mut wgpu::RenderPass<'_>) -> Result<(), WgpuRenderError> {
         if let Some(pipeline) = &self.pipeline {
+            pass.insert_debug_marker("world.terrain");
             pass.set_pipeline(pipeline);
             if let Some(lighting) = &self.lighting {
                 pass.set_bind_group(1, lighting, &[]);

@@ -143,7 +143,15 @@ macro_rules! camera_pass {
                 graph: GraphPass<'_>,
             ) -> Result<(), WgpuRenderError> {
                 if let Some((id, settings, view)) = self.0.view(context) {
-                    self.record_view(context, graph, id, settings, view)?;
+                    let label = match Kernel::$kernel {
+                        Kernel::Taa => "3d.taa",
+                        Kernel::Ssr => "3d.ssr",
+                        Kernel::MotionBlur => "3d.motion_blur",
+                        Kernel::DepthOfField => "3d.depth_of_field",
+                    };
+                    context.record_scope(label, |context| {
+                        self.record_view(context, graph, id, settings, view)
+                    })?;
                 }
                 Ok(())
             }

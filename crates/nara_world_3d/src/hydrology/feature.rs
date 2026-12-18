@@ -500,7 +500,13 @@ impl HydrologyScope {
                 )
             });
         {
-            let mut compute = pass.encoder.begin_compute_pass(&Default::default());
+            pass.encoder.insert_debug_marker("world.hydrology");
+            let mut compute = pass
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("nara_world_hydrology"),
+                    timestamp_writes: None,
+                });
             compute.set_pipeline(&state.pipeline);
             compute.set_bind_group(0, &*group, &[]);
             let [x, y, z] = crate::shader::builtin::dispatch::dispatch_workgroups_2d(

@@ -308,7 +308,7 @@ impl Depth {
     fn new(context: &mut RenderPassContext<'_>, side: u32) -> Self {
         let desc = descriptor(side);
         let texture = context.create_texture(&wgpu::TextureDescriptor {
-            label: Some("3D persistent cascades"),
+            label: Some("nara_3d_persistent_cascades"),
             size: desc.size,
             format: DEPTH_FORMAT,
             dimension: wgpu::TextureDimension::D2,

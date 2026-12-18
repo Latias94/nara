@@ -61,6 +61,7 @@ impl Baker {
         (specular, maps): (&wgpu::Texture, &EnvironmentViews),
     ) -> Result<(), WgpuRenderError> {
         let base = storage_view(radiance, wgpu::TextureViewDimension::D2Array, 0);
+        context.insert_debug_marker("3d.ibl.project");
         match source {
             IblSource::Hdr(map) => {
                 let hdr = upload_hdr(context, map)?;
@@ -123,19 +124,21 @@ impl Baker {
         }
         self.downsample(context, radiance, sampler);
         let source = cube_view(radiance, 0, None);
-        self.diffuse.record(
-            context,
-            wgpu::Extent3d {
-                width: 8,
-                height: IRRADIANCE_TERMS.div_ceil(8),
-                depth_or_array_layers: 1,
-            },
-            &[
-                texture_entry(3, &source),
-                sampler_entry(4, sampler),
-                buffer_entry(6, &maps.irradiance),
-            ],
-        );
+        context.record_scope("3d.ibl.diffuse", |context| {
+            self.diffuse.record(
+                context,
+                wgpu::Extent3d {
+                    width: 8,
+                    height: IRRADIANCE_TERMS.div_ceil(8),
+                    depth_or_array_layers: 1,
+                },
+                &[
+                    texture_entry(3, &source),
+                    sampler_entry(4, sampler),
+                    buffer_entry(6, &maps.irradiance),
+                ],
+            )
+        });
 
         self.prefilter(context, radiance, specular, maps.slot, sampler);
         Ok(())
@@ -147,11 +150,13 @@ impl Baker {
         radiance: &wgpu::Texture,
         sampler: &wgpu::Sampler,
     ) {
-        for mip in 1..CUBE_MIPS {
-            let source = cube_view(radiance, mip - 1, Some(1));
-            self.downsample
-                .record_cube(context, radiance, 0, mip, &source, sampler);
-        }
+        context.record_scope("3d.ibl.downsample", |context| {
+            for mip in 1..CUBE_MIPS {
+                let source = cube_view(radiance, mip - 1, Some(1));
+                self.downsample
+                    .record_cube(context, radiance, 0, mip, &source, sampler);
+            }
+        });
     }
 
     pub(crate) fn prefilter(
@@ -162,6 +167,7 @@ impl Baker {
         slot: u32,
         sampler: &wgpu::Sampler,
     ) {
+        context.insert_debug_marker("3d.ibl.prefilter");
         context.encoder.copy_texture_to_texture(
             radiance.as_image_copy(),
             copy_slot(specular, slot, 0),

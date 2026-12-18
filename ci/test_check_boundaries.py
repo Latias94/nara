@@ -15,6 +15,48 @@ GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
 
+class GpuDebugAnnotationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.src = self.root / "crates/nara_render_core/src"
+        (self.src / "gpu").mkdir(parents=True)
+
+    def test_production_violations(self):
+        for code, message in [
+            ("device.create_command_encoder( &Default::default() );", "anonymous"),
+            ("device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());", "default Command"),
+            ("let desc = CommandEncoderDescriptor::default();", "default Command"),
+            ('pass.push_debug_group("a.b");', "raw debug group"),
+            ("encoder. /* gap */ pop_debug_group();", "raw debug group"),
+            ("wgpu::BufferDescriptor { label:\n None, ..other };", "unlabeled"),
+            ("RenderPassDescriptor { label: None, ..other };", "unlabeled"),
+        ]:
+            with self.subTest(code=code):
+                (self.src / "lib.rs").write_text(code, encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, message):
+                    check_boundaries.check_gpu_debug_annotations(self.root)
+
+    def test_helpers_comments_and_test_items(self):
+        (self.src / "lib.rs").write_text('''
+            fn record() {
+                encoder_group(encoder, "3d.pass", |_| {});
+                Options { label: None };
+                MenuDescriptor { label: None };
+                // pass.push_debug_group("ignored");
+                /* wgpu::BufferDescriptor { label: None } */
+                let text = "CommandEncoderDescriptor::default()";
+            }
+            #[cfg(test)] mod tests { fn test() { pass.pop_debug_group(); } }
+            #[cfg(all(test, feature = "wgpu"))] mod native_tests;
+        ''', encoding="utf-8")
+        (self.src / "native_tests.rs").write_text("CommandEncoderDescriptor::default();", encoding="utf-8")
+        for name in ("debug.rs", "timing.rs"):
+            (self.src / "gpu" / name).write_text("pass.pop_debug_group();", encoding="utf-8")
+        check_boundaries.check_gpu_debug_annotations(self.root)
+
+
 class PackagingEscapeTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

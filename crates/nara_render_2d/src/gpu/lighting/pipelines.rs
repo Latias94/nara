@@ -349,6 +349,7 @@ impl ComputeKernel {
         let group = self
             .groups
             .get(ctx.device, &self.layout, residency, entries);
+        ctx.insert_debug_marker("2d.lighting.compute");
         let mut pass = ctx
             .encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -484,6 +485,7 @@ fn composite_pass(
         physical_width,
         physical_height,
     } = viewport;
+    ctx.insert_debug_marker("2d.lighting.draw");
     let mut pass = ctx.begin_color_pass(LABEL, load);
     pass.set_viewport(
         physical_x as f32,
