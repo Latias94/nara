@@ -116,11 +116,10 @@ pub fn register_builtin_scene_component<T: nara_ecs::Component + nara_reflect::S
 ) -> Result<(), Box<SceneError>> {
     use nara_reflect::RegisterSchema as _;
 
-    if app.world().contains_resource::<SceneRegistry>() {
-        app.register_scene_component::<T>().map_err(Box::new)?;
-    }
-    if nara_reflect::component_registry(app.world()).is_some() {
-        app.ensure_schema::<T>().map_err(SceneError::from)?;
-    }
-    Ok(())
+    runtime::register_builtin(
+        app,
+        &cooked::registry::ComponentRegistration::of::<T>(),
+        nara_app::App::register_schema::<T>,
+        nara_app::App::ensure_schema::<T>,
+    )
 }

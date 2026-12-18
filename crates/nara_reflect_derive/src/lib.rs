@@ -279,7 +279,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         || (LitStr::new(&name.unraw().to_string(), name.span()), &[][..]),
         |(first, rest)| (first.clone(), rest),
     );
-    let additional_aliases = alias_extension(aliases);
+
     let group = args.group.map(|group| quote!(.with_group(#group)));
     let attributes = args.attributes.tokens(&support);
     let component_capability_tokens = component_capabilities
@@ -294,7 +294,16 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         .then(|| quote!(let schema_defaults = <Self as ::core::default::Default>::default();));
     let field_schemas = persistent_fields
         .iter()
-        .map(|field| field_schema(field, &support, use_default));
+        .map(|field| field_schema(field, &support));
+    let field_defaults = persistent_fields.iter().enumerate().map(|(index, field)| {
+        let ident = &field.ident;
+        let default = field_default(
+            field,
+            &support,
+            use_default.then(|| quote!(schema_defaults.#ident)),
+        );
+        quote!(#index => #default)
+    });
     let authoring_initial = if args.authoring_initial.is_some() {
         let from_default = persistent_fields
             .iter()
@@ -330,19 +339,11 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
     } else {
         TokenStream2::new()
     };
-    let component_encoder = if persistent_fields.is_empty() {
-        quote!(#support::ComponentValue::map(::core::iter::empty::<(
-            &'static str,
-            #support::ComponentValue,
-        )>()))
-    } else {
-        let field_encoders = persistent_fields.iter().map(|field| {
-            let ident = &field.ident;
-            let id = &field.id;
-            quote!((#id, #support::encode_persistent_field(&self.#ident)?))
-        });
-        quote!(#support::ComponentValue::map([#(#field_encoders),*]))
-    };
+    let field_encoders = persistent_fields.iter().map(|field| {
+        let ident = &field.ident;
+        let id = &field.id;
+        quote!((#id, &self.#ident))
+    });
     let field_decoders = persistent_fields.iter().enumerate().map(|(index, field)| {
         let ident = &field.ident;
         let ty = &field.ty;
@@ -395,21 +396,19 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
 
             fn type_schema() -> ::core::result::Result<#support::TypeSchema, #support::ComponentCodecError> {
                 #component_defaults
-                ::core::result::Result::Ok(#support::TypeSchema::new(
-                    #support::ComponentTypeId::new(<Self as #support::Schema>::COMPONENT_ID),
-                    #primary_alias,
-                    #support::ComponentSchemaVersion::new(#version_value)
-                        .ok_or_else(|| #support::ComponentCodecError::Message("zero schema version".into()))?,
-                )
-                #additional_aliases
-                #group
-                #attributes
-                .with_postcard_codec()
-                .with_capabilities([#(#component_capability_tokens),*])
-                .with_fields([#(#field_schemas),*])
-                .with_field_tombstones([
-                    #(#support::ComponentFieldId::new(#tombstone_values)),*
-                ])
+                let schema = #support::component_schema(
+                    <Self as #support::Schema>::COMPONENT_ID, #version_value,
+                    #primary_alias, &[#(#aliases),*], &[#(#component_capability_tokens),*],
+                    &[#(#tombstone_values),*],
+                )? #group #attributes;
+                ::core::result::Result::Ok(#support::component_fields(
+                    schema, &[#(#field_schemas),*], &|index| {
+                        ::core::result::Result::Ok(match index {
+                            #(#field_defaults,)*
+                            _ => ::core::option::Option::None,
+                        })
+                    },
+                )?
                 #authoring_initial
                 #validator)
             }
@@ -427,7 +426,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
             fn encode_component(
                 &self,
             ) -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError> {
-                let value = #component_encoder;
+                let value = #support::encode_fields(&[#(#field_encoders),*])?;
                 #support::validate_component_value(
                     <Self as #support::Schema>::cached_type_schema()?.as_ref(), &value,
                 )?;
@@ -447,15 +446,7 @@ fn schema_cache(support: &TokenStream2) -> TokenStream2 {
             #support::ComponentCodecError,
         > {
             static CACHE: ::std::sync::OnceLock<#support::TypeSchema> = ::std::sync::OnceLock::new();
-            if let ::core::option::Option::Some(cached) = CACHE.get() {
-                return ::core::result::Result::Ok(::std::borrow::Cow::Borrowed(cached));
-            }
-            // User defaults can reenter the codec. Only publish a completed schema.
-            let schema = <Self as #support::Schema>::type_schema()?;
-            let _ = CACHE.set(schema);
-            ::core::result::Result::Ok(::std::borrow::Cow::Borrowed(
-                CACHE.get().expect("cached schema initialized"),
-            ))
+            #support::cached_schema(&CACHE, <Self as #support::Schema>::type_schema)
         }
     }
 }
@@ -629,7 +620,7 @@ fn postcard_methods(
     let writes = fields.iter().map(|field| {
         let ident = &field.ident;
         let id = &field.id;
-        quote!(#support::write_postcard_field_with_budget(&mut bytes, &self.#ident, #id, &mut budget)?;)
+        quote!((#id, &self.#ident))
     });
     let reads = fields.iter().map(|field| {
         let ident = &field.ident;
@@ -670,10 +661,7 @@ fn postcard_methods(
             fn encode_postcard_with_limits(&self, _limits: #support::PostcardLimits) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
                 #write_checks
                 #validate_write
-                let #mutable bytes = ::std::vec::Vec::new();
-                #budget
-                #(#writes)*
-                ::core::result::Result::Ok(bytes)
+                #support::encode_postcard_fields(&[#(#writes),*], _limits)
             }
 
             fn decode_postcard_with_limits(#mutable bytes: &[u8], _limits: #support::PostcardLimits) -> ::core::result::Result<Self, #support::ComponentCodecError> {
@@ -1164,49 +1152,31 @@ fn validate_field_subset(field: &[Capability], component: &[Capability], span: S
     Ok(())
 }
 
-fn field_schema(
-    field: &PersistentField,
-    support: &TokenStream2,
-    use_default: bool,
-) -> TokenStream2 {
+fn field_schema(field: &PersistentField, support: &TokenStream2) -> TokenStream2 {
     let ty = &field.ty;
     let shape = field_shape(field, support);
     let id = &field.id;
     let primary_alias = &field.aliases[0];
-    let additional_aliases = alias_extension(&field.aliases[1..]);
-    let capability_tokens = field
+    let aliases = &field.aliases[1..];
+    let capabilities = field
         .capabilities
         .iter()
         .map(|capability| capability.tokens(support));
-    let ident = &field.ident;
-    let default_value = field_default(
-        field,
-        support,
-        use_default.then(|| quote!(schema_defaults.#ident)),
-    );
-    let field_metadata = field.metadata.tokens(support);
-    let editor_hint = if field.metadata.color_srgb.is_some() {
-        quote!(#support::ComponentFieldEditorHint::LinearRgba)
+    let metadata = field.metadata.tokens(support);
+    let hint = if field.metadata.color_srgb.is_some() {
+        quote!(::core::option::Option::Some(#support::ComponentFieldEditorHint::LinearRgba))
     } else {
         quote!(<#ty as #support::SchemaValue>::EDITOR_HINT)
     };
     quote! {
-        {
-            let field = #support::ComponentFieldSchema::required(
-                #support::ComponentFieldId::new(#id),
-                #primary_alias,
-                #support::ComponentFieldPath::from_fields([#id]),
-                #shape,
-            )
-            #additional_aliases
-            .with_capabilities([#(#capability_tokens),*])
-            .with_reference_capabilities()
-            .with_editor_hint(#editor_hint)
-            #field_metadata;
-            match #default_value {
-                ::core::option::Option::Some(value) => field.with_default_value(value),
-                ::core::option::Option::None => field,
-            }
+        #support::FieldDescriptor {
+            id: #id,
+            alias: #primary_alias,
+            aliases: &[#(#aliases),*],
+            capabilities: &[#(#capabilities),*],
+            hint: #hint,
+            shape: || ::core::result::Result::Ok(#shape),
+            metadata: |field| ::core::result::Result::Ok(field #metadata),
         }
     }
 }
@@ -1265,14 +1235,6 @@ fn field_default(
             }
             None => quote!(<#ty as #support::SchemaValue>::default_value()),
         },
-    }
-}
-
-fn alias_extension(aliases: &[LitStr]) -> TokenStream2 {
-    if aliases.is_empty() {
-        TokenStream2::new()
-    } else {
-        quote!(.with_aliases([#(#aliases),*]))
     }
 }
 

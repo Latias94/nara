@@ -27,7 +27,7 @@ use crate::{
     spatial::{AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d},
 };
 
-use crate::cooked::UnknownComponentPolicy;
+use crate::cooked::{UnknownComponentPolicy, registry::ComponentRegistration};
 use dependency_validation::SharedDependencyKinds;
 pub use dependency_validation::{
     SceneDependencyKinds, register_optional_scene_dependencies, register_scene_dependency_kinds,
@@ -439,60 +439,90 @@ pub trait RegisterSceneComponent {
 
 impl RegisterSceneComponent for App {
     fn register_scene_component<T: Component + Schema>(&mut self) -> Result<&mut Self, SceneError> {
-        let registry = self
-            .world()
-            .get_resource::<SceneRegistry>()
-            .ok_or(SceneError::MissingPlugin)?;
-        let shared = Arc::clone(&registry.loader.codecs);
-        let mut guard = shared
-            .write()
-            .map_err(|_| SceneAssetError::SchemaUnavailable)?;
-        let codecs = &mut *guard;
-        let native = codecs
-            .native
-            .as_mut()
-            .ok_or(SceneAssetError::SchemaUnavailable)?;
-        if native.contains::<T>() {
-            return Ok(self);
-        }
-        let registration = native.prepare_registration::<T>()?;
-        let matching_schema = nara_reflect::component_registry(self.world())
-            .and_then(|catalog| catalog.get(T::COMPONENT_ID))
-            .is_some_and(|registered| {
-                T::cached_type_schema()
-                    .is_ok_and(|schema| registered.schema_hash() == schema.schema_hash())
-            });
-        if !matching_schema {
-            self.register_schema::<T>()?;
-        }
-        let world = self.world_mut()?;
-        #[cfg(feature = "cook")]
-        {
-            let registered = nara_reflect::component_registry(world)
-                .ok_or(nara_reflect::SchemaRegistrationError::MissingRegistry)?;
-            let published = codecs.authoring.components().len();
-            if registered.components().len() == published + 1
-                && codecs.authoring.get(T::COMPONENT_ID).is_none()
-            {
-                Arc::make_mut(&mut codecs.authoring)
-                    .extend_from_catalog(registered, [T::COMPONENT_ID]);
-            } else if registered.components().len() > published {
-                // Include schemas registered independently since the last publication.
-                Arc::make_mut(&mut codecs.authoring).extend_from_catalog(
-                    registered,
-                    registered
-                        .components()
-                        .iter()
-                        .map(|schema| schema.id().as_str()),
-                );
-            }
-        }
-        Arc::make_mut(native).insert_registration(registration);
-        world.resource_mut::<SceneRegistry>().set_changed();
-        Ok(self)
+        register_native(
+            self,
+            &ComponentRegistration::of::<T>(),
+            App::register_schema::<T>,
+        )
     }
 }
 
+type RegisterCatalog = fn(&mut App) -> Result<&mut App, nara_reflect::SchemaRegistrationError>;
+
+#[inline(never)]
+pub(crate) fn register_builtin(
+    app: &mut App,
+    native: &ComponentRegistration,
+    register: RegisterCatalog,
+    ensure: RegisterCatalog,
+) -> Result<(), Box<SceneError>> {
+    if app.world().contains_resource::<SceneRegistry>() {
+        register_native(app, native, register).map_err(Box::new)?;
+    }
+    if nara_reflect::component_registry(app.world()).is_some() {
+        ensure(app).map_err(SceneError::from)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn register_native<'a>(
+    app: &'a mut App,
+    descriptor: &ComponentRegistration,
+    register: RegisterCatalog,
+) -> Result<&'a mut App, SceneError> {
+    let registry = app
+        .world()
+        .get_resource::<SceneRegistry>()
+        .ok_or(SceneError::MissingPlugin)?;
+    let shared = Arc::clone(&registry.loader.codecs);
+    let mut guard = shared
+        .write()
+        .map_err(|_| SceneAssetError::SchemaUnavailable)?;
+    let codecs = &mut *guard;
+    let native = codecs
+        .native
+        .as_mut()
+        .ok_or(SceneAssetError::SchemaUnavailable)?;
+    if native.contains_registration(descriptor) {
+        return Ok(app);
+    }
+    let registration = native.prepare_registration(descriptor)?;
+    let matching_schema = nara_reflect::component_registry(app.world())
+        .and_then(|catalog| catalog.get(descriptor.component))
+        .is_some_and(|registered| {
+            (descriptor.cached_schema)()
+                .is_ok_and(|schema| registered.schema_hash() == schema.schema_hash())
+        });
+    if !matching_schema {
+        register(app)?;
+    }
+    let world = app.world_mut()?;
+    #[cfg(feature = "cook")]
+    {
+        let registered = nara_reflect::component_registry(world)
+            .ok_or(nara_reflect::SchemaRegistrationError::MissingRegistry)?;
+        let published = codecs.authoring.components().len();
+        if registered.components().len() == published + 1
+            && codecs.authoring.get(descriptor.component).is_none()
+        {
+            Arc::make_mut(&mut codecs.authoring)
+                .extend_from_catalog(registered, [descriptor.component]);
+        } else if registered.components().len() > published {
+            // Include schemas registered independently since the last publication.
+            Arc::make_mut(&mut codecs.authoring).extend_from_catalog(
+                registered,
+                registered
+                    .components()
+                    .iter()
+                    .map(|schema| schema.id().as_str()),
+            );
+        }
+    }
+    Arc::make_mut(native).insert_registration(registration);
+    world.resource_mut::<SceneRegistry>().set_changed();
+    Ok(app)
+}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScenePlugin;
 

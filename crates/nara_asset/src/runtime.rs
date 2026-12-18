@@ -399,23 +399,36 @@ impl AssetAppExt for App {
         loader: L,
     ) -> Result<&mut Self, PluginError> {
         let world = self.world_mut()?;
-        let mut server = world
-            .get_resource_mut::<AssetServer>()
-            .ok_or_else(missing_plugin)?;
-        let loaders = &mut server.runtime.registry.loaders;
-        if loaders.contains_key(&TypeId::of::<L::Asset>()) {
-            return Err(PluginError::SetupFailed {
-                plugin: ASSET_PLUGIN_ID,
-                message: format!(
-                    "an asset loader is already registered for {}",
-                    type_name::<L::Asset>()
-                ),
-            });
-        }
-        Arc::make_mut(loaders).insert(TypeId::of::<L::Asset>(), RegisteredLoader(Arc::new(loader)));
+        install_loader(
+            world,
+            TypeId::of::<L::Asset>(),
+            type_name::<L::Asset>(),
+            RegisteredLoader(Arc::new(loader)),
+        )?;
         world.init_resource::<Assets<L::Asset>>();
         Ok(self)
     }
+}
+
+#[inline(never)]
+fn install_loader(
+    world: &mut World,
+    asset_type: TypeId,
+    name: &'static str,
+    loader: RegisteredLoader,
+) -> Result<(), PluginError> {
+    let mut server = world
+        .get_resource_mut::<AssetServer>()
+        .ok_or_else(missing_plugin)?;
+    let loaders = &mut server.runtime.registry.loaders;
+    if loaders.contains_key(&asset_type) {
+        return Err(PluginError::SetupFailed {
+            plugin: ASSET_PLUGIN_ID,
+            message: format!("an asset loader is already registered for {name}"),
+        });
+    }
+    Arc::make_mut(loaders).insert(asset_type, loader);
+    Ok(())
 }
 
 /// Mounts a byte source for future requests and restarts unfinished loads with that source.

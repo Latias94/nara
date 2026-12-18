@@ -140,7 +140,7 @@ pub(super) fn expand_root_component(
         || (LitStr::new(&name.unraw().to_string(), name.span()), &[][..]),
         |(first, rest)| (first.clone(), rest),
     );
-    let aliases = alias_extension(aliases);
+
     let group = args.group.map(|group| quote!(.with_group(#group)));
     let attributes = args.attributes.tokens(&support);
     let (implementation, codec, receiver, wrap) = if args.transparent.is_some() {
@@ -204,19 +204,10 @@ pub(super) fn expand_root_component(
                 .with_reference_capabilities()
                 .with_editor_hint(<#codec as #support::SchemaValue>::EDITOR_HINT);
                 #default
-                ::core::result::Result::Ok(#support::TypeSchema::new(
-                    #support::ComponentTypeId::new(<Self as #support::Schema>::COMPONENT_ID),
-                    #primary_alias,
-                    #support::ComponentSchemaVersion::new(#version_value)
-                        .ok_or_else(|| #support::ComponentCodecError::Message("zero schema version".into()))?,
-                )
-                #aliases
-                #group
-                #attributes
-                .with_postcard_codec()
-                .with_capabilities([#(#capabilities),*])
-                .with_fields([field])
-                .with_field_tombstones([#(#support::ComponentFieldId::new(#tombstones)),*])
+                ::core::result::Result::Ok(#support::component_schema(
+                    <Self as #support::Schema>::COMPONENT_ID, #version_value,
+                    #primary_alias, &[#(#aliases),*], &[#(#capabilities),*], &[#(#tombstones),*],
+                )? #group #attributes .with_fields([field])
                 #authoring_initial)
             }
 
@@ -655,20 +646,15 @@ impl Case {
                     let id = &field.id;
                     let shape = field_shape(field, support);
                     let default = field_default(field, support, None);
-                    let choices = field.metadata.choices.as_ref().map(|choices| {
-                        quote! {
-                            member.choices = ::std::vec![#(#choices.into()),*];
-                        }
-                    });
-                    quote!({
-                        let mut member = #support::ComponentShapeMember::new(#id, #shape)
-                            .with_id(#support::ComponentFieldId::new(#id));
-                        member.default_value = #default;
-                        #choices
-                        member
+                    let choices = field.metadata.choices.as_deref().unwrap_or_default();
+                    quote!(#support::MemberDescriptor {
+                        id: #id,
+                        shape: || ::core::result::Result::Ok(#shape),
+                        default: || ::core::result::Result::Ok(#default),
+                        choices: &[#(#choices),*],
                     })
                 });
-                let record = quote!(#support::ComponentValueShape::record_members([#(#members),*]));
+                let record = quote!(#support::record_shape(&[#(#members),*])?);
                 if self.tag.is_none() {
                     return record;
                 }

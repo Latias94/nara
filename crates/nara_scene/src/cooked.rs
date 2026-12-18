@@ -21,7 +21,7 @@
 //! `nara.nscn.schema-set.v1\0` followed by each column's type and schema hashes in wire order.
 
 mod prefab;
-mod registry;
+pub(crate) mod registry;
 pub(crate) mod wire;
 
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};

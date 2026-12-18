@@ -119,25 +119,12 @@ pub trait Schema: Send + Sync + Sized + 'static {
         field: &ComponentFieldSchema,
         staged: &mut Option<ComponentValue>,
     ) -> Result<PreparedFieldWrite<T>, ComponentCodecError> {
-        ensure_editable(field, field.path())?;
-        check_optional_nesting::<T>()?;
-        field.shape().path_kind(path.segments())?;
-        let ComponentValue::Map(fields) =
-            staged.get_or_insert_with(|| ComponentValue::Map(BTreeMap::new()))
+        let Some((fields, encoded)) =
+            stage_native_field(native, T::HAS_NESTED_OPTION, path, value, field, staged)?
         else {
-            return Err(ComponentCodecError::Message(
-                "invalid staged field values".into(),
-            ));
+            return Ok(None);
         };
         let id = field.id().as_str();
-        let mut encoded = match fields.get(id) {
-            Some(value) => value.clone(),
-            None => native.encode()?,
-        };
-        if !stage_path(&mut encoded, path, value)? {
-            return Ok(None);
-        }
-        validate_field_value(field, &encoded)?;
         let prepared = T::prepare_update_path(&encoded, path.segments(), id)?;
         fields.insert(id.to_owned(), encoded);
         Ok(Some(prepared))
@@ -192,6 +179,40 @@ type PreparedFieldWrite<T> = Option<PreparedValueWrite<T>>;
 /// An already validated value change that can be committed without decoding again.
 #[doc(hidden)]
 pub type PreparedValueWrite<T> = Box<dyn FnOnce(&mut T)>;
+
+type StagedField<'a> = (&'a mut BTreeMap<String, ComponentValue>, ComponentValue);
+
+// Commit to the candidate only after the native codec has prepared its write.
+#[inline(never)]
+fn stage_native_field<'a>(
+    native: &dyn crate::descriptors::EncodeField,
+    nested: bool,
+    path: &ComponentFieldPath,
+    value: ComponentValue,
+    field: &ComponentFieldSchema,
+    staged: &'a mut Option<ComponentValue>,
+) -> Result<Option<StagedField<'a>>, ComponentCodecError> {
+    ensure_editable(field, field.path())?;
+    check_optional_nesting(nested)?;
+    field.shape().path_kind(path.segments())?;
+    let ComponentValue::Map(fields) =
+        staged.get_or_insert_with(|| ComponentValue::Map(BTreeMap::new()))
+    else {
+        return Err(ComponentCodecError::Message(
+            "invalid staged field values".into(),
+        ));
+    };
+    let id = field.id().as_str();
+    let mut encoded = match fields.get(id) {
+        Some(value) => value.clone(),
+        None => native.encode_field()?,
+    };
+    if !stage_path(&mut encoded, path, value)? {
+        return Ok(None);
+    }
+    validate_field_value(field, &encoded)?;
+    Ok(Some((fields, encoded)))
+}
 
 fn stage_path(
     encoded: &mut ComponentValue,
@@ -376,11 +397,17 @@ pub fn decode_record_cell<T: SchemaValue>(
     value: Option<ComponentValueRef<'_>>,
     member: &crate::ComponentShapeMember,
 ) -> Result<T, ComponentCodecError> {
-    check_optional_nesting::<T>()?;
-    let value = value
+    check_optional_nesting(T::HAS_NESTED_OPTION)?;
+    T::decode(record_cell(value, member)?, &member.name)
+}
+
+fn record_cell<'a>(
+    value: Option<ComponentValueRef<'a>>,
+    member: &'a crate::ComponentShapeMember,
+) -> Result<ComponentValueRef<'a>, ComponentCodecError> {
+    value
         .or_else(|| member.default_value.as_ref().map(Into::into))
-        .ok_or_else(|| ComponentCodecError::missing_field(&member.name))?;
-    T::decode(value, &member.name)
+        .ok_or_else(|| ComponentCodecError::missing_field(&member.name))
 }
 
 /// Numeric primitives supported by the derive's scalar range literals.
@@ -435,19 +462,24 @@ pub fn decode_persistent_field<T>(
 where
     T: SchemaValue,
 {
-    let field_id = field.id().as_str();
-    check_optional_nesting::<T>()?;
-    if let Some(value) = value.get(field_id) {
-        T::decode(value, field_id)
-    } else {
-        let default = field
-            .default_value()
-            .ok_or_else(|| ComponentCodecError::missing_field(field_id))?;
-        field
-            .validate_value(default)
-            .map_err(|error| ComponentCodecError::invalid_field(field_id, error.to_string()))?;
-        T::decode(default.into(), field_id)
+    check_optional_nesting(T::HAS_NESTED_OPTION)?;
+    T::decode(persistent_value(value, field)?, field.id().as_str())
+}
+
+#[inline(never)]
+fn persistent_value<'a>(
+    value: ComponentValueRef<'a>,
+    field: &'a ComponentFieldSchema,
+) -> Result<ComponentValueRef<'a>, ComponentCodecError> {
+    let id = field.id().as_str();
+    if let Some(value) = value.get(id) {
+        return Ok(value);
     }
+    let default = field
+        .default_value()
+        .ok_or_else(|| ComponentCodecError::missing_field(id))?;
+    validate_field_value(field, default)?;
+    Ok(default.into())
 }
 
 #[doc(hidden)]
@@ -455,7 +487,7 @@ pub fn encode_persistent_field<T>(value: &T) -> Result<ComponentValue, Component
 where
     T: SchemaValue,
 {
-    check_optional_nesting::<T>()?;
+    check_optional_nesting(T::HAS_NESTED_OPTION)?;
     value.encode()
 }
 
@@ -464,13 +496,13 @@ pub fn read_persistent_field<T: SchemaValue>(
     value: &T,
     path: &ComponentFieldPath,
 ) -> Result<ComponentValue, ComponentCodecError> {
-    check_optional_nesting::<T>()?;
+    check_optional_nesting(T::HAS_NESTED_OPTION)?;
     T::value_shape()?.path_kind(path.segments())?;
     value.read_path(path, 0)
 }
 
-fn check_optional_nesting<T: SchemaValue>() -> Result<(), ComponentCodecError> {
-    if T::HAS_NESTED_OPTION {
+fn check_optional_nesting(nested: bool) -> Result<(), ComponentCodecError> {
+    if nested {
         return Err(ComponentCodecError::Message(
             "nested Option is not supported in reflected fields".into(),
         ));
@@ -485,20 +517,31 @@ pub fn update_schema_field<T: SchemaValue>(
     value: ComponentValue,
     field: &ComponentFieldSchema,
 ) -> Result<(), ComponentCodecError> {
+    let value = updated_value(native, T::HAS_NESTED_OPTION, path, value, field)?;
+    T::prepare_update_path(&value, path.segments(), field.id().as_str())?(native);
+    Ok(())
+}
+
+#[inline(never)]
+fn updated_value(
+    native: &dyn crate::descriptors::EncodeField,
+    nested: bool,
+    path: &ComponentFieldPath,
+    value: ComponentValue,
+    field: &ComponentFieldSchema,
+) -> Result<ComponentValue, ComponentCodecError> {
     ensure_editable(field, field.path())?;
-    check_optional_nesting::<T>()?;
+    check_optional_nesting(nested)?;
     field.shape().path_kind(path.segments())?;
     let value = if path.is_empty() {
         value
     } else {
-        let mut current = native.encode()?;
+        let mut current = native.encode_field()?;
         current.replace_path(path, value)?;
         current
     };
-    let field_id = field.id().as_str();
     validate_field_value(field, &value)?;
-    T::prepare_update_path(&value, path.segments(), field_id)?(native);
-    Ok(())
+    Ok(value)
 }
 
 fn validate_field_value(

@@ -315,14 +315,21 @@ impl AssetServer {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<Handle<T>, AssetError> {
-        if let Some(id) = self.products.get(&reference).copied() {
-            return self.claim(id);
-        }
+        let id = self.reserve_product_id(reference)?;
+        self.claim(id)
+    }
 
+    fn reserve_product_id(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<AssetHandleId, AssetError> {
+        if let Some(id) = self.products.get(&reference).copied() {
+            return Ok(id);
+        }
         let id = AssetHandleId::allocate()?;
         self.products.insert(reference, id);
         self.reverse_products.insert(id, reference);
-        self.claim(id)
+        Ok(id)
     }
 
     /// Preflights a type claim for a staged product without reserving or changing it.
@@ -454,11 +461,20 @@ impl AssetServer {
     }
 
     pub fn claim<T: 'static>(&mut self, id: AssetHandleId) -> Result<Handle<T>, AssetError> {
-        self.validate_type_claim::<T>(id)?;
-        self.type_claims
-            .entry(id)
-            .or_insert((TypeId::of::<T>(), std::any::type_name::<T>()));
+        self.claim_type(id, TypeId::of::<T>(), std::any::type_name::<T>())?;
         Ok(Handle::new(id))
+    }
+
+    #[inline(never)]
+    fn claim_type(
+        &mut self,
+        id: AssetHandleId,
+        requested: TypeId,
+        name: &'static str,
+    ) -> Result<(), AssetError> {
+        self.check_type_claim(id, requested, name)?;
+        self.type_claims.entry(id).or_insert((requested, name));
+        Ok(())
     }
 
     #[must_use]
@@ -523,20 +539,28 @@ impl AssetServer {
         &self,
         id: AssetHandleId,
     ) -> Result<(), AssetError> {
+        self.check_type_claim(id, TypeId::of::<T>(), std::any::type_name::<T>())
+    }
+
+    fn check_type_claim(
+        &self,
+        id: AssetHandleId,
+        requested: TypeId,
+        name: &'static str,
+    ) -> Result<(), AssetError> {
         let known = self.reverse_paths.contains_key(&id)
             || self.reverse_products.contains_key(&id)
             || self.type_claims.contains_key(&id);
         if !known {
             return Err(AssetError::UnknownAssetHandleId(id));
         }
-        let requested = TypeId::of::<T>();
         if let Some((existing, existing_name)) = self.type_claims.get(&id)
             && *existing != requested
         {
             return Err(AssetError::AssetTypeMismatch {
                 id,
                 existing: existing_name,
-                requested: std::any::type_name::<T>(),
+                requested: name,
             });
         }
         Ok(())
