@@ -34,7 +34,10 @@ impl Thumbnails {
         let decode = |bytes: &[u8]| {
             ImageAsset::from_png(bytes, ImageColorSpace::Srgb).map_err(std::io::Error::other)
         };
-        let Ok(image) = self.cache.get_or_decode(ws.project.directory(), path, decode) else {
+        let Ok(image) = self
+            .cache
+            .get_or_decode(ws.project.directory(), path, decode)
+        else {
             return String::new();
         };
         let label = format!("{}×{}", image.source.width, image.source.height);

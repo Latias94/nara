@@ -124,7 +124,10 @@ pub fn scan_asset_references(
             || local && text.contains(&filename)
             || id.as_ref().is_some_and(|id| text.contains(id))
             || text.contains('\\')
-                && text.replace("\\\\", "/").replace('\\', "/").contains(&target))
+                && text
+                    .replace("\\\\", "/")
+                    .replace('\\', "/")
+                    .contains(&target))
     };
     let mut pending = vec![(String::new(), root)];
     let mut hits = Vec::new();

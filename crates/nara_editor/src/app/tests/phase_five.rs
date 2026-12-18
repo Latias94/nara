@@ -25,7 +25,9 @@ fn png_thumbnail_decode_reuses_the_cached_rgba_data() {
     let first = cache.get_or_decode(root, "first.png", decode).unwrap();
     assert_eq!(first.extent, ImageExtent::new(64, 32));
     assert_eq!(first.rgba, vec![127; 64 * 32 * 4]);
-    let hit = cache.get_or_decode(root, "first.png", |_| panic!()).unwrap();
+    let hit = cache
+        .get_or_decode(root, "first.png", |_| panic!())
+        .unwrap();
     assert!(Arc::ptr_eq(&hit, &first));
     let second = cache.get_or_decode(root, "second.png", decode).unwrap();
     assert_eq!(second.extent, ImageExtent::new(16, 32));

@@ -42,12 +42,8 @@ impl PreviousPhysicsPose3d {
     }
 
     pub(super) fn commit(&mut self, pose: PhysicsPose3d, tick: u64) -> bool {
-        let moved = nara_physics::commit_pose(
-            &mut self.previous,
-            &mut self.current,
-            &mut self.snap,
-            pose,
-        );
+        let moved =
+            nara_physics::commit_pose(&mut self.previous, &mut self.current, &mut self.snap, pose);
         self.tick = if moved { tick } else { 0 };
         moved
     }

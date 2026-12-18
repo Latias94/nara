@@ -207,7 +207,8 @@ impl InspectorPanel {
             session.selection().entities()
         };
         let live_count = workspace.live_deltas.len();
-        self.import.sync(store, workspace, active_selection.is_empty());
+        self.import
+            .sync(store, workspace, active_selection.is_empty());
         let assets = (
             workspace.preview_revision().assets,
             workspace.asset_scan_revision,

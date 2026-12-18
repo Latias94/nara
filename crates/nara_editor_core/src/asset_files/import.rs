@@ -67,7 +67,8 @@ struct Sidecar<'a, T> {
 
 fn encode<T: Serialize>(meta: Sidecar<'_, T>) -> Result<AssetMeta, AssetFileError> {
     let config = ron::ser::PrettyConfig::default().new_line("\n");
-    let mut source = ron::ser::to_string_pretty(&meta, config).map_err(AssetMetaError::Serialize)?;
+    let mut source =
+        ron::ser::to_string_pretty(&meta, config).map_err(AssetMetaError::Serialize)?;
     source.push('\n');
     Ok(AssetMeta::from_ron(source)?)
 }

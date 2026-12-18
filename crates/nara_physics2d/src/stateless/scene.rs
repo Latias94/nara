@@ -246,9 +246,8 @@ impl StaticCollisionScene {
         filter: StaticQueryFilter<'_>,
         run: impl FnOnce(QueryPipeline<'_>) -> T,
     ) -> T {
-        let include = |handle, collider: &Collider| {
-            filter.includes(self.ids[&handle], collider.is_sensor())
-        };
+        let include =
+            |handle, collider: &Collider| filter.includes(self.ids[&handle], collider.is_sensor());
         run(self.queries(QueryFilter::default().predicate(&include)))
     }
 }

@@ -40,9 +40,17 @@ fn import_preserves_id_and_rejects_external_edits_and_creation_races() {
     assert!(matches!(other.apply(), Err(AssetFileError::Conflict(_))));
     assert!(other.is_dirty());
     assert_eq!(fs::read_to_string(&sidecar).unwrap(), external);
-    assert!(fs::read_dir(sidecar.parent().unwrap()).unwrap().all(|entry| {
-        !entry.unwrap().file_name().to_string_lossy().starts_with(".stage-")
-    }));
+    assert!(
+        fs::read_dir(sidecar.parent().unwrap())
+            .unwrap()
+            .all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".stage-")
+            })
+    );
 }
 
 #[test]

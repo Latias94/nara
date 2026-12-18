@@ -78,8 +78,9 @@ pub use descriptor::{
 #[cfg(feature = "timestamp-support")]
 pub use device::render_stats_enabled;
 pub use device::{
-    GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuMapBuffer, SharedGpuErrorObserver,
-    supports_safe_multi_draw_indirect_count, validate_custom_pipeline,
+    GpuCapabilitiesSummary, GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuFeatureTier,
+    GpuMapBuffer, SharedGpuErrorObserver, supports_safe_multi_draw_indirect_count,
+    validate_custom_pipeline,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use device::{GpuEnvConfig, NativeDeviceBundle, request_native_device_raw};
