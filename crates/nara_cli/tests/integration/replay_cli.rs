@@ -23,7 +23,11 @@ fn log() -> Value {
             })
         })
         .collect();
-    json!({"ticks": ticks, "metadata": {"seed": 11, "scene_fingerprint": "room-v1"}})
+    json!({
+        "schema_version": 1,
+        "ticks": ticks,
+        "metadata": {"seed": 11, "scene_fingerprint": "room-v1"}
+    })
 }
 
 fn cli(root: &Path) -> Command {
@@ -677,7 +681,7 @@ fn trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host() 
         "tick": tick, "delta": {"secs": 0, "nanos": 16_666_667}, "digest": vec![0; 32],
         "actions": {"held": if tick == 40 { vec![json!([0, "push", "gameplay", {"Button": true}])] } else { vec![] }, "edges": []},
     })).collect();
-    write_log(root, "template.json", &json!({"ticks": ticks}));
+    write_log(root, "template.json", &json!({"schema_version": 1, "ticks": ticks}));
     let result = Command::new(host)
         .current_dir(root)
         .args(["template.json", "expected.json"])

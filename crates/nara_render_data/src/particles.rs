@@ -1,12 +1,248 @@
 use std::{collections::TryReserveError, ops::RangeInclusive};
 
 use nara_asset::AssetProductRef;
-use nara_core::{Color, Vec2};
+use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use nara_scene::spatial::Transform2d;
 
 use crate::{AlphaMode, TextureRegion};
+
+/// Shared upper bound for an individual GPU particle pool in either dimension.
+pub(crate) const MAX_GPU_POOL_SIZE: u32 = 131_072;
+
+/// Births admitted this step. Excess whole births expire at the capacity limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EmissionBatch {
+    pub spawn_count: u32,
+    pub elapsed_secs: f32,
+    pub dt: f32,
+}
+
+/// Per-stream clock. Keep fractional particles in nanoseconds for exact fixed-step rates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EmissionState {
+    credit_ns: f64,
+    elapsed: f64,
+    bursts: u64,
+}
+
+impl EmissionState {
+    const NANOS: f64 = 1_000_000_000.0;
+
+    pub fn advance(&mut self, dt: f32, rate_per_sec: f32, max_spawn: u32) -> EmissionBatch {
+        // Recover integral nanoseconds when the conversion preserves the input. For example,
+        // 100 steps of 0.01f32 must not fall just short of the first one-second birth.
+        if let Ok(delta) = std::time::Duration::try_from_secs_f32(dt)
+            && delta.as_secs_f32() == dt
+        {
+            return self.advance_duration(delta, rate_per_sec, max_spawn);
+        }
+        self.advance_seconds(f64::from(dt), rate_per_sec, max_spawn)
+    }
+
+    /// Preserve sub-frame birth times for simulations with a double-precision clock.
+    pub fn advance_seconds(&mut self, dt: f64, rate: f32, max_spawn: u32) -> EmissionBatch {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, f64::from(f32::MAX))
+        } else {
+            0.0
+        };
+        self.accumulate(dt, dt * Self::NANOS, rate, max_spawn)
+    }
+
+    pub fn advance_duration(
+        &mut self,
+        delta: std::time::Duration,
+        rate: f32,
+        max_spawn: u32,
+    ) -> EmissionBatch {
+        self.accumulate(delta.as_secs_f64(), delta.as_nanos() as f64, rate, max_spawn)
+    }
+
+    fn accumulate(&mut self, dt: f64, nanos: f64, rate: f32, max_spawn: u32) -> EmissionBatch {
+        self.elapsed = (self.elapsed + dt).min(f64::from(f32::MAX));
+        if rate.is_finite() && rate > 0.0 {
+            self.credit_ns += nanos * f64::from(rate);
+        }
+        let spawn_count = (self.credit_ns / Self::NANOS) as u32;
+        self.credit_ns %= Self::NANOS;
+        EmissionBatch {
+            spawn_count: spawn_count.min(max_spawn),
+            elapsed_secs: self.elapsed as f32,
+            dt: dt as f32,
+        }
+    }
+
+    pub fn fractional_credit(&self) -> f64 {
+        self.credit_ns / Self::NANOS
+    }
+
+    pub fn clear_credit(&mut self) {
+        self.credit_ns = 0.0;
+    }
+
+    pub fn burst_index(&self) -> u64 {
+        self.bursts
+    }
+
+    pub fn emit_burst(&mut self, count: u32, max_spawn: u32) -> u32 {
+        self.bursts = self.bursts.saturating_add(1);
+        count.min(max_spawn)
+    }
+
+    pub(crate) fn advance_gpu(
+        &mut self,
+        dt: f64,
+        rate: f32,
+        capacity: u32,
+        initial: u32,
+        extra: u32,
+    ) -> EmissionBatch {
+        if capacity == 0 {
+            return self.advance_seconds(0.0, 0.0, 0);
+        }
+        let mut batch = self.advance_seconds(dt, rate, capacity);
+        if batch.dt > 0.0 {
+            let count = if self.bursts == 0 {
+                initial.saturating_add(extra)
+            } else {
+                extra
+            };
+            if self.bursts == 0 || count > 0 {
+                batch.spawn_count += self.emit_burst(count, capacity - batch.spawn_count);
+            }
+        }
+        batch
+    }
+}
+
+/// Linear interpolation of a lifetime value, with a normalized segment fraction.
+pub trait RampLerp: Copy + Default {
+    fn ramp_lerp(self, end: Self, t: f64) -> Self;
+}
+
+impl RampLerp for f32 {
+    fn ramp_lerp(self, end: Self, t: f64) -> Self {
+        ((1.0 - t) * f64::from(self) + t * f64::from(end)) as f32
+    }
+}
+
+impl<const N: usize> RampLerp for [f32; N]
+where
+    Self: Default,
+{
+    fn ramp_lerp(self, end: Self, t: f64) -> Self {
+        std::array::from_fn(|i| self[i].ramp_lerp(end[i], t))
+    }
+}
+
+impl RampLerp for Vec2 {
+    fn ramp_lerp(self, end: Self, t: f64) -> Self {
+        Self::from_array(self.to_array().ramp_lerp(end.to_array(), t))
+    }
+}
+
+impl RampLerp for Vec3 {
+    fn ramp_lerp(self, end: Self, t: f64) -> Self {
+        Self::from_array(self.to_array().ramp_lerp(end.to_array(), t))
+    }
+}
+
+impl RampLerp for Color {
+    fn ramp_lerp(self, end: Self, t: f64) -> Self {
+        Self::rgba(
+            self.r.ramp_lerp(end.r, t),
+            self.g.ramp_lerp(end.g, t),
+            self.b.ramp_lerp(end.b, t),
+            self.a.ramp_lerp(end.a, t),
+        )
+    }
+}
+
+fn normalized(t: f32) -> f32 {
+    if t.is_nan() || t <= 0.0 {
+        0.0
+    } else {
+        t.min(1.0)
+    }
+}
+
+/// Piecewise linear lifetime values. Empty ramps sample the value type's default.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(transparent, bound(deserialize = "T: serde::Deserialize<'de>"))
+)]
+pub struct LifetimeRamp<T>(
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_stops"))] Box<[(f32, T)]>,
+);
+
+#[cfg(feature = "serde")]
+fn deserialize_stops<'de, T, D>(deserializer: D) -> Result<Box<[(f32, T)]>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let stops: Vec<(f32, T)> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(LifetimeRamp::from(stops).0)
+}
+
+impl<T> From<Vec<(f32, T)>> for LifetimeRamp<T> {
+    fn from(mut stops: Vec<(f32, T)>) -> Self {
+        for (t, _) in &mut stops {
+            *t = normalized(*t);
+        }
+        stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self(stops.into_boxed_slice())
+    }
+}
+
+impl<T> LifetimeRamp<T> {
+    pub fn constant(value: T) -> Self {
+        Self(Box::new([(0.0, value)]))
+    }
+
+    pub fn linear(start: T, end: T) -> Self {
+        Self(Box::new([(0.0, start), (1.0, end)]))
+    }
+
+    pub fn from_stops(stops: impl IntoIterator<Item = (f32, T)>) -> Self {
+        Self::from(stops.into_iter().collect::<Vec<_>>())
+    }
+}
+
+impl<T: RampLerp> LifetimeRamp<T> {
+    pub fn sample(&self, t: f32) -> T {
+        Self::sample_sorted(&self.0, [T::default(); 2], t, |stop| *stop)
+    }
+
+    /// Samples already validated, ordered component stops without allocating a new ramp.
+    /// The first equal stop wins at a repeated position. Empty slices use the linear endpoints.
+    pub fn sample_sorted<S>(
+        stops: &[S],
+        [start, end]: [T; 2],
+        t: f32,
+        read: impl Fn(&S) -> (f32, T),
+    ) -> T {
+        let t = normalized(t);
+        if stops.is_empty() {
+            return start.ramp_lerp(end, f64::from(t));
+        }
+        let next = stops.partition_point(|stop| read(stop).0 < t);
+        if next == 0 {
+            return read(&stops[0]).1;
+        }
+        let (t0, a) = read(&stops[next - 1]);
+        let Some((t1, b)) = stops.get(next).map(read) else {
+            return a;
+        };
+        let t0 = f64::from(t0);
+        a.ramp_lerp(b, (f64::from(t) - t0) / (f64::from(t1) - t0))
+    }
+}
 
 /// The authored settings of a particle emitter. Live particles are kept separately.
 #[derive(Debug, Default, Clone, PartialEq, Component, Schema)]
@@ -403,4 +639,71 @@ fn validate_texture_region(region: Option<TextureRegion>) -> Result<(), Particle
         .is_none_or(TextureRegion::is_valid_uv)
         .then_some(())
         .ok_or(ParticleEmitterError::InvalidTextureRegion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_steps_repeat_and_excess_births_expire() {
+        let run = || {
+            let mut state = EmissionState::default();
+            (0..4096)
+                .map(|_| state.advance(1.0 / 128.0, 2.5, 4))
+                .collect::<Vec<_>>()
+        };
+        let batches = run();
+        assert_eq!(batches, run());
+        assert_eq!(batches.iter().map(|b| b.spawn_count).sum::<u32>(), 80);
+        let mut state = EmissionState::default();
+        let births: u32 = (0..100)
+            .map(|_| state.advance(0.01, 1.0, 1).spawn_count)
+            .sum();
+        assert_eq!(births, 1);
+        assert_eq!(state.advance(1.0, 99.5, 3).spawn_count, 3);
+        assert_eq!(state.advance(0.5, 1.0, 3).spawn_count, 1);
+        assert_eq!(state.emit_burst(u32::MAX, 5), 5);
+        assert_eq!(state.burst_index(), 1);
+    }
+
+    #[test]
+    fn invalid_inputs_and_extreme_times_leave_finite_credit() {
+        let mut state = EmissionState::default();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert_eq!(state.advance(bad, 10.0, 5).dt, 0.0);
+            assert_eq!(state.advance(1.0, bad, 5).spawn_count, 0);
+        }
+        for _ in 0..2 {
+            let batch = state.advance(f32::MAX, f32::MAX, 7);
+            assert_eq!(batch.spawn_count, 7);
+            assert!(batch.elapsed_secs.is_finite());
+            assert!((0.0..1.0).contains(&state.fractional_credit()));
+        }
+    }
+
+    #[test]
+    fn normalized_stops_hold_endpoints_and_preserve_ties() {
+        assert_eq!(LifetimeRamp::<f32>::from_stops([]).sample(0.5), 0.0);
+        assert_eq!(LifetimeRamp::constant(2.0_f32).sample(f32::NAN), 2.0);
+        let stops = [(2.0, 8.0_f32), (0.5, 4.0), (-1.0, 0.0), (0.5, 6.0)];
+        let ramp = LifetimeRamp::from_stops(stops);
+        assert_eq!(ramp.sample(-1.0), 0.0);
+        assert_eq!(ramp.sample(0.25), 2.0);
+        assert_eq!(ramp.sample(0.5), 4.0);
+        assert_eq!(ramp.sample(0.75), 7.0);
+        assert_eq!(ramp.sample(1.5), 8.0);
+    }
+
+    #[test]
+    fn vectors_and_linear_rgba_interpolate_componentwise() {
+        let channels = LifetimeRamp::linear([0.0_f32; 4], [1.0; 4]);
+        assert_eq!(channels.sample(0.75), [0.75; 4]);
+        let size = LifetimeRamp::linear(Vec2::ZERO, Vec2::ONE);
+        assert_eq!(size.sample(0.25), Vec2::splat(0.25));
+        let offset = LifetimeRamp::linear(Vec3::X, Vec3::Z);
+        assert_eq!(offset.sample(0.5), Vec3::new(0.5, 0.0, 0.5));
+        let tint = LifetimeRamp::linear(Color::TRANSPARENT, Color::WHITE);
+        assert_eq!(tint.sample(0.5), Color::rgba(0.5, 0.5, 0.5, 0.5));
+    }
 }

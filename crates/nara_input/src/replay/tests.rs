@@ -76,6 +76,43 @@ fn sample_log() -> ReplayLog {
 }
 
 #[test]
+fn log_constructors_and_validation_require_the_current_version() {
+    assert_eq!(ReplayLog::default().schema_version, REPLAY_LOG_SCHEMA_VERSION);
+    assert_eq!(ReplayLog::new().schema_version, REPLAY_LOG_SCHEMA_VERSION);
+    let mut log = sample_log();
+    for version in [0, 99] {
+        log.schema_version = version;
+        #[cfg(feature = "serde")]
+        assert!(serde_json::to_vec(&log).is_err());
+        assert_eq!(
+            log.validate(),
+            Err(ReplayError::UnsupportedSchemaVersion(version))
+        );
+        assert_eq!(
+            log.compare(&log).status,
+            ReplayVerificationStatus::InvalidLog
+        );
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn log_json_requires_an_explicit_supported_schema_version() {
+    let log = sample_log();
+    let json = serde_json::to_value(&log).unwrap();
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(serde_json::from_value::<ReplayLog>(json).unwrap(), log);
+    for invalid in [
+        r#"{"ticks":[]}"#,
+        r#"{"schema_version":0,"ticks":[]}"#,
+        r#"{"ticks":[],"schema_version":99}"#,
+    ] {
+        let error = serde_json::from_str::<ReplayLog>(invalid).unwrap_err();
+        assert!(error.to_string().contains("schema_version"));
+    }
+}
+
+#[test]
 fn comparison_reports_the_first_difference_and_tick_counts() {
     let expected = sample_log();
     let matched = expected.compare(&expected);
@@ -249,7 +286,8 @@ fn postcard_round_trips_single_multi_and_mixed_frame_logs() {
             })
             .collect();
         let mut fixture = [0; 4096];
-        let fixture = postcard::to_slice(&(ticks, log.metadata()), &mut fixture).unwrap();
+        let fields = (REPLAY_LOG_SCHEMA_VERSION, ticks, log.metadata());
+        let fixture = postcard::to_slice(&fields, &mut fixture).unwrap();
         assert_eq!(encoded, fixture);
         let (decoded, trailing) = postcard::take_from_bytes::<ReplayLog>(fixture).unwrap();
         assert_eq!(decoded, log);
@@ -301,8 +339,8 @@ fn invalid_baseline_has_no_actual_observations() {
 #[test]
 fn json_object_can_omit_provenance_and_rejects_bare_tick_arrays() {
     let log = sample_log();
-    let decoded: ReplayLog =
-        serde_json::from_value(serde_json::json!({"ticks": log.ticks()})).unwrap();
+    let json = serde_json::json!({"schema_version": 1, "ticks": log.ticks()});
+    let decoded: ReplayLog = serde_json::from_value(json).unwrap();
     assert_eq!(decoded.ticks(), log.ticks());
     assert_eq!(decoded.metadata(), &ReplayMetadata::default());
     assert!(serde_json::from_value::<ReplayLog>(serde_json::json!(log.ticks())).is_err());

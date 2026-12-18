@@ -65,7 +65,7 @@ pub mod meshlet;
 pub mod model_scene;
 mod multi_mesh_2d;
 mod multi_mesh_3d;
-mod particles;
+pub mod particles;
 mod post_process3d;
 mod projection3d;
 mod reflection_capture3d;
@@ -186,9 +186,10 @@ pub use material::{SpriteMaterialCodecError, SpriteMaterialData};
 pub use mesh2d::Mesh2dSource;
 pub use nara_core::RenderLayerMask;
 pub use particles::{
-    EmissionShape2d, MAX_PARTICLES_PER_EMITTER_2D, ParticleClock2d, ParticleColorRamp2d,
-    ParticleColorStop2d, ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterError,
-    ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d,
+    EmissionBatch, EmissionShape2d, EmissionState, LifetimeRamp, MAX_PARTICLES_PER_EMITTER_2D,
+    ParticleClock2d, ParticleColorRamp2d, ParticleColorStop2d, ParticleEmitter2d,
+    ParticleEmitterConfig, ParticleEmitterError, ParticleRange2d, ParticleSizeRamp2d,
+    ParticleSizeStop2d, RampLerp,
 };
 pub use sprite::{SpriteAnchor, TextureRegion};
 mod global_shader_params;

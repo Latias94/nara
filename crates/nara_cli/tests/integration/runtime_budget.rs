@@ -782,8 +782,8 @@ fn cli_rejects_trace_destinations_that_name_verification_inputs() {
 fn cli_protects_the_default_and_explicit_gameplay_logs() {
     let root = fixture(LIMITS);
     let root = root.path();
-    let default = br#"{"ticks":[],"metadata":{"seed":1}}"#;
-    let explicit = br#"{"ticks":[],"metadata":{"seed":2}}"#;
+    let default = br#"{"schema_version":1,"ticks":[],"metadata":{"seed":1}}"#;
+    let explicit = br#"{"schema_version":1,"ticks":[],"metadata":{"seed":2}}"#;
     fs::write(root.join("replay.json"), default).unwrap();
     fs::write(root.join("other.json"), explicit).unwrap();
     fs::hard_link(root.join("replay.json"), root.join("linked.json")).unwrap();

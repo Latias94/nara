@@ -25,6 +25,8 @@ const DEFAULT_CONTROLS: &str =
 struct Readout {
     sector: Sector,
     entering_sector: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    save_notice: Option<&'static str>,
     status: RoundStatus,
     cells: usize,
     shields: u32,
@@ -143,6 +145,8 @@ pub(super) fn update(
     let readout = Readout {
         sector: campaign.sector,
         entering_sector: campaign.pending.is_some(),
+        #[cfg(not(target_arch = "wasm32"))]
+        save_notice: campaign.save_notice(),
         status: round.status(),
         cells: round.collected(),
         shields: round.shields(),
@@ -160,6 +164,13 @@ pub(super) fn update(
         (Sector::Two, false) => "Sector 2 - Collect all three amber cells.",
         (Sector::Two, true) => "Sector 2 - Gate powered. Fly to the exit.",
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let objective = match readout.save_notice {
+        Some(notice) => format!("{objective}  {notice}").into(),
+        None => objective.into(),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let objective = objective.into();
     let (result, reason) = match readout.status {
         RoundStatus::Running => ("", ""),
         RoundStatus::Escaped if readout.entering_sector => {
@@ -179,7 +190,7 @@ pub(super) fn update(
     };
 
     for (name, value) in [
-        ("hud.objective", objective.into()),
+        ("hud.objective", objective),
         (
             "hud.clock",
             format!(

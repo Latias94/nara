@@ -25,7 +25,7 @@ pub enum VfxBlendMode {
     #[schema(discriminant = 1)]
     Additive,
 }
-pub const MAX_GPU_PARTICLES_PER_EMITTER: u32 = 131_072;
+pub const MAX_GPU_PARTICLES_PER_EMITTER: u32 = crate::particles::MAX_GPU_POOL_SIZE;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, SchemaValue)]
 pub enum GpuParticleSpawnShape3d {
@@ -317,9 +317,7 @@ pub struct GpuParticleSpawnClock {
     #[cfg(feature = "runtime")]
     identity: Weak<()>,
     #[cfg(feature = "runtime")]
-    remainder: f64,
-    #[cfg(feature = "runtime")]
-    started: bool,
+    emission: crate::EmissionState,
     pub total: u32,
     pub current: u32,
     pub elapsed_seconds: f64,
@@ -350,8 +348,6 @@ pub fn advance(
             continue;
         }
         let delta = time.delta.as_secs_f64();
-        clock.elapsed_seconds += delta;
-        clock.delta_seconds = delta as f32;
         let rate = if emitter.one_shot || !emitter.spawn_rate.is_finite() {
             0.0
         } else {
@@ -359,18 +355,16 @@ pub fn advance(
                 .spawn_rate
                 .clamp(0.0, MAX_GPU_PARTICLES_PER_EMITTER as f32 * 1024.0)
         };
-        let emissions = delta * f64::from(rate) + clock.remainder;
-        clock.remainder = emissions.fract();
-        let initial = if clock.started {
-            0
-        } else {
-            emitter.initial_burst
-        };
-        clock.started = true;
-        clock.current = (emissions.floor() as u32)
-            .saturating_add(initial)
-            .saturating_add(playback.take_burst(GpuParticleDimension::ThreeD))
-            .min(capacity);
+        let batch = clock.emission.advance_gpu(
+            delta,
+            rate,
+            capacity,
+            emitter.initial_burst,
+            playback.take_burst(GpuParticleDimension::ThreeD),
+        );
+        clock.elapsed_seconds += delta;
+        clock.delta_seconds = batch.dt;
+        clock.current = batch.spawn_count;
         clock.total = clock.total.wrapping_add(clock.current);
     }
 }

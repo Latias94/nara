@@ -46,6 +46,7 @@ pub use sample::{
     ReplaySampleError,
 };
 
+pub const REPLAY_LOG_SCHEMA_VERSION: u32 = 1;
 pub const MAX_REPLAY_JSON_BYTES: u32 = 64 * 1024 * 1024;
 
 pub const NARA_REPLAY_LOG_ENV: &str = "NARA_REPLAY_LOG";
@@ -91,9 +92,17 @@ pub struct RecordedTick {
 }
 
 /// The input and observation sequence for one contiguous stretch of fixed simulation.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReplayLog {
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            serialize_with = "log::serialize_version",
+            deserialize_with = "log::deserialize_version"
+        )
+    )]
+    pub schema_version: u32,
     #[cfg_attr(
         feature = "serde",
         serde(deserialize_with = "bounded::vec::<_, _, { ReplayLog::MAX_TICKS }>")
@@ -155,6 +164,8 @@ struct EmptyFrames {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReplayError {
+    #[error("unsupported replay schema_version {0}, expected {REPLAY_LOG_SCHEMA_VERSION}")]
+    UnsupportedSchemaVersion(u32),
     #[error(transparent)]
     InvalidMetadata(#[from] ReplayMetadataError),
     #[error(

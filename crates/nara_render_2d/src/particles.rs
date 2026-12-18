@@ -22,6 +22,7 @@ use nara_ecs::{
     },
 };
 use nara_render_core::image::ImageAsset;
+use nara_render_data::{EmissionState, LifetimeRamp, RampLerp};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, SPATIAL_PLUGIN_ID, SpatialSet, Transform2d};
 
 use crate::{
@@ -183,7 +184,7 @@ impl ParallaxHistory<'_, '_> {
 pub struct ParticleEmitterState2d {
     particles: Vec<Particle>,
     pending_burst: usize,
-    rate_remainder: f64,
+    emission: EmissionState,
     random: Option<(u64, u64)>,
     paused: bool,
     skip_initial_burst: bool,
@@ -249,7 +250,7 @@ impl ParticleEmitterState2d {
     pub fn clear(&mut self) {
         self.particles.clear();
         self.pending_burst = 0;
-        self.rate_remainder = 0.0;
+        self.emission = EmissionState::default();
         self.skip_initial_burst = true;
     }
 
@@ -283,13 +284,12 @@ impl ParticleEmitterState2d {
                     Some(birth) => (particle.position, &birth.transform),
                     None => (global.transform_point(particle.position), global),
                 };
-                let progress = f64::from(particle.age.as_secs_f32() / particle.lifetime);
-                let half_size = sample_curve(
-                    config.size_stops.as_deref(),
+                let progress = particle.age.as_secs_f32() / particle.lifetime;
+                let half_size = LifetimeRamp::sample_sorted(
+                    config.size_stops.as_deref().unwrap_or_default(),
                     [config.size_over_life.start, config.size_over_life.end],
                     progress,
                     |stop| (stop.position, stop.size),
-                    lerp,
                 ) * 0.5;
                 let rotation = f64::from(particle.rotation)
                     + f64::from(particle.angular_velocity) * particle.age.as_secs_f64();
@@ -309,12 +309,11 @@ impl ParticleEmitterState2d {
                     world_x_axis: world_x_axis * half_size,
                     world_y_axis: world_y_axis * half_size,
                     world_z: transform.z(),
-                    color: sample_curve(
-                        config.color_stops.as_deref(),
+                    color: LifetimeRamp::sample_sorted(
+                        config.color_stops.as_deref().unwrap_or_default(),
                         [config.color_over_life.start, config.color_over_life.end],
                         progress,
                         |stop| (stop.position, stop.color),
-                        lerp_color,
                     ),
                     texture: self.texture.or(self.resolved_texture),
                     texture_region: config.texture_region,
@@ -348,14 +347,19 @@ impl ParticleEmitterState2d {
             true
         });
 
-        // Accumulate in particle-nanoseconds to preserve whole emissions at common fixed rates.
-        const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
-        let credit = self.rate_remainder + f64::from(config.rate) * delta.as_nanos() as f64;
-        self.rate_remainder = credit % NANOS_PER_SECOND;
-        let rate_count = (credit / NANOS_PER_SECOND) as usize;
-        let requested = mem::take(&mut self.pending_burst).saturating_add(rate_count);
-        let count =
-            requested.min((config.max_particles as usize).saturating_sub(self.particles.len()));
+        let free = config
+            .max_particles
+            .saturating_sub(self.particles.len() as u32);
+        let pending = u32::try_from(mem::take(&mut self.pending_burst)).unwrap_or(u32::MAX);
+        let burst = if pending > 0 {
+            self.emission.emit_burst(pending, free)
+        } else {
+            0
+        };
+        let batch = self
+            .emission
+            .advance_duration(delta, config.rate, free - burst);
+        let count = burst + batch.spawn_count;
         if count == 0 {
             return;
         }
@@ -410,41 +414,6 @@ fn reserve_pool(
         .map_err(|source| ParticleEmitterError::PoolAllocation { capacity, source })
 }
 
-fn lerp(start: f32, end: f32, progress: f64) -> f32 {
-    ((1.0 - progress) * f64::from(start) + progress * f64::from(end)) as f32
-}
-
-fn lerp_color(start: Color, end: Color, progress: f64) -> Color {
-    Color::rgba(
-        lerp(start.r, end.r, progress),
-        lerp(start.g, end.g, progress),
-        lerp(start.b, end.b, progress),
-        lerp(start.a, end.a, progress),
-    )
-}
-
-fn sample_curve<T: Copy, S>(
-    stops: Option<&[S]>,
-    [start, end]: [T; 2],
-    progress: f64,
-    stop_value: impl Fn(&S) -> (f32, T),
-    lerp: fn(T, T, f64) -> T,
-) -> T {
-    let Some(stops) = stops.filter(|stops| !stops.is_empty()) else {
-        return lerp(start, end, progress);
-    };
-    let next = stops.partition_point(|stop| f64::from(stop_value(stop).0) < progress);
-    if next == 0 {
-        return stop_value(&stops[0]).1;
-    }
-    let (t0, start) = stop_value(&stops[next - 1]);
-    let Some((t1, end)) = stops.get(next).map(stop_value) else {
-        return start;
-    };
-    let t0 = f64::from(t0);
-    lerp(start, end, (progress - t0) / (f64::from(t1) - t0))
-}
-
 fn emission_position(shape: EmissionShape2d, random: &mut u64) -> Vec2 {
     match shape {
         EmissionShape2d::Point => Vec2::ZERO,
@@ -476,7 +445,7 @@ fn sample_rotation(range: ParticleRange2d, random: &mut u64) -> f32 {
 }
 
 fn sample(range: ParticleRange2d, random: &mut u64) -> f32 {
-    lerp(range.min, range.max, fraction(random))
+    range.min.ramp_lerp(range.max, fraction(random))
 }
 
 fn fraction(state: &mut u64) -> f64 {

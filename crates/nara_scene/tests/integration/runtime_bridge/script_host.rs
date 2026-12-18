@@ -9,9 +9,6 @@ struct Gameplay {
     probe: Option<RuntimeOp>,
 }
 impl GuestScriptModule for Gameplay {
-    fn id(&self) -> &str {
-        if self.fail_init { "broken" } else { "gameplay" }
-    }
     fn declared_grants(&self) -> ScriptGrantRequirements {
         self.grants.clone()
     }
@@ -96,6 +93,287 @@ impl GuestScriptModule for Gameplay {
     }
 }
 
+#[test]
+fn priority_ties_grants_and_limits_are_isolated() {
+    let (mut f, _) = setup();
+    let mut host = GuestScriptHost::new(f.world(), ScriptTransport::Value).unwrap();
+    let action = RuntimeActionId::new("game.record").unwrap();
+    assert!(ScriptModuleId::new("  ").is_err());
+    for (name, priority, count, batches) in [
+        ("b", 0, 2, 4),
+        ("a", 0, 1, 4),
+        ("denied", 8, 4, 4),
+        ("limited", 7, 3, 1),
+    ] {
+        let (_, mut module) = setup();
+        if name == "denied" {
+            module.grants.actions.clear();
+        }
+        module.probe = Some(invoke(&action, count_arg(count)));
+        let limits = ScriptStepLimits {
+            max_batches: batches,
+            ..Default::default()
+        };
+        host.register_module(script_id(name), Box::new(module), limits, priority)
+            .unwrap();
+    }
+    assert_eq!(host.module_count(), 4);
+    assert!(host.has_module(&script_id("limited")));
+    assert_eq!(host.module_ids()[0].as_str(), "a");
+    let report = host.step_fixed(f.world(), &Default::default()).unwrap();
+    assert_eq!(
+        report.faults,
+        [
+            ScriptModuleFault {
+                id: script_id("denied"),
+                error: GuestScriptError::UndeclaredOperation(0).into(),
+            },
+            ScriptModuleFault {
+                id: script_id("limited"),
+                error: GuestScriptError::BudgetExceeded("max_batches").into(),
+            },
+        ]
+    );
+    assert_eq!(
+        f.world().resource::<ActionCalls>().0,
+        [3, 1, 1, 1, 1, 2, 2, 2, 2]
+    );
+}
+
+#[derive(Clone, Default)]
+struct Observer {
+    log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    name: &'static str,
+    state: u8,
+    fail_snapshot: bool,
+    fail_restore: bool,
+    intercept: Option<Result<ScriptActionIntercept, GuestScriptError>>,
+}
+
+impl GuestScriptModule for Observer {
+    fn declared_grants(&self) -> ScriptGrantRequirements {
+        let mut grants = ScriptGrantRequirements::default();
+        if self.intercept.is_some() {
+            grants
+                .actions
+                .insert(RuntimeActionId::new("game.record").unwrap());
+        }
+        grants
+    }
+
+    fn step(
+        &mut self,
+        _: &GuestStepContext,
+        _: &mut ScriptBridgeClient<'_>,
+    ) -> Result<(), GuestScriptError> {
+        self.state += 1;
+        self.log
+            .borrow_mut()
+            .push(format!("{} {}", self.name, self.state));
+        Ok(())
+    }
+
+    fn snapshot_state(&self) -> Result<Vec<u8>, GuestScriptError> {
+        if self.fail_snapshot {
+            return Err(GuestScriptError::Guest("snapshot".into()));
+        }
+        Ok(vec![self.state])
+    }
+
+    fn restore_state(&mut self, state: &[u8]) -> Result<(), GuestScriptError> {
+        self.state = state[0];
+        if self.fail_restore {
+            return Err(GuestScriptError::Guest("restore".into()));
+        }
+        Ok(())
+    }
+
+    fn on_spawn(
+        &mut self,
+        entity: Entity,
+        _: &mut ScriptBridgeClient<'_>,
+    ) -> Result<(), GuestScriptError> {
+        self.log.borrow_mut().push(format!("spawn {entity:?}"));
+        Ok(())
+    }
+
+    fn on_despawn(
+        &mut self,
+        entity: Entity,
+        _: &mut ScriptBridgeClient<'_>,
+    ) -> Result<(), GuestScriptError> {
+        self.log.borrow_mut().push(format!("despawn {entity:?}"));
+        Ok(())
+    }
+
+    fn on_event(
+        &mut self,
+        event: &ScriptLifecycleEvent,
+        _: &mut ScriptBridgeClient<'_>,
+    ) -> Result<(), GuestScriptError> {
+        if let ScriptLifecycleEvent::UiAction { name } = event {
+            self.log.borrow_mut().push(name.clone());
+        }
+        Ok(())
+    }
+
+    fn on_update(
+        &mut self,
+        delta: Duration,
+        _: &mut ScriptBridgeClient<'_>,
+    ) -> Result<(), GuestScriptError> {
+        self.log
+            .borrow_mut()
+            .push(format!("{}ms", delta.as_millis()));
+        Ok(())
+    }
+
+    fn on_shutdown(&mut self) {
+        self.log.borrow_mut().push(format!("stop {}", self.name));
+    }
+
+    fn intercept_action(
+        &mut self,
+        _: &RuntimeActionId,
+        args: &BTreeMap<String, ComponentValue>,
+        _: &mut ScriptBridgeClient<'_>,
+    ) -> Result<ScriptActionIntercept, GuestScriptError> {
+        assert_eq!(args, &count_arg(42));
+        self.log.borrow_mut().push(self.name.into());
+        self.intercept.clone().unwrap()
+    }
+}
+
+#[test]
+fn lifecycle_and_transactional_reload() {
+    let mut f = Fixture::new();
+    let entity = f.first_entity;
+    let world = f.world();
+    let mut host = GuestScriptHost::new(world, ScriptTransport::Value).unwrap();
+    let id = script_id("observer");
+    let mut module = Observer {
+        name: "first",
+        ..Default::default()
+    };
+    let log = module.log.clone();
+    host.register_module(id.clone(), Box::new(module.clone()), Default::default(), 0)
+        .unwrap();
+    for event in [
+        ScriptLifecycleEvent::EntitySpawned { entity },
+        ScriptLifecycleEvent::UiAction { name: "go".into() },
+        ScriptLifecycleEvent::EntityDespawned { entity },
+    ] {
+        assert!(host.dispatch_event(world, &event).unwrap().faults.is_empty());
+    }
+    let update = host.step_update(world, Duration::from_millis(20)).unwrap();
+    assert!(update.faults.is_empty());
+    assert_eq!(
+        *log.borrow(),
+        [
+            format!("spawn {entity:?}"),
+            "go".into(),
+            format!("despawn {entity:?}"),
+            "20ms".into(),
+        ]
+    );
+    log.borrow_mut().clear();
+    fixed(&mut host, world, &Default::default()).unwrap();
+    module.name = "bad";
+    module.fail_restore = true;
+    let result = host.reload_module(&id, Box::new(module.clone()), Default::default(), 0, world);
+    assert_eq!(result, Err(GuestScriptError::Guest("restore".into()).into()));
+    fixed(&mut host, world, &Default::default()).unwrap();
+    module.name = "second";
+    module.fail_restore = false;
+    host.reload_module(&id, Box::new(module), Default::default(), 0, world)
+        .unwrap();
+    fixed(&mut host, world, &Default::default()).unwrap();
+    assert!(host.unregister_module(&id, world).unwrap());
+    assert!(!host.unregister_module(&id, world).unwrap());
+    assert_eq!(
+        *log.borrow(),
+        [
+            "first 1",
+            "stop bad",
+            "first 2",
+            "stop first",
+            "second 3",
+            "stop second"
+        ]
+    );
+}
+
+#[test]
+fn failed_snapshot_keeps_the_original_module_and_state() {
+    let mut f = Fixture::new();
+    let world = f.world();
+    let mut host = GuestScriptHost::new(world, ScriptTransport::Value).unwrap();
+    let id = script_id("counter");
+    let original = Observer {
+        name: "counter",
+        fail_snapshot: true,
+        ..Default::default()
+    };
+    let log = original.log.clone();
+    host.register_module(id.clone(), Box::new(original), Default::default(), 0)
+        .unwrap();
+    fixed(&mut host, world, &Default::default()).unwrap();
+    let replacement = Box::<Observer>::default();
+    assert_eq!(
+        host.reload_module(&id, replacement, Default::default(), 1, world),
+        Err(ScriptHostError::Guest(GuestScriptError::Guest("snapshot".into())))
+    );
+    fixed(&mut host, world, &Default::default()).unwrap();
+    assert_eq!(*log.borrow(), ["counter 1", "counter 2"]);
+}
+
+#[test]
+fn action_chain_short_circuits_and_falls_back_once_on_fault() {
+    use ScriptActionIntercept::{Continue, Override, Reject};
+    let (mut f, _) = setup();
+    let action = RuntimeActionId::new("game.record").unwrap();
+    let world = f.world();
+    let mut host = GuestScriptHost::new(world, ScriptTransport::Value).unwrap();
+    let observer = Observer::default();
+    for (name, priority, decision) in [
+        ("reject", 0, Ok(Reject("blocked".into()))),
+        ("override", 1, Ok(Override(ComponentValue::Bool(true)))),
+        ("before", 1, Ok(Continue)),
+        ("fault", -1, Err(GuestScriptError::Guest("fault".into()))),
+    ] {
+        let module = Observer {
+            name,
+            intercept: Some(decision),
+            ..observer.clone()
+        };
+        host.register_module(script_id(name), Box::new(module), Default::default(), priority)
+            .unwrap();
+    }
+    let invoke = |host: &mut GuestScriptHost, world: &mut World| {
+        observer.log.borrow_mut().clear();
+        host.invoke_action_with_intercepts(world, &action, count_arg(42))
+            .unwrap()
+    };
+    assert_eq!(
+        invoke(&mut host, world).result,
+        Ok(ComponentValue::Bool(true))
+    );
+    assert_eq!(*observer.log.borrow(), ["before", "override"]);
+    host.unregister_module(&script_id("override"), world).unwrap();
+    assert_eq!(
+        invoke(&mut host, world).result,
+        Err(RuntimeActionError::Handler("blocked".into()))
+    );
+    assert_eq!(*observer.log.borrow(), ["before", "reject"]);
+    assert!(world.resource::<ActionCalls>().0.is_empty());
+    host.unregister_module(&script_id("reject"), world).unwrap();
+    let report = invoke(&mut host, world);
+    assert!(report.result.is_ok());
+    assert_eq!(report.faults[0].id, script_id("fault"));
+    assert_eq!(*observer.log.borrow(), ["before", "fault"]);
+    assert_eq!(world.resource::<ActionCalls>().0, [42]);
+}
+
 fn setup() -> (Fixture, Gameplay) {
     let mut f = Fixture::new();
     f.grant_tuning();
@@ -131,6 +409,42 @@ fn setup_gameplay(mut f: Fixture) -> (Fixture, Gameplay) {
     (f, module)
 }
 
+fn script_id(name: &str) -> ScriptModuleId {
+    ScriptModuleId::new(name).unwrap()
+}
+
+fn register(host: &mut GuestScriptHost, module: Gameplay) {
+    host.register_module(script_id("gameplay"), Box::new(module), Default::default(), 0)
+        .unwrap();
+}
+
+fn reload(
+    host: &mut GuestScriptHost,
+    world: &World,
+    module: Gameplay,
+) -> Result<(), ScriptHostError> {
+    host.reload_module(
+        &script_id("gameplay"),
+        Box::new(module),
+        Default::default(),
+        0,
+        world,
+    )
+}
+
+fn fixed(
+    host: &mut GuestScriptHost,
+    world: &mut World,
+    ctx: &GuestStepContext,
+) -> Result<(), ScriptHostError> {
+    let report = host.step_fixed(world, ctx)?;
+    report
+        .faults
+        .into_iter()
+        .next()
+        .map_or(Ok(()), |f| Err(f.error))
+}
+
 fn exercise(transport: ScriptTransport) -> Vec<RuntimeOpResult> {
     let (mut f, module) = setup();
     let mut host = GuestScriptHost::new(f.world(), transport).unwrap();
@@ -145,27 +459,24 @@ fn exercise(transport: ScriptTransport) -> Vec<RuntimeOpResult> {
         fail_init: true,
         probe: None,
     };
-    host.stage_candidate(f.world(), module).unwrap();
-    host.step(f.world(), &ctx).unwrap();
+    register(&mut host, module);
+    fixed(&mut host, f.world(), &ctx).unwrap();
     bad.grants.components.insert(
         component::<AuthorOnly>(),
         RuntimeComponentPermissions::read_only(),
     );
     assert!(matches!(
-        host.stage_candidate(f.world(), bad),
+        reload(&mut host, f.world(), bad),
         Err(ScriptHostError::UnauthorizedCapability(_))
     ));
-    host.step(f.world(), &ctx).unwrap();
+    fixed(&mut host, f.world(), &ctx).unwrap();
     let (_, mut bad) = setup();
     bad.fail_init = true;
     assert!(matches!(
-        host.stage_candidate(f.world(), bad),
+        reload(&mut host, f.world(), bad),
         Err(ScriptHostError::Guest(GuestScriptError::Guest(_)))
     ));
-    let diagnostic = host.reload_diagnostic().unwrap();
-    assert_eq!(diagnostic.retained.as_deref(), Some("gameplay"));
-    assert_eq!(diagnostic.candidate, "broken");
-    host.step(f.world(), &ctx).unwrap();
+    fixed(&mut host, f.world(), &ctx).unwrap();
     for entity in [f.first_entity, f.second_entity] {
         assert_eq!(
             f.world().get::<Transform3d>(entity).unwrap().translation.x,
@@ -194,7 +505,7 @@ fn exercise(transport: ScriptTransport) -> Vec<RuntimeOpResult> {
     assert_eq!(results[1], RuntimeOpResult::Value(ComponentValue::U64(4)));
     RuntimeBridgeSession::open(f.world(), Default::default()).unwrap();
     assert!(matches!(
-        host.step(f.world(), &ctx),
+        fixed(&mut host, f.world(), &ctx),
         Err(ScriptHostError::Bridge(
             RuntimeBridgeError::StaleSession { .. }
         ))
@@ -253,8 +564,8 @@ fn read_component_with_full_world_access_returns_only_guest_fields() {
 
         // Gameplay::step asserts exact map equality with the single granted speed field.
         let mut host = GuestScriptHost::new(f.world(), transport).unwrap();
-        host.stage_candidate(f.world(), module).unwrap();
-        host.step(f.world(), &Default::default()).unwrap();
+        register(&mut host, module);
+        fixed(&mut host, f.world(), &Default::default()).unwrap();
         assert_eq!(f.world().resource::<ActionCalls>().0, [u64::MAX - 1]);
     }
 }
@@ -297,15 +608,17 @@ fn rejects_ungranted_actions_and_mutations_before_initialization() {
             }
         }
         candidate.fail_init = true;
+        register(&mut host, candidate);
         assert!(matches!(
-            host.stage_candidate(f.world(), candidate),
+            fixed(&mut host, f.world(), &Default::default()),
             Err(ScriptHostError::UnauthorizedCapability(_))
         ));
+        assert!(
+            host.unregister_module(&script_id("gameplay"), f.world())
+                .unwrap()
+        );
     }
-    assert_eq!(
-        host.step(f.world(), &Default::default()),
-        Err(ScriptHostError::Inactive)
-    );
+    assert_eq!(host.module_count(), 0);
 }
 
 #[test]
@@ -331,9 +644,9 @@ fn declared_fields_and_bulk_grants_are_upper_bounds() {
             }
         });
         let mut host = GuestScriptHost::new(f.world(), ScriptTransport::Value).unwrap();
-        host.stage_candidate(f.world(), module).unwrap();
+        register(&mut host, module);
         assert_eq!(
-            host.step(f.world(), &Default::default()),
+            fixed(&mut host, f.world(), &Default::default()),
             Err(ScriptHostError::Guest(
                 GuestScriptError::UndeclaredOperation(0)
             ))
@@ -382,10 +695,10 @@ fn budgets_are_cumulative_and_reset_only_at_the_next_step() {
             count_arg(42),
         ));
         let mut host = GuestScriptHost::new(f.world(), ScriptTransport::Value).unwrap();
-        host.stage_candidate(f.world(), module).unwrap();
+        register(&mut host, module);
         for _ in 0..2 {
             assert_eq!(
-                host.step(f.world(), &Default::default()),
+                fixed(&mut host, f.world(), &Default::default()),
                 Err(ScriptHostError::Guest(GuestScriptError::BudgetExceeded(
                     key
                 )))
@@ -415,15 +728,15 @@ fn wire_budgets_stop_before_mutation_and_keep_the_host_usable() {
                 ComponentValue::String("x".repeat(MAX_RUNTIME_BRIDGE_REQUEST_BYTES)),
             )]),
         ));
-        host.stage_candidate(f.world(), module).unwrap();
+        register(&mut host, module);
         assert!(matches!(
-            host.step(f.world(), &Default::default()),
+            fixed(&mut host, f.world(), &Default::default()),
             Err(ScriptHostError::Guest(GuestScriptError::Codec(_)))
         ));
         let (_, mut valid) = setup();
         valid.probe = Some(invoke(&action, count_arg(7)));
-        host.stage_candidate(f.world(), valid).unwrap();
-        host.step(f.world(), &Default::default()).unwrap();
+        reload(&mut host, f.world(), valid).unwrap();
+        fixed(&mut host, f.world(), &Default::default()).unwrap();
         assert_eq!(f.world().resource::<ActionCalls>().0, [7; 4]);
         // Exercise both an undersized envelope and a frame with space for the envelope
         // but too little remaining for a guaranteed commit receipt.
@@ -442,9 +755,9 @@ fn wire_budgets_stop_before_mutation_and_keep_the_host_usable() {
             let mut host = GuestScriptHost::new(f.world(), transport).unwrap();
             let (_, mut valid) = setup();
             valid.probe = Some(invoke(&action, count_arg(8)));
-            host.stage_candidate(f.world(), valid).unwrap();
+            register(&mut host, valid);
             assert_eq!(
-                host.step(f.world(), &Default::default()),
+                fixed(&mut host, f.world(), &Default::default()),
                 Err(ScriptHostError::Guest(GuestScriptError::BudgetExceeded(
                     "max_response_bytes"
                 )))
