@@ -127,6 +127,7 @@ pub struct EditorApp {
     pub dock_items: Option<PaneItems>,
     last_dock_surface: Option<SolvedSurface>,
     inspector_floating: bool,
+    rename_requested: bool,
     console_floating: bool,
     palette_open: bool,
     palette_index: nara_editor_core::actions::CommandPaletteIndex,
@@ -278,6 +279,7 @@ impl EditorApp {
             dock_items: None,
             last_dock_surface: None,
             inspector_floating: false,
+            rename_requested: false,
             console_floating: false,
             palette_open: false,
             palette_index: Default::default(),
@@ -439,6 +441,34 @@ impl EditorApp {
 }
 
 impl HostApp for EditorApp {
+    fn flush_surface_mounts(
+        &mut self,
+        id: SurfaceId,
+        runtime: &mut fret_base::UiSurfaceRuntime<'_>,
+    ) -> Result<(), fret_data::BlueprintError> {
+        if id == INSPECTOR
+            && self.rename_requested
+            && let Some(ws) = &self.workspace
+        {
+            self.inspector_panel
+                .sync(runtime.frame.store, ws, self.inspector_floating, true);
+        }
+        runtime.flush_with_mount_deltas(self.frame_mounts(id), |_, _, _, _| {})?;
+        if id == INSPECTOR && self.rename_requested {
+            let tree = &mut *runtime.frame.tree;
+            let mut pending = vec![self.inspector_mount.root()];
+            while let Some(node) = pending.pop() {
+                if tree.key(node) == Some("inspector-entity-name") {
+                    tree.set_focus(Some(node));
+                    self.rename_requested = false;
+                    break;
+                }
+                pending.extend_from_slice(tree.children(node));
+            }
+        }
+        Ok(())
+    }
+
     fn frame_mounts(&mut self, id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
         let mount = match id {
             HEADER => Some(&mut self.header_mount),

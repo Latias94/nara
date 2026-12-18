@@ -28,7 +28,9 @@ pub use debug::{
     camera_frustum_3d_primitives, collider_3d_primitives, light_3d_primitives,
     navmesh_3d_primitives, skeleton_3d_primitives,
 };
+pub use geometry::OrientationTriadLayout;
 use geometry::Vertex;
+pub use geometry::orientation_triad_layout;
 pub use gizmo::{GizmoVisual3d, gizmo_3d_primitives};
 use pipeline::{PipelineKey, Stage};
 

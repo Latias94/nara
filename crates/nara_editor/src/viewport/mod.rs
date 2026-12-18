@@ -3,7 +3,7 @@ pub mod gpu;
 pub mod scene;
 mod spatial;
 use nara_editor_core::viewport3d::GizmoSelection3d;
-use spatial::{Layout, Snapshot, SpatialDrag};
+use spatial::{Layout, Snapshot, SpatialDrag, orientation_axis_at};
 use std::rc::Rc;
 
 use std::{io, path::Path};
@@ -167,6 +167,7 @@ pub struct ViewportStats {
     pub last_work: WgpuNativeWorkStats,
     pub texture_cache: TextureCacheStats,
     pub extraction: SpriteRenderStats,
+    pub residency: Option<nara_render_core::gpu::GpuResidencySnapshot>,
 }
 
 enum Start {
@@ -306,6 +307,10 @@ impl EditorViewport {
         self.stats
     }
 
+    pub fn residency_snapshot(&self) -> Option<nara_render_core::gpu::GpuResidencySnapshot> {
+        self.stats.residency
+    }
+
     pub fn presented_selection(&self) -> &[EntityUuid] {
         self.presented_snapshot
             .as_ref()
@@ -327,6 +332,7 @@ impl EditorViewport {
 
     /// Releases all device-bound GPU objects while preserving document, camera, and selection.
     pub fn purge_gpu_resources(&mut self) {
+        self.stats.residency = None;
         self.pending_snapshot = None;
         self.presented_snapshot = None;
         self.gpu = None;
@@ -334,6 +340,7 @@ impl EditorViewport {
     }
 
     pub fn on_gpu_recovered(&mut self) {
+        self.stats.residency = None;
         self.pending_snapshot = None;
         self.presented_snapshot = None;
         self.gpu = None;
@@ -562,6 +569,7 @@ impl EditorViewport {
                 self.stats.created_buffer_calls += rendered.report.work.created_buffer_calls;
                 self.stats.texture_cache = rendered.texture_cache;
                 self.stats.extraction = rendered.extraction;
+                self.stats.residency = rendered.residency;
                 if imported {
                     self.stats.image_imports += 1;
                 } else {
@@ -927,6 +935,17 @@ impl EditorViewport {
                 point,
             } if !response.suppressed => {
                 if let Some([lx, ly]) = hit {
+                    if self.mode == ViewportMode::ThreeD
+                        && let Some(frame) = self
+                            .presented_snapshot
+                            .as_ref()
+                            .filter(|s| Some(s.layout) == Layout::read(tree, viewport_node, scale))
+                        && let Some(axis) = orientation_axis_at(frame, *point)
+                    {
+                        let changed = self.snap_orientation_axis(axis);
+                        response.consumed = true;
+                        return (changed, None);
+                    }
                     let panel_pt =
                         if self.mode == ViewportMode::ThreeD {
                             let Some(frame) = self.presented_snapshot.as_ref().filter(|s| {

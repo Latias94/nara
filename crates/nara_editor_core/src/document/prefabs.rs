@@ -861,7 +861,7 @@ fn write_override(
     Ok(())
 }
 
-fn remap_references(
+pub(super) fn remap_references(
     value: &mut ComponentValue,
     map: &mut impl FnMut(EntityUuid) -> Result<EntityUuid, EditorError>,
 ) -> Result<(), EditorError> {

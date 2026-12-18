@@ -6,7 +6,7 @@ use nara_editor_core::viewport3d::{
 };
 use nara_editor_gizmo::{
     DepthMode3d, GizmoVisual3d, OverlayFrame3d, OverlayGrid3d, OverlayPrimitive3d,
-    collider_3d_primitives, gizmo_3d_primitives, light_3d_primitives,
+    collider_3d_primitives, gizmo_3d_primitives, light_3d_primitives, orientation_triad_layout,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +65,17 @@ impl Snapshot {
         }
         selection
     }
+}
+
+pub(super) fn orientation_axis_at(snapshot: &Snapshot, point: [f32; 2]) -> Option<usize> {
+    let local = snapshot.layout.local(point).0 * snapshot.layout.scale;
+    let layout = orientation_triad_layout(
+        snapshot.layout.size.as_vec2() * snapshot.layout.scale,
+        snapshot.layout.scale,
+        snapshot.camera.right(),
+        snapshot.camera.up(),
+    )?;
+    layout.hit_test(local)
 }
 
 impl EditorViewport {
@@ -156,6 +167,46 @@ impl EditorViewport {
         if self.camera_3d.set_projection(next).is_none() {
             return false;
         }
+        self.dirty = true;
+        true
+    }
+
+    pub fn snap_orientation_axis(&mut self, axis: usize) -> bool {
+        self.set_orientation_axis(axis, true)
+    }
+
+    pub fn set_standard_view(&mut self, axis: usize) -> bool {
+        self.set_orientation_axis(axis, false)
+    }
+
+    fn set_orientation_axis(&mut self, axis: usize, flip_if_aligned: bool) -> bool {
+        if self.mode != ViewportMode::ThreeD || self.drag.is_some() || axis > 2 {
+            return false;
+        }
+        let focus = self.camera_3d.focus();
+        let offset = self.camera_3d.position() - focus;
+        let distance = offset.length();
+        let current = offset.try_normalize().unwrap_or(Vec3::ZERO);
+        let positive = match axis {
+            0 => Vec3::X,
+            1 => Vec3::Y,
+            _ => Vec3::Z,
+        };
+        let direction = if flip_if_aligned && current.dot(positive) > 0.99 {
+            -positive
+        } else {
+            positive
+        };
+        let Some(camera) = ViewportCamera3D::new(
+            self.camera_3d.panel_size(),
+            focus + direction * distance.max(0.01),
+            focus,
+            self.camera_3d.projection(),
+        ) else {
+            return false;
+        };
+        self.cancel_initial_frame();
+        self.camera_3d = camera;
         self.dirty = true;
         true
     }

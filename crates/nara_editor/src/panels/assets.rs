@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use fret_core::UiValue;
 use fret_data::DataStore;
@@ -13,9 +13,13 @@ pub const ASSET_DRAG_KIND: i64 = 0x4E41_5241;
 #[derive(Default)]
 pub struct AssetsPanel {
     key_to_path: HashMap<u64, VfsPath>,
+    folder_key_to_path: HashMap<u64, String>,
     current_folder: String,
+    last_folder: String,
+    folders: BTreeMap<String, usize>,
     last_scan_revision: u64,
     last_query: String,
+    last_type_filter: String,
     last_mode: Option<ViewportMode>,
     last_selected: Option<VfsPath>,
 }
@@ -23,6 +27,7 @@ pub struct AssetsPanel {
 impl AssetsPanel {
     pub fn seed(store: &mut DataStore) {
         set_str(store, "nara.assets.query", "");
+        set_str(store, "nara.assets.type_filter", "all");
         set_value(
             store,
             "nara.assets.breadcrumbs",
@@ -31,6 +36,7 @@ impl AssetsPanel {
         set_str(store, "nara.assets.delivery_summary", "");
         set_i64(store, "nara.assets.drag_kind", ASSET_DRAG_KIND);
         set_value(store, "nara.assets.tiles", list([]));
+        set_value(store, "nara.assets.folders", list([]));
         set_str(store, "nara.assets.selected_label", "");
         set_bool(store, "nara.assets.can_open_selected", false);
         set_bool(store, "nara.assets.can_place_selected", false);
@@ -55,6 +61,65 @@ impl AssetsPanel {
         }
     }
 
+    pub fn set_folder_by_key(&mut self, key: u64) {
+        if key == 0 {
+            self.current_folder.clear();
+        } else if let Some(folder) = self.folder_key_to_path.get(&key) {
+            self.current_folder.clone_from(folder);
+        }
+    }
+
+    pub fn create_asset(&self, workspace: &mut Workspace, kind: &str) -> bool {
+        let (base, prefab) = match kind {
+            "scene" => ("NewScene", false),
+            "prefab" => ("NewPrefab", true),
+            "folder" => {
+                let mut name = "NewFolder".to_owned();
+                let mut suffix = 2;
+                while workspace
+                    .project
+                    .asset_directory()
+                    .join(self.current_folder.as_str())
+                    .join(&name)
+                    .exists()
+                {
+                    name = format!("NewFolder{suffix}");
+                    suffix += 1;
+                }
+                return match workspace
+                    .create_asset_folder(&join_folder(&self.current_folder, &name))
+                {
+                    Ok(()) => true,
+                    Err(error) => {
+                        workspace.warn(format!("Could not create folder: {error:#}"));
+                        false
+                    }
+                };
+            }
+            _ => return false,
+        };
+        let mut name = base.to_owned();
+        let suffix = if prefab { ".prefab.ron" } else { ".scene.ron" };
+        let mut number = 2;
+        while workspace
+            .project
+            .asset_directory()
+            .join(self.current_folder.as_str())
+            .join(format!("{name}{suffix}"))
+            .exists()
+        {
+            name = format!("{base}{number}");
+            number += 1;
+        }
+        match workspace.create_asset_document(&self.current_folder, &name, prefab) {
+            Ok(()) => true,
+            Err(error) => {
+                workspace.warn(format!("Could not create asset: {error:#}"));
+                false
+            }
+        }
+    }
+
     pub fn sync(&mut self, store: &mut DataStore, workspace: &Workspace, force: bool) {
         self.sync_mode(store, workspace, force, ViewportMode::TwoD);
     }
@@ -69,18 +134,31 @@ impl AssetsPanel {
             .unwrap_or("")
             .trim()
             .to_lowercase();
+        let type_filter = get_str(store, "nara.assets.type_filter")
+            .unwrap_or("all")
+            .to_owned();
         let scan_rev = workspace.asset_scan_revision;
         if !force
             && self.last_mode == Some(mode)
             && self.last_scan_revision == scan_rev
             && self.last_query == query
+            && self.last_type_filter == type_filter
+            && self.last_folder == self.current_folder
             && self.last_selected == workspace.selected_asset
         {
             return;
         }
+        if self.last_mode.is_none() || self.last_scan_revision != scan_rev {
+            self.folders = discover_folders(workspace);
+            if !self.current_folder.is_empty() && !self.folders.contains_key(&self.current_folder) {
+                self.current_folder.clear();
+            }
+        }
         self.last_mode = Some(mode);
         self.last_scan_revision = scan_rev;
         self.last_query = query.clone();
+        self.last_type_filter = type_filter.clone();
+        self.last_folder.clone_from(&self.current_folder);
         self.last_selected = workspace.selected_asset.clone();
 
         set_str(
@@ -103,6 +181,31 @@ impl AssetsPanel {
         }
         set_value(store, "nara.assets.breadcrumbs", list(breadcrumbs));
 
+        self.folder_key_to_path.clear();
+        let mut folder_rows = vec![obj([
+            ("id", UiValue::U64(0)),
+            ("label", "Assets".into()),
+            ("depth", UiValue::I64(0)),
+            (
+                "count",
+                UiValue::I64(workspace.assets.entries().len() as i64),
+            ),
+            ("active", UiValue::Bool(self.current_folder.is_empty())),
+        ])];
+        for (index, (folder, count)) in self.folders.iter().enumerate() {
+            let key = index as u64 + 1;
+            self.folder_key_to_path.insert(key, folder.clone());
+            let label = folder.rsplit('/').next().unwrap_or(folder);
+            folder_rows.push(obj([
+                ("id", UiValue::U64(key)),
+                ("label", label.to_string().into()),
+                ("depth", UiValue::I64(folder.split('/').count() as i64)),
+                ("count", UiValue::I64(*count as i64)),
+                ("active", UiValue::Bool(self.current_folder == *folder)),
+            ]));
+        }
+        set_value(store, "nara.assets.folders", list(folder_rows));
+
         self.key_to_path.clear();
         let mut tiles = Vec::new();
         let mut selected_key = 0u64;
@@ -121,7 +224,6 @@ impl AssetsPanel {
                 continue;
             }
             let key = (index as u64) + 1;
-            self.key_to_path.insert(key, entry.path.clone());
             let selected = workspace.selected_asset.as_ref() == Some(&entry.path);
             let kind = AssetKind::of(&entry.path);
             let kind_label = match kind {
@@ -130,6 +232,10 @@ impl AssetsPanel {
                 AssetKind::Image => "Image",
                 AssetKind::File => file_label(path_str),
             };
+            if !asset_type_matches(&type_filter, kind_label) {
+                continue;
+            }
+            self.key_to_path.insert(key, entry.path.clone());
             let can_open = matches!(kind, AssetKind::Scene | AssetKind::Prefab);
             let can_place = match mode {
                 ViewportMode::TwoD => {
@@ -191,6 +297,62 @@ impl AssetsPanel {
     }
 }
 
+fn join_folder(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+fn asset_type_matches(filter: &str, kind: &str) -> bool {
+    match filter {
+        "scenes" => kind == "Scene",
+        "prefabs" => kind == "Prefab",
+        "models" => kind == "Model",
+        "audio" => kind == "Audio",
+        "ui" => matches!(kind, "UI" | "UI shader"),
+        "other" => !matches!(
+            kind,
+            "Scene" | "Prefab" | "Model" | "Audio" | "UI" | "UI shader"
+        ),
+        _ => true,
+    }
+}
+
+fn discover_folders(workspace: &Workspace) -> BTreeMap<String, usize> {
+    let mut folders = BTreeMap::new();
+    if let Ok(root) = nara_core::fs::SafeDir::open_root(workspace.project.asset_directory()) {
+        let mut pending = vec![(String::new(), root)];
+        while let Some((parent, mut directory)) = pending.pop() {
+            let Ok(entries) = directory.read_dir() else {
+                continue;
+            };
+            for entry in entries {
+                let Some(name) = entry.name.to_str() else {
+                    continue;
+                };
+                if !entry.is_dir || name.starts_with('.') {
+                    continue;
+                }
+                let Ok(child) = directory.open_dir(name) else {
+                    continue;
+                };
+                let path = join_folder(&parent, name);
+                folders.entry(path.clone()).or_default();
+                pending.push((path, child));
+            }
+        }
+    }
+    for entry in workspace.assets.entries() {
+        let parts: Vec<_> = entry.path.as_str().split('/').collect();
+        for index in 1..parts.len() {
+            *folders.entry(parts[..index].join("/")).or_default() += 1;
+        }
+    }
+    folders
+}
+
 fn tile_caption(name: &str) -> String {
     let mut width = 0;
     for (index, glyph) in name.char_indices() {
@@ -239,4 +401,97 @@ fn importer_labels_and_placement_follow_canonical_classification() {
     assert_eq!(file_label("library.wgsl"), "Shader library");
     assert!(supports_image("sprite.PNG"));
     assert!(!supports_image("sprite.ktx2"));
+}
+
+#[test]
+fn type_filters_remain_composable_with_the_asset_query() {
+    assert!(asset_type_matches("all", "Scene"));
+    assert!(asset_type_matches("scenes", "Scene"));
+    assert!(!asset_type_matches("scenes", "Prefab"));
+    assert!(asset_type_matches("models", "Model"));
+    assert!(asset_type_matches("ui", "UI shader"));
+    assert!(!asset_type_matches("ui", "3D shader"));
+    assert!(!asset_type_matches("other", "UI shader"));
+    assert!(asset_type_matches("other", "Material"));
+    assert_eq!(join_folder("environment", "props"), "environment/props");
+}
+
+#[test]
+fn folder_navigation_includes_empty_directories_counts_and_combined_filters() {
+    fn items(store: &DataStore, path: &str) -> Vec<UiValue> {
+        store
+            .get(store.find_path(path).unwrap())
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .to_vec()
+    }
+    let (_copy, mut ws) = crate::workspace::fixture();
+    ws.create_asset_folder("phase2/empty").unwrap();
+    ws.create_asset_document("phase2/nested", "Beacon", false)
+        .unwrap();
+    ws.create_asset_document("phase2/nested", "Beacon", true)
+        .unwrap();
+    let mut panel = AssetsPanel::default();
+    let mut store = DataStore::new();
+    AssetsPanel::seed(&mut store);
+    panel.sync(&mut store, &ws, false);
+    let folders = items(&store, "nara.assets.folders");
+    let folder = |label: &str| {
+        folders
+            .iter()
+            .filter_map(UiValue::as_object)
+            .find(|row| row.get("label").and_then(UiValue::as_str) == Some(label))
+            .unwrap()
+    };
+    assert_eq!(
+        folder("empty").get("count").and_then(UiValue::as_i64),
+        Some(0)
+    );
+    assert_eq!(
+        folder("nested").get("count").and_then(UiValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        folder("nested").get("depth").and_then(UiValue::as_i64),
+        Some(2)
+    );
+    panel.set_folder_by_key(folder("nested").get("id").unwrap().as_u64().unwrap());
+    panel.sync(&mut store, &ws, false);
+    assert_eq!(items(&store, "nara.assets.tiles").len(), 2);
+    assert_eq!(items(&store, "nara.assets.breadcrumbs").len(), 3);
+    set_str(&mut store, "nara.assets.query", "  BEACON  ");
+    for (filter, expected) in [
+        ("all", 2),
+        ("scenes", 1),
+        ("prefabs", 1),
+        ("models", 0),
+        ("audio", 0),
+        ("ui", 0),
+        ("other", 0),
+    ] {
+        set_str(&mut store, "nara.assets.type_filter", filter);
+        panel.sync(&mut store, &ws, false);
+        assert_eq!(
+            items(&store, "nara.assets.tiles").len(),
+            expected,
+            "{filter}"
+        );
+    }
+    set_str(&mut store, "nara.assets.type_filter", "scenes");
+    set_str(&mut store, "nara.assets.query", "missing");
+    panel.sync(&mut store, &ws, false);
+    assert!(items(&store, "nara.assets.tiles").is_empty());
+    panel.set_folder_by_index(0);
+    panel.sync(&mut store, &ws, false);
+    assert!(panel.current_folder.is_empty());
+    assert!(panel.create_asset(&mut ws, "folder"));
+    panel.sync(&mut store, &ws, false);
+    assert!(items(&store, "nara.assets.folders").iter().any(|row| {
+        row.as_object()
+            .unwrap()
+            .get("label")
+            .and_then(UiValue::as_str)
+            == Some("NewFolder")
+    }));
 }

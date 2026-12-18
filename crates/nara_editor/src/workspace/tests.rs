@@ -1,9 +1,208 @@
 use super::*;
+use nara_core::Vec3;
 use nara_editor_core::play::{
     LiveFieldAddress, LiveFieldSample, LiveSampleStamp, LiveSceneInstanceId, PlayBaselineSnapshot,
     PostPlayReview, SamplePhase,
 };
 use nara_editor_core::viewport::{Gizmo2D, GizmoDelta2D, GizmoSelection2D, WorldPoint};
+
+#[test]
+fn hierarchy_authoring_commands_are_single_step_undoable() {
+    let (_copy, mut ws) = fixture();
+    let parent = ws.create(Vec2::ZERO, None, None).unwrap();
+    let before_child = ws.session().preview_scene().clone();
+    let child = ws.create_child(Vec2::ONE, Vec3::ZERO, false).unwrap();
+    assert!(ws.undo());
+    assert_eq!(ws.session().preview_scene(), &before_child);
+    assert!(ws.redo());
+    assert_eq!(
+        ws.session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| row.id == child)
+            .unwrap()
+            .parent,
+        Some(parent)
+    );
+    let before_duplicate = ws.session().preview_scene().clone();
+    ws.select([child]);
+    assert!(ws.duplicate_selection());
+    let duplicate = ws.session().selection().active().unwrap();
+    assert_ne!(duplicate, child);
+    let original = before_duplicate
+        .entities
+        .iter()
+        .find(|row| row.id == child)
+        .unwrap();
+    let copy = ws
+        .session()
+        .preview_scene()
+        .entities
+        .iter()
+        .find(|row| row.id == duplicate)
+        .unwrap();
+    assert_eq!(copy.components, original.components);
+    assert_eq!(copy.parent, original.parent);
+    assert_ne!(copy.name, original.name);
+    assert!(ws.undo());
+    assert_eq!(ws.session().preview_scene(), &before_duplicate);
+    assert!(
+        ws.session()
+            .preview_scene()
+            .entities
+            .iter()
+            .all(|row| row.id != duplicate)
+    );
+    ws.select([child]);
+    assert!(ws.unparent_selection());
+    assert!(
+        ws.session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| row.id == child)
+            .unwrap()
+            .parent
+            .is_none()
+    );
+    assert!(ws.undo());
+    assert_eq!(
+        ws.session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| row.id == child)
+            .unwrap()
+            .parent,
+        Some(parent)
+    );
+    assert!(ws.apply(EditorCommand::Reparent {
+        entities: vec![child],
+        parent: None
+    }));
+    assert!(ws.undo());
+    let scene_before_cycle = ws.session().preview_scene().clone();
+    assert!(!ws.apply(EditorCommand::Reparent {
+        entities: vec![parent],
+        parent: Some(child)
+    }));
+    assert_eq!(ws.session().preview_scene(), &scene_before_cycle);
+    ws.select([]);
+    let root = ws.create_child(Vec2::ZERO, Vec3::ZERO, true).unwrap();
+    let row = ws
+        .session()
+        .preview_scene()
+        .entities
+        .iter()
+        .find(|row| row.id == root)
+        .unwrap();
+    assert!(row.parent.is_none());
+    assert!(
+        row.typed::<nara_scene::spatial::Transform3d>()
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn parent_to_previous_sibling_uses_one_history_entry() {
+    let (_copy, mut ws) = fixture();
+    let first = ws.create(Vec2::ZERO, None, None).unwrap();
+    let second = ws.create(Vec2::ONE, None, None).unwrap();
+    let selected = first.max(second);
+    let mut roots: Vec<_> = ws
+        .session()
+        .preview_scene()
+        .entities
+        .iter()
+        .filter(|row| row.parent.is_none())
+        .map(|row| row.id)
+        .collect();
+    roots.sort_unstable();
+    let previous = roots[roots.iter().position(|id| *id == selected).unwrap() - 1];
+    ws.select([selected]);
+    let before = ws.session().preview_scene().clone();
+    let depth = ws.documents.undo_status(ws.active_tab().id).depth;
+    assert!(ws.parent_to_previous_sibling());
+    assert_eq!(
+        ws.documents.undo_status(ws.active_tab().id).depth,
+        depth + 1
+    );
+    assert_eq!(
+        ws.session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| row.id == selected)
+            .unwrap()
+            .parent,
+        Some(previous)
+    );
+    assert!(ws.undo());
+    assert_eq!(ws.session().preview_scene(), &before);
+}
+
+#[test]
+fn safe_asset_creation_rejects_escaping_names_and_writes_prefabs() {
+    let (_copy, mut ws) = fixture();
+    assert!(ws.create_asset_document("", "phase-two", true).is_ok());
+    assert!(
+        ws.project
+            .asset_directory()
+            .join("phase-two.prefab.ron")
+            .exists()
+    );
+    assert!(ws.create_asset_folder("nested").is_ok());
+    assert!(ws.create_asset_document("../escape", "bad", false).is_err());
+    assert!(
+        ws.create_asset_document("nested", "bad/name", false)
+            .is_err()
+    );
+    for invalid in [
+        "",
+        "../escape",
+        "/absolute",
+        "nested/../../escape",
+        "hidden/.folder",
+        "CON",
+        "trailing.",
+        "bad\\name",
+    ] {
+        assert!(ws.create_asset_folder(invalid).is_err(), "{invalid}");
+        assert!(
+            ws.create_asset_document("", invalid, false).is_err(),
+            "{invalid}"
+        );
+    }
+    assert!(
+        ws.create_asset_document("nested/deeper", "SafeScene", false)
+            .is_ok()
+    );
+    let scene_path = VfsPath::new("nested/deeper/SafeScene.scene.ron").unwrap();
+    assert!(
+        ws.assets
+            .entries()
+            .iter()
+            .any(|entry| entry.path == scene_path)
+    );
+    assert!(ws.project.asset_reference(&scene_path).is_some());
+    assert!(ws.open_asset(&scene_path));
+    assert!(ws.session().preview_scene().entities.is_empty());
+    let path = ws.project.asset_directory().join(scene_path.as_str());
+    let original = fs::read(&path).unwrap();
+    assert!(
+        ws.create_asset_document("nested/deeper", "SafeScene", false)
+            .is_err()
+    );
+    assert!(
+        ws.create_asset_document("nested/deeper", "safescene", false)
+            .is_err()
+    );
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert!(ws.open_asset(&VfsPath::new("phase-two.prefab.ron").unwrap()));
+    assert!(ws.session().preview_scene().entities.is_empty());
+}
 
 #[test]
 fn switch_and_gizmo_samples_invalidate_preview() {

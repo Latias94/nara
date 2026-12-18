@@ -29,6 +29,7 @@ mod changes;
 #[cfg(any(unix, windows))]
 mod disk;
 pub use changes::SceneChangeSet;
+mod duplicate;
 mod edits;
 mod gesture;
 mod history;
