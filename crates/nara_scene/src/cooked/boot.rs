@@ -173,7 +173,9 @@ pub fn with_scene_archive_snapshot<T, E: From<std::io::Error>>(
     path: &std::path::Path,
     read: impl FnOnce(&std::path::Path) -> Result<T, E>,
 ) -> Result<T, E> {
-    use std::{fs::File, io, path::Path};
+    use std::{fs::File, io, path::Path, time::Duration};
+
+    const COOK_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
     let directory = path.parent().unwrap_or_else(|| Path::new(""));
     let cook_state = directory
@@ -181,7 +183,7 @@ pub fn with_scene_archive_snapshot<T, E: From<std::io::Error>>(
         .is_some_and(|name| name.eq_ignore_ascii_case(".nara"));
     let _lock = match File::open(directory.join("cook.lock")) {
         Ok(lock) => {
-            lock.lock_shared()?;
+            nara_core::vfs::lock_file_shared_with_timeout(&lock, COOK_LOCK_TIMEOUT, || false)?;
             if directory.join("cook-pending").try_exists()? {
                 return Err(io::Error::other("an interrupted Cook needs recovery").into());
             }

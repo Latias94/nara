@@ -649,6 +649,32 @@ mod native {
     }
 
     #[test]
+    fn flush_reconciles_a_lost_receipt_before_the_waiting_checkpoint() {
+        let backend = MemorySaveBackend::default();
+        let blocked = Arc::new(AtomicBool::new(true));
+        let mut slot = DesktopSaveSlot::with_store_blocking(
+            config(),
+            SaveStore::with_backend(InspectFault {
+                backend: backend.clone(),
+                blocked: blocked.clone(),
+            }),
+        );
+        backend
+            .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+            .unwrap();
+        slot.checkpoint(Progress::new(1, 0)).unwrap();
+        slot.checkpoint(Progress::new(2, 1)).unwrap();
+        assert!(matches!(slot.flush_blocking(), Err(SaveError::Aborted)));
+        assert!(slot.has_pending_write());
+
+        blocked.store(false, Ordering::Relaxed);
+        slot.flush_blocking().unwrap();
+        assert!(!slot.has_pending_write());
+        assert_eq!(slot.last_receipt().unwrap().revision.revision, 2);
+        assert_eq!(slot.snapshot(), Some(&Progress::new(2, 1)));
+    }
+
+    #[test]
     fn a_recovered_receipt_does_not_mask_a_newer_snapshot() {
         let config = config();
         let backend = MemorySaveBackend::default();
@@ -899,6 +925,44 @@ mod native {
         ));
         assert_eq!(slot.snapshot(), Some(&progress));
         assert!(!slot.has_pending_write());
+    }
+
+    #[test]
+    fn explicit_flush_retries_pending_writes_during_frame_backoff() {
+        let backend = MemorySaveBackend::default();
+        let mut slot = DesktopSaveSlot::with_store_blocking(
+            config(),
+            SaveStore::with_backend(backend.clone()),
+        );
+        let progress = Progress::new(7, 3);
+        backend.fail_next_commit(MemorySaveFault::Blocked).unwrap();
+        slot.checkpoint(progress.clone()).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            slot.poll(Duration::ZERO);
+            if matches!(slot.request_state(), SaveRequestState::Retrying { .. }) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert!(slot.has_pending_write());
+        // Memory faults apply to one commit. Keep the explicit attempt blocked too.
+        backend.fail_next_commit(MemorySaveFault::Blocked).unwrap();
+        assert!(matches!(slot.flush_blocking(), Err(SaveError::Blocked)));
+        assert!(slot.has_pending_write());
+        assert_eq!(slot.last_receipt(), None);
+
+        slot.flush_blocking().unwrap();
+        assert!(!slot.has_pending_write());
+        assert_eq!(slot.snapshot(), Some(&progress));
+        assert_eq!(slot.last_receipt().unwrap().revision.revision, 1);
+        assert_eq!(
+            SaveStore::with_backend(backend)
+                .load::<Progress>("progress")
+                .unwrap(),
+            progress
+        );
     }
 
     #[test]

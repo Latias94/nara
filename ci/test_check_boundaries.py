@@ -57,6 +57,57 @@ class GpuDebugAnnotationTests(unittest.TestCase):
         check_boundaries.check_gpu_debug_annotations(self.root)
 
 
+class RustTestRangeTests(unittest.TestCase):
+    def test_test_only_members_and_statements_stop_before_production_code(self):
+        path = Path("src/lib.rs")
+        source = """struct State {
+    #[cfg(test)]
+    pub(super) counters: Result<usize, Error>,
+    visible: bool,
+}
+fn update(state: State) {
+    let State {
+        #[cfg(test)]
+        counters: _,
+        visible,
+    } = state;
+    #[cfg(test)]
+    record((1, 2), ",");
+    #[cfg(test)]
+    let State { counters, .. } =
+        snapshot();
+    draw(visible);
+}
+enum Event {
+    #[cfg(test)]
+    Wake,
+    Ready,
+}
+"""
+        sources = {path: source}
+        self.assertEqual(check_boundaries.rust_test_lines(sources), 11)
+        self.assertEqual(
+            [source[start:end].splitlines()[-1].strip()
+             for start, end in check_boundaries.rust_test_ranges(sources)[path]],
+            ["pub(super) counters: Result<usize, Error>,", "counters: _,",
+             'record((1, 2), ",");', "snapshot();", "Wake,"],
+        )
+
+    def test_last_member_without_comma_and_generic_function(self):
+        path = Path("src/lib.rs")
+        source = """struct State {
+    #[cfg(test)]
+    counters: usize
+}
+fn production() {}
+#[cfg(test)]
+fn inspect<T, U>() where T: Copy, U: Clone {
+    check();
+}
+"""
+        self.assertEqual(check_boundaries.rust_test_lines({path: source}), 6)
+
+
 class PackagingEscapeTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -781,6 +832,21 @@ class ShippingProfileSelectionTests(unittest.TestCase):
 class ShippingFretTests(unittest.TestCase):
     packages = {f"fret-{name}" for name in ("base", "core", "data", "render", "wgpu")}
 
+    def test_default_reference_game_graph_excludes_play_and_cook(self):
+        for game in ("reference-game", "reference-game-3d"):
+            package = f"nara-{game}"
+            for graph, reason in (
+                ({package: {"default", "editor-play"}}, "editor-play"),
+                ({package: {"default"}, "nara_cook": set()}, "nara_cook"),
+                ({package: {"default"}, "nara_window": {"supervised-play"}}, "supervised-play"),
+            ):
+                with self.subTest(game=game, reason=reason), patch.object(
+                    check_boundaries, "resolved_features", return_value=graph,
+                ) as resolve:
+                    with self.assertRaisesRegex(SystemExit, reason):
+                        check_boundaries.check_reference_game_defaults(game)
+                    resolve.assert_called_once_with("--manifest-path", f"{game}/Cargo.toml")
+
     def test_reference_games_accept_a_compiler_free_ui(self):
         for game in ("reference-game", "reference-game-3d"):
             with self.subTest(game=game), patch.object(check_boundaries, "packages", return_value=self.packages):
@@ -920,9 +986,10 @@ class ProfileFeatureTests(unittest.TestCase):
                 })
         check_boundaries.check_shipping_profile_features(features)
 
-    def test_reference_game_3d_opts_in_to_debug_hud(self):
+    def test_reference_game_3d_defaults_to_desktop_only(self):
         with Path("reference-game-3d/Cargo.toml").open("rb") as manifest:
             features = check_boundaries.tomllib.load(manifest)["features"]
+        self.assertEqual(features["default"], ["desktop"])
         self.assertEqual(features["desktop"], ["nara/full-3d"])
         self.assertEqual(set(features["debug-hud"]), {"desktop", "nara/debug-hud"})
         self.assertNotIn("debug-hud", features["default"])

@@ -466,6 +466,16 @@ def check_play_features(*arguments, development=False):
     check_play_graph(resolved_features(*arguments), arguments, development=development)
 
 
+def check_reference_game_defaults(game, *target):
+    package = f"nara-{game}"
+    options = ("--manifest-path", f"{game}/Cargo.toml", *target)
+    graph = resolved_features(*options)
+    if "editor-play" in graph.get(package, set()):
+        raise SystemExit(f"{game} enables editor-play by default")
+    check_dependency_bans(package, graph, SHIPPING_BANS, options)
+    check_play_graph(graph, options)
+
+
 def check_play_graph(graph, arguments, *, development=False):
     found = {
         f"{name}/{feature}"
@@ -1002,7 +1012,12 @@ def rust_test_ranges(sources):
         r"|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^'\\\n])'",
         re.DOTALL,
     )
-    delimiters = re.compile(r"[{}();\[\]]")
+    delimiters = re.compile(r"[{}();,\[\]]|(?<=[\w:])<(?![=<])|(?<![-=])>")
+    declaration = re.compile(
+        r"(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*"
+        r"(?:fn|impl|struct|trait|enum|type)\b"
+    )
+    statement = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?(?:let|use)\b")
     external_module = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
     test_files = set()
     test_directories = set()
@@ -1033,14 +1048,31 @@ def rust_test_ranges(sources):
                         test_directories.add(module_directory(candidate))
                         break
 
-            depth = 0
+            # Fields, variants, match arms and arguments end at a top-level comma
+            # or the enclosing delimiter. Never scan past the parent into another item.
+            # Generic arguments and declaration where-clauses can contain commas too.
+            is_declaration = declaration.match(syntax, item.end())
+            needs_semicolon = statement.match(syntax, item.end())
+            depth = angles = 0
             for token in delimiters.finditer(syntax, item.end()):
                 symbol = token[0]
                 if symbol in "{([":
                     depth += 1
                 elif symbol in "})]":
+                    if depth == 0:
+                        end = token.start()
+                        while end > item.end() and source[end - 1].isspace():
+                            end -= 1
+                        ranges[path].append((item.start(), end))
+                        break
                     depth -= 1
-                if depth == 0 and symbol in "};":
+                elif depth == 0 and symbol == "<":
+                    angles += 1
+                elif depth == 0 and symbol == ">" and angles:
+                    angles -= 1
+                if depth or (needs_semicolon and symbol != ";"):
+                    continue
+                if symbol in "};" or (symbol == "," and not angles and not is_declaration):
                     ranges[path].append((item.start(), token.end()))
                     break
 
@@ -1265,6 +1297,7 @@ def main(argv=None):
         manifest = ("--manifest-path", f"{game}/Cargo.toml", "--no-default-features")
         desktop = (*manifest, "--features", "desktop")
         for target in ((), wasm):
+            check_reference_game_defaults(game, *target)
             graph = check_game_ui(package, *desktop, *target)
             forbidden = rf"{export_assets.pattern}|^{'zstd-sys' if target == wasm else 'web-sys'}$"
             if game == "reference-game-3d":

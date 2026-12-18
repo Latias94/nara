@@ -31,8 +31,8 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   Gilrs, and macOS GameController with CoreHaptics for supported devices. Use `audio-device` for
   portable ALSA builds on Linux or `audio-pipewire` for native PipeWire with ALSA fallback.
 - Hostless Fret game UI with ECS bindings, typed Cook assets, and window, offscreen, and world-space
-  overlays, including interactive `WorldUi3d` components. The standalone Open-GPUI editor supports
-  scene authoring.
+  overlays, including interactive `WorldUi3d` components. The native scene editor now uses
+  `fret-host` and `dockspace` in place of the former Open-GPUI shell.
 - Enable `debug-hud` and add `UiDebugHudPlugin` for F3 frame and GPU pass metrics and F12 inspection of game UI geometry.
 - Orbit, fly, and spring-arm cameras, with sphere-sweep collision for third-person follow. `RayPick3d`
   routes pointer input through the presented Fret overlays before collider and opt-in mesh picks.
@@ -76,7 +76,8 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   conversion through those same parents.
 - `CustomPostProcess::new` selects targets with world views. Use `with_target_filter` to opt in a
   target without world views.
-- Resolve crates.io `wgpu = "=30.0.2"` in Nara, Fret, and Open-GPUI integrations that exchange WGPU types.
+- Resolve crates.io `wgpu = "=30.0.2"` across Nara and Fret so the native editor and the scene
+  viewport can share a WGPU device.
 - Reselect explicit references to glTF meshes, skins, and unnamed or duplicate-name clips and to
   OBJ meshes. Rebind references to glTF and OBJ model-node UUIDs from development snapshots.
 - Delete `.nara/cache/` and re-run Cook or Export to rebuild `v1` cooked archives and unified `NIC1`

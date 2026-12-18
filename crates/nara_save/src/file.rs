@@ -3,19 +3,17 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, Write as _},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[cfg(all(test, unix))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
-use std::{
-    sync::{Arc, Condvar, Mutex},
-    time::Duration,
-};
+use std::sync::{Arc, Condvar, Mutex};
 
 use nara_core::{
     fs::{LinkedEntry, SafeDir, is_link, same_file},
-    vfs::read_bounded,
+    vfs::{lock_file_exclusive_with_timeout, read_bounded},
 };
 
 use super::{
@@ -25,6 +23,7 @@ use super::{
 };
 
 const SLOT_SUFFIX: &str = ".slot.nsav";
+const FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const READ_ATTEMPTS: usize = 3;
 
 /// Stores each slot in `{hash}.slot.nsav`, where `hash` is the BLAKE3 hash of the slot key.
@@ -256,13 +255,19 @@ impl FileSaveBackend {
             .map_err(|error| path_error(path, error))
     }
 
-    fn lock(&self, directory: &SafeDir, key: &SaveSlotKey) -> Result<File, SaveError> {
+    fn lock(
+        &self,
+        directory: &SafeDir,
+        key: &SaveSlotKey,
+        timeout: Duration,
+    ) -> Result<File, SaveError> {
         let path = self.path(key, ".slot.lock");
         check_file_entry(&path)?;
         let file = directory
             .lock_file(entry_name(&path)?)
             .map_err(|error| path_error(&path, error))?;
-        file.lock().map_err(|error| path_error(&path, error))?;
+        lock_file_exclusive_with_timeout(&file, timeout, || false)
+            .map_err(|error| path_error(&path, error))?;
         if !is_current(directory, &path, &file)? {
             return Err(SaveError::UnsafePath(path));
         }
@@ -415,7 +420,7 @@ impl FileSaveBackend {
     ) -> Result<SaveCommitReceipt, SaveError> {
         let request = request.prepare_for(self.limits)?;
         let directory = self.prepare_directory(true)?;
-        let _lock = self.lock(&directory, request.key())?;
+        let _lock = self.lock(&directory, request.key(), FILE_LOCK_TIMEOUT)?;
         let path = self.path(request.key(), SLOT_SUFFIX);
         let record = self.read_record(&directory, &path)?;
         self.publish(&directory, &path, record, request)
@@ -431,7 +436,7 @@ impl FileSaveBackend {
             Err(SaveError::NotFound(_)) => return Ok(None),
             result => result?,
         };
-        let _lock = self.lock(&directory, key)?;
+        let _lock = self.lock(&directory, key, FILE_LOCK_TIMEOUT)?;
         let receipt = self
             .read_record(&directory, &path)?
             .and_then(|record| record.inspect_operation(operation_id));
@@ -678,4 +683,18 @@ fn path_error(path: &Path, source: io::Error) -> SaveError {
             source,
         },
     }
+}
+
+#[test]
+fn contended_slot_lock_reports_timeout_and_can_be_reacquired() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = FileSaveBackend::in_dir(root.path());
+    let directory = backend.prepare_directory(true).unwrap();
+    let key = SaveSlotKey::new("progress").unwrap();
+    let acquire = || backend.lock(&directory, &key, Duration::from_millis(5));
+    let holder = acquire().unwrap();
+    assert!(matches!(acquire(), Err(SaveError::Io { path, source })
+        if path == backend.path(&key, ".slot.lock") && source.kind() == io::ErrorKind::TimedOut));
+    drop(holder);
+    drop(acquire().unwrap());
 }

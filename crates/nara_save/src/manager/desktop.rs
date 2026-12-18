@@ -119,17 +119,28 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             self.finish_work(session);
             last_result = result;
         }
-        if self.queued.is_some()
-            || (self.retry_in.is_zero() && self.idle.as_ref().is_some_and(Session::needs_retry))
-        {
+        // One forced pass bypasses frame backoff. Session::advance reconciles any
+        // unresolved receipt before draining the latest queued checkpoint.
+        if self.has_pending_write() {
             self.start_work(true);
             if let Some(work) = self.task.take() {
                 let (session, result) = block_on(work.task);
                 self.finish_work(session);
-                last_result = result;
+                // Keep the original decode error when the retry confirms quarantine.
+                last_result = match (last_result, result) {
+                    (
+                        Err(error @ SaveError::Corrupt { .. }),
+                        Err(SaveError::Quarantined { .. }),
+                    ) => Err(error),
+                    (_, result) => result,
+                };
             }
         }
-        last_result
+        last_result?;
+        if self.has_pending_write() {
+            return Err(SaveError::Aborted);
+        }
+        Ok(())
     }
 
     pub fn status(&self) -> &SaveSlotStatus {
