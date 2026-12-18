@@ -6,12 +6,14 @@
 
 mod cubic;
 mod curve;
+mod follower;
 mod frames;
 mod planar;
 #[cfg(feature = "schema")]
 mod schema;
 mod spatial;
 
+pub use follower::{CorridorGrant, CorridorInterlock, SplineAdvanceResult, SplineFollower3d};
 pub use planar::{BezierKnot2d, ClosestSplinePoint2d, Spline2d, SplineDef2d, SplineSample2d};
 pub use spatial::{BezierKnot3d, ClosestSplinePoint3d, Spline3d, SplineDef3d, SplineFrame3d};
 

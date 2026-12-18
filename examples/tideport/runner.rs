@@ -55,37 +55,11 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     );
     // Warm up Harbor storm close-up (trees/sky/cull buffers) and Overview within the warmup window.
     runner.runtime_mut().apply_command(|world: &mut World| {
-        {
-            let mut simulation = world.resource_mut::<simulation::TideportSimulation>();
-            simulation.sim_seconds = 560.0;
-            simulation.bridge_target = 1.0;
-            simulation.lift_progress = 0.5;
-            simulation.train_distance = 34.0;
-            simulation.ferry_distance = 44.0;
-            simulation.bridge_policy = simulation::BRIDGE_RAISED;
-            simulation.camera_preset = 1;
-        }
-        crate::world::update_weather(world, 560.0);
-        crate::scene_visuals::sync(world);
-        crate::scene_visuals::update_camera(world);
+        set_capture_state(world, true);
     })?;
     drop(runner.step_frames(4, FixedTime::DEFAULT_TIMESTEP)?);
     runner.runtime_mut().apply_command(|world: &mut World| {
-        {
-            let mut simulation = world.resource_mut::<simulation::TideportSimulation>();
-            simulation.sim_seconds = 0.0;
-            simulation.tide_height = 0.0;
-            simulation.bridge_target = 0.0;
-            simulation.lift_progress = 0.0;
-            simulation.train_distance = 0.0;
-            simulation.ferry_distance = 0.0;
-            simulation.bridge_policy = simulation::BRIDGE_LOWERED;
-            simulation.camera_preset = 1;
-        }
-        simulation::apply_bridge_policy(world, simulation::BRIDGE_LOWERED);
-        crate::world::update_weather(world, 0.0);
-        crate::scene_visuals::sync(world);
-        crate::scene_visuals::update_camera(world);
+        set_capture_state(world, false);
     })?;
     let overview = runner.step_frames(WARMUP_FRAMES, FixedTime::DEFAULT_TIMESTEP)?;
     let overview_pixels = runner.readback_primary(&overview)?;
@@ -104,19 +78,7 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
         .into());
     }
     runner.runtime_mut().apply_command(|world: &mut World| {
-        {
-            let mut simulation = world.resource_mut::<simulation::TideportSimulation>();
-            simulation.sim_seconds = 560.0;
-            simulation.bridge_target = 1.0;
-            simulation.lift_progress = 0.5;
-            simulation.train_distance = 34.0;
-            simulation.ferry_distance = 44.0;
-            simulation.bridge_policy = simulation::BRIDGE_RAISED;
-            simulation.camera_preset = 1;
-        }
-        simulation::apply_bridge_policy(world, simulation::BRIDGE_RAISED);
-        crate::world::update_weather(world, 560.0);
-        crate::scene_visuals::sync(world);
+        set_capture_state(world, true);
     })?;
     let bridge = runner.step_frames(8, FixedTime::DEFAULT_TIMESTEP)?;
     let bridge_pixels = runner.readback_primary(&bridge)?;
@@ -127,6 +89,26 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     println!("{}", runner.timing_summary());
     runner.finish()?;
     Ok(())
+}
+
+fn set_capture_state(world: &mut World, raised: bool) {
+    let seconds = if raised { 560.0 } else { 0.0 };
+    {
+        let mut simulation = world.resource_mut::<simulation::TideportSimulation>();
+        simulation.sim_seconds = seconds;
+        simulation.tide_height = seconds / 720.0;
+        simulation.bridge.target_closed = raised;
+        simulation
+            .bridge
+            .set_progress(if raised { 0.5 } else { 0.0 });
+        simulation.train.distance = if raised { 34.0 } else { 0.0 };
+        simulation.ferry.distance = if raised { 44.0 } else { 0.0 };
+        simulation.camera_preset = 1;
+    }
+    simulation::step_bridge(world, 0.0);
+    crate::world::update_weather(world, seconds);
+    crate::scene_visuals::sync(world);
+    crate::scene_visuals::update_camera(world);
 }
 
 pub fn run_bench(extent: Extent2d, frames: u64) -> DemoResult {
@@ -179,12 +161,22 @@ fn save_capture(out_dir: Option<&Path>, name: &str, pixels: &[u8]) -> DemoResult
 }
 
 fn verify_simulation_state() -> DemoResult {
-    let simulation = simulation::create_mid_bridge_state();
-    if !simulation::has_all_residents(&simulation) {
+    let mut world = World::new();
+    crate::world::install_navigation(&mut world)?;
+    world.insert_resource(crate::sim_lod::ResidentEntities::default());
+    let snapshot = {
+        let mut simulation = world.resource_mut::<simulation::TideportSimulation>();
+        simulation.sim_seconds = 560.0;
+        simulation.bridge.target_closed = true;
+        simulation.bridge.set_progress(0.5);
+        simulation.train.distance = 17.25;
+        simulation.ferry.distance = 8.75;
+        save_state::snapshot(&simulation)?
+    };
+    if !simulation::has_all_residents(world.resource::<simulation::TideportSimulation>()) {
         return Err("Tideport did not create exactly 512 deterministic residents".into());
     }
-    let snapshot = save_state::snapshot(&simulation);
-    let restored = save_state::memory_round_trip(&snapshot)?;
+    let restored = round_trip_typed_snapshot(&snapshot)?;
     if restored != snapshot {
         return Err("nara_save changed the mid-bridge snapshot during round trip".into());
     }
@@ -193,9 +185,6 @@ fn verify_simulation_state() -> DemoResult {
     {
         return Err("mid-bridge snapshot lost exact bridge or resident state".into());
     }
-    let mut world = World::new();
-    world.insert_resource(simulation::TideportSimulation::default());
-    world.insert_resource(crate::sim_lod::ResidentEntities::default());
     crate::sim_lod::spawn_initial_live_residents(&mut world)?;
     crate::sim_lod::reconcile_for_focus(&mut world, 2);
     if crate::sim_lod::live_count(world.resource::<simulation::TideportSimulation>()) != 512 {

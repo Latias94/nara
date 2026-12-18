@@ -65,7 +65,7 @@ fn refresh(simulation: Res<TideportSimulation>, mut hud: ResMut<TideportHud>) {
     hud.bridge = format!(
         "Bridge {}  lift {:.0}%",
         simulation.bridge_label(),
-        simulation.lift_progress * 100.0
+        simulation.bridge.progress() * 100.0
     );
     hud.train = format!("Last train {}", train_label(simulation.train_status));
     hud.ferry = format!("Ferry {}", ferry_label(simulation.ferry_status));
@@ -110,11 +110,7 @@ fn apply_actions(
     for action in actions.read().filter(|action| action.ui == runtime.id) {
         match action.name.as_deref() {
             Some("tideport.bridge_toggle") => {
-                simulation.bridge_target = if simulation.bridge_target > 0.5 {
-                    0.0
-                } else {
-                    1.0
-                };
+                simulation.bridge.target_closed = !simulation.bridge.target_closed;
             }
             Some("tideport.camera_overview") => simulation.camera_preset = 1,
             Some("tideport.camera_bridge") => simulation.camera_preset = 2,
@@ -169,11 +165,7 @@ fn controls(world: &mut World) {
 
     if bridge {
         let mut simulation = world.resource_mut::<TideportSimulation>();
-        simulation.bridge_target = if simulation.bridge_target > 0.5 {
-            0.0
-        } else {
-            1.0
-        };
+        simulation.bridge.target_closed = !simulation.bridge.target_closed;
     }
     if let Some(preset) = preset {
         world.resource_mut::<TideportSimulation>().camera_preset = preset;

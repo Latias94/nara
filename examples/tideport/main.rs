@@ -1,6 +1,7 @@
 //! Tideport — The Last Train, a 12-minute typhoon evacuation vertical slice.
 
 mod hud;
+#[cfg(any(test, not(target_arch = "wasm32")))]
 mod save_state;
 mod scene_visuals;
 mod sim_lod;
@@ -21,7 +22,7 @@ use std::{env, path::PathBuf};
 
 use nara::prelude::*;
 
-use crate::{hud::TideportHud, sim_lod::ResidentEntities, simulation::TideportSimulation};
+use crate::{hud::TideportHud, sim_lod::ResidentEntities};
 
 pub type DemoResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -36,8 +37,7 @@ enum CliMode {
 }
 
 pub fn install_app(app: &mut App, target: RenderTarget, with_hud: bool) -> DemoResult {
-    app.insert_resource(TideportSimulation::default())?
-        .insert_resource(RenderQualityTier::High)?
+    app.insert_resource(RenderQualityTier::High)?
         .insert_resource(ResidentEntities::default())?
         .insert_resource(TideportHud::default())?;
     let handles = world::spawn_world(app.world_mut()?, target)?;

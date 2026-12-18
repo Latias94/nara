@@ -2,7 +2,7 @@ use nara::prelude::*;
 
 use crate::{
     DemoResult,
-    sim_lod::ResidentEntities,
+    sim_lod::{RESIDENT_COUNT, ResidentEntities, ResidentRecord, TIER_LIVE},
     simulation::TideportSimulation,
     world::{TideportCamera, TideportWorld},
 };
@@ -86,7 +86,8 @@ pub fn spawn(world: &mut World, _: &TideportWorld) -> DemoResult {
         .id();
 
     let resident_mesh = geometry::cylinder(0.22, 1.0, 12)?;
-    let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); 512])?;
+    let instances =
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); RESIDENT_COUNT])?;
     let residents = world
         .spawn((
             Name::new("512 resident simulation LOD instances"),
@@ -106,50 +107,52 @@ pub fn spawn(world: &mut World, _: &TideportWorld) -> DemoResult {
 
 pub fn sync(world: &mut World) {
     let handles = *world.resource::<SceneVisuals>();
-    let state = world.resource::<TideportSimulation>().clone();
-    let routes = world.resource::<TransitRoutes>().clone();
-    if let Some(mut bridge) = world.get_mut::<Transform3d>(handles.bridge) {
-        let angle = state.lift_progress * 1.12;
-        let half_span = 18.0;
-        let pivot = Vec3::new(-half_span, 1.8, 0.0);
-        let rot = Quat::from_rotation_z(angle);
-        bridge.rotation = rot;
-        bridge.translation = pivot + rot * Vec3::new(half_span, 0.0, 0.0);
-    }
-    if let Some(mut train) = world.get_mut::<Transform3d>(handles.train) {
-        let t = routes.train.distance_to_t(state.train_distance);
-        train.translation = routes.train.sample_position(t) + Vec3::new(0.0, 1.2, 0.0);
-        train.rotation = Quat::from_rotation_arc(Vec3::X, routes.train.sample_tangent(t));
-    }
-    if let Some(mut ferry) = world.get_mut::<Transform3d>(handles.ferry) {
-        let t = routes.ferry.distance_to_t(state.ferry_distance);
-        let base_rotation = Quat::from_rotation_arc(Vec3::X, routes.ferry.sample_tangent(t));
-        let wave_phase = state.sim_seconds * (1.0 + state.tide_height * 0.35);
-        ferry.translation = routes.ferry.sample_position(t)
-            + Vec3::Y * (0.14 + 0.20 * state.tide_height) * wave_phase.sin();
-        ferry.rotation = base_rotation
-            * Quat::from_rotation_z(0.035 * wave_phase.cos())
-            * Quat::from_rotation_x(0.025 * wave_phase.sin());
-    }
-    let instances: Vec<_> = state
-        .residents
-        .iter()
-        .map(|resident| MultiMesh3dInstance {
-            transform: Affine3A::from_scale_rotation_translation(
-                Vec3::new(0.72, 1.0, 0.72),
-                Quat::IDENTITY,
-                resident.position,
-            ),
-            color: if resident.tier == 0 {
-                Vec4::new(1.0, 0.66, 0.22, 1.0)
-            } else {
-                Vec4::new(0.30, 0.62, 0.86, 0.72)
-            },
-            ..Default::default()
-        })
-        .collect();
-    if let Some(mut multi) = world.get_mut::<MultiMesh3d>(handles.residents) {
-        let _ = multi.instances.set_range(0, &instances);
+    world.resource_scope(|world, state: Mut<TideportSimulation>| {
+        let routes = world.resource::<TransitRoutes>();
+        let train_pose = state.train.sample_pose(&routes.train, Vec3::Y);
+        let ferry_pose = state.ferry.sample_pose(&routes.ferry, Vec3::Y);
+        if let Some(mut bridge) = world.get_mut::<Transform3d>(handles.bridge) {
+            let angle = state.bridge.progress() * 1.12;
+            let half_span = 18.0;
+            let pivot = Vec3::new(-half_span, 1.8, 0.0);
+            let rot = Quat::from_rotation_z(angle);
+            bridge.rotation = rot;
+            bridge.translation = pivot + rot * Vec3::new(half_span, 0.0, 0.0);
+        }
+        if let Some(mut train) = world.get_mut::<Transform3d>(handles.train) {
+            train.translation = train_pose.0 + Vec3::Y * 1.2;
+            train.rotation = train_pose.1;
+        }
+        if let Some(mut ferry) = world.get_mut::<Transform3d>(handles.ferry) {
+            let wave_phase = state.sim_seconds * (1.0 + state.tide_height * 0.35);
+            ferry.translation =
+                ferry_pose.0 + Vec3::Y * (0.14 + 0.20 * state.tide_height) * wave_phase.sin();
+            ferry.rotation = ferry_pose.1
+                * Quat::from_rotation_z(0.035 * wave_phase.cos())
+                * Quat::from_rotation_x(0.025 * wave_phase.sin());
+        }
+        if let Some(mut multi) = world.get_mut::<MultiMesh3d>(handles.residents) {
+            multi
+                .instances
+                .sync_slots(0, state.residents.iter().map(resident_instance))
+                .expect("validated resident roster fits the instance batch");
+        }
+    });
+}
+
+pub(crate) fn resident_instance(resident: &ResidentRecord) -> MultiMesh3dInstance {
+    MultiMesh3dInstance {
+        transform: Affine3A::from_scale_rotation_translation(
+            Vec3::new(0.72, 1.0, 0.72),
+            Quat::IDENTITY,
+            resident.position,
+        ),
+        color: if resident.tier == TIER_LIVE {
+            Vec4::new(1.0, 0.66, 0.22, 1.0)
+        } else {
+            Vec4::new(0.30, 0.62, 0.86, 0.72)
+        },
+        ..Default::default()
     }
 }
 
@@ -164,9 +167,8 @@ pub fn update_camera(world: &mut World) {
     } else if requested_preset == 1 && world.resource::<TideportSimulation>().lod_focus_bank != 0 {
         crate::sim_lod::reconcile_for_focus(world, 0);
     }
-    let state = world.resource::<TideportSimulation>().clone();
-    let routes = world.resource::<TransitRoutes>().clone();
-    let resident_entities = world.resource::<ResidentEntities>().entities.clone();
+    let state = world.resource::<TideportSimulation>();
+    let routes = world.resource::<TransitRoutes>();
     let Some((preset, yaw, pitch)) = world
         .get::<TideportCamera>(handles.camera)
         .map(|camera| (camera.preset, camera.yaw, camera.pitch))
@@ -176,18 +178,17 @@ pub fn update_camera(world: &mut World) {
     let (position, subject) = match preset {
         2 => (Vec3::new(0.0, 34.0, 51.0), Vec3::new(0.0, 2.0, 0.0)),
         3 => {
-            let t = routes.train.distance_to_t(state.train_distance);
-            let subject = routes.train.sample_position(t) + Vec3::new(0.0, 1.4, 0.0);
-            (
-                subject - routes.train.sample_tangent(t) * 5.0 + Vec3::Y * 2.0,
-                subject,
-            )
+            let (position, rotation) = state.train.sample_pose(&routes.train, Vec3::Y);
+            let subject = position + Vec3::Y * 1.4;
+            (subject - rotation * Vec3::X * 5.0 + Vec3::Y * 2.0, subject)
         }
         4 => {
-            let subject = resident_entities
-                .into_iter()
+            let subject = world
+                .resource::<ResidentEntities>()
+                .entities
+                .iter()
                 .flatten()
-                .find_map(|entity| {
+                .find_map(|&entity| {
                     world
                         .get::<Transform3d>(entity)
                         .map(|pose| pose.translation)

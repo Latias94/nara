@@ -1,10 +1,8 @@
 use nara::prelude::*;
 
-use crate::{
-    DemoResult,
-    sim_lod::{self, ResidentRecord},
-    simulation::TideportSimulation,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{DemoResult, sim_lod};
+use crate::{sim_lod::ResidentRecord, simulation::TideportSimulation};
 
 #[derive(Clone, Debug, PartialEq, Schema)]
 #[schema(crate = "nara_reflect", id = "tideport.Level1Snapshot", version = 1)]
@@ -23,76 +21,79 @@ pub struct TideportSnapshot {
     pub lod_focus_bank: u8,
     pub promotions: u32,
     pub demotions: u32,
-    pub residents: Vec<ResidentRecord>,
+    pub residents: SnapshotRecords<ResidentRecord>,
 }
 
-pub fn snapshot(simulation: &TideportSimulation) -> TideportSnapshot {
-    TideportSnapshot {
+impl SnapshotRecord for ResidentRecord {
+    type Id = u32;
+
+    fn snapshot_id(&self) -> Self::Id {
+        self.id
+    }
+}
+
+pub fn snapshot(simulation: &TideportSimulation) -> Result<TideportSnapshot, SaveError> {
+    Ok(TideportSnapshot {
         sim_seconds: simulation.sim_seconds,
         tide_height: simulation.tide_height,
-        bridge_target: simulation.bridge_target,
-        lift_progress: simulation.lift_progress,
+        bridge_target: f32::from(u8::from(simulation.bridge.target_closed)),
+        lift_progress: simulation.bridge.progress(),
         quality_tier: simulation.quality_tier,
-        train_spline_distance: simulation.train_distance,
+        train_spline_distance: simulation.train.distance,
         train_status: simulation.train_status,
-        ferry_spline_distance: simulation.ferry_distance,
+        ferry_spline_distance: simulation.ferry.distance,
         ferry_status: simulation.ferry_status,
         evacuated: simulation.evacuated,
         stranded: simulation.stranded,
         lod_focus_bank: simulation.lod_focus_bank,
         promotions: simulation.promotions,
         demotions: simulation.demotions,
-        residents: simulation.residents.clone(),
-    }
+        residents: SnapshotRecords::new(simulation.residents.clone())?,
+    })
 }
 
-pub fn restore(snapshot: TideportSnapshot) -> TideportSimulation {
-    let mut simulation = TideportSimulation::default();
+#[cfg(not(target_arch = "wasm32"))]
+pub fn restore_world(world: &mut World, snapshot: TideportSnapshot) -> DemoResult {
+    if snapshot.residents.len() != sim_lod::RESIDENT_COUNT
+        || snapshot
+            .residents
+            .iter()
+            .enumerate()
+            .any(|(index, record)| {
+                record.id != index as u32
+                    || !record.position.is_finite()
+                    || !record.destination.is_finite()
+            })
+    {
+        return Err("invalid Tideport resident roster".into());
+    }
+    let link = world.resource::<TideportSimulation>().bridge.link;
+    let mut simulation = TideportSimulation::new(link);
     simulation.sim_seconds = snapshot.sim_seconds;
     simulation.tide_height = snapshot.tide_height;
-    simulation.bridge_target = snapshot.bridge_target;
-    simulation.lift_progress = snapshot.lift_progress;
+    simulation.bridge.target_closed = snapshot.bridge_target > 0.5;
+    simulation.bridge.set_progress(snapshot.lift_progress);
     simulation.quality_tier = snapshot.quality_tier;
-    simulation.train_distance = snapshot.train_spline_distance;
+    simulation.train.distance = snapshot.train_spline_distance;
     simulation.train_status = snapshot.train_status;
-    simulation.ferry_distance = snapshot.ferry_spline_distance;
+    simulation.ferry.distance = snapshot.ferry_spline_distance;
     simulation.ferry_status = snapshot.ferry_status;
     simulation.evacuated = snapshot.evacuated;
     simulation.stranded = snapshot.stranded;
     simulation.lod_focus_bank = snapshot.lod_focus_bank;
     simulation.promotions = snapshot.promotions;
     simulation.demotions = snapshot.demotions;
-    simulation.bridge_policy = if snapshot.lift_progress > 0.16 {
-        crate::simulation::BRIDGE_RAISED
-    } else {
-        crate::simulation::BRIDGE_LOWERED
-    };
-    simulation.residents = snapshot.residents;
-    simulation
-}
-
-pub fn memory_round_trip(snapshot: &TideportSnapshot) -> DemoResult<TideportSnapshot> {
-    let store = nara::save::SaveStore::with_backend(nara::save::MemorySaveBackend::default());
-    let key = nara::save::SaveSlotKey::new("mid_bridge")?;
-    let bytes = nara::save::SaveStore::<nara::save::MemorySaveBackend>::encode_snapshot(snapshot)?;
-    nara::tasks::block_on(store.import_typed_async::<TideportSnapshot>(
-        &key,
-        None,
-        nara::save::SaveOperationId(1),
-        bytes,
-    ))?;
-    Ok(store.load("mid_bridge")?)
-}
-
-pub fn restore_world(world: &mut World, snapshot: TideportSnapshot) {
-    let simulation = restore(snapshot);
+    simulation.residents = snapshot.residents.into_vec();
     world.insert_resource(simulation.quality_tier);
     *world.resource_mut::<TideportSimulation>() = simulation;
-    let focus = world.resource::<TideportSimulation>().lod_focus_bank;
-    sim_lod::reconcile_for_focus(world, focus);
-    let policy = world.resource::<TideportSimulation>().bridge_policy;
-    crate::simulation::apply_bridge_policy(world, policy);
+    let old = std::mem::take(&mut world.resource_mut::<sim_lod::ResidentEntities>().entities);
+    for entity in old.into_iter().flatten() {
+        let _ = world.despawn(entity);
+    }
+    sim_lod::spawn_initial_live_residents(world)?;
+    crate::simulation::step_bridge(world, 0.0);
     crate::scene_visuals::sync(world);
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -111,7 +112,7 @@ pub fn install_file_store(app: &mut App) -> DemoResult {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_file(world: &World) -> DemoResult {
-    let value = snapshot(world.resource::<TideportSimulation>());
+    let value = snapshot(world.resource::<TideportSimulation>())?;
     world
         .resource::<FileSaveRuntime>()
         .store
@@ -130,6 +131,6 @@ pub fn load_file(world: &mut World) -> DemoResult<bool> {
         Err(nara::save::SaveError::NotFound(_)) => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    restore_world(world, value);
+    restore_world(world, value)?;
     Ok(true)
 }
