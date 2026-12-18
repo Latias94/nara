@@ -6,10 +6,10 @@ use nara_scene::{
     EntityIdentity,
     authoring::SceneDocument,
     components::{
-        AmbientLight, AudioListener3d, Camera3dSource, Collider3dSource, DirectionalLight,
-        EnvironmentMapSource, Fog3dSource, Mesh3d, ModelScene3dSource, PointLight,
-        Projection3dSource, ReflectionProbe3dSource, RigidBody3d, Sensor3d, SkyboxSource,
-        SpatialAudio3d, SpotLight, StandardMaterial, Transform3d,
+        AmbientLight, AudioListener3d, Camera3dSource, Collider3dSource, Decal3dSource,
+        DirectionalLight, EnvironmentMapSource, Fog3dSource, Mesh3d, ModelScene3dSource,
+        PointLight, Projection3dSource, ReflectionProbe3dSource, RigidBody3d, Sensor3d,
+        SkyboxSource, SpatialAudio3d, SpotLight, StandardMaterial, Transform3d,
     },
     cook::{CookSceneError, cook_scene},
     cooked::{CookedRegistry, CookedScene},
@@ -71,6 +71,7 @@ const SCENE: &str = r#"Scene(
             components: {
                 "nara.AmbientLight": (intensity: 0.3), "nara.DirectionalLight": (shadows_enabled: true),
                 "nara.SpotLight": (intensity: 3.0, range: 15.0),
+                "nara.Decal3dSource": (half_extents: (0.6, 0.4, 0.2), ellipse: false, feather: 0.125, order: -3),
                 "nara.ReflectionProbe3dSource": (image: "@sky", half_extents: (2.0, 2.0, 3.0), priority: -4),
             },
         ),
@@ -187,6 +188,16 @@ fn authored_3d_scene_prefab_and_exact_products_round_trip_through_nscn() {
     assert!(geometry.contains::<Sensor3d>());
     assert_eq!(geometry.get::<SpatialAudio3d>().unwrap().max_distance, 25.0);
     let lights = world.entity(entities[&entity(13)]);
+    assert_eq!(
+        lights.get::<Decal3dSource>(),
+        Some(&Decal3dSource {
+            half_extents: Vec3::new(0.6, 0.4, 0.2),
+            ellipse: false,
+            feather: 0.125,
+            order: -3,
+            ..Default::default()
+        })
+    );
     assert!(lights.get::<DirectionalLight>().unwrap().shadows_enabled);
     assert_eq!(lights.get::<AmbientLight>().unwrap().intensity, 0.3);
     assert_eq!(lights.get::<SpotLight>().unwrap().range, 15.0);

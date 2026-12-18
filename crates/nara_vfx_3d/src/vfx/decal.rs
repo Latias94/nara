@@ -47,6 +47,33 @@ impl Decal3d {
     /// `order` values are kept first, using entity identity to break ties.
     /// The storage array uses 96 bytes per projector (192 KiB at capacity).
     pub const MAX_PER_FRAME: usize = 2_048;
+
+    /// Creates a projector with positive local half extents, including depth along Z.
+    #[must_use]
+    pub fn new(half_extents: Vec3) -> Self {
+        Self {
+            half_extents,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub const fn with_color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_coverage(mut self, coverage: DecalCoverage3d) -> Self {
+        self.coverage = coverage;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_sort_order(mut self, order: i32) -> Self {
+        self.order = order;
+        self
+    }
 }
 
 impl Default for Decal3d {

@@ -28,6 +28,8 @@ use thiserror::Error;
 use states::StateCadence;
 use time::FrameDrive;
 
+mod ambiguity;
+pub use ambiguity::{ScheduleAmbiguity, ScheduleAmbiguityPolicy};
 mod clocks;
 mod configuration;
 #[cfg(feature = "diagnostics")]
@@ -102,7 +104,8 @@ pub mod prelude {
         App, AppExit, AppExitRequests, CoreStage,
         CoreStage::{First, FixedUpdate, Last, PostUpdate, PreUpdate, Update},
         DespawnOnEnter, DespawnOnExit, FixedMessage, FixedPreStep, FixedSimSet, FixedTime,
-        FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, RealTime, SimClock, StartupStage,
+        FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, RealTime, ScheduleAmbiguity,
+        ScheduleAmbiguityPolicy, SimClock, StartupStage,
         StartupStage::Scene as Startup,
         State, StateTransition, States, VirtualTime, in_state,
     };
@@ -459,6 +462,7 @@ pub struct App {
     validators: Vec<(PluginId, Arc<RuntimeValidator>)>,
     observers: Vec<Observer>,
     final_deferred: HashMap<InternedScheduleLabel, bool>,
+    ambiguity: ambiguity::AmbiguitySettings,
     reporter: RuntimeFaultReporter,
     generation: Option<RuntimeGeneration>,
     configuration_error: Option<PluginError>,
@@ -596,6 +600,7 @@ impl App {
             validators: Vec::new(),
             observers: Vec::new(),
             final_deferred: HashMap::new(),
+            ambiguity: Default::default(),
             reporter,
             generation: None,
             configuration_error: None,
