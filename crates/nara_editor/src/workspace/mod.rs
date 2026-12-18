@@ -417,18 +417,23 @@ impl Workspace {
         if self.session().gesture_active() {
             return false;
         }
-        let parent = {
+        let (parent, at_root) = {
             let Some(stage) = self.prefab_stage.as_mut() else {
                 return false;
             };
             if !stage.exit() {
-                None
+                (None, true)
             } else {
-                stage.active().map(|entry| entry.document)
+                (
+                    stage.active().map(|entry| entry.document),
+                    stage.breadcrumbs().len() <= 1,
+                )
             }
         };
-        let Some(parent) = parent else {
+        if at_root {
             self.prefab_stage = None;
+        }
+        let Some(parent) = parent else {
             return false;
         };
         let changed = self.switch_tab(parent);
@@ -441,15 +446,21 @@ impl Workspace {
         if self.session().gesture_active() {
             return false;
         }
-        let document = {
+        let (document, at_root) = {
             let Some(stage) = self.prefab_stage.as_mut() else {
                 return false;
             };
             if stage.jump_to(index).is_err() {
                 return false;
             }
-            stage.active().map(|entry| entry.document)
+            (
+                stage.active().map(|entry| entry.document),
+                stage.breadcrumbs().len() <= 1,
+            )
         };
+        if at_root {
+            self.prefab_stage = None;
+        }
         let Some(document) = document else {
             return false;
         };

@@ -3,17 +3,16 @@ use std::{
     time::Duration,
 };
 
-use nara_render_data::{
+use nara_render_data::TextureRegion;
+use nara_render_data::animation::{
     Clip, ClipError, Frame, PlaybackMode, SpriteAnimationAssetError, SpriteAnimationSet,
 };
-use nara_render_data::TextureRegion;
-use nara_core::Vec2;
 use thiserror::Error;
 
 #[cfg(any(unix, windows))]
-use std::io::Write as _;
-#[cfg(any(unix, windows))]
 use nara_core::fs::SafeDir;
+#[cfg(any(unix, windows))]
+use std::io::Write as _;
 
 /// One frame's position in the forward traversal of the active clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +71,9 @@ pub enum FlipbookCommand {
         from: String,
         to: String,
     },
-    DeleteClip { name: String },
+    DeleteClip {
+        name: String,
+    },
     SetPlaybackMode {
         clip: String,
         mode: PlaybackMode,
@@ -150,7 +151,9 @@ impl FlipbookEditorSession {
 
     #[must_use]
     pub fn selected_clip(&self) -> Option<&Clip> {
-        self.selected_clip.as_deref().and_then(|name| self.current.get(name))
+        self.selected_clip
+            .as_deref()
+            .and_then(|name| self.current.get(name))
     }
 
     #[must_use]
@@ -245,7 +248,10 @@ impl FlipbookEditorSession {
     #[cfg(any(unix, windows))]
     pub fn save(&mut self) -> Result<(), FlipbookEditorError> {
         let source = self.current.to_ron()?;
-        let parent = self.path.parent().ok_or(FlipbookEditorError::MissingFilename)?;
+        let parent = self
+            .path
+            .parent()
+            .ok_or(FlipbookEditorError::MissingFilename)?;
         let name = self
             .path
             .file_name()
@@ -333,8 +339,7 @@ impl FlipbookEditorSession {
             }
             FlipbookCommand::SetFrameEvent { clip, frame, event } => {
                 self.edit_frame(&clip, frame, |value| {
-                    Frame::new(value.region(), value.duration())?
-                        .with_event(event)
+                    Frame::new(value.region(), value.duration())?.with_event(event)
                 })
             }
             FlipbookCommand::MoveFrameEvent {
@@ -358,18 +363,23 @@ impl FlipbookEditorSession {
                     .expect("frame index was checked above")
                     .event()
                     .map(str::to_owned);
-                let Some(event) = event else { return Ok(self.current.clone()) };
+                let Some(event) = event else {
+                    return Ok(self.current.clone());
+                };
                 self.edit_frames(&clip, from_frame, to_frame, |frames| {
                     let source = frames[from_frame].clone();
                     frames[from_frame] = Frame::new(source.region(), source.duration())?;
                     let target = frames[to_frame].clone();
-                    frames[to_frame] = Frame::new(target.region(), target.duration())?.with_event(event)?;
+                    frames[to_frame] =
+                        Frame::new(target.region(), target.duration())?.with_event(event)?;
                     Ok(())
                 })
             }
-            FlipbookCommand::ClearFrameEvent { clip, frame } => self.edit_frame(&clip, frame, |value| {
-                Frame::new(value.region(), value.duration()).map_err(Into::into)
-            }),
+            FlipbookCommand::ClearFrameEvent { clip, frame } => {
+                self.edit_frame(&clip, frame, |value| {
+                    Frame::new(value.region(), value.duration())
+                })
+            }
             FlipbookCommand::SelectClip(_) => unreachable!("selection is handled before mutation"),
         }
     }

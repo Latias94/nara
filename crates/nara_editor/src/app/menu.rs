@@ -219,16 +219,15 @@ impl ActionDescriptor {
             CMD_KEEP_LIVE => idle && !ws.live_deltas.is_empty(),
             CMD_REVIEW_PROPOSALS => idle && ws.documents.queued_proposals().len() > 0,
             CMD_OPEN_PREFAB_STAGE => {
-                idle
-                    && ws.session().selection().active().is_some_and(|entity| {
-                        ws.session()
-                            .document()
-                            .scene()
-                            .entities
-                            .iter()
-                            .find(|row| row.id == entity)
-                            .is_some_and(|row| row.prefab.is_some())
-                    })
+                idle && ws.session().selection().active().is_some_and(|entity| {
+                    ws.session()
+                        .document()
+                        .scene()
+                        .entities
+                        .iter()
+                        .find(|row| row.id == entity)
+                        .is_some_and(|row| row.prefab.is_some())
+                })
             }
             CMD_EDIT_BASE_PREFAB => idle && ws.active_prefab_variant_summary().is_some(),
             CMD_EXIT_PREFAB_STAGE => idle && ws.prefab_stage_breadcrumbs().len() > 1,
@@ -666,12 +665,12 @@ mod tests {
         );
         let blueprint = crate::blueprints::compile_editor_blueprint()
             .expect("editor Fret blueprint must compile before shortcut coverage is checked");
-        blueprint
-            .compile(fret_base::CONTROL_TAGS)
-            .expect("compiled editor Fret module must type-check shortcut actions");
         let manifest = blueprint
             .extract_manifest_with_tags(fret_base::CONTROL_TAGS)
             .expect("compiled editor Fret manifest must be available");
+        blueprint
+            .compile(fret_base::CONTROL_TAGS)
+            .expect("compiled editor Fret module must type-check shortcut actions");
         let actions: BTreeSet<_> = manifest
             .actions
             .iter()

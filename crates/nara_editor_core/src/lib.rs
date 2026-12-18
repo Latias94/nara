@@ -16,9 +16,9 @@ mod document;
 pub mod editor_ipc;
 pub mod extensions;
 pub mod field_draft;
+pub mod flipbook;
 mod inspector;
 mod models;
-pub mod flipbook;
 pub mod outliner;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod play;
@@ -38,9 +38,9 @@ pub use document::{
 pub use document::{
     DocumentRevision, DocumentStamp, DocumentWorkspace, EditorClipboard, EditorCommand,
     EditorDocument, EditorError, EditorGesture, EditorSession, EntityPreset,
-    PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan, PrefabFieldOverride,
-    PrefabStageBreadcrumb, PrefabStageError, PrefabStageStack, PrefabVariantSummary,
-    SceneChangeSet, UndoActionStatus, MAX_PREFAB_STAGE_DEPTH,
+    MAX_PREFAB_STAGE_DEPTH, PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan,
+    PrefabFieldOverride, PrefabStageBreadcrumb, PrefabStageError, PrefabStageStack,
+    PrefabVariantSummary, SceneChangeSet, UndoActionStatus,
 };
 pub use extensions::{
     EditorAssetAction, EditorExtensionBundle, EditorExtensionCommand, EditorExtensionError,

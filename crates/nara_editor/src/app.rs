@@ -744,6 +744,9 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     );
     set_value(store, "nara.scene.active_tool", UiValue::U64(TOOL_MOVE));
     set_value(store, "nara.scene.tabs", list([]));
+    set_bool(store, "nara.stage.active", false);
+    set_str(store, "nara.stage.label", "");
+    set_bool(store, "nara.stage.has_base", false);
     set_str(store, "nara.scene.shading", "Lit");
     set_bool(store, "nara.scene.can_shade", false);
     set_str(store, "nara.scene.hud_badge", "2D · Move");

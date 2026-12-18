@@ -176,6 +176,27 @@ impl EditorApp {
                 })
                 .collect();
             set_value(store, "nara.scene.tabs", list(tabs));
+            let crumbs = ws.prefab_stage_breadcrumbs();
+            let stage_active = crumbs.len() > 1;
+            set_bool(store, "nara.stage.active", stage_active);
+            set_str(
+                store,
+                "nara.stage.label",
+                if stage_active {
+                    crumbs
+                        .iter()
+                        .map(|c| c.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" › ")
+                } else {
+                    String::new()
+                },
+            );
+            set_bool(
+                store,
+                "nara.stage.has_base",
+                ws.active_prefab_variant_summary().is_some(),
+            );
             set_value(
                 store,
                 "nara.scene.tools",

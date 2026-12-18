@@ -184,8 +184,11 @@ mod tests {
         let set = SpriteAnimationSet::new([
             (
                 "loop".to_owned(),
-                Clip::new(PlaybackMode::Loop, [frame(100, None), frame(250, Some("step"))])
-                    .unwrap(),
+                Clip::new(
+                    PlaybackMode::Loop,
+                    [frame(100, None), frame(250, Some("step"))],
+                )
+                .unwrap(),
             ),
             (
                 "once".to_owned(),
@@ -193,8 +196,11 @@ mod tests {
             ),
             (
                 "ping".to_owned(),
-                Clip::new(PlaybackMode::PingPong, [frame(50, None), frame(125, Some("turn"))])
-                    .unwrap(),
+                Clip::new(
+                    PlaybackMode::PingPong,
+                    [frame(50, None), frame(125, Some("turn"))],
+                )
+                .unwrap(),
             ),
         ])
         .unwrap();

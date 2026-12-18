@@ -2,8 +2,8 @@ mod assets;
 mod color;
 mod controls;
 mod drafts;
-mod import;
 mod flipbook;
+mod import;
 mod numeric;
 mod stops;
 mod target;
@@ -213,7 +213,8 @@ impl InspectorPanel {
         let live_count = workspace.live_deltas.len();
         self.import
             .sync(store, workspace, active_selection.is_empty());
-        self.sync_flipbook(store, workspace);
+        self.flipbook
+            .sync(store, workspace, active_selection.is_empty());
         let assets = (
             workspace.preview_revision().assets,
             workspace.asset_scan_revision,

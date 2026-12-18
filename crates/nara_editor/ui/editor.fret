@@ -219,6 +219,9 @@ extern readonly tile_hint: String = "nara.scene.tile_hint"
 extern readonly tile_erase: Bool = "nara.scene.tile_erase"
 extern readonly editor_active_tool: RowKey? = "nara.scene.active_tool"
 extern readonly editor_tabs: List<DocumentTabItem> = "nara.scene.tabs"
+extern readonly prefab_stage_active: Bool = "nara.stage.active"
+extern readonly prefab_stage_label: String = "nara.stage.label"
+extern readonly prefab_stage_has_base: Bool = "nara.stage.has_base"
 extern readonly scene_mode: String = "nara.scene.mode"
 extern readonly scene_shading: String = "nara.scene.shading"
 extern readonly scene_can_shade: Bool = "nara.scene.can_shade"
@@ -682,19 +685,20 @@ export component ScenePane() {
                     }
                 }
             }
-            row(key: "prefab-stage-strip", skin: SubBarSkin, gap: 5dp, align_y: .center) {
-                text("Prefab Stage", font_weight: 600, font_size: $Studio.font.size_sm, selectable: false)
-                button(key: "prefab-open", skin: ActionButtonSkin(), a11y_label: "Open Prefab") {
-                    on click => emit editor_menu_command(55u64)
-                    text("Open Prefab", selectable: false)
-                }
-                button(key: "prefab-base", skin: ActionButtonSkin(), a11y_label: "Edit Base Prefab") {
-                    on click => emit editor_menu_command(56u64)
-                    text("Edit Base Prefab", selectable: false)
-                }
-                button(key: "prefab-back", skin: ActionButtonSkin(), a11y_label: "Back to Parent Stage") {
-                    on click => emit editor_menu_command(57u64)
-                    text("Back to Scene", selectable: false)
+            if prefab_stage_active {
+                row(key: "prefab-stage-strip", skin: SubBarSkin, gap: 6dp, align_y: .center) {
+                    text("Prefab Stage", font_weight: 600, font_size: $Studio.font.size_sm, color: $Studio.accent.text, selectable: false)
+                    text(prefab_stage_label, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+                    if prefab_stage_has_base {
+                        button(key: "prefab-base", skin: ActionButtonSkin(), a11y_label: "Edit Base Prefab") {
+                            on click => emit editor_menu_command(56u64)
+                            text("Edit Base Prefab", selectable: false)
+                        }
+                    }
+                    button(key: "prefab-back", skin: ActionButtonSkin(), a11y_label: "Back to Parent Stage") {
+                        on click => emit editor_menu_command(57u64)
+                        text("Back to Scene", selectable: false)
+                    }
                 }
             }
             ViewportToolbar()

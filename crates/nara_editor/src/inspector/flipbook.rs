@@ -25,10 +25,16 @@ impl FlipbookInspector {
     }
 
     pub(super) fn dirty(&self) -> bool {
-        self.editor.as_ref().is_some_and(FlipbookEditorSession::is_dirty)
+        self.editor
+            .as_ref()
+            .is_some_and(FlipbookEditorSession::is_dirty)
     }
 
-    pub(super) fn sync(&mut self, store: &mut DataStore, ws: &Workspace) {
+    pub(super) fn sync(&mut self, store: &mut DataStore, ws: &Workspace, show: bool) {
+        if !show {
+            set_bool(store, "nara.flipbook.visible", false);
+            return;
+        }
         if !self.dirty()
             && (self.selection != ws.selected_asset || self.revision != ws.asset_scan_revision)
         {
@@ -75,7 +81,10 @@ impl FlipbookInspector {
                     let frame = &clip.frames()[timing.frame];
                     obj([
                         ("id", timing.frame.to_string().into()),
-                        ("time", format!("{}–{} ms", timing.start_ms, timing.end_ms).into()),
+                        (
+                            "time",
+                            format!("{}–{} ms", timing.start_ms, timing.end_ms).into(),
+                        ),
                         ("event", frame.event().unwrap_or_default().into()),
                     ])
                 });
@@ -90,19 +99,29 @@ impl FlipbookInspector {
         };
         match action {
             "mode" => {
-                if let Some(clip) = editor.selected_clip_name().map(str::to_owned) {
-                    if let Some(value) = editor.selected_clip() {
-                        let mode = match value.mode() {
-                            nara_render_data::PlaybackMode::Loop => nara_render_data::PlaybackMode::Once,
-                            nara_render_data::PlaybackMode::Once => nara_render_data::PlaybackMode::PingPong,
-                            nara_render_data::PlaybackMode::PingPong => nara_render_data::PlaybackMode::Loop,
-                        };
-                        let _ = editor.apply(FlipbookCommand::SetPlaybackMode { clip, mode });
-                    }
+                if let Some(clip) = editor.selected_clip_name().map(str::to_owned)
+                    && let Some(value) = editor.selected_clip()
+                {
+                    let mode = match value.mode() {
+                        nara_render_data::animation::PlaybackMode::Loop => {
+                            nara_render_data::animation::PlaybackMode::Once
+                        }
+                        nara_render_data::animation::PlaybackMode::Once => {
+                            nara_render_data::animation::PlaybackMode::PingPong
+                        }
+                        nara_render_data::animation::PlaybackMode::PingPong => {
+                            nara_render_data::animation::PlaybackMode::Loop
+                        }
+                    };
+                    let _ = editor.apply(FlipbookCommand::SetPlaybackMode { clip, mode });
                 }
             }
-            "undo" => { editor.undo(); }
-            "redo" => { editor.redo(); }
+            "undo" => {
+                editor.undo();
+            }
+            "redo" => {
+                editor.redo();
+            }
             "save" => {
                 if let Err(error) = editor.save() {
                     self.error = error.to_string();
@@ -116,11 +135,7 @@ impl FlipbookInspector {
 }
 
 impl InspectorPanel {
-    pub(super) fn sync_flipbook(&mut self, store: &mut DataStore, ws: &Workspace) {
-        self.flipbook.sync(store, ws);
-    }
-
-    pub(super) fn edit_flipbook(&mut self, action: &str, ws: &mut Workspace) {
+    pub fn edit_flipbook(&mut self, action: &str, ws: &mut Workspace) {
         self.flipbook.edit(action, ws);
     }
 }
