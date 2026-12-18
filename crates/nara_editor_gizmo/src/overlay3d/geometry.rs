@@ -387,46 +387,92 @@ impl Geometry<'_> {
                 .extend(0.5)
                 .extend(1.)
         };
-        let colors = [
-            Color::rgb(1., 0.13, 0.13),
-            Color::rgb(0.16, 0.92, 0.29),
-            Color::rgb(0.13, 0.44, 1.),
-        ];
+        let ink = Color::from_hex(0x14171B);
+        let center = layout.center;
+        self.disc(clip(center), 41.0 * scale, Color::from_hex_rgba(0x14171BDD));
+
+        // Project all twelve edges in the same screen basis as the clickable axes.
+        let extent = Vec3::splat(9.0 * scale);
+        let corners = box_corners(-extent, extent).map(|corner| {
+            let screen = center + Vec2::new(right.dot(corner), -up.dot(corner));
+            (clip(screen), forward.dot(corner))
+        });
+        for (i, (from, depth)) in corners.into_iter().enumerate() {
+            for bit in [1, 2, 4] {
+                if i & bit == 0 {
+                    let (to, other_depth) = corners[i | bit];
+                    let edge = if depth + other_depth > 0.0 {
+                        Color::from_hex_rgba(0x7D879666)
+                    } else {
+                        Color::from_hex_rgba(0xA4ADB9DD)
+                    };
+                    self.line_clip([from, to], OverlayStroke::new(edge, scale), 0.0);
+                }
+            }
+        }
+
+        let colors = [0xE89797, 0xA2D09C, 0x96BAED].map(Color::from_hex);
         let mut axes = [0, 1, 2];
         axes.sort_by(|&a, &b| forward[b].total_cmp(&forward[a]));
         for axis in axes {
-            let end = layout.endpoints[axis];
-            let stroke = OverlayStroke::new(colors[axis], 2. * scale);
-            self.line_clip([clip(layout.center), clip(end)], stroke, 0.);
-            let cap = Vec2::Y * scale;
             self.line_clip(
-                [clip(end - cap), clip(end + cap)],
-                OverlayStroke::new(colors[axis], 6. * scale),
-                0.,
+                [clip(center), clip(layout.endpoints[axis])],
+                OverlayStroke::new(colors[axis], 2.75 * scale),
+                0.0,
             );
-            let glyph = match axis {
-                0 => vec![[[-2., -3.], [2., 3.]], [[-2., 3.], [2., -3.]]],
-                1 => vec![
-                    [[-2., -3.], [0., 0.]],
-                    [[2., -3.], [0., 0.]],
-                    [[0., 0.], [0., 3.]],
+        }
+        // Paint caps after every stem so a foreshortened axis stays legible.
+        for axis in axes {
+            let end = layout.endpoints[axis];
+            self.disc(clip(end), layout.hit_radius, ink);
+            self.disc(clip(end), layout.hit_radius - scale, colors[axis]);
+            let glyph: &[[[f32; 2]; 2]] = match axis {
+                0 => &[[[-3., -4.], [3., 4.]], [[-3., 4.], [3., -4.]]],
+                1 => &[
+                    [[-3., -4.], [0., 0.]],
+                    [[3., -4.], [0., 0.]],
+                    [[0., 0.], [0., 4.]],
                 ],
-                _ => vec![
-                    [[-2., -3.], [2., -3.]],
-                    [[2., -3.], [-2., 3.]],
-                    [[-2., 3.], [2., 3.]],
+                _ => &[
+                    [[-3.5, -3.5], [3.5, -3.5]],
+                    [[3., -3.5], [-3., 3.5]],
+                    [[-3.5, 3.5], [3.5, 3.5]],
                 ],
             };
             for segment in glyph {
                 self.line_clip(
-                    segment.map(|point| {
-                        clip(end + (Vec2::new(8., -7.) + Vec2::from_array(point)) * scale)
-                    }),
-                    OverlayStroke::new(colors[axis], 1.2 * scale),
-                    0.,
+                    segment.map(|point| clip(end + Vec2::from_array(point) * scale)),
+                    OverlayStroke::new(ink, 1.65 * scale),
+                    0.0,
                 );
             }
         }
+    }
+
+    fn disc(&mut self, center: Vec4, radius: f32, color: Color) {
+        let Some(color) = premultiplied(color) else {
+            return;
+        };
+        // Interpolate radial distance for the same one-pixel AA fringe as line_clip.
+        let vertex = |point: Vec4, distance| Vertex {
+            edge: [distance, 2.0 * radius],
+            ..filled_vertex(point, color, 0.0)
+        };
+        let origin = vertex(center, 0.0);
+        let outer = radius + 0.5;
+        let rim = |index: usize| {
+            let direction = Vec2::from_angle(TAU * index as f32 / 48.0);
+            let offset = direction * outer / self.half_size_px;
+            vertex(center + offset.extend(0.0).extend(0.0), outer)
+        };
+        let first = rim(0);
+        let mut previous = first;
+        for index in 1..48 {
+            let next = rim(index);
+            self.vertices.extend([origin, previous, next]);
+            previous = next;
+        }
+        self.vertices.extend([origin, previous, first]);
     }
 
     fn project(&self, point: Vec3) -> Vec4 {

@@ -31,49 +31,16 @@ const EDITOR_FRET: &str = include_str!("../ui/editor.fret");
 // Compose the asset controls alongside the generated shortcut bindings. Fail explicitly if
 // the shell template changes so a missing insertion never silently disables an action.
 fn workbench_source() -> anyhow::Result<String> {
-    let mut source = crate::app::editor_source(EDITOR_FRET);
-    for (anchor, replacement) in [
-        (
-            "struct AssetTileItem {",
-            "struct AssetTileItem {\n    dimensions: String",
-        ),
-        (
-            "export component InspectorPane() {",
-            concat!(
-                include_str!("asset_controls.fret"),
-                "\nexport component InspectorPane() {",
-            ),
-        ),
-        (
-            "inspector_empty ? \"Scene Overview\" : inspector_title",
-            concat!(
-                "flipbook_visible ? \"Flipbook\" : (import_visible ? \"Asset Details\" : ",
-                "(inspector_empty ? \"Scene Overview\" : inspector_title))",
-            ),
-        ),
-        (
-            "if inspector_empty && project_open {",
-            "if flipbook_visible { FlipbookDopeSheet() } else if import_visible { ImportSettings() } else if inspector_empty && project_open {",
-        ),
-        (
-            "scroll_view(key: \"assets-scroll\"",
-            "AssetActions()\n                scroll_view(key: \"assets-scroll\"",
-        ),
-        (
-            "frame(w: 3dp, h: 88dp, hit: .none, bg: asset.kind",
-            concat!(
-                "if asset.dimensions != \"\" { ThumbnailTile(item: asset) }\n",
-                "frame(w: 3dp, h: 88dp, hit: .none, bg: asset.kind",
-            ),
-        ),
-    ] {
-        anyhow::ensure!(
-            source.matches(anchor).count() == 1,
-            "Invalid UI anchor {anchor}"
-        );
-        source = source.replacen(anchor, replacement, 1);
-    }
-    Ok(source)
+    const ANCHOR: &str = "// Include asset_controls.fret";
+    anyhow::ensure!(
+        EDITOR_FRET.matches(ANCHOR).count() == 1,
+        "Missing or duplicate asset controls anchor"
+    );
+    Ok(crate::app::editor_source(EDITOR_FRET).replacen(
+        ANCHOR,
+        include_str!("asset_controls.fret"),
+        1,
+    ))
 }
 
 const INTER_FONT_URI: &str = "@fret_ui/app/fonts/InterVariable.ttf";
