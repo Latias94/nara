@@ -7,6 +7,7 @@ use super::*;
 
 mod after_bloom;
 mod chain;
+#[cfg(feature = "shader-reflect")]
 mod fullscreen_material;
 #[cfg(feature = "shader-wesl")]
 mod scene_inputs;

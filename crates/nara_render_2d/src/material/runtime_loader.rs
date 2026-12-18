@@ -1,8 +1,10 @@
 use nara_asset::{AssetLoadContext, AssetLoadError, AssetLoader, NpakEntryKind, RuntimeAssetMode};
+#[cfg(feature = "shader-reflect")]
 use nara_core::AssetId;
-use nara_render_data::SpriteMaterialData;
 
-use super::{Material2dBinding, SpriteMaterialAssetError, sprite_asset::bind_sprite_material};
+use super::{Material2dBinding, SpriteMaterialAsset, SpriteMaterialAssetError};
+#[cfg(feature = "shader-reflect")]
+use super::sprite_shader_format::MAGIC;
 
 /// A sprite material with its WGSL dependency validated and bound to the stock quad interface.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,24 +28,24 @@ impl AssetLoader for SpriteMaterialLoader {
         context: &mut AssetLoadContext<'_>,
     ) -> Result<SpriteMaterialBindingAsset, Self::Error> {
         let material = match context.mode() {
-            RuntimeAssetMode::Cooked => {
-                SpriteMaterialData::from_cooked(bytes).map_err(SpriteMaterialAssetError::from)?
-            }
+            RuntimeAssetMode::Cooked => SpriteMaterialAsset::from_cooked(bytes)?,
             #[cfg(feature = "material-authoring")]
-            RuntimeAssetMode::Source => SpriteMaterialData::from_ron(
+            RuntimeAssetMode::Source => SpriteMaterialAsset::from_ron(
                 std::str::from_utf8(bytes).map_err(SpriteMaterialLoaderError::SourceUtf8)?,
-            )
-            .map_err(SpriteMaterialAssetError::from)?,
+            )?,
             #[cfg(not(feature = "material-authoring"))]
             RuntimeAssetMode::Source => return Err(SpriteMaterialLoaderError::SourceDisabled),
         };
         let id = material.shader();
         let shader = context.read_dependency(id, Some(NpakEntryKind::Shader))?;
-        let shader = std::str::from_utf8(&shader)
-            .map_err(|source| SpriteMaterialLoaderError::ShaderUtf8 { id, source })?;
-        Ok(SpriteMaterialBindingAsset(bind_sprite_material(
-            material, shader,
-        )?))
+        #[cfg(feature = "shader-reflect")]
+        if !shader.starts_with(MAGIC) {
+            // Source importers and legacy cooked archives supply the hook as plain WGSL.
+            let source = std::str::from_utf8(&shader)
+                .map_err(|source| SpriteMaterialLoaderError::ShaderUtf8 { id, source })?;
+            return Ok(SpriteMaterialBindingAsset(material.bind(source)?));
+        }
+        Ok(SpriteMaterialBindingAsset(material.bind_cooked_shader(&shader)?))
     }
 }
 
@@ -56,6 +58,7 @@ pub enum SpriteMaterialLoaderError {
     #[cfg(feature = "material-authoring")]
     #[error("sprite material source is not UTF-8")]
     SourceUtf8(#[source] std::str::Utf8Error),
+    #[cfg(feature = "shader-reflect")]
     #[error("sprite material shader '{id}' is not UTF-8")]
     ShaderUtf8 {
         id: AssetId,

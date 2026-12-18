@@ -91,8 +91,61 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "render")]
     if env::var_os("CARGO_FEATURE_RENDER").is_some() {
         compile_shaders()?;
+        wind_sway::compile()?;
     }
     Ok(())
+}
+
+#[cfg(feature = "render")]
+mod wind_sway {
+    use std::{env, error::Error, fs, path::PathBuf};
+
+    use nara_pbr_shader::{Material3dOptions, compile_material_3d};
+    use nara_render_frame::material::{self, MaterialParameters, Vec4};
+
+    include!("src/trees/phenology_parameters.rs");
+
+    pub(super) fn compile() -> Result<(), Box<dyn Error>> {
+        const SOURCE: &str = include_str!("src/trees/seasonal.3d.wesl");
+        println!("cargo:rerun-if-changed=src/trees/seasonal.3d.wesl");
+        println!("cargo:rerun-if-changed=src/trees/phenology_parameters.rs");
+
+        let shader = compile_material_3d(
+            SOURCE,
+            Some(&TreePhenologyParameters::parameter_layout()?),
+            Material3dOptions {
+                vertex_bounds_padding: WIND_BOUNDS_PADDING,
+                ..Default::default()
+            },
+        )?;
+        if shader.previous_parameters_binding().is_some() {
+            return Err("tree displacement requires a historical material uniform".into());
+        }
+
+        let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("missing output directory")?);
+        fs::write(out.join("tree_wind.wgsl"), shader.source())?;
+        fs::write(
+            out.join("tree_wind.rs"),
+            format!(
+                r#"BuiltinMaterial3d {{
+    source: include_str!("tree_wind.wgsl"),
+    authored_offset: {},
+    digest: {:?},
+    bindings: &{:?},
+    options: {:?},
+    hooks: {:?},
+    view_resources: {:?},
+}}"#,
+                shader.source().len() - SOURCE.len(),
+                shader.digest(),
+                shader.resource_layout().bindings(),
+                shader.options(),
+                shader.hooks(),
+                shader.view_resources(),
+            ),
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(feature = "render")]

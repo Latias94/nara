@@ -7,7 +7,7 @@ fn builtin_shaders_keep_float_literals_within_strict_wgsl_f32_range() {
     }
 }
 
-#[cfg(any(feature = "material", feature = "shader-wesl"))]
+#[cfg(feature = "shader-reflect")]
 #[test]
 fn baseline_wgsl_validation_reports_the_operation_and_fix() {
     use super::wgsl::{parse_wgsl, validate_wgsl};

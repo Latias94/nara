@@ -1,11 +1,64 @@
+mod cooked;
+
 use std::sync::Arc;
 
+#[cfg(feature = "shader-reflect")]
 use naga::{Module, valid::ModuleInfo};
-use nara_shader_build::post_process::{self, AbiError, ShaderInterface};
+#[cfg(feature = "shader-reflect")]
+use nara_shader_build::post_process::{self, AbiError};
 
-use crate::material::{MaterialParameterLayout, MaterialUniformField, shader::parameter_kind};
+use crate::material::{MaterialDeclarationError, MaterialParameterLayout};
+#[cfg(feature = "shader-reflect")]
+use crate::material::{MaterialUniformField, shader::parameter_kind};
 
-use super::{MAX_SHADER_SOURCE_BYTES, wgsl};
+use super::MAX_SHADER_SOURCE_BYTES;
+#[cfg(feature = "shader-reflect")]
+use super::wgsl;
+
+/// Group 0 binding of the optional per-view uniform.
+pub const POST_VIEW_BINDING: u32 = 6;
+/// Byte size of the optional per-view uniform.
+pub const POST_VIEW_SIZE: u32 = 128;
+
+#[cfg(feature = "shader-reflect")]
+const _: () = {
+    assert!(POST_VIEW_BINDING == post_process::POST_VIEW_BINDING);
+    assert!(POST_VIEW_SIZE == post_process::POST_VIEW_SIZE);
+    assert!(PostProcessSceneTexture::Depth.binding() == post_process::PostProcessSceneTexture::Depth.binding());
+    assert!(PostProcessSceneTexture::Normals.binding() == post_process::PostProcessSceneTexture::Normals.binding());
+    assert!(PostProcessSceneTexture::Velocity.binding() == post_process::PostProcessSceneTexture::Velocity.binding());
+};
+
+/// Scene texture available to a fullscreen post-process shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostProcessSceneTexture {
+    Depth = 0,
+    Normals = 1,
+    Velocity = 2,
+}
+
+impl PostProcessSceneTexture {
+    pub const ALL: [Self; 3] = [Self::Depth, Self::Normals, Self::Velocity];
+
+    pub const fn binding(self) -> u32 {
+        3 + self as u32
+    }
+}
+
+/// Optional group 0 resources declared by a fullscreen post-process shader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostProcessSceneInputs {
+    pub textures: [bool; 3],
+    pub view_uniform: bool,
+}
+
+impl PostProcessSceneInputs {
+    pub fn textures(self) -> impl Iterator<Item = PostProcessSceneTexture> {
+        PostProcessSceneTexture::ALL
+            .into_iter()
+            .filter(move |texture| self.textures[*texture as usize])
+    }
+}
 
 /// Immutable WGSL for one fullscreen post-process effect.
 ///
@@ -23,20 +76,56 @@ pub struct PostProcessShaderAsset(Arc<ShaderData>);
 struct ShaderData {
     wgsl: String,
     hash: blake3::Hash,
-    interface: ShaderInterface<MaterialParameterLayout>,
+    interface: ShaderInterface,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ShaderInterface {
+    custom_vertex: bool,
+    scene_inputs: PostProcessSceneInputs,
+    parameters: Option<MaterialParameterLayout>,
 }
 
 impl PostProcessShaderAsset {
     /// Validates and stores a complete post-process WGSL module.
+    #[cfg(feature = "shader-reflect")]
     pub fn from_wgsl(wgsl: impl Into<String>) -> Result<Self, PostProcessShaderError> {
         let wgsl = wgsl.into();
         let interface = inspect(&wgsl)?;
+        Ok(Self::new(wgsl, interface))
+    }
+
+    fn new(wgsl: String, interface: ShaderInterface) -> Self {
         let hash = blake3::hash(wgsl.as_bytes());
-        Ok(Self(Arc::new(ShaderData {
+        Self(Arc::new(ShaderData {
             wgsl,
             hash,
             interface,
-        })))
+        }))
+    }
+
+    /// Uses reflection produced by a trusted shader build for this exact WGSL module.
+    /// Checks the source and uniform bounds before storing the asset.
+    #[doc(hidden)]
+    pub fn from_prereflected(
+        wgsl: &str,
+        custom_vertex: bool,
+        scene_inputs: PostProcessSceneInputs,
+        parameters: Option<MaterialParameterLayout>,
+    ) -> Result<Self, PostProcessShaderError> {
+        Self::from_interface(wgsl, ShaderInterface { custom_vertex, scene_inputs, parameters })
+    }
+
+    fn from_interface(wgsl: &str, interface: ShaderInterface) -> Result<Self, PostProcessShaderError> {
+        check_reflection_bounds(wgsl, &interface)?;
+        Ok(Self::new(wgsl.to_owned(), interface))
+    }
+
+    /// Validates source and encodes the reflected interface for delivery.
+    #[cfg(feature = "shader-reflect")]
+    pub fn cook_wgsl(wgsl: &str) -> Result<Vec<u8>, PostProcessShaderError> {
+        let interface = inspect(wgsl)?;
+        cooked::encode(wgsl, &interface)
     }
 
     /// Lowers a code-first effect using the embedded `nara::` modules.
@@ -48,10 +137,22 @@ impl PostProcessShaderAsset {
         Self::from_wgsl(wgsl)
     }
 
-    /// Reads the plain UTF-8 WGSL product emitted by Cook.
+    /// Reads a shader product from a trusted cooked archive or build.
+    /// With `shader-reflect`, also validates the WGSL and checks the metadata against it.
+    /// Development import mounts can supply plain UTF-8 WGSL with `shader-reflect`.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, PostProcessShaderError> {
-        check_source_size(bytes.len())?;
-        Self::from_wgsl(std::str::from_utf8(bytes)?)
+        #[cfg(feature = "shader-reflect")]
+        if !bytes.starts_with(cooked::MAGIC) {
+            check_source_size(bytes.len())?;
+            return Self::from_wgsl(std::str::from_utf8(bytes)?);
+        }
+        let (wgsl, interface) = cooked::decode(bytes)?;
+        let asset = Self::from_interface(wgsl, interface)?;
+        #[cfg(feature = "shader-reflect")]
+        if inspect(wgsl)? != asset.0.interface {
+            return Err(PostProcessShaderError::Cooked("reflection differs from WGSL"));
+        }
+        Ok(asset)
     }
 
     #[must_use]
@@ -76,7 +177,7 @@ impl PostProcessShaderAsset {
     }
 
     #[must_use]
-    pub fn scene_inputs(&self) -> post_process::PostProcessSceneInputs {
+    pub fn scene_inputs(&self) -> PostProcessSceneInputs {
         self.0.interface.scene_inputs
     }
 }
@@ -121,11 +222,16 @@ pub enum PostProcessShaderError {
     Wgsl(String),
     #[error("invalid post-process shader ABI\n{0}")]
     Abi(String),
+    #[error("invalid cooked post-process shader: {0}")]
+    Cooked(&'static str),
+    #[error("invalid cooked post-process uniform layout")]
+    Layout(#[from] MaterialDeclarationError),
     #[error("load post-process shaders from a cooked archive or a project import mount")]
     SourceUnsupported,
 }
 
 /// Validates portable WGSL and the fullscreen post-process ABI used by the GPU pass.
+#[cfg(feature = "shader-reflect")]
 pub fn validate_post_process_wgsl(source: &str) -> Result<(), PostProcessShaderError> {
     inspect(source).map(|_| ())
 }
@@ -137,23 +243,53 @@ fn check_source_size(size: usize) -> Result<(), PostProcessShaderError> {
     Ok(())
 }
 
-fn inspect(
+fn check_reflection_bounds(
     source: &str,
-) -> Result<ShaderInterface<MaterialParameterLayout>, PostProcessShaderError> {
+    interface: &ShaderInterface,
+) -> Result<(), PostProcessShaderError> {
+    check_source_size(source.len())?;
+    if source.trim().is_empty() {
+        return Err(PostProcessShaderError::Cooked("empty WGSL source"));
+    }
+    if let Some(layout) = &interface.parameters {
+        let fields = layout.fields();
+        if fields[0].offset() != 0
+            || fields.windows(2).any(|pair| pair[0].offset() >= pair[1].offset())
+            || fields.iter().map(|field| field.name().len()).sum::<usize>() > source.len()
+            || fields.iter().any(|field| field.name().chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err(PostProcessShaderError::Cooked("invalid uniform member names or offsets"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "shader-reflect")]
+fn inspect(source: &str) -> Result<ShaderInterface, PostProcessShaderError> {
     check_source_size(source.len())?;
     let module = wgsl::parse_wgsl(source).map_err(PostProcessShaderError::Wgsl)?;
     let info = wgsl::validate_wgsl(&module, source).map_err(PostProcessShaderError::Wgsl)?;
-    validate_abi(&module, &info)
-        .map_err(|error| PostProcessShaderError::Abi(error.diagnostic(source, |_| None)))
+    let interface = validate_abi(&module, &info)
+        .map_err(|error| PostProcessShaderError::Abi(error.diagnostic(source, |_| None)))?;
+    Ok(ShaderInterface {
+        custom_vertex: interface.custom_vertex,
+        scene_inputs: PostProcessSceneInputs {
+            textures: interface.scene_inputs.textures,
+            view_uniform: interface.scene_inputs.view_uniform,
+        },
+        parameters: interface.parameters,
+    })
 }
 
+#[cfg(feature = "shader-reflect")]
 pub(super) fn validate_abi(
     module: &Module,
     info: &ModuleInfo,
-) -> Result<ShaderInterface<MaterialParameterLayout>, AbiError> {
+) -> Result<post_process::ShaderInterface<MaterialParameterLayout>, AbiError> {
     post_process::validate_abi(module, info, parameter_layout)
 }
 
+#[cfg(feature = "shader-reflect")]
 fn parameter_layout(
     module: &Module,
     members: &[naga::StructMember],

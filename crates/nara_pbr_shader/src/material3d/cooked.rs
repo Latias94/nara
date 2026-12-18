@@ -1,15 +1,24 @@
 use std::str;
 
-use nara_core::wire::{BoundedByteWriter, ByteReader, WireError};
+#[cfg(feature = "shader-reflect")]
+use nara_core::wire::ByteReader;
+use nara_core::wire::{BoundedByteWriter, WireError};
 
 use super::{
     CompiledMaterial3d, MATERIAL_3D_HOOK_ABI_VERSION, Material3dBinding, Material3dBindingKind,
-    Material3dHooks, Material3dOptions, MaterialLayoutTier, ShaderCompileError,
-    bindings::MAX_CUSTOM_BINDINGS, compile_material_3d,
+    ShaderCompileError,
+};
+#[cfg(feature = "shader-reflect")]
+use super::{
+    Material3dHooks, Material3dOptions, MaterialLayoutTier, bindings::MAX_CUSTOM_BINDINGS,
+    compile_material_3d,
 };
 use nara_render_frame::material::{
-    MAX_MATERIAL_PARAMETERS, MaterialDeclarationError, MaterialParameterKind,
-    MaterialParameterLayout, MaterialUniformField,
+    MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
+};
+#[cfg(feature = "shader-reflect")]
+use nara_render_frame::material::{
+    MAX_MATERIAL_PARAMETERS, MaterialUniformField,
 };
 
 const MAGIC: [u8; 4] = *b"NM3S";
@@ -23,6 +32,7 @@ const SCENE_COLOR: u8 = 1 << 3;
 const GENERATED_PARAMETERS: u8 = 1 << 4;
 const DIRECT_LIGHT: u8 = 1 << 5;
 const INDIRECT_LIGHT: u8 = 1 << 6;
+#[cfg(feature = "shader-reflect")]
 const KNOWN_FLAGS: u8 = VERTEX
     | SURFACE
     | LIGHTING
@@ -99,6 +109,7 @@ impl Material3dShaderAsset {
     }
 
     /// Decodes NM3S v1 and verifies the shader against hook ABI v1 and the WGSL validator.
+    #[cfg(feature = "shader-reflect")]
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, Material3dShaderAssetError> {
         use Material3dShaderAssetError as Error;
 
@@ -217,8 +228,10 @@ fn map_wire_err(error: WireError) -> Material3dShaderAssetError {
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 struct Reader<'a>(ByteReader<'a>);
 
+#[cfg(feature = "shader-reflect")]
 impl<'a> Reader<'a> {
     fn take(&mut self, len: usize) -> Result<&'a [u8], Material3dShaderAssetError> {
         self.0
@@ -274,6 +287,7 @@ fn write_parameters(
     Ok(())
 }
 
+#[cfg(feature = "shader-reflect")]
 fn read_parameters(
     input: &mut Reader<'_>,
 ) -> Result<Option<MaterialParameterLayout>, Material3dShaderAssetError> {
@@ -321,6 +335,7 @@ fn write_binding(
     writer.put_u64(min_size).map_err(map_wire_err)
 }
 
+#[cfg(feature = "shader-reflect")]
 fn read_binding(input: &mut Reader<'_>) -> Result<Material3dBinding, Material3dShaderAssetError> {
     use Material3dBindingKind::*;
 
@@ -340,6 +355,6 @@ fn read_binding(input: &mut Reader<'_>) -> Result<Material3dBinding, Material3dS
     Ok(Material3dBinding { binding, kind })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shader-reflect"))]
 #[path = "../../tests/unit/material3d/cooked.rs"]
 mod tests;

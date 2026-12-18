@@ -26,9 +26,8 @@ use nara_render_core::{
     },
     graph::PassId,
     material::{MaterialDeclarationError, MaterialParameterLayout, MaterialParameters},
-    shader::{PipelineValidation, PostProcessShaderAsset, ShaderAssetFailure, builtin},
+    shader::{PipelineValidation, PostProcessSceneInputs, PostProcessSceneTexture, PostProcessShaderAsset, ShaderAssetFailure, builtin},
 };
-use nara_shader_build::post_process::{PostProcessSceneInputs, PostProcessSceneTexture};
 
 use scene::SceneBindings;
 
@@ -46,6 +45,7 @@ const MAX_MATERIAL_PROGRAMS: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FullscreenShader {
     /// Plain WGSL validated when the material type is registered.
+    #[cfg(feature = "shader-reflect")]
     Wgsl(&'static str),
     /// Use the current revision of the asset returned by [`FullscreenMaterial::shader_asset`].
     Asset,
@@ -252,6 +252,7 @@ impl UniformContract {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ShaderSource {
+    #[cfg(feature = "shader-reflect")]
     Wgsl,
     Asset(Handle<PostProcessShaderAsset>),
 }
@@ -259,6 +260,7 @@ enum ShaderSource {
 impl ShaderSource {
     fn asset(self) -> Option<Handle<PostProcessShaderAsset>> {
         match self {
+            #[cfg(feature = "shader-reflect")]
             Self::Wgsl => None,
             Self::Asset(handle) => Some(handle),
         }
@@ -280,6 +282,7 @@ struct ProgramKey {
 
 enum MaterialKind {
     Typed {
+        #[cfg(feature = "shader-reflect")]
         shader: Option<PostProcessShaderAsset>,
         source: fn(&World, Entity) -> Option<ShaderSource>,
         uniform_size: usize,
@@ -329,15 +332,13 @@ impl MaterialPass {
     }
 
     fn typed<M: FullscreenMaterial>() -> Result<Self, WgpuRenderError> {
-        let uniform = UniformContract {
-            size: size_of::<M::Uniform>(),
-            layout: None,
-        };
+        let size = size_of::<M::Uniform>();
+        #[cfg(feature = "shader-reflect")]
         let shader = match M::SHADER {
             FullscreenShader::Wgsl(wgsl) => {
                 let shader = PostProcessShaderAsset::from_wgsl(wgsl)
                     .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
-                uniform.validate(&shader)?;
+                UniformContract { size, layout: None }.validate(&shader)?;
                 Some(shader)
             }
             FullscreenShader::Asset => None,
@@ -346,17 +347,19 @@ impl MaterialPass {
             PassId(type_name::<M>()),
             M::STAGE,
             MaterialKind::Typed {
+                #[cfg(feature = "shader-reflect")]
                 shader,
                 source: |world, camera| {
                     let material = world
                         .get::<M>(camera)
                         .filter(|material| material.enabled())?;
                     match M::SHADER {
+                        #[cfg(feature = "shader-reflect")]
                         FullscreenShader::Wgsl(_) => Some(ShaderSource::Wgsl),
                         FullscreenShader::Asset => material.shader_asset().map(ShaderSource::Asset),
                     }
                 },
-                uniform_size: uniform.size,
+                uniform_size: size,
                 encode: |world, camera, output| {
                     if let Some(material) = world.get::<M>(camera) {
                         output.extend_from_slice(bytemuck::bytes_of(&material.uniform()));
@@ -437,6 +440,7 @@ impl MaterialPass {
         }
         state.last_used = self.frame;
         let shader = match source.shader {
+            #[cfg(feature = "shader-reflect")]
             ShaderSource::Wgsl => {
                 let MaterialKind::Typed {
                     shader: Some(shader),

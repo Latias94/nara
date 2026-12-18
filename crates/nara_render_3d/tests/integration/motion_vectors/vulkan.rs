@@ -12,12 +12,14 @@ use nara_asset::{
 use nara_core::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    Camera3d, CameraLightingCut3d, Gpu3dPass, Material3d, Material3dOptions, MaterialLayoutTier,
-    Mesh3d, MotionVectors3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
+    Camera3d, CameraLightingCut3d, Gpu3dPass, Mesh3d, MotionVectors3d, MsaaSamples, MultiMesh3d,
+    MultiMesh3dInstance, MultiMesh3dInstances,
     Projection3d, Render3dCorePlugin, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
     RenderLayers, SkinnedMesh, StandardMaterial, TemporalJitter3d, ViewJitter3d, ViewJitters3d,
     geometry, halton_2_3,
 };
+#[cfg(feature = "shader-reflect")]
+use nara_render_3d::{Material3d, Material3dOptions, MaterialLayoutTier};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFrameTarget, RenderImage2d, RenderImagePacket,
     RenderImageTargets, RenderPlugin, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping3d,
@@ -35,12 +37,15 @@ use nara_render_host::{
 };
 use nara_scene::spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin, Transform3d};
 
+#[cfg(feature = "shader-reflect")]
 #[path = "material_parameters.rs"]
 mod material_parameters;
+#[cfg(feature = "shader-reflect")]
 #[path = "multi_skin.rs"]
 mod multi_skin;
 #[path = "multimesh_lod.rs"]
 mod multimesh_lod;
+#[cfg(feature = "shader-reflect")]
 #[path = "opaque_mrt.rs"]
 mod opaque_mrt;
 
@@ -689,6 +694,7 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
 
 #[test]
 #[ignore = "requires native Vulkan WGPU"]
+#[cfg(feature = "shader-reflect")]
 fn multi_mesh_replays_submitted_tint_and_custom_without_pose_uploads() {
     let mut fixture = Fixture::new();
     let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
@@ -1256,24 +1262,28 @@ fn rotating_bones_use_the_previous_palette_for_both_skin_components() {
                 .motion_upload_bytes
         };
         assert_eq!(motion_bytes(&mut harness), 2 * (224 + 64));
-        // After switching to displacement, the history capture writes the palettes.
-        // Replaying that buffer does not upload them a second time.
-        harness.change(|world| {
-            world.entity_mut(direct).insert(Material3d::from_wgsl(
-                "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
-                    return VertexDisplacement(input.instance_color.xyz * 0.01, input.world_normal, input.world_tangent);
-                }",
-            ).unwrap());
-        });
-        for _ in 0..3 {
-            harness.frame();
+        #[cfg(feature = "shader-reflect")]
+        {
+            // After switching to displacement, the history capture writes the palettes.
+            // Replaying that buffer does not upload them a second time.
+            harness.change(|world| {
+                world.entity_mut(direct).insert(Material3d::from_wgsl(
+                    "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+                        return VertexDisplacement(input.instance_color.xyz * 0.01, input.world_normal, input.world_tangent);
+                    }",
+                ).unwrap());
+            });
+            for _ in 0..3 {
+                harness.frame();
+            }
+            assert_eq!(motion_bytes(&mut harness), 2 * 64);
         }
-        assert_eq!(motion_bytes(&mut harness), 2 * 64);
     }
 }
 
 #[test]
 #[ignore = "requires native Vulkan"]
+#[cfg(feature = "shader-reflect")]
 fn displacement_uses_the_previous_submitted_time() {
     const SHADER: &str = r"
 fn nara_motion_authored_offset(seconds: f32) -> vec3f {
@@ -1322,6 +1332,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 
 #[test]
 #[ignore = "requires native Vulkan"]
+#[cfg(feature = "shader-reflect")]
 fn displacement_replays_previous_draw_index_and_rejects_changed_bindings() {
     const SHADER: &str = r"
 struct MotionParameters { offset: vec4f }

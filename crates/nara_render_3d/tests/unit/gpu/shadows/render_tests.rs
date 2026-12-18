@@ -770,6 +770,7 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn persistent_csm_reuses_far_depth_and_invalidates_on_cuts_sun_and_casters() {
     use crate::{CameraCut3d, CameraLightingCut3d, CascadeRedraw::*};
     let (mut world, _, mut view) = oblique_cascade_scene();

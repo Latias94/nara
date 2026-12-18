@@ -2700,7 +2700,6 @@ dependencies = [
  "bytemuck",
  "encase",
  "glam 0.34.3",
- "naga",
  "nara_app",
  "nara_asset",
  "nara_core",

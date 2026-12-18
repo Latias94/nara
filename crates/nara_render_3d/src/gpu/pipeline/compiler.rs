@@ -361,6 +361,7 @@ impl ReplayShaders {
         }
     }
 
+    #[cfg(feature = "shader-reflect")]
     pub(super) fn parameter_motion(
         &mut self,
         device: &wgpu::Device,

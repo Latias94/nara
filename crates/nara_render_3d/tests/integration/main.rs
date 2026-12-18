@@ -17,7 +17,7 @@ mod gtao_render_tests;
 mod lightmap_sh;
 #[cfg(not(target_family = "wasm"))]
 mod low_light_exposure;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "shader-reflect"))]
 mod material_shader_hot_reload;
 mod model_collision;
 mod motion_vectors;

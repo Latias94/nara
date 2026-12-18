@@ -294,7 +294,7 @@ fn sane(value: f32) -> f32 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shader-reflect"))]
 #[test]
 fn particle_reflections_match_dynamic_wgsl() {
     use nara_render_core::ComputeBindingKind;

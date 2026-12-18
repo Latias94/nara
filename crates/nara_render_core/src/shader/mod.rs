@@ -11,8 +11,6 @@ mod native_pipeline_job;
 mod validation;
 
 pub use nara_render_frame::shader::*;
-#[cfg(not(any(feature = "material", feature = "shader-wesl")))]
-pub use nara_shader_build::{MAX_SHADER_SOURCE_BYTES, uniformity, wgsl};
 
 #[doc(hidden)]
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]

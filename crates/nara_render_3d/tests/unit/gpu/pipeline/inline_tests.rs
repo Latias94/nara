@@ -1,7 +1,14 @@
-use naga::{AddressSpace, Binding, BuiltIn, ImageClass, ShaderStage, TypeInner};
-use nara_render_core::material::shader::{has_exact_entry_points, parse_wgsl, validate_wgsl};
+#[cfg(feature = "shader-reflect")]
+use naga::{AddressSpace, Binding, BuiltIn, ImageClass, ShaderStage};
+use naga::TypeInner;
+#[cfg(feature = "shader-reflect")]
+use nara_render_core::material::shader::has_exact_entry_points;
+use nara_shader_build::wgsl::parse_wgsl;
+#[cfg(feature = "shader-reflect")]
+use nara_shader_build::wgsl::validate_wgsl;
 
 use super::*;
+#[cfg(feature = "shader-reflect")]
 use crate::Material3d;
 use crate::gpu::{
     clusters::ClusterView,
@@ -10,9 +17,11 @@ use crate::gpu::{
     local_shadows::TileData,
     reflections::{ProbeHeader, ReflectionProbeData},
 };
+#[cfg(feature = "shader-reflect")]
 use nara_pbr_shader::replay;
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
     let material = Material3d::from_wgsl(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
@@ -101,6 +110,7 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
     let hooks =
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }";
@@ -142,6 +152,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 fn assert_pbr_entry_budget(
     module: &naga::Module,
     entry: &naga::EntryPoint,
@@ -233,6 +244,7 @@ fn pbr_buffer_structs_match_host_sizes() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn opaque_mrt_shader_variants_link_with_scene_color_wind_and_history_parameters() {
     let hook = r"
         struct MaterialParameters { scale: vec4f }
@@ -373,6 +385,7 @@ fn mesh_entry_points_use_exact_tier_overrides() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn lit_hooks_keep_fragment_constants_in_transparent_replay() {
     let direct = "fn direct_light_custom(input: DirectLightingInput) -> DirectLightingOutput {
         return DirectLightingOutput(input.stock_diffuse, input.stock_specular);

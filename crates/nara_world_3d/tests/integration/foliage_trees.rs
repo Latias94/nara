@@ -687,13 +687,19 @@ fn lod_groups_reject_invalid_coverage_and_accept_a_finite_far_cutoff() {
 #[cfg(feature = "render")]
 #[test]
 fn tree_wind_material_reuses_the_shipping_vertex_hook() {
-    use nara_render_3d::Material3dShaderAsset;
     let tree =
         ProceduralTree3d::generate(&TreeParams::from_species(TreeSpecies3d::Pine, 8)).unwrap();
     let source = ProceduralTree3d::wind_sway_shader().unwrap();
-    let cooked = Material3dShaderAsset::from_cooked(&source.encode_cooked().unwrap()).unwrap();
-    assert!(cooked.compiled().hooks().vertex_displace);
-    assert_eq!(source.compiled().digest(), cooked.compiled().digest());
+    assert!(source.compiled().hooks().vertex_displace);
+    #[cfg(feature = "shader-reflect")]
+    {
+        let cooked = nara_render_3d::Material3dShaderAsset::from_cooked(
+            &source.encode_cooked().unwrap(),
+        )
+        .unwrap();
+        assert!(cooked.compiled().hooks().vertex_displace);
+        assert_eq!(source.compiled().digest(), cooked.compiled().digest());
+    }
     let material = tree.wind_sway_material().unwrap();
     assert_eq!(
         material.material_gen(),

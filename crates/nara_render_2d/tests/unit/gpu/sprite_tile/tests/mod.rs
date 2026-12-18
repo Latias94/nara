@@ -1,11 +1,12 @@
-use std::{collections::BTreeMap, sync::Arc};
+#[cfg(all(feature = "shader-reflect", not(target_family = "wasm")))]
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use nara_core::{Color, Mat3, Vec2};
 
-use crate::material::{
-    AlphaMode, Material2dDeclaration, Material2dGeneration, MaterialParameters, SamplerDescriptor,
-    Vec4,
-};
+use crate::material::{AlphaMode, SamplerDescriptor, SpriteMaterialAsset, Vec4};
+#[cfg(all(feature = "shader-reflect", not(target_family = "wasm")))]
+use crate::material::{Material2dDeclaration, Material2dGeneration, MaterialParameters};
 use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{
     PreparedMaterial2d, SpriteBatchKind, SpriteInstance, SpriteMaterialKey,
@@ -202,25 +203,13 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
         ),
         view(RenderTarget::PrimaryWindow, 1, 4, ViewLoadOp::Load),
     ];
-    let declaration = Material2dDeclaration::from_parameters::<Tint>(
-        "test.gpu-tint",
-        1,
-        AlphaMode::Blend(nara_asset::BlendMode::Straight),
-        vec![],
-    )
-    .unwrap();
-    let generation = Material2dGeneration::from_shader_source(
-        declaration,
-        &tint_shader("material_parameters.rgba"),
-    )
-    .unwrap();
-    let binding = generation
-        .bind(
-            &Tint {
-                rgba: Vec4::new(1.0, 0.25, 0.5, 0.75),
-            },
-            BTreeMap::new(),
-        )
+    let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let binding = SpriteMaterialAsset::new(id, Vec4::new(1.0, 0.25, 0.5, 0.75))
+        .unwrap()
+        .bind_cooked_shader(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/sprite_shader_fixture.ns2s"
+        )))
         .unwrap();
     let material = Arc::new(PreparedMaterial2d {
         binding,
@@ -277,6 +266,7 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
     );
 }
 
+#[cfg(all(feature = "shader-reflect", not(target_family = "wasm")))]
 #[derive(MaterialParameters)]
 #[material(crate = crate::material)]
 struct Tint {
@@ -284,6 +274,7 @@ struct Tint {
     rgba: Vec4,
 }
 
+#[cfg(all(feature = "shader-reflect", not(target_family = "wasm")))]
 fn tint_shader(color: &str) -> String {
     format!(
         "fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {{ return {color}; }}"

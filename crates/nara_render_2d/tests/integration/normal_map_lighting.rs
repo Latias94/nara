@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, f32::consts::FRAC_PI_2, time::Duration};
+#[cfg(feature = "shader-reflect")]
+use std::collections::BTreeMap;
+use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara_app::{App, RuntimeInstance};
 use nara_asset::{
@@ -11,16 +13,20 @@ use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{Mut, World};
 use nara_render_2d::{
     Camera2d, Camera2dPlugin,
-    gpu::{MaterialDrawDiagnostics2d, SpriteTilePass},
+    gpu::SpriteTilePass,
     lighting::{
         LightOccluder2d, LightShadow2d, Lighting2d, LightingDefaults2d, PointLight2d, SpotLight2d,
     },
+    sprite::{Sprite, TextureRegion},
+    sprite_render::SpriteRenderPlugin,
+};
+#[cfg(feature = "shader-reflect")]
+use nara_render_2d::{
+    gpu::MaterialDrawDiagnostics2d,
     material::{
         AlphaMode, Material2dDeclaration, Material2dGeneration, MaterialParameters,
         MaterialTextureDeclaration, Vec4,
     },
-    sprite::{Sprite, TextureRegion},
-    sprite_render::SpriteRenderPlugin,
 };
 use nara_render_core::{
     Extent2d, ExtractedViews, PostProcessMode, RenderImage2d, RenderImagePacket,
@@ -567,6 +573,7 @@ fn soft_shadow_checks_the_tail_past_a_long_parallel_wall() {
     probe.runtime.finish().unwrap();
 }
 
+#[cfg(feature = "shader-reflect")]
 #[derive(MaterialParameters)]
 #[material(crate = nara_render_2d::material)]
 struct OverlayParameters {
@@ -574,6 +581,7 @@ struct OverlayParameters {
     color: Vec4,
 }
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn normal_lighting_keeps_custom_texture_slots_discard_and_blending() {

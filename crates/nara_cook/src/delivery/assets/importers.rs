@@ -67,7 +67,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         &mut importers,
         SHADER_IMPORTER,
         SHADER_EXTENSIONS,
-        "nara.shader.sprite-wgsl.v1",
+        "nara.shader.sprite-wgsl.v2",
         1024 * 1024,
         NpakEntryKind::Shader,
         |bytes, ctx| {

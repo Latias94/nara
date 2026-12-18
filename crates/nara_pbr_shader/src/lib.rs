@@ -23,11 +23,15 @@ const NARA_MODULES: &[(&str, &str)] =
 
 #[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]
 pub use import::register_material_3d_wesl_importer;
+#[doc(hidden)]
+pub use material3d::BuiltinMaterial3d;
+#[cfg(feature = "shader-reflect")]
+pub use material3d::compile_material_3d;
 pub use material3d::{
     CLOUD_SHADOW_BINDING, CompiledMaterial3d, MATERIAL_3D_HOOK_ABI_VERSION, Material3dBinding,
     Material3dBindingKind, Material3dHooks, Material3dOptions, Material3dResourceLayout,
     Material3dShaderAsset, Material3dShaderAssetError, Material3dViewResources, MaterialLayoutTier,
-    ShaderCompileError, WIND_NOISE_BINDING, WIND_SAMPLER_BINDING, compile_material_3d,
+    ShaderCompileError, WIND_NOISE_BINDING, WIND_SAMPLER_BINDING,
 };
 #[cfg(feature = "shader-wesl")]
 pub use material3d::{compile_material_3d_lowered, compile_material_3d_wesl};
@@ -38,6 +42,6 @@ pub use pso_manifest::{
     PsoManifestEntry, PsoManifestError, PsoPassMask, stock_shader_digest,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shader-reflect"))]
 #[path = "../tests/unit/webgpu_budget.rs"]
 mod webgpu_budget;

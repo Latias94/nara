@@ -208,6 +208,7 @@ fn multi_mesh_appearance_tracks_scattered_dense_slots_and_pending_edits() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn appearance_signed_zero_invalidates_custom_coverage_and_survives_swap_remove() {
     let mut world = World::new();
     let material = Material3d::from_wgsl(
@@ -261,6 +262,7 @@ fn appearance_signed_zero_invalidates_custom_coverage_and_survives_swap_remove()
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn coverage_edits_refresh_shadows_without_spatial_work() {
     let mut world = World::new();
     let owner = world

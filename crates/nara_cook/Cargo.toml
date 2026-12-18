@@ -43,12 +43,12 @@ nara_core = { workspace = true, features = ["serde"] }
 nara_import_baozi = { workspace = true, optional = true }
 nara_manifest = { workspace = true, features = ["asset-scan"] }
 nara_nav = { workspace = true, optional = true }
-nara_pbr_shader = { workspace = true, optional = true, features = ["authoring", "shader-wesl"] }
+nara_pbr_shader = { workspace = true, optional = true, features = ["authoring", "shader-reflect", "shader-wesl"] }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, features = ["serde"] }
 nara_render_2d = { workspace = true, optional = true, features = ["material-authoring", "shader-wesl"] }
-nara_render_frame = { workspace = true, optional = true, features = ["authoring", "material", "shader-wesl"] }
+nara_render_frame = { workspace = true, optional = true, features = ["authoring", "material", "shader-reflect", "shader-wesl"] }
 nara_render_data = { workspace = true, features = ["authoring"] }
 nara_scene = { workspace = true, features = ["authoring", "cooked"] }
 nara_ui = { workspace = true, optional = true, features = ["font", "fret-authoring"] }

@@ -63,6 +63,7 @@ fn webgpu_core_stock_and_custom_pipeline_layouts() {
     };
     use nara_pbr_shader::Material3dBindingKind as Kind;
 
+    #[cfg(feature = "shader-reflect")]
     nara_pbr_shader::binding_budget::assert_webgpu_core(
         "feature_surfaces",
         crate::shader::builtin::FEATURE_SURFACES(),

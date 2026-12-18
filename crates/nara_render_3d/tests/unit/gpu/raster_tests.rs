@@ -25,6 +25,7 @@ use crate::{
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
     let mut world = World::new();
     add_quad(
@@ -305,6 +306,7 @@ impl RenderPass for DepthOverlay {
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 fn add_quad(world: &mut World, depth: f32, alpha: AlphaMode, color: Vec3) {
     let masked = matches!(alpha, AlphaMode::Mask { .. });
     let offset = if masked { Vec3::NEG_X } else { Vec3::ZERO };

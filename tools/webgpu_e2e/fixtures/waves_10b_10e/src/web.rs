@@ -66,7 +66,7 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
         let (left, emitter) = crate::coast::populate(world)?;
         let shader = add_asset(
             world,
-            PostProcessShaderAsset::from_wgsl(include_str!("amber.wgsl"))?,
+            PostProcessShaderAsset::from_cooked(include_bytes!(concat!(env!("OUT_DIR"), "/amber.npps")))?,
         )?;
         world
             .entity_mut(left)

@@ -1,8 +1,10 @@
 use super::*;
 
+#[cfg(feature = "shader-reflect")]
 #[derive(Component)]
 struct Material([f32; 4]);
 
+#[cfg(feature = "shader-reflect")]
 impl FullscreenMaterial for Material {
     const STAGE: PostProcessStage = PostProcessStage::AfterBloom;
     const SHADER: FullscreenShader = FullscreenShader::Wgsl(SHADER);
@@ -23,6 +25,7 @@ const SHADER: &str = r"
     }
 ";
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 fn registration_uses_the_same_pass_and_stage_in_app_and_registry() {
     let mut app = App::new();

@@ -44,3 +44,7 @@ wgpu.workspace = true
 
 [dev-dependencies]
 nara_project = { workspace = true, features = ["replay"] }
+
+[features]
+default = ["shader-reflect"]
+shader-reflect = ["nara_render_3d/shader-reflect"]

@@ -1,14 +1,21 @@
+#[cfg(feature = "shader-reflect")]
 use std::{sync::mpsc, thread, time::Instant};
 
+#[cfg(feature = "shader-reflect")]
 use nara_app::App;
+#[cfg(feature = "shader-reflect")]
 use nara_render_core::{
     RenderFrameBuilder, RenderFrameTarget, RenderImageTargets, RenderPlugin,
     image::ImagePreparePlugin, shader::NativePipelineJob,
 };
+#[cfg(feature = "shader-reflect")]
 use nara_render_data::RenderLayers;
+#[cfg(feature = "shader-reflect")]
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
+#[cfg(feature = "shader-reflect")]
 use nara_window::{PrimaryWindowId, Window, WindowId, WindowResolution};
 
+#[cfg(feature = "shader-reflect")]
 use crate::{
     Camera2d, Camera2dPlugin, material::Material2dBinding, sprite::Sprite,
     sprite_render::SpriteRenderPlugin,
@@ -16,6 +23,7 @@ use crate::{
 
 use super::*;
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_image_targets() {
@@ -185,6 +193,7 @@ fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_ima
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_sibling() {
@@ -488,6 +497,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     assert!(matches!(failure.error, WgpuRenderError::Capacity(_)));
 }
 
+#[cfg(feature = "shader-reflect")]
 fn masked_candidate() -> Arc<PreparedMaterial2d> {
     let declaration = Material2dDeclaration::from_parameters::<Tint>(
         "test.overflow",
@@ -526,6 +536,7 @@ fn scene(harness: &mut NativeSceneTest) -> &mut NativeScene {
         .unwrap()
 }
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn custom_pipeline_513_renders_across_views_and_recovers_residency() {
@@ -602,6 +613,7 @@ fn stock_pipeline_513_is_created_once_per_submission() {
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn mask_promotion_replaces_only_the_same_owners_raster_slot() {
@@ -627,6 +639,7 @@ fn mask_promotion_replaces_only_the_same_owners_raster_slot() {
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn capacity_diagnostics_are_bounded_and_reset_after_admission() {

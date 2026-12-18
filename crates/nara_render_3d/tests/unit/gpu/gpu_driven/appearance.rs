@@ -199,6 +199,7 @@ fn multi_mesh_50000_color_updates_skip_geometry_and_motion() {
 
 #[test]
 #[ignore = "requires native Vulkan WGPU"]
+#[cfg(feature = "shader-reflect")]
 fn multi_mesh_custom_appearance_matches_direct_and_indirect_with_motion_and_msaa() {
     let mut probe = Probe::new();
     let image = image_target(192, 144);

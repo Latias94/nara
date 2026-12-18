@@ -44,12 +44,18 @@ def generate_project(project: Path, scenario: str):
     profiles = ["full-3d" if is_3d else "full-2d"]
     if scenario == "wave11":
         profiles.append("render-2d")
-    browser_dependencies = ""
+    extra_dependencies = ""
     if is_3d:
-        browser_dependencies = (
+        extra_dependencies = (
             '\n[target.\'cfg(target_arch = "wasm32")\'.dependencies]\n'
             'js-sys = "0.3"\n'
             'web-sys = { version = "0.3", features = ["Document", "HtmlCanvasElement", "Window"] }\n'
+        )
+    if scenario == "waves_10b_10e":
+        render_frame = json.dumps((REPO / "crates/nara_render_frame").as_posix(), ensure_ascii=False)
+        extra_dependencies += (
+            "\n[build-dependencies]\n"
+            f'nara_render_frame = {{ path = {render_frame}, features = ["material", "shader-reflect"] }}\n'
         )
     (project / "Cargo.toml").write_text(
         manifest.read_text(encoding="utf-8")
@@ -57,7 +63,7 @@ def generate_project(project: Path, scenario: str):
         .replace("@NARA@", json.dumps(REPO.as_posix(), ensure_ascii=False))
         .replace("@WINIT@", json.dumps((REPO / "vendor/winit").as_posix(), ensure_ascii=False))
         .replace("@PROFILE_FEATURES@", ", ".join(map(json.dumps, profiles)))
-        + browser_dependencies,
+        + extra_dependencies,
         encoding="utf-8",
     )
     manifest.unlink()

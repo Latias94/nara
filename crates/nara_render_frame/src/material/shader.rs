@@ -2,10 +2,12 @@
 
 use std::fmt;
 
+#[cfg(feature = "shader-reflect")]
 use naga::{Module, Scalar, ShaderStage, TypeInner, VectorSize};
 
 use super::{MaterialParameterKind, MaterialParameterLayout};
 
+#[cfg(feature = "shader-reflect")]
 pub use crate::shader::wgsl::{MAX_DIAGNOSTIC_BYTES, parse_wgsl, validate_wgsl};
 
 /// Counts bytes written by shader assembly and rejects writes above the source limit.
@@ -62,6 +64,7 @@ pub const fn wgsl_type(kind: MaterialParameterKind) -> &'static str {
 }
 
 /// Maps a compiler-observed scalar or vector type to the shared material ABI.
+#[cfg(feature = "shader-reflect")]
 pub fn parameter_kind(inner: &TypeInner) -> Option<MaterialParameterKind> {
     match inner {
         TypeInner::Scalar(Scalar::F32) => Some(MaterialParameterKind::F32),
@@ -80,6 +83,7 @@ pub fn parameter_kind(inner: &TypeInner) -> Option<MaterialParameterKind> {
 }
 
 /// Checks the complete `MaterialParameters` type against its encase layout.
+#[cfg(feature = "shader-reflect")]
 pub fn validate_parameter_uniform(
     layout: &MaterialParameterLayout,
     module: &Module,
@@ -123,6 +127,7 @@ pub fn validate_parameter_uniform(
 }
 
 /// Checks the complete set of compiler-observed entry-point names and stages.
+#[cfg(feature = "shader-reflect")]
 pub fn has_exact_entry_points(
     module: &Module,
     expected: &[(impl AsRef<str>, ShaderStage)],

@@ -100,6 +100,7 @@ fn camera_projection_matches_offset_viewports_and_authored_aspect() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn material_builders_preserve_binding_validation() {
     let shader = "
         struct MaterialParameters { tint: vec4f }

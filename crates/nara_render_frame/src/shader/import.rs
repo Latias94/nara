@@ -30,7 +30,7 @@ impl AssetImporter for PostProcessWeslImporter {
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "nara.post-process.wgsl.v1.uniformity{UNIFORMITY_RULES_VERSION}.{}",
+                "nara.post-process.wgsl.v2.uniformity{UNIFORMITY_RULES_VERSION}.{}",
                 wesl_library_fingerprint()
             )
         });

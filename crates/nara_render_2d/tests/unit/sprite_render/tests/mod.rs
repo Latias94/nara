@@ -1,15 +1,20 @@
 use super::*;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+#[cfg(feature = "shader-reflect")]
+use std::collections::BTreeMap;
+use std::{sync::Arc, time::Duration};
 
 use crate::Camera2d;
+#[cfg(feature = "shader-reflect")]
 use crate::material::{
-    AlphaMode, Material2dDeclaration, Material2dLibrary, MaterialParameters,
-    MaterialTextureDeclaration, SamplerDescriptor,
+    Material2dDeclaration, Material2dLibrary, MaterialParameters, MaterialTextureDeclaration,
 };
+use crate::material::{AlphaMode, SamplerDescriptor};
 use crate::sprite::{Sprite, SpriteMaterial};
 use crate::tilemap::{TileAtlasLayout, TileCell, TileCoord, TileIndex, TileSet, Tilemap};
 use nara_app::{App, CoreStage, RuntimeCandidateRetirementState, RuntimeInstance};
-use nara_asset::{AssetEvents, AssetPath, AssetStates, Assets, Handle};
+#[cfg(feature = "shader-reflect")]
+use nara_asset::AssetPath;
+use nara_asset::{AssetEvents, AssetStates, Assets, Handle};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, World, schedule::IntoScheduleConfigs};
 use nara_render_core::image::{
@@ -24,11 +29,13 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
 
 mod gameplay;
+#[cfg(feature = "shader-reflect")]
 mod material;
 mod parallax;
 mod tile_chunks;
 mod visibility;
 
+#[cfg(feature = "shader-reflect")]
 const PALETTE_WGSL: &str = r#"
 fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
     let width = i32(textureDimensions(material_texture).x);
@@ -39,6 +46,7 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
 }
 "#;
 
+#[cfg(feature = "shader-reflect")]
 #[derive(MaterialParameters)]
 struct PaletteParameters {
     #[material(id = "palette.offset")]
@@ -51,6 +59,7 @@ struct PaletteParameters {
     w: f32,
 }
 
+#[cfg(feature = "shader-reflect")]
 fn palette_materials(id: &str, alpha_mode: AlphaMode) -> Material2dLibrary {
     let mut materials = Material2dLibrary::default();
     materials

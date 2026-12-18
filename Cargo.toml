@@ -241,6 +241,7 @@ raw-window-handle.workspace = true
 nara_cook = { workspace = true, features = ["2d", "3d"] }
 nara_editor_core.workspace = true
 nara_manifest.workspace = true
+nara_render_3d = { workspace = true, features = ["shader-reflect"] }
 tempfile.workspace = true
 
 [features]
@@ -315,7 +316,15 @@ asset-cooked = ["runtime-core", "nara_asset/cooked", "nara_audio?/cooked"]
 asset-image-import = ["runtime-core", "nara_asset/image-import", "nara_render_core?/image-import"]
 asset-watch = ["asset-image-import", "nara_asset/hot-reload"]
 material-authoring = ["dep:nara_render_2d", "nara_render_2d/material-authoring", "dep:nara_render_core", "nara_render_core/material"]
-shader-wesl = ["dep:nara_render_core", "nara_render_core/shader-wesl", "nara_post_process?/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
+shader-reflect = [
+    "nara_render_core/shader-reflect",
+    "nara_render_2d?/shader-reflect",
+    "nara_post_process?/shader-reflect",
+    "nara_pbr_shader?/shader-reflect",
+    "nara_render_3d?/shader-reflect",
+    "nara_world_3d?/shader-reflect",
+]
+shader-wesl = ["shader-reflect", "nara_render_core/shader-wesl", "nara_post_process?/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
 shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material", "nara_render_2d?/material-authoring", "nara_pbr_shader?/authoring"]
 desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_host?/winit"]
 supervised-play = ["desktop-winit", "nara_window/supervised-play", "nara_scene/serde", "nara_scene/postcard"]

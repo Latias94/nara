@@ -15,6 +15,7 @@ use crate::{
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
     let mut world = World::new();
     let ground = world

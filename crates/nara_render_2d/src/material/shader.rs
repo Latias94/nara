@@ -3,21 +3,25 @@
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg(feature = "shader-reflect")]
 use naga::valid::ModuleInfo;
-use naga::{AddressSpace, ImageClass, ImageDimension, ScalarKind, ShaderStage, TypeInner};
-use nara_render_core::material::MaterialParameterKind;
-use nara_render_core::material::shader::{
-    SourceByteCount, has_exact_entry_points, parameter_kind, parse_wgsl,
-    validate_parameter_uniform, validate_wgsl, wgsl_type, write_parameter_uniform,
+#[cfg(feature = "shader-reflect")]
+use naga::{AddressSpace, ScalarKind, TypeInner};
+#[cfg(feature = "shader-reflect")]
+use nara_render_core::material::{
+    MaterialParameterKind,
+    shader::{has_exact_entry_points, parameter_kind, parse_wgsl, validate_parameter_uniform, validate_wgsl},
 };
+use nara_render_core::material::shader::{SourceByteCount, write_parameter_uniform};
 #[cfg(feature = "shader-wesl")]
 use nara_render_core::shader::LoweredWesl;
 use nara_render_core::shader::MAX_SHADER_SOURCE_BYTES;
 
+#[cfg(feature = "shader-reflect")]
+use super::{AlphaMode, hash_string};
 use super::{
-    AlphaMode,
     declaration::{MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, Material2dDeclaration},
-    hash_string,
+    sprite_shader_format::program_digests,
 };
 use crate::shader::builtin::SPRITE_QUAD_FORWARD_MATERIAL;
 use crate::shader::builtin::SPRITE_QUAD_NORMAL_MATERIAL;
@@ -26,11 +30,17 @@ use crate::shader::builtin::SPRITE_QUAD_NORMAL_MATERIAL;
 pub use crate::shader::builtin::SPRITE_QUAD_MATERIAL as __STOCK_QUAD_SHADER_SOURCE;
 #[doc(hidden)]
 pub const __STOCK_VIEW_UNIFORM_BYTES: u32 = 320;
-const STOCK_ENTRY_POINTS: [(&str, ShaderStage); 3] = [
-    ("vs_main", ShaderStage::Vertex),
-    ("fs_main", ShaderStage::Fragment),
-    ("fs_opaque", ShaderStage::Fragment),
-];
+
+mod cooked;
+#[cfg(feature = "shader-reflect")]
+mod interface;
+
+pub use cooked::CookedSpriteShaderError;
+pub(super) use cooked::decode_cooked_sprite_shader;
+#[cfg(feature = "shader-reflect")]
+pub use cooked::encode_cooked_sprite_shader;
+#[cfg(feature = "shader-reflect")]
+use interface::{STOCK_ENTRY_POINTS, is_sampled_texture};
 
 /// Immutable, CPU-validated source for the stock 2D material pipeline.
 ///
@@ -82,7 +92,7 @@ impl MaterialShaderArtifact {
     /// declared float-sampled, non-arrayed, non-multisampled 2D textures at group
     /// 1 bindings 1 through 8. Group 0 retains the stock sprite texture/sampler.
     /// The engine supplies `nara_view: NaraView` at group 2 binding 0 with an exact
-    /// 272-byte uniform layout. Additional bound resources and entry points reject.
+    /// 320-byte uniform layout. Additional bound resources and entry points reject.
     /// Resource-free private globals are permitted. Naga owns ordinary WGSL name
     /// scope, including local shadowing. Duplicate stock global declarations reject.
     /// Opaque hooks preserve raster coverage. Blended and additive hooks can discard fragments.
@@ -122,15 +132,12 @@ impl MaterialShaderArtifact {
     ///
     /// Returns an error for empty or excessive source, WGSL parse or validation
     /// failure, or a mismatch between the compiled interface and the declaration.
+    #[cfg(feature = "shader-reflect")]
     pub fn compile(
         declaration: &Material2dDeclaration,
         source: &str,
     ) -> Result<Self, ShaderCompileError> {
-        Self::compile_with(declaration, source, |assembled| {
-            let module = parse_wgsl(assembled).map_err(ShaderCompileError::Parse)?;
-            let info = validate_wgsl(&module, assembled).map_err(ShaderCompileError::Validation)?;
-            Ok((module, info))
-        })
+        Self::compile_with(declaration, source, compile_wgsl)
     }
 
     #[cfg(feature = "shader-wesl")]
@@ -157,41 +164,16 @@ impl MaterialShaderArtifact {
         })
     }
 
+    #[cfg(feature = "shader-reflect")]
     fn compile_with(
         declaration: &Material2dDeclaration,
         source: &str,
         compile_module: impl Fn(&str) -> Result<(naga::Module, ModuleInfo), ShaderCompileError>,
     ) -> Result<Self, ShaderCompileError> {
-        if source.len() > MAX_SHADER_SOURCE_BYTES {
-            return Err(ShaderCompileError::SourceLimit(format!(
-                "material WGSL exceeds {MAX_SHADER_SOURCE_BYTES} bytes"
-            )));
-        }
-        if source.trim().is_empty() {
-            return Err(ShaderCompileError::EmptySource);
-        }
-        let assembled = assemble_shader(__STOCK_QUAD_SHADER_SOURCE(), declaration, source)?;
-        let normal_source = assemble_shader(SPRITE_QUAD_NORMAL_MATERIAL(), declaration, source)?;
-        let forward_source = assemble_shader(SPRITE_QUAD_FORWARD_MATERIAL(), declaration, source)?;
-        let (module, info) = compile_module(&assembled)?;
-        validate_interface(declaration, &module)?;
-        validate_opaque_coverage(declaration, &module, &info)?;
-        let interface_digest = interface_digest(declaration, &module)?;
-        let (normal_module, normal_info) = compile_module(&normal_source)?;
-        validate_opaque_coverage(declaration, &normal_module, &normal_info)?;
-        let (forward_module, forward_info) = compile_module(&forward_source)?;
-        validate_opaque_coverage(declaration, &forward_module, &forward_info)?;
-        let digest = *blake3::hash(assembled.as_bytes()).as_bytes();
-        Ok(Self {
-            user_source: Arc::from(source),
-            source: Arc::from(assembled),
-            #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
-            normal_source: Arc::from(normal_source),
-            #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
-            forward_source: Arc::from(forward_source),
-            digest,
-            interface_digest,
-        })
+        let programs = AssembledMaterialShaders::new(declaration, source)?;
+        let interface_digest = programs.validate(declaration, compile_module)?;
+        let digest = *blake3::hash(programs.flat.as_bytes()).as_bytes();
+        Ok(programs.into_artifact(source, digest, interface_digest))
     }
 
     /// Returns the complete stock, generated-declaration and user WGSL source.
@@ -237,6 +219,85 @@ impl MaterialShaderArtifact {
     }
 }
 
+fn stock_material_bases() -> [&'static str; 3] {
+    [
+        __STOCK_QUAD_SHADER_SOURCE(),
+        SPRITE_QUAD_NORMAL_MATERIAL(),
+        SPRITE_QUAD_FORWARD_MATERIAL(),
+    ]
+}
+
+struct AssembledMaterialShaders {
+    flat: String,
+    normal: String,
+    forward: String,
+}
+
+impl AssembledMaterialShaders {
+    fn new(declaration: &Material2dDeclaration, source: &str) -> Result<Self, ShaderCompileError> {
+        if source.len() > MAX_SHADER_SOURCE_BYTES {
+            return Err(ShaderCompileError::SourceLimit(format!(
+                "material WGSL exceeds {MAX_SHADER_SOURCE_BYTES} bytes"
+            )));
+        }
+        if source.trim().is_empty() {
+            return Err(ShaderCompileError::EmptySource);
+        }
+        let [flat, normal, forward] = stock_material_bases();
+        Ok(Self {
+            flat: assemble_shader(flat, declaration, source)?,
+            normal: assemble_shader(normal, declaration, source)?,
+            forward: assemble_shader(forward, declaration, source)?,
+        })
+    }
+
+    #[cfg(feature = "shader-reflect")]
+    fn validate(
+        &self,
+        declaration: &Material2dDeclaration,
+        compile_module: impl Fn(&str) -> Result<(naga::Module, ModuleInfo), ShaderCompileError>,
+    ) -> Result<[u8; 32], ShaderCompileError> {
+        let (module, info) = compile_module(&self.flat)?;
+        validate_interface(declaration, &module)?;
+        validate_opaque_coverage(declaration, &module, &info)?;
+        let interface_digest = interface_digest(declaration, &module)?;
+        for source in [&self.normal, &self.forward] {
+            let (module, info) = compile_module(source)?;
+            validate_opaque_coverage(declaration, &module, &info)?;
+        }
+        Ok(interface_digest)
+    }
+
+    fn digests(&self) -> [[u8; 32]; 3] {
+        program_digests([&self.flat, &self.normal, &self.forward])
+    }
+
+    fn into_artifact(
+        self,
+        source: &str,
+        digest: [u8; 32],
+        interface_digest: [u8; 32],
+    ) -> MaterialShaderArtifact {
+        MaterialShaderArtifact {
+            user_source: Arc::from(source),
+            source: Arc::from(self.flat),
+            #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+            normal_source: Arc::from(self.normal),
+            #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+            forward_source: Arc::from(self.forward),
+            digest,
+            interface_digest,
+        }
+    }
+}
+
+#[cfg(feature = "shader-reflect")]
+fn compile_wgsl(source: &str) -> Result<(naga::Module, ModuleInfo), ShaderCompileError> {
+    let module = parse_wgsl(source).map_err(ShaderCompileError::Parse)?;
+    let info = validate_wgsl(&module, source).map_err(ShaderCompileError::Validation)?;
+    Ok((module, info))
+}
+
 /// A bounded, inspectable failure to compile a stock 2D material artifact.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ShaderCompileError {
@@ -251,12 +312,15 @@ pub enum ShaderCompileError {
     #[error("material WGSL source limit: {0}")]
     SourceLimit(String),
     /// Naga could not parse or lower the complete source.
+    #[cfg(feature = "shader-reflect")]
     #[error("material WGSL parse failed: {0}")]
     Parse(String),
     /// Naga rejected the compiled module.
+    #[cfg(feature = "shader-reflect")]
     #[error("material WGSL validation failed: {0}")]
     Validation(String),
     /// The actual module did not match the declared stock material contract.
+    #[cfg(feature = "shader-reflect")]
     #[error("material WGSL interface mismatch: {0}")]
     Interface(String),
 }
@@ -304,6 +368,7 @@ fn assemble_shader(
     Ok(assembled)
 }
 
+#[cfg(feature = "shader-reflect")]
 fn validate_opaque_coverage(
     declaration: &Material2dDeclaration,
     module: &naga::Module,
@@ -326,6 +391,7 @@ fn validate_opaque_coverage(
     Ok(())
 }
 
+#[cfg(feature = "shader-reflect")]
 fn validate_interface(
     declaration: &Material2dDeclaration,
     module: &naga::Module,
@@ -457,6 +523,7 @@ fn validate_interface(
     Ok(())
 }
 
+#[cfg(feature = "shader-reflect")]
 fn validate_view_uniform(
     module: &naga::Module,
     variable: &naga::GlobalVariable,
@@ -577,6 +644,7 @@ fn validate_view_uniform(
     Ok(())
 }
 
+#[cfg(feature = "shader-reflect")]
 fn unauthorized_binding(binding: &naga::ResourceBinding) -> ShaderCompileError {
     ShaderCompileError::Interface(format!(
         "undeclared resource at group {} binding {}",
@@ -584,6 +652,7 @@ fn unauthorized_binding(binding: &naga::ResourceBinding) -> ShaderCompileError {
     ))
 }
 
+#[cfg(feature = "shader-reflect")]
 fn validate_texture(
     module: &naga::Module,
     variable: &naga::GlobalVariable,
@@ -601,236 +670,23 @@ fn validate_texture(
     Ok(())
 }
 
-fn is_sampled_texture(inner: &TypeInner) -> bool {
-    matches!(
-        inner,
-        TypeInner::Image {
-            dim: ImageDimension::D2,
-            arrayed: false,
-            class: ImageClass::Sampled {
-                kind: ScalarKind::Float,
-                multi: false,
-            },
-        }
-    )
-}
-
+#[cfg(feature = "shader-reflect")]
 fn interface_digest(
     declaration: &Material2dDeclaration,
     module: &naga::Module,
 ) -> Result<[u8; 32], ShaderCompileError> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"nara.material.shader-interface.v1\0");
-    let mut resources: Vec<_> = module
-        .global_variables
-        .iter()
-        .filter_map(|(_, variable)| {
-            variable
-                .binding
-                .as_ref()
-                .map(|binding| (binding.group, binding.binding, variable))
-        })
-        .collect();
-    resources.sort_unstable_by_key(|(group, binding, _)| (*group, *binding));
-    hasher.update(&(resources.len() as u32).to_le_bytes());
-    for (group, binding, variable) in resources {
-        hasher.update(&group.to_le_bytes());
-        hasher.update(&binding.to_le_bytes());
-        hash_string(&mut hasher, variable.name.as_deref().unwrap_or_default());
-        match variable.space {
-            AddressSpace::Handle => hasher.update(&[0]),
-            AddressSpace::Uniform => hasher.update(&[1]),
-            _ => {
-                return Err(ShaderCompileError::Interface(
-                    "unsupported resource address space".to_owned(),
-                ));
-            }
-        };
-        hash_type(&mut hasher, module, variable.ty)?;
-        if group == MATERIAL_BIND_GROUP {
-            if binding == MATERIAL_UNIFORM_BINDING {
-                for field in declaration.parameters().fields() {
-                    hash_string(&mut hasher, field.id());
-                }
-            } else {
-                let texture = declaration
-                    .textures()
-                    .iter()
-                    .find(|texture| texture.binding() == binding)
-                    .ok_or_else(|| {
-                        ShaderCompileError::Interface("missing declared texture mapping".to_owned())
-                    })?;
-                hash_string(&mut hasher, texture.id());
-            }
-        }
-    }
-    let fragment = module
-        .functions
-        .iter()
-        .find_map(|(_, function)| {
-            (function.name.as_deref() == Some("material_fragment")).then_some(function)
-        })
-        .ok_or_else(|| {
-            ShaderCompileError::Interface("missing material_fragment interface".to_owned())
-        })?;
-    hash_string(&mut hasher, "material_fragment");
-    hash_function(&mut hasher, module, fragment)?;
-    for (name, stage) in STOCK_ENTRY_POINTS {
-        let entry = module
-            .entry_points
-            .iter()
-            .find(|entry| entry.name == name && entry.stage == stage)
-            .ok_or_else(|| {
-                ShaderCompileError::Interface("missing stock entry-point interface".to_owned())
-            })?;
-        hash_string(&mut hasher, name);
-        hasher.update(&[if stage == ShaderStage::Vertex { 0 } else { 1 }]);
-        hash_function(&mut hasher, module, &entry.function)?;
-    }
-    Ok(*hasher.finalize().as_bytes())
+    interface::interface_digest(
+        module,
+        declaration.parameters().fields().iter().map(|field| field.id()),
+        |binding| {
+            declaration.textures().iter().find_map(|texture| {
+                (texture.binding() == binding).then_some(texture.id())
+            })
+        },
+    )
+    .map_err(|error| ShaderCompileError::Interface(error.to_owned()))
 }
 
-fn hash_function(
-    hasher: &mut blake3::Hasher,
-    module: &naga::Module,
-    function: &naga::Function,
-) -> Result<(), ShaderCompileError> {
-    hasher.update(&(function.arguments.len() as u32).to_le_bytes());
-    for argument in &function.arguments {
-        hash_binding(hasher, argument.binding.as_ref())?;
-        hash_type(hasher, module, argument.ty)?;
-    }
-    if let Some(result) = &function.result {
-        hasher.update(&[1]);
-        hash_binding(hasher, result.binding.as_ref())?;
-        hash_type(hasher, module, result.ty)?;
-    } else {
-        hasher.update(&[0]);
-    }
-    Ok(())
-}
-
-fn hash_type(
-    hasher: &mut blake3::Hasher,
-    module: &naga::Module,
-    handle: naga::Handle<naga::Type>,
-) -> Result<(), ShaderCompileError> {
-    let ty = &module.types[handle];
-    if let Some(kind) = parameter_kind(&ty.inner) {
-        hasher.update(&[0]);
-        hash_string(hasher, wgsl_type(kind));
-        return Ok(());
-    }
-    match &ty.inner {
-        TypeInner::Struct { members, span } => {
-            hasher.update(&[1]);
-            hash_string(hasher, ty.name.as_deref().unwrap_or_default());
-            hasher.update(&span.to_le_bytes());
-            hasher.update(&(members.len() as u32).to_le_bytes());
-            for member in members {
-                hash_string(hasher, member.name.as_deref().unwrap_or_default());
-                hasher.update(&member.offset.to_le_bytes());
-                hash_binding(hasher, member.binding.as_ref())?;
-                hash_type(hasher, module, member.ty)?;
-            }
-        }
-        inner if is_sampled_texture(inner) => {
-            hasher.update(&[2]);
-            hash_string(hasher, "texture_2d<f32>");
-        }
-        TypeInner::Sampler { comparison: false } => {
-            hasher.update(&[3]);
-            hash_string(hasher, "sampler");
-        }
-        TypeInner::Matrix {
-            columns,
-            rows,
-            scalar:
-                naga::Scalar {
-                    kind: ScalarKind::Float,
-                    width: 4,
-                },
-        } => {
-            hasher.update(&[4, u8::from(*columns), u8::from(*rows)]);
-            hash_string(hasher, "f32");
-        }
-        TypeInner::Vector {
-            size,
-            scalar:
-                naga::Scalar {
-                    kind: ScalarKind::Uint,
-                    width: 4,
-                },
-        } => {
-            hasher.update(&[5, u8::from(*size)]);
-            hash_string(hasher, "u32");
-        }
-        _ => {
-            return Err(ShaderCompileError::Interface(
-                "unsupported type in the stock shader interface".to_owned(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn hash_binding(
-    hasher: &mut blake3::Hasher,
-    binding: Option<&naga::Binding>,
-) -> Result<(), ShaderCompileError> {
-    use naga::{Binding, BuiltIn, Interpolation, Sampling};
-
-    match binding {
-        None => {
-            hasher.update(&[0]);
-        }
-        Some(Binding::BuiltIn(BuiltIn::VertexIndex)) => {
-            hasher.update(&[1]);
-        }
-        Some(Binding::BuiltIn(BuiltIn::Position { invariant })) => {
-            hasher.update(&[2, u8::from(*invariant)]);
-        }
-        Some(Binding::Location {
-            location,
-            interpolation,
-            sampling,
-            blend_src,
-            per_primitive,
-        }) => {
-            hasher.update(&[3]);
-            hasher.update(&location.to_le_bytes());
-            hasher.update(&[match interpolation {
-                None => 0,
-                Some(Interpolation::Perspective) => 1,
-                Some(Interpolation::Linear) => 2,
-                Some(Interpolation::Flat) => 3,
-                Some(Interpolation::PerVertex) => 4,
-            }]);
-            hasher.update(&[match sampling {
-                None => 0,
-                Some(Sampling::Center) => 1,
-                Some(Sampling::Centroid) => 2,
-                Some(Sampling::Sample) => 3,
-                Some(Sampling::First) => 4,
-                Some(Sampling::Either) => 5,
-            }]);
-            if let Some(blend_src) = blend_src {
-                hasher.update(&[1]);
-                hasher.update(&blend_src.to_le_bytes());
-            } else {
-                hasher.update(&[0]);
-            }
-            hasher.update(&[u8::from(*per_primitive)]);
-        }
-        Some(_) => {
-            return Err(ShaderCompileError::Interface(
-                "unsupported builtin in the stock shader interface".to_owned(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "shader-reflect"))]
 #[path = "../../tests/unit/material/shader/tests.rs"]
 mod tests;

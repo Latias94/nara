@@ -42,15 +42,17 @@ runtime = [
     "nara_render_core/runtime",
 ]
 wgpu = [
-    "runtime", "dep:bitflags", "dep:blake3", "dep:bytemuck", "dep:naga", "dep:nara_animation", "dep:nara_gpu_driven_3d", "dep:nara_ibl_3d", "dep:nara_pbr_shader", "dep:nara_post_process",
+    "runtime", "dep:bitflags", "dep:blake3", "dep:bytemuck", "dep:nara_animation", "dep:nara_gpu_driven_3d", "dep:nara_ibl_3d", "dep:nara_pbr_shader", "dep:nara_post_process",
     "dep:nara_render_shaders", "dep:nara_shader_build", "dep:wesl", "dep:wgpu", "dep:js-sys", "dep:wasm-bindgen",
     "nara_app/diagnostics", "nara_asset/cooked", "nara_render_core/wgpu", "nara_render_core/image-runtime",
     "nara_render_data/model-scene",
 ]
 debug-draw = ["nara_render_core?/debug-draw"]
-shader-wesl = ["nara_pbr_shader?/shader-wesl"]
+shader-reflect = ["dep:naga", "nara_pbr_shader?/shader-reflect", "nara_render_core?/shader-reflect", "nara_post_process?/shader-reflect"]
+shader-wesl = ["shader-reflect", "nara_pbr_shader?/shader-wesl"]
 
 [dev-dependencies]
+naga.workspace = true
 nara_camera_rig = { workspace = true, features = ["physics-3d"] }
 nara_picking = { workspace = true, features = ["physics-3d"] }
 nara_input.workspace = true

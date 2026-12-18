@@ -1,30 +1,40 @@
 //! Versioned material hooks shared by the 3D renderer and headless shader authoring.
 
+#[cfg(feature = "shader-reflect")]
 use std::{fmt, sync::LazyLock};
 
+#[cfg(feature = "shader-reflect")]
 use naga::{
     Block, Function, Handle, Module, Scalar, ShaderStage, Span, Statement, TypeInner, VectorSize,
     diagnostic_filter::{FilterableTriggeringRule, Severity, StandardFilterableTriggeringRule},
 };
 
 use crate::builtin::{
-    PBR_FALLBACK_FULL, PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_DEFAULT_HOOKS,
-    PBR_MATERIAL_FULL_RESERVED_NAMES, PBR_MATERIAL_FULL_SCENE,
-    PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_RESERVED_NAMES,
-    PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_RESERVED_NAMES, PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
+    PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_SCENE, PBR_MATERIAL_LEAN, PBR_MATERIAL_UNLIT,
+    PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
 };
+#[cfg(feature = "shader-reflect")]
+use crate::builtin::{
+    PBR_FALLBACK_FULL, PBR_MATERIAL_FULL_DEFAULT_HOOKS, PBR_MATERIAL_FULL_RESERVED_NAMES,
+    PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES, PBR_MATERIAL_LEAN_RESERVED_NAMES,
+    PBR_MATERIAL_UNLIT_RESERVED_NAMES,
+};
+#[cfg(feature = "shader-reflect")]
 use nara_render_frame::shader::wgsl;
 #[cfg(feature = "shader-wesl")]
 use nara_render_frame::shader::{LoweredWesl, WeslError, WeslSource, lower_wesl};
 
-use nara_render_frame::material::{
-    MaterialParameterLayout,
-    shader::{SourceByteCount, has_exact_entry_points, parse_wgsl, write_parameter_uniform},
+use nara_render_frame::material::MaterialParameterLayout;
+#[cfg(feature = "shader-reflect")]
+use nara_render_frame::material::shader::{
+    SourceByteCount, has_exact_entry_points, parse_wgsl, write_parameter_uniform,
 };
 
 mod bindings;
 mod cooked;
+#[cfg(feature = "shader-reflect")]
 mod replay;
+#[cfg(feature = "shader-reflect")]
 mod tokens;
 
 pub use bindings::{Material3dBinding, Material3dBindingKind, Material3dResourceLayout};
@@ -38,11 +48,14 @@ pub const WIND_NOISE_BINDING: u32 = 23;
 pub const WIND_SAMPLER_BINDING: u32 = 24;
 
 pub(crate) const MAX_MATERIAL_3D_SOURCE_BYTES: usize = 64 * 1024;
+#[cfg(feature = "shader-reflect")]
 const SCENE_COLOR_BINDINGS: &str = "\
 @group(3) @binding(2) var scene_color_image: texture_2d<f32>;
 @group(3) @binding(3) var scene_color_sampler: sampler;\n";
 
+#[cfg(feature = "shader-reflect")]
 type EntryPoints = Vec<(String, ShaderStage)>;
+#[cfg(feature = "shader-reflect")]
 static MATERIAL_ENTRY_POINTS: LazyLock<Result<EntryPoints, String>> = LazyLock::new(|| {
     Ok(parse_wgsl(PBR_FALLBACK_FULL())?
         .entry_points
@@ -84,6 +97,7 @@ impl MaterialLayoutTier {
         }
     }
 
+    #[cfg(feature = "shader-reflect")]
     const fn reserved_names(self) -> &'static [&'static str] {
         match self {
             Self::FullPbr => PBR_MATERIAL_FULL_RESERVED_NAMES,
@@ -147,6 +161,7 @@ pub struct Material3dHooks {
     pub lighting_custom: bool,
 }
 
+#[cfg(feature = "shader-reflect")]
 impl Material3dHooks {
     fn record(&mut self, name: &str) {
         match name {
@@ -194,6 +209,38 @@ pub struct Material3dViewResources {
     pub cloud_slot_occupied: bool,
 }
 
+/// Trusted Rust build output for an engine-owned material with a generated uniform layout.
+/// The build must validate the assembled WGSL and verify that displacement needs no historical
+/// material uniform. Use NM3S decoding for asset bytes.
+#[doc(hidden)]
+pub struct BuiltinMaterial3d {
+    pub source: &'static str,
+    pub authored_offset: usize,
+    pub digest: [u8; 32],
+    pub bindings: &'static [Material3dBinding],
+    pub options: Material3dOptions,
+    pub hooks: Material3dHooks,
+    pub view_resources: Material3dViewResources,
+}
+
+impl BuiltinMaterial3d {
+    #[must_use]
+    pub fn into_compiled(self, parameter_layout: MaterialParameterLayout) -> CompiledMaterial3d {
+        CompiledMaterial3d {
+            source: self.source.to_owned(),
+            authored_offset: self.authored_offset,
+            digest: self.digest,
+            resource_layout: Material3dResourceLayout::from_builtin(self.bindings),
+            parameter_layout: Some(parameter_layout),
+            generated_parameters: true,
+            options: self.options,
+            hooks: self.hooks,
+            view_resources: self.view_resources,
+            previous_parameters_binding: None,
+        }
+    }
+}
+
 impl CompiledMaterial3d {
     #[must_use]
     pub fn source(&self) -> &str {
@@ -236,6 +283,13 @@ impl CompiledMaterial3d {
     #[must_use]
     pub const fn view_resources(&self) -> Material3dViewResources {
         self.view_resources
+    }
+
+    /// Returns the motion-only group 3 slot for an authored uniform read by displacement.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn previous_parameters_binding(&self) -> Option<u32> {
+        self.previous_parameters_binding
     }
 
     /// Assembles the validated hook declarations with the build-time GPU view variant.
@@ -346,6 +400,8 @@ impl CompiledMaterial3d {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ShaderCompileError {
+    #[error("runtime 3D shader compilation requires the shader-reflect feature")]
+    RequiresShaderReflect,
     #[error("the material extension exceeds 64 KiB")]
     TooLarge,
     #[error(
@@ -424,6 +480,7 @@ pub enum ShaderCompileError {
 /// `surface_override` can also read the shared view uniform, including the climate weights in
 /// `view.globals`. The camera, depth and shadow passes bind the same environment snapshot.
 /// Hook shaders require error-level `derivative_uniformity` diagnostics.
+#[cfg(feature = "shader-reflect")]
 pub fn compile_material_3d(
     source: &str,
     layout: Option<&MaterialParameterLayout>,
@@ -467,6 +524,7 @@ pub fn compile_material_3d_lowered(
     })
 }
 
+#[cfg(feature = "shader-reflect")]
 fn compile(
     authored: &str,
     layout: Option<&MaterialParameterLayout>,
@@ -719,6 +777,7 @@ fn compile(
     })
 }
 
+#[cfg(feature = "shader-reflect")]
 fn wgsl_location(source: &str, span: Span) -> String {
     let location = span.location(source);
     format!(
@@ -727,6 +786,7 @@ fn wgsl_location(source: &str, span: Span) -> String {
     )
 }
 
+#[cfg(feature = "shader-reflect")]
 fn write_shader(
     writer: &mut impl fmt::Write,
     authored: &str,
@@ -753,6 +813,7 @@ fn write_shader(
     writer.write_str(authored)
 }
 
+#[cfg(feature = "shader-reflect")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
     Vertex,
@@ -762,6 +823,7 @@ enum Hook {
     Lighting,
 }
 
+#[cfg(feature = "shader-reflect")]
 impl Hook {
     const ALL: [Self; 5] = [
         Self::Vertex,
@@ -855,6 +917,7 @@ impl Hook {
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 fn invalid_vertex_sample(module: &Module, hook: Handle<Function>) -> Option<Span> {
     let mut visited = vec![false; module.functions.len()];
     let mut pending = vec![hook];
@@ -879,6 +942,7 @@ fn invalid_vertex_sample(module: &Module, hook: Handle<Function>) -> Option<Span
     None
 }
 
+#[cfg(feature = "shader-reflect")]
 fn find_statement_span(block: &Block, mut matches: impl FnMut(&Statement) -> bool) -> Option<Span> {
     let mut found = None;
     visit_statements(block, &mut |statement, span| {
@@ -889,6 +953,7 @@ fn find_statement_span(block: &Block, mut matches: impl FnMut(&Statement) -> boo
     found
 }
 
+#[cfg(feature = "shader-reflect")]
 fn visit_statements(block: &Block, visit: &mut impl FnMut(&Statement, Span)) {
     let mut pending = vec![block.span_iter()];
     while let Some(statements) = pending.last_mut() {
@@ -915,6 +980,6 @@ fn visit_statements(block: &Block, visit: &mut impl FnMut(&Statement, Span)) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shader-reflect"))]
 #[path = "../tests/unit/material3d.rs"]
 mod tests;

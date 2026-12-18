@@ -11,6 +11,7 @@ mod private_audit;
 mod private_scale;
 #[path = "extension_render_tests/pso.rs"]
 mod pso;
+#[cfg(feature = "shader-reflect")]
 #[path = "extension_render_tests/scene_color_graph.rs"]
 mod scene_color_graph;
 
@@ -54,6 +55,7 @@ fn target_only_planning_extracts_material_edits_at_the_same_world_tick() {
 
 #[test]
 #[ignore = "requires a Vulkan or DX12 GPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
     use nara_asset::Assets;
     use nara_render_core::gpu::{RenderViewPass, ViewGraph};

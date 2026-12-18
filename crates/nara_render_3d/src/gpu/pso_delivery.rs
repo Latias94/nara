@@ -3,7 +3,9 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
 };
 
-use nara_asset::{AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource};
+#[cfg(feature = "shader-reflect")]
+use nara_asset::{AssetLoadError, NpakEntryKind};
+use nara_asset::{AssetProductRef, RuntimeAssetSource};
 use nara_pbr_shader::{Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry};
 use nara_render_core::gpu::{GpuContext, GpuEpoch, RenderPassRegistry, WgpuRenderError};
 
@@ -44,10 +46,13 @@ impl From<PsoManifestEntry> for WarmMaterial {
 
 pub(super) struct StartupPrewarm {
     inventory: HashMap<WarmMaterial, Vec<PsoManifestEntry>>,
+    #[cfg(feature = "shader-reflect")]
     source: Option<RuntimeAssetSource>,
+    #[cfg(feature = "shader-reflect")]
     unresolved: BTreeSet<AssetProductRef>,
     shaders: HashMap<AssetProductRef, Material3dShaderAsset>,
     target: RefCell<Planned>,
+    #[cfg(feature = "shader-reflect")]
     waiting: HashMap<AssetProductRef, Vec<(ViewDemand, PsoManifestEntry)>>,
     epoch: Option<GpuEpoch>,
     capacity: super::pipeline::WarmCapacity,
@@ -82,11 +87,12 @@ impl StartupPrewarm {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm"), feature = "shader-reflect"))]
     pub(super) fn shader_counts(&self) -> (usize, usize) {
         (self.shaders.len(), self.unresolved.len())
     }
 
+    #[cfg(feature = "shader-reflect")]
     fn resolve_resident(&mut self) {
         let Some(source) = &self.source else {
             return;
@@ -116,8 +122,8 @@ impl StartupPrewarm {
 }
 
 impl Gpu3dPass {
-    /// Queues a delivered manifest for each GPU epoch and newly resident custom shaders.
-    /// Only resident products are read so segmented builds keep their on-demand loading policy.
+    /// Queues stock pipelines for each GPU epoch. With `shader-reflect` it also queues custom
+    /// pipelines as their validated shaders become resident.
     pub fn set_pso_manifest(&mut self, manifest: PsoManifest, source: &RuntimeAssetSource) {
         self.install_pso_manifest(manifest, Some(source.clone()), HashMap::new());
     }
@@ -139,6 +145,9 @@ impl Gpu3dPass {
         preloaded: HashMap<AssetProductRef, Material3dShaderAsset>,
     ) {
         self.clear_prewarming();
+        #[cfg(not(feature = "shader-reflect"))]
+        let _ = source;
+        #[cfg(feature = "shader-reflect")]
         let mut unresolved: BTreeSet<_> = manifest
             .entries()
             .iter()
@@ -147,6 +156,14 @@ impl Gpu3dPass {
         let mut inventory = HashMap::<_, Vec<_>>::new();
         let mut expected_digests = HashMap::new();
         for &row in manifest.entries() {
+            #[cfg(not(feature = "shader-reflect"))]
+            if let Some(reference) = row.custom_shader
+                && preloaded.get(&reference).is_none_or(|shader| {
+                    Some(shader.compiled().digest()) != row.shader_digest
+                })
+            {
+                continue;
+            }
             if row.custom_shader.is_none() || row.shader_digest.is_some() {
                 inventory
                     .entry(WarmMaterial::from(row))
@@ -160,16 +177,20 @@ impl Gpu3dPass {
         let mut shaders = HashMap::new();
         for (reference, shader) in preloaded {
             if expected_digests.get(&reference) == Some(&shader.compiled().digest()) {
+                #[cfg(feature = "shader-reflect")]
                 unresolved.remove(&reference);
                 shaders.insert(reference, shader);
             }
         }
         self.startup_prewarm = Some(StartupPrewarm {
             inventory,
+            #[cfg(feature = "shader-reflect")]
             source,
+            #[cfg(feature = "shader-reflect")]
             unresolved,
             shaders,
             target: RefCell::default(),
+            #[cfg(feature = "shader-reflect")]
             waiting: HashMap::new(),
             epoch: None,
             capacity: Default::default(),
@@ -198,6 +219,7 @@ impl Gpu3dPass {
         if gpu.is_lost() {
             return Err(WgpuRenderError::DeviceLost);
         }
+        #[cfg(feature = "shader-reflect")]
         prewarm.resolve_resident();
         let target = prewarm.target.get_mut();
         if prewarm.epoch != Some(gpu.epoch()) {
@@ -206,6 +228,7 @@ impl Gpu3dPass {
             prewarm.queue.clear();
             prewarm.completed = 0;
             prewarm.total = 0;
+            #[cfg(feature = "shader-reflect")]
             prewarm.waiting.clear();
             target.pending.clone_from(&target.seen);
         }
@@ -243,6 +266,7 @@ impl Gpu3dPass {
                     }
                     let indirect =
                         self.prepare_prewarm(gpu, &entries, &prewarm_target, Some(demand))?;
+                    #[cfg(feature = "shader-reflect")]
                     for &row in &entries {
                         if let Some(reference) = row.custom_shader
                             && prewarm.unresolved.contains(&reference)

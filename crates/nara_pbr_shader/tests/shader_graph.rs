@@ -1,10 +1,10 @@
 use nara_core::{Vec2, Vec3, Vec4};
 use nara_pbr_shader::{
-    MATERIAL_3D_HOOK_ABI_VERSION, Material3dOptions,
-    binding_budget::assert_webgpu_core,
-    compile_material_3d,
+    MATERIAL_3D_HOOK_ABI_VERSION,
     shader_graph::{ShaderNodeOp::*, *},
 };
+#[cfg(feature = "shader-reflect")]
+use nara_pbr_shader::{Material3dOptions, binding_budget::assert_webgpu_core, compile_material_3d};
 fn p(i: u32) -> ShaderPortRef {
     ShaderNodeId(i).into()
 }
@@ -73,6 +73,7 @@ fn stylized() -> ShaderGraphIr {
         Time,
     ])
 }
+#[cfg(feature = "shader-reflect")]
 fn compile(source: &str) -> nara_pbr_shader::CompiledMaterial3d {
     let options = Material3dOptions {
         vertex_bounds_padding: 1.,
@@ -93,11 +94,14 @@ fn webgpu_core_wind_fresnel_two_texture_graph() {
     assert_eq!(text, graph.emit_wesl().unwrap());
     assert!(!text.contains("p31") && !text.contains("1234") && !text.contains("time_seconds"));
     assert_eq!(text.matches("let n6:").count(), 1);
-    let shader = compile(&text);
-    assert!(shader.hooks().surface_override && shader.hooks().vertex_displace);
-    assert_eq!(shader.resource_layout().bindings().len(), 4);
-    assert_eq!(shader.resource_layout().uniform_size(), Some(16));
-    assert!(shader.previous_parameters_binding().is_some());
+    #[cfg(feature = "shader-reflect")]
+    {
+        let shader = compile(&text);
+        assert!(shader.hooks().surface_override && shader.hooks().vertex_displace);
+        assert_eq!(shader.resource_layout().bindings().len(), 4);
+        assert_eq!(shader.resource_layout().uniform_size(), Some(16));
+        assert!(shader.previous_parameters_binding().is_some());
+    }
 }
 #[cfg(feature = "shader-wesl")]
 #[test]
@@ -159,6 +163,7 @@ fn math_graph() -> ShaderGraphIr {
 fn vertex_samples_use_explicit_lod_and_all_math_is_typed() {
     let text = math_graph().emit_wesl().unwrap();
     assert!(text.contains("textureSampleLevel"));
+    #[cfg(feature = "shader-reflect")]
     assert!(!compile(&text).hooks().surface_override);
 }
 #[test]
@@ -176,6 +181,7 @@ fn forward_edges_are_sorted_and_equivalent_subexpressions_shared() {
     assert_eq!(text.matches("sin(").count(), 1);
     assert_eq!(text.matches("input.world_position").count(), 1);
     assert!(text.contains("n2 + n2"));
+    #[cfg(feature = "shader-reflect")]
     assert!(compile(&text).resource_layout().bindings().is_empty());
 }
 #[test]
@@ -308,7 +314,11 @@ fn constant_domains_are_checked_per_lane_in_topological_order() {
         Pow(p(0), p(1)),
         VertexDisplaceOutput { world_offset: p(2) },
     ]);
-    compile(&valid.emit_wesl().unwrap());
+    let source = valid.emit_wesl().unwrap();
+    #[cfg(feature = "shader-reflect")]
+    compile(&source);
+    #[cfg(not(feature = "shader-reflect"))]
+    assert!(source.contains("vertex_displace"));
 }
 fn dynamic_math() -> ShaderGraphIr {
     graph([
@@ -337,6 +347,7 @@ fn webgpu_core_dynamic_domains_and_opposite_normal_fallback() {
     assert!(text.contains("inverseSqrt(max(len2, 1e-12))"));
     assert!(text.contains("graph_normalize3(mix(input.geometric_normal, input.world_normal, n6), input.geometric_normal)"));
     assert!(text.contains("view.eye.w != 0.0), -view.forward.xyz)"));
+    #[cfg(feature = "shader-reflect")]
     compile(&text);
 }
 

@@ -14,8 +14,12 @@ mod reload;
 #[cfg(feature = "shader-wesl")]
 mod wesl;
 
-#[cfg(any(feature = "material", feature = "shader-wesl"))]
+#[cfg(feature = "shader-reflect")]
 pub use nara_shader_build::{MAX_SHADER_SOURCE_BYTES, uniformity, wgsl};
+
+/// Maximum WGSL module size shared by Cook and the runtime.
+#[cfg(not(feature = "shader-reflect"))]
+pub const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
 
 #[cfg(all(
     feature = "authoring",
@@ -30,8 +34,11 @@ pub use self::import::{
 pub use self::post_process::PostProcessShaderLoader;
 #[cfg(feature = "material")]
 pub use self::post_process::{
-    PostProcessShaderAsset, PostProcessShaderError, validate_post_process_wgsl,
+    POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture,
+    PostProcessShaderAsset, PostProcessShaderError,
 };
+#[cfg(all(feature = "material", feature = "shader-reflect"))]
+pub use self::post_process::validate_post_process_wgsl;
 #[cfg(feature = "runtime")]
 pub use self::reload::ShaderAssetFailure;
 #[cfg(feature = "shader-wesl")]
