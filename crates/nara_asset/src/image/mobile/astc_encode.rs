@@ -3,7 +3,10 @@
 type Color = [u8; 4];
 
 fn error(a: Color, b: Color) -> u32 {
-    a.into_iter().zip(b).map(|(x, y)| u32::from(x.abs_diff(y)).pow(2)).sum()
+    a.into_iter()
+        .zip(b)
+        .map(|(x, y)| u32::from(x.abs_diff(y)).pow(2))
+        .sum()
 }
 
 fn void_extent(color: Color) -> [u8; 16] {
@@ -83,10 +86,12 @@ pub(super) fn encode_astc_4x4_block(rgba_4x4: &[u8; 64], srgb: bool) -> [u8; 16]
         quantized.swap(0, 1);
     }
     let codes = quantized.map(|color| color.map(|(code, _)| code));
-    let [lo, hi] = quantized.map(|color| color.map(|(_, v)| {
-        let v = u32::from(v);
-        if srgb { v * 256 + 128 } else { v * 257 }
-    }));
+    let [lo, hi] = quantized.map(|color| {
+        color.map(|(_, v)| {
+            let v = u32::from(v);
+            if srgb { v * 256 + 128 } else { v * 257 }
+        })
+    });
     // Mode 0x242 has 16 four-bit weights, leaving 47 bits for eight endpoints.
     let palette: [Color; 16] = std::array::from_fn(|index| {
         let bits = index as u32;
@@ -96,7 +101,9 @@ pub(super) fn encode_astc_4x4_block(rgba_4x4: &[u8; 64], srgb: bool) -> [u8; 16]
     });
     let mut weights = 0u128;
     for (i, &pixel) in pixels.iter().enumerate() {
-        let index = (0..16).min_by_key(|&j| error(pixel, palette[j])).expect("nonempty palette");
+        let index = (0..16)
+            .min_by_key(|&j| error(pixel, palette[j]))
+            .expect("nonempty palette");
         weights |= (index as u128) << (4 * i);
     }
     let header = 0x242u128 | (12 << 13);

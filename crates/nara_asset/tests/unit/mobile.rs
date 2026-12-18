@@ -97,7 +97,10 @@ fn astc_direct_endpoints_preserve_opposing_channels_and_weight_order() {
 fn round_trip(format: ImageFormat, extent: ImageExtent, pixels: &[u8]) -> Vec<u8> {
     let bytes = encode_rgba8_to_mobile_mip(format, extent, pixels).unwrap();
     assert_eq!(bytes.len(), mip_byte_len(extent, format).unwrap());
-    let mip = ImageMip { extent, bytes: &bytes };
+    let mip = ImageMip {
+        extent,
+        bytes: &bytes,
+    };
     let decoded = decode_block_compressed_to_rgba8(format, mip).unwrap();
     assert_eq!(decoded.len(), pixels.len());
     decoded
@@ -117,18 +120,31 @@ fn smooth_color_and_alpha_ramps_exceed_thirty_db_per_channel() {
                     let pixel = if alpha_only {
                         [33, 99, 165, ((x + 2 * y) * 255 / 117) as u8]
                     } else {
-                        [(x * 255 / 39) as u8, (y * 255 / 39) as u8, ((x + y) * 255 / 78) as u8, 255]
+                        [
+                            (x * 255 / 39) as u8,
+                            (y * 255 / 39) as u8,
+                            ((x + y) * 255 / 78) as u8,
+                            255,
+                        ]
                     };
                     pixels.extend_from_slice(&pixel);
                 }
             }
             let decoded = round_trip(format, extent, &pixels);
             for c in 0..4 {
-                let squared_error: f64 = pixels.iter().zip(&decoded).skip(c).step_by(4)
-                    .map(|(&a, &b)| f64::from(a.abs_diff(b)).powi(2)).sum();
+                let squared_error: f64 = pixels
+                    .iter()
+                    .zip(&decoded)
+                    .skip(c)
+                    .step_by(4)
+                    .map(|(&a, &b)| f64::from(a.abs_diff(b)).powi(2))
+                    .sum();
                 let mse = squared_error / extent.pixel_count() as f64;
                 let psnr = 10.0 * (255.0 * 255.0 / mse).log10();
-                assert!(psnr > 30.0, "{format:?}, alpha_only={alpha_only}, channel {c}: {psnr} dB");
+                assert!(
+                    psnr > 30.0,
+                    "{format:?}, alpha_only={alpha_only}, channel {c}: {psnr} dB"
+                );
             }
         }
     }
@@ -161,7 +177,10 @@ fn partial_blocks_replicate_the_last_texel_before_cropping() {
         for extent in [ImageExtent::new(1, 1), ImageExtent::new(5, 7)] {
             let mut pixels = Vec::new();
             let mut padded = Vec::new();
-            let aligned = ImageExtent::new(extent.width.next_multiple_of(4), extent.height.next_multiple_of(4));
+            let aligned = ImageExtent::new(
+                extent.width.next_multiple_of(4),
+                extent.height.next_multiple_of(4),
+            );
             for y in 0..aligned.height {
                 for x in 0..aligned.width {
                     let u = x.min(extent.width - 1);
@@ -179,7 +198,12 @@ fn partial_blocks_replicate_the_last_texel_before_cropping() {
                 encode_rgba8_to_mobile_mip(format, aligned, &padded).unwrap()
             );
             let decoded = round_trip(format, extent, &pixels);
-            assert!(pixels.iter().zip(decoded).all(|(&a, b)| a.abs_diff(b) <= 16));
+            assert!(
+                pixels
+                    .iter()
+                    .zip(decoded)
+                    .all(|(&a, b)| a.abs_diff(b) <= 16)
+            );
         }
     }
 }
@@ -188,8 +212,14 @@ fn partial_blocks_replicate_the_last_texel_before_cropping() {
 fn encoding_rejects_invalid_formats_buffer_lengths_and_resource_limits() {
     for format in [Rgba8, Bc4, Bc7, Astc6x6Unorm, Astc8x8UnormSrgb] {
         let unsupported = Error::UnsupportedBlockCodec { format };
-        assert_eq!(encode_mobile_block_rgba8(format, &[0; 64], &mut [0; 16]), Err(unsupported));
-        assert_eq!(encode_rgba8_to_mobile_mip(format, ImageExtent::new(1, 1), &[0; 4]), Err(unsupported));
+        assert_eq!(
+            encode_mobile_block_rgba8(format, &[0; 64], &mut [0; 16]),
+            Err(unsupported)
+        );
+        assert_eq!(
+            encode_rgba8_to_mobile_mip(format, ImageExtent::new(1, 1), &[0; 4]),
+            Err(unsupported)
+        );
     }
     for format in ENCODABLE {
         let size = format.bytes_per_block() as usize;
@@ -202,13 +232,28 @@ fn encoding_rejects_invalid_formats_buffer_lengths_and_resource_limits() {
             assert_eq!(block, [99; 17]);
         }
         let extent = ImageExtent::new(0, 1);
-        assert_eq!(encode_rgba8_to_mobile_mip(format, extent, &[]), Err(Error::ZeroExtent { extent }));
-        for extent in [ImageExtent::new(MAX_IMPORT_DIMENSION + 1, 1), ImageExtent::new(4096, 4097)] {
-            assert_eq!(encode_rgba8_to_mobile_mip(format, extent, &[]), Err(Error::MipExtentLimit { extent }));
+        assert_eq!(
+            encode_rgba8_to_mobile_mip(format, extent, &[]),
+            Err(Error::ZeroExtent { extent })
+        );
+        for extent in [
+            ImageExtent::new(MAX_IMPORT_DIMENSION + 1, 1),
+            ImageExtent::new(4096, 4097),
+        ] {
+            assert_eq!(
+                encode_rgba8_to_mobile_mip(format, extent, &[]),
+                Err(Error::MipExtentLimit { extent })
+            );
         }
         let extent = ImageExtent::new(5, 7);
-        assert_eq!(encode_rgba8_to_mobile_mip(format, extent, &[0; 139]),
-            Err(Error::PixelLengthMismatch { extent, expected: 140, actual: 139 }));
+        assert_eq!(
+            encode_rgba8_to_mobile_mip(format, extent, &[0; 139]),
+            Err(Error::PixelLengthMismatch {
+                extent,
+                expected: 140,
+                actual: 139
+            })
+        );
     }
 }
 

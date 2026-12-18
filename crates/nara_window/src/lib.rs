@@ -27,7 +27,9 @@ pub use platform_services::{
     PlatformMemoryWarning, PlatformServiceState,
 };
 #[cfg(feature = "runtime")]
-pub use platform_services::{push_audio_focus_event, push_memory_warning, push_platform_lifecycle_event};
+pub use platform_services::{
+    push_audio_focus_event, push_memory_warning, push_platform_lifecycle_event,
+};
 #[cfg(feature = "runtime")]
 mod runtime;
 

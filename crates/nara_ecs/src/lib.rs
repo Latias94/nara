@@ -223,7 +223,7 @@ mod tests {
         assert!(world.despawn(parent));
         assert!(world.get_entity(a).is_err() && world.get_entity(b).is_err());
 
-        let other = world.spawn(related!(Children [ChildA])).id();
+        let other = world.spawn(related!(Children[ChildA])).id();
         assert_eq!(world.get::<Children>(other).unwrap().len(), 1);
         let single = world.spawn(Children::spawn_one(ChildB)).id();
         let child = world.get::<Children>(single).unwrap()[0];

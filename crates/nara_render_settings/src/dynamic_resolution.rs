@@ -109,22 +109,24 @@ impl DynamicResolutionController {
         let max = finite(config.max_scale, defaults.max_scale).clamp(min, 1.0);
         self.scale = self.scale.clamp(min, max);
         let alpha = finite(config.ema_alpha, defaults.ema_alpha).clamp(0.0, 1.0);
-        let ema = self.ema_ms.map_or(gpu_ms, |previous| {
-            previous + alpha * (gpu_ms - previous)
-        });
+        let ema = self
+            .ema_ms
+            .map_or(gpu_ms, |previous| previous + alpha * (gpu_ms - previous));
         self.ema_ms = Some(ema);
         if self.cooldown > 0 {
             self.cooldown -= 1;
             return self.scale;
         }
 
-        let target = if config.target_frame_time_ms.is_finite() && config.target_frame_time_ms > 0.0 {
+        let target = if config.target_frame_time_ms.is_finite() && config.target_frame_time_ms > 0.0
+        {
             config.target_frame_time_ms
         } else {
             defaults.target_frame_time_ms
         };
         let headroom = finite(config.headroom_ratio, defaults.headroom_ratio).clamp(0.0, 1.0);
-        let hysteresis = finite(config.hysteresis_ratio, defaults.hysteresis_ratio).clamp(0.0, headroom);
+        let hysteresis =
+            finite(config.hysteresis_ratio, defaults.hysteresis_ratio).clamp(0.0, headroom);
         let next = if ema > target * headroom {
             self.scale - finite(config.step_down, defaults.step_down).max(0.0)
         } else if ema < target * (headroom - hysteresis) {
@@ -146,12 +148,18 @@ mod tests {
     use super::*;
 
     fn enabled() -> DynamicResolutionConfig {
-        DynamicResolutionConfig { enabled: true, ..Default::default() }
+        DynamicResolutionConfig {
+            enabled: true,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn sustained_load_and_recovery_reach_both_limits() {
-        let config = DynamicResolutionConfig { max_scale: 0.9, ..enabled() };
+        let config = DynamicResolutionConfig {
+            max_scale: 0.9,
+            ..enabled()
+        };
         let mut controller = DynamicResolutionController::default();
         for _ in 0..240 {
             let before = controller.current_scale();
@@ -186,7 +194,11 @@ mod tests {
 
     #[test]
     fn cooldown_tracks_valid_samples_and_disabled_resets_history() {
-        let config = DynamicResolutionConfig { cooldown_frames: 2, ema_alpha: 0.5, ..enabled() };
+        let config = DynamicResolutionConfig {
+            cooldown_frames: 2,
+            ema_alpha: 0.5,
+            ..enabled()
+        };
         let mut controller = DynamicResolutionController::default();
         let scale = controller.record_gpu_frame_ms(&config, 32.0);
         for ms in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
@@ -198,7 +210,10 @@ mod tests {
         assert_eq!(controller.record_gpu_frame_ms(&config, 0.0), scale);
         assert_eq!(controller.ema_frame_time_ms(), Some(8.0));
         assert!(controller.record_gpu_frame_ms(&config, 0.0) > scale);
-        assert_eq!(controller.record_gpu_frame_ms(&DynamicResolutionConfig::default(), f32::NAN), 1.0);
+        assert_eq!(
+            controller.record_gpu_frame_ms(&DynamicResolutionConfig::default(), f32::NAN),
+            1.0
+        );
         assert_eq!(controller.ema_frame_time_ms(), None);
         assert_eq!(controller.record_gpu_frame_ms(&config, 32.0), scale);
     }
@@ -218,7 +233,11 @@ mod tests {
         assert_eq!(controller.record_gpu_frame_ms(&config, 22.0), 0.25);
         assert_eq!(controller.scaled_extent(1920, 1080), (480, 270));
         assert_eq!(controller.scaled_extent(2, 3), (1, 1));
-        let config = DynamicResolutionConfig { min_scale: 2.0, max_scale: f32::NAN, ..config };
+        let config = DynamicResolutionConfig {
+            min_scale: 2.0,
+            max_scale: f32::NAN,
+            ..config
+        };
         assert_eq!(controller.record_gpu_frame_ms(&config, 30.0), 1.0);
         for tier in RenderQualityTier::ALL {
             let config = tier.dynamic_resolution_defaults();

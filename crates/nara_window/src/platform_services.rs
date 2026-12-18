@@ -106,7 +106,9 @@ mod delivery {
         if !world.contains_resource::<PlatformServiceState>() {
             return Err(missing::<PlatformServiceState>().into());
         }
-        let mut pending = world.get_resource_mut::<Pending>().ok_or_else(missing::<Pending>)?;
+        let mut pending = world
+            .get_resource_mut::<Pending>()
+            .ok_or_else(missing::<Pending>)?;
         let events = queue(&mut pending);
         if events.len() >= MAX_PENDING_WINDOW_EVENTS {
             return Err(WindowDriverEventError::CapacityExceeded);
@@ -167,7 +169,9 @@ mod delivery {
 #[cfg(all(test, feature = "runtime"))]
 mod tests {
     use super::*;
-    use crate::{WindowDriverEventError, WindowPlugin, WindowSet, runtime::MAX_PENDING_WINDOW_EVENTS};
+    use crate::{
+        WindowDriverEventError, WindowPlugin, WindowSet, runtime::MAX_PENDING_WINDOW_EVENTS,
+    };
     use nara_app::{App, CoreStage};
     use nara_ecs::{IntoScheduleConfigs, MessageReader, Messages, Res};
     use std::time::Duration;
@@ -175,7 +179,10 @@ mod tests {
     #[test]
     fn first_publishes_ordered_messages_and_latest_state_together() {
         let mut app = App::new();
-        app.add_plugin(WindowPlugin { primary_window: None }).unwrap();
+        app.add_plugin(WindowPlugin {
+            primary_window: None,
+        })
+        .unwrap();
         app.add_systems(
             CoreStage::First,
             (|state: Res<PlatformServiceState>,
@@ -190,19 +197,35 @@ mod tests {
                     [MemoryPressureLevel::Warning, MemoryPressureLevel::Critical]
                 );
                 assert_eq!(audio.read().next().unwrap().state, AudioFocusState::Duck);
-                assert_eq!(lifecycle.read().next(), Some(&PlatformLifecycleEvent::Suspended));
-            }).after(WindowSet::ApplyEvents),
-        ).unwrap();
+                assert_eq!(
+                    lifecycle.read().next(),
+                    Some(&PlatformLifecycleEvent::Suspended)
+                );
+            })
+            .after(WindowSet::ApplyEvents),
+        )
+        .unwrap();
         let world = app.world_mut().unwrap();
         push_memory_warning(world, MemoryPressureLevel::Warning).unwrap();
         push_memory_warning(world, MemoryPressureLevel::Critical).unwrap();
         push_audio_focus_event(world, AudioFocusState::Duck).unwrap();
         push_platform_lifecycle_event(world, PlatformLifecycleEvent::Suspended).unwrap();
-        assert_eq!(*world.resource::<PlatformServiceState>(), PlatformServiceState::default());
-        assert!(world.resource::<Messages<PlatformMemoryWarning>>().is_empty());
+        assert_eq!(
+            *world.resource::<PlatformServiceState>(),
+            PlatformServiceState::default()
+        );
+        assert!(
+            world
+                .resource::<Messages<PlatformMemoryWarning>>()
+                .is_empty()
+        );
         app.step_fixed(Duration::from_millis(16)).unwrap();
         assert!(app.world().resource::<PlatformServiceState>().is_foreground);
-        assert!(app.world().resource::<Messages<PlatformMemoryWarning>>().is_empty());
+        assert!(
+            app.world()
+                .resource::<Messages<PlatformMemoryWarning>>()
+                .is_empty()
+        );
         app.update_with_delta(Duration::ZERO).unwrap();
         assert!(!app.world().resource::<PlatformServiceState>().is_foreground);
     }
@@ -220,24 +243,40 @@ mod tests {
         for _ in 0..MAX_PENDING_WINDOW_EVENTS {
             push_memory_warning(world, MemoryPressureLevel::Warning).unwrap();
             push_audio_focus_event(world, AudioFocusState::LostTransient).unwrap();
-            push_platform_lifecycle_event(world, PlatformLifecycleEvent::EnteringBackground).unwrap();
+            push_platform_lifecycle_event(world, PlatformLifecycleEvent::EnteringBackground)
+                .unwrap();
         }
         let full = Err(WindowDriverEventError::CapacityExceeded);
-        assert_eq!(push_memory_warning(world, MemoryPressureLevel::Normal), full);
+        assert_eq!(
+            push_memory_warning(world, MemoryPressureLevel::Normal),
+            full
+        );
         assert_eq!(push_audio_focus_event(world, AudioFocusState::Lost), full);
-        assert_eq!(push_platform_lifecycle_event(world, PlatformLifecycleEvent::Resumed), full);
+        assert_eq!(
+            push_platform_lifecycle_event(world, PlatformLifecycleEvent::Resumed),
+            full
+        );
         app.update_with_delta(Duration::ZERO).unwrap();
         let world = app.world_mut().unwrap();
-        assert_eq!(world.resource::<Messages<PlatformLifecycleEvent>>().len(), MAX_PENDING_WINDOW_EVENTS);
-        assert_eq!(*world.resource::<PlatformServiceState>(), PlatformServiceState {
-            memory_pressure: MemoryPressureLevel::Warning,
-            audio_focus: AudioFocusState::LostTransient,
-            is_foreground: false,
-        });
+        assert_eq!(
+            world.resource::<Messages<PlatformLifecycleEvent>>().len(),
+            MAX_PENDING_WINDOW_EVENTS
+        );
+        assert_eq!(
+            *world.resource::<PlatformServiceState>(),
+            PlatformServiceState {
+                memory_pressure: MemoryPressureLevel::Warning,
+                audio_focus: AudioFocusState::LostTransient,
+                is_foreground: false,
+            }
+        );
         push_memory_warning(world, MemoryPressureLevel::Normal).unwrap();
         push_audio_focus_event(world, AudioFocusState::Gained).unwrap();
         push_platform_lifecycle_event(world, PlatformLifecycleEvent::EnteringForeground).unwrap();
         app.update_with_delta(Duration::ZERO).unwrap();
-        assert_eq!(*app.world().resource::<PlatformServiceState>(), PlatformServiceState::default());
+        assert_eq!(
+            *app.world().resource::<PlatformServiceState>(),
+            PlatformServiceState::default()
+        );
     }
 }

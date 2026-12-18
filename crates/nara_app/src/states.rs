@@ -319,14 +319,19 @@ mod tests {
         let grandchild = world.spawn(ChildOf(child)).id();
         let loading = world.spawn((Disabled, DespawnOnEnter("play"))).id();
         let label = world.spawn(ChildOf(loading)).id();
-        let keep = world.spawn((DespawnOnEnter("end"), DespawnOnExit("play"))).id();
+        let keep = world
+            .spawn((DespawnOnEnter("end"), DespawnOnExit("play")))
+            .id();
         world.resource_mut::<NextState<&str>>().set("menu");
         app.update_with_delta(Duration::ZERO).unwrap();
         assert!(app.world().get_entity(initial).is_err());
         for id in [menu, child, grandchild, loading, label, keep] {
             assert!(app.world().get_entity(id).is_ok());
         }
-        app.world_mut().unwrap().resource_mut::<NextState<&str>>().set("play");
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NextState<&str>>()
+            .set("play");
         app.update_with_delta(Duration::ZERO).unwrap();
         for id in [menu, child, grandchild, loading, label] {
             assert!(app.world().get_entity(id).is_err());
@@ -348,12 +353,14 @@ mod tests {
         app.add_systems(OnExit(0u8), move |world: &mut World| {
             assert!(world.get_entity(exiting).is_ok());
             assert!(world.get_entity(entering).is_ok());
-        }).unwrap();
+        })
+        .unwrap();
         app.add_systems(OnEnter(1u8), move |world: &mut World| {
             assert!(world.get_entity(exiting).is_err());
             assert!(world.get_entity(entering).is_err());
             world.spawn(DespawnOnEnter(1u8));
-        }).unwrap();
+        })
+        .unwrap();
         app.step_fixed(Duration::from_millis(16)).unwrap();
         let world = app.world_mut().unwrap();
         assert_eq!(world.query::<&DespawnOnEnter<u8>>().iter(world).count(), 1);

@@ -56,12 +56,17 @@ pub fn encode_rgba8_to_mobile_mip(
     validate_mip(extent, ImageFormat::Rgba8, rgba)?;
     let size = mip_byte_len(extent, format)?;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| Error::AllocationFailed { bytes: size })?;
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| Error::AllocationFailed { bytes: size })?;
     bytes.resize(size, 0);
     let (width, height) = (extent.width as usize, extent.height as usize);
     let columns = width.div_ceil(4);
     let mut tile = [0; 64];
-    for (index, block) in bytes.chunks_exact_mut(format.bytes_per_block() as usize).enumerate() {
+    for (index, block) in bytes
+        .chunks_exact_mut(format.bytes_per_block() as usize)
+        .enumerate()
+    {
         let (left, top) = (index % columns * 4, index / columns * 4);
         for (i, pixel) in tile.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = (left + i % 4).min(width - 1);

@@ -46,7 +46,11 @@ fn solid(color: Rgb) -> [u8; 8] {
         let [r, g, b] = color.map(|v| (v / 17) as u8);
         let red = ((r & 12) << 1) | (r & 3);
         // Force the differential red component to overflow in the appropriate direction.
-        let red = if (red >> 3) + (red & 3) < 4 { red | 4 } else { red | 0xe0 };
+        let red = if (red >> 3) + (red & 3) < 4 {
+            red | 4
+        } else {
+            red | 0xe0
+        };
         return [red, g << 4 | b, 0, 2, 0, 0, 0, 0];
     }
     let mut best = (i32::MAX, [0; 8]);
@@ -86,10 +90,15 @@ impl Half {
     // For a fixed base, exhaust all eight tables and all four selectors per texel.
     fn fit(&self, base: Rgb, five: bool) -> Fit {
         let expanded = expand(base, five);
-        let mut best = Fit { cost: i32::MAX, base, table: 0, selectors: 0 };
+        let mut best = Fit {
+            cost: i32::MAX,
+            base,
+            table: 0,
+            selectors: 0,
+        };
         for (table, &[small, large]) in MODIFIERS.iter().enumerate() {
-            let palette = [small, large, -small, -large]
-                .map(|d| expanded.map(|v| (v + d).clamp(0, 255)));
+            let palette =
+                [small, large, -small, -large].map(|d| expanded.map(|v| (v + d).clamp(0, 255)));
             let mut cost = 0;
             let mut selectors = 0;
             for &(pixel, bit) in &self.pixels {
@@ -108,7 +117,12 @@ impl Half {
                 selectors |= ((index & 1) | ((index & 2) << 15)) << bit;
             }
             if cost < best.cost {
-                best = Fit { cost, base, table: table as u64, selectors };
+                best = Fit {
+                    cost,
+                    base,
+                    table: table as u64,
+                    selectors,
+                };
             }
         }
         best
@@ -159,13 +173,17 @@ pub(super) fn encode_etc2_rgb8_block(rgba_4x4: &[u8; 64]) -> [u8; 8] {
         });
         consider(&mut best, a, b, false, flip);
 
-        let [first, second] = halves.each_ref().map(|half| {
-            [0, -4, 4].map(|offset| half.fit(quantize(half.mean, offset, true), true))
-        });
+        let [first, second] = halves
+            .each_ref()
+            .map(|half| [0, -4, 4].map(|offset| half.fit(quantize(half.mean, offset, true), true)));
         for a in first {
             for b in second {
                 // Overflow switches the decoder to T, H or planar mode.
-                if a.base.into_iter().zip(b.base).all(|(x, y)| (-4..=3).contains(&(y - x))) {
+                if a.base
+                    .into_iter()
+                    .zip(b.base)
+                    .all(|(x, y)| (-4..=3).contains(&(y - x)))
+                {
                     consider(&mut best, a, b, true, flip);
                 }
             }
@@ -197,7 +215,8 @@ fn encode_alpha(rgba: &[u8; 64]) -> [u8; 8] {
                     let delta = if i < 4 { -1 - m } else { m };
                     (base + multiplier * delta).clamp(0, 255)
                 });
-                let mut bits = (base as u64) << 56 | (multiplier as u64) << 52 | (table as u64) << 48;
+                let mut bits =
+                    (base as u64) << 56 | (multiplier as u64) << 52 | (table as u64) << 48;
                 let mut cost = 0;
                 for (i, &value) in values.iter().enumerate() {
                     let mut nearest = (i32::MAX, 0);
