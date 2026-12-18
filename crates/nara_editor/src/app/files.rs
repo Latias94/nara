@@ -1,11 +1,20 @@
 use nara_core::vfs::VfsPath;
 
 use super::*;
+use anyhow::{Context as _, ensure};
+use fret_host::services::{FileDialogOutcome, FileDialogRequest, FileDialogRequestId, FileFilter};
+
+pub(super) struct PendingDialog {
+    id: FileDialogRequestId,
+    action: FileAction,
+    document: Option<nara_editor_core::DocumentStamp>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FileAction {
     OpenProject,
-    SaveUntitled,
+    OpenScene,
+    SaveAs,
     DiscardUntitled,
 }
 
@@ -26,10 +35,91 @@ pub(super) fn seed_file_dialog(store: &mut DataStore) {
 
 impl EditorApp {
     pub(super) fn show_file_dialog(&mut self, action: FileAction) {
-        self.file_dialog = Some(FileDialog {
+        if self.pending_dialog.is_some() {
+            return;
+        }
+        if action != FileAction::DiscardUntitled {
+            match self.request_dialog(action) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => self.log_startup_warning(format!("File dialog failed: {error:#}")),
+            }
+        }
+        self.show_path_entry(action, String::new());
+    }
+
+    fn request_dialog(&mut self, action: FileAction) -> anyhow::Result<bool> {
+        let mut request = match action {
+            FileAction::OpenProject => {
+                FileDialogRequest::pick_folder().with_title("Open Project")?
+            }
+            FileAction::OpenScene => FileDialogRequest::open_file().with_title("Open Scene")?,
+            FileAction::SaveAs => FileDialogRequest::save_file()
+                .with_title("Save Scene As")?
+                .with_default_name("New.scene.ron")?,
+            FileAction::DiscardUntitled => return Ok(false),
+        };
+        if action != FileAction::OpenProject {
+            let ws = self.workspace.as_ref().context("No project")?;
+            request = request
+                .with_default_directory(ws.project.asset_directory())?
+                .with_filter(FileFilter::new("Nara Scene (*.scene.ron)", ["ron"])?);
+        }
+        let service = self.services.file_dialog();
+        if !service.is_supported(request.kind()) {
+            return Ok(false);
+        }
+        self.pending_dialog = Some(PendingDialog {
+            id: service.open(&request)?,
             action,
-            error: String::new(),
+            document: self.workspace.as_ref().map(|ws| ws.session().stamp()),
         });
+        Ok(true)
+    }
+
+    pub(super) fn poll_dialog(&mut self) -> bool {
+        for (id, outcome) in self.services.file_dialog().poll_outcomes() {
+            if !self.pending_dialog.as_ref().is_some_and(|d| d.id == id) {
+                continue;
+            }
+            let pending = self.pending_dialog.take().unwrap();
+            let action = pending.action;
+            if self.pending_close.is_some()
+                || pending.document != self.workspace.as_ref().map(|ws| ws.session().stamp())
+            {
+                self.log_startup_warning(
+                    "File dialog cancelled because the active document changed".into(),
+                );
+                return true;
+            }
+            match outcome {
+                FileDialogOutcome::Cancelled => {}
+                FileDialogOutcome::Selected(paths) => {
+                    let Some(path) = paths.first() else {
+                        return true;
+                    };
+                    if action == FileAction::OpenProject {
+                        if !self.open_project_dir(path) && self.workspace.is_none() {
+                            self.show_path_entry(
+                                action,
+                                "Could not open project. Choose a directory containing nara.toml."
+                                    .into(),
+                            );
+                        }
+                    } else if let Err(error) = self.edit_scene(action, path) {
+                        self.log_startup_warning(format!("Scene operation failed: {error:#}"));
+                    }
+                }
+                FileDialogOutcome::Unavailable => self.show_path_entry(action, String::new()),
+                FileDialogOutcome::Error(message) => self.show_path_entry(action, message),
+            }
+            return true;
+        }
+        false
+    }
+
+    fn show_path_entry(&mut self, action: FileAction, error: String) {
+        self.file_dialog = Some(FileDialog { action, error });
     }
 
     pub(super) fn sync_file_dialog(&self, store: &mut DataStore) {
@@ -41,8 +131,13 @@ impl EditorApp {
                     "Enter a directory containing nara.toml.",
                     "Open",
                 ),
-                FileAction::SaveUntitled => (
-                    "Save Untitled As",
+                FileAction::OpenScene => (
+                    "Open Scene",
+                    "Enter a .scene.ron path relative to the project's asset folder.",
+                    "Open",
+                ),
+                FileAction::SaveAs => (
+                    "Save Scene As",
                     "Enter a .scene.ron path relative to the project's asset folder.",
                     "Save",
                 ),
@@ -77,8 +172,9 @@ impl EditorApp {
                     }
                 }
                 action => {
-                    let result = self.edit_untitled(action, path);
+                    let result = self.edit_scene(action, Path::new(path));
                     if let Err(error) = result {
+                        self.log_startup_warning(format!("Scene operation failed: {error:#}"));
                         if let Some(dialog) = &mut self.file_dialog {
                             dialog.error = format!("{error:#}");
                         }
@@ -92,13 +188,38 @@ impl EditorApp {
         true
     }
 
-    fn edit_untitled(&mut self, action: FileAction, path: &str) -> anyhow::Result<()> {
+    fn edit_scene(&mut self, action: FileAction, path: &Path) -> anyhow::Result<()> {
         let Some(ws) = &mut self.workspace else {
             return Ok(());
         };
-        if action == FileAction::SaveUntitled {
-            let path = VfsPath::new(path)?;
-            ws.save_untitled_as(&path, self.inspector_panel.draft_count())?;
+        if matches!(action, FileAction::OpenScene | FileAction::SaveAs) {
+            ensure!(
+                !path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir)),
+                "Path traversal is not allowed"
+            );
+            let destination = ws.project.asset_directory().join(path);
+            let name = destination.file_name().context("Missing scene name")?;
+            let parent = destination
+                .parent()
+                .context("Missing scene folder")?
+                .canonicalize()?;
+            let relative: VfsPath = ws
+                .project
+                .relative_document_path(&parent.join(name))
+                .context("Choose a scene inside this project's assets directory")?;
+            ensure!(
+                nara_editor_core::AssetKind::of(&relative) == nara_editor_core::AssetKind::Scene,
+                "Expected a .scene.ron file"
+            );
+            if action == FileAction::SaveAs {
+                ws.save_scene_as(&relative, self.inspector_panel.draft_count())?;
+            } else {
+                ensure!(ws.open_asset(&relative), "Could not open {relative}");
+            }
+            self.viewport
+                .detect_scene_mode(ws.session().preview_scene());
         } else {
             anyhow::ensure!(
                 !self.inspector_panel.has_drafts(),
@@ -116,6 +237,9 @@ impl EditorApp {
         match Workspace::open(dir, self.trust_default, wake) {
             Ok(mut ws) => {
                 // Release the previous endpoint before reopening the same project.
+                self.services.cancel_pending();
+                self.services.menu().retire_surfaces();
+                self.pending_dialog = None;
                 drop(self.workspace.take());
                 ws.bind_control();
                 self.inspector_panel.reset_project();

@@ -28,9 +28,7 @@ impl Workspace {
         );
         let requirements = self.prepare_close(drafts)?;
         if let Some(id) = requirements.untitled_documents.first() {
-            anyhow::bail!(
-                "Untitled document {id} has no path. Use Save Untitled As before closing."
-            );
+            anyhow::bail!("Untitled document {id} has no path. Use Save Scene As before closing.");
         }
         let summary = self.save(drafts);
         if let Some(error) = summary.failures.into_iter().next() {
@@ -85,7 +83,7 @@ impl Workspace {
         }
         if summary.dirty_untitled != 0 {
             messages.push(format!(
-                "{} unsaved. Use File > Save Untitled As.",
+                "{} unsaved. Use File > Save Scene As.",
                 summary.dirty_untitled
             ));
         }
@@ -100,6 +98,25 @@ impl Workspace {
         }
     }
 
+    pub fn save_scene_as(&mut self, path: &VfsPath, drafts: usize) -> Result<()> {
+        anyhow::ensure!(drafts == 0, "Resolve Inspector drafts before Save Scene As");
+        if self.active_tab().opened_asset.is_none() {
+            return self.save_untitled_as(path, drafts);
+        }
+        let old = self.active_tab().id;
+        anyhow::ensure!(
+            self.live_document() != Some(old),
+            "Finish live review before Save Scene As"
+        );
+        let new_id = DocumentId::try_from_uuid(uuid::Uuid::new_v4())?;
+        let (asset, summary) =
+            self.documents
+                .save_scene_copy(&mut self.project, old, new_id, path)?;
+        self.tabs[self.active_tab].id = new_id;
+        self.bind_saved_scene(self.active_tab, path, asset, summary);
+        Ok(())
+    }
+
     pub fn save_untitled_as(&mut self, path: &VfsPath, drafts: usize) -> Result<()> {
         let index = self
             .tabs
@@ -107,10 +124,21 @@ impl Workspace {
             .position(|tab| tab.opened_asset.is_none())
             .context("There is no Untitled tab to save")?;
         let id = self.tabs[index].id;
-        let selected = self.selected_asset_id();
         let (asset, summary) =
             self.documents
                 .save_new_scene(&mut self.project, id, path, drafts)?;
+        self.bind_saved_scene(index, path, asset, summary);
+        Ok(())
+    }
+
+    fn bind_saved_scene(
+        &mut self,
+        index: usize,
+        path: &VfsPath,
+        asset: AssetId,
+        summary: WorkspaceSaveSummary,
+    ) {
+        let selected = self.selected_asset_id();
         let tab = &mut self.tabs[index];
         tab.opened_asset = Some(asset);
         tab.title = path
@@ -122,7 +150,6 @@ impl Workspace {
         self.update_asset_browser(selected);
         self.report_save(&summary);
         self.request_preview_assets();
-        Ok(())
     }
 
     pub fn discard_untitled(&mut self) -> Result<()> {

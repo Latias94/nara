@@ -413,6 +413,41 @@ impl DocumentWorkspace {
         ))
     }
 
+    /// Rebind a named scene to a fresh identity, keeping the original independently openable.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub fn save_scene_copy(
+        &mut self,
+        project: &mut crate::EditorProject,
+        document: DocumentId,
+        new_id: DocumentId,
+        path: &nara_core::vfs::VfsPath,
+    ) -> Result<(AssetId, WorkspaceSaveSummary), crate::ProjectError> {
+        self.require_idle_for_edit()?;
+        self.check_has_no_pair(document)?;
+        if self.sources.values().any(|&id| id == document)
+            || self
+                .obligations
+                .values()
+                .any(|target| target.scene == document)
+        {
+            return Err(EditorError::PairedSavePathChanged(document).into());
+        }
+        let mut staged = self.session(document)?.stage_edit();
+        staged.document.scene.id = new_id;
+        self.check_new(&staged)?;
+        staged.refresh_asset_hints(|id| project.asset_hint(id));
+        let projections =
+            self.validate(&self.sources, &[(new_id, &staged)], Some(document), true)?;
+        let destination =
+            nara_core::vfs::join_native_path(project.asset_directory(), path.as_str());
+        let asset = project.write_new_scene(&mut staged, &destination)?;
+        self.sessions.remove(&document);
+        self.proposals.close_document(document);
+        self.publish([(new_id, staged)], projections);
+        self.proposals.observe(&self.sessions[&new_id]);
+        Ok((asset, self.save_summary(project, vec![new_id], 0)))
+    }
+
     /// Establishes a new path or saves an existing document in place.
     pub fn save_as(
         &mut self,

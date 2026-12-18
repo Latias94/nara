@@ -1,10 +1,11 @@
 use super::*;
+use nara_editor_core::EntityPreset;
 
 pub(super) struct ActionDescriptor {
     pub(super) command: Command,
-    id: u64,
-    group: &'static str,
-    label: &'static str,
+    pub(super) id: u64,
+    pub(super) group: &'static str,
+    pub(super) label: &'static str,
     pub(super) tool: &'static str,
     shortcuts: &'static [&'static str],
     trigger: &'static str,
@@ -15,19 +16,29 @@ macro_rules! actions {
         #[derive(Clone,Copy)]
         pub(super) enum Command { $($variant,)* }
         $(pub(super) const $id: u64 = $number;)*
-        const ACTIONS: &[ActionDescriptor] = &[$(ActionDescriptor { command:Command::$variant,id:$id, group:$group, label:$label, tool:$tool, shortcuts:&$keys, trigger:$trigger }),*];
+        pub(super) const ACTIONS: &[ActionDescriptor] = &[$(ActionDescriptor { command:Command::$variant,id:$id, group:$group, label:$label, tool:$tool, shortcuts:&$keys, trigger:$trigger }),*];
     };
 }
 actions! {
     CMD_OPEN_PROJECT: OpenProject = 24, "File", "Open Project…", "", [], "";
     CMD_SAVE: Save = 1, "File", "Save All", "", ["Primary+S"], "editor_save";
-    CMD_SAVE_UNTITLED: SaveUntitled = 25, "File", "Save Untitled As…", "", [], "";
+    CMD_OPEN_SCENE: OpenScene = 41, "File", "Open Scene…", "", [], "";
+    CMD_SAVE_AS: SaveAs = 25, "File", "Save Scene As…", "", [], "";
     CMD_DISCARD_UNTITLED: DiscardUntitled = 26, "File", "Discard Untitled…", "", [], "";
     CMD_SAVE_LAYOUT: SaveLayout = 21, "File", "Save Editor Layout", "", [], "";
     CMD_QUIT: Quit = 22, "File", "Quit Nara Editor", "", [], "";
     CMD_UNDO: Undo = 2, "Edit", "Undo", "", ["Primary+Z"], "editor_undo";
     CMD_REDO: Redo = 3, "Edit", "Redo", "", ["Primary+Shift+Z","Primary+Y"], "editor_redo";
-    CMD_CREATE_ENTITY: CreateEntity = 4, "Edit", "Create Entity", "", [], "";
+    CMD_CREATE_ENTITY: CreateEntity = 4, "Edit", "Empty Entity", "", [], "";
+    CMD_RESET: ResetCamera = 42, "View", "Reset Camera", "", ["Home"], "";
+    CMD_SPRITE: Sprite = 43, "Edit", "Sprite", "", [], "";
+    CMD_POINTLIGHT2D: PointLight2d = 44, "Edit", "Point Light 2D", "", [], "";
+    CMD_CAMERA2D: Camera2d = 45, "Edit", "Camera 2D", "", [], "";
+    CMD_CUBE: Cube = 46, "Edit", "Cube Mesh", "", [], "";
+    CMD_SPHERE: Sphere = 47, "Edit", "Sphere Mesh", "", [], "";
+    CMD_DIRECTIONALLIGHT: DirectionalLight = 48, "Edit", "Directional Light", "", [], "";
+    CMD_POINTLIGHT: PointLight = 49, "Edit", "Point Light", "", [], "";
+    CMD_CAMERA3D: Camera3d = 50, "Edit", "Camera 3D", "", [], "";
     CMD_CREATE_CHILD: CreateChild = 33, "Edit", "Create Child Entity", "", [], "hierarchy_create_child";
     CMD_DUPLICATE: Duplicate = 34, "Edit", "Duplicate", "", ["Primary+D"], "editor_duplicate";
     CMD_RENAME: Rename = 35, "Edit", "Rename", "", ["F2"], "editor_rename";
@@ -70,6 +81,91 @@ pub(super) fn action(id: u64) -> Option<&'static ActionDescriptor> {
 }
 
 impl ActionDescriptor {
+    pub(super) fn preset(&self, spatial: bool) -> Option<EntityPreset> {
+        Some(match self.command {
+            Command::CreateEntity => {
+                if spatial {
+                    EntityPreset::Empty3d
+                } else {
+                    EntityPreset::Empty2d
+                }
+            }
+            Command::Sprite => EntityPreset::Sprite,
+            Command::PointLight2d => EntityPreset::PointLight2d,
+            Command::Camera2d => EntityPreset::Camera2d,
+            Command::Cube => EntityPreset::Cube,
+            Command::Sphere => EntityPreset::Sphere,
+            Command::DirectionalLight => EntityPreset::DirectionalLight,
+            Command::PointLight => EntityPreset::PointLight,
+            Command::Camera3d => EntityPreset::Camera3d,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn disabled(
+        &self,
+        ws: Option<&Workspace>,
+        drafts: bool,
+        shading: bool,
+        spatial: bool,
+    ) -> bool {
+        !self.enabled(ws, drafts)
+            || (self.id == CMD_SHADING_3D && !shading)
+            || (self.id == TOOL_BRUSH && spatial)
+            || (!spatial
+                && matches!(
+                    self.id,
+                    CMD_SNAP
+                        | CMD_VIEW_FRONT
+                        | CMD_VIEW_RIGHT
+                        | CMD_VIEW_TOP
+                        | CMD_PROJECTION
+                        | CMD_GIZMO_SPACE
+                ))
+    }
+
+    pub(super) fn visible(&self, spatial: bool) -> bool {
+        self.preset(spatial)
+            .is_none_or(|p| p.is_spatial() == spatial)
+    }
+
+    pub(super) fn live_label(&self, ws: Option<&Workspace>, spatial: bool) -> String {
+        if let Some(ws) = ws {
+            let id = ws.active_tab().id;
+            match self.id {
+                CMD_UNDO | CMD_REDO => {
+                    let status = if self.id == CMD_UNDO {
+                        ws.documents.undo_status(id)
+                    } else {
+                        ws.documents.redo_status(id)
+                    };
+                    if let Some(label) = status.label {
+                        return format!("{} {label}", self.label);
+                    }
+                }
+                CMD_TOGGLE_MODE => {
+                    return if spatial {
+                        "Switch to 2D"
+                    } else {
+                        "Switch to 3D"
+                    }
+                    .into();
+                }
+                CMD_PAUSE => {
+                    return if ws.status == JobStatus::Paused {
+                        "Resume"
+                    } else {
+                        "Pause"
+                    }
+                    .into();
+                }
+                CMD_SAVE if ws.has_dirty_documents() => return "Save All *".into(),
+                _ => {}
+            }
+        }
+        self.label.into()
+    }
+
     pub(super) fn enabled(&self, ws: Option<&Workspace>, has_drafts: bool) -> bool {
         if matches!(
             self.id,
@@ -90,7 +186,8 @@ impl ActionDescriptor {
         let idle = !session.gesture_active();
         match self.id {
             CMD_SAVE => idle && (has_drafts || ws.has_dirty_documents()),
-            CMD_SAVE_UNTITLED | CMD_DISCARD_UNTITLED => idle && ws.untitled_tab().is_some(),
+            CMD_SAVE_AS => idle && !has_drafts && !ws.active_tab().title.ends_with(".prefab.ron"),
+            CMD_DISCARD_UNTITLED => idle && ws.untitled_tab().is_some(),
             CMD_UNDO => ws.documents.undo_status(ws.active_tab().id).available,
             CMD_REDO => ws.documents.redo_status(ws.active_tab().id).available,
             CMD_RENAME => idle && session.selection().entities().len() == 1,
@@ -112,7 +209,7 @@ impl ActionDescriptor {
             _ => idle,
         }
     }
-    fn shortcut(&self) -> Option<String> {
+    pub(super) fn shortcut(&self) -> Option<String> {
         self.shortcuts
             .first()
             .map(|key| display_shortcut(key, cfg!(target_os = "macos")))
@@ -165,6 +262,7 @@ pub(super) fn register_shortcut_commands(ui: &mut HostedSurface) {
 
 pub(super) fn viewport_shortcut(surface: SurfaceId, key: &KeyCode) -> Option<u64> {
     let key = match key {
+        KeyCode::Home => "Home",
         KeyCode::Delete => "Delete",
         KeyCode::Numpad1 => "Numpad1",
         KeyCode::Numpad3 => "Numpad3",
@@ -179,11 +277,21 @@ pub(super) fn viewport_shortcut(surface: SurfaceId, key: &KeyCode) -> Option<u64
         .map(|a| a.id)
 }
 
-const GROUPS: [&str; 4] = ["File", "Edit", "View", "Project"];
+pub(super) fn preset_items(spatial: bool) -> UiValue {
+    list(
+        ACTIONS
+            .iter()
+            .filter(|a| a.preset(spatial).is_some() && a.visible(spatial))
+            .map(|a| menu_item(a.id, a.label, Vec::new())),
+    )
+}
+
+pub(super) const GROUPS: [&str; 4] = ["File", "Edit", "View", "Project"];
 pub(super) fn menu_bar_items(
     ws: Option<&Workspace>,
     has_drafts: bool,
     shading_enabled: bool,
+    spatial: bool,
 ) -> UiValue {
     list(GROUPS.iter().enumerate().map(|(index, group)| {
         menu_item(
@@ -191,13 +299,13 @@ pub(super) fn menu_bar_items(
             group,
             ACTIONS
                 .iter()
-                .filter(|a| a.group == *group)
+                .filter(|a| a.group == *group && (ws.is_none() || a.visible(spatial)))
                 .map(|a| {
                     menu_entry(
                         a.id,
-                        a.label,
+                        &a.live_label(ws, spatial),
                         a.shortcut().as_deref(),
-                        !a.enabled(ws, has_drafts) || (a.id == CMD_SHADING_3D && !shading_enabled),
+                        a.disabled(ws, has_drafts, shading_enabled, spatial),
                     )
                 })
                 .collect(),
@@ -239,6 +347,7 @@ pub(super) fn palette_items(
     ws: Option<&Workspace>,
     has_drafts: bool,
     shading_enabled: bool,
+    spatial: bool,
 ) -> UiValue {
     // ACTIONS is a static registry for the lifetime of the shell.
     let matches = index.search(
@@ -251,20 +360,26 @@ pub(super) fn palette_items(
         },
         query,
     );
-    list(matches.iter().map(|&i| {
-        let a = &ACTIONS[i];
-        obj([
-            ("id", UiValue::U64(a.id)),
-            ("label", format!("{} · {}", a.group, a.label).into()),
-            (
-                "disabled",
-                UiValue::Bool(
-                    !a.enabled(ws, has_drafts) || (a.id == CMD_SHADING_3D && !shading_enabled),
-                ),
-            ),
-            ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
-        ])
-    }))
+    list(
+        matches
+            .iter()
+            .filter(|&&i| ws.is_none() || ACTIONS[i].visible(spatial))
+            .map(|&i| {
+                let a = &ACTIONS[i];
+                obj([
+                    ("id", UiValue::U64(a.id)),
+                    (
+                        "label",
+                        format!("{} · {}", a.group, a.live_label(ws, spatial)).into(),
+                    ),
+                    (
+                        "disabled",
+                        UiValue::Bool(a.disabled(ws, has_drafts, shading_enabled, spatial)),
+                    ),
+                    ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
+                ])
+            }),
+    )
 }
 pub(super) fn tool_to_id(tool: ToolMode) -> u64 {
     match tool {
@@ -368,7 +483,7 @@ mod tests {
     fn descriptors_cover_both_directions_of_every_command_surface() {
         let all: BTreeSet<_> = ACTIONS.iter().map(|a| a.id).collect();
         assert_eq!(all.len(), ACTIONS.len());
-        let menu = menu_bar_items(None, false, false);
+        let menu = menu_bar_items(None, false, false, false);
         let menu_ids: BTreeSet<_> = menu
             .as_list()
             .unwrap()
@@ -382,6 +497,7 @@ mod tests {
                 &mut Default::default(),
                 "",
                 None,
+                false,
                 false,
                 false
             ))
@@ -422,9 +538,16 @@ mod tests {
         );
         let (_copy, mut ws) = crate::workspace::fixture();
         let undo_disabled = |ws: &Workspace| {
-            palette_items(&mut Default::default(), "undo", Some(ws), false, false)
-                .as_list()
-                .unwrap()[0]
+            palette_items(
+                &mut Default::default(),
+                "undo",
+                Some(ws),
+                false,
+                false,
+                false,
+            )
+            .as_list()
+            .unwrap()[0]
                 .as_object()
                 .unwrap()
                 .get("disabled")

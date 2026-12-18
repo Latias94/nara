@@ -348,7 +348,7 @@ impl Workspace {
 
     pub fn delivery_summary(&self) -> String {
         if self.has_dirty_untitled() {
-            return "Unsaved Untitled · File > Save Untitled As".to_owned();
+            return "Unsaved Untitled · File > Save Scene As".to_owned();
         }
         if self.session().external_reload_conflict().is_some() {
             return format!(
@@ -712,6 +712,113 @@ impl Workspace {
         self.update_asset_browser(selected);
         self.refresh_assets();
         Ok(())
+    }
+
+    /// Safely imports externally dropped OS files into `folder` under the project's `assets/` root.
+    pub fn import_external_files(&mut self, folder: &str, paths: &[PathBuf]) -> Vec<VfsPath> {
+        use std::io::Write as _;
+
+        const MAX_DROP_BYTES: usize = 128 * 1024 * 1024;
+
+        let mut directory = match safe_asset_directory(&self.project, folder) {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.warn(format!("Could not open target asset folder: {error:#}"));
+                return Vec::new();
+            }
+        };
+        let mut imported = Vec::new();
+        for source in paths {
+            let Some(name_os) = source.file_name() else {
+                self.warn("Skipped dropped file with no filename");
+                continue;
+            };
+            let Some(filename) = name_os.to_str() else {
+                self.warn("Skipped dropped file with non-UTF-8 filename");
+                continue;
+            };
+            let relative = if folder.is_empty() {
+                filename.to_owned()
+            } else {
+                format!("{folder}/{filename}")
+            };
+            if filename.contains('/')
+                || filename.contains('\\')
+                || validate_asset_path(&relative).is_err()
+            {
+                self.warn(format!("Rejected unsafe dropped filename: {filename}"));
+                continue;
+            }
+            if nara_asset::classify_authoring_filename(filename).is_none() {
+                self.warn(format!("Skipped unsupported asset file type: {filename}"));
+                continue;
+            }
+            let existing = match directory.read_dir() {
+                Ok(entries) => entries,
+                Err(error) => {
+                    self.warn(format!("Could not inspect asset folder: {error:#}"));
+                    break;
+                }
+            };
+            let sidecar = format!("{filename}.meta");
+            if existing.iter().any(|entry| {
+                let existing_name = entry.name.to_string_lossy();
+                existing_name.eq_ignore_ascii_case(filename)
+                    || existing_name.eq_ignore_ascii_case(&sidecar)
+            }) {
+                self.warn(format!(
+                    "Skipped conflicting asset already in folder: {filename}"
+                ));
+                continue;
+            }
+            let mut reader = match nara_core::vfs::open_regular(source) {
+                Ok(file) => file,
+                Err(error) => {
+                    self.warn(format!(
+                        "Skipped unreadable dropped file {filename}: {error}"
+                    ));
+                    continue;
+                }
+            };
+            let bytes = match nara_core::vfs::read_bounded(&mut reader, MAX_DROP_BYTES) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.warn(format!("Failed to read dropped file {filename}: {error}"));
+                    continue;
+                }
+            };
+            let write_result = (|| -> Result<()> {
+                let mut staged = directory.stage_file(true)?;
+                staged.file().write_all(&bytes)?;
+                staged.file().sync_all()?;
+                staged.publish(filename, false)?;
+                Ok(())
+            })();
+            match write_result {
+                Ok(()) => {
+                    if let Ok(vfs_path) = VfsPath::new(&relative) {
+                        imported.push(vfs_path);
+                    }
+                    self.console.line(
+                        DiagnosticSeverity::Info,
+                        format!("Imported dropped asset: {relative}"),
+                    );
+                }
+                Err(error) => {
+                    self.warn(format!("Failed to import {filename}: {error:#}"));
+                }
+            }
+        }
+        if !imported.is_empty() {
+            let _ = directory.sync_entries();
+            let _ = self.project.refresh_assets();
+            self.selected_asset = imported.first().cloned();
+            let selected = self.selected_asset_id();
+            self.update_asset_browser(selected);
+            self.asset_scan_revision += 1;
+            self.refresh_assets();
+        }
+        imported
     }
 
     pub fn set_visibility(&mut self, visibility: Visibility) -> bool {

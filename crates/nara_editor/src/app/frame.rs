@@ -106,7 +106,12 @@ impl EditorApp {
                 use std::fmt::Write as _;
                 let _ = write!(status, " · {proposals} AI proposal(s) to review");
             }
-            set_str(store, "nara.status.text", status);
+            let dirty = if ws.session().is_dirty() { " *" } else { "" };
+            set_str(
+                store,
+                "nara.status.text",
+                format!("{}{dirty} · {status}", ws.active_tab().title),
+            );
             let sel_len = ws.session().selection().entities().len();
             let frames = self.viewport.stats().rendered_frames;
             let vram = format_vram_metric(self.viewport.residency_snapshot());
@@ -131,6 +136,7 @@ impl EditorApp {
                 self.workspace.as_ref(),
                 self.inspector_panel.has_drafts(),
                 self.viewport.can_cycle_shading_3d(),
+                self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
             ),
         );
     }
@@ -145,6 +151,7 @@ impl EditorApp {
             self.workspace.as_ref(),
             self.inspector_panel.has_drafts(),
             self.viewport.can_cycle_shading_3d(),
+            self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
         );
         set_value(store, "nara.palette.rows", rows);
 
@@ -247,6 +254,10 @@ impl EditorApp {
         let mut siblings = Vec::new();
         let has_drafts = self.inspector_panel.has_drafts();
         if id == SCENE {
+            if self.poll_platform(ui) {
+                self.dirty_panes = PANE_BITS_ALL;
+                siblings = Self::all_siblings();
+            }
             if let Some(ws) = &mut self.workspace {
                 if ws.poll_background(has_drafts) {
                     self.dirty_panes = PANE_BITS_ALL;
@@ -341,7 +352,14 @@ impl EditorApp {
                 self.sync_shared_bindings(&mut ui.store);
             }
             match id {
-                HIERARCHY => self.hierarchy_panel.sync(&mut ui.store, ws, force),
+                HIERARCHY => {
+                    set_value(
+                        &mut ui.store,
+                        "nara.hierarchy.presets",
+                        preset_items(self.viewport.mode == crate::viewport::ViewportMode::ThreeD),
+                    );
+                    self.hierarchy_panel.sync(&mut ui.store, ws, force)
+                }
                 INSPECTOR => {
                     self.inspector_panel
                         .sync(&mut ui.store, ws, self.inspector_floating, force)
@@ -359,6 +377,7 @@ impl EditorApp {
         let redraw = if id == SCENE
             && (self.viewport.has_requested_frames()
                 || self.viewport.flying()
+                || self.pending_dialog.is_some()
                 || self.verify.as_ref().is_some_and(|v| !v.finished()))
         {
             RedrawPolicy::Continuous

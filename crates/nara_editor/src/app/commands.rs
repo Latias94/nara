@@ -13,6 +13,7 @@ impl EditorApp {
                 && matches!(
                     action.command,
                     Command::Frame
+                        | Command::ResetCamera
                         | Command::Select
                         | Command::Move
                         | Command::Rotate
@@ -50,11 +51,15 @@ impl EditorApp {
                     changed = true;
                 }
             }
-            Command::OpenProject | Command::SaveUntitled | Command::DiscardUntitled => {
+            Command::OpenProject
+            | Command::OpenScene
+            | Command::SaveAs
+            | Command::DiscardUntitled => {
                 use super::files::FileAction;
                 let file_action = match action.command {
                     Command::OpenProject => FileAction::OpenProject,
-                    Command::SaveUntitled => FileAction::SaveUntitled,
+                    Command::OpenScene => FileAction::OpenScene,
+                    Command::SaveAs => FileAction::SaveAs,
                     _ => FileAction::DiscardUntitled,
                 };
                 self.show_file_dialog(file_action);
@@ -70,18 +75,46 @@ impl EditorApp {
                     changed = ws.redo();
                 }
             }
-            Command::CreateEntity => {
-                if let Some(ws) = &mut self.workspace {
-                    changed = match self.viewport.mode {
-                        crate::viewport::ViewportMode::TwoD => {
-                            ws.create(self.viewport.camera_2d.center().0, None, None)
-                        }
-                        crate::viewport::ViewportMode::ThreeD => {
-                            ws.create_3d(self.viewport.camera_3d.focus())
-                        }
-                    }
-                    .is_some();
+            Command::CreateEntity
+            | Command::Sprite
+            | Command::PointLight2d
+            | Command::Camera2d
+            | Command::Cube
+            | Command::Sphere
+            | Command::DirectionalLight
+            | Command::PointLight
+            | Command::Camera3d => {
+                let preset = action.preset(spatial).expect("preset command");
+                if preset.is_spatial() != spatial || self.viewport.dragging() {
+                    return false;
                 }
+                if let Some(ws) = &mut self.workspace {
+                    let Ok(id) = nara_core::EntityUuid::try_from_uuid(uuid::Uuid::new_v4()) else {
+                        return false;
+                    };
+                    match nara_editor_core::EditorCommand::create_preset(
+                        id,
+                        action.label,
+                        preset,
+                        self.viewport.camera_2d.center().0,
+                        self.viewport.camera_3d.focus(),
+                    ) {
+                        Ok(command) => {
+                            if ws.apply(command) {
+                                ws.select([id]);
+                                self.inspector_panel.follow_selection();
+                                self.viewport.sync_workspace(ws);
+                                self.viewport.frame_selection(&[id]);
+                                changed = true;
+                            }
+                        }
+                        Err(error) => ws.warn(error.to_string()),
+                    }
+                }
+            }
+            Command::ResetCamera => {
+                self.viewport.reset_camera();
+                changed = true;
             }
             Command::CreateChild => {
                 if let Some(ws) = &mut self.workspace {
@@ -127,6 +160,7 @@ impl EditorApp {
             }
             Command::Frame => {
                 if let Some(ws) = &self.workspace {
+                    self.viewport.sync_workspace(ws);
                     self.viewport
                         .frame_selection(ws.session().selection().entities());
                     changed = true;

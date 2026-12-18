@@ -35,6 +35,8 @@ mod gesture;
 mod history;
 mod paired;
 mod prefabs;
+mod presets;
+pub use presets::EntityPreset;
 
 #[cfg(any(unix, windows))]
 pub(crate) use disk::DocumentLock;

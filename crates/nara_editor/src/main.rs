@@ -123,6 +123,7 @@ fn run_editor(cli: CliOptions) -> Result<()> {
 
     let mut host =
         surfaces.into_host(|scene| Ok(HostSession::with_gpu(host_config, scene, gpu_config)?))?;
+    host = host.with_platform_services(nara_editor::app::platform_services(expecting_verify));
     *host.text_cache_mut() = text;
 
     let saved_layout = if !cli.verify {
