@@ -32,27 +32,24 @@ impl PreviousPhysicsPose2d {
     }
 
     pub(super) fn commit(&mut self, pose: PhysicsPose2d, tick: u64) -> bool {
-        // `current` still holds the authoritative pose from the start of this step.
-        self.previous = if std::mem::take(&mut self.snap) {
-            pose
-        } else {
-            self.current
-        };
-        self.current = pose;
+        let moved = nara_physics::commit_pose(
+            &mut self.previous,
+            &mut self.current,
+            &mut self.snap,
+            pose,
+        );
         self.tick = tick;
-        self.previous != self.current
+        moved
     }
 
     fn sample(&self, mode: PhysicsInterpolation, alpha: f32, tick: u64) -> PhysicsPose2d {
         let current = self.current;
         let previous = self.previous;
-        if self.tick != tick || previous == current {
+        if previous == current {
             return current;
         }
-        let weight = match mode {
-            PhysicsInterpolation::None => return current,
-            PhysicsInterpolation::Interpolate => alpha,
-            PhysicsInterpolation::Extrapolate => 1.0 + alpha,
+        let Some(weight) = nara_physics::interpolation_weight(mode, alpha, self.tick, tick) else {
+            return current;
         };
         let delta = current.rotation.rem_euclid(TAU) - previous.rotation.rem_euclid(TAU);
         let short_arc = (delta + PI).rem_euclid(TAU) - PI;

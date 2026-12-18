@@ -1,10 +1,10 @@
 //! Fixed-step and stateless query contracts shared by the 2D and 3D physics crates.
 
 mod area;
-mod contacts;
-pub use contacts::ContactLifecycle;
 mod body;
 mod collision_filter;
+mod contacts;
+mod interpolation;
 mod jumping;
 mod provenance;
 mod static_query;
@@ -15,10 +15,13 @@ pub use area::{
 };
 pub use body::{RigidBodyMode, parented_collider_rotation_2d};
 pub use collision_filter::{CollisionGroups2d, CollisionGroups3d, CollisionLayerMask};
+pub use contacts::{ContactLifecycle, canonical_entity_pair, drain_contact_transitions};
+pub use interpolation::{collect_writeback_candidates, commit_pose, interpolation_weight};
 pub use jumping::{CoyoteTimer, JumpBuffer, JumpTimers};
 pub use provenance::PhysicsProvenance;
 pub use static_query::{
     StaticColliderId, StaticQueryFilter, StaticRayHit, StaticShapeContact, StaticShapeContacts,
+    contact_prediction, valid_query_distance,
 };
 
 use nara_app::{App, CoreStage, FixedSimSet, PluginError};

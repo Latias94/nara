@@ -958,6 +958,18 @@ impl Workspace {
         self.info("Rust builds and Play enabled for this session");
     }
 
+    pub fn asset_files_changed(&mut self, selected: Option<VfsPath>) {
+        match self.project.rescan_assets() {
+            Ok(()) => {
+                self.selected_asset = selected;
+                self.update_asset_browser(self.selected_asset_id());
+            }
+            Err(error) => self.warn(format!("Could not refresh Assets: {error}")),
+        }
+        self.refresh_assets();
+        self.request_preview_assets();
+    }
+
     pub fn refresh_assets(&mut self) {
         self.pending_reload_flags |= hot_reload::DISCOVER;
         self.retry_reload_after = None;

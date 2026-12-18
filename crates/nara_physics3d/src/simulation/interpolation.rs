@@ -42,31 +42,24 @@ impl PreviousPhysicsPose3d {
     }
 
     pub(super) fn commit(&mut self, pose: PhysicsPose3d, tick: u64) -> bool {
-        // `current` still holds the authoritative pose from the start of this step.
-        self.previous = if std::mem::take(&mut self.snap) {
-            pose
-        } else {
-            self.current
-        };
-        self.current = pose;
-        self.tick = if self.previous == self.current {
-            0
-        } else {
-            tick
-        };
-        self.previous != self.current
+        let moved = nara_physics::commit_pose(
+            &mut self.previous,
+            &mut self.current,
+            &mut self.snap,
+            pose,
+        );
+        self.tick = if moved { tick } else { 0 };
+        moved
     }
 
     fn sample(&self, mode: PhysicsInterpolation, alpha: f32, tick: u64) -> PhysicsPose3d {
         let current = self.current;
         let previous = self.previous;
-        if self.tick != tick || previous == current {
+        if previous == current {
             return current;
         }
-        let weight = match mode {
-            PhysicsInterpolation::None => return current,
-            PhysicsInterpolation::Interpolate => alpha,
-            PhysicsInterpolation::Extrapolate => 1.0 + alpha,
+        let Some(weight) = nara_physics::interpolation_weight(mode, alpha, self.tick, tick) else {
+            return current;
         };
         let rotation = normalize_rotation(previous.rotation)
             .slerp(normalize_rotation(current.rotation), weight);

@@ -1,6 +1,14 @@
 //! Headless authoring state for the Nara editor.
 
 pub mod actions;
+#[cfg(any(unix, windows))]
+mod asset_files;
+#[cfg(any(unix, windows))]
+pub use asset_files::{
+    AssetFileError, AssetImportDraft, AssetReferenceHit, AssetThumbnail, AssetThumbnailCache,
+    ContainerCompression, ImageCompression, ImageFilter, ImageSettings, delete_project_asset,
+    rename_project_asset, scan_asset_references,
+};
 mod collider;
 pub use collider::{Collider2dShape, ColliderProduct};
 mod document;

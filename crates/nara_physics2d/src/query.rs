@@ -637,8 +637,7 @@ pub(super) fn validate_ray(
         .try_normalize()
         .ok_or(PhysicsError2d::InvalidRay)?;
     if !origin.is_finite()
-        || !max_distance.is_finite()
-        || max_distance < 0.0
+        || !nara_physics::valid_query_distance(max_distance)
         || !(origin + direction * max_distance).is_finite()
     {
         return Err(PhysicsError2d::InvalidRay);

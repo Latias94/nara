@@ -2,6 +2,7 @@ mod assets;
 mod color;
 mod controls;
 mod drafts;
+mod import;
 mod numeric;
 mod target;
 pub(crate) use controls::{ControlResult, row_binding};
@@ -77,6 +78,7 @@ impl BoundField {
 
 #[derive(Default)]
 pub struct InspectorPanel {
+    import: import::ImportInspector,
     shape_override: Option<PrefabFieldOverride>,
     active_asset_picker: Option<String>,
     last_picker_query: String,
@@ -101,6 +103,7 @@ pub struct InspectorPanel {
 
 impl InspectorPanel {
     pub fn seed(store: &mut DataStore) {
+        import::ImportInspector::seed(store);
         set_i64(
             store,
             "nara.assets.drag_kind",
@@ -136,15 +139,18 @@ impl InspectorPanel {
     }
 
     pub fn draft_count(&self) -> usize {
-        self.pending_drafts.len()
+        self.pending_drafts.len() + usize::from(self.import.dirty())
     }
 
     pub fn has_drafts(&self) -> bool {
-        !self.pending_drafts.is_empty()
+        !self.pending_drafts.is_empty() || self.import.dirty()
     }
 
     pub fn cancel_drafts(&mut self, store: &mut DataStore, all: bool) -> bool {
         let count = self.draft_count();
+        if all {
+            self.import = import::ImportInspector::default();
+        }
         self.pending_drafts.retain(|(selection, _), _| {
             !all && Some(selection) != self.selection_snapshot.as_ref()
         });
@@ -201,6 +207,7 @@ impl InspectorPanel {
             session.selection().entities()
         };
         let live_count = workspace.live_deltas.len();
+        self.import.sync(store, workspace, active_selection.is_empty());
         let assets = (
             workspace.preview_revision().assets,
             workspace.asset_scan_revision,
@@ -711,7 +718,7 @@ impl InspectorPanel {
         set_i64(
             store,
             "nara.inspector.draft_count",
-            self.draft_count() as i64,
+            self.pending_drafts.len() as i64,
         );
         set_bool(
             store,

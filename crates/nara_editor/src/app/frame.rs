@@ -420,9 +420,11 @@ impl EditorApp {
                     self.inspector_panel
                         .sync(&mut ui.store, ws, self.inspector_floating, force)
                 }
-                ASSETS => self
-                    .assets_panel
-                    .sync_mode(&mut ui.store, ws, force, self.viewport.mode),
+                ASSETS => {
+                    self.assets_panel
+                        .sync_mode(&mut ui.store, ws, force, self.viewport.mode);
+                    self.assets_panel.upload_thumbnails(gpu);
+                }
                 CONSOLE => self
                     .console_panel
                     .sync(&mut ui.store, ws, self.console_floating, force),

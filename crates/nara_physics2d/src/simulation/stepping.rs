@@ -205,25 +205,22 @@ pub(crate) fn write_back_dynamic_state(
             entry.pose.previous = entry.pose.current;
         }
     }
-    // Also publish bodies from the previous island set once when they fall asleep.
-    writeback.append(awake);
-    awake.extend(native.islands.active_bodies().filter_map(|handle| {
+    let active = native.islands.active_bodies().filter_map(|handle| {
         let body = native.bodies.get(handle)?;
         (body.is_dynamic() && !body.is_sleeping()).then(|| Entity::from_bits(body.user_data as u64))
-    }));
-    writeback.extend(awake.iter().copied());
-    writeback.extend(velocity_kinematics.iter().copied());
-    writeback.sort_unstable_by_key(|&entity| {
-        (
-            registration_order(
-                bodies
-                    .get(&entity)
-                    .map_or((EntityOrderKey::Runtime(entity), None), |entry| entry.order),
-            ),
-            entity,
-        )
     });
-    writeback.dedup();
+    nara_physics::collect_writeback_candidates(
+        writeback,
+        awake,
+        active,
+        velocity_kinematics,
+        |entity| {
+            let order = bodies
+                .get(&entity)
+                .map_or((EntityOrderKey::Runtime(entity), None), |entry| entry.order);
+            (registration_order(order), entity)
+        },
+    );
     #[cfg(test)]
     let (mut written, candidates) = (0, writeback.len());
     for entity in writeback.drain(..) {
