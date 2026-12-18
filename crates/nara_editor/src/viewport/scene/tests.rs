@@ -139,9 +139,11 @@ fn picks_follow_the_renderer_and_reparenting_preserves_surviving_entities() {
     let mut overlay = OverlayFrame::default();
     let stroke = OverlayStroke::new(Color::WHITE, 1.0);
     scene.append_colliders(&mut overlay, stroke);
+    // Authoritative `resolve_authored_collider` bakes only the entity's local scale,
+    // matching `nara_physics2d` runtime hydration and `nara_project` spatial inspection.
     assert!(
         matches!(overlay.primitives.as_slice(), [OverlayPrimitive::Circle { center, radius, .. }]
-            if *center == parent_transform.translation && (*radius - 4.0).abs() < 1e-6)
+            if *center == parent_transform.translation && (*radius - 2.0).abs() < 1e-6)
     );
 
     let camera = ViewportCamera2D::new(

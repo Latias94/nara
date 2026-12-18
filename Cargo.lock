@@ -3550,6 +3550,8 @@ dependencies = [
  "nara_editor_core",
  "nara_editor_gizmo",
  "nara_import_baozi",
+ "nara_physics",
+ "nara_physics2d",
  "nara_post_process",
  "nara_project",
  "nara_reflect",

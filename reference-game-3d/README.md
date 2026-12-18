@@ -31,7 +31,7 @@ install the [desktop audio build dependencies](../README.md#linux-dependencies).
 
 ### Snapshot Play
 
-The editor launches the default development build with `--editor-play <snapshot.scene.ron>`.
+The editor builds with `--features editor-play` and launches with `--editor-play <snapshot.scene.ron>`.
 Snapshot Play cooks the edited scene, expands project prefabs, and bakes navigation against the
 snapshot. Models, textures, audio, and Fret UI load through the importers from `assets/`, so new files with sidecars
 are available on the next launch without an archive.

@@ -26,6 +26,8 @@ nara_ecs.workspace = true
 nara_editor_core.workspace = true
 nara_editor_gizmo.workspace = true
 nara_import_baozi.workspace = true
+nara_physics.workspace = true
+nara_physics2d.workspace = true
 nara_post_process.workspace = true
 nara_project = { workspace = true, features = ["workflow"] }
 nara_reflect.workspace = true

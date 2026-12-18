@@ -119,9 +119,10 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             self.finish_work(session);
             last_result = result;
         }
-        // One forced pass bypasses frame backoff. Session::advance reconciles any
-        // unresolved receipt before draining the latest queued checkpoint.
-        if self.has_pending_write() {
+        // One forced pass bypasses frame backoff when a newer outer checkpoint is queued
+        // or no in-flight task just failed. Session::advance reconciles any unresolved
+        // receipt before draining the latest queued checkpoint.
+        if self.queued.is_some() || (last_result.is_ok() && self.has_pending_write()) {
             self.start_work(true);
             if let Some(work) = self.task.take() {
                 let (session, result) = block_on(work.task);

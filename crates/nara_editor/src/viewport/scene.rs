@@ -500,11 +500,13 @@ impl PreviewScene {
     pub(crate) fn append_colliders(&self, frame: &mut OverlayFrame, stroke: OverlayStroke) {
         let world = self.runtime.world();
         for &entity in self.entities.values() {
-            if let (Some(collider), Some(affine)) = (
+            if let (Some(collider), Some(local), Some(affine)) = (
                 world.get::<ColliderSource>(entity),
+                world.get::<Transform2d>(entity),
                 visible_affine(world, entity),
-            ) {
-                append_collider(&mut frame.primitives, *collider, affine, stroke);
+            ) && let Ok(shape) = nara_physics2d::resolve_authored_collider(collider, local)
+            {
+                append_collider(&mut frame.primitives, shape, affine, local.scale, stroke);
             }
         }
     }
@@ -858,28 +860,27 @@ fn sprite_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {
 
 fn append_collider(
     output: &mut Vec<OverlayPrimitive>,
-    collider: ColliderSource,
+    shape: nara_physics2d::Collider2d,
     affine: Affine2,
+    local_scale: Vec2,
     stroke: OverlayStroke,
 ) {
-    if let Some(radius) = collider.radius {
-        let radius = radius
-            * affine
-                .matrix2
-                .x_axis
-                .length()
-                .max(affine.matrix2.y_axis.length());
-        if !radius.is_finite() || radius <= 0.0 {
-            return;
+    use nara_physics2d::Collider2d;
+
+    match shape {
+        Collider2d::Circle { radius } => {
+            output.push(OverlayPrimitive::Circle {
+                center: affine.translation,
+                radius,
+                stroke,
+            });
         }
-        output.push(OverlayPrimitive::Circle {
-            center: affine.translation,
-            radius,
-            stroke,
-        });
-    } else {
-        let half = collider.half_extents;
-        if half.is_finite() && half.min_element() > 0.0 {
+        Collider2d::Box { half_extents: half } => {
+            let Some(rotation) = nara_physics::parented_collider_rotation_2d(affine, local_scale)
+            else {
+                return;
+            };
+            let pose = Affine2::from_angle_translation(rotation, affine.translation);
             output.push(OverlayPrimitive::Rect {
                 corners: [
                     -half,
@@ -887,9 +888,10 @@ fn append_collider(
                     half,
                     Vec2::new(-half.x, half.y),
                 ]
-                .map(|point| affine.transform_point2(point)),
+                .map(|point| pose.transform_point2(point)),
                 stroke,
             });
         }
+        _ => {}
     }
 }

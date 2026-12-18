@@ -144,7 +144,12 @@ impl DocumentLock {
             path,
             &lock.metadata().map_err(|error| disk_io(path, error))?,
         )?;
-        lock.lock().map_err(|error| disk_io(path, error))?;
+        nara_core::vfs::lock_file_exclusive_with_timeout(
+            &lock,
+            std::time::Duration::from_secs(10),
+            || false,
+        )
+        .map_err(|error| disk_io(path, error))?;
         Ok(Self {
             target,
             _lock: lock,
