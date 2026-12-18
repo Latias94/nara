@@ -45,6 +45,9 @@ mod texture_cache;
 mod timing;
 mod work;
 
+pub use crate::{
+    ComputeBindingKind, ComputeBindingReflection, ComputeEntryReflection, ComputeStorageAccess,
+};
 #[cfg(feature = "debug-draw")]
 pub use crate::{DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};
 pub use allocation::{
@@ -57,9 +60,6 @@ pub use cache::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use compute::readback_compute_buffer;
-pub use crate::{
-    ComputeBindingKind, ComputeBindingReflection, ComputeEntryReflection, ComputeStorageAccess,
-};
 pub use compute::{
     ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePingPongBuffer,
     ComputePipelineSpec, ComputeShader, GpuComputeGraph, readback_compute_buffer_async,

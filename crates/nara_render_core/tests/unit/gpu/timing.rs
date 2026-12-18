@@ -88,7 +88,7 @@ mod native {
 
     const PROFILED_PASS: PassId = PassId("test.profiled_view");
 
-    fn gpu(features: wgpu::Features) -> GpuContext {
+    fn try_gpu(features: wgpu::Features) -> Option<GpuContext> {
         use crate::prepare_tests::{
             gpu::{instance_descriptor, request_shared_gpu},
             gpu_fixtures::no_bc_gpu,
@@ -97,12 +97,14 @@ mod native {
         let gpu = if features.is_empty() {
             no_bc_gpu()
         } else {
-            request_shared_gpu(instance_descriptor(None), Some(features))
-                .unwrap()
-                .context()
+            request_shared_gpu(instance_descriptor(None), Some(features))?.context()
         };
         assert_eq!(gpu.device().features(), features);
-        gpu
+        Some(gpu)
+    }
+
+    fn gpu(features: wgpu::Features) -> GpuContext {
+        try_gpu(features).expect("adapter supports requested GPU features")
     }
 
     fn image() -> RenderImagePacket {
@@ -168,7 +170,16 @@ mod native {
     }
 
     fn nested_timing(features: wgpu::Features) {
-        let mut renderer = Renderer::new(gpu(features));
+        let gpu = if features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS) {
+            let Some(gpu) = try_gpu(features) else {
+                eprintln!("skipping encoder-timestamp test: adapter lacks {features:?}");
+                return;
+            };
+            gpu
+        } else {
+            gpu(features)
+        };
+        let mut renderer = Renderer::new(gpu);
         let mut world = World::new();
         let mut config = GpuProfilerConfig::default();
         config.scope_profiling = true;
