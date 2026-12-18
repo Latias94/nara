@@ -198,3 +198,161 @@ fn live_updates_leave_abstracted_slots_clean_between_schedule_ticks() {
     assert_eq!(batch.revision(), after);
     assert!(batch.dirty_spans_since(after).is_empty());
 }
+
+#[test]
+fn tideport_schedules_have_no_ambiguities() {
+    // Install the example's real schedules, including HUD projection and actions,
+    // without unrelated engine plugin schedules.
+    let mut app = App::new();
+    crate::install_app(&mut app, RenderTarget::PrimaryWindow, true).unwrap();
+    let fixed = app.check_schedule_ambiguities_in(FixedUpdate);
+    let presentation = app.check_schedule_ambiguities_in(Update);
+    assert!(fixed.is_empty(), "{fixed:#?}");
+    assert!(presentation.is_empty(), "{presentation:#?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dynamic_resolution_is_opt_in_with_bounded_frame_budget() {
+    let parse = |args: &[&str]| {
+        let Some(crate::CliMode::Bench { resolution, .. }) =
+            crate::parse_args(args.iter().map(Into::into)).unwrap()
+        else {
+            panic!("expected benchmark")
+        };
+        resolution
+    };
+    assert!(!parse(&["--bench"]).enabled);
+    let low = parse(&["--bench", "--target-fps", "0"]);
+    assert!(!low.enabled);
+    assert_eq!(low.target_frame_time_ms, 50.);
+    let default = parse(&["--bench", "--dyn-res"]);
+    assert!(default.enabled);
+    assert_eq!(default.target_frame_time_ms, 1000. / 60.);
+    let high = parse(&["--bench", "--dyn-res", "--target-fps", "999"]);
+    assert_eq!(high.target_frame_time_ms, 1000. / 240.);
+    let mut controller = DynamicResolutionController::default();
+    controller.record_gpu_frame_ms(&high, 9.);
+    assert_eq!(controller.scaled_extent(1600, 900), (1520, 854));
+}
+
+fn level() -> World {
+    let mut world = World::new();
+    world.insert_resource(ResidentEntities::default());
+    let handles = crate::world::spawn_world(&mut world, RenderTarget::PrimaryWindow).unwrap();
+    crate::scene_visuals::spawn(&mut world, &handles).unwrap();
+    sim_lod::spawn_initial_live_residents(&mut world).unwrap();
+    world
+}
+
+#[test]
+fn bascule_tips_meet_and_rise_symmetrically_beside_the_ferry() {
+    let mut world = level();
+    let handles = *world.resource::<crate::scene_visuals::SceneVisuals>();
+    for progress in [0., 0.5, 1.] {
+        world
+            .resource_mut::<TideportSimulation>()
+            .bridge
+            .set_progress(progress);
+        crate::scene_visuals::sync(&mut world);
+        let [west, east] = handles.bridge.map(|entity| {
+            let pose = world.get::<Transform3d>(entity).unwrap();
+            pose.translation + pose.rotation * Vec3::X * -pose.translation.x
+        });
+        assert_eq!(west.x, -east.x);
+        assert_eq!(west.y, east.y);
+        if progress == 0. {
+            assert_eq!(west, Vec3::new(0., 1.8, 0.));
+        } else {
+            assert!(west.y > 1.8 && west.x < 0.);
+        }
+        if progress == 1. {
+            assert!(east.x > 3.11 && east.y > 16.);
+        }
+    }
+    let [a, b, c] = handles
+        .train
+        .map(|entity| world.get::<Transform3d>(entity).unwrap().translation.x);
+    assert!(a - b > 8.9 && b - c > 8.9);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn level_one_settlement_matches_a_fresh_world_restored_mid_lift() {
+    fn play(world: &mut World, seconds: std::ops::Range<u32>) {
+        for second in seconds {
+            // Defer the first sailing, lift two seconds before the train, then
+            // keep the channel clear until the ferry has docked.
+            world
+                .resource_mut::<TideportSimulation>()
+                .bridge
+                .target_closed = (538..572).contains(&second);
+            for _ in 0..4 {
+                simulation::step(world, 0.25);
+            }
+            let sim = world.resource::<TideportSimulation>();
+            assert_eq!(sim.sim_seconds, (second + 1) as f32);
+            assert_eq!(sim.local_bank_stalls, 0);
+            match second + 1 {
+                299 | 300 => {
+                    let weather = world.resource::<crate::world::TideportWorld>();
+                    let visibility = world.get::<Visibility>(weather.rain).unwrap();
+                    assert_eq!(
+                        *visibility,
+                        if second + 1 == 300 {
+                            Visibility::Visible
+                        } else {
+                            Visibility::Hidden
+                        }
+                    );
+                }
+                500 => assert_eq!(sim.ferry_status, simulation::FERRY_WAITING),
+                540 => {
+                    assert!(
+                        sim.bridge.target_closed
+                            && sim.bridge.progress() > 0.
+                            && sim.bridge.progress() < 1.
+                    );
+                    assert_eq!(sim.train_status, simulation::TRAIN_WAITING);
+                }
+                555 => {
+                    assert_eq!(sim.bridge.progress(), 1.);
+                    assert_eq!(sim.train.distance, simulation::TRAIN_HOLD_DISTANCE);
+                    assert_eq!(sim.train_status, simulation::TRAIN_WAITING);
+                    assert_eq!(sim.ferry_status, simulation::FERRY_SAILING);
+                    assert!((sim.ferry.distance - 62.).abs() < 2.);
+                }
+                572 => assert_eq!(sim.ferry_status, simulation::FERRY_ARRIVED),
+                580 => assert_eq!(sim.train_status, simulation::TRAIN_CROSSING),
+                _ => {}
+            }
+        }
+    }
+    let mut uninterrupted = level();
+    play(&mut uninterrupted, 0..720);
+    let expected = uninterrupted.resource::<TideportSimulation>();
+    assert_eq!(expected.train_status, simulation::TRAIN_ARRIVED);
+    assert_eq!(expected.ferry_status, simulation::FERRY_ARRIVED);
+    assert_eq!(expected.bridge.progress(), 0.);
+    assert!(expected.evacuated > 0 && expected.evacuated + expected.stranded <= 512);
+    assert_eq!(expected.residents.len(), 512);
+
+    let mut split = level();
+    play(&mut split, 0..540);
+    let snapshot = save_state::snapshot(split.resource::<TideportSimulation>()).unwrap();
+    let decoded = round_trip_typed_snapshot(&snapshot).unwrap();
+    drop(split);
+    let mut resumed = level();
+    save_state::restore_world(&mut resumed, decoded).unwrap();
+    assert_eq!(
+        save_state::snapshot(resumed.resource::<TideportSimulation>()).unwrap(),
+        snapshot
+    );
+    play(&mut resumed, 540..720);
+    let actual = resumed.resource::<TideportSimulation>();
+    assert_eq!(actual.residents, expected.residents);
+    assert_eq!(
+        save_state::snapshot(actual).unwrap(),
+        save_state::snapshot(expected).unwrap()
+    );
+}

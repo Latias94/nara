@@ -11,6 +11,7 @@ pub const SEA_LEVEL: f32 = -1.0;
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct TideportWorld {
     pub water: Entity,
+    pub rain: Entity,
     pub clouds: Entity,
     pub sky: Entity,
     pub wind: Entity,
@@ -25,7 +26,6 @@ pub struct TideportCamera {
 }
 
 pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<TideportWorld> {
-    let props = Props::new()?;
     let wind = world
         .spawn((
             Name::new("Typhoon world wind"),
@@ -46,6 +46,8 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
                 subdivisions: 96,
                 infinite_ocean: true,
                 use_world_wind: true,
+                deep_color: Color::rgb(0.012, 0.115, 0.16),
+                shallow_color: Color::rgb(0.08, 0.52, 0.39),
                 wave_amplitude: 0.22,
                 wave_frequency: 0.72,
                 roughness: 0.24,
@@ -86,23 +88,44 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
     ));
     world.spawn(AmbientLight::default());
 
-    spawn_island(
-        world,
-        &props,
-        "West Port Island",
-        -49.0,
-        Color::rgb(0.28, 0.42, 0.32),
-    )?;
-    spawn_island(
-        world,
-        &props,
-        "East Rail Island",
-        49.0,
-        Color::rgb(0.34, 0.39, 0.28),
-    )?;
-    spawn_channel_edges(world, &props)?;
-    spawn_lighthouse(world, &props)?;
-    spawn_trees(world)?;
+    world.insert_resource(HarborPaint {
+        dry: StandardMaterial::matte(Color::WHITE, 0.56),
+        wet: StandardMaterial::matte(Color::rgb(0.63, 0.74, 0.82), 0.22),
+        batches: Vec::new(),
+        raining: false,
+    });
+    let mut coast = Model::default();
+    for side in [-1.0, 1.0] {
+        island(&mut coast, side);
+    }
+    // Distant pine-covered skerries frame the open shipping lane.
+    for (x, z, w, h) in [
+        (-69.0, -114.0, 52.0, 10.0),
+        (-42.0, -126.0, 31.0, 7.0),
+        (29.0, -135.0, 25.0, 5.0),
+        (58.0, -127.0, 44.0, 9.0),
+        (85.0, -137.0, 48.0, 14.0),
+    ] {
+        for i in 0..7 {
+            let t = (i as f32 - 3.0) / 3.0;
+            let height = h * (1.0 - t.abs() * 0.6);
+            let center = Vec3::new(x + t * w * 0.39, -1.0, z + i as f32 % 3.0);
+            coast.faceted.push(piece(
+                center,
+                Vec3::new(0.44 * w, height * 2.0, 25.0),
+                Vec3::new(0.06, 0.18, 0.18),
+                Quat::IDENTITY,
+            ));
+            tree(
+                &mut coast,
+                center + Vec3::Y * (height * 0.82),
+                5.5 + (i % 3) as f32,
+                false,
+            );
+        }
+    }
+    lighthouse(world, &mut coast)?;
+    coast.spawn(world, "Tideport archipelago")?;
 
     let camera_pose = Transform3d::from_translation(Vec3::new(0.0, 94.0, 112.0))
         .try_looking_at(Vec3::new(0.0, 0.0, 0.0), Vec3::Y)
@@ -124,7 +147,7 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
             camera_pose,
             TideportCamera {
                 preset: 1,
-                yaw: 0.0,
+                yaw: -0.16,
                 pitch: -0.58,
             },
             Camera3d::default().with_target(target),
@@ -134,6 +157,7 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
 
     install_navigation(world)?;
     let handles = TideportWorld {
+        rain: spawn_rain(world)?,
         water,
         clouds,
         sky,
@@ -176,191 +200,436 @@ pub fn install_navigation(world: &mut World) -> DemoResult {
     Ok(())
 }
 
-struct Props {
-    cube: Arc<MeshAsset>,
-    cylinder: Arc<MeshAsset>,
-    cone: Arc<MeshAsset>,
+#[derive(Resource)]
+struct HarborPaint {
+    dry: StandardMaterial,
+    wet: StandardMaterial,
+    batches: Vec<Entity>,
+    raining: bool,
 }
 
-impl Props {
-    fn new() -> DemoResult<Self> {
-        Ok(Self {
-            cube: geometry::cuboid(Vec3::ONE)?,
-            cylinder: geometry::cylinder(0.5, 1.0, 24)?,
-            cone: geometry::cone(0.5, 1.0, 24)?,
-        })
+// Each rigid assembly shares one draw batch per primitive and finish.
+#[derive(Default)]
+pub struct Model {
+    boxes: Vec<MultiMesh3dInstance>,
+    rounds: Vec<MultiMesh3dInstance>,
+    cones: Vec<MultiMesh3dInstance>,
+    faceted: Vec<MultiMesh3dInstance>,
+    windows: Vec<MultiMesh3dInstance>,
+}
+
+pub const CREAM: Vec3 = Vec3::new(0.94, 0.83, 0.60);
+pub const RED: Vec3 = Vec3::new(0.77, 0.055, 0.026);
+pub const INK: Vec3 = Vec3::new(0.035, 0.072, 0.095);
+pub const STEEL: Vec3 = Vec3::new(0.39, 0.52, 0.55);
+const WOOD: Vec3 = Vec3::new(0.45, 0.215, 0.083);
+pub const LAND: f32 = 1.15;
+
+fn piece(p: Vec3, size: Vec3, color: Vec3, rotation: Quat) -> MultiMesh3dInstance {
+    MultiMesh3dInstance {
+        transform: Affine3A::from_scale_rotation_translation(size, rotation, p),
+        color: color.extend(1.0),
+        ..Default::default()
     }
 }
 
-fn material(color: Color, roughness: f32) -> StandardMaterial {
-    StandardMaterial::matte(color, roughness)
+impl Model {
+    pub fn block(&mut self, p: Vec3, size: Vec3, color: Vec3) {
+        self.rotated(p, size, color, Quat::IDENTITY);
+    }
+
+    pub fn rotated(&mut self, p: Vec3, size: Vec3, color: Vec3, rotation: Quat) {
+        self.boxes.push(piece(p, size, color, rotation));
+    }
+
+    pub fn round(&mut self, p: Vec3, size: Vec3, color: Vec3) {
+        self.rounds.push(piece(p, size, color, Quat::IDENTITY));
+    }
+
+    pub fn window(&mut self, p: Vec3, size: Vec3) {
+        self.windows.push(piece(p, size, Vec3::ONE, Quat::IDENTITY));
+    }
+
+    pub fn spawn(self, world: &mut World, name: &str) -> DemoResult<Entity> {
+        let root = world.spawn((Name::new(name), Transform3d::default())).id();
+        let paint = StandardMaterial::matte(Color::WHITE, 0.65);
+        if !self.boxes.is_empty() {
+            let dry = world.resource::<HarborPaint>().dry.clone();
+            let batch = world
+                .spawn((
+                    ChildOf(root),
+                    MultiMesh3d::from_mesh(
+                        geometry::cuboid(Vec3::ONE)?,
+                        MultiMesh3dInstances::new(self.boxes)?,
+                    ),
+                    dry,
+                ))
+                .id();
+            world.resource_mut::<HarborPaint>().batches.push(batch);
+        }
+        for (parts, mesh, material) in [
+            (
+                self.rounds,
+                geometry::cylinder(0.5, 1.0, 20)?,
+                paint.clone(),
+            ),
+            (self.cones, geometry::cone(0.5, 1.0, 10)?, paint.clone()),
+            (self.faceted, geometry::icosphere(0.5, 1)?, paint.clone()),
+            (
+                self.windows,
+                geometry::cuboid(Vec3::ONE)?,
+                StandardMaterial::matte(Color::rgb(1.0, 0.49, 0.1), 0.21)
+                    .emissive(Vec3::new(3.1, 1.03, 0.14)),
+            ),
+        ] {
+            if !parts.is_empty() {
+                world.spawn((
+                    ChildOf(root),
+                    MultiMesh3d::from_mesh(mesh, MultiMesh3dInstances::new(parts)?),
+                    material,
+                ));
+            }
+        }
+        Ok(root)
+    }
+
+    // The rail datum is the center of the deck, including on the lifting spans.
+    pub fn rails(&mut self, center: Vec3, length: f32) {
+        let ties = length.round() as usize;
+        for i in 0..ties {
+            self.block(
+                center + Vec3::new(i as f32 + 0.5 - length * 0.5, 0.40, 0.0),
+                Vec3::new(0.34, 0.15, 3.4),
+                WOOD * 0.58,
+            );
+        }
+        for side in [-1.0, 1.0] {
+            self.block(
+                center + Vec3::new(0.0, 0.56, side * 1.0),
+                Vec3::new(length, 0.18, 0.17),
+                STEEL,
+            );
+        }
+    }
 }
 
-fn spawn_island(
-    world: &mut World,
-    props: &Props,
-    name: &str,
-    center_x: f32,
-    ground_color: Color,
-) -> DemoResult {
-    let island = world
-        .spawn((
-            Name::new(name),
-            Transform3d::from_translation(Vec3::new(center_x, 0.0, 0.0)),
-        ))
-        .id();
-    world.spawn((
-        ChildOf(island),
-        Mesh3d::from_mesh(Arc::clone(&props.cube)),
-        material(ground_color, 0.92),
-        Transform3d {
-            scale: Vec3::new(64.0, 2.2, 92.0),
-            translation: Vec3::new(0.0, -1.1, 0.0),
-            ..Default::default()
-        },
-    ));
-    // Raised railway embankment leading into the central drawbridge.
-    world.spawn((
-        ChildOf(island),
-        Mesh3d::from_mesh(Arc::clone(&props.cube)),
-        material(Color::rgb(0.32, 0.30, 0.28), 0.88),
-        Transform3d {
-            scale: Vec3::new(60.0, 0.6, 5.2),
-            translation: Vec3::new(0.0, 0.3, if center_x < 0.0 { 4.5 } else { -3.5 }),
-            ..Default::default()
-        },
-    ));
-    for (offset, size, color, roof_color) in [
-        (
-            Vec3::new(-16.0, 4.0, -16.0),
-            Vec3::new(11.0, 8.0, 10.0),
-            Color::rgb(0.86, 0.82, 0.74),
-            Color::rgb(0.62, 0.24, 0.16),
-        ),
-        (
-            Vec3::new(8.0, 3.2, 18.0),
-            Vec3::new(16.0, 6.4, 9.5),
-            Color::rgb(0.76, 0.80, 0.84),
-            Color::rgb(0.22, 0.34, 0.44),
-        ),
-        (
-            Vec3::new(18.0, 2.5, -19.0),
-            Vec3::new(10.0, 5.0, 12.0),
-            Color::rgb(0.84, 0.78, 0.66),
-            Color::rgb(0.56, 0.36, 0.18),
-        ),
-        (
-            Vec3::new(-10.0, 2.4, 24.0),
-            Vec3::new(12.0, 4.8, 8.0),
-            Color::rgb(0.80, 0.79, 0.73),
-            Color::rgb(0.28, 0.42, 0.36),
-        ),
+fn island(model: &mut Model, side: f32) {
+    let stone = Vec3::new(0.115, 0.155, 0.18);
+    let grass = if side < 0.0 {
+        Vec3::new(0.40, 0.58, 0.15)
+    } else {
+        Vec3::new(0.49, 0.62, 0.18)
+    };
+    let at = |x, y, z| Vec3::new(x * side, y, z);
+    // Overlapping headlands break up the outline beyond the straight inner quay.
+    for (x, z, w, d, h) in [
+        (53.0, 0.0, 70.0, 76.0, 0.0),
+        (60.0, -24.0, 49.0, 49.0, 0.16),
+        (49.0, 26.0, 54.0, 34.0, 0.1),
+        (91.0, -56.0, 26.0, 22.0, 1.4),
+        (105.0, -41.0, 12.0, 14.0, 0.6),
+        (86.0, 38.0, 15.0, 11.0, 0.28),
     ] {
-        world.spawn((
-            ChildOf(island),
-            Mesh3d::from_mesh(Arc::clone(&props.cube)),
-            material(color, 0.76),
-            Transform3d {
-                translation: offset,
-                scale: size,
-                ..Default::default()
-            },
-        ));
-        world.spawn((
-            ChildOf(island),
-            Mesh3d::from_mesh(Arc::clone(&props.cube)),
-            material(roof_color, 0.65),
-            Transform3d {
-                translation: offset + Vec3::Y * (size.y * 0.5 + 0.55),
-                scale: Vec3::new(size.x + 1.0, 1.1, size.z + 1.0),
-                ..Default::default()
-            },
+        model.round(at(x, -1.4 + h * 0.5, z), Vec3::new(w, 4.2 + h, d), stone);
+        model.round(
+            at(x, 0.91 + h, z),
+            Vec3::new(w - 1.2, 0.48, d - 1.2),
+            grass * (1.0 - h * 0.11),
+        );
+    }
+    model.block(at(28.0, -1.3, 0.0), Vec3::new(20.0, 4.3, 48.0), stone);
+    model.block(at(30.0, 0.99, 0.0), Vec3::new(17.0, 0.30, 47.0), grass);
+    for i in -8..8 {
+        model.block(
+            at(19.85, 1.04, 3.0 * i as f32 + 1.5),
+            Vec3::new(3.8, 0.5, 2.94),
+            STEEL * 0.7,
+        );
+    }
+    for z in [-17.0_f32, 17.0] {
+        for i in 0..20 {
+            model.block(
+                at(17.8 - i as f32 * 0.4, 1.13, z),
+                Vec3::new(0.38, 0.3, 3.9),
+                WOOD * (0.8 + 0.1 * (i % 3) as f32),
+            );
+        }
+        for x in [10.4, 14.5, 17.6] {
+            for dz in [-1.8, 1.8] {
+                model.round(at(x, -0.6, z + dz), Vec3::new(0.48, 5.0, 0.48), WOOD * 0.4);
+                model.round(at(x, 1.91, z + dz), Vec3::new(0.5, 0.22, 0.5), CREAM);
+            }
+        }
+        // A paved footpath, shipping crates and lamps tie each pier to the village.
+        for i in 0..14 {
+            model.block(
+                at(22.4 + i as f32 * 1.63, LAND + 0.02, z.signum() * 8.0),
+                Vec3::new(1.57, 0.08, 2.2),
+                Vec3::new(0.65, 0.52, 0.33),
+            );
+        }
+        for i in 0..5 {
+            model.block(
+                at(23.0, LAND + 0.03, z.signum() * (10.0 + 1.65 * i as f32)),
+                Vec3::new(2.0, 0.1, 1.6),
+                Vec3::new(0.65, 0.52, 0.33),
+            );
+        }
+        for x in [15.8, 17.2, 18.6] {
+            let p = at(x, 1.95, z + 0.74);
+            model.block(p, Vec3::splat(1.3), WOOD);
+            for dx in [-0.43, 0.43] {
+                model.block(p + Vec3::X * dx, Vec3::new(0.1, 1.32, 1.32), INK);
+            }
+        }
+        for dz in [-4.0, 4.0] {
+            let p = at(19.3, 1.3, z + dz);
+            model.round(p + Vec3::Y * 1.34, Vec3::new(0.17, 2.7, 0.17), INK);
+            model.window(p + Vec3::Y * 2.91, Vec3::new(0.52, 0.75, 0.52));
+            model.round(p + Vec3::Y * 3.35, Vec3::new(0.9, 0.15, 0.9), INK);
+        }
+    }
+    model.block(at(49.0, 1.53, 0.0), Vec3::new(62.0, 1.19, 5.0), stone);
+    model.rails(at(49.0, 1.8, 0.0), 62.0);
+    // Group rough breakwater stones along the exposed headland.
+    for i in 0..32 {
+        let a = i as f32 * 0.09 + 0.14;
+        let d = 1.6 + (i * 17 % 9) as f32 * 0.27;
+        let p = at(49.0 + 27.0 * a.cos(), 0.05, 26.0 + 17.0 * a.sin());
+        model.faceted.push(piece(
+            p,
+            Vec3::new(d, d * 0.92, d * 1.26),
+            stone * (1.0 + d * 0.28),
+            Quat::from_rotation_y(a),
         ));
     }
-    Ok(())
+    for (x, z, w, h, roof) in [
+        (33.0, -13.0, 10.0, 5.0, RED),
+        (49.0, -17.0, 14.0, 7.0, INK),
+        (65.0, -11.0, 9.0, 5.0, WOOD),
+        (54.0, 14.0, 13.0, 6.0, RED),
+        (70.0, 18.0, 9.0, 4.5, INK),
+        (45.0, 26.0, 10.0, 4.0, WOOD),
+    ] {
+        cottage(model, at(x, LAND, z + side * (x % 3.0)), w, h, roof);
+    }
+    for (i, (x, z)) in [
+        (39.0, -30.0),
+        (52.0, -33.0),
+        (71.0, -24.0),
+        (76.0, 7.0),
+        (62.0, 27.0),
+        (43.0, 35.0),
+        (34.0, if side < 0.0 { 28.0 } else { 12.0 }),
+        (88.0, -55.0),
+        (82.0, 37.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = at(x, LAND + if z < -48.0 { 1.4 } else { 0.0 }, z);
+        for j in 0..6 {
+            let angle = j as f32 * 2.4 + i as f32;
+            let p = base + Vec3::new(angle.cos(), 0.0, angle.sin()) * (j as f32 * 1.38);
+            tree(
+                model,
+                p,
+                5.4 + ((i * 5 + j * 3) % 7) as f32,
+                (i + j) % 3 == 0,
+            );
+        }
+    }
 }
 
-fn spawn_channel_edges(world: &mut World, props: &Props) -> DemoResult {
-    let quay = material(Color::rgb(0.32, 0.34, 0.33), 0.84);
-    let tower = material(Color::rgb(0.58, 0.20, 0.14), 0.52);
-    for x in [CHANNEL_LEFT - 2.5, CHANNEL_RIGHT + 2.5] {
-        world.spawn((
-            Mesh3d::from_mesh(Arc::clone(&props.cube)),
-            quay.clone(),
-            Transform3d {
-                translation: Vec3::new(x, 0.7, 0.0),
-                scale: Vec3::new(5.0, 1.4, 48.0),
-                ..Default::default()
-            },
-        ));
-        for z in [-4.5, 4.5] {
-            world.spawn((
-                Mesh3d::from_mesh(Arc::clone(&props.cube)),
-                tower.clone(),
-                Transform3d {
-                    translation: Vec3::new(x, 5.5, z),
-                    scale: Vec3::new(2.2, 10.0, 2.2),
-                    ..Default::default()
-                },
+fn cottage(model: &mut Model, base: Vec3, width: f32, height: f32, roof: Vec3) {
+    model.block(
+        base + Vec3::Y * height * 0.5,
+        Vec3::new(width, height, 7.0),
+        CREAM,
+    );
+    model.block(
+        base + Vec3::Y * 0.48,
+        Vec3::new(width + 0.3, 1.0, 7.3),
+        WOOD * 0.65,
+    );
+    for side in [-1.0, 1.0] {
+        model.rotated(
+            base + Vec3::new(0.0, height + 0.9, side * 2.1),
+            Vec3::new(width + 1.6, 0.48, 5.0),
+            roof,
+            Quat::from_rotation_x(side * 0.53),
+        );
+        for i in -1..=1 {
+            let p = base + Vec3::new(width * 0.3 * i as f32, height * 0.55, side * 3.53);
+            model.block(p, Vec3::new(2.35, 2.05, 0.22), INK);
+            for dx in [-0.49, 0.49] {
+                model.window(
+                    p + Vec3::new(dx, 0.0, side * 0.12),
+                    Vec3::new(0.84, 1.6, 0.1),
+                );
+            }
+        }
+        model.window(
+            base + Vec3::new(side * width * 0.5, height * 0.55, 0.0),
+            Vec3::new(0.13, 1.54, 2.6),
+        );
+    }
+    for i in 0..5 {
+        model.block(
+            base + Vec3::Y * (height + 0.21 + i as f32 * 0.43),
+            Vec3::new(width, 0.45, 5.86 - i as f32 * 1.43),
+            WOOD,
+        );
+    }
+    model.block(
+        base + Vec3::Y * (height + 2.25),
+        Vec3::new(width + 1.85, 0.46, 0.65),
+        roof * 0.7,
+    );
+    model.block(
+        base + Vec3::new(width * 0.28, height + 2.0, -1.6),
+        Vec3::new(1.0, 3.4, 1.0),
+        INK,
+    );
+}
+
+fn tree(model: &mut Model, p: Vec3, h: f32, cherry: bool) {
+    model.round(
+        p + Vec3::Y * h * 0.31,
+        Vec3::new(0.55, h * 0.65, 0.55),
+        WOOD * 0.38,
+    );
+    for i in 0..3 {
+        let t = i as f32;
+        if cherry {
+            let center = p + Vec3::new((t - 1.0) * 1.6, h * 0.6 + (t % 2.0) * 1.55, t - 1.0);
+            model.faceted.push(piece(
+                center,
+                Vec3::new(4.8, 4.0, 4.8),
+                Vec3::new(1.0, 0.35 + 0.09 * t, 0.4 + 0.08 * t),
+                Quat::IDENTITY,
+            ));
+        } else {
+            let d = h * (0.63 - t * 0.105);
+            model.cones.push(piece(
+                p + Vec3::Y * h * (0.42 + 0.18 * t),
+                Vec3::new(d, h * 0.54, d),
+                Vec3::new(0.04, 0.22, 0.128) * (0.75 + t * 0.33),
+                Quat::IDENTITY,
             ));
         }
     }
-    Ok(())
 }
 
-fn spawn_lighthouse(world: &mut World, props: &Props) -> DemoResult {
-    let root = world
-        .spawn((
-            Name::new("West lighthouse"),
-            Transform3d::from_translation(Vec3::new(-68.0, 0.0, 27.0)),
-        ))
-        .id();
-    world.spawn((
-        ChildOf(root),
-        Mesh3d::from_mesh(Arc::clone(&props.cylinder)),
-        material(Color::rgb(0.82, 0.80, 0.69), 0.56),
-        Transform3d {
-            translation: Vec3::new(0.0, 8.0, 0.0),
-            scale: Vec3::new(3.4, 16.0, 3.4),
-            ..Default::default()
-        },
-    ));
-    world.spawn((
-        ChildOf(root),
-        Mesh3d::from_mesh(Arc::clone(&props.cone)),
-        material(Color::rgb(0.62, 0.10, 0.08), 0.47),
-        Transform3d {
-            translation: Vec3::new(0.0, 17.0, 0.0),
-            scale: Vec3::new(4.6, 3.0, 4.6),
-            ..Default::default()
-        },
-    ));
-    Ok(())
-}
-
-fn spawn_trees(world: &mut World) -> DemoResult {
-    for (index, (x, z)) in [(-60.0, -27.0), (-43.0, 29.0), (42.0, -31.0), (65.0, 25.0)]
-        .into_iter()
-        .enumerate()
-    {
-        let params = TreeParams::from_species(TreeSpecies3d::Yamazakura, 9000 + index as u64);
-        spawn_procedural_tree(
-            world,
-            &params,
-            Transform3d::from_translation(Vec3::new(x, 0.0, z)),
-        )?;
+fn lighthouse(world: &mut World, model: &mut Model) -> DemoResult {
+    let base = Vec3::new(-33.0, LAND, -23.0);
+    let at = |h| base + Vec3::Y * h;
+    for i in 0..5 {
+        let diameter = 5.4 - i as f32 * 0.48;
+        model.round(
+            at(1.6 + i as f32 * 3.2),
+            Vec3::new(diameter, 3.2, diameter),
+            if i % 2 == 0 { CREAM } else { RED },
+        );
     }
+    model.round(at(16.2), Vec3::new(5.5, 0.5, 5.5), INK);
+    model.round(at(19.5), Vec3::new(4.6, 0.42, 4.6), INK);
+    model.cones.push(piece(
+        at(20.6),
+        Vec3::new(4.8, 2.0, 4.8),
+        RED,
+        Quat::IDENTITY,
+    ));
+    for dx in [-1.4, 1.4] {
+        for dz in [-1.4, 1.4] {
+            model.block(
+                at(18.0) + Vec3::new(dx, 0.0, dz),
+                Vec3::new(0.22, 3.0, 0.22),
+                INK,
+            );
+        }
+    }
+    world.spawn((
+        Name::new("Lighthouse lantern"),
+        Transform3d::from_translation(at(17.9)),
+        Mesh3d::from_mesh(geometry::cylinder(1.55, 2.9, 16)?),
+        StandardMaterial::from_color(Color::WHITE).emissive(Vec3::new(8.0, 3.8, 0.55)),
+        PointLight {
+            color: Color::rgb(1.0, 0.48, 0.12),
+            intensity: 22.0,
+            range: 12.0,
+            ..Default::default()
+        },
+    ));
     Ok(())
+}
+
+fn spawn_rain(world: &mut World) -> DemoResult<Entity> {
+    // Stagger the streaks over the harbor in one wind-slanted instance batch.
+    let drops = (0..600)
+        .map(|i| {
+            let p = Vec3::new(
+                (i * 137 % 1201) as f32 * 0.1 - 60.0,
+                (i * 53 % 347) as f32 * 0.1,
+                (i * 97 % 773) as f32 * 0.1 - 36.0,
+            );
+            piece(
+                p,
+                Vec3::new(0.031, 0.72, 0.031),
+                Vec3::ONE,
+                Quat::from_rotation_z(0.42),
+            )
+        })
+        .collect::<Vec<_>>();
+    Ok(world
+        .spawn((
+            Name::new("Windblown rain"),
+            Visibility::Hidden,
+            NotShadowCaster,
+            MultiMesh3d::from_mesh(
+                geometry::cuboid(Vec3::ONE)?,
+                MultiMesh3dInstances::new(drops)?,
+            ),
+            StandardMaterial::unlit(Color::rgb(0.51, 0.64, 0.72)),
+        ))
+        .id())
+}
+
+pub fn water_level(phase: f32) -> f32 {
+    SEA_LEVEL + 2.4 * phase * phase
 }
 
 pub fn update_weather(world: &mut World, seconds: f32) {
     let phase = (seconds / 720.0).clamp(0.0, 1.0);
     let handles = *world.resource::<TideportWorld>();
+    let raining = seconds >= 300.0;
+    if world.resource::<HarborPaint>().raining != raining {
+        world.resource_scope(|world, mut paint: Mut<HarborPaint>| {
+            paint.raining = raining;
+            let finish = if raining { &paint.wet } else { &paint.dry };
+            for &entity in &paint.batches {
+                if let Some(mut material) = world.get_mut::<StandardMaterial>(entity) {
+                    *material = finish.clone();
+                }
+            }
+        });
+        if let Some(mut visibility) = world.get_mut::<Visibility>(handles.rain) {
+            *visibility = if raining {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+        }
+    }
+    if raining && let Some(mut rain) = world.get_mut::<Transform3d>(handles.rain) {
+        rain.translation = Vec3::new(0.45, -1.0, 0.0) * (seconds * 18.0 % 7.0);
+    }
     if let Some(mut pose) = world.get_mut::<Transform3d>(handles.water) {
-        pose.translation.y = SEA_LEVEL + 2.4 * phase * phase;
+        pose.translation.y = water_level(phase);
     }
     if let Some(mut water) = world.get_mut::<Water3d>(handles.water) {
-        water.wave_amplitude = 0.22 + 0.78 * phase;
+        water.wave_amplitude = 0.22 + 0.62 * phase;
+        water.deep_color = Color::rgb(0.012, 0.115 - 0.085 * phase, 0.16 - 0.08 * phase);
         water.wave_frequency = 0.72 + 0.55 * phase;
     }
     if let Some(mut wind) = world.get_mut::<WorldWind3d>(handles.wind) {
@@ -372,6 +641,9 @@ pub fn update_weather(world: &mut World, seconds: f32) {
         clouds.density = 0.012 + 0.030 * phase;
     }
     if let Some(mut sky) = world.get_mut::<AtmosphericSky3d>(handles.sky) {
+        // The storm develops over twelve minutes. Update the lighting probe inputs
+        // once per simulated second while wind, waves and clouds move continuously.
+        let phase = (seconds.floor() / 720.0).clamp(0.0, 1.0);
         sky.sun_intensity = 8.0 - 5.8 * phase;
         sky.turbidity = 1.0 + 4.5 * phase;
         sky.horizon_haze = 0.28 + 0.52 * phase;

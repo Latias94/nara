@@ -54,7 +54,13 @@ pub fn install(app: &mut App, target: RenderTarget) -> DemoResult {
     let entity = app.world_mut()?.spawn(overlay).id();
     app.insert_resource(HudRuntime { id, entity })?
         .bind_ui_resource_with_mode::<TideportHud>(id, "tideport", UiLivePreviewMode::Live)?
-        .add_systems(Update, (apply_actions, refresh).chain())?
+        .add_systems(
+            Update,
+            (
+                apply_actions.before(crate::scene_visuals::update_camera),
+                refresh.after(crate::scene_visuals::update_camera),
+            ),
+        )?
         .add_systems(PreUpdate, controls.after(InputSet::ProjectInput))?;
     Ok(())
 }
@@ -76,11 +82,12 @@ fn refresh(simulation: Res<TideportSimulation>, mut hud: ResMut<TideportHud>) {
         simulation.stranded
     );
     hud.lod = format!(
-        "Sim-LOD live {} abstract {}  +{} / -{}",
+        "Sim-LOD live {} abstract {}  +{} / -{}  local stalls {}",
         sim_lod::live_count(&simulation),
         sim_lod::abstracted_count(&simulation),
         simulation.promotions,
-        simulation.demotions
+        simulation.demotions,
+        simulation.local_bank_stalls
     );
     hud.controls = "Space bridge  +/- time  V quality  H HUD  F5/F9 save".into();
 }
