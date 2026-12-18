@@ -13,6 +13,7 @@ mod geometry_cook;
 mod heightfield_delivery;
 #[cfg(feature = "baozi-importer")]
 mod import_cache_sharing;
+mod mobile_textures;
 mod preview_dependencies;
 mod tier2_material_delivery;
 

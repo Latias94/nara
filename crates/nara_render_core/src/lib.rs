@@ -89,9 +89,9 @@ pub mod prelude {
     pub use crate::{ClearColor, RenderPlugin, WorldPointer};
     #[cfg(feature = "wgpu")]
     pub use nara_render_settings::{
-        BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, FxaaSettings, HdrSettings,
-        LutDomain, RenderQualityTier, ScreenFadeSettings, SharpenSettings, ToneMapping,
-        VignetteSettings,
+        BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, DynamicResolutionConfig,
+        DynamicResolutionController, FxaaSettings, HdrSettings, LutDomain, RenderQualityTier,
+        ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,
     };
 }
 

@@ -620,13 +620,21 @@ impl ImageAsset {
         if self.format != ImageFormat::Rgba8 {
             return Err(ImageAssetCreateError::InvalidMipSource);
         }
-        let variant = mipmap::bc_variant(format)?;
         self.validate_bake_extent()?;
         let capacity =
             payload_byte_len(self.extent, format, self.color_space, self.mip_level_count)?;
         let mut bytes = mipmap::pixel_buffer(capacity)?;
-        for mip in self.mips() {
-            bytes.extend_from_slice(&mipmap::encode_blocks(mip.extent, mip.bytes, variant));
+        if format.mobile_color_space().is_some() {
+            for mip in self.mips() {
+                bytes.extend_from_slice(&mobile::encode_rgba8_to_mobile_mip(
+                    format, mip.extent, mip.bytes,
+                )?);
+            }
+        } else {
+            let variant = mipmap::bc_variant(format)?;
+            for mip in self.mips() {
+                bytes.extend_from_slice(&mipmap::encode_blocks(mip.extent, mip.bytes, variant));
+            }
         }
         Self::with_mips_and_flags(
             self.extent,

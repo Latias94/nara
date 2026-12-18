@@ -5,6 +5,9 @@ use crate::{NetComponentId, NetEntityId, NetGeneration, NetSessionId, NetTick};
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum NetError {
+    #[cfg(not(target_family = "wasm"))]
+    #[error("UDP transport error: {0}")]
+    Udp(#[from] std::io::Error),
     #[error("protocol version {received} does not match version {expected}")]
     ProtocolMismatch { received: u16, expected: u16 },
     #[error(

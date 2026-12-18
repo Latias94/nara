@@ -93,6 +93,8 @@ struct HudReadoutSnapshot {
     season: SeasonId,
     time: TimeOfDay,
     shot: CameraShotKind,
+    // Only refresh when a displayed digit changes.
+    resolution: Option<(u32, Option<u32>)>,
     snow_bits: u32,
     frost_bits: u32,
     wind_bits: u32,
@@ -133,7 +135,13 @@ pub fn install_hud(app: &mut App) -> DemoResult<()> {
             .world()
             .get_resource::<ShowcaseRevisions>()
             .map_or_else(|| ctrl.climate().wind.speed, |rev| rev.climate.wind.speed);
-        let snapshot = snapshot_readout(ctrl, model.season_t, false, wind_speed);
+        let snapshot = snapshot_readout(
+            ctrl,
+            model.season_t,
+            false,
+            wind_speed,
+            app.world().get_resource::<DynamicResolutionController>(),
+        );
         apply_readout(&mut model, None, snapshot, ctrl, wind_speed, &mut scratch);
         snapshot
     };
@@ -306,6 +314,7 @@ fn scrub(ctrl: &mut SeasonController, season_t: f32) {
 
 pub(crate) fn refresh_readout(
     ctrl: Res<SeasonController>,
+    resolution: Option<Res<DynamicResolutionController>>,
     revisions: Option<Res<ShowcaseRevisions>>,
     mut hud: ResMut<HudState>,
     mut model: ResMut<GhibliHudModel>,
@@ -314,7 +323,13 @@ pub(crate) fn refresh_readout(
     let wind_speed = revisions
         .as_deref()
         .map_or_else(|| ctrl.climate().wind.speed, |rev| rev.climate.wind.speed);
-    let next = snapshot_readout(&ctrl, model.season_t, scrubbing, wind_speed);
+    let next = snapshot_readout(
+        &ctrl,
+        model.season_t,
+        scrubbing,
+        wind_speed,
+        resolution.as_deref(),
+    );
     if hud.snapshot == next {
         return;
     }
@@ -336,6 +351,7 @@ fn snapshot_readout(
     current_season_t: f32,
     scrubbing: bool,
     wind_speed: f32,
+    resolution: Option<&DynamicResolutionController>,
 ) -> HudReadoutSnapshot {
     let next_season_t = if !scrubbing && current_season_t.rem_euclid(4.0) != ctrl.season_t {
         ctrl.season_t
@@ -348,6 +364,12 @@ fn snapshot_readout(
         season,
         time: ctrl.time_of_day,
         shot: ctrl.active_shot,
+        resolution: resolution.map(|c| {
+            (
+                (c.current_scale() * 1000.0).round() as u32,
+                c.ema_frame_time_ms().map(|ms| (ms * 100.0).round() as u32),
+            )
+        }),
         snow_bits: ctrl.snow_state.to_bits(),
         frost_bits: ctrl.frost_state.to_bits(),
         wind_bits: wind_speed.to_bits(),
@@ -384,8 +406,22 @@ fn apply_readout(
     if prev.is_none_or(|old| old.time != next.time) {
         replace_str(&mut model.time, next.time.label());
     }
-    if prev.is_none_or(|old| old.shot != next.shot) {
-        replace_str(&mut model.shot, next.shot.label());
+    if prev.is_none_or(|old| old.shot != next.shot || old.resolution != next.resolution) {
+        scratch.clear();
+        scratch.push_str(next.shot.label());
+        if let Some((scale, ema)) = next.resolution {
+            let _ = write!(
+                scratch,
+                "\ndyn_res_scale={:.3}   ema_gpu_ms=",
+                scale as f32 / 1000.0
+            );
+            if let Some(ema) = ema {
+                let _ = write!(scratch, "{:.2}", ema as f32 / 100.0);
+            } else {
+                scratch.push_str("pending");
+            }
+        }
+        replace_str(&mut model.shot, scratch);
     }
     if prev.is_none_or(|old| {
         old.snow_bits != next.snow_bits
@@ -460,15 +496,24 @@ mod tests {
         let mut builder =
             OffscreenRunner::builder(gpu, app, extent, OffscreenRunnerConfig::default())?;
         let target = RenderTarget::Image(builder.primary_image().image());
+        let quality = crate::ShowcaseQuality {
+            dyn_res: std::env::var_os("GHIBLI_HUD_DYN_RES").is_some(),
+            ..Default::default()
+        };
         crate::setup_world(
             builder.app_mut(),
             target,
             Extent2d::new(640, 360).unwrap(),
             SeasonController::default(),
-            crate::ShowcaseQuality::default(),
+            quality,
             false,
         )?;
         install_hud(builder.app_mut())?;
+        if quality.dyn_res {
+            builder
+                .app_mut()
+                .add_systems(Update, (crate::adapt_reflection, refresh_readout).chain())?;
+        }
         let world = builder.app_mut().world_mut()?;
         world.query::<&mut UiOverlay>().single_mut(world)?.target = target;
         let mut runner = builder.start()?;

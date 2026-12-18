@@ -24,6 +24,10 @@ pub struct Options {
 pub struct Arguments<'a>(&'a mut dyn Iterator<Item = OsString>);
 
 impl Arguments<'_> {
+    pub fn unsigned(&mut self, flag: &str, diagnostic: &'static str) -> Result<u32> {
+        self.text(flag)?.parse().map_err(|_| diagnostic.into())
+    }
+
     pub fn value(&mut self, flag: &str) -> Result<OsString> {
         self.0
             .next()
@@ -56,7 +60,7 @@ pub fn parse(
     }
 }
 
-fn parse_args(
+pub(crate) fn parse_args(
     mut arguments: impl Iterator<Item = OsString>,
     options: Options,
     mut extension: impl FnMut(&str, &mut Arguments<'_>) -> Result<()>,
@@ -81,11 +85,9 @@ fn parse_args(
             "--bench" if options.benchmark_warmup.is_some() => {}
             "--output-dir" => output_dir = Some(PathBuf::from(args.value(&flag)?)),
             "--frames" if options.benchmark_warmup.is_some() => {
-                frames = Some(
-                    args.text(&flag)?
-                        .parse::<NonZeroU32>()
-                        .map_err(|_| "--frames requires a positive 32-bit integer")?,
-                );
+                let diagnostic = "--frames requires a positive 32-bit integer";
+                frames =
+                    Some(NonZeroU32::new(args.unsigned(&flag, diagnostic)?).ok_or(diagnostic)?);
             }
             "--resolution" if options.benchmark_warmup.is_some() => {
                 extent = Some(parse_extent(&args.text(&flag)?)?);

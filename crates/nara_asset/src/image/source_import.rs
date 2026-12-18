@@ -22,6 +22,10 @@ pub enum ImageImportCompression {
     Bc4,
     Bc5,
     Bc7,
+    /// Encode RGB only, discarding alpha.
+    Etc2Rgb8,
+    Etc2Rgba8,
+    Astc4x4,
     /// Choose BC5 for normals or BC7 for color when both base dimensions are block-aligned.
     Auto,
 }
@@ -109,6 +113,12 @@ impl ImageImportSettings {
             ImageImportCompression::Bc4 => ImageFormat::Bc4,
             ImageImportCompression::Bc5 => ImageFormat::Bc5,
             ImageImportCompression::Bc7 => ImageFormat::Bc7,
+            ImageImportCompression::Etc2Rgb8 if self.srgb => ImageFormat::Etc2Rgb8UnormSrgb,
+            ImageImportCompression::Etc2Rgb8 => ImageFormat::Etc2Rgb8Unorm,
+            ImageImportCompression::Etc2Rgba8 if self.srgb => ImageFormat::Etc2Rgba8UnormSrgb,
+            ImageImportCompression::Etc2Rgba8 => ImageFormat::Etc2Rgba8Unorm,
+            ImageImportCompression::Astc4x4 if self.srgb => ImageFormat::Astc4x4UnormSrgb,
+            ImageImportCompression::Astc4x4 => ImageFormat::Astc4x4Unorm,
             ImageImportCompression::Auto => {
                 if !extent.width.is_multiple_of(4) || !extent.height.is_multiple_of(4) {
                     ImageFormat::Rgba8
