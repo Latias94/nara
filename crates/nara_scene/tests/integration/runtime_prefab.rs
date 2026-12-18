@@ -341,6 +341,114 @@ fn prefab_instance_ids_replay_in_spawn_order_and_restore_from_a_checkpoint() {
 }
 
 #[test]
+fn chained_variants_cook_and_instantiate_like_the_concrete_document() {
+    use nara_scene::authoring::prefab::{
+        PrefabVariant, expand_prefabs, resolve_prefab_variant_chain,
+    };
+    let mut root = row(ROOT, "Base", None);
+    root.set(&Transform2d::default()).unwrap();
+    let base = document(
+        INNER,
+        vec![
+            row(2, "Descendant", Some(1)),
+            root,
+            row(1, "Remove", Some(ROOT)),
+        ],
+    );
+    let mut first = document(DELEGATE, vec![]);
+    let a = first.variant.insert(PrefabVariant::new(asset(INNER)));
+    a.overrides.insert(
+        "nara.Transform2d::translation.x".into(),
+        RawRon::from_ron("3.0").unwrap(),
+    );
+    a.overrides.insert(
+        "nara.Transform2d::translation.y".into(),
+        RawRon::from_ron("4.0").unwrap(),
+    );
+    let mut added = row(4, "Added", Some(ROOT));
+    added.set(&Transform2d::default()).unwrap();
+    a.added_children.push(added);
+    let mut leaf = document(PREFAB, vec![]);
+    let b = leaf.variant.insert(PrefabVariant::new(asset(DELEGATE)));
+    b.removed_children.insert(entity(1));
+    b.added_children.push(row(3, "New", Some(4)));
+    b.overrides.insert(
+        "nara.Transform2d::translation.x".into(),
+        RawRon::from_ron("9.0").unwrap(),
+    );
+    b.overrides.insert(
+        format!("child:{}/nara.Transform2d::translation.y", entity(4)),
+        RawRon::from_ron("7.0").unwrap(),
+    );
+    let docs = BTreeMap::from([
+        (asset(INNER), base),
+        (asset(DELEGATE), first),
+        (asset(PREFAB), leaf.clone()),
+    ]);
+    let load = |id| docs.get(&id).cloned().ok_or("missing");
+    let schemas = catalog();
+    let resolved = resolve_prefab_variant_chain(asset(PREFAB), &leaf, &schemas, load).unwrap();
+    assert!(resolved.variant.is_none());
+    assert_eq!(resolved.id, leaf.id);
+    assert_eq!(
+        resolved
+            .entities
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        [entity(3), entity(4), entity(ROOT)]
+    );
+    assert_eq!(
+        resolved,
+        resolve_prefab_variant_chain(asset(PREFAB), &leaf, &schemas, load).unwrap()
+    );
+    let cooked = cook_prefab(asset(PREFAB), &leaf, &schemas, load).unwrap();
+    assert_eq!(cooked.prefab_dependencies, [asset(DELEGATE), asset(INNER)]);
+    assert_eq!(
+        cooked.bytes,
+        cook_prefab(asset(PREFAB), &resolved, &schemas, load)
+            .unwrap()
+            .bytes
+    );
+    let scene = document(
+        500,
+        vec![mount(501, None, PREFAB), mount(502, None, DELEGATE)],
+    );
+    let mut reads = BTreeSet::new();
+    let flat = expand_prefabs(&scene, &schemas, |id| {
+        assert!(reads.insert(id));
+        load(id)
+    })
+    .unwrap();
+    assert_eq!(flat.document.entities.len(), 7);
+    assert_eq!(reads.len(), 3);
+    let mut files = MemoryAssetSource::new();
+    for (id, mut doc) in docs {
+        let ron = doc.to_ron().unwrap().replacen("Scene(", "Prefab(", 1);
+        doc.entities.sort_by_key(|row| row.id);
+        assert_eq!(SceneDocument::parse(&ron).unwrap(), doc);
+        files.insert(&asset_id_path(id), ron.into_bytes()).unwrap();
+    }
+    let mut app = app(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Source,
+        files,
+    ));
+    let world = app.world_mut().unwrap();
+    for _ in 0..2 {
+        let spawn = instantiate_prefab_sync(world, asset(PREFAB), Default::default()).unwrap();
+        assert_eq!(spawn.entities.len(), 3);
+        assert_eq!(
+            world.get::<Transform2d>(spawn.root).unwrap().translation,
+            Vec2::new(9.0, 4.0)
+        );
+        let added = spawn.entities[&child(spawn.root_uuid, 4)];
+        assert_eq!(world.get::<Transform2d>(added).unwrap().translation.y, 7.0);
+        let new = spawn.entities[&child(spawn.root_uuid, 3)];
+        assert_eq!(world.get::<ChildOf>(new).unwrap().parent(), added);
+    }
+}
+
+#[test]
 fn prefab_source_loader_shares_the_live_scene_schema_catalog() {
     let prefabs = nested_prefabs();
     let mut files = MemoryAssetSource::new();

@@ -1,8 +1,11 @@
 //! NDR1 is a separate distribution root. NMAN and its NPAK segments remain byte-exact.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use nara_core::wire::{ByteReader, WireError};
+use nara_core::{
+    AssetId,
+    wire::{BoundedByteWriter, ByteReader, WireError},
+};
 
 use super::{MAX_ASSET_BUILD_MANIFEST_BYTES, MAX_NPAK_ENTRIES};
 use crate::AssetProductRef;
@@ -25,6 +28,8 @@ pub enum DistributionSectionKind {
     ProductGroups = 6,
     SegmentEncryption = 7,
     ContentRequirements = 8,
+    /// Optional source UUID lists, independent of opaque product group metadata.
+    AssetLabels = 9,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +63,7 @@ pub struct DistributionRootV1 {
     pub parent_build_id: [u8; 32],
     pub patch_policy: Option<PatchPolicy>,
     pub tombstones: TombstoneSet,
+    pub asset_labels: AssetLabelIndex,
     pub additional_sections: Vec<DistributionSection>,
 }
 
@@ -97,7 +103,93 @@ fn check_section(kind: u32, flags: u32) -> Result<(), DistributionError> {
     Ok(())
 }
 
+/// Canonical label order and duplicate-free source UUIDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetLabelIndex(BTreeMap<String, Vec<AssetId>>);
+
+const MAX_LABEL_BYTES: usize = 256;
+fn check_label(label: &str) -> Result<(), DistributionError> {
+    if label.is_empty() || label.len() > MAX_LABEL_BYTES || label.chars().any(char::is_control) {
+        return Err(Invalid("asset label"));
+    }
+    Ok(())
+}
+
+impl AssetLabelIndex {
+    // u32 count, followed by (u16 UTF-8 byte length, text, u32 count, UUIDs).
+    fn encode(&self, budget: usize) -> Result<Vec<u8>, DistributionError> {
+        let mut data = BoundedByteWriter::new(budget);
+        data.put_len_u32(self.0.len())?;
+        for (label, ids) in &self.0 {
+            data.put_str_u16(label, MAX_LABEL_BYTES)?;
+            data.put_len_u32(ids.len())?;
+            for id in ids {
+                data.put_bytes(id.as_uuid().as_bytes())?;
+            }
+        }
+        Ok(data.into_bytes())
+    }
+
+    fn decode(mut data: ByteReader<'_>) -> Result<Self, DistributionError> {
+        let count = data.checked_count(MAX_NPAK_ENTRIES, 7)?;
+        let mut table = Self::default();
+        for _ in 0..count {
+            let label = data.str_u16(MAX_LABEL_BYTES)?;
+            check_label(label)?;
+            if table
+                .0
+                .last_key_value()
+                .is_some_and(|(last, _)| last.as_str() >= label)
+            {
+                return Err(Invalid("label order"));
+            }
+            let n = data.checked_count(MAX_NPAK_ENTRIES, 16)?;
+            let mut ids = Vec::with_capacity(n);
+            for _ in 0..n {
+                let id = AssetId::try_from_uuid(uuid::Uuid::from_bytes(data.array()?))
+                    .map_err(|_| Invalid("label UUID"))?;
+                if ids.last().is_some_and(|last| *last >= id) {
+                    return Err(Invalid("label UUID order"));
+                }
+                ids.push(id);
+            }
+            table.0.insert(label.to_owned(), ids);
+        }
+        data.finish()?;
+        Ok(table)
+    }
+}
+
 impl DistributionRootV1 {
+    /// Replaces a group, sorting and deduplicating its members.
+    pub fn set_label(
+        &mut self,
+        label: impl Into<String>,
+        mut ids: Vec<AssetId>,
+    ) -> Result<(), DistributionError> {
+        let label = label.into();
+        check_label(&label)?;
+        if ids.len() > MAX_NPAK_ENTRIES
+            || (self.asset_labels.0.len() == MAX_NPAK_ENTRIES
+                && !self.asset_labels.0.contains_key(&label))
+        {
+            return Err(Invalid("label count"));
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        self.asset_labels.0.insert(label, ids);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn assets_with_label(&self, label: &str) -> &[AssetId] {
+        self.asset_labels.0.get(label).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn labels(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.asset_labels.0.keys().map(String::as_str)
+    }
+
     pub fn verify_parent(&self, base_build_id: [u8; 32]) -> Result<(), DistributionError> {
         if self.parent_build_id != base_build_id {
             return Err(DistributionError::ParentMismatch);
@@ -118,7 +210,11 @@ impl DistributionRootV1 {
         if self.additional_sections.len() > MAX_SECTIONS {
             return Err(Invalid("section count"));
         }
-        let mut kinds = BTreeSet::from([Kind::PatchPolicy as u32, Kind::Tombstones as u32]);
+        let mut kinds = BTreeSet::from([
+            Kind::PatchPolicy as u32,
+            Kind::Tombstones as u32,
+            Kind::AssetLabels as u32,
+        ]);
         for section in &self.additional_sections {
             check_section(section.kind, section.flags)?;
             if !kinds.insert(section.kind) {
@@ -132,7 +228,8 @@ impl DistributionRootV1 {
         self.validate()?;
         let count = self.additional_sections.len()
             + usize::from(self.patch_policy.is_some())
-            + usize::from(!self.tombstones.is_empty());
+            + usize::from(!self.tombstones.is_empty())
+            + usize::from(!self.asset_labels.0.is_empty());
         if count > MAX_SECTIONS {
             return Err(Invalid("section count"));
         }
@@ -182,6 +279,13 @@ impl DistributionRootV1 {
             for key in &self.tombstones {
                 bytes.extend_from_slice(&key.to_bytes());
             }
+        }
+        if !self.asset_labels.0.is_empty() {
+            let data = self
+                .asset_labels
+                .encode(MAX_ASSET_BUILD_MANIFEST_BYTES - bytes.len())?;
+            row(&mut bytes, Kind::AssetLabels as u32, 0, data.len())?;
+            bytes.extend_from_slice(&data);
         }
         for section in &self.additional_sections {
             row(&mut bytes, section.kind, section.flags, section.bytes.len())?;
@@ -235,17 +339,19 @@ impl DistributionRootV1 {
             if !seen.insert(kind) {
                 return Err(Invalid("duplicate section"));
             }
-            ranges.push((offset as usize, limit as usize, kind));
+            ranges.push((offset as usize, limit as usize, kind, flags));
         }
         ranges.sort_unstable();
         let mut previous = end;
-        for (start, limit, kind) in ranges {
+        for (start, limit, kind, flags) in ranges {
             if start < previous {
                 return Err(Invalid("overlapping sections"));
             }
             previous = limit;
             let mut data = ByteReader::new(&bytes[start..limit]);
-            if kind == Kind::PatchPolicy as u32 {
+            if kind == Kind::AssetLabels as u32 && flags == 0 {
+                root.asset_labels = AssetLabelIndex::decode(data)?;
+            } else if kind == Kind::PatchPolicy as u32 {
                 root.patch_policy = Some(PatchPolicy {
                     priority: data.i32()?,
                     mode: match data.u8()? {

@@ -102,8 +102,8 @@ impl Drop for ImportLeader<'_> {
 }
 
 #[cfg(feature = "cook")]
-#[derive(Default)]
 struct ProjectImportCache {
+    max_cache_bytes: u64,
     cache: OnceLock<Option<ImportCache>>,
     gc: IdleCacheGc,
 }
@@ -112,7 +112,13 @@ struct ProjectImportCache {
 impl ProjectImportCache {
     fn open(&self, root: &Path) -> Option<&ImportCache> {
         self.cache
-            .get_or_init(|| ImportCache::new(root).ok().map(ImportCache::best_effort))
+            .get_or_init(|| {
+                ImportCache::new(root).ok().map(|cache| {
+                    cache
+                        .with_max_cache_bytes(self.max_cache_bytes)
+                        .best_effort()
+                })
+            })
             .as_ref()
     }
 }
@@ -134,8 +140,12 @@ impl ProjectImports {
     }
 
     #[cfg(feature = "cook")]
-    pub(super) fn with_disk_cache(mut self) -> Self {
-        self.disk = Some(ProjectImportCache::default());
+    pub(super) fn with_disk_cache(mut self, max_cache_bytes: u64) -> Self {
+        self.disk = Some(ProjectImportCache {
+            max_cache_bytes,
+            cache: OnceLock::new(),
+            gc: IdleCacheGc::default(),
+        });
         self
     }
 
@@ -164,7 +174,11 @@ impl ProjectImports {
                 || disk.gc.request(cache),
                 &mut options,
             ) {
-                Ok((bundle, dependencies, _hit)) => {
+                Ok((bundle, dependencies, hit)) => {
+                    // A new mount can have a lower budget even when every product is cached.
+                    if hit {
+                        disk.gc.request(cache);
+                    }
                     return Ok((bundle, dependencies));
                 }
                 Err(ImportCacheError::Produce(source)) => {

@@ -24,7 +24,7 @@ mod disk;
 mod gc;
 mod manifest;
 
-pub use gc::{ImportCacheGcPolicy, ImportCacheGcReport};
+pub use gc::{DEFAULT_MAX_CACHE_BYTES, ImportCacheGcPolicy, ImportCacheGcReport};
 
 use disk::{PayloadReader, Staging, read_array, read_bytes, read_cached};
 
@@ -182,7 +182,7 @@ fn is_terminal(error: &io::Error) -> bool {
 #[derive(Debug, Clone)]
 pub struct ImportCache {
     project_root: Arc<SourceDirectory>,
-    min_touch_interval: Duration,
+    gc_policy: ImportCacheGcPolicy,
     best_effort: bool,
 }
 
@@ -192,17 +192,35 @@ impl ImportCache {
         let project_root = DirAssetSource::new(project_root)?;
         let cache = Self {
             project_root: Arc::new(SourceDirectory::open_root(project_root.root())?),
-            min_touch_interval: ImportCacheGcPolicy::default().min_touch_interval,
+            gc_policy: ImportCacheGcPolicy::default(),
             best_effort: false,
         };
         cache.directory(true)?;
         Ok(cache)
     }
 
+    /// Configures the disk budget used by maintenance and publication retries.
+    /// A zero budget evicts all eligible bundles on the next sweep.
+    #[must_use]
+    pub fn with_max_cache_bytes(mut self, max_cache_bytes: u64) -> Self {
+        self.gc_policy.max_bytes = max_cache_bytes;
+        self
+    }
+
+    #[must_use]
+    pub fn gc_policy(&self) -> ImportCacheGcPolicy {
+        self.gc_policy
+    }
+
+    /// Runs a sweep using this cache's configured limits.
+    pub fn prune_configured(&self) -> io::Result<ImportCacheGcReport> {
+        self.prune(self.gc_policy)
+    }
+
     /// Sets the minimum time between modification-time refreshes on verified disk hits.
     #[must_use]
     pub fn with_min_touch_interval(mut self, interval: Duration) -> Self {
-        self.min_touch_interval = interval;
+        self.gc_policy.min_touch_interval = interval;
         self
     }
 
@@ -332,7 +350,7 @@ impl ImportCache {
             read_cached(
                 directory,
                 key,
-                self.min_touch_interval,
+                self.gc_policy.min_touch_interval,
                 Some(context.source_id()),
                 options,
                 |dependencies| Ok(context.dependencies_match(dependencies)),
@@ -371,7 +389,7 @@ impl ImportCache {
         read_cached(
             directory,
             key,
-            self.min_touch_interval,
+            self.gc_policy.min_touch_interval,
             None,
             options,
             |dependencies| {
@@ -460,7 +478,7 @@ impl ImportCache {
         let result = match publish(options) {
             Err(error) if !is_terminal(&error) && error.kind() != io::ErrorKind::InvalidData => {
                 options.check_stop()?;
-                let mut policy = ImportCacheGcPolicy::default();
+                let mut policy = self.gc_policy;
                 if matches!(
                     error.kind(),
                     io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded

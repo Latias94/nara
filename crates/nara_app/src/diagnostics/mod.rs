@@ -1,5 +1,6 @@
 //! Routes runtime diagnostics to the configured tracing subscriber.
 
+pub use nara_core::diagnostics::*;
 use nara_core::{Diagnostic, DiagnosticSeverity};
 use nara_ecs::bevy_ecs::{
     event::{Event, GlobalTrigger},

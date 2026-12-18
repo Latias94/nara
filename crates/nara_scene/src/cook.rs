@@ -189,6 +189,9 @@ fn encode_flattened(
     if entity_count > MAX_EXPANDED_ENTITIES {
         return Err(CookSceneError::Length("entity table"));
     }
+    if source.variant.is_some() {
+        return Err(SceneDocumentError::UnresolvedVariant.into());
+    }
     source.validate()?;
     let mut entities = Vec::new();
     entities.try_reserve_exact(entity_count)?;

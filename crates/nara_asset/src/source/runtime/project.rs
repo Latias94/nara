@@ -106,9 +106,27 @@ impl RuntimeAssetSource {
         importers: crate::ImporterRegistry,
         scan_options: crate::AssetScanOptions,
     ) -> Result<Self, AssetLoadError> {
+        Self::from_project_dir_with_cache_budget(
+            project_root,
+            asset_root,
+            importers,
+            scan_options,
+            crate::cook::DEFAULT_MAX_CACHE_BYTES,
+        )
+    }
+
+    /// Opens a cached development mount with a custom NIC1 idle sweep budget.
+    #[cfg(all(feature = "cook", any(unix, windows)))]
+    pub fn from_project_dir_with_cache_budget(
+        project_root: impl AsRef<std::path::Path>,
+        asset_root: &str,
+        importers: crate::ImporterRegistry,
+        scan_options: crate::AssetScanOptions,
+        max_cache_bytes: u64,
+    ) -> Result<Self, AssetLoadError> {
         let imports =
             project_imports::ProjectImports::new(importers, crate::cook::host_import_target())
-                .with_disk_cache();
+                .with_disk_cache(max_cache_bytes);
         Self::open_project(
             project_root.as_ref(),
             asset_root,

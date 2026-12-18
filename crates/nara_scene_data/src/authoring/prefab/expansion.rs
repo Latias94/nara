@@ -26,7 +26,7 @@ use super::{
     DeferredPrefabOverride, EntityIds, ExpandedScene, InstanceEntityIds, MAX_EXPANDED_ENTITIES,
     MAX_PREFAB_DEPTH, PrefabError, PrefabOverrideError, PrefabOverridePath, PrefabProvenance,
     address::{find_schema, nested_shape, split_target},
-    child_id, decode_override_value, derive_path,
+    child_id, derive_path,
 };
 
 #[cfg(feature = "cook")]
@@ -37,8 +37,14 @@ pub(super) fn expand(
     schemas: &ComponentSchemaCatalog,
     mode: Mode,
     #[cfg(feature = "cook")] mount_bindings: Option<&mut TemplateMountBindings>,
-    load: impl FnMut(AssetId) -> Result<SceneDocument, PrefabError>,
+    load: impl FnMut(AssetId) -> Result<Rc<SceneDocument>, PrefabError>,
 ) -> Result<ExpandedScene, PrefabError> {
+    if source.variant.is_some() {
+        return Err(PrefabError::invalid_document(
+            source.id,
+            SceneDocumentError::UnresolvedVariant,
+        ));
+    }
     validate_source(source)?;
     #[cfg(feature = "cook")]
     let standalone = mount_bindings.is_some();
@@ -92,6 +98,7 @@ pub(super) fn expand(
             id: source.id,
             assets: source.assets.clone(),
             entities: expansion.entities,
+            variant: None,
             animation_targets: expansion.animation_targets,
         },
         provenance: expansion.provenance,
@@ -447,7 +454,7 @@ struct Mount {
 }
 
 struct PrefabSource {
-    document: SceneDocument,
+    document: Rc<SceneDocument>,
     root: EntityUuid,
 }
 
@@ -484,7 +491,7 @@ struct Expansion<'a, F> {
 
 impl<F> Expansion<'_, F>
 where
-    F: FnMut(AssetId) -> Result<SceneDocument, PrefabError>,
+    F: FnMut(AssetId) -> Result<Rc<SceneDocument>, PrefabError>,
 {
     fn collect_hints(&mut self, document: &SceneDocument) {
         for asset in document.assets.values() {
@@ -498,8 +505,7 @@ where
         if let Some(source) = self.sources.get(&asset) {
             return Ok(Rc::clone(source));
         }
-        let mut document = (self.load)(asset)?;
-        document.entities.sort_unstable_by_key(|entity| entity.id);
+        let document = (self.load)(asset)?;
         validate_source(&document)?;
         if !document.animation_targets.is_empty() {
             return Err(PrefabError::FlattenedPrefab { asset });
@@ -806,12 +812,10 @@ where
             }
             for edit in &mut overrides {
                 let invalid = |source| override_error(instance_id, edit.address, source);
-                let mut replacement =
-                    decode_override_value(&edit.path, edit.raw, self.schemas, enclosing.assets)
-                        .map_err(invalid)?;
-                if let Some(shape) = edit.path.value_shape(self.schemas).map_err(invalid)? {
-                    shape.materialize_defaults(&mut replacement);
-                }
+                let mut replacement = edit
+                    .path
+                    .decode_replacement(edit.raw, self.schemas, enclosing.assets)
+                    .map_err(invalid)?;
                 #[cfg(feature = "cook")]
                 let trace = self
                     .mount_bindings

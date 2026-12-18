@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use crate::cook::{ImportCache, ImportCacheGcPolicy};
+use crate::cook::ImportCache;
 
 const IDLE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -59,7 +59,7 @@ impl Drop for IdleCacheGc {
 }
 
 fn sweep_when_idle(cache: &ImportCache, requests: Receiver<()>, idle: Duration) {
-    let policy = ImportCacheGcPolicy::default();
+    let policy = cache.gc_policy();
     while requests.recv().is_ok() {
         loop {
             match requests.recv_timeout(idle) {
