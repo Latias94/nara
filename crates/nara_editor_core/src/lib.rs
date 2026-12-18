@@ -18,6 +18,7 @@ pub mod extensions;
 pub mod field_draft;
 mod inspector;
 mod models;
+pub mod flipbook;
 pub mod outliner;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod play;
@@ -38,12 +39,16 @@ pub use document::{
     DocumentRevision, DocumentStamp, DocumentWorkspace, EditorClipboard, EditorCommand,
     EditorDocument, EditorError, EditorGesture, EditorSession, EntityPreset,
     PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan, PrefabFieldOverride,
-    SceneChangeSet, UndoActionStatus,
+    PrefabStageBreadcrumb, PrefabStageError, PrefabStageStack, PrefabVariantSummary,
+    SceneChangeSet, UndoActionStatus, MAX_PREFAB_STAGE_DEPTH,
 };
 pub use extensions::{
     EditorAssetAction, EditorExtensionBundle, EditorExtensionCommand, EditorExtensionError,
     EditorExtensionId, EditorMenuExtension, EditorPanelDescriptor, EditorPanelDock,
     EditorValidationCommand,
+};
+pub use flipbook::{
+    FlipbookCommand, FlipbookEditorError, FlipbookEditorSession, FlipbookFrameTiming,
 };
 pub use inspector::{
     AccessState, AggregateState, BaselineDiff, CookDiagnostic, EditorRegistry, EditorRegistryError,

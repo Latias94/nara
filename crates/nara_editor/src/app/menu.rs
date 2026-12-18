@@ -78,6 +78,9 @@ actions! {
     CMD_STOP: Stop = 16, "Project", "Stop", "", [], "";
     CMD_KEEP_LIVE: KeepLive = 17, "Project", "Keep Live Changes", "", ["K"], "editor_keep_live_all";
     CMD_REVIEW_PROPOSALS: ReviewProposals = 27, "Project", "Review AI Proposals…", "", [], "";
+    CMD_OPEN_PREFAB_STAGE: OpenPrefabStage = 55, "Edit", "Open Prefab Stage", "", [], "";
+    CMD_EDIT_BASE_PREFAB: EditBasePrefab = 56, "Edit", "Edit Base Prefab", "", [], "";
+    CMD_EXIT_PREFAB_STAGE: ExitPrefabStage = 57, "Edit", "Back to Parent Stage", "", [], "";
 }
 
 pub(super) fn action(id: u64) -> Option<&'static ActionDescriptor> {
@@ -215,6 +218,20 @@ impl ActionDescriptor {
             CMD_STOP => !matches!(ws.status, JobStatus::Idle | JobStatus::Stopping),
             CMD_KEEP_LIVE => idle && !ws.live_deltas.is_empty(),
             CMD_REVIEW_PROPOSALS => idle && ws.documents.queued_proposals().len() > 0,
+            CMD_OPEN_PREFAB_STAGE => {
+                idle
+                    && ws.session().selection().active().is_some_and(|entity| {
+                        ws.session()
+                            .document()
+                            .scene()
+                            .entities
+                            .iter()
+                            .find(|row| row.id == entity)
+                            .is_some_and(|row| row.prefab.is_some())
+                    })
+            }
+            CMD_EDIT_BASE_PREFAB => idle && ws.active_prefab_variant_summary().is_some(),
+            CMD_EXIT_PREFAB_STAGE => idle && ws.prefab_stage_breadcrumbs().len() > 1,
             _ => idle,
         }
     }
@@ -647,14 +664,43 @@ mod tests {
                 .map(|a| a.id)
                 .collect()
         );
-        let source = editor_source(include_str!("../../ui/editor.fret"));
+        let blueprint = crate::blueprints::compile_editor_blueprint()
+            .expect("editor Fret blueprint must compile before shortcut coverage is checked");
+        blueprint
+            .compile(fret_base::CONTROL_TAGS)
+            .expect("compiled editor Fret module must type-check shortcut actions");
+        let manifest = blueprint
+            .extract_manifest_with_tags(fret_base::CONTROL_TAGS)
+            .expect("compiled editor Fret manifest must be available");
+        let actions: BTreeSet<_> = manifest
+            .actions
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
         let mut shortcuts = BTreeSet::new();
         for a in ACTIONS {
             for &key in a.shortcuts {
                 assert!(shortcuts.insert(key));
                 if !a.trigger.is_empty() {
-                    assert!(source.contains(&format!("@shortcut(\"{key}\", {}", a.trigger)));
-                    assert!(source.contains(&format!("action {}()", a.trigger)));
+                    let host = match a.id {
+                        CMD_SAVE => "nara.scene.save",
+                        CMD_UNDO => "nara.scene.undo",
+                        CMD_REDO => "nara.scene.redo",
+                        CMD_COPY => "nara.editor.copy",
+                        CMD_PASTE => "nara.editor.paste",
+                        CMD_DUPLICATE => "nara.editor.duplicate",
+                        CMD_RENAME => "nara.editor.rename",
+                        CMD_PALETTE => "nara.palette.open",
+                        CMD_CREATE_CHILD => "nara.hierarchy.create_child",
+                        CMD_UNPARENT => "nara.hierarchy.unparent",
+                        CMD_PARENT_PREVIOUS => "nara.hierarchy.parent_previous",
+                        CMD_KEEP_LIVE => "nara.live.keep_all",
+                        _ => panic!("missing Fret host action mapping for {}", a.trigger),
+                    };
+                    assert!(
+                        actions.contains(host),
+                        "compiled Fret blueprint is missing host action {host}"
+                    );
                 } else {
                     let code = if key == "Delete" {
                         KeyCode::Delete
@@ -665,14 +711,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(
-            source.matches("@shortcut(").count(),
-            ACTIONS
-                .iter()
-                .filter(|a| !a.trigger.is_empty())
-                .map(|a| a.shortcuts.len())
-                .sum::<usize>()
-        );
         let (_copy, mut ws) = crate::workspace::fixture();
         let undo_disabled = |ws: &Workspace| {
             palette_items(

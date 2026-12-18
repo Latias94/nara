@@ -233,6 +233,9 @@ pub enum SpriteAnimationAssetError {
     #[cfg(feature = "authoring")]
     #[error(transparent)]
     Ron(#[from] ron::error::SpannedError),
+    #[cfg(feature = "authoring")]
+    #[error(transparent)]
+    RonSerialize(#[from] ron::Error),
     #[error("could not allocate cooked sprite animation: {0}")]
     Allocation(#[from] TryReserveError),
 }

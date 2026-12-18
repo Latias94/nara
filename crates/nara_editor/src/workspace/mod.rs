@@ -16,7 +16,7 @@ use nara_core::{AssetId, DiagnosticSeverity, DocumentId, EntityUuid, Vec2, vfs::
 use nara_editor_core::{
     AssetBrowserModel, AssetKind, CloseRequirements, ConsoleModel, DocumentStamp,
     DocumentWorkspace, EditorCommand, EditorProject, EditorRegistry, EditorSession, HierarchyModel,
-    PrefabFieldOverride,
+    PrefabFieldOverride, PrefabStageBreadcrumb, PrefabStageStack, PrefabVariantSummary,
     outliner::{OutlinerLens, OutlinerSnapshot},
     play::{PlayControl, PlayState},
 };
@@ -146,6 +146,7 @@ pub struct Workspace {
     pub live_deltas: BTreeMap<(EntityUuid, ComponentTypeId, ComponentFieldPath), LiveFieldDelta>,
     pub post_play_review_open: bool,
     pub post_play_summary: String,
+    prefab_stage: Option<PrefabStageStack>,
     live: live::LiveInspector,
     ipc: Option<nara_editor_core::editor_ipc::EditorControlInbox>,
     pending: Option<PendingPlayControl>,
@@ -260,6 +261,7 @@ impl Workspace {
             live_deltas: BTreeMap::new(),
             post_play_review_open: false,
             post_play_summary: String::new(),
+            prefab_stage: None,
             ipc: None,
             live: live::LiveInspector::default(),
             pending: None,
@@ -327,6 +329,148 @@ impl Workspace {
             return true;
         }
         false
+    }
+
+    /// Opens the prefab referenced by the active entity in an isolated stage.
+    pub fn open_prefab_stage_for_selection(&mut self) -> bool {
+        let Some(entity) = self.session().selection().active() else {
+            return false;
+        };
+        let Some(instance) = self
+            .session()
+            .document()
+            .scene()
+            .entities
+            .iter()
+            .find(|row| row.id == entity)
+            .and_then(|row| row.prefab.as_ref())
+            .cloned()
+        else {
+            return false;
+        };
+        self.open_prefab_stage_asset(instance.asset)
+    }
+
+    /// Opens a prefab source in a stage below the currently active scene or variant.
+    pub fn open_prefab_stage_asset(&mut self, asset: AssetId) -> bool {
+        if self.session().gesture_active() {
+            return false;
+        }
+        let Some(path) = self.project.asset_hint(asset) else {
+            self.warn(format!("Prefab {asset} is missing from the asset index"));
+            return false;
+        };
+        if AssetKind::of(&path) != AssetKind::Prefab {
+            self.warn(format!("Asset {asset} is not a prefab"));
+            return false;
+        }
+        if self.prefab_stage.is_none() {
+            let root = self.active_tab();
+            self.prefab_stage = Some(PrefabStageStack::new(root.id, root.title.clone()));
+        }
+        let index = match self.load_tab(&path) {
+            Ok(index) => index,
+            Err(error) => {
+                self.warn(format!("Could not open prefab stage: {error:#}"));
+                return false;
+            }
+        };
+        let document = self.tabs[index].id;
+        let label = self.tabs[index].title.clone();
+        let variant = self
+            .documents
+            .session(document)
+            .ok()
+            .and_then(|session| session.document().scene().variant.as_ref())
+            .cloned();
+        let result = self
+            .prefab_stage
+            .as_mut()
+            .expect("stage was initialized")
+            .enter(document, label, asset, variant.as_ref());
+        if let Err(error) = result {
+            self.warn(error.to_string());
+            return false;
+        }
+        self.active_tab = index;
+        self.request_preview_assets();
+        true
+    }
+
+    /// Opens the base source named by the active prefab variant.
+    pub fn open_variant_base_stage(&mut self) -> bool {
+        let Some(asset) = self
+            .session()
+            .document()
+            .scene()
+            .variant
+            .as_ref()
+            .map(|variant| variant.base_prefab)
+        else {
+            return false;
+        };
+        self.open_prefab_stage_asset(asset)
+    }
+
+    /// Returns from the active stage to its parent document.
+    pub fn exit_prefab_stage(&mut self) -> bool {
+        if self.session().gesture_active() {
+            return false;
+        }
+        let parent = {
+            let Some(stage) = self.prefab_stage.as_mut() else {
+                return false;
+            };
+            if !stage.exit() {
+                None
+            } else {
+                stage.active().map(|entry| entry.document)
+            }
+        };
+        let Some(parent) = parent else {
+            self.prefab_stage = None;
+            return false;
+        };
+        let changed = self.switch_tab(parent);
+        self.request_preview_assets();
+        changed
+    }
+
+    /// Jumps to any visible ancestor in the prefab-stage breadcrumb strip.
+    pub fn jump_to_stage_breadcrumb(&mut self, index: usize) -> bool {
+        if self.session().gesture_active() {
+            return false;
+        }
+        let document = {
+            let Some(stage) = self.prefab_stage.as_mut() else {
+                return false;
+            };
+            if stage.jump_to(index).is_err() {
+                return false;
+            }
+            stage.active().map(|entry| entry.document)
+        };
+        let Some(document) = document else {
+            return false;
+        };
+        let changed = self.switch_tab(document);
+        self.request_preview_assets();
+        changed
+    }
+
+    #[must_use]
+    pub fn prefab_stage_breadcrumbs(&self) -> &[PrefabStageBreadcrumb] {
+        self.prefab_stage
+            .as_ref()
+            .map_or(&[], PrefabStageStack::breadcrumbs)
+    }
+
+    #[must_use]
+    pub fn active_prefab_variant_summary(&self) -> Option<PrefabVariantSummary> {
+        self.prefab_stage
+            .as_ref()
+            .and_then(PrefabStageStack::active)
+            .and_then(|entry| entry.variant)
     }
 
     pub(crate) fn is_night_relay(&self) -> bool {

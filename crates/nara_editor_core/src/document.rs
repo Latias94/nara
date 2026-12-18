@@ -41,6 +41,7 @@ mod gesture;
 mod history;
 mod paired;
 mod prefabs;
+mod prefab_stage;
 mod presets;
 pub use presets::EntityPreset;
 
@@ -60,6 +61,10 @@ pub use paired::{
     UndoActionStatus,
 };
 pub use prefabs::PrefabFieldOverride;
+pub use prefab_stage::{
+    MAX_PREFAB_STAGE_DEPTH, PrefabStageBreadcrumb, PrefabStageError, PrefabStageStack,
+    PrefabVariantSummary,
+};
 pub(crate) use prefabs::check_editable_field;
 
 static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);

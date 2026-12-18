@@ -296,6 +296,21 @@ impl EditorApp {
                 }
             }
             Command::ReviewProposals => changed = self.show_proposal_review(),
+            Command::OpenPrefabStage => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.open_prefab_stage_for_selection();
+                }
+            }
+            Command::EditBasePrefab => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.open_variant_base_stage();
+                }
+            }
+            Command::ExitPrefabStage => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.exit_prefab_stage();
+                }
+            }
             Command::FloatInspector => {
                 commands.push(if self.inspector_floating {
                     HostCommand::DockPane(INSPECTOR)
