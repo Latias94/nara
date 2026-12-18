@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    mem::size_of_val,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -17,6 +18,7 @@ use thiserror::Error;
 
 use super::{LiveEntityAddress, SceneInstanceId, SceneManager};
 
+mod actions;
 #[cfg(feature = "serde")]
 pub mod live;
 #[cfg(any(feature = "serde", feature = "postcard"))]
@@ -37,7 +39,7 @@ pub struct RuntimeBridgeLimits {
     pub max_page_size: u32,
     pub max_bulk_transforms: u32,
     /// Local scheduling policy. It is never negotiated by a remote client.
-    #[cfg_attr(any(feature = "serde", feature = "postcard"), serde(skip))]
+    #[cfg_attr(feature = "serde", serde(skip))]
     pub script: script_host::ScriptStepLimits,
 }
 
@@ -64,6 +66,7 @@ pub struct RuntimeBridgeSession {
     world: WorldId,
     session_id: u64,
     limits: RuntimeBridgeLimits,
+    actions: std::sync::Arc<std::sync::Mutex<actions::ActionCache>>,
 }
 
 impl RuntimeBridgeSession {
@@ -79,6 +82,7 @@ impl RuntimeBridgeSession {
             world: world.id(),
             session_id,
             limits,
+            actions: Default::default(),
         });
         Ok(session_id)
     }
@@ -178,6 +182,10 @@ pub enum RuntimeOp {
         target: LiveEntityAddress,
         component: ComponentTypeId,
     },
+    /// A supplied ID deduplicates the last 256 committed IDs in this session. Up to 8 MiB of
+    /// results are retained, with older values reduced to truncated receipts. Reuse the same
+    /// action and arguments only. Never retry after eviction or session replacement without
+    /// reconciling world state. Revision and capability checks still apply on replay.
     InvokeAction {
         action: RuntimeActionId,
         #[cfg_attr(
@@ -185,6 +193,8 @@ pub enum RuntimeOp {
             serde(deserialize_with = "wire::deserialize_action_args")
         )]
         args: BTreeMap<String, ComponentValue>,
+        #[cfg_attr(any(feature = "serde", feature = "postcard"), serde(default))]
+        operation_id: Option<u64>,
     },
     ReadTransforms2d {
         #[cfg_attr(
@@ -235,7 +245,8 @@ pub struct RuntimeBatchResponse {
     pub protocol_version: u32,
     pub session: u64,
     pub revision: u64,
-    /// A rejected envelope has an error and no operation results.
+    /// A rejected envelope has no results. If a later operation exhausts the response budget,
+    /// earlier confirmations remain in order. Only the unreported suffix was stopped.
     pub error: Option<RuntimeBridgeError>,
     pub results: Vec<RuntimeOpResult>,
 }
@@ -269,6 +280,16 @@ pub enum RuntimeOpResult {
     },
     Transforms3d {
         values: Vec<f32>,
+    },
+    /// The action committed. Never repeat its side effects to recover a truncated value.
+    /// Successful unkeyed actions with a complete value return `Value` directly.
+    ActionReceipt {
+        operation_id: Option<u64>,
+        /// Logical heap charge of the result, excluding the fixed receipt itself.
+        result_bytes: u64,
+        /// The value exceeded the response limit or has left the session's value cache.
+        result_truncated: bool,
+        value: Option<ComponentValue>,
     },
 }
 
@@ -312,6 +333,12 @@ pub enum RuntimeBridgeError {
     TooManyTransformTargets { maximum: u32 },
     #[error("runtime bridge batch exceeds its response budget")]
     ResponseBudgetExceeded,
+    #[error("operation ID {operation_id} already committed with different action or arguments")]
+    OperationConflict { operation_id: u64 },
+    #[error("operation ID {operation_id} is already executing")]
+    OperationInProgress { operation_id: u64 },
+    #[error("action arguments cannot be encoded for idempotency")]
+    InvalidActionArguments,
 }
 
 /// Commits an ordered batch at an exclusive world boundary. Individual results acknowledge only
@@ -335,15 +362,17 @@ fn execute_metered(
     request: RuntimeBatchRequest,
     budget: &mut ResponseBudget,
     grants: Option<&script_host::ScriptGrantRequirements>,
-    mut measure: impl FnMut(&RuntimeOpResult) -> bool,
+    mut measure: impl FnMut(Option<&RuntimeOpResult>) -> bool,
 ) -> RuntimeBatchResponse {
     let mut error = check_request(world, &request).err();
     let mut results = Vec::new();
     if error.is_none() {
         for operation in request.operations {
+            let action = matches!(&operation, RuntimeOp::InvokeAction { .. });
+            // The inline result slot includes the fixed confirmation even with zero heap budget.
             let measured = budget.reserve::<RuntimeOpResult>(1).and_then(|()| {
-                check_stamp(world, request.session, request.expected_revision)
-                    .and_then(|limits| execute_operation(world, limits, operation, budget, grants))
+                let limits = check_stamp(world, request.session, request.expected_revision)?;
+                execute_operation(world, limits, operation, budget, grants, &mut measure)
             });
             let result = match measured {
                 Err(RuntimeBridgeError::ResponseBudgetExceeded) => {
@@ -357,9 +386,14 @@ fn execute_metered(
                     }
                     RuntimeOpResult::Error(other)
                 }
+                Ok(result) if action => {
+                    // The action measured either its full result or its reserved receipt.
+                    results.push(result);
+                    continue;
+                }
                 Ok(result) => result,
             };
-            if !measure(&result) {
+            if !measure(Some(&result)) {
                 error = Some(RuntimeBridgeError::ResponseBudgetExceeded);
                 break;
             }
@@ -391,12 +425,22 @@ impl ResponseBudget {
         Ok(())
     }
 
-    pub(super) fn reserve_value(
+    // Count logical payload bytes, including inline list and map storage. The returned clone
+    // owns compact strings, keys and vectors so uncharged allocator slack cannot escape.
+    fn reserve_value(
         &mut self,
-        root: &ComponentValue,
-    ) -> Result<(), RuntimeBridgeError> {
-        let mut stack = vec![root];
-        while let Some(value) = stack.pop() {
+        value: &ComponentValue,
+    ) -> Result<ComponentValue, RuntimeBridgeError> {
+        self.reserve_bytes(Self::value_bytes(value))?;
+        Ok(value.clone())
+    }
+
+    fn value_bytes(root: &ComponentValue) -> usize {
+        fn visit(value: &ComponentValue, depth: usize) -> usize {
+            // Stay within the depth supported by the wire codecs, including the envelope.
+            if depth > 48 {
+                return usize::MAX;
+            }
             match value {
                 ComponentValue::Null
                 | ComponentValue::Bool(_)
@@ -404,27 +448,31 @@ impl ResponseBudget {
                 | ComponentValue::U64(_)
                 | ComponentValue::F64(_)
                 | ComponentValue::AssetReference(_)
-                | ComponentValue::EntityReference(_) => {}
-                ComponentValue::String(text) => self.reserve_bytes(text.capacity())?,
-                ComponentValue::List(items) => {
-                    self.reserve::<ComponentValue>(items.capacity())?;
-                    stack.extend(items.iter());
-                }
-                ComponentValue::Map(entries) => {
-                    self.reserve::<(String, ComponentValue)>(entries.len())?;
-                    for (key, child) in entries {
-                        self.reserve_bytes(key.capacity())?;
-                        stack.push(child);
-                    }
-                }
-                ComponentValue::PackedU16(items) => self.reserve::<u16>(items.capacity())?,
-                ComponentValue::PackedU32(items) => self.reserve::<u32>(items.capacity())?,
-                ComponentValue::PackedI32(items) => self.reserve::<i32>(items.capacity())?,
-                ComponentValue::PackedF32(items) => self.reserve::<f32>(items.capacity())?,
-                ComponentValue::Bytes(bytes) => self.reserve_bytes(bytes.capacity())?,
+                | ComponentValue::EntityReference(_) => 0,
+                ComponentValue::String(text) => text.len(),
+                ComponentValue::List(items) => items
+                    .iter()
+                    .fold(size_of_val(items.as_slice()), |total, child| {
+                        total.saturating_add(visit(child, depth + 1))
+                    }),
+                ComponentValue::Map(entries) => entries.iter().fold(
+                    entries
+                        .len()
+                        .saturating_mul(size_of::<(String, ComponentValue)>()),
+                    |total, (key, child)| {
+                        total
+                            .saturating_add(key.len())
+                            .saturating_add(visit(child, depth + 1))
+                    },
+                ),
+                ComponentValue::PackedU16(items) => size_of_val(items.as_slice()),
+                ComponentValue::PackedU32(items) => size_of_val(items.as_slice()),
+                ComponentValue::PackedI32(items) => size_of_val(items.as_slice()),
+                ComponentValue::PackedF32(items) => size_of_val(items.as_slice()),
+                ComponentValue::Bytes(bytes) => bytes.len(),
             }
         }
-        Ok(())
+        visit(root, 0)
     }
 
     fn reserve_error(&mut self, error: &RuntimeBridgeError) -> Result<(), RuntimeBridgeError> {
@@ -536,6 +584,7 @@ fn execute_operation(
     operation: RuntimeOp,
     budget: &mut ResponseBudget,
     grants: Option<&script_host::ScriptGrantRequirements>,
+    measure: &mut impl FnMut(Option<&RuntimeOpResult>) -> bool,
 ) -> Result<RuntimeOpResult, RuntimeBridgeError> {
     let capabilities = world
         .get_resource::<RuntimeCapabilities>()
@@ -589,8 +638,7 @@ fn execute_operation(
                 ),
                 _ => capabilities.read_component(world, entity, &component)?,
             };
-            budget.reserve_value(&value)?;
-            RuntimeOpResult::Value(value)
+            RuntimeOpResult::Value(budget.reserve_value(&value)?)
         }
         RuntimeOp::ReadField {
             target,
@@ -599,8 +647,7 @@ fn execute_operation(
         } => {
             let value =
                 capabilities.read_field(world, resolve(world, target)?, &component, &path)?;
-            budget.reserve_value(&value)?;
-            RuntimeOpResult::Value(value)
+            RuntimeOpResult::Value(budget.reserve_value(&value)?)
         }
         RuntimeOp::WriteField {
             target,
@@ -622,11 +669,11 @@ fn execute_operation(
         RuntimeOp::RemoveComponent { target, component } => RuntimeOpResult::Removed(
             capabilities.remove_component(world, resolve(world, target)?, &component)?,
         ),
-        RuntimeOp::InvokeAction { action, args } => {
-            let value = RuntimeActionRegistry::invoke_action(world, &action, args)?;
-            budget.reserve_value(&value)?;
-            RuntimeOpResult::Value(value)
-        }
+        RuntimeOp::InvokeAction {
+            action,
+            args,
+            operation_id,
+        } => actions::invoke(world, action, args, operation_id, budget, measure)?,
         RuntimeOp::ReadTransforms2d { targets } => RuntimeOpResult::Transforms2d {
             values: transforms::read::<Transform2d>(
                 world,
@@ -793,20 +840,18 @@ fn execute_json_metered(
     }
     let mut encode_error = None;
     let response = execute_metered(world, request, memory, grants, |result| {
-        budget.reserve_separator();
-        if !budget.exhausted
-            && let Err(error) = encode_json_to_writer(&mut budget, result)
-            && !budget.exhausted
-        {
-            encode_error = Some(error.to_string());
-            return false;
-        }
-        !budget.exhausted
+        budget.measure(result, &mut encode_error, |trial, result| {
+            encode_json_to_writer(trial, result)
+        })
     });
-    if let Some(error) = encode_error {
+    if let Some(error) = encode_error
+        && response.results.is_empty()
+    {
         return Err(RuntimeBridgeCodecError::Encode(error));
     }
-    if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
+    if response.results.is_empty()
+        && response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded)
+    {
         return Err(RuntimeBridgeCodecError::ResponseTooLarge);
     }
     let mut output = wire::FrameWriter::new(maximum);
@@ -854,20 +899,18 @@ fn execute_postcard_metered(
     }
     let mut encode_error = None;
     let response = execute_metered(world, request, memory, grants, |result| {
-        budget.reserve_separator();
-        if !budget.exhausted
-            && let Err(error) = encode_postcard_to_writer(result, &mut budget)
-            && !budget.exhausted
-        {
-            encode_error = Some(error.to_string());
-            return false;
-        }
-        !budget.exhausted
+        budget.measure(result, &mut encode_error, |trial, result| {
+            encode_postcard_to_writer(result, trial).map(|_| ())
+        })
     });
-    if let Some(error) = encode_error {
+    if let Some(error) = encode_error
+        && response.results.is_empty()
+    {
         return Err(RuntimeBridgeCodecError::Encode(error));
     }
-    if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
+    if response.results.is_empty()
+        && response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded)
+    {
         return Err(RuntimeBridgeCodecError::ResponseTooLarge);
     }
     let mut output = wire::FrameWriter::new(maximum);
@@ -1155,6 +1198,7 @@ mod wire {
         }
     }
 
+    #[derive(Clone, Copy)]
     pub(super) struct EncodedBudget {
         maximum: usize,
         bytes: usize,
@@ -1173,7 +1217,33 @@ mod wire {
             }
         }
 
-        pub(super) fn reserve_separator(&mut self) {
+        pub(super) fn measure<E: fmt::Display>(
+            &mut self,
+            result: Option<&super::RuntimeOpResult>,
+            error: &mut Option<String>,
+            encode: impl FnOnce(&mut Self, &super::RuntimeOpResult) -> Result<(), E>,
+        ) -> bool {
+            // Nothing else writes between preflight and confirmation. The largest truncated
+            // receipt has two u64 fields, a boolean and a null value, including JSON tags.
+            const RECEIPT_BYTES: usize = 192;
+            let Some(result) = result else {
+                return self.maximum - self.bytes >= RECEIPT_BYTES + Self::ITEM_OVERHEAD;
+            };
+            let mut trial = *self;
+            trial.reserve_separator();
+            if trial.exhausted {
+                return false;
+            }
+            if let Err(source) = encode(&mut trial, result) {
+                *error = (!trial.exhausted).then(|| source.to_string());
+                return false;
+            }
+            *error = None;
+            *self = trial;
+            true
+        }
+
+        fn reserve_separator(&mut self) {
             if self.bytes.saturating_add(Self::ITEM_OVERHEAD) > self.maximum {
                 self.exhausted = true;
             } else {

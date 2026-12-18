@@ -343,7 +343,11 @@ impl ScriptBridgeClient<'_> {
             codec => codec.round_trip(self.world, request, self.grants, &mut budget, maximum)?,
         };
         if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
-            return Err(BudgetExceeded("max_response_bytes"));
+            step.max_response_bytes = 0;
+            if response.results.is_empty() {
+                return Err(BudgetExceeded("max_response_bytes"));
+            }
+            return Ok(response);
         }
         step.max_response_bytes -= (maximum - budget.0).max(encoded);
         Ok(response)

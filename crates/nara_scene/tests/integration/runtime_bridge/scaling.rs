@@ -874,12 +874,18 @@ fn in_process_runtime_batch_enforces_response_budget_on_heap_values() {
             vec![RuntimeOp::InvokeAction {
                 action: action_id,
                 args: Default::default(),
+                operation_id: None,
             }],
         ),
     );
+    assert_eq!(response.error, None);
     assert_eq!(
-        response.error,
-        Some(RuntimeBridgeError::ResponseBudgetExceeded)
+        response.results,
+        [RuntimeOpResult::ActionReceipt {
+            operation_id: None,
+            result_bytes: (MAX_RUNTIME_BRIDGE_RESPONSE_BYTES + 1) as u64,
+            result_truncated: true,
+            value: None,
+        }]
     );
-    assert!(response.results.is_empty());
 }

@@ -279,15 +279,6 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
     }
 }
 
-#[cfg(all(
-    feature = "cooked-portable",
-    target_arch = "wasm32",
-    target_os = "unknown"
-))]
-thread_local! {
-    static WEB_PRELOAD: std::cell::RefCell<Option<RuntimeAssetSource>> = const { std::cell::RefCell::new(None) };
-}
-
 /// A byte source shared between the asset server and its loader jobs.
 #[derive(Clone, Resource)]
 pub struct RuntimeAssetSource {
@@ -422,26 +413,16 @@ impl RuntimeAssetSource {
         self.backend.request(reference, cancel).await
     }
 
-    /// Fetches only the boot pack and stages the verified backend for synchronous app construction.
+    /// Returns an independently owned boot source. Pass it directly to the app being built.
     #[cfg(all(
         feature = "cooked-portable",
         target_arch = "wasm32",
         target_os = "unknown"
     ))]
-    pub async fn preload_web(config: SegmentBudgetConfig) -> Result<(), AssetLoadError> {
-        let backend = SegmentedAssetBackend::from_web_boot(config).await?;
-        WEB_PRELOAD.with(|source| source.replace(Some(Self::new(backend))));
-        Ok(())
-    }
-
-    /// Takes the backend after `preload_web`. Later products still require an async request.
-    #[cfg(all(
-        feature = "cooked-portable",
-        target_arch = "wasm32",
-        target_os = "unknown"
-    ))]
-    pub fn from_web_preload() -> Result<Option<Self>, AssetLoadError> {
-        Ok(WEB_PRELOAD.with(|source| source.take()))
+    pub async fn preload_web_source(config: SegmentBudgetConfig) -> Result<Self, AssetLoadError> {
+        Ok(Self::new(
+            SegmentedAssetBackend::from_web_boot(config).await?,
+        ))
     }
 }
 

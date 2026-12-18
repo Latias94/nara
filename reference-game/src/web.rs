@@ -17,13 +17,15 @@ pub fn init_web() {}
 
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
-    async {
-        RuntimeAssetSource::preload_web(SegmentBudgetConfig::default()).await?;
-        super::web_app()?.run()?;
-        Ok::<(), Box<dyn std::error::Error>>(())
-    }
-    .await
-    .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
+    run()
+        .await
+        .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
+}
+
+pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let source = RuntimeAssetSource::preload_web_source(SegmentBudgetConfig::default()).await?;
+    super::web_app_with_source(source)?.run()?;
+    Ok(())
 }
 
 #[derive(Resource)]

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     future::poll_fn,
     sync::{
         Arc, Mutex, PoisonError, Weak,
@@ -14,9 +14,8 @@ pub use crate::cooked::SegmentBudgetConfig;
 use crate::{
     AssetLeaseRegistry, AssetLoadError, AssetProductRef, NpakEntryKind,
     cooked::{
-        AssetBuildManifest, AssetSegmentDescriptor, NpakEntry, STAGED_DIRECTORY_SCRATCH_BYTES,
-        SegmentId, decode_staged, segment_budget::ResidentProduct, staged_decode_workspace,
-        staged_entries,
+        AssetBuildManifest, AssetSegmentDescriptor, NpakEntry, SegmentId, decode_staged,
+        segment_budget::ResidentProduct, staged_decode_workspace, staged_entries,
     },
 };
 
@@ -577,12 +576,15 @@ impl Inner {
             return Err(SegmentError::ProductIndex);
         }
         let output_bytes = entries.iter().try_fold(0usize, |total, entry| {
-            total
-                .checked_add(SegmentBudgetConfig::resident_product_bytes(
-                    entry.uncompressed_len as usize,
-                ))
-                .ok_or(SegmentError::Allocation)
+            let cost = SegmentBudgetConfig::resident_product_bytes(entry.uncompressed_len);
+            let cost = usize::try_from(cost).map_err(|_| SegmentError::Allocation)?;
+            total.checked_add(cost).ok_or(SegmentError::Allocation)
         })?;
+        let scratch = SegmentBudgetConfig::decode_peak(&entries, |entry| {
+            staged_decode_workspace(&flight.bytes, entry)
+        })
+        .map_err(archive_error)?;
+        let _scratch = self.budgets.reserve(SegmentMemory::InputDecode, scratch)?;
         let output = self
             .budgets
             .reserve(SegmentMemory::ResidentOutput, output_bytes)?;
@@ -594,8 +596,6 @@ impl Inner {
             if cancelled.load(Ordering::Acquire) {
                 return Err(SegmentError::Cancelled);
             }
-            let scratch = staged_decode_workspace(&flight.bytes, &entry).map_err(archive_error)?;
-            let _scratch = self.budgets.reserve(SegmentMemory::InputDecode, scratch)?;
             let bytes = decode_staged(&flight.bytes, &entry).map_err(archive_error)?;
             products.push(ResidentProduct { entry, bytes });
         }
@@ -620,11 +620,14 @@ impl SegmentedAssetBackend {
     /// Opens the browser build and verifies only its boot pack.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub async fn from_web_boot(config: SegmentBudgetConfig) -> Result<Self, AssetLoadError> {
-        let backend = Self::from_web_manifest(config)?;
-        backend
-            .request_segment(SegmentId::BOOT, &SegmentCancellation::default())
+        Self::from_web_manifest(config)?.preload_boot().await
+    }
+
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+    async fn preload_boot(self) -> Result<Self, AssetLoadError> {
+        self.request_segment(SegmentId::BOOT, &SegmentCancellation::default())
             .await?;
-        Ok(backend)
+        Ok(self)
     }
 
     pub fn new(
@@ -798,12 +801,12 @@ impl SegmentedAssetBackend {
         let config = self.0.budgets.config;
         let window = len.min(64 * 1024).min(config.transfer_bytes.max(1));
         let transfer = self.0.budgets.reserve(SegmentMemory::Transfer, window)?;
-        let metadata = descriptor.product_count as usize * std::mem::size_of::<NpakEntry>()
-            + STAGED_DIRECTORY_SCRATCH_BYTES;
-        let input = self
-            .0
-            .budgets
-            .reserve(SegmentMemory::InputDecode, len.saturating_add(metadata))?;
+        let input_bytes =
+            SegmentBudgetConfig::staged_input_bytes(descriptor.byte_len, descriptor.product_count);
+        let input = self.0.budgets.reserve(
+            SegmentMemory::InputDecode,
+            usize::try_from(input_bytes).map_err(|_| SegmentError::Allocation)?,
+        )?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(len)
@@ -860,17 +863,12 @@ impl SegmentedAssetBackend {
             .get(&reference)
             .ok_or(AssetLoadError::NotFound { reference })?
             .segment;
-        let mut seen = BTreeSet::new();
-        let mut pending = vec![id];
-        while let Some(id) = pending.pop() {
-            if seen.insert(id) {
-                let descriptor = self
-                    .manifest()
-                    .descriptor(id)
-                    .ok_or(SegmentError::UnknownSegment(id))?;
-                pending.extend(descriptor.dependencies.iter().copied());
-            }
-        }
+        let seen = SegmentBudgetConfig::dependency_closure(id, |id| {
+            self.manifest()
+                .descriptor(id)
+                .map(|pack| pack.dependencies.as_slice())
+        })
+        .map_err(SegmentError::UnknownSegment)?;
         for id in seen {
             self.request_segment(id, cancel).await?;
         }

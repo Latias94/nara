@@ -53,7 +53,22 @@ mod world;
 
 #[cfg(target_arch = "wasm32")]
 pub fn web_app() -> Result<App, Box<dyn Error>> {
-    let mut app = title_app(Campaign::default())?;
+    // The synchronous binary entry delegates to the same async startup as wasm-bindgen.
+    let mut app = App::new();
+    app.set_runner(|_| {
+        nara::asset::web::wasm_bindgen_futures::spawn_local(async {
+            if let Err(error) = web::run().await {
+                nara::window::report_web_error(&error.to_string());
+            }
+        });
+        Ok(Default::default())
+    });
+    Ok(app)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_app_with_source(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
+    let mut app = title_app(Campaign::default(), source)?;
     web::restore_saves(&mut app)?;
     Ok(app)
 }
@@ -147,6 +162,7 @@ fn persistent_title_app() -> Result<App, Box<dyn Error>> {
 
 fn title_app(
     mut campaign: Campaign,
+    #[cfg(target_arch = "wasm32")] source: RuntimeAssetSource,
     #[cfg(not(target_arch = "wasm32"))] settings_store: Option<SaveStore<FileSaveBackend>>,
 ) -> Result<App, Box<dyn Error>> {
     let mut app = desktop_app(
@@ -157,16 +173,13 @@ fn title_app(
     )?;
     campaign.sector = Sector::One;
     app.insert_resource(campaign)?;
+    #[cfg(target_arch = "wasm32")]
+    install_cooked(&mut app, source, Sector::One)?;
+    #[cfg(not(target_arch = "wasm32"))]
     install_current_runtime(&mut app, Sector::One)?;
     fonts::install(app.world_mut()?)?;
     menu::install(app.world_mut()?).map_err(|error| error.to_string())?;
     Ok(app)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn install_current_runtime(app: &mut App, sector: Sector) -> Result<(), Box<dyn Error>> {
-    let source = RuntimeAssetSource::from_web_preload()?.ok_or("game.npak was not preloaded")?;
-    install_cooked(app, source, sector)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
