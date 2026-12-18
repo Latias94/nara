@@ -201,10 +201,10 @@ pub fn update_camera(world: &mut World) {
             (offset, Vec3::ZERO)
         }
     };
-    if let Some(pose) = Transform3d::from_translation(position).try_looking_at(subject, Vec3::Y) {
-        if let Some(mut transform) = world.get_mut::<Transform3d>(handles.camera) {
-            *transform = pose;
-        }
+    if let Some(pose) = Transform3d::from_translation(position).try_looking_at(subject, Vec3::Y)
+        && let Some(mut transform) = world.get_mut::<Transform3d>(handles.camera)
+    {
+        *transform = pose;
     }
 }
 

@@ -302,14 +302,15 @@ fn sync_live_resident_poses(world: &mut World, records: &[ResidentRecord]) {
 }
 
 pub fn create_mid_bridge_state() -> TideportSimulation {
-    let mut simulation = TideportSimulation::default();
-    simulation.sim_seconds = 560.0;
-    simulation.bridge_target = 1.0;
-    simulation.lift_progress = 0.5;
-    simulation.train_distance = 17.25;
-    simulation.ferry_distance = 8.75;
-    simulation.bridge_policy = BRIDGE_RAISED;
-    simulation
+    TideportSimulation {
+        sim_seconds: 560.0,
+        bridge_target: 1.0,
+        lift_progress: 0.5,
+        train_distance: 17.25,
+        ferry_distance: 8.75,
+        bridge_policy: BRIDGE_RAISED,
+        ..Default::default()
+    }
 }
 
 pub fn resident_count(simulation: &TideportSimulation) -> usize {
