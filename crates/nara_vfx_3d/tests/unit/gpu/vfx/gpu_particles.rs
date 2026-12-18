@@ -27,55 +27,70 @@ use crate::{
 };
 use nara_render_3d::{Camera3d, Mesh3d, MsaaSamples, Projection3d, StandardMaterial};
 
+fn spawn_clock(elapsed: f64, delta: f32) -> GpuParticleSpawnClock {
+    let mut clock = GpuParticleSpawnClock::default();
+    clock.elapsed_seconds = elapsed;
+    clock.delta_seconds = delta;
+    clock
+}
+
 #[test]
 fn discarded_particle_driver_releases_its_emitter_for_the_next_target() {
-    let mut world = World::new();
-    let camera = world.spawn_empty().id();
-    let emitter = world.spawn_empty().id();
-    let extent = Extent2d::new(64, 64).unwrap();
-    let viewport = ViewportRect::from_extent(extent).unwrap();
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let first = RenderTarget::Image(image.image());
+    let first = RenderTarget::PrimaryWindow;
     let second = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
-    let mut views = ExtractedViews::default();
-    views.push(ExtractedView {
-        id: RenderViewId::try_acquire().unwrap(),
-        camera_entity: camera,
-        target: first,
-        viewport,
-        mapping: Projection3d::default()
-            .view_mapping(Mat4::IDENTITY, viewport)
-            .unwrap()
-            .into(),
-        order: 0,
-        load: ViewLoadOp::Clear(Color::BLACK),
-    });
-    let packet = build_image_render_frame_packet(
-        RenderFrameSourceGeneration::try_acquire().unwrap(),
-        0,
-        &views,
-        image,
-    )
-    .unwrap()
-    .unwrap();
-    let mut particles = GpuParticles::default();
-    assert!(claim_simulation(&mut particles.simulations, emitter, first));
-    assert!(!claim_simulation(
-        &mut particles.simulations,
-        emitter,
-        second
-    ));
-    particles.finish_target(&packet, false);
-    assert!(claim_simulation(
-        &mut particles.simulations,
-        emitter,
-        second
-    ));
-    assert!(!claim_simulation(
-        &mut particles.simulations,
-        emitter,
-        second
-    ));
+    let mut simulation = SimulationClock::default();
+    let start = spawn_clock(10.0, 0.125);
+    assert_eq!(simulation.stage(&start, 1, first, true, false), 0.125);
+    assert!(simulation.finish(Some(first), true, false));
+    let next = spawn_clock(10.375, 0.125);
+    assert_eq!(simulation.stage(&next, 2, first, true, false), 0.375);
+    assert!(!simulation.finish(Some(second), true, false));
+    assert_eq!(simulation.stage(&next, 2, second, true, false), 0.0);
+    assert!(!simulation.finish(Some(first), false, false));
+    assert_eq!(simulation.stage(&next, 2, second, true, false), 0.375);
+    assert!(simulation.finish(Some(second), true, false));
+    assert_eq!(simulation.stage(&next, 2, first, true, false), 0.0);
+}
+
+#[test]
+fn simulation_step_stays_accurate_across_long_uptimes_and_wind_wrap() {
+    let target = RenderTarget::PrimaryWindow;
+    for start in [0.0, 4096.0, 32768.0, 65536.0 - 30.0] {
+        let mut simulation = SimulationClock::default();
+        let mut total = 0.0;
+        for frame in 1..=3600 {
+            let clock = spawn_clock(start + f64::from(frame) / 60.0, 1.0 / 60.0);
+            total += f64::from(simulation.stage(&clock, frame, target, true, false));
+            assert!(simulation.finish(Some(target), true, false));
+        }
+        assert!((total - 60.0).abs() < 1e-4, "start={start}, total={total}");
+    }
+}
+
+#[test]
+fn paused_hidden_and_restarted_pools_only_advance_on_submission() {
+    let target = RenderTarget::PrimaryWindow;
+    let mut simulation = SimulationClock::default();
+    let start = spawn_clock(1.0, 1.0);
+    assert_eq!(simulation.stage(&start, 1, target, true, false), 0.25);
+    assert!(simulation.finish(Some(target), true, false));
+    assert_eq!(simulation.stage(&start, 2, target, false, false), 0.0);
+    assert_eq!(
+        simulation.stage(&spawn_clock(1.0, 0.0), 3, target, true, false),
+        0.0
+    );
+    let resumed = spawn_clock(1.125, 0.125);
+    assert_eq!(simulation.stage(&resumed, 4, target, true, false), 0.125);
+    assert!(simulation.finish(Some(target), true, false));
+    let hidden = spawn_clock(80.0, 0.125);
+    assert_eq!(simulation.stage(&hidden, 5, target, true, false), 0.5);
+    assert!(!simulation.finish(None, false, false));
+    assert_eq!(simulation.stage(&hidden, 5, target, true, true), 0.125);
+    assert!(!simulation.finish(None, false, true));
+    assert_eq!(simulation.stage(&hidden, 5, target, true, false), 0.5);
+    assert!(simulation.finish(Some(target), true, false));
+    assert!(simulation.finish(Some(target), true, true));
+    assert_eq!(simulation.stage(&resumed, 6, target, true, false), 0.125);
 }
 
 #[test]

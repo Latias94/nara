@@ -2,6 +2,83 @@ use super::*;
 use PostProcessStage::{AfterToneMapping, BeforeToneMapping};
 
 #[test]
+fn target_effects_resolve_camera_boundaries_and_composed_output() {
+    use PostProcessStage::{AfterBloom, AfterView, BeforeTransparent};
+    let mut world = World::new();
+    let extent = Extent2d::new(64, 32).unwrap();
+    let image = crate::RenderImage2d::allocate_handle().unwrap();
+    let target = crate::RenderImagePacket::new(image, extent).unwrap();
+    let source = crate::RenderFrameSourceGeneration::try_acquire().unwrap();
+    for (count, width) in [(0, 64), (1, 64), (1, 32), (2, 32)] {
+        let mut views = crate::ExtractedViews::default();
+        for index in 0..count {
+            let viewport = crate::ViewportRect::new(index * width, 0, width, 32).unwrap();
+            let pipeline = if index == 0 {
+                ViewPipelineId::RENDER_2D
+            } else {
+                ViewPipelineId::new("test.second")
+            };
+            views.push(crate::ExtractedView {
+                id: crate::RenderViewId::try_acquire().unwrap(),
+                camera_entity: world.spawn(pipeline).id(),
+                target: crate::RenderTarget::Image(image),
+                viewport,
+                mapping: crate::ViewMapping2d::orthographic(
+                    nara_core::Mat3::IDENTITY,
+                    2.0,
+                    viewport,
+                )
+                .unwrap()
+                .into(),
+                order: index as i32,
+                load: ViewLoadOp::Clear(crate::Color::BLACK),
+            });
+        }
+        let mut builder = crate::RenderFrameBuilder::new(source, 1, &views);
+        builder.add_image(target);
+        let frame = builder.build().unwrap();
+        let packet = &frame.packets()[0];
+        let resolve = |stage, pipeline, scope: &PostProcessViewScope| {
+            resolve_post_process_invocations(&world, packet, extent, stage, pipeline, scope)
+                .collect::<Vec<_>>()
+        };
+        let scope = PostProcessViewScope::default();
+        let cameras: Vec<_> = (0..count as usize).map(Some).collect();
+        assert_eq!(resolve(BeforeTransparent, None, &scope), cameras);
+        assert!(resolve(AfterView, None, &scope).is_empty());
+        for stage in [BeforeToneMapping, AfterBloom] {
+            if count == 0 {
+                assert_eq!(resolve(stage, None, &scope), [None]);
+            } else {
+                assert_eq!(resolve(stage, None, &scope), cameras);
+            }
+        }
+        assert_eq!(
+            resolve(AfterToneMapping, None, &scope),
+            [(count == 1 && width == 64).then_some(0)]
+        );
+        for stage in [
+            BeforeTransparent,
+            AfterView,
+            BeforeToneMapping,
+            AfterBloom,
+            AfterToneMapping,
+        ] {
+            assert_eq!(
+                resolve(stage, Some(ViewPipelineId::RENDER_2D), &scope),
+                &cameras[..cameras.len().min(1)]
+            );
+            if count == 2 {
+                let id = packet.views()[1].id;
+                let selected = PostProcessViewScope::Views(vec![id, id]);
+                assert_eq!(resolve(stage, None, &selected), [Some(1)]);
+                assert!(resolve(stage, Some(ViewPipelineId::RENDER_2D), &selected).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
     let extent = Extent2d::new(16, 16).unwrap();
     let color = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);

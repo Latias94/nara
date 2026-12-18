@@ -22,13 +22,12 @@ struct CliOptions {
     capture_frames: Option<u32>,
 }
 
-fn parse_args() -> Result<CliOptions> {
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliOptions> {
     let mut project = None;
     let mut trusted = false;
     let mut verify = false;
     let mut capture_screenshot = None;
     let mut capture_frames = None;
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--project" => {
@@ -57,15 +56,15 @@ fn parse_args() -> Result<CliOptions> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: nara_editor [--project <dir>] [--trusted] [--verify] [--capture-screenshot <dir>] [--capture-frames <n>]"
+                    "Usage: nara_editor [--trusted] [--project <dir> [--verify] [--capture-screenshot <dir>] [--capture-frames <n>]]"
                 );
                 std::process::exit(0);
             }
             other => bail!("Unknown argument '{other}'"),
         }
     }
-    if (verify || capture_frames.is_some()) && project.is_none() {
-        bail!("--verify and --capture-frames require --project <dir>");
+    if project.is_none() && (verify || capture_frames.is_some() || capture_screenshot.is_some()) {
+        bail!("--verify, --capture-frames and --capture-screenshot require --project <dir>");
     }
     Ok(CliOptions {
         project,
@@ -77,9 +76,20 @@ fn parse_args() -> Result<CliOptions> {
 }
 
 fn main() -> Result<()> {
-    let cli = parse_args()?;
+    let cli = parse_args(std::env::args().skip(1))?;
     // Run HostSession::run on the OS main thread (required on macOS AppKit / winit).
     run_editor(cli)
+}
+
+#[test]
+fn screenshot_requires_a_project() {
+    let args = ["--capture-screenshot", "out"]
+        .into_iter()
+        .map(String::from);
+    let Err(error) = parse_args(args) else {
+        panic!("accepted capture without a project")
+    };
+    assert!(error.to_string().contains("require --project"));
 }
 
 fn run_editor(cli: CliOptions) -> Result<()> {

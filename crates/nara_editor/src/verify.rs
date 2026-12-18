@@ -238,21 +238,7 @@ impl VerifyDriver {
                         commands.push(HostCommand::Redraw(SCENE));
                         return true;
                     }
-                    if let Some(count) = self.config.capture_frames {
-                        viewport.request_frames(12);
-                        self.transition(Stage::CaptureWarmup {
-                            baseline_frames: stats.rendered_frames + 12,
-                        });
-                        commands.push(HostCommand::Redraw(SCENE));
-                        let _ = count;
-                        return true;
-                    }
-                    if self.config.run_full_verify {
-                        self.begin_schema_or_authoring(workspace, commands);
-                    } else {
-                        self.transition(Stage::Done);
-                        commands.push(HostCommand::Exit);
-                    }
+                    self.start_frame_capture_or_verify(workspace, viewport, commands);
                     needs_redraw = true;
                 } else {
                     viewport.mark_dirty();
@@ -262,19 +248,7 @@ impl VerifyDriver {
             }
             Stage::CaptureScreenshots => {
                 if self.want_workbench_screenshot.is_none() {
-                    if let Some(count) = self.config.capture_frames {
-                        viewport.request_frames(12);
-                        self.transition(Stage::CaptureWarmup {
-                            baseline_frames: viewport.stats().rendered_frames + 12,
-                        });
-                        let _ = count;
-                    } else if self.config.run_full_verify {
-                        self.begin_schema_or_authoring(workspace, commands);
-                    } else {
-                        self.transition(Stage::Done);
-                        commands.push(HostCommand::Exit);
-                    }
-                    commands.push(HostCommand::Redraw(SCENE));
+                    self.start_frame_capture_or_verify(workspace, viewport, commands);
                     needs_redraw = true;
                 }
             }
@@ -300,8 +274,8 @@ impl VerifyDriver {
                         stats.created_texture_calls - baseline.created_texture_calls,
                         stats.created_buffer_calls - baseline.created_buffer_calls,
                     );
-                    self.transition(Stage::Done);
-                    commands.push(HostCommand::Exit);
+                    self.finish_capture(workspace, commands);
+                    needs_redraw = self.config.run_full_verify;
                 }
             }
             Stage::WaitSchemaRefresh => {
@@ -675,11 +649,29 @@ impl VerifyDriver {
         needs_redraw
     }
 
-    fn begin_schema_or_authoring(
+    fn start_frame_capture_or_verify(
         &mut self,
         workspace: &mut Workspace,
+        viewport: &mut EditorViewport,
         commands: &mut Vec<HostCommand>,
     ) {
+        if self.config.capture_frames.is_some() {
+            viewport.request_frames(12);
+            self.transition(Stage::CaptureWarmup {
+                baseline_frames: viewport.stats().rendered_frames + 12,
+            });
+            commands.push(HostCommand::Redraw(SCENE));
+        } else {
+            self.finish_capture(workspace, commands);
+        }
+    }
+
+    fn finish_capture(&mut self, workspace: &mut Workspace, commands: &mut Vec<HostCommand>) {
+        if !self.config.run_full_verify {
+            self.transition(Stage::Done);
+            commands.push(HostCommand::Exit);
+            return;
+        }
         if let Some(path) = workspace.session().document().path().map(PathBuf::from)
             && let Ok(bytes) = std::fs::read(&path)
         {
@@ -1042,6 +1034,48 @@ fn verify_prefab(root: &std::path::Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn steady_capture_only_exits_when_full_verification_is_disabled() {
+    let (_copy, mut workspace) = crate::workspace::fixture();
+    let mut viewport = EditorViewport::new().unwrap();
+    for run_full_verify in [false, true] {
+        let outcome = Arc::new(Mutex::new(None));
+        let mut driver = VerifyDriver::new(
+            VerifyConfig {
+                run_full_verify,
+                capture_screenshot_dir: None,
+                capture_frames: Some(60),
+            },
+            outcome.clone(),
+        );
+        driver.transition(Stage::CaptureSteady {
+            baseline: viewport.stats(),
+            target: viewport.stats().rendered_frames,
+        });
+        let mut commands = Vec::new();
+        driver.tick(
+            &mut workspace,
+            &mut viewport,
+            None,
+            None,
+            None,
+            &mut commands,
+        );
+        assert_eq!(
+            commands.iter().any(|cmd| matches!(cmd, HostCommand::Exit)),
+            !run_full_verify
+        );
+        if run_full_verify {
+            assert_eq!(driver.stage, Stage::RunAuthoringChecks);
+            assert!(outcome.lock().unwrap().is_none());
+        } else {
+            assert_eq!(driver.stage, Stage::Done);
+            assert_eq!(*outcome.lock().unwrap(), Some(Ok(())));
+        }
+    }
 }
 
 #[cfg(test)]

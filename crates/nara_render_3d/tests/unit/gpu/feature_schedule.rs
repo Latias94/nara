@@ -315,6 +315,8 @@ fn compute_only_rejects_raster_flags_even_without_shadow_cascades() {
     for flag in [
         FeatureFlags::DEPTH_PREPASS,
         FeatureFlags::CAST_SHADOWS,
+        FeatureFlags::CAST_LOCAL_SHADOWS,
+        FeatureFlags::WRITE_SURFACE_OUTPUTS,
         FeatureFlags::SCENE_COLOR,
         FeatureFlags::OPAQUE_DEPTH,
         FeatureFlags::SCENE_LIGHTING,

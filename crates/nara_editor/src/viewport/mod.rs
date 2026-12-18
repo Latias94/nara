@@ -199,6 +199,37 @@ enum DragAction {
 }
 
 impl DragAction {
+    fn sample_gizmo(
+        &mut self,
+        workspace: &mut Workspace,
+        tree: &UiTree,
+        node: NodeId,
+        point: [f32; 2],
+        snap: GizmoSnap,
+    ) -> bool {
+        match self {
+            Self::Spatial(drag) => drag.sample(workspace, drag.layout.local(point), snap),
+            Self::Gizmo { drag, selection } => {
+                let Some(bounds) = tree.bounds(node) else {
+                    return false;
+                };
+                let local = PanelPoint(Vec2::new(point[0] - bounds.x, point[1] - bounds.y));
+                let Some(delta) = drag.update(local, snap) else {
+                    return false;
+                };
+                let document = workspace.active_tab().id;
+                match selection.apply_in_workspace(&mut workspace.documents, document, delta) {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        workspace.warn(error.to_string());
+                        false
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn finish(self, workspace: &mut Workspace, commit: bool) -> bool {
         let id = workspace.active_tab().id;
         let result = match self {
@@ -882,7 +913,6 @@ impl EditorViewport {
         response: &mut InputResponse,
         workspace: &mut Workspace,
     ) -> (bool, Option<Vec<EntityUuid>>) {
-        let document = workspace.active_tab().id;
         let device = response.pointer_device;
         let scale = self.layout.map_or(1., |l| l.scale);
         if self.cancel_if_resized(tree, viewport_node, scale, workspace) {
@@ -1142,26 +1172,9 @@ impl EditorViewport {
                         response.consumed = true;
                         changed = true;
                     }
-                    Some(DragAction::Spatial(drag)) => {
-                        changed = drag.sample(workspace, drag.layout.local(*point), snap);
+                    Some(action @ (DragAction::Spatial(_) | DragAction::Gizmo { .. })) => {
+                        changed = action.sample_gizmo(workspace, tree, viewport_node, *point, snap);
                         self.dirty |= changed;
-                        response.consumed = true;
-                    }
-                    Some(DragAction::Gizmo { drag, selection }) => {
-                        if let Some(bounds) = tree.bounds(viewport_node) {
-                            let local =
-                                PanelPoint(Vec2::new(point[0] - bounds.x, point[1] - bounds.y));
-                            if let Some(delta) = drag.update(local, snap)
-                                && let Ok(true) = selection.apply_in_workspace(
-                                    &mut workspace.documents,
-                                    document,
-                                    delta,
-                                )
-                            {
-                                self.dirty = true;
-                                changed = true;
-                            }
-                        }
                         response.consumed = true;
                     }
                     None => {}
@@ -1178,10 +1191,12 @@ impl EditorViewport {
                 if let InputEvent::PointerUp { point, .. } = event {
                     let shift = tree.input_modifiers().shift;
                     match &mut active.action {
-                        DragAction::Spatial(drag) => {
-                            drag.sample(
+                        action @ (DragAction::Spatial(_) | DragAction::Gizmo { .. }) => {
+                            action.sample_gizmo(
                                 workspace,
-                                drag.layout.local(*point),
+                                tree,
+                                viewport_node,
+                                *point,
                                 self.gizmo_snap(shift),
                             );
                         }
