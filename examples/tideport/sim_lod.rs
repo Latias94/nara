@@ -71,14 +71,14 @@ pub fn initial_residents() -> Vec<ResidentRecord> {
             } else {
                 35.0 + row * 1.35
             };
-            let position = Vec3::new(x, 1.2, lane * 1.8);
+            let position = Vec3::new(x, 0.0, lane * 1.8);
             let crosses = index % 7 == 0;
             let destination = if crosses {
-                Vec3::new(if home_bank == 0 { 58.0 } else { -58.0 }, 1.2, -lane * 1.8)
+                Vec3::new(if home_bank == 0 { 58.0 } else { -58.0 }, 0.0, -lane * 1.8)
             } else {
                 Vec3::new(
                     x + if home_bank == 0 { 8.0 } else { -8.0 },
-                    1.2,
+                    0.0,
                     -lane * 1.2,
                 )
             };

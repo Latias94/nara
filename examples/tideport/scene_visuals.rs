@@ -145,7 +145,7 @@ pub(crate) fn resident_instance(resident: &ResidentRecord) -> MultiMesh3dInstanc
         transform: Affine3A::from_scale_rotation_translation(
             Vec3::new(0.72, 1.0, 0.72),
             Quat::IDENTITY,
-            resident.position,
+            resident.position + Vec3::Y * 0.5,
         ),
         color: if resident.tier == TIER_LIVE {
             Vec4::new(1.0, 0.66, 0.22, 1.0)
