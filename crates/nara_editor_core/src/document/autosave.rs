@@ -296,7 +296,10 @@ mod tests {
         assert!(session.write_autosave().unwrap());
         add(&mut session);
         assert!(session.write_autosave().unwrap());
-        assert_eq!(fs::read_dir(root.join(".nara/autosave")).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(root.join(".nara/autosave")).unwrap().count(),
+            1
+        );
         let metadata = detect_autosave_recovery(root, SCENE).unwrap();
         assert_eq!(metadata.scene_path, SCENE);
         assert_eq!(metadata.base_hash, document_digest(&original));

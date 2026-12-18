@@ -39,7 +39,10 @@ fn consumer_query<'a>(
 
 macro_rules! frame_hook {
     ($registry:ident, $hook:ident) => {
-        $registry.views.values_mut().for_each(|pass| pass.$hook());
+        $registry
+            .views
+            .iter_mut()
+            .for_each(|(_, pass)| pass.$hook());
         $registry.overlays_mut().for_each(|pass| pass.$hook());
         $registry
             .post_process
@@ -80,7 +83,7 @@ struct WindowPresentation {
 #[derive(Default)]
 pub struct RenderPassRegistry {
     overlays: Vec<(PassId, Box<dyn RenderPass>)>,
-    views: HashMap<ViewPipelineId, Box<dyn RenderViewPass>>,
+    views: Vec<(ViewPipelineId, Box<dyn RenderViewPass>)>,
     view_overlays: Vec<(ViewDimension, PassId, Box<dyn RenderPass>)>,
     post_process: Vec<RegisteredEffect>,
     windows: HashMap<WindowId, VecDeque<WindowPresentation>>,
@@ -96,12 +99,12 @@ impl RenderPassRegistry {
         pipeline: ViewPipelineId,
         pass: impl RenderViewPass + 'static,
     ) -> Result<(), WgpuRenderError> {
-        if self.views.contains_key(&pipeline) {
+        if self.views.iter().any(|(id, _)| *id == pipeline) {
             return Err(WgpuRenderError::InvalidTarget(
                 "a renderer already owns this view pipeline ID",
             ));
         }
-        self.views.insert(pipeline, Box::new(pass));
+        self.views.push((pipeline, Box::new(pass)));
         Ok(())
     }
 
@@ -110,7 +113,8 @@ impl RenderPassRegistry {
         &mut self,
         pipeline: ViewPipelineId,
     ) -> Option<Box<dyn RenderViewPass>> {
-        let mut pass = self.views.remove(&pipeline)?;
+        let index = self.views.iter().position(|(id, _)| *id == pipeline)?;
+        let (_, mut pass) = self.views.remove(index);
         pass.on_removed();
         Some(pass)
     }
@@ -119,12 +123,20 @@ impl RenderPassRegistry {
         &self,
         pipeline: ViewPipelineId,
     ) -> Option<&dyn RenderViewPass> {
-        self.views.get(&pipeline).map(Box::as_ref)
+        self.views
+            .iter()
+            .find(|(id, _)| *id == pipeline)
+            .map(|(_, pass)| pass.as_ref())
     }
 
     /// Accesses a registered view renderer to configure its extensions in place.
     pub fn view_pass_mut<P: RenderViewPass>(&mut self, pipeline: ViewPipelineId) -> Option<&mut P> {
-        let pass: &mut dyn Any = self.views.get_mut(&pipeline)?.as_mut();
+        let pass: &mut dyn Any = self
+            .views
+            .iter_mut()
+            .find(|(id, _)| *id == pipeline)?
+            .1
+            .as_mut();
         pass.downcast_mut()
     }
 
@@ -156,7 +168,9 @@ impl RenderPassRegistry {
         bindings: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
         self.views
-            .get_mut(&pipeline)
+            .iter_mut()
+            .find(|(id, _)| *id == pipeline)
+            .map(|(_, pass)| pass)
             .ok_or(WgpuRenderError::InvalidTarget(
                 "unregistered renderer in the frame plan",
             ))?
@@ -371,7 +385,7 @@ impl RenderPassRegistry {
         telemetry.gpu_driven_stats.clear();
         errors.material_pipeline_errors.clear();
         errors.custom_post_process_errors.clear();
-        for pass in self.views.values() {
+        for (_, pass) in &self.views {
             pass.collect_telemetry(telemetry, errors);
         }
         self.collect_post_process_errors(&mut errors.custom_post_process_errors);
@@ -468,7 +482,9 @@ impl RenderPassRegistry {
     ) -> Result<(), WgpuRenderError> {
         let node = context.pass.node;
         self.views
-            .get_mut(&node.pipeline)
+            .iter_mut()
+            .find(|(id, _)| *id == node.pipeline)
+            .map(|(_, pass)| pass)
             .ok_or(WgpuRenderError::InvalidTarget(
                 "unregistered renderer in the submission graph",
             ))?
@@ -504,7 +520,7 @@ impl RenderPassRegistry {
     }
 
     pub(in crate::gpu) fn finish_frame_extraction(&mut self, submitted: bool) {
-        for pass in self.views.values_mut() {
+        for (_, pass) in &mut self.views {
             pass.finish_frame_extraction(submitted);
         }
     }
@@ -514,7 +530,7 @@ impl RenderPassRegistry {
         frame: &RenderFramePacket,
         submitted: bool,
     ) {
-        for pass in self.views.values_mut() {
+        for (_, pass) in &mut self.views {
             pass.finish_unpresented_target(frame, submitted);
         }
     }
@@ -524,7 +540,7 @@ impl RenderPassRegistry {
         gpu: &GpuContext,
         budget: Option<usize>,
     ) -> Result<Option<(usize, usize)>, WgpuRenderError> {
-        for pass in self.views.values_mut() {
+        for (_, pass) in &mut self.views {
             if let Some(progress) = pass.step_startup_prewarm(gpu, budget)? {
                 return Ok(Some(progress));
             }
@@ -546,8 +562,8 @@ impl RenderPassRegistry {
         }
         if pending
             .views
-            .keys()
-            .any(|pipeline| self.views.contains_key(pipeline))
+            .iter()
+            .any(|(pipeline, _)| self.views.iter().any(|(existing, _)| existing == pipeline))
         {
             return Err(WgpuRenderError::InvalidTarget(
                 "a renderer already owns this view pipeline ID",
@@ -567,7 +583,7 @@ impl RenderPassRegistry {
         }) {
             return Err(GraphError::DuplicatePass(entry.id).into());
         }
-        self.views.extend(pending.views.drain());
+        self.views.append(&mut pending.views);
         self.overlays.append(&mut pending.overlays);
         self.view_overlays.append(&mut pending.view_overlays);
         self.post_process.append(&mut pending.post_process);
@@ -802,8 +818,8 @@ impl RenderPassRegistry {
             .filter_map(|pass| pass.presentation_hook())
             .chain(
                 self.views
-                    .values_mut()
-                    .filter_map(|pass| pass.presentation_hook()),
+                    .iter_mut()
+                    .filter_map(|(_, pass)| pass.presentation_hook()),
             )
     }
 }

@@ -109,8 +109,8 @@ pub(super) fn editable(
     leaf: &ComponentValueShape,
     access: &AccessState,
 ) -> bool {
-    let specialized = matches!(leaf, ComponentValueShape::Enum { .. })
-        || super::stops::kind(leaf).is_some();
+    let specialized =
+        matches!(leaf, ComponentValueShape::Enum { .. }) || super::stops::kind(leaf).is_some();
     match access {
         AccessState::Editable => value_draft::supported(root) || specialized,
         AccessState::ReadOnly {

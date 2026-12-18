@@ -232,9 +232,8 @@ pub(super) fn write_view_selector(
         let scene = flag("PBR_TRANSMISSION");
         let direct = flag("DIRECT_LIGHT_HOOK");
         let indirect = flag("INDIRECT_LIGHT_HOOK");
-        let key = format!(
-            "MaterialLayoutTier::{tier}, {cloud}, {wind}, {scene}, {direct}, {indirect}"
-        );
+        let key =
+            format!("MaterialLayoutTier::{tier}, {cloud}, {wind}, {scene}, {direct}, {indirect}");
         let pattern = if !lit {
             format!("MaterialLayoutTier::{tier}, _, {wind}, _, _, _")
         } else if !full {
@@ -246,7 +245,10 @@ pub(super) fn write_view_selector(
         cases.push(format!("(({key}), {:?}),", spec.name));
     }
     writeln!(file, "}} }}")?;
-    writeln!(file, "#[cfg(test)] const VIEW_CASES: &[(ViewKey, &str)] = &[")?;
+    writeln!(
+        file,
+        "#[cfg(test)] const VIEW_CASES: &[(ViewKey, &str)] = &["
+    )?;
     for case in cases {
         writeln!(file, "{case}")?;
     }

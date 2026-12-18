@@ -80,7 +80,13 @@ fn autosave_deadline_recovery_commands_and_save_leave_the_source_under_user_cont
         let (project, initial) = fixture();
         drop(initial);
         let mut ui = Workbench::new(project.path());
-        let path = ui.workspace().session().document().path().unwrap().to_owned();
+        let path = ui
+            .workspace()
+            .session()
+            .document()
+            .path()
+            .unwrap()
+            .to_owned();
         let original = fs::read(&path).unwrap();
         let root = ui.workspace().project.directory().to_owned();
         let relative = path.strip_prefix(&root).unwrap();

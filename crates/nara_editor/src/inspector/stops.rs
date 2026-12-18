@@ -44,11 +44,13 @@ impl Stops {
             let part = match self {
                 Self::Size => ParticleSizeStop2d::decode(item.into(), "size_stops")
                     .map(|stop| format!("{}:{}", stop.position, stop.size)),
-                Self::Color => ParticleColorStop2d::decode(item.into(), "color_stops").map(|stop| {
-                    // Linear float text preserves HDR channels and sub-byte alpha on edits.
-                    let Color { r, g, b, a } = stop.color;
-                    format!("{}:{r},{g},{b},{a}", stop.position)
-                }),
+                Self::Color => {
+                    ParticleColorStop2d::decode(item.into(), "color_stops").map(|stop| {
+                        // Linear float text preserves HDR channels and sub-byte alpha on edits.
+                        let Color { r, g, b, a } = stop.color;
+                        format!("{}:{r},{g},{b},{a}", stop.position)
+                    })
+                }
             };
             let Ok(part) = part else {
                 return super::format_compact(value);
@@ -179,7 +181,11 @@ fn particle_stop_drafts_commit_together_and_undo_together() {
     assert!(panel.apply_pending_drafts(&mut store, &mut ws));
     let after = ws.session().document().scene();
     let emitter = after.entities.iter().find(|row| row.id == id).unwrap();
-    let config = emitter.typed::<ParticleEmitter2d>().unwrap().unwrap().config;
+    let config = emitter
+        .typed::<ParticleEmitter2d>()
+        .unwrap()
+        .unwrap()
+        .config;
     assert_eq!(config.size_stops.unwrap()[0].size, 2.0);
     assert_eq!(config.color_stops.unwrap()[1].color.r, 2.0);
     assert!(ws.undo());
