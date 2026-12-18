@@ -402,6 +402,7 @@ impl Plugin for WindowPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        crate::platform_services::install(app)?;
         app.init_resource::<WindowEvents>()?;
         app.init_resource::<PendingWindowEvents>()?;
         app.init_resource::<PendingSoftKeyboardInsetEvents>()?;

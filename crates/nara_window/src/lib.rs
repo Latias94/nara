@@ -17,10 +17,17 @@ use nara_ecs::{
 #[cfg(feature = "runtime")]
 pub mod backend;
 mod input_lifecycle;
+mod platform_services;
 pub use input_lifecycle::{
     ImeCompositionToken, ImeFocusToken, PointerCaptureToken, TouchCaptureToken, WindowImeClient,
     WindowInputLifecycle,
 };
+pub use platform_services::{
+    AudioFocusState, MemoryPressureLevel, PlatformAudioFocusEvent, PlatformLifecycleEvent,
+    PlatformMemoryWarning, PlatformServiceState,
+};
+#[cfg(feature = "runtime")]
+pub use platform_services::{push_audio_focus_event, push_memory_warning, push_platform_lifecycle_event};
 #[cfg(feature = "runtime")]
 mod runtime;
 

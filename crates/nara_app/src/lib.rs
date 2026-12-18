@@ -82,7 +82,10 @@ pub use runtime::{
     RuntimeStartError, RuntimeState, RuntimeValidator, RuntimeWorldAccessError,
 };
 pub use scaled_time::ScaledTimeRemainder;
-pub use states::{NextState, OnEnter, OnExit, State, StateTransition, States, in_state};
+pub use states::{
+    DespawnOnEnter, DespawnOnExit, NextState, OnEnter, OnExit, State, StateTransition, States,
+    in_state,
+};
 pub use time::{
     FixedCatchUpPolicy, FixedClockSnapshot, FixedTime, FixedTimeError, FrameExecutionStart,
     RealTime, RenderTime, RuntimeFrameStatus, RuntimeTimeContinuation,
@@ -98,8 +101,8 @@ pub mod prelude {
     pub use crate::{
         App, AppExit, AppExitRequests, CoreStage,
         CoreStage::{First, FixedUpdate, Last, PostUpdate, PreUpdate, Update},
-        FixedMessage, FixedPreStep, FixedSimSet, FixedTime, FixedUpdateSet, NextState, OnEnter,
-        OnExit, Plugin, RealTime, SimClock, StartupStage,
+        DespawnOnEnter, DespawnOnExit, FixedMessage, FixedPreStep, FixedSimSet, FixedTime,
+        FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, RealTime, SimClock, StartupStage,
         StartupStage::Scene as Startup,
         State, StateTransition, States, VirtualTime, in_state,
     };

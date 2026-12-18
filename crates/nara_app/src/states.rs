@@ -5,7 +5,8 @@ use std::{
 };
 
 use nara_ecs::{
-    Res, Resource, World, bevy_ecs::schedule::InternedScheduleLabel, schedule::ScheduleLabel,
+    Component, Entity, Res, Resource, World, bevy_ecs::schedule::InternedScheduleLabel,
+    query_including_disabled, schedule::ScheduleLabel,
 };
 
 use crate::{App, AppRunError, PluginError};
@@ -14,6 +15,30 @@ use crate::{App, AppRunError, PluginError};
 pub trait States: Clone + Debug + Eq + Hash + Send + Sync + 'static {}
 
 impl<S: Clone + Debug + Eq + Hash + Send + Sync + 'static> States for S {}
+
+/// Despawn this entity and its linked descendants after a successful OnExit schedule.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct DespawnOnExit<S: States>(pub S);
+
+/// Despawn this entity and its linked descendants before OnEnter, including initial entry.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct DespawnOnEnter<S: States>(pub S);
+
+fn despawn_matching<T: Component>(world: &mut World, matches: impl Fn(&T) -> bool) {
+    if world.component_id::<T>().is_none() {
+        return;
+    }
+    let entities: Vec<_> = query_including_disabled::<(Entity, &T), ()>(world)
+        .iter(world)
+        .filter_map(|(entity, tag)| matches(tag).then_some(entity))
+        .collect();
+    for entity in entities {
+        // An earlier match may already have removed this entity through Children.
+        if world.get_entity(entity).is_ok() {
+            world.despawn(entity);
+        }
+    }
+}
 
 /// The published state for one state type.
 #[derive(Debug, Clone, PartialEq, Eq, Resource)]
@@ -224,9 +249,15 @@ impl App {
 
 fn enter_initial<S: States>(app: &mut App) -> Result<(), AppRunError> {
     if let Some(state) = app.world.get_resource::<State<S>>() {
-        app.frame_schedule(OnEnter(state.0.clone()))?;
+        let initial = state.0.clone();
+        enter_state(app, initial)?;
     }
     Ok(())
+}
+
+fn enter_state<S: States>(app: &mut App, next: S) -> Result<(), AppRunError> {
+    despawn_matching::<DespawnOnEnter<S>>(&mut app.world, |tag| tag.0 == next);
+    app.frame_schedule(OnEnter(next))
 }
 
 fn snapshot_pending<S: States>(world: &mut World) -> Option<Box<dyn PendingTransition>> {
@@ -244,12 +275,14 @@ impl<S: States> PendingTransition for StateChange<S> {
         if current.0 == self.0 {
             return Ok(());
         }
-        if let Err(error) = app.frame_schedule(OnExit(current.0.clone())) {
+        let previous = current.0.clone();
+        if let Err(error) = app.frame_schedule(OnExit(previous.clone())) {
             self.restore(&mut app.world);
             return Err(error);
         }
+        despawn_matching::<DespawnOnExit<S>>(&mut app.world, |tag| tag.0 == previous);
         app.world.insert_resource(State(self.0.clone()));
-        app.frame_schedule(OnEnter(self.0))
+        enter_state(app, self.0)
     }
 
     fn restore(self: Box<Self>, world: &mut World) {
@@ -270,11 +303,62 @@ mod tests {
         IntoScheduleConfigs, ResMut, Resource, Schedule, World, bevy_ecs::error::BevyError,
     };
 
-    use super::{App, NextState, OnExit, State};
-    use crate::prelude::in_state;
+    use super::{App, NextState, OnEnter, OnExit, State};
+    use crate::prelude::{DespawnOnEnter, DespawnOnExit, in_state};
+
+    #[test]
+    fn state_cleanup_includes_disabled_entities_and_linked_descendants() {
+        use nara_ecs::{ChildOf, Disabled};
+
+        let mut app = App::new();
+        app.insert_state("menu").unwrap();
+        let world = app.world_mut().unwrap();
+        let initial = world.spawn(DespawnOnEnter("menu")).id();
+        let menu = world.spawn(DespawnOnExit("menu")).id();
+        let child = world.spawn((ChildOf(menu), DespawnOnExit("menu"))).id();
+        let grandchild = world.spawn(ChildOf(child)).id();
+        let loading = world.spawn((Disabled, DespawnOnEnter("play"))).id();
+        let label = world.spawn(ChildOf(loading)).id();
+        let keep = world.spawn((DespawnOnEnter("end"), DespawnOnExit("play"))).id();
+        world.resource_mut::<NextState<&str>>().set("menu");
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(app.world().get_entity(initial).is_err());
+        for id in [menu, child, grandchild, loading, label, keep] {
+            assert!(app.world().get_entity(id).is_ok());
+        }
+        app.world_mut().unwrap().resource_mut::<NextState<&str>>().set("play");
+        app.update_with_delta(Duration::ZERO).unwrap();
+        for id in [menu, child, grandchild, loading, label] {
+            assert!(app.world().get_entity(id).is_err());
+        }
+        assert!(app.world().get_entity(keep).is_ok());
+    }
 
     #[derive(Default, Resource)]
     struct Runs(u32);
+
+    #[test]
+    fn fixed_cleanup_runs_between_exit_and_entry_hooks() {
+        let mut app = App::new();
+        app.init_fixed_state::<u8>().unwrap();
+        let world = app.world_mut().unwrap();
+        let exiting = world.spawn(DespawnOnExit(0u8)).id();
+        let entering = world.spawn(DespawnOnEnter(1u8)).id();
+        world.resource_mut::<NextState<u8>>().set(1);
+        app.add_systems(OnExit(0u8), move |world: &mut World| {
+            assert!(world.get_entity(exiting).is_ok());
+            assert!(world.get_entity(entering).is_ok());
+        }).unwrap();
+        app.add_systems(OnEnter(1u8), move |world: &mut World| {
+            assert!(world.get_entity(exiting).is_err());
+            assert!(world.get_entity(entering).is_err());
+            world.spawn(DespawnOnEnter(1u8));
+        }).unwrap();
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        let world = app.world_mut().unwrap();
+        assert_eq!(world.query::<&DespawnOnEnter<u8>>().iter(world).count(), 1);
+        assert!(world.get_entity(entering).is_err());
+    }
 
     #[test]
     fn in_state_skips_missing_and_different_states() {
@@ -307,10 +391,12 @@ mod tests {
         })
         .unwrap();
         let world = app.world_mut().unwrap();
+        let keep = world.spawn(DespawnOnExit(First(0))).id();
         world.resource_mut::<NextState<First>>().set(First(1));
         world.resource_mut::<NextState<Second>>().set(Second(1));
         assert!(app.step_fixed(Duration::from_millis(16)).is_err());
         let world = app.world();
+        assert!(world.get_entity(keep).is_ok());
         assert_eq!(world.resource::<State<First>>().get(), &First(0));
         assert_eq!(world.resource::<State<Second>>().get(), &Second(0));
         assert_eq!(

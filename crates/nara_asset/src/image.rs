@@ -5,7 +5,10 @@ use std::{fmt, sync::Arc};
 #[cfg(feature = "cooked-portable")]
 mod cooked;
 mod mobile;
-pub use mobile::{decode_block_compressed_to_rgba8, decode_mobile_block_rgba8};
+pub use mobile::{
+    decode_block_compressed_to_rgba8, decode_mobile_block_rgba8, encode_mobile_block_rgba8,
+    encode_rgba8_to_mobile_mip,
+};
 #[cfg(any(feature = "image-import", feature = "heightfield-import"))]
 mod decode;
 #[cfg(all(feature = "image-import", any(unix, windows)))]

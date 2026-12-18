@@ -5,9 +5,11 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat},
 };
 
+mod dynamic_resolution;
 mod metrics;
 mod shadow;
 mod temporal;
+pub use dynamic_resolution::{DynamicResolutionConfig, DynamicResolutionController};
 pub use metrics::{OffscreenDurationSummary, WgpuNativeWorkStats};
 pub use shadow::{ShadowBias3d, ShadowConfig3d};
 pub use temporal::{ViewTemporalCamera, ViewTemporalCuts};

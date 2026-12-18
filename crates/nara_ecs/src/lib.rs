@@ -19,6 +19,7 @@ mod authoring {
     pub use bevy_ecs::{
         bundle::Bundle,
         change_detection::{DetectChanges, DetectChangesMut, Mut, Ref},
+        children,
         component::Component,
         entity::{Entity, EntityHashMap, EntityHashSet},
         entity_disabling::Disabled,
@@ -29,10 +30,12 @@ mod authoring {
         message::{Message, MessageCursor, MessageReader, MessageWriter, Messages},
         observer::On,
         query::{Added, Allow, AnyOf, Changed, Has, Or, QueryState, With, Without},
+        related,
         resource::Resource,
         schedule::{
             IntoScheduleConfigs, IntoSystemSet, Schedule, ScheduleLabel, SystemCondition, SystemSet,
         },
+        spawn::SpawnRelated,
         system::{
             Command, Commands, EntityCommand, EntityCommands, In, InMut, InRef, IntoSystem, Local,
             NonSend, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
@@ -54,8 +57,22 @@ pub mod lifecycle {
 }
 
 /// Relationship components and their inverse collections.
+///
+/// ```
+/// use nara_ecs::prelude::*;
+/// #[derive(Component)] struct Parent;
+/// #[derive(Component)] struct ChildA;
+/// #[derive(Component)] struct ChildB;
+/// let mut world = World::new();
+/// let parent = world.spawn((Parent, children![ChildA, ChildB])).id();
+/// assert_eq!(world.get::<Children>(parent).unwrap().len(), 2);
+/// ```
 pub mod relationship {
-    pub use bevy_ecs::relationship::{Relationship, RelationshipTarget};
+    pub use bevy_ecs::{
+        children, related,
+        relationship::{Relationship, RelationshipTarget},
+        spawn::SpawnRelated,
+    };
 }
 
 /// The return type of a fallible system or command.
@@ -185,6 +202,33 @@ mod tests {
     #[derive(Component)]
     #[require(Alive)]
     struct Player;
+
+    #[test]
+    fn prelude_spawns_linked_children_in_declaration_order() {
+        #[derive(Component)]
+        struct Parent;
+        #[derive(Component)]
+        struct ChildA;
+        #[derive(Component)]
+        struct ChildB;
+
+        let mut world = World::new();
+        let parent = world.spawn((Parent, children![ChildA, ChildB])).id();
+        let children = world.get::<Children>(parent).unwrap();
+        assert_eq!(children.len(), 2);
+        let (a, b) = (children[0], children[1]);
+        assert!(world.get::<ChildA>(a).is_some());
+        assert!(world.get::<ChildB>(b).is_some());
+        assert_eq!(world.get::<ChildOf>(a).unwrap().parent(), parent);
+        assert!(world.despawn(parent));
+        assert!(world.get_entity(a).is_err() && world.get_entity(b).is_err());
+
+        let other = world.spawn(related!(Children [ChildA])).id();
+        assert_eq!(world.get::<Children>(other).unwrap().len(), 1);
+        let single = world.spawn(Children::spawn_one(ChildB)).id();
+        let child = world.get::<Children>(single).unwrap()[0];
+        assert!(world.get::<ChildB>(child).is_some());
+    }
 
     #[test]
     fn required_components_are_installed_by_both_batch_paths() {

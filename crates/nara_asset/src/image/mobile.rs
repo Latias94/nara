@@ -1,10 +1,78 @@
-//! Bounded CPU fallback shared by asset sampling and incremental GPU uploads.
+//! Bounded CPU block encoders and fallback decoders for mobile texture formats.
 mod astc;
+mod astc_encode;
 mod etc2;
+mod etc2_encode;
 use super::{
-    ImageAssetCreateError as Error, ImageColorSpace, ImageFormat, ImageMip, MAX_IMPORT_DIMENSION,
-    MAX_IMPORT_PIXELS, mip_byte_len,
+    ImageAssetCreateError as Error, ImageColorSpace, ImageExtent, ImageFormat, ImageMip,
+    MAX_IMPORT_DIMENSION, MAX_IMPORT_PIXELS, mip_byte_len,
 };
+
+fn validate_encoder(format: ImageFormat) -> Result<(), Error> {
+    if format.block_width() != 4 || format.mobile_color_space().is_none() {
+        return Err(Error::UnsupportedBlockCodec { format });
+    }
+    Ok(())
+}
+
+/// Encodes a tightly packed 4x4 RGBA8 tile without changing its transfer function.
+/// The output must hold exactly one ETC2 RGB8, ETC2 RGBA8 or ASTC 4x4 block.
+/// ETC2 RGB8 discards alpha. Compression is lossy, including some ETC2 solid colors.
+pub fn encode_mobile_block_rgba8(
+    format: ImageFormat,
+    rgba_tile: &[u8],
+    output: &mut [u8],
+) -> Result<(), Error> {
+    validate_encoder(format)?;
+    let invalid = Error::InvalidBlock { format };
+    let tile: &[u8; 64] = rgba_tile.try_into().map_err(|_| invalid)?;
+    if output.len() != format.bytes_per_block() as usize {
+        return Err(invalid);
+    }
+    match format {
+        ImageFormat::Etc2Rgb8Unorm | ImageFormat::Etc2Rgb8UnormSrgb => {
+            output.copy_from_slice(&etc2_encode::encode_etc2_rgb8_block(tile));
+        }
+        ImageFormat::Etc2Rgba8Unorm | ImageFormat::Etc2Rgba8UnormSrgb => {
+            output.copy_from_slice(&etc2_encode::encode_etc2_rgba8_block(tile));
+        }
+        ImageFormat::Astc4x4Unorm | ImageFormat::Astc4x4UnormSrgb => {
+            let srgb = format == ImageFormat::Astc4x4UnormSrgb;
+            output.copy_from_slice(&astc_encode::encode_astc_4x4_block(tile, srgb));
+        }
+        _ => return Err(Error::UnsupportedBlockCodec { format }),
+    }
+    Ok(())
+}
+
+/// Encodes one RGBA8 mip in row-major block order, replicating the final row and column
+/// to pad partial 4x4 blocks. The caller supplies bytes in the target color space.
+pub fn encode_rgba8_to_mobile_mip(
+    format: ImageFormat,
+    extent: ImageExtent,
+    rgba: &[u8],
+) -> Result<Vec<u8>, Error> {
+    validate_encoder(format)?;
+    validate_mip(extent, ImageFormat::Rgba8, rgba)?;
+    let size = mip_byte_len(extent, format)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| Error::AllocationFailed { bytes: size })?;
+    bytes.resize(size, 0);
+    let (width, height) = (extent.width as usize, extent.height as usize);
+    let columns = width.div_ceil(4);
+    let mut tile = [0; 64];
+    for (index, block) in bytes.chunks_exact_mut(format.bytes_per_block() as usize).enumerate() {
+        let (left, top) = (index % columns * 4, index / columns * 4);
+        for (i, pixel) in tile.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = (left + i % 4).min(width - 1);
+            let y = (top + i / 4).min(height - 1);
+            let start = (y * width + x) * 4;
+            pixel.copy_from_slice(&rgba[start..start + 4]);
+        }
+        encode_mobile_block_rgba8(format, &tile, block)?;
+    }
+    Ok(bytes)
+}
 
 /// Decodes one ETC2 or ASTC LDR block into the first `block_width² * 4` bytes, row-major.
 /// Channel values retain their encoded transfer function. No allocation is required.
@@ -36,13 +104,7 @@ pub fn decode_mobile_block_rgba8(
     Ok(())
 }
 
-/// Expands one tightly packed ETC2 or ASTC mip, cropping partial edge blocks.
-/// BC expansion additionally requires `mip-bake` and a block-aligned extent.
-pub fn decode_block_compressed_to_rgba8(
-    format: ImageFormat,
-    mip: ImageMip<'_>,
-) -> Result<Vec<u8>, Error> {
-    let ImageMip { extent, bytes } = mip;
+fn validate_mip(extent: ImageExtent, format: ImageFormat, bytes: &[u8]) -> Result<(), Error> {
     if extent.pixel_count() == 0 {
         return Err(Error::ZeroExtent { extent });
     }
@@ -60,6 +122,17 @@ pub fn decode_block_compressed_to_rgba8(
             actual: bytes.len(),
         });
     }
+    Ok(())
+}
+
+/// Expands one tightly packed ETC2 or ASTC mip, cropping partial edge blocks.
+/// BC expansion additionally requires `mip-bake` and a block-aligned extent.
+pub fn decode_block_compressed_to_rgba8(
+    format: ImageFormat,
+    mip: ImageMip<'_>,
+) -> Result<Vec<u8>, Error> {
+    let ImageMip { extent, bytes } = mip;
+    validate_mip(extent, format, bytes)?;
     if format.mobile_color_space().is_none() {
         #[cfg(feature = "mip-bake")]
         if format != ImageFormat::Rgba8

@@ -1,5 +1,5 @@
 //! ETC2 RGB8 with optional leading EAC alpha. The selector planes run down columns.
-const MODIFIERS: [[i32; 2]; 8] = [
+pub(super) const MODIFIERS: [[i32; 2]; 8] = [
     [2, 8],
     [5, 17],
     [9, 29],
@@ -10,7 +10,7 @@ const MODIFIERS: [[i32; 2]; 8] = [
     [47, 183],
 ];
 const DISTANCE: [i32; 8] = [3, 6, 11, 16, 23, 32, 41, 64];
-const ALPHA: [[i32; 4]; 16] = [
+pub(super) const ALPHA: [[i32; 4]; 16] = [
     [2, 5, 8, 14],
     [2, 6, 9, 12],
     [1, 4, 7, 12],
