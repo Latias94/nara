@@ -1,0 +1,225 @@
+use nara::prelude::*;
+
+use crate::{
+    DemoResult,
+    sim_lod,
+    simulation::{self, TideportSimulation},
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::save_state;
+
+#[derive(Default, Resource, UiBindable)]
+pub struct TideportHud {
+    pub countdown: String,
+    pub tide: String,
+    pub bridge: String,
+    pub train: String,
+    pub ferry: String,
+    pub residents: String,
+    pub lod: String,
+    pub controls: String,
+}
+
+#[derive(Resource, Clone, Copy)]
+struct HudRuntime {
+    id: UiId,
+    entity: Entity,
+}
+
+pub fn install(app: &mut App, target: RenderTarget) -> DemoResult {
+    let bytes = compile_fretb(include_str!("hud.fret"))?;
+    let document = UiDocument::from_fretb_with_bindings(
+        &bytes,
+        "TideportHud",
+        FretHostBindings {
+            externs: TideportHud::FIELDS
+                .iter()
+                .map(|field| format!("tideport.{field}"))
+                .collect(),
+            actions: [
+                "tideport.bridge_toggle",
+                "tideport.camera_overview",
+                "tideport.camera_bridge",
+                "tideport.camera_train",
+                "tideport.camera_resident",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            ..Default::default()
+        },
+    )?;
+    let overlay = UiOverlay::new(document).with_target(target);
+    let id = overlay.id();
+    let entity = app.world_mut()?.spawn(overlay).id();
+    app.insert_resource(HudRuntime { id, entity })?
+        .bind_ui_resource_with_mode::<TideportHud>(id, "tideport", UiLivePreviewMode::Live)?
+        .add_systems(Update, (apply_actions, refresh).chain())?
+        .add_systems(PreUpdate, controls.after(InputSet::ProjectInput))?;
+    Ok(())
+}
+
+fn refresh(simulation: Res<TideportSimulation>, mut hud: ResMut<TideportHud>) {
+    hud.countdown = simulation.countdown_label();
+    hud.tide = format!("Tide +{:.2} m", simulation.tide_height * 2.4);
+    hud.bridge = format!("Bridge {}  lift {:.0}%", simulation.bridge_label(), simulation.lift_progress * 100.0);
+    hud.train = format!("Last train {}", train_label(simulation.train_status));
+    hud.ferry = format!("Ferry {}", ferry_label(simulation.ferry_status));
+    hud.residents = format!(
+        "Residents {} active / {} evacuated / {} stranded",
+        simulation.active_count(), simulation.evacuated, simulation.stranded
+    );
+    hud.lod = format!(
+        "Sim-LOD live {} abstract {}  +{} / -{}",
+        sim_lod::live_count(&simulation),
+        sim_lod::abstracted_count(&simulation),
+        simulation.promotions,
+        simulation.demotions
+    );
+    hud.controls = "Space bridge  +/- time  V quality  H HUD  F5/F9 save".into();
+}
+
+fn train_label(status: u8) -> &'static str {
+    match status {
+        simulation::TRAIN_WAITING => "WAITING",
+        simulation::TRAIN_CROSSING => "CROSSING",
+        simulation::TRAIN_ARRIVED => "ARRIVED",
+        _ => "APPROACHING",
+    }
+}
+
+fn ferry_label(status: u8) -> &'static str {
+    match status {
+        simulation::FERRY_SAILING => "SAILING",
+        simulation::FERRY_ARRIVED => "ARRIVED",
+        _ => "WAITING",
+    }
+}
+
+fn apply_actions(
+    mut actions: MessageReader<UiActionEvent>,
+    runtime: Res<HudRuntime>,
+    mut simulation: ResMut<TideportSimulation>,
+) {
+    for action in actions.read().filter(|action| action.ui == runtime.id) {
+        match action.name.as_deref() {
+            Some("tideport.bridge_toggle") => {
+                simulation.bridge_target = if simulation.bridge_target > 0.5 { 0.0 } else { 1.0 };
+            }
+            Some("tideport.camera_overview") => simulation.camera_preset = 1,
+            Some("tideport.camera_bridge") => simulation.camera_preset = 2,
+            Some("tideport.camera_train") => simulation.camera_preset = 3,
+            Some("tideport.camera_resident") => simulation.camera_preset = 4,
+            _ => {}
+        }
+    }
+}
+
+fn controls(world: &mut World) {
+    let (bridge, preset, faster, slower, quality, hud_toggle, save, load, left, right, up, down) = {
+        let keys = world.resource::<ButtonInput<KeyCode>>();
+        (
+            keys.just_pressed(KeyCode::Space),
+            [
+                (KeyCode::Digit1, 1_u8),
+                (KeyCode::Digit2, 2_u8),
+                (KeyCode::Digit3, 3_u8),
+                (KeyCode::Digit4, 4_u8),
+            ]
+            .into_iter()
+            .find_map(|(key, value)| keys.just_pressed(key).then_some(value)),
+            keys.just_pressed(KeyCode::Equal),
+            keys.just_pressed(KeyCode::Minus),
+            keys.just_pressed(KeyCode::KeyV),
+            keys.just_pressed(KeyCode::KeyH),
+            keys.just_pressed(KeyCode::F5),
+            keys.just_pressed(KeyCode::F9),
+            keys.pressed(KeyCode::KeyA),
+            keys.pressed(KeyCode::KeyD),
+            keys.pressed(KeyCode::KeyW),
+            keys.pressed(KeyCode::KeyS),
+        )
+    };
+    let mouse_orbit = world
+        .resource::<ButtonInput<MouseButton>>()
+        .pressed(MouseButton::Right);
+    let (mouse_x, mouse_y) = if mouse_orbit {
+        world
+            .resource::<InputFrame>()
+            .edges()
+            .iter()
+            .filter_map(|edge| match &edge.kind {
+                InputEdgeKind::MouseMotion { delta, .. } => Some(*delta),
+                _ => None,
+            })
+            .fold((0.0, 0.0), |(x, y), delta| (x + delta.x, y + delta.y))
+    } else {
+        (0.0, 0.0)
+    };
+
+    if bridge {
+        let mut simulation = world.resource_mut::<TideportSimulation>();
+        simulation.bridge_target = if simulation.bridge_target > 0.5 { 0.0 } else { 1.0 };
+    }
+    if let Some(preset) = preset {
+        world.resource_mut::<TideportSimulation>().camera_preset = preset;
+        if preset == 4 {
+            sim_lod::reconcile_for_focus(world, 2);
+        } else if preset == 1 {
+            sim_lod::reconcile_for_focus(world, 0);
+        }
+    }
+    if faster || slower {
+        let mut simulation = world.resource_mut::<TideportSimulation>();
+        simulation.time_scale = if faster {
+            (simulation.time_scale * 2.0).min(12.0)
+        } else {
+            (simulation.time_scale * 0.5).max(1.0)
+        };
+    }
+    if quality {
+        let current = world.resource::<TideportSimulation>().quality_tier;
+        let next_quality = RenderQualityTier::ALL[(current as usize + 1) % RenderQualityTier::ALL.len()];
+        world.resource_mut::<TideportSimulation>().quality_tier = next_quality;
+        world.insert_resource(next_quality);
+    }
+    if hud_toggle {
+        let visible = {
+            let mut simulation = world.resource_mut::<TideportSimulation>();
+            simulation.hud_visible = !simulation.hud_visible;
+            simulation.hud_visible
+        };
+        let entity = world.resource::<HudRuntime>().entity;
+        if let Some(mut overlay) = world.get_mut::<UiOverlay>(entity) {
+            overlay.visible = visible;
+        }
+    }
+    if left {
+        crate::scene_visuals::overview_orbit(world, -1.0);
+    }
+    if right {
+        crate::scene_visuals::overview_orbit(world, 1.0);
+    }
+    if up {
+        crate::scene_visuals::overview_tilt(world, -1.0);
+    }
+    if down {
+        crate::scene_visuals::overview_tilt(world, 1.0);
+    }
+    if mouse_orbit {
+        crate::scene_visuals::overview_orbit(world, mouse_x * 0.008);
+        crate::scene_visuals::overview_tilt(world, mouse_y * 0.008);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if save {
+            let _ = save_state::save_file(world);
+        }
+        if load {
+            let _ = save_state::load_file(world);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (save, load);
+}
