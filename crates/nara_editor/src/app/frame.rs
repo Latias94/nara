@@ -1,4 +1,16 @@
 use super::*;
+
+pub(crate) fn format_vram_metric(
+    residency: Option<nara_render_core::gpu::GpuResidencySnapshot>,
+) -> Option<String> {
+    let residency = residency?;
+    const MB: u64 = 1024 * 1024;
+    Some(format!(
+        "VRAM {} / {} MB",
+        residency.active_bytes / MB,
+        residency.reserved_bytes / MB
+    ))
+}
 impl EditorApp {
     pub(super) fn sync_shared_bindings(&self, store: &mut DataStore) {
         let Some(ws) = &self.workspace else {
@@ -97,11 +109,12 @@ impl EditorApp {
             set_str(store, "nara.status.text", status);
             let sel_len = ws.session().selection().entities().len();
             let frames = self.viewport.stats().rendered_frames;
-            set_str(
-                store,
-                "nara.status.metric",
-                format!("{sel_len} selected · {entities} entities · Frame {frames}"),
+            let vram = format_vram_metric(self.viewport.residency_snapshot());
+            let metric = format!(
+                "{sel_len} selected · {entities} entities · Frame {frames}{}",
+                vram.map_or_else(String::new, |value| format!(" · {value}"))
             );
+            set_str(store, "nara.status.metric", metric);
         }
     }
 
@@ -354,5 +367,37 @@ impl EditorApp {
         };
 
         FrameRequests::new(redraw, siblings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_vram_metric;
+    use nara_render_core::gpu::GpuResidencySnapshot;
+
+    #[test]
+    fn vram_metric_uses_integer_megabytes_and_omits_missing_backend_data() {
+        assert_eq!(format_vram_metric(None), None);
+        assert_eq!(
+            format_vram_metric(Some(GpuResidencySnapshot {
+                active_bytes: 1024 * 1024 + 1023,
+                reserved_bytes: 2 * 1024 * 1024 - 1
+            })),
+            Some("VRAM 1 / 1 MB".to_owned())
+        );
+        assert_eq!(
+            format_vram_metric(Some(GpuResidencySnapshot {
+                active_bytes: 0,
+                reserved_bytes: 0
+            })),
+            Some("VRAM 0 / 0 MB".to_owned())
+        );
+        assert_eq!(
+            format_vram_metric(Some(GpuResidencySnapshot {
+                active_bytes: 142 * 1024 * 1024,
+                reserved_bytes: 256 * 1024 * 1024,
+            })),
+            Some("VRAM 142 / 256 MB".to_owned())
+        );
     }
 }

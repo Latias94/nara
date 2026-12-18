@@ -29,6 +29,8 @@ use nara_scene::{
     },
     spatial::{Transform2d, Visibility},
 };
+#[cfg(test)]
+use std::fs;
 
 use self::{
     hot_reload::{
@@ -158,6 +160,26 @@ pub struct Workspace {
 pub enum OutlinerLensKind {
     Spatial,
     Prefab,
+}
+
+fn validate_asset_path(relative: &str) -> Result<()> {
+    VfsPath::new(relative)?;
+    anyhow::ensure!(
+        relative.split('/').all(|part| !part.starts_with('.')),
+        "Asset path contains an invalid segment"
+    );
+    Ok(())
+}
+
+fn safe_asset_directory(project: &EditorProject, folder: &str) -> Result<nara_core::fs::SafeDir> {
+    if !folder.is_empty() {
+        validate_asset_path(folder)?;
+    }
+    let mut directory = nara_core::fs::SafeDir::open_root(project.asset_directory())?;
+    for segment in folder.split('/').filter(|part| !part.is_empty()) {
+        directory = directory.ensure_authored_dir(segment)?;
+    }
+    Ok(directory)
 }
 
 impl Workspace {
@@ -461,8 +483,17 @@ impl Workspace {
     }
 
     pub fn create_3d(&mut self, position: nara_core::Vec3) -> Option<EntityUuid> {
+        self.create_3d_with_parent(position, None)
+    }
+
+    pub fn create_3d_with_parent(
+        &mut self,
+        position: nara_core::Vec3,
+        parent: Option<EntityUuid>,
+    ) -> Option<EntityUuid> {
         let id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).ok()?;
         let mut row = SceneEntity::new(id, "New 3D Entity");
+        row.parent = parent;
         if let Err(error) = row.set(&nara_scene::spatial::Transform3d::from_translation(
             position,
         )) {
@@ -555,6 +586,132 @@ impl Workspace {
             return false;
         }
         self.apply(EditorCommand::Delete(entities))
+    }
+
+    pub fn create_child(
+        &mut self,
+        position_2d: Vec2,
+        position_3d: nara_core::Vec3,
+        is_3d: bool,
+    ) -> Option<EntityUuid> {
+        let parent = self.session().selection().active();
+        if is_3d {
+            self.create_3d_with_parent(position_3d, parent)
+        } else {
+            self.create(position_2d, None, parent)
+        }
+    }
+
+    pub fn duplicate_selection(&mut self) -> bool {
+        let selected = self.session().selection().entities();
+        if selected.is_empty() {
+            return false;
+        }
+        let mut remap = Vec::new();
+        for entity in selected {
+            let Ok(id) = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()) else {
+                return false;
+            };
+            remap.push((*entity, id));
+        }
+        let command = match EditorCommand::duplicate(self.session().document().scene(), &remap) {
+            Ok(command) => command,
+            Err(error) => {
+                self.warn(error.to_string());
+                return false;
+            }
+        };
+        if !self.apply(command) {
+            return false;
+        }
+        self.select(remap.into_iter().map(|(_, id)| id));
+        true
+    }
+
+    pub fn unparent_selection(&mut self) -> bool {
+        let entities = self.session().selection().entities().to_vec();
+        !entities.is_empty()
+            && self.apply(EditorCommand::Reparent {
+                entities,
+                parent: None,
+            })
+    }
+
+    pub fn parent_to_previous_sibling(&mut self) -> bool {
+        let Some(entity) = self.session().selection().active() else {
+            return false;
+        };
+        let scene = self.session().document().scene();
+        let Some(row) = scene.entities.iter().find(|row| row.id == entity) else {
+            return false;
+        };
+        let mut siblings: Vec<_> = scene
+            .entities
+            .iter()
+            .filter(|candidate| {
+                candidate.parent == row.parent
+                    && (candidate.id == entity
+                        || !self
+                            .session()
+                            .selection()
+                            .entities()
+                            .contains(&candidate.id))
+            })
+            .collect();
+        siblings.sort_unstable_by_key(|candidate| candidate.id);
+        let Some(index) = siblings.iter().position(|candidate| candidate.id == entity) else {
+            return false;
+        };
+        let Some(parent) = index
+            .checked_sub(1)
+            .and_then(|index| siblings.get(index))
+            .map(|row| row.id)
+        else {
+            return false;
+        };
+        self.apply(EditorCommand::Reparent {
+            entities: self.session().selection().entities().to_vec(),
+            parent: Some(parent),
+        })
+    }
+
+    pub fn create_asset_folder(&mut self, folder: &str) -> Result<()> {
+        validate_asset_path(folder)?;
+        safe_asset_directory(&self.project, folder)?.sync_entries()?;
+        self.asset_scan_revision += 1;
+        self.refresh_assets();
+        Ok(())
+    }
+
+    pub fn create_asset_document(&mut self, folder: &str, name: &str, prefab: bool) -> Result<()> {
+        use std::io::Write as _;
+
+        validate_asset_path(name)?;
+        anyhow::ensure!(!name.contains('/'), "Asset name must be a single filename");
+        let suffix = if prefab { ".prefab.ron" } else { ".scene.ron" };
+        let filename = format!("{name}{suffix}");
+        let mut directory = safe_asset_directory(&self.project, folder)?;
+        let sidecar = format!("{filename}.meta");
+        anyhow::ensure!(
+            !directory.read_dir()?.iter().any(|entry| {
+                let existing = entry.name.to_string_lossy();
+                existing.eq_ignore_ascii_case(&filename) || existing.eq_ignore_ascii_case(&sidecar)
+            }),
+            "Asset already exists: {filename}"
+        );
+        let id = DocumentId::try_from_uuid(uuid::Uuid::new_v4())?;
+        let source = nara_scene::authoring::SceneDocument::new(id)
+            .to_ron_for_path(Path::new(&filename), &[])?;
+        let mut staged = directory.stage_file(true)?;
+        staged.file().write_all(source.as_bytes())?;
+        staged.file().sync_all()?;
+        staged.publish(&filename, false)?;
+        directory.sync_entries()?;
+        let selected = self.selected_asset_id();
+        self.project.refresh_assets()?;
+        self.update_asset_browser(selected);
+        self.refresh_assets();
+        Ok(())
     }
 
     pub fn set_visibility(&mut self, visibility: Visibility) -> bool {

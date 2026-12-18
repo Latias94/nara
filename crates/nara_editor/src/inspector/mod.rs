@@ -89,6 +89,7 @@ pub struct InspectorPanel {
     last_selection: Vec<EntityUuid>,
     last_floating: bool,
     last_live_count: usize,
+    last_property_query: String,
     target_generation: u64,
     selection_snapshot: Option<Rc<Selection>>,
     expected_name: String,
@@ -110,6 +111,7 @@ impl InspectorPanel {
         set_value(store, "nara.inspector.rows", list([]));
         set_bool(store, "nara.inspector.adding", false);
         set_str(store, "nara.inspector.search", "");
+        set_str(store, "nara.inspector.property_search", "");
         set_value(store, "nara.inspector.add_options", list([]));
     }
 
@@ -150,6 +152,12 @@ impl InspectorPanel {
         }
     }
 
+    pub fn follow_selection(&mut self) {
+        self.pinned = false;
+        self.pinned_selection.clear();
+        self.last_revision = None;
+    }
+
     pub fn toggle_section(&mut self, section_id: &str) -> bool {
         let id = ComponentTypeId::new(section_id);
         if !self.collapsed_sections.remove(&id) {
@@ -184,6 +192,10 @@ impl InspectorPanel {
             workspace.preview_revision().assets,
             workspace.asset_scan_revision,
         );
+        let property_query = crate::panels::get_str(store, "nara.inspector.property_search")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
 
         if !force
             && self.last_revision == Some(revision)
@@ -191,6 +203,7 @@ impl InspectorPanel {
             && self.last_floating == floating
             && self.last_live_count == live_count
             && self.last_assets == Some(assets)
+            && self.last_property_query == property_query
         {
             return;
         }
@@ -199,6 +212,7 @@ impl InspectorPanel {
         self.last_floating = floating;
         self.last_live_count = live_count;
         self.last_assets = Some(assets);
+        self.last_property_query = property_query.clone();
 
         set_bool(store, "nara.inspector.pinned", self.pinned);
         set_str(
@@ -294,7 +308,8 @@ impl InspectorPanel {
         });
         for component in components {
             let section_key = component.id.as_str().to_owned();
-            let expanded = !self.collapsed_sections.contains(&component.id);
+            let expanded =
+                !property_query.is_empty() || !self.collapsed_sections.contains(&component.id);
             let present: Vec<_> = rows_ref
                 .iter()
                 .filter(|row| !session.is_inherited_entity(row.id))
@@ -316,6 +331,7 @@ impl InspectorPanel {
                 .and_then(|s| s.aliases().first())
                 .cloned()
                 .unwrap_or_else(|| controls::label(comp_label));
+            let component_matches = property_matches(&property_query, &section_key, &title, "");
             let shape_2d =
                 component.id.as_str() == ColliderSource::COMPONENT_ID && component.opaque.is_none();
             let choice = if shape_2d {
@@ -529,6 +545,13 @@ impl InspectorPanel {
                         );
                     }
 
+                    if !property_query.is_empty()
+                        && !component_matches
+                        && !property_matches(&property_query, &section_key, &label, &field_path)
+                    {
+                        continue;
+                    }
+
                     let draft = self
                         .fields
                         .get(&row_id)
@@ -597,6 +620,38 @@ impl InspectorPanel {
                     .chain(picker.unwrap_or_default().ports())));
                 }
             }
+        }
+
+        if !property_query.is_empty() {
+            let matching_fields: BTreeSet<String> = ui_rows
+                .iter()
+                .filter_map(|row| {
+                    let object = row.as_object()?;
+                    (object.get("role")?.as_str() == Some("field"))
+                        .then(|| object.get("id")?.as_str().map(ToOwned::to_owned))
+                        .flatten()
+                })
+                .collect();
+            ui_rows.retain(|row| {
+                let Some(object) = row.as_object() else {
+                    return false;
+                };
+                if object.get("role").and_then(UiValue::as_str) != Some("section") {
+                    return true;
+                }
+                let section = object
+                    .get("id")
+                    .and_then(UiValue::as_str)
+                    .unwrap_or_default();
+                let label = object
+                    .get("label")
+                    .and_then(UiValue::as_str)
+                    .unwrap_or_default();
+                property_matches(&property_query, section, label, "")
+                    || matching_fields
+                        .iter()
+                        .any(|id| id.starts_with(&format!("{section}::")))
+            });
         }
 
         set_value(store, "nara.inspector.rows", list(ui_rows));
@@ -808,6 +863,13 @@ impl InspectorPanel {
     }
 }
 
+fn property_matches(query: &str, component: &str, label: &str, field: &str) -> bool {
+    query.is_empty()
+        || component.to_lowercase().contains(query)
+        || label.to_lowercase().contains(query)
+        || field.to_lowercase().contains(query)
+}
+
 fn classify_field(
     shape: &ComponentValueShape,
     color_seed: Option<ColorSeed>,
@@ -979,6 +1041,93 @@ fn format_compact(value: &ComponentValue) -> String {
         ComponentValue::Bytes(v) => format!("{} bytes", v.len()),
     }
 }
+
+#[test]
+fn property_filter_keeps_matching_sections_and_draft_bindings() {
+    use nara_core::Vec2;
+
+    let (_copy, mut ws) = crate::workspace::fixture();
+    let entity = ws.create(Vec2::ZERO, None, None).unwrap();
+    ws.select([entity]);
+    let mut store = DataStore::new();
+    let mut panel = InspectorPanel::default();
+    InspectorPanel::seed(&mut store);
+    panel.sync(&mut store, &ws, false, false);
+
+    let (row_id, bound, field_query) = panel
+        .fields
+        .iter()
+        .find(|(_, field)| {
+            field.target.key.component.as_str() == "nara.Transform2d"
+                && field.target.key.path.to_string() == "rotation"
+        })
+        .map(|(row, field)| {
+            (
+                row.clone(),
+                field.clone(),
+                field.target.key.path.to_string(),
+            )
+        })
+        .unwrap();
+    panel.record_text(&mut store, Some(&bound), Some("12.5"));
+    set_str(&mut store, "nara.inspector.property_search", &field_query);
+    panel.sync(&mut store, &ws, false, false);
+
+    let rows = store
+        .get(store.find_path("nara.inspector.rows").unwrap())
+        .unwrap()
+        .as_list()
+        .unwrap();
+    assert!(rows.iter().any(|row| {
+        row.as_object().is_some_and(|object| {
+            object.get("role").and_then(UiValue::as_str) == Some("section")
+                && object.get("id").and_then(UiValue::as_str) == Some("nara.Transform2d")
+        })
+    }));
+    let filtered_field = rows
+        .iter()
+        .filter_map(UiValue::as_object)
+        .find(|object| object.get("id").and_then(UiValue::as_str) == Some(row_id.as_str()))
+        .unwrap();
+    assert_eq!(
+        filtered_field.get("value_text").and_then(UiValue::as_str),
+        Some("12.5")
+    );
+    assert!(panel.fields.contains_key(&row_id));
+    let before = ws.session().preview_scene().clone();
+    assert!(panel.submit_field(&mut store, &mut ws, &row_id));
+    assert_ne!(ws.session().preview_scene(), &before);
+    assert!(ws.undo());
+    assert_eq!(ws.session().preview_scene(), &before);
+    set_str(&mut store, "nara.inspector.property_search", "tRaNsFoRm");
+    panel.sync(&mut store, &ws, false, false);
+    let rows = store
+        .get(store.find_path("nara.inspector.rows").unwrap())
+        .unwrap()
+        .as_list()
+        .unwrap();
+    let component_fields = panel
+        .fields
+        .keys()
+        .filter(|id| id.starts_with("nara.Transform2d::"))
+        .count();
+    assert_eq!(rows.len(), component_fields + 1);
+    set_str(
+        &mut store,
+        "nara.inspector.property_search",
+        "no-such-property",
+    );
+    panel.sync(&mut store, &ws, false, false);
+    assert!(
+        store
+            .get(store.find_path("nara.inspector.rows").unwrap())
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn drafts_are_scoped_and_stale_values_cannot_be_committed() {

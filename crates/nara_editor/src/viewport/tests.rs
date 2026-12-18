@@ -4,6 +4,115 @@ use nara_core::vfs::DirAssetSource;
 use nara_scene::spatial::Transform2d;
 
 #[test]
+fn orientation_axis_snap_preserves_focus_distance_and_flips_on_repeat() {
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.mode = ViewportMode::ThreeD;
+    let focus = Vec3::new(3., -2., 7.);
+    viewport.camera_3d = ViewportCamera3D::new(
+        viewport.camera_3d.panel_size(),
+        focus + Vec3::new(5., 3., 8.),
+        focus,
+        ViewportProjection3D::Orthographic {
+            near: 0.01,
+            far: 1000.,
+            vertical_size: 10.,
+        },
+    )
+    .unwrap();
+    let projection = viewport.camera_3d.projection();
+    let distance = viewport.camera_3d.position().distance(focus);
+    assert!(viewport.set_standard_view(0));
+    assert!(viewport.camera_3d.position().x > focus.x);
+    assert!((viewport.camera_3d.position().distance(focus) - distance).abs() < 1.0e-4);
+    assert!(viewport.snap_orientation_axis(0));
+    assert!(viewport.camera_3d.position().x < focus.x);
+    for (axis, direction) in [(1, Vec3::Y), (2, Vec3::Z)] {
+        assert!(viewport.set_standard_view(axis));
+        assert!(
+            (viewport.camera_3d.position() - focus)
+                .normalize()
+                .abs_diff_eq(direction, 1.0e-5)
+        );
+        assert_eq!(viewport.camera_3d.focus(), focus);
+        assert_eq!(viewport.camera_3d.projection(), projection);
+        assert!((viewport.camera_3d.position().distance(focus) - distance).abs() < 1.0e-4);
+    }
+    assert!(!viewport.snap_orientation_axis(3));
+    viewport.mode = ViewportMode::TwoD;
+    assert!(!viewport.snap_orientation_axis(0));
+}
+
+#[test]
+fn orientation_triad_clicks_consume_input_without_selecting_behind_the_overlay() {
+    crate::blueprints::with_workbench_stack(|| {
+        let (_copy, mut ws) = crate::workspace::fixture();
+        open_spatial_tab(&mut ws);
+        let selected = ws.create_3d(Vec3::ZERO).unwrap();
+        let before = ws.session().preview_scene().clone();
+        let mut pane = SpatialPane::new(&ws, ToolMode::Select);
+        for (axis, direction) in [(0, Vec3::X), (0, -Vec3::X), (1, Vec3::Y), (2, Vec3::Z)] {
+            let bounds = pane.ui.tree.bounds(pane.node).unwrap();
+            let origin = Vec2::new(bounds.x, bounds.y);
+            present(&mut pane.viewport, &ws, origin);
+            let snapshot = pane.viewport.presented_snapshot.as_ref().unwrap();
+            let layout = nara_editor_gizmo::orientation_triad_layout(
+                snapshot.layout.size.as_vec2(),
+                1.,
+                snapshot.camera.right(),
+                snapshot.camera.up(),
+            )
+            .unwrap();
+            let point = origin + layout.endpoints[axis];
+            assert_eq!(
+                spatial::orientation_axis_at(snapshot, point.to_array()),
+                Some(axis)
+            );
+            assert_eq!(
+                spatial::orientation_axis_at(snapshot, (origin + Vec2::splat(20.)).to_array()),
+                None
+            );
+            assert!(
+                pane.send(
+                    &mut ws,
+                    InputEvent::PointerDown {
+                        id: PointerId::Mouse,
+                        button: PointerButton::Primary,
+                        point: point.to_array()
+                    }
+                )
+                .consumed
+            );
+            assert!(pane.viewport.drag.is_none());
+            pane.send(
+                &mut ws,
+                InputEvent::PointerMove {
+                    id: PointerId::Mouse,
+                    point: pane.center.to_array(),
+                    delta: (pane.center - point).to_array(),
+                },
+            );
+            pane.send(
+                &mut ws,
+                InputEvent::PointerUp {
+                    id: PointerId::Mouse,
+                    button: PointerButton::Primary,
+                    point: pane.center.to_array(),
+                },
+            );
+            assert_eq!(ws.session().selection().entities(), &[selected]);
+            assert_eq!(ws.session().preview_scene(), &before);
+            let camera = pane.viewport.camera_3d;
+            assert!(
+                (camera.position() - camera.focus())
+                    .normalize()
+                    .abs_diff_eq(direction, 1.0e-5)
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[test]
 fn releasing_secondary_keeps_the_primary_gizmo_drag_open() {
     crate::blueprints::with_workbench_stack(exercise_interleaved_buttons).unwrap();
 }

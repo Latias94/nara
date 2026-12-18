@@ -43,13 +43,18 @@ action editor_prefab_apply_confirm(String) = "nara.prefab.confirm_apply"
 action editor_open_project() = "nara.project.open"
 action editor_open_preset(String) = "nara.project.open_preset"
 action editor_switch_tab(RowKey) = "nara.tab.switch"
+action editor_duplicate() = "nara.editor.duplicate"
+action editor_rename() = "nara.editor.rename"
 
 // ---- Hierarchy Actions ----
 action hierarchy_page(String) = "nara.hierarchy.page"
 action hierarchy_select(RowKey) = "nara.hierarchy.select"
 action hierarchy_toggle_fold(RowKey) = "nara.hierarchy.fold"
 action hierarchy_create() = "nara.hierarchy.create"
+action hierarchy_create_child() = "nara.hierarchy.create_child"
 action hierarchy_delete() = "nara.hierarchy.delete"
+action hierarchy_unparent() = "nara.hierarchy.unparent"
+action hierarchy_parent_previous() = "nara.hierarchy.parent_previous"
 action hierarchy_lens(String) = "nara.hierarchy.lens"
 
 // ---- Inspector Actions ----
@@ -74,6 +79,9 @@ action assets_open(RowKey) = "nara.assets.open"
 action assets_place(RowKey) = "nara.assets.place"
 action assets_refresh() = "nara.assets.refresh"
 action assets_folder(RowKey) = "nara.assets.folder"
+action assets_breadcrumb(RowKey) = "nara.assets.breadcrumb"
+action assets_filter(String) = "nara.assets.filter"
+action assets_create(String) = "nara.assets.create"
 
 // ---- Console Actions ----
 action console_toggle(String) = "nara.console.toggle"
@@ -150,6 +158,14 @@ struct AssetTileItem {
     selected: Bool
     can_open: Bool
     can_place: Bool
+}
+
+struct AssetFolderItem {
+    id: RowKey
+    label: String
+    count: Int
+    active: Bool
+    depth: Int
 }
 
 // ---- Shared Extern Bindings ----
@@ -243,14 +259,17 @@ extern readonly inspector_notice: String = "nara.inspector.notice"
 extern inspector_rows: List<InspectorRowItem> = "nara.inspector.rows"
 extern inspector_adding: Bool = "nara.inspector.adding"
 extern inspector_search: String = "nara.inspector.search"
+extern inspector_property_search: String = "nara.inspector.property_search"
 extern readonly inspector_add_options: List<AddComponentOption> = "nara.inspector.add_options"
 
 // ---- Assets Bindings ----
 extern assets_query: String = "nara.assets.query"
+extern assets_type_filter: String = "nara.assets.type_filter"
 extern readonly assets_breadcrumbs: List<studio::BreadcrumbItem> = "nara.assets.breadcrumbs"
 extern readonly assets_delivery_summary: String = "nara.assets.delivery_summary"
 extern readonly assets_drag_kind: Int = "nara.assets.drag_kind"
 extern readonly assets_tiles: List<AssetTileItem> = "nara.assets.tiles"
+extern readonly assets_folders: List<AssetFolderItem> = "nara.assets.folders"
 extern readonly assets_selected_label: String = "nara.assets.selected_label"
 extern readonly assets_can_open_selected: Bool = "nara.assets.can_open_selected"
 extern readonly assets_can_place_selected: Bool = "nara.assets.can_place_selected"
@@ -901,6 +920,39 @@ export component ScenePane() {
     }
 }
 
+component EntityAction(id: RowKey, label: String, shortcut: String = "", destructive: Bool = false) wraps headless::MenuItem {
+    event select()
+    row(w: .fill, h: 28dp, skin: ListRowSkin(selected: false), item_key: id, a11y_label: label, close_on_select: true) {
+        on select => emit self::select()
+        text(label, w: 1fr, truncate: true, color: destructive ? $Studio.status.danger : $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
+        text(shortcut, color: $Studio.text.muted, font_size: $Studio.font.size_2xs, selectable: false)
+    }
+}
+
+component EntityContextMenu(inout open: Bool) wraps headless::ContextMenu {
+    col(open <=>? open, placement_point: (context_x, context_y)) {
+        scroll_view(key: "context_panel", w: min(224dp, 100vw), h: clamp(0dp, .fit, min(240dp, 100vh)), skin: ModalCardSkin, pad: 4dp, axis: .y, overscroll: .contain, focusable: false) as part content {
+            on dismiss => set open = false
+            col(w: .fill) {
+                for entry in [
+                    { id: 4u64, label: "Create Entity", shortcut: "" },
+                    { id: 33u64, label: "Create Child Entity", shortcut: "" },
+                    { id: 34u64, label: "Duplicate", shortcut: "Ctrl+D" },
+                    { id: 35u64, label: "Rename", shortcut: "F2" },
+                    { id: 36u64, label: "Unparent", shortcut: "" },
+                    { id: 37u64, label: "Parent to Previous Sibling", shortcut: "" },
+                    { id: 6u64, label: "Frame Selection", shortcut: "F" },
+                    { id: 5u64, label: "Delete", shortcut: "Delete" },
+                ] key entry.id {
+                    EntityAction(id: entry.id, label: entry.label, shortcut: entry.shortcut, destructive: entry.id == 5u64) {
+                        on select => { set open = false; emit editor_menu_command(entry.id) }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- 2. Hierarchy Outliner Pane ----
 export component HierarchyPane() {
     state context_open: Bool = false
@@ -914,6 +966,8 @@ export component HierarchyPane() {
                 placeholder: "Filter…",
                 a11y_label: "Search hierarchy",
             )
+        }
+        row(skin: SubBarSkin, gap: 2dp) {
             button(
                 skin: TabChipSkin(active: hierarchy_lens_name == "spatial"),
                 a11y_label: "Spatial tree lens",
@@ -931,6 +985,10 @@ export component HierarchyPane() {
             button(key: "hierarchy-create", skin: ActionButtonSkin(), a11y_label: "Create Entity") {
                 on click => emit hierarchy_create()
                 Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
+            }
+            button(key: "hierarchy-create-child", skin: ActionButtonSkin(), a11y_label: "Create Child Entity") {
+                on click => emit hierarchy_create_child()
+                text("Child", selectable: false)
             }
             button(key: "hierarchy-delete", skin: ActionButtonSkin(), a11y_label: "Delete Selected") {
                 on click => emit hierarchy_delete()
@@ -991,20 +1049,7 @@ export component HierarchyPane() {
                 }
             }
         }
-        studio::ContextMenu(
-            label: "Entity actions", show_trigger: false, open <=> context_open, placement_point: (context_x, context_y),
-            items: [
-                { id: 4u64, label: "Create Entity" },
-                { id: 6u64, label: "Frame Selection", shortcut: "F" },
-                { id: 5u64, label: "Delete", destructive: true, shortcut: "Delete" },
-            ],
-        ) {
-            on dismiss => set context_open = false
-            on select(key) => {
-                set context_open = false
-                emit editor_menu_command(key)
-            }
-        }
+        EntityContextMenu(open <=> context_open)
     }
 }
 
@@ -1188,6 +1233,18 @@ export component InspectorPane() {
                 bg: $Studio.status.warning_tint,
             ) {
                 text(inspector_notice, font_size: $Studio.font.size_sm, color: $Studio.status.warning, selectable: true)
+            }
+        }
+        if !inspector_empty {
+            row(skin: SubBarSkin) {
+                text_input(
+                    key: "inspector-property-search",
+                    w: .fill,
+                    skin: SmallInputSkin,
+                    value <=> inspector_property_search using .change,
+                    placeholder: "Filter properties…",
+                    a11y_label: "Filter inspector properties",
+                )
             }
         }
         scroll_view(key: "inspector-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
@@ -1397,12 +1454,16 @@ export component InspectorPane() {
 
 // ---- 4. Asset Browser Pane ----
 export component AssetsPane() {
+    state folders_open: Bool = true
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         row(skin: BarSkin) {
-            Icon(glyph: $Icons.folder, size: 14dp, color: $Studio.text.secondary, a11y: .decorative)
+            button(key: "assets-toggle-folders", skin: TabChipSkin(active: folders_open), a11y_label: "Toggle folders") {
+                on click => set folders_open = !folders_open
+                Icon(glyph: $Icons.folder, size: 14dp, color: $Studio.text.secondary, a11y: .decorative)
+            }
             studio::Breadcrumb(items: assets_breadcrumbs, w: .fit) {
-                on select(key) => emit assets_folder(key)
+                on select(key) => emit assets_breadcrumb(key)
             }
             text(assets_selected_label, w: 1fr, truncate: true, font_size: $Studio.font.size_2xs, color: $Studio.text.secondary, selectable: false)
             text_input(
@@ -1430,21 +1491,73 @@ export component AssetsPane() {
                 Icon(glyph: $Icons.refresh, size: 12dp, color: null, a11y: .decorative)
             }
         }
-        scroll_view(key: "assets-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
-            flow(w: .fill, wrap: true, pad: $Studio.space.sm, gap: $Studio.space.sm) {
-                for asset in assets_tiles key asset.id {
-                    studio::AssetTile(
-                        asset_key: asset.id, w: 124dp, h: 88dp,
-                        label: asset.label,
-                        kind_label: asset.kind,
-                        glyph: asset.icon == "Scene" ? $Icons.scene : (asset.icon == "Prefab" ? $Icons.layers : (asset.icon == "Model" ? $Icons.mesh : (asset.icon == "Image" ? $Icons.texture : (asset.icon == "Audio" ? $Icons.play : (asset.icon == "Material" ? $Icons.material : (asset.icon == "Shader" ? $Icons.terminal : (asset.icon == "UI" ? $Icons.sliders : $Icons.file))))))),
-                        selected: asset.selected,
-                        draggable: true,
-                        drag_kind: assets_drag_kind,
-                        drag_handle: asset.id,
-                        drag_preview: "self",
-                    ) {
-                        on select(key) => emit assets_select(key)
+        row(w: .fill, h: 1fr, gap: 1px) {
+            if folders_open {
+            scroll_view(key: "assets-folders", w: 136dp, h: .fill, axis: .y, overscroll: .contain, focusable: false) {
+                col(w: .fill, pad: $Studio.space.xs, gap: 2px) {
+                    for folder in assets_folders key folder.id {
+                        button(w: .fill, skin: TabChipSkin(active: folder.active), a11y_label: f"Open {folder.label}") {
+                            on click => emit assets_folder(folder.id)
+                            row(w: .fill, gap: 4dp, align_y: .center) {
+                                frame(w: 7dp * folder.depth, hit: .none)
+                                Icon(glyph: $Icons.folder, size: 12dp, color: null, a11y: .decorative)
+                                text(folder.label, w: 1fr, truncate: true, selectable: false)
+                                text(f"{folder.count}", font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                            }
+                        }
+                    }
+                }
+            }
+            }
+            col(w: 1fr, h: .fill) {
+                row(skin: SubBarSkin, gap: 2dp) {
+                    scroll_view(w: 1fr, h: 28dp, axis: .x, overscroll: .contain, focusable: false) {
+                    row(w: .fit, h: .fill, gap: 2dp) {
+                    for filter in [
+                        { id: "all", label: "All" }, { id: "scenes", label: "Scenes" },
+                        { id: "prefabs", label: "Prefabs" }, { id: "models", label: "Models" },
+                        { id: "audio", label: "Audio" }, { id: "ui", label: "UI" }, { id: "other", label: "Other" },
+                    ] key filter.id {
+                        button(skin: TabChipSkin(active: assets_type_filter == filter.id), a11y_label: f"Filter {filter.label}") {
+                            on click => emit assets_filter(filter.id)
+                            text(filter.label, font_size: $Studio.font.size_2xs, selectable: false)
+                        }
+                    }
+                    }
+                    }
+                    button(skin: ActionButtonSkin(), a11y_label: "Create Scene") {
+                        on click => emit assets_create("scene")
+                        text("+ Scene", selectable: false)
+                    }
+                    button(skin: ActionButtonSkin(), a11y_label: "Create Prefab") {
+                        on click => emit assets_create("prefab")
+                        text("+ Prefab", selectable: false)
+                    }
+                    button(skin: ActionButtonSkin(), a11y_label: "Create Folder") {
+                        on click => emit assets_create("folder")
+                        text("+ Folder", selectable: false)
+                    }
+                }
+                scroll_view(key: "assets-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+                    flow(w: .fill, wrap: true, pad: $Studio.space.sm, gap: $Studio.space.sm) {
+                        for asset in assets_tiles key asset.id {
+                            stack(w: 124dp, h: 88dp) {
+                            studio::AssetTile(
+                                asset_key: asset.id, w: 124dp, h: 88dp,
+                                label: asset.label,
+                                kind_label: asset.kind,
+                                glyph: asset.icon == "Scene" ? $Icons.scene : (asset.icon == "Prefab" ? $Icons.layers : (asset.icon == "Model" ? $Icons.mesh : (asset.icon == "Image" ? $Icons.texture : (asset.icon == "Audio" ? $Icons.play : (asset.icon == "Material" ? $Icons.material : (asset.icon == "Shader" ? $Icons.terminal : (asset.icon == "UI" ? $Icons.sliders : $Icons.file))))))),
+                                selected: asset.selected,
+                                draggable: true,
+                                drag_kind: assets_drag_kind,
+                                drag_handle: asset.id,
+                                drag_preview: "self",
+                            ) {
+                                on select(key) => emit assets_select(key)
+                            }
+                            frame(w: 3dp, h: 88dp, hit: .none, bg: asset.kind == "Scene" ? #6CB4FF : (asset.kind == "Prefab" ? #BE97FF : (asset.kind == "Model" ? #F4B76D : (asset.kind == "Audio" ? #78D9A4 : (asset.kind == "UI" || asset.kind == "UI shader" ? #65D9DF : #68758C)))))
+                            }
+                        }
                     }
                 }
             }

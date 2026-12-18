@@ -16,8 +16,9 @@ use nara_editor_gizmo::{
 };
 use nara_render_2d::{gpu::SpriteTilePass, sprite_render::SpriteRenderStats};
 use nara_render_core::gpu::{
-    GpuContext, GpuDeviceErrors, RenderInput, RenderReport, Renderer, SharedGpuErrorObserver,
-    TextureCacheStats, WgpuImageOutput, WgpuRenderError, readback_rgba8, request_native_device_raw,
+    GpuContext, GpuDeviceErrors, GpuResidencySnapshot, RenderInput, RenderReport, Renderer,
+    SharedGpuErrorObserver, TextureCacheStats, WgpuImageOutput, WgpuRenderError, readback_rgba8,
+    request_native_device_raw,
 };
 use nara_render_host::encode_rgba8_png;
 
@@ -160,6 +161,7 @@ pub struct RenderedFrame {
     pub report: RenderReport,
     pub texture_cache: TextureCacheStats,
     pub extraction: SpriteRenderStats,
+    pub residency: Option<GpuResidencySnapshot>,
 }
 
 /// Owns the device-bound Nara `Renderer` attached to `fret-host`'s `SharedGpuContext`.
@@ -272,6 +274,7 @@ impl ViewportGpu {
                 report,
                 texture_cache: self.renderer.texture_cache_stats(),
                 extraction,
+                residency: self.renderer.residency_snapshot(),
             },
             imported,
         ))

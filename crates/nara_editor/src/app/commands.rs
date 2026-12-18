@@ -23,6 +23,14 @@ impl EditorApp {
                         | Command::ToggleProjection
                         | Command::ToggleSpace
                         | Command::CreateEntity
+                        | Command::CreateChild
+                        | Command::Duplicate
+                        | Command::Rename
+                        | Command::Unparent
+                        | Command::ParentPrevious
+                        | Command::ViewFront
+                        | Command::ViewRight
+                        | Command::ViewTop
                         | Command::DeleteSelection
                         | Command::Undo
                         | Command::Redo
@@ -75,6 +83,43 @@ impl EditorApp {
                     .is_some();
                 }
             }
+            Command::CreateChild => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws
+                        .create_child(
+                            self.viewport.camera_2d.center().0,
+                            self.viewport.camera_3d.focus(),
+                            spatial,
+                        )
+                        .is_some();
+                }
+            }
+            Command::Duplicate => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.duplicate_selection();
+                }
+            }
+            Command::Rename => {
+                if self.workspace.is_some() {
+                    self.inspector_panel.follow_selection();
+                    self.rename_requested = true;
+                    commands.push(HostCommand::Show(INSPECTOR));
+                    changed = true;
+                }
+            }
+            Command::Unparent => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.unparent_selection();
+                }
+            }
+            Command::ParentPrevious => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.parent_to_previous_sibling();
+                }
+            }
+            Command::ViewFront => changed = self.viewport.set_standard_view(2),
+            Command::ViewRight => changed = self.viewport.set_standard_view(0),
+            Command::ViewTop => changed = self.viewport.set_standard_view(1),
             Command::DeleteSelection => {
                 if let Some(ws) = &mut self.workspace {
                     changed = ws.delete_selection();

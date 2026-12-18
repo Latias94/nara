@@ -28,6 +28,14 @@ actions! {
     CMD_UNDO: Undo = 2, "Edit", "Undo", "", ["Primary+Z"], "editor_undo";
     CMD_REDO: Redo = 3, "Edit", "Redo", "", ["Primary+Shift+Z","Primary+Y"], "editor_redo";
     CMD_CREATE_ENTITY: CreateEntity = 4, "Edit", "Create Entity", "", [], "";
+    CMD_CREATE_CHILD: CreateChild = 33, "Edit", "Create Child Entity", "", [], "hierarchy_create_child";
+    CMD_DUPLICATE: Duplicate = 34, "Edit", "Duplicate", "", ["Primary+D"], "editor_duplicate";
+    CMD_RENAME: Rename = 35, "Edit", "Rename", "", ["F2"], "editor_rename";
+    CMD_UNPARENT: Unparent = 36, "Edit", "Unparent", "", [], "hierarchy_unparent";
+    CMD_PARENT_PREVIOUS: ParentPrevious = 37, "Edit", "Parent to Previous Sibling", "", [], "hierarchy_parent_previous";
+    CMD_VIEW_FRONT: ViewFront = 38, "View", "Front View", "", ["Numpad1"], "";
+    CMD_VIEW_RIGHT: ViewRight = 39, "View", "Right View", "", ["Numpad3"], "";
+    CMD_VIEW_TOP: ViewTop = 40, "View", "Top View", "", ["Numpad7"], "";
     CMD_DELETE_SELECTION: DeleteSelection = 5, "Edit", "Delete Selection", "", ["Delete"], "";
     CMD_PALETTE: Palette = 23, "View", "Command Palette", "", ["Primary+K", "Primary+Shift+P"], "editor_palette_open";
     TOOL_SELECT: Select = 101, "View", "Select", "Select", ["Q"], "";
@@ -38,7 +46,7 @@ actions! {
     CMD_FRAME: Frame = 6, "View", "Frame Selection", "Frame", ["F"], "";
     CMD_TOGGLE_MODE: ToggleMode = 28, "View", "Toggle 2D / 3D", "2D / 3D", [], "";
     CMD_SHADING_3D: CycleShading3d = 31, "View", "Cycle 3D Shading", "", ["V"], "";
-    CMD_PROJECTION: ToggleProjection = 29, "View", "Perspective / Orthographic", "", ["P"], "";
+    CMD_PROJECTION: ToggleProjection = 29, "View", "Perspective / Orthographic", "", ["P", "Numpad5"], "";
     CMD_GIZMO_SPACE: ToggleSpace = 30, "View", "World / Local Gizmo", "", ["L"], "";
     CMD_SNAP: ToggleSnap = 32, "View", "Toggle 3D Snap", "", [], "";
     CMD_TOGGLE_GRID: ToggleGrid = 7, "View", "Toggle Grid", "Grid", [], "";
@@ -85,7 +93,9 @@ impl ActionDescriptor {
             CMD_SAVE_UNTITLED | CMD_DISCARD_UNTITLED => idle && ws.untitled_tab().is_some(),
             CMD_UNDO => ws.documents.undo_status(ws.active_tab().id).available,
             CMD_REDO => ws.documents.redo_status(ws.active_tab().id).available,
-            CMD_DELETE_SELECTION | CMD_FRAME => idle && !session.selection().entities().is_empty(),
+            CMD_RENAME => idle && session.selection().entities().len() == 1,
+            CMD_DELETE_SELECTION | CMD_FRAME | CMD_DUPLICATE | CMD_UNPARENT
+            | CMD_PARENT_PREVIOUS => idle && !session.selection().entities().is_empty(),
             CMD_TRUST => ws.trust != ProjectTrust::Trusted,
             CMD_PLAY | CMD_REFRESH_SCHEMA => {
                 idle && ws.status == JobStatus::Idle
@@ -142,6 +152,8 @@ pub(super) fn register_shortcut_commands(ui: &mut HostedSurface) {
         (CMD_REDO, "nara.scene.redo"),
         (CMD_PALETTE, "nara.palette.open"),
         (CMD_KEEP_LIVE, "nara.live.keep_all"),
+        (CMD_DUPLICATE, "nara.editor.duplicate"),
+        (CMD_RENAME, "nara.editor.rename"),
     ] {
         let label = action(id).expect("editor shortcut command").label;
         let action = ui.store.action_interner_mut().intern(name);
@@ -154,7 +166,11 @@ pub(super) fn register_shortcut_commands(ui: &mut HostedSurface) {
 pub(super) fn viewport_shortcut(surface: SurfaceId, key: &KeyCode) -> Option<u64> {
     let key = match key {
         KeyCode::Delete => "Delete",
-        KeyCode::Character(ch) if surface == SCENE => ch.as_str(),
+        KeyCode::Numpad1 => "Numpad1",
+        KeyCode::Numpad3 => "Numpad3",
+        KeyCode::Numpad5 => "Numpad5",
+        KeyCode::Numpad7 => "Numpad7",
+        KeyCode::Character(ch) if surface == SCENE || ch.eq_ignore_ascii_case("f") => ch.as_str(),
         _ => return None,
     };
     ACTIONS

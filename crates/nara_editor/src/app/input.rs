@@ -54,15 +54,22 @@ impl EditorApp {
                 ..
             }) = event
         {
+            let bounds = ui.tree.bounds(ui.root).unwrap_or_default();
+            let menu_width = 224.0_f32.min(bounds.width);
+            let menu_height = 240.0_f32.min(bounds.height);
+            let context_x =
+                point[0].clamp(bounds.x, bounds.x + (bounds.width - menu_width).max(0.0));
+            let context_y =
+                point[1].clamp(bounds.y, bounds.y + (bounds.height - menu_height).max(0.0));
             set_value(
                 &mut ui.store,
                 "nara.hierarchy.context_x",
-                UiValue::F64(point[0].into()),
+                UiValue::F64(context_x.into()),
             );
             set_value(
                 &mut ui.store,
                 "nara.hierarchy.context_y",
-                UiValue::F64(point[1].into()),
+                UiValue::F64(context_y.into()),
             );
         }
 
@@ -348,6 +355,21 @@ impl EditorApp {
                         "nara.hierarchy.create" => {
                             mutated |= self.execute_command(CMD_CREATE_ENTITY, &mut commands);
                         }
+                        "nara.editor.duplicate" => {
+                            mutated |= self.execute_command(CMD_DUPLICATE, &mut commands);
+                        }
+                        "nara.editor.rename" => {
+                            mutated |= self.execute_command(CMD_RENAME, &mut commands);
+                        }
+                        "nara.hierarchy.create_child" => {
+                            mutated |= self.execute_command(CMD_CREATE_CHILD, &mut commands);
+                        }
+                        "nara.hierarchy.unparent" => {
+                            mutated |= self.execute_command(CMD_UNPARENT, &mut commands);
+                        }
+                        "nara.hierarchy.parent_previous" => {
+                            mutated |= self.execute_command(CMD_PARENT_PREVIOUS, &mut commands);
+                        }
                         "nara.hierarchy.delete" => {
                             mutated |= self.execute_command(CMD_DELETE_SELECTION, &mut commands);
                         }
@@ -506,8 +528,28 @@ impl EditorApp {
                         }
                         "nara.assets.folder" => {
                             if let Some(idx) = payload.as_ref().and_then(UiValue::as_u64) {
+                                self.assets_panel.set_folder_by_key(idx);
+                                mutated = true;
+                            }
+                        }
+                        "nara.assets.breadcrumb" => {
+                            if let Some(idx) = payload.as_ref().and_then(UiValue::as_u64) {
                                 self.assets_panel.set_folder_by_index(idx);
                                 mutated = true;
+                            }
+                        }
+                        "nara.assets.filter" => {
+                            if let Some(filter) = payload.as_ref().and_then(UiValue::as_str) {
+                                set_str(&mut ui.store, "nara.assets.type_filter", filter);
+                                mutated = true;
+                            }
+                        }
+                        "nara.assets.create" => {
+                            if let (Some(kind), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |= self.assets_panel.create_asset(ws, kind);
                             }
                         }
                         "nara.console.toggle" => {

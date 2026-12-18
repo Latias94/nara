@@ -17,12 +17,14 @@ use crate::{
 };
 
 mod authoring;
+mod phase_two;
 
 struct Workbench {
     app: EditorApp,
     scene: HostedSurface,
     status: HostedSurface,
     inspector: HostedSurface,
+    hierarchy: HostedSurface,
     text: TextLayoutCache,
 }
 
@@ -46,6 +48,7 @@ impl Workbench {
             scene: surfaces.scene,
             status: surfaces.status_bar,
             inspector: surfaces.inspector,
+            hierarchy: surfaces.hierarchy,
             text,
         };
         workbench.frame();
@@ -309,6 +312,13 @@ fn mounted_outliner_and_inspector_route_pointer_actions() {
         let menu = find_key(&panes.hierarchy, "context_panel").unwrap();
         let bounds = panes.hierarchy.tree.bounds(menu).unwrap();
         assert!(bounds.width > 100. && bounds.height > 40., "{bounds:?}");
+        assert!(
+            bounds.x >= 0.
+                && bounds.y >= 0.
+                && bounds.x + bounds.width <= 376.1
+                && bounds.y + bounds.height <= 868.1,
+            "{bounds:?}"
+        );
         let ws = app.workspace.as_mut().unwrap();
         let light = ws
             .session()

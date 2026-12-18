@@ -19,6 +19,55 @@ const CUBE_FACES: [[usize; 4]; 6] = [
 const QUAD_INDICES: [usize; 6] = [0, 1, 2, 0, 2, 3];
 const MIN_GRID_SPACING: f32 = 1.0e-5;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrientationTriadLayout {
+    pub center: Vec2,
+    pub endpoints: [Vec2; 3],
+    pub radius: f32,
+    pub hit_radius: f32,
+}
+
+impl OrientationTriadLayout {
+    pub fn hit_test(self, point: Vec2) -> Option<usize> {
+        self.endpoints
+            .into_iter()
+            .enumerate()
+            .filter(|(_, endpoint)| endpoint.distance_squared(point) <= self.hit_radius.powi(2))
+            .min_by(|(_, left), (_, right)| {
+                left.distance_squared(point)
+                    .total_cmp(&right.distance_squared(point))
+            })
+            .map(|(axis, _)| axis)
+    }
+}
+
+pub fn orientation_triad_layout(
+    viewport_size_px: Vec2,
+    scale: f32,
+    right: Vec3,
+    up: Vec3,
+) -> Option<OrientationTriadLayout> {
+    if !viewport_size_px.is_finite()
+        || viewport_size_px.min_element() < 100.0 * scale
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return None;
+    }
+    let center = Vec2::new(viewport_size_px.x - 46.0 * scale, 46.0 * scale);
+    let radius = 30.0 * scale;
+    let endpoints = std::array::from_fn(|axis| center + Vec2::new(right[axis], -up[axis]) * radius);
+    endpoints
+        .into_iter()
+        .all(Vec2::is_finite)
+        .then_some(OrientationTriadLayout {
+            center,
+            endpoints,
+            radius,
+            hit_radius: 10.0 * scale,
+        })
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Vertex {
@@ -328,12 +377,16 @@ impl Geometry<'_> {
     }
 
     fn orientation(&mut self, right: Vec3, up: Vec3, forward: Vec3, scale: f32) {
-        if self.half_size_px.min_element() < 50. * scale {
+        let Some(layout) = orientation_triad_layout(self.half_size_px * 2.0, scale, right, up)
+        else {
             return;
-        }
+        };
         let size = self.half_size_px;
-        let center = Vec2::ONE - Vec2::splat(46. * scale) / size;
-        let clip = |point: Vec2| (center + point * scale / size).extend(0.5).extend(1.);
+        let clip = |point: Vec2| {
+            (point / size * Vec2::new(1., -1.) + Vec2::new(-1., 1.))
+                .extend(0.5)
+                .extend(1.)
+        };
         let colors = [
             Color::rgb(1., 0.13, 0.13),
             Color::rgb(0.16, 0.92, 0.29),
@@ -342,15 +395,37 @@ impl Geometry<'_> {
         let mut axes = [0, 1, 2];
         axes.sort_by(|&a, &b| forward[b].total_cmp(&forward[a]));
         for axis in axes {
-            let end = Vec2::new(right[axis], up[axis]) * 30.;
+            let end = layout.endpoints[axis];
             let stroke = OverlayStroke::new(colors[axis], 2. * scale);
-            self.line_clip([clip(Vec2::ZERO), clip(end)], stroke, 0.);
-            let cap = Vec2::Y * 0.6;
+            self.line_clip([clip(layout.center), clip(end)], stroke, 0.);
+            let cap = Vec2::Y * scale;
             self.line_clip(
                 [clip(end - cap), clip(end + cap)],
                 OverlayStroke::new(colors[axis], 6. * scale),
                 0.,
             );
+            let glyph = match axis {
+                0 => vec![[[-2., -3.], [2., 3.]], [[-2., 3.], [2., -3.]]],
+                1 => vec![
+                    [[-2., -3.], [0., 0.]],
+                    [[2., -3.], [0., 0.]],
+                    [[0., 0.], [0., 3.]],
+                ],
+                _ => vec![
+                    [[-2., -3.], [2., -3.]],
+                    [[2., -3.], [-2., 3.]],
+                    [[-2., 3.], [2., 3.]],
+                ],
+            };
+            for segment in glyph {
+                self.line_clip(
+                    segment.map(|point| {
+                        clip(end + (Vec2::new(8., -7.) + Vec2::from_array(point)) * scale)
+                    }),
+                    OverlayStroke::new(colors[axis], 1.2 * scale),
+                    0.,
+                );
+            }
         }
     }
 
@@ -566,6 +641,28 @@ mod tests {
     use nara_core::camera::rh::{proj::directx, view::look_at_mat4};
 
     use super::*;
+
+    #[test]
+    fn orientation_layout_drives_axis_endpoint_hit_regions() {
+        let layout =
+            orientation_triad_layout(Vec2::new(800.0, 520.0), 1.0, Vec3::X, Vec3::Y).unwrap();
+        assert_eq!(layout.center, Vec2::new(754.0, 46.0));
+        assert_eq!(layout.endpoints[0], Vec2::new(784.0, 46.0));
+        assert_eq!(layout.endpoints[1], Vec2::new(754.0, 16.0));
+        for scale in [1., 1.5, 2.] {
+            let scaled =
+                orientation_triad_layout(Vec2::new(800., 520.) * scale, scale, Vec3::X, Vec3::Y)
+                    .unwrap();
+            for axis in 0..3 {
+                assert_eq!(scaled.endpoints[axis], layout.endpoints[axis] * scale);
+                assert_eq!(scaled.hit_test(scaled.endpoints[axis]), Some(axis));
+            }
+            assert_eq!(scaled.hit_test(Vec2::ZERO), None);
+        }
+        for size in [Vec2::splat(50.), Vec2::splat(f32::NAN)] {
+            assert!(orientation_triad_layout(size, 1., Vec3::X, Vec3::Y).is_none());
+        }
+    }
 
     #[test]
     fn line_crossing_camera_keeps_the_near_plane_intersection() {
