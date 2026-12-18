@@ -109,6 +109,67 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
 }
 
 #[test]
+fn offscreen_billboards_do_not_consume_the_visible_trail_budget() {
+    use crate::{Billboard3d, Trail3d, Vfx3dSimulationPlugin, vfx::VfxQueries};
+    use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform3d};
+
+    let mut app = nara_app::App::new();
+    app.add_plugins((
+        nara_asset::AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        Vfx3dSimulationPlugin,
+    ))
+    .unwrap();
+    let trail = app.world_mut().unwrap().spawn(Trail3d::default()).id();
+    for x in [-0.5, 0.5] {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(trail)
+            .insert(Transform3d::from_xyz(x, 0.0, -3.0));
+        app.update_with_delta(std::time::Duration::from_millis(16))
+            .unwrap();
+    }
+    let behind = GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, 3.0));
+    let world = app.world_mut().unwrap();
+    world.spawn_batch((0..=MAX_VFX_INSTANCES_PER_FRAME).map(|_| (Billboard3d::default(), behind)));
+    let mut scene = VfxScene::default();
+    scene.capture_with_queries(world, RenderLayers::DEFAULT, &mut VfxQueries::default());
+    let mut prepared = ViewInstances::default();
+    let view = view(Mat4::IDENTITY);
+    let visibility = RenderLayers::DEFAULT.into();
+    prepared
+        .prepare(
+            &scene,
+            (&view, &visibility, ViewJitter3d::default()),
+            ViewFog::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        (prepared.culled, prepared.dropped),
+        (MAX_VFX_INSTANCES_PER_FRAME, 0)
+    );
+    assert_eq!(prepared.items.len(), 1);
+    assert_eq!(scene.styles[prepared.items[0].style].entity, trail);
+
+    // The same candidates still share one hard limit when all face the camera.
+    for item in &mut scene.items {
+        if let VfxGeometry::Quad { center, .. } = &mut item.geometry {
+            center[2] = -3.0;
+        }
+    }
+    prepared
+        .prepare(
+            &scene,
+            (&view, &visibility, ViewJitter3d::default()),
+            ViewFog::default(),
+        )
+        .unwrap();
+    assert_eq!(prepared.items.len(), MAX_VFX_INSTANCES_PER_FRAME);
+    assert_eq!((prepared.culled, prepared.dropped), (0, 1));
+}
+
+#[test]
 fn fog_camera_matches_the_vfx_view_uniform_in_both_sample_modes() {
     let offsets = [
         offset_of!(ViewUniform, relative_to_clip),

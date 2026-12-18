@@ -10,8 +10,8 @@ use crate::{
 
 use super::{
     GpuContext, PersistentTextureKey, PooledTextureDescriptor, PostProcessInvocation,
-    PostProcessStage, RenderInput, RenderPassRegistry, RenderTargetView, SubmissionFieldTexture,
-    TextureLease, WgpuImageOutput, WgpuRenderError,
+    PostProcessStage, PostProcessViewScope, RenderInput, RenderPassRegistry, RenderTargetView,
+    SubmissionFieldTexture, TextureLease, WgpuImageOutput, WgpuRenderError,
     pass::HistoryGroup,
     post_process::{
         COLOR_GRADING_PASS, CameraPostProcess, FXAA_PASS, PostProcessStep, SceneComposite,
@@ -652,6 +652,37 @@ fn shared_resource(
     })
 }
 
+fn resolve_post_process_invocations<'a>(
+    world: &'a World,
+    packet: &'a RenderFramePacket,
+    extent: Extent2d,
+    stage: PostProcessStage,
+    pipeline: Option<ViewPipelineId>,
+    scope: &'a PostProcessViewScope,
+) -> impl Iterator<Item = Option<usize>> + 'a {
+    use PostProcessStage::*;
+    let views = packet.views();
+    let per_camera = matches!(scope, PostProcessViewScope::Target)
+        && (pipeline.is_some()
+            || match stage {
+                BeforeTransparent => true,
+                AfterView => false,
+                BeforeToneMapping | AfterBloom => !views.is_empty(),
+                AfterToneMapping => {
+                    matches!(views, [view] if Some(view.viewport) == crate::ViewportRect::from_extent(extent))
+                }
+            });
+    let cameras = if per_camera { views.len() } else { 0 };
+    scope
+        .invocations(packet)
+        .take_while(move |_| !per_camera)
+        .chain((0..cameras).map(Some))
+        .filter(move |view| match view {
+            Some(index) => pipeline.is_none_or(|id| views[*index].pipeline(world) == id),
+            None => stage != AfterView,
+        })
+}
+
 fn plan_effects(
     world: &World,
     packet: &RenderFramePacket,
@@ -662,36 +693,12 @@ fn plan_effects(
     if packet.post_process_mode() != PostProcessMode::Inherit {
         return Vec::new();
     }
-    let sole_view = matches!(packet.views(), [view] if Some(view.viewport) == crate::ViewportRect::from_extent(extent));
     let output = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
     let mut effects = Vec::new();
     for (index, id, stage, pipeline, pass) in passes.post_processes() {
         let scope = pass.view_scope(world, packet);
-        let per_camera = pipeline.is_some() && scope == super::PostProcessViewScope::Target
-            || stage != PostProcessStage::AfterView
-                && matches!(scope, super::PostProcessViewScope::Target)
-                && (sole_view
-                    || matches!(
-                        stage,
-                        PostProcessStage::BeforeToneMapping | PostProcessStage::AfterBloom
-                    ) && !packet.views().is_empty());
-        let invocations = scope
-            .invocations(packet)
-            .filter(|_| !per_camera)
-            .chain((0..packet.views().len()).filter(|_| per_camera).map(Some));
-        for view in invocations {
-            if matches!(
-                stage,
-                PostProcessStage::AfterView | PostProcessStage::BeforeTransparent
-            ) && view.is_none()
-            {
-                continue;
-            }
-            if let Some(pipeline) = pipeline
-                && !view.is_some_and(|view| packet.views()[view].pipeline(world) == pipeline)
-            {
-                continue;
-            }
+        for view in resolve_post_process_invocations(world, packet, extent, stage, pipeline, &scope)
+        {
             let extracted = view.map(|index| &packet.views()[index]);
             for invocation in 0..pass.invocation_count(world, extracted) {
                 let scratch = pass

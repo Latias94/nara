@@ -41,8 +41,9 @@ pub use trail::{MAX_POINTS_PER_TRAIL, Trail3d, TrailSettings3d};
 #[cfg(any(feature = "wgpu", test))]
 pub(crate) const FULL_UV_RECT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
-/// Maximum captured particle, billboard, and ribbon segment instances per render frame.
-/// Effects that exceed the cap are omitted from that capture and remain in simulation.
+/// Maximum combined visible particles, billboards and ribbon segments submitted per view.
+/// Each category can capture this many candidates independently before view culling.
+/// Omitted effects remain in simulation.
 pub const MAX_VFX_INSTANCES_PER_FRAME: usize = 65_536;
 
 /// How an effect composites its linear color into the scene.

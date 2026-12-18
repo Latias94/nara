@@ -7,7 +7,9 @@ use nara_render_core::{ExtractedView, ViewMapping3d, gpu::WgpuRenderError};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
-use crate::vfx::{QuadFacing, RibbonPoint, VfxGeometry, VfxItem, VfxScene};
+use crate::vfx::{
+    MAX_VFX_INSTANCES_PER_FRAME, QuadFacing, RibbonPoint, VfxGeometry, VfxItem, VfxScene,
+};
 
 use nara_render_3d::{
     CameraGeometry3d as Camera, ViewJitter3d,
@@ -93,6 +95,9 @@ pub(super) struct PreparedItem {
 #[derive(Default)]
 pub(super) struct ViewInstances {
     pub(super) items: Vec<PreparedItem>,
+    // Counts refer to the captured candidates for this view. Submitted count is items.len().
+    culled: usize,
+    dropped: usize,
 }
 
 impl ViewInstances {
@@ -109,6 +114,8 @@ impl ViewInstances {
         const INVALID: WgpuRenderError =
             WgpuRenderError::InvalidTarget("3D VFX requires a valid camera projection");
         self.items.clear();
+        self.culled = 0;
+        self.dropped = 0;
         let mapping = view.mapping_3d().ok_or(INVALID)?;
         let camera = Camera::new(mapping).ok_or(INVALID)?;
         let origin = camera.relative_origin(None);
@@ -136,17 +143,26 @@ impl ViewInstances {
             up,
         };
         self.items
-            .try_reserve(scene.items.len())
+            .try_reserve(scene.items.len().min(MAX_VFX_INSTANCES_PER_FRAME))
             .map_err(|_| WgpuRenderError::Capacity("3D VFX view instances"))?;
         for (index, item) in scene.items.iter().enumerate() {
             let style = &scene.styles[item.style];
-            if !visibility.sees(style.entity, style.layers) {
-                continue;
-            }
-            if let Some(prepared) = facing.prepare_item(scene, item, index, &frustum) {
-                self.items.push(prepared);
+            if visibility.sees(style.entity, style.layers)
+                && let Some(prepared) = facing.prepare_item(scene, item, index, &frustum)
+            {
+                if self.items.len() < MAX_VFX_INSTANCES_PER_FRAME {
+                    self.items.push(prepared);
+                } else {
+                    self.dropped += 1;
+                }
+            } else {
+                self.culled += 1;
             }
         }
+        debug_assert_eq!(
+            self.items.len() + self.culled + self.dropped,
+            scene.items.len()
+        );
         self.items.sort_unstable_by(|a, b| {
             b.depth
                 .total_cmp(&a.depth)

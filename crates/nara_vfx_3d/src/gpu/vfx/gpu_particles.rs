@@ -1,8 +1,5 @@
 use nara_render_core::gpu::ResidencyBindGroupCache;
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
@@ -51,7 +48,7 @@ use fields::{Fields, uv_bounds};
 const LABEL: &str = "nara_gpu_particles_3d";
 use crate::shader::builtin::{GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE, dispatch};
 const PARTICLE_STRIDE: u64 = 112;
-const INDIRECT_BYTES: u64 = 48;
+const INDIRECT_BYTES: u64 = 40;
 const EMITTED_OFFSET: u64 = 6 * size_of::<u32>() as u64;
 
 type EmitterQuery = (
@@ -68,7 +65,6 @@ pub(crate) struct GpuParticles {
     query: CachedQuery<EmitterQuery>,
     emitters: Vec<Emitter>,
     layers: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
-    simulations: HashMap<Entity, RenderTarget>,
     collision: CollisionCameras,
     time: VirtualTime,
     capture: u64,
@@ -95,24 +91,11 @@ enum ParticleGeometry {
     Atlas(Option<Arc<ImageAsset>>),
 }
 
-fn claim_simulation(
-    simulations: &mut HashMap<Entity, RenderTarget>,
-    emitter: Entity,
-    target: RenderTarget,
-) -> bool {
-    if let Entry::Vacant(entry) = simulations.entry(emitter) {
-        entry.insert(target);
-        return true;
-    }
-    false
-}
-
 impl GpuParticles {
     fn finish_recording(&mut self, target: Option<RenderTarget>, submitted: bool) {
         let matches = |candidate| target.is_none_or(|target| candidate == target);
         if let Some(gpu) = &mut self.gpu {
-            for (&entity, state) in &mut gpu.emitters {
-                let simulated = self.simulations.get(&entity).copied().is_some_and(matches);
+            for state in gpu.emitters.values_mut() {
                 let reset = state
                     .pending_reset
                     .as_ref()
@@ -123,13 +106,12 @@ impl GpuParticles {
                 {
                     state.identity = identity;
                 }
-                if submitted && (simulated || reset) {
+                if state.clock.finish(target, submitted, reset) {
                     state.previous_indirect = None;
                 }
             }
             gpu.collision.finish(target, submitted);
         }
-        self.simulations.retain(|_, candidate| !matches(*candidate));
     }
 }
 
@@ -169,7 +151,6 @@ impl RenderFeature3d for GpuParticles {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-        self.simulations.clear();
         if self.world != Some(world.id()) {
             self.clear_caches();
             self.world = Some(world.id());
@@ -250,6 +231,7 @@ impl RenderFeature3d for GpuParticles {
             gpu.collision.prune(&self.collision);
             gpu.compact_indices.prune(self.capture);
             gpu.emitters.retain(|&entity, state| {
+                state.clock.pending = None;
                 state.views.retain(|_, view_state| {
                     view_state.bindings.begin_frame();
                     self.capture.wrapping_sub(view_state.used) <= 120
@@ -350,9 +332,14 @@ impl RenderFeature3d for GpuParticles {
             }
             // The first reader owns this step, even when the depth producer records later or
             // drops out. Its staged copy only becomes a collision input after submission.
-            let simulate = emitter.playing
-                && emitter.clock.delta_seconds > 0.0
-                && claim_simulation(&mut self.simulations, emitter.entity, view.temporal.target);
+            let sim_dt = state.clock.stage(
+                &emitter.clock,
+                self.time.frame as u32,
+                view.temporal.target,
+                emitter.playing,
+                state.pending_reset.is_some(),
+            );
+            let simulate = sim_dt > 0.0;
             let collision = simulate
                 .then(|| self.collision.previous(&gpu.collision, emitter))
                 .flatten();
@@ -443,7 +430,7 @@ impl RenderFeature3d for GpuParticles {
                 },
             );
             let params = |camera: ParticleCamera, collide: bool| {
-                let mut params = Params::new(view, emitter, self.time, range, camera);
+                let mut params = Params::new(view, emitter, self.time, sim_dt, range, camera);
                 if let Some(image) = &image {
                     params.atlas[0] = params.atlas[0].min(image.texture().width());
                     params.atlas[1] = params.atlas[1].min(image.texture().height());
@@ -589,7 +576,6 @@ impl RenderFeature3d for GpuParticles {
 
     fn clear_caches(&mut self) {
         self.draws.clear();
-        self.simulations.clear();
         self.gpu = None;
         self.meshes = AssetSnapshots::default();
         self.images = AssetSnapshots::default();
@@ -885,7 +871,53 @@ impl DrawKey {
     }
 }
 
+// All views share one particle pool. Only its submitting target advances the clock.
+#[derive(Default)]
+struct SimulationClock {
+    committed: Option<(u32, f64)>,
+    pending: Option<(RenderTarget, u32, f64)>,
+}
+
+impl SimulationClock {
+    fn stage(
+        &mut self,
+        clock: &GpuParticleSpawnClock,
+        frame: u32,
+        target: RenderTarget,
+        playing: bool,
+        reset: bool,
+    ) -> f32 {
+        if self.pending.is_some() || !playing || clock.delta_seconds <= 0.0 {
+            return 0.0;
+        }
+        let dt = match self.committed.filter(|_| !reset) {
+            // Match the shader's frame guard on a second submission of the same extraction.
+            Some((last, _)) if last == frame => 0.0,
+            Some((_, elapsed)) => (clock.elapsed_seconds - elapsed).clamp(0.0, 0.5) as f32,
+            // Fresh, resized and restarted pools have no surviving particles to catch up.
+            None => clock.delta_seconds.min(0.25),
+        };
+        if dt > 0.0 {
+            self.pending = Some((target, frame, clock.elapsed_seconds));
+        }
+        dt
+    }
+
+    // A paused restart can clear the pool without dispatching a simulation.
+    fn finish(&mut self, target: Option<RenderTarget>, submitted: bool, reset: bool) -> bool {
+        let pending = self
+            .pending
+            .take_if(|(owner, ..)| target.is_none_or(|target| target == *owner));
+        if !submitted || (!reset && pending.is_none()) {
+            return false;
+        }
+        self.committed = pending.map(|(_, frame, elapsed)| (frame, elapsed));
+        true
+    }
+}
+
 struct EmitterGpu {
+    clock: SimulationClock,
     capacity: u32,
     identity: Arc<()>,
     pending_reset: Option<(RenderTarget, Arc<()>)>,
@@ -920,6 +952,7 @@ impl EmitterGpu {
         Self {
             capacity,
             identity,
+            clock: SimulationClock::default(),
             pending_reset: None,
             views: HashMap::new(),
             previous_indirect: None,
@@ -1076,6 +1109,7 @@ impl Params {
         view: &RenderFeature3dView<'_>,
         emitter: &Emitter,
         time: VirtualTime,
+        sim_dt: f32,
         froxel_range: [f32; 4],
         ParticleCamera {
             clip,
@@ -1177,7 +1211,7 @@ impl Params {
                 nonnegative(settings.soft_depth),
             ],
             time_wind: [
-                emitter.clock.delta_seconds.min(0.25),
+                sim_dt,
                 emitter.clock.elapsed_seconds.rem_euclid(65536.0) as f32,
                 nonnegative(settings.wind_influence).min(1.0e5),
                 view.fog_uniform[4][3],

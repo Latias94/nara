@@ -110,6 +110,8 @@ impl VfxScene {
         if layers.is_empty() {
             return;
         }
+        // Bound each snapshot category independently. Only a view knows which candidates
+        // survive its visibility mask and jittered frustum to consume the shared draw budget.
         self.capture_billboards(world, layers, queries);
         self.capture_emitters(world, layers, queries);
         self.capture_trails(world, layers, queries);
@@ -168,8 +170,9 @@ impl VfxScene {
     }
 
     fn capture_emitters(&mut self, world: &World, layers: RenderLayers, queries: &mut VfxQueries) {
+        let limit = self.items.len() + MAX_VFX_INSTANCES_PER_FRAME;
         for (entity, emitter) in queries.emitters.iter(world) {
-            if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
+            if self.items.len() == limit {
                 break;
             }
             let Some(entity_layers) = visible_layers(entity, layers) else {
@@ -209,7 +212,7 @@ impl VfxScene {
                     (affine, orientation)
                 });
             for particle in emitter.particles() {
-                if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
+                if self.items.len() == limit {
                     break;
                 }
                 let age = particle.normalized_age();
@@ -257,8 +260,9 @@ impl VfxScene {
     }
 
     fn capture_trails(&mut self, world: &World, layers: RenderLayers, queries: &mut VfxQueries) {
+        let limit = self.items.len() + MAX_VFX_INSTANCES_PER_FRAME;
         for (entity, trail) in queries.trails.iter(world) {
-            if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
+            if self.items.len() == limit {
                 break;
             }
             let Some(entity_layers) = visible_layers(entity, layers) else {
@@ -272,7 +276,7 @@ impl VfxScene {
             }
             let points = trail.points();
             for (next, point) in points.iter().enumerate().skip(1) {
-                if self.items.len() == MAX_VFX_INSTANCES_PER_FRAME {
+                if self.items.len() == limit {
                     break;
                 }
                 if point.break_before {

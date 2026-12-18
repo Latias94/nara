@@ -71,7 +71,7 @@ in its development desktop build. The Console streams ordinary game output.
 ## Verify the native workflow
 
 On a native desktop with WGPU, run `nara_editor` with `--project reference-game --trusted --verify`
-(optionally adding `--capture-screenshot <dir>` to save `viewport.png` and `workbench.png`):
+(optionally adding `--capture-screenshot <dir>` to save `viewport.png`, `workbench_composite.png`, and `workbench_console.png`):
 
 ```powershell
 cargo +1.100.0 run --locked -p nara_editor -- --project reference-game --trusted --verify

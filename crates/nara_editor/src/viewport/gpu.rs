@@ -1,9 +1,6 @@
 use std::{
     path::Path,
-    sync::{
-        Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use anyhow::{Context as _, Result};
@@ -31,12 +28,13 @@ pub const SCENE_TEXTURE_ID: TextureId = TextureId(1);
 pub struct NaraDeviceErrors {
     state: Arc<DeviceErrorState>,
     inner: Mutex<NaraErrorObservers>,
-    seq: AtomicU64,
     _wake: Mutex<Option<fret_host::surface::DeviceWakeSubscription>>,
 }
 
 #[derive(Default)]
 struct NaraErrorObservers {
+    lost: bool,
+    seq: u64,
     latest: Option<(u64, String)>,
     loss_observers: Vec<Weak<dyn Fn() + Send + Sync>>,
     error_observers: Vec<Weak<SharedGpuErrorObserver>>,
@@ -47,7 +45,6 @@ impl NaraDeviceErrors {
         let adapter = Arc::new(Self {
             state: Arc::clone(&state),
             inner: Mutex::new(NaraErrorObservers::default()),
-            seq: AtomicU64::new(0),
             _wake: Mutex::new(None),
         });
         let weak = Arc::downgrade(&adapter);
@@ -55,16 +52,16 @@ impl NaraDeviceErrors {
             let Some(adapter) = weak.upgrade() else {
                 return;
             };
-            let seq = adapter.seq.fetch_add(1, Ordering::AcqRel) + 1;
             let (loss_cbs, err_cbs) = {
                 let mut guard = adapter.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.latest = Some((seq, error.to_string()));
+                guard.seq += 1;
+                guard.latest = Some((guard.seq, error.to_string()));
                 let loss_cbs: Vec<_> = if lost {
-                    guard.loss_observers.retain(|w| w.strong_count() > 0);
+                    guard.lost = true;
                     guard
                         .loss_observers
-                        .iter()
-                        .filter_map(Weak::upgrade)
+                        .drain(..)
+                        .filter_map(|observer| observer.upgrade())
                         .collect()
                 } else {
                     Vec::new()
@@ -84,6 +81,11 @@ impl NaraDeviceErrors {
                 cb();
             }
         }));
+        // attach can replay a pending loss synchronously. Reconcile after subscribing.
+        {
+            let mut guard = adapter.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.lost |= state.is_lost();
+        }
         *adapter._wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(sub);
         adapter
     }
@@ -102,12 +104,14 @@ impl GpuDeviceErrors for NaraDeviceErrors {
     }
 
     fn on_device_lost(&self, observer: &Arc<dyn Fn() + Send + Sync>) {
-        if self.state.is_lost() {
-            observer();
-            return;
-        }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.loss_observers.push(Arc::downgrade(observer));
+        if guard.lost || self.state.is_lost() {
+            guard.lost = true;
+            drop(guard);
+            observer();
+        } else {
+            guard.loss_observers.push(Arc::downgrade(observer));
+        }
     }
 
     fn on_uncaptured_error(&self, observer: &Arc<SharedGpuErrorObserver>) -> bool {
@@ -310,5 +314,97 @@ impl ViewportGpu {
         let bytes = readback_rgba8(&self.gpu, texture).unwrap();
         self.renderer.check_errors().unwrap();
         bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn loss_fires_once_and_late_subscribers_run_immediately() {
+        let state = Arc::new(DeviceErrorState::default());
+        let errors = NaraDeviceErrors::new(state.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observer: Arc<dyn Fn() + Send + Sync> = {
+            let calls = calls.clone();
+            let errors = errors.clone();
+            Arc::new(move || {
+                assert!(errors.observe_error(&mut 0).is_some());
+                calls.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        errors.on_device_lost(&observer);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        state.request_recovery("loss");
+        state.request_recovery("duplicate");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        errors.on_device_lost(&observer);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        NaraDeviceErrors::new(state).on_device_lost(&observer);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn concurrent_registration_cannot_miss_loss() {
+        for _ in 0..64 {
+            let state = Arc::new(DeviceErrorState::default());
+            let errors = NaraDeviceErrors::new(state.clone());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observer: Arc<dyn Fn() + Send + Sync> = {
+                let calls = calls.clone();
+                Arc::new(move || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                })
+            };
+            let start = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    state.request_recovery("loss");
+                });
+                start.wait();
+                errors.on_device_lost(&observer);
+            });
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn concurrent_reports_publish_increasing_sequences() {
+        let state = Arc::new(DeviceErrorState::default());
+        let errors = NaraDeviceErrors::new(state.clone());
+        let start = Barrier::new(5);
+        let mut cursor = 0;
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        for _ in 0..512 {
+                            state.report_error("diagnostic");
+                        }
+                    })
+                })
+                .collect();
+            start.wait();
+            while writers.iter().any(|writer| !writer.is_finished()) {
+                let previous = cursor;
+                if errors.observe_error(&mut cursor).is_some() {
+                    assert!(cursor > previous);
+                }
+                let mut latest = 0;
+                errors.observe_error(&mut latest);
+                assert!(latest >= cursor);
+                std::thread::yield_now();
+            }
+        });
+        errors.observe_error(&mut cursor);
+        assert_eq!(cursor, 4 * 512);
+        assert!(errors.observe_error(&mut cursor).is_none());
     }
 }

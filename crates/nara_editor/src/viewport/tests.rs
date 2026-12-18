@@ -113,7 +113,7 @@ fn orientation_triad_clicks_consume_input_without_selecting_behind_the_overlay()
 }
 
 #[test]
-fn releasing_secondary_keeps_the_primary_gizmo_drag_open() {
+fn secondary_release_keeps_drag_open_and_primary_release_samples_final_position() {
     crate::blueprints::with_workbench_stack(exercise_interleaved_buttons).unwrap();
 }
 
@@ -203,7 +203,7 @@ fn exercise_interleaved_buttons() {
         assert!(!ws.session().can_undo());
     }
     let final_offset = Vec2::new(48.0, 0.0);
-    send(&mut ws, move_to(final_offset));
+    // No move event between the last sample at 32 and release at 48.
     send(&mut ws, up(PointerButton::Primary, point + final_offset));
     assert!(!ws.session().gesture_active());
     assert!((translation(&ws) - final_offset).length() < 0.01);

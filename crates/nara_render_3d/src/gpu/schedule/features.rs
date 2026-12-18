@@ -419,6 +419,7 @@ fn validate_compute_only(
             | FeatureFlags::DEPTH_PREPASS
             | FeatureFlags::CAST_SHADOWS
             | FeatureFlags::CAST_LOCAL_SHADOWS
+            | FeatureFlags::WRITE_SURFACE_OUTPUTS
             | FeatureFlags::LATE_DRAW);
     let hook = descriptor
         .shared_reads

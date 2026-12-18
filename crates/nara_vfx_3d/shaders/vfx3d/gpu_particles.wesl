@@ -18,7 +18,7 @@ struct Params {
     start_color: vec4f,
     end_color: vec4f,
     collision: vec4f, // Enabled, restitution, friction, soft fade distance.
-    time_wind: vec4f, // Delta, elapsed, wind influence, camera exposure.
+    time_wind: vec4f, // Simulation step, wrapped wind phase, wind influence, camera exposure.
     counts: vec4u, // Capacity, total emissions, new emitter emissions, virtual frame.
     control: vec4u, // Shape, seed, group count, additive blend.
     froxel_range: vec4f,
@@ -67,8 +67,6 @@ struct Indirect {
     emitted: u32,
     spawn_count: u32,
     run: u32,
-    last_elapsed: f32,
-    sim_dt: f32,
     initialized: u32,
 }
 
@@ -102,17 +100,6 @@ fn cs_begin() {
     if args.run == 0u { return; }
     // New streams start at zero. Resized pools inherit the last submitted emission count.
     args.spawn_count = min(p.counts.y - args.emitted, p.counts.x);
-    if !initialized {
-        args.sim_dt = clamp(p.time_wind.x, 0.0, 0.25);
-    } else {
-        var gap = p.time_wind.y - args.last_elapsed;
-        if gap < 0.0 {
-            gap += 65536.0;
-        }
-        // Catch up across skipped render frames (minimized / hidden) while staying bounded.
-        args.sim_dt = clamp(max(gap, p.time_wind.x), 0.0, 0.5);
-    }
-    args.last_elapsed = p.time_wind.y;
     args.frame = p.counts.w;
     args.emitted = p.counts.y;
     args.initialized = 1u;
@@ -130,7 +117,7 @@ fn cs_rank_dead(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocat
     var dead = 0u;
     if id.x < p.counts.x {
         let particle = particles[id.x];
-        dead = u32(expired(particle, args.sim_dt));
+        dead = u32(expired(particle, p.time_wind.x));
     }
     rank_slot(id.x, lane, group.x, dead);
 }
@@ -459,7 +446,7 @@ fn advance_particle(particle: ptr<function, Particle>, dt: f32) {
 fn cs_simulate(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: vec3u) {
     if id.x >= p.counts.x || args.run == 0u { return; }
     var particle = particles[id.x];
-    let total_dt = args.sim_dt;
+    let total_dt = p.time_wind.x;
     if expired(particle, total_dt) {
         if args.spawn_count == 0u || ranks[id.x] + ranks[p.counts.x + group.x] >= args.spawn_count {
             particles[id.x].velocity_life.w = 0.0;
