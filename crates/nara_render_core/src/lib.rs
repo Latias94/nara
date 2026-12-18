@@ -9,6 +9,45 @@ pub mod debug_draw;
 pub mod frame;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
+#[cfg(feature = "wgpu")]
+pub use compute_reflection::{
+    ComputeBindingKind, ComputeBindingReflection, ComputeEntryReflection, ComputeStorageAccess,
+};
+
+#[cfg(feature = "wgpu")]
+mod compute_reflection {
+    /// Static resource contract generated alongside a stock WGSL entry point.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ComputeEntryReflection {
+        pub entry_point: &'static str,
+        pub workgroup_size: [u32; 3],
+        pub workgroup_storage_bytes: u32,
+        pub bindings: &'static [ComputeBindingReflection],
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ComputeBindingReflection {
+        pub group: u32,
+        pub binding: u32,
+        pub kind: ComputeBindingKind,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ComputeBindingKind {
+        UniformBuffer { min_size: u32 },
+        StorageBuffer { read_only: bool, min_size: u32 },
+        SampledTexture,
+        StorageTexture(ComputeStorageAccess),
+        Sampler,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ComputeStorageAccess {
+        ReadOnly,
+        WriteOnly,
+        ReadWrite,
+    }
+}
 pub use nara_render_frame::graph;
 #[cfg(feature = "image")]
 pub use nara_render_frame::image;

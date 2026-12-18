@@ -1,10 +1,42 @@
 use super::*;
 
 fn reflect(source: &str) -> Result<String, Box<dyn Error>> {
-    let module = validate_wgsl("TEST", source, Capabilities::empty())?;
+    let (module, _) = validate_wgsl("TEST", source, Capabilities::empty())?;
     let mut symbols = GeneratedSymbols::default();
     collect_workgroup_sizes(&mut symbols, "TEST", "compute.wesl", &module)?;
     Ok(symbols.emit())
+}
+
+#[test]
+fn opt_in_emits_typed_constants_and_checks_only_compute_overrides() {
+    let source = r"
+        override gain: f32 = 1.0;
+        @fragment fn fs() -> @location(0) vec4f { return vec4f(gain); }
+        @group(0) @binding(2) var<storage, read_write> dst: f32;
+        @compute @workgroup_size(4) fn run() { dst = 2.0; }
+    ";
+    let generate = |source: &str| -> Result<String, Box<dyn Error>> {
+        let (module, info) = validate_wgsl("TEST", source, Capabilities::default())?;
+        let mut symbols = GeneratedSymbols::default();
+        collect_workgroup_sizes(&mut symbols, "TEST", "test", &module)?;
+        collect_compute_reflections(&mut symbols, "TEST", "test", &module, &info, "::gpu")?;
+        Ok(symbols.emit())
+    };
+    assert!(!reflect(source).unwrap().contains("REFLECTION"));
+    let generated = generate(source).unwrap();
+    assert!(generated.contains("TEST_RUN_REFLECTION: ::gpu::ComputeEntryReflection"));
+    assert!(generated.contains("workgroup_size: TEST_RUN_WORKGROUP_SIZE"));
+    assert!(
+        generated
+            .contains("::gpu::ComputeBindingKind::StorageBuffer { read_only: false, min_size: 4 }")
+    );
+    assert!(!generated.contains("TEST_FS_REFLECTION"));
+    assert!(
+        generate(&source.replace("dst = 2.0", "dst = gain"))
+            .unwrap_err()
+            .to_string()
+            .contains("compute overrides")
+    );
 }
 
 #[test]
@@ -43,7 +75,7 @@ fn rejects_overrides_and_colliding_uppercase_names() {
 
 #[test]
 fn generated_workgroups_share_the_shader_namespace_in_both_orders() {
-    let module = validate_wgsl(
+    let (module, _) = validate_wgsl(
         "TEST",
         "@compute @workgroup_size(4) fn run() {}",
         Capabilities::empty(),

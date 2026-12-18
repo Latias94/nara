@@ -2,6 +2,7 @@ use std::{cell::OnceCell, rc::Rc};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine2, Vec2};
+use nara_render_core::ComputeEntryReflection;
 use nara_render_core::gpu::{
     ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePipelineSpec,
     ComputeShader, GpuComputeGraph, GpuContext, WgpuRenderError,
@@ -9,9 +10,10 @@ use nara_render_core::gpu::{
 use nara_render_data::{GpuParticleEmitter2d, GpuParticleSpawnShape2d};
 
 use crate::shader::builtin::{
-    GPU_PARTICLES_2D, GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE,
-    GPU_PARTICLES_2D_CS_COMPACT_WORKGROUP_SIZE, GPU_PARTICLES_2D_CS_PLAN_WORKGROUP_SIZE,
-    dispatch::dispatch_workgroups_1d,
+    GPU_PARTICLES_2D, GPU_PARTICLES_2D_CS_ADVANCE_REFLECTION,
+    GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE, GPU_PARTICLES_2D_CS_COMPACT_REFLECTION,
+    GPU_PARTICLES_2D_CS_COMPACT_WORKGROUP_SIZE, GPU_PARTICLES_2D_CS_PLAN_REFLECTION,
+    GPU_PARTICLES_2D_CS_PLAN_WORKGROUP_SIZE, dispatch::dispatch_workgroups_1d,
 };
 
 const _: () = {
@@ -26,19 +28,19 @@ const _: () = {
 pub(super) const LABEL: &str = "nara_gpu_particles_2d";
 
 pub(super) async fn compile(gpu: GpuContext) -> Result<Rc<[ComputeShader; 3]>, WgpuRenderError> {
-    let compile = async |entry_point| {
+    let compile = async |reflection: &ComputeEntryReflection| {
         ComputePipelineSpec {
             label: LABEL,
             source: GPU_PARTICLES_2D(),
-            entry_point,
+            entry_point: reflection.entry_point,
         }
-        .compile_async(&gpu)
+        .compile_prereflected_async(&gpu, reflection)
         .await
     };
     Ok(Rc::new([
-        compile("cs_advance").await?,
-        compile("cs_plan").await?,
-        compile("cs_compact").await?,
+        compile(&GPU_PARTICLES_2D_CS_ADVANCE_REFLECTION).await?,
+        compile(&GPU_PARTICLES_2D_CS_PLAN_REFLECTION).await?,
+        compile(&GPU_PARTICLES_2D_CS_COMPACT_REFLECTION).await?,
     ]))
 }
 
@@ -289,5 +291,68 @@ fn sane(value: f32) -> f32 {
         value.clamp(-1.0e6, 1.0e6)
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn particle_reflections_match_dynamic_wgsl() {
+    use nara_render_core::ComputeBindingKind;
+
+    let limits = wgpu::Limits::default();
+    for (entry_point, reflection, slots) in [
+        (
+            "cs_advance",
+            GPU_PARTICLES_2D_CS_ADVANCE_REFLECTION,
+            &[0, 1, 4][..],
+        ),
+        (
+            "cs_plan",
+            GPU_PARTICLES_2D_CS_PLAN_REFLECTION,
+            &[0, 3, 4][..],
+        ),
+        (
+            "cs_compact",
+            GPU_PARTICLES_2D_CS_COMPACT_REFLECTION,
+            &[0, 1, 2, 3, 4][..],
+        ),
+    ] {
+        let spec = ComputePipelineSpec {
+            label: LABEL,
+            source: GPU_PARTICLES_2D(),
+            entry_point,
+        };
+        let dynamic = spec.reflect(&limits).unwrap();
+        assert_eq!(
+            spec.validate_prereflected(&limits, &reflection).unwrap(),
+            dynamic.workgroup_size
+        );
+        assert_eq!(
+            reflection.workgroup_storage_bytes,
+            dynamic.workgroup_storage_bytes
+        );
+        assert_eq!(dynamic.groups.len(), 1);
+        assert_eq!(
+            dynamic.groups[&0].keys().copied().collect::<Vec<_>>(),
+            slots
+        );
+        assert_eq!(reflection.bindings.len(), slots.len());
+        for binding in reflection.bindings {
+            assert_eq!(
+                dynamic.groups[&binding.group][&binding.binding], binding.kind,
+                "{entry_point}"
+            );
+            // Check the host allocations independently of the shared Naga extractor.
+            let expected = match binding.binding {
+                0 => ComputeBindingKind::UniformBuffer {
+                    min_size: size_of::<SimulationParams>() as u32,
+                },
+                slot => ComputeBindingKind::StorageBuffer {
+                    read_only: false,
+                    min_size: if matches!(slot, 1 | 3) { 32 } else { 4 },
+                },
+            };
+            assert_eq!(binding.kind, expected, "{entry_point}");
+        }
     }
 }
