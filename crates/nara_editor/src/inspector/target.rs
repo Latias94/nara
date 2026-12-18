@@ -109,12 +109,13 @@ pub(super) fn editable(
     leaf: &ComponentValueShape,
     access: &AccessState,
 ) -> bool {
-    let dropdown = matches!(leaf, ComponentValueShape::Enum { .. });
+    let specialized = matches!(leaf, ComponentValueShape::Enum { .. })
+        || super::stops::kind(leaf).is_some();
     match access {
-        AccessState::Editable => value_draft::supported(root) || dropdown,
+        AccessState::Editable => value_draft::supported(root) || specialized,
         AccessState::ReadOnly {
             reason: InspectorAccessReason::UnsupportedDraft,
-        } => dropdown,
+        } => specialized,
         _ => false,
     }
 }

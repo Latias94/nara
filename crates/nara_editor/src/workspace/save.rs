@@ -128,6 +128,7 @@ impl Workspace {
             self.documents
                 .save_new_scene(&mut self.project, id, path, drafts)?;
         self.bind_saved_scene(index, path, asset, summary);
+        self.bind_autosave(id);
         Ok(())
     }
 

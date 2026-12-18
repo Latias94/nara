@@ -19,6 +19,7 @@ use crate::{
 mod authoring;
 mod phase_five;
 mod phase_four;
+mod phase_six;
 mod phase_three;
 mod phase_two;
 

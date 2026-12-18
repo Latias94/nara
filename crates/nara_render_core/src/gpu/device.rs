@@ -848,8 +848,12 @@ fn submit_in_error_scopes<T>(
 
 #[cfg(target_os = "windows")]
 fn dx12_device_removed(device: &wgpu::Device) -> bool {
-    unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
-        .is_some_and(|device| unsafe { device.raw_device().GetDeviceRemovedReason().is_err() })
+    // SAFETY: wgpu checks the backend. We only borrow the DX12 handles under its guard.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() };
+    hal.is_some_and(|device| {
+        // SAFETY: The HAL guard keeps this ID3D12Device alive for the read-only COM query.
+        unsafe { device.raw_device().GetDeviceRemovedReason().is_err() }
+    })
 }
 
 /// Uses a validation scope only for application-supplied shader code and its pipeline.

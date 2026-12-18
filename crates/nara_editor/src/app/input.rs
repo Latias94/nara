@@ -442,6 +442,18 @@ impl EditorApp {
                         "nara.hierarchy.create" => {
                             mutated |= self.execute_command(CMD_CREATE_ENTITY, &mut commands);
                         }
+                        "nara.editor.copy" | "nara.editor.paste"
+                            if !response.accepts_text
+                                && !response.ime_owned
+                                && !response.suppressed =>
+                        {
+                            let command = if name == "nara.editor.copy" {
+                                CMD_COPY
+                            } else {
+                                CMD_PASTE
+                            };
+                            mutated |= self.execute_command(command, &mut commands);
+                        }
                         "nara.editor.duplicate" => {
                             mutated |= self.execute_command(CMD_DUPLICATE, &mut commands);
                         }

@@ -1,3 +1,4 @@
+mod autosave;
 pub mod hot_reload;
 pub mod jobs;
 mod live;
@@ -154,6 +155,7 @@ pub struct Workspace {
     wake: Option<WakeCallback>,
     pending_reload_flags: u8,
     retry_reload_after: Option<std::time::Instant>,
+    autosave_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,7 +238,7 @@ impl Workspace {
 
         let mut documents = DocumentWorkspace::new();
         let id = documents.open_scene(session)?;
-        Ok(Self {
+        let mut workspace = Self {
             project,
             documents,
             tabs: vec![DocumentTab {
@@ -272,7 +274,12 @@ impl Workspace {
                     0
                 },
             retry_reload_after: None,
-        })
+            autosave_at: None,
+        };
+        if opened_asset.is_some() {
+            workspace.bind_autosave(id);
+        }
+        Ok(workspace)
     }
 
     pub fn set_wake(&mut self, wake: WakeCallback) {
@@ -918,6 +925,9 @@ impl Workspace {
             title,
             opened_asset: Some(asset),
         });
+        if AssetKind::of(path) == AssetKind::Scene {
+            self.bind_autosave(id);
+        }
         Ok(self.tabs.len() - 1)
     }
 
@@ -1085,6 +1095,7 @@ impl Workspace {
         let mut changed = self.poll_job();
         changed |= self.poll_control();
         changed |= self.poll_hot_reload(inspector_has_drafts);
+        changed |= self.tick_autosave(std::time::Instant::now());
         if !self.session().gesture_active() && self.deferred_schema.is_some() {
             self.publish_deferred_schema();
             changed = true;
@@ -1321,6 +1332,7 @@ impl Workspace {
                 if let Some(assets) = assets {
                     worker.set_assets((*assets).clone());
                 }
+                worker.autosave_at(self.autosave_at);
                 self.hot_reload = Some(worker);
             }
             Err(error) => self.warn(format!("Could not restart hot reload: {error}")),
@@ -1456,6 +1468,7 @@ impl Workspace {
     }
 
     pub fn shutdown(&mut self) {
+        self.clear_autosaves(false);
         self.stop();
         self.ipc = None;
         self.deferred_schema = None;

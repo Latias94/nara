@@ -29,6 +29,10 @@ actions! {
     CMD_QUIT: Quit = 22, "File", "Quit Nara Editor", "", [], "";
     CMD_UNDO: Undo = 2, "Edit", "Undo", "", ["Primary+Z"], "editor_undo";
     CMD_REDO: Redo = 3, "Edit", "Redo", "", ["Primary+Shift+Z","Primary+Y"], "editor_redo";
+    CMD_COPY: Copy = 51, "Edit", "Copy", "", ["Primary+C"], "editor_copy";
+    CMD_PASTE: Paste = 52, "Edit", "Paste", "", ["Primary+V"], "editor_paste";
+    CMD_RECOVER: Recover = 53, "File", "Recover Autosave", "", [], "";
+    CMD_DISCARD_RECOVERY: DiscardRecovery = 54, "File", "Discard Autosave", "", [], "";
     CMD_CREATE_ENTITY: CreateEntity = 4, "Edit", "Empty Entity", "", [], "";
     CMD_RESET: ResetCamera = 42, "View", "Reset Camera", "", ["Home"], "";
     CMD_SPRITE: Sprite = 43, "Edit", "Sprite", "", [], "";
@@ -189,6 +193,12 @@ impl ActionDescriptor {
             CMD_DISCARD_UNTITLED => idle && ws.untitled_tab().is_some(),
             CMD_UNDO => ws.documents.undo_status(ws.active_tab().id).available,
             CMD_REDO => ws.documents.redo_status(ws.active_tab().id).available,
+            CMD_COPY => idle && !session.selection().entities().is_empty(),
+            CMD_PASTE => idle && ws.documents.has_clipboard_entities(),
+            CMD_RECOVER => {
+                idle && !has_drafts && !session.is_dirty() && session.has_autosave_recovery()
+            }
+            CMD_DISCARD_RECOVERY => idle && session.has_autosave_recovery(),
             CMD_RENAME => idle && session.selection().entities().len() == 1,
             CMD_DELETE_SELECTION | CMD_FRAME | CMD_DUPLICATE | CMD_UNPARENT
             | CMD_PARENT_PREVIOUS => idle && !session.selection().entities().is_empty(),
@@ -238,7 +248,14 @@ pub(crate) fn editor_source(source: &str) -> String {
             bindings.push_str(&format!("    @shortcut(\"{key}\", {trigger}{options})\n"));
         }
     }
-    source.replace("    // Editor command shortcuts", &bindings)
+    let declarations = concat!(
+        "action editor_copy() = \"nara.editor.copy\"\n",
+        "action editor_paste() = \"nara.editor.paste\"\n",
+        "keymap {",
+    );
+    source
+        .replacen("keymap {", declarations, 1)
+        .replace("    // Editor command shortcuts", &bindings)
 }
 
 pub(super) fn register_shortcut_commands(ui: &mut HostedSurface) {
@@ -248,6 +265,8 @@ pub(super) fn register_shortcut_commands(ui: &mut HostedSurface) {
         (CMD_REDO, "nara.scene.redo"),
         (CMD_PALETTE, "nara.palette.open"),
         (CMD_KEEP_LIVE, "nara.live.keep_all"),
+        (CMD_COPY, "nara.editor.copy"),
+        (CMD_PASTE, "nara.editor.paste"),
         (CMD_DUPLICATE, "nara.editor.duplicate"),
         (CMD_RENAME, "nara.editor.rename"),
     ] {
@@ -398,7 +417,13 @@ pub(super) fn palette_items(
     );
     let builtins = matches
         .iter()
-        .filter(|&&i| ws.is_none() || ACTIONS[i].visible(spatial))
+        .filter(|&&i| {
+            ws.is_none_or(|ws| {
+                ACTIONS[i].visible(spatial)
+                    && (!matches!(ACTIONS[i].id, CMD_RECOVER | CMD_DISCARD_RECOVERY)
+                        || ws.session().has_autosave_recovery())
+            })
+        })
         .map(|&i| {
             let a = &ACTIONS[i];
             obj([

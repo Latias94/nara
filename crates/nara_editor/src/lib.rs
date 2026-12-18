@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Native Nara Editor built directly on `fret-host`, `dockspace`, `@fret_ui/studio`,
 //! `nara_editor_core`, `nara_editor_gizmo`, and shared-device zero-copy Nara viewports.
 

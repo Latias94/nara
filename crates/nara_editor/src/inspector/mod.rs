@@ -4,6 +4,7 @@ mod controls;
 mod drafts;
 mod import;
 mod numeric;
+mod stops;
 mod target;
 pub(crate) use controls::{ControlResult, row_binding};
 
@@ -463,6 +464,7 @@ impl InspectorPanel {
                     };
                     let declared_shape = shape;
                     let shape = match shape {
+                        shape if stops::kind(shape).is_some() => shape,
                         ComponentValueShape::Optional { value }
                             if expected
                                 .iter()
@@ -494,7 +496,7 @@ impl InspectorPanel {
                         } else {
                             classify_field(shape, color_seed, shared, workspace)
                         };
-                    let label = if member.segments().is_empty() {
+                    let mut label = if member.segments().is_empty() {
                         field
                             .schema
                             .aliases()
@@ -505,6 +507,9 @@ impl InspectorPanel {
                         None
                     }
                     .unwrap_or_else(|| controls::label(&field_path));
+                    if let Some(kind) = stops::kind(shape) {
+                        label.push_str(kind.hint());
+                    }
                     let numbers = [None, Some("x"), Some("y"), Some("z"), Some("w")]
                         .map(|axis| controls::uniform_number(&expected, axis));
                     let [number, x, y, z, w] = numbers;
@@ -950,6 +955,9 @@ fn classify_field(
 }
 
 fn format_field_text(shape: &ComponentValueShape, value: &ComponentValue) -> String {
+    if let Some(kind) = stops::kind(shape) {
+        return kind.format(value);
+    }
     match value {
         ComponentValue::Null => String::new(),
         ComponentValue::String(s) => s.clone(),
@@ -968,6 +976,9 @@ fn format_field_text(shape: &ComponentValueShape, value: &ComponentValue) -> Str
 }
 
 fn parse_field_text(shape: &ComponentValueShape, text: &str) -> Result<ComponentValue, String> {
+    if let Some(kind) = stops::kind(shape) {
+        return kind.parse(text);
+    }
     if let ComponentValueShape::Enum { variants } = shape {
         if let Some(variant) = variants.iter().find(|v| v.name == text.trim()) {
             let payload = match &variant.payload {

@@ -17,7 +17,6 @@ use crate::builtin::{
 };
 use crate::builtin::{
     PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_SCENE, PBR_MATERIAL_LEAN, PBR_MATERIAL_UNLIT,
-    PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
 };
 #[cfg(feature = "shader-reflect")]
 use nara_render_frame::shader::wgsl;
@@ -241,6 +240,29 @@ impl BuiltinMaterial3d {
     }
 }
 
+type ViewKey = (MaterialLayoutTier, bool, bool, bool, bool, bool);
+include!(concat!(env!("OUT_DIR"), "/view_selector.rs"));
+
+#[test]
+fn view_matrix_covers_each_compiled_view_once() {
+    use std::collections::{HashMap, HashSet};
+
+    let mut views = HashMap::new();
+    for (name, source) in crate::builtin::all_builtins() {
+        if name.starts_with("PBR_VIEW_") {
+            assert!(views.insert(name, source).is_none(), "duplicate {name}");
+        }
+    }
+    let mut keys = HashSet::new();
+    for &(key, name) in VIEW_CASES {
+        assert!(keys.insert(key), "duplicate {key:?}");
+        let source = views.remove(name).expect("missing or repeated view");
+        assert!(!source.is_empty());
+        assert_eq!(view_shader(key), source, "{name}");
+    }
+    assert!(views.is_empty());
+}
+
 impl CompiledMaterial3d {
     #[must_use]
     pub fn source(&self) -> &str {
@@ -297,100 +319,15 @@ impl CompiledMaterial3d {
     pub fn gpu_source(&self, cloud_shadow: bool) -> String {
         // Keep the Cook base canonical. The GPU bases omit the input and evaluation of
         // each unauthored lighting hook, even when the material defines other hooks.
-        let lighting = usize::from(self.hooks.direct_light_custom)
-            + 2 * usize::from(self.hooks.indirect_light_custom);
-        macro_rules! lit_view {
-            ($stock:ident, $direct:ident, $indirect:ident, $both:ident) => {
-                match lighting {
-                    0 => crate::builtin::$stock(),
-                    1 => crate::builtin::$direct(),
-                    2 => crate::builtin::$indirect(),
-                    _ => crate::builtin::$both(),
-                }
-            };
-        }
-        let base = match (
+        let base = view_shader((
             self.options.tier,
             (cloud_shadow || self.view_resources.cloud_shadow)
                 && !self.view_resources.cloud_slot_occupied,
             self.view_resources.wind_field,
             self.options.supports_transmission(),
-        ) {
-            (MaterialLayoutTier::FullPbr, false, false, false) => lit_view!(
-                PBR_VIEW_FULL_STOCK_LIGHTING,
-                PBR_VIEW_FULL_DIRECT_LIGHT,
-                PBR_VIEW_FULL_INDIRECT_LIGHT,
-                PBR_VIEW_FULL
-            ),
-            (MaterialLayoutTier::FullPbr, true, false, false) => lit_view!(
-                PBR_VIEW_FULL_CLOUD_STOCK_LIGHTING,
-                PBR_VIEW_FULL_CLOUD_DIRECT_LIGHT,
-                PBR_VIEW_FULL_CLOUD_INDIRECT_LIGHT,
-                PBR_VIEW_FULL_CLOUD
-            ),
-            (MaterialLayoutTier::FullPbr, false, true, false) => lit_view!(
-                PBR_VIEW_FULL_WIND_STOCK_LIGHTING,
-                PBR_VIEW_FULL_WIND_DIRECT_LIGHT,
-                PBR_VIEW_FULL_WIND_INDIRECT_LIGHT,
-                PBR_VIEW_FULL_WIND
-            ),
-            (MaterialLayoutTier::FullPbr, true, true, false) => lit_view!(
-                PBR_VIEW_FULL_CLOUD_WIND_STOCK_LIGHTING,
-                PBR_VIEW_FULL_CLOUD_WIND_DIRECT_LIGHT,
-                PBR_VIEW_FULL_CLOUD_WIND_INDIRECT_LIGHT,
-                PBR_VIEW_FULL_CLOUD_WIND
-            ),
-            (MaterialLayoutTier::FullPbr, false, false, true) => lit_view!(
-                PBR_VIEW_FULL_SCENE_STOCK_LIGHTING,
-                PBR_VIEW_FULL_SCENE_DIRECT_LIGHT,
-                PBR_VIEW_FULL_SCENE_INDIRECT_LIGHT,
-                PBR_VIEW_FULL_SCENE
-            ),
-            (MaterialLayoutTier::FullPbr, true, false, true) => lit_view!(
-                PBR_VIEW_FULL_CLOUD_SCENE_STOCK_LIGHTING,
-                PBR_VIEW_FULL_CLOUD_SCENE_DIRECT_LIGHT,
-                PBR_VIEW_FULL_CLOUD_SCENE_INDIRECT_LIGHT,
-                PBR_VIEW_FULL_CLOUD_SCENE
-            ),
-            (MaterialLayoutTier::FullPbr, false, true, true) => lit_view!(
-                PBR_VIEW_FULL_WIND_SCENE_STOCK_LIGHTING,
-                PBR_VIEW_FULL_WIND_SCENE_DIRECT_LIGHT,
-                PBR_VIEW_FULL_WIND_SCENE_INDIRECT_LIGHT,
-                PBR_VIEW_FULL_WIND_SCENE
-            ),
-            (MaterialLayoutTier::FullPbr, true, true, true) => lit_view!(
-                PBR_VIEW_FULL_CLOUD_WIND_SCENE_STOCK_LIGHTING,
-                PBR_VIEW_FULL_CLOUD_WIND_SCENE_DIRECT_LIGHT,
-                PBR_VIEW_FULL_CLOUD_WIND_SCENE_INDIRECT_LIGHT,
-                PBR_VIEW_FULL_CLOUD_WIND_SCENE
-            ),
-            (MaterialLayoutTier::LeanPbr, true, false, _) => lit_view!(
-                PBR_VIEW_LEAN_CLOUD_STOCK_LIGHTING,
-                PBR_VIEW_LEAN_CLOUD_DIRECT_LIGHT,
-                PBR_VIEW_LEAN_CLOUD_INDIRECT_LIGHT,
-                PBR_VIEW_LEAN_CLOUD
-            ),
-            (MaterialLayoutTier::LeanPbr, true, true, _) => lit_view!(
-                PBR_VIEW_LEAN_CLOUD_WIND_STOCK_LIGHTING,
-                PBR_VIEW_LEAN_CLOUD_WIND_DIRECT_LIGHT,
-                PBR_VIEW_LEAN_CLOUD_WIND_INDIRECT_LIGHT,
-                PBR_VIEW_LEAN_CLOUD_WIND
-            ),
-            (MaterialLayoutTier::LeanPbr, false, false, _) => lit_view!(
-                PBR_VIEW_LEAN_STOCK_LIGHTING,
-                PBR_VIEW_LEAN_DIRECT_LIGHT,
-                PBR_VIEW_LEAN_INDIRECT_LIGHT,
-                PBR_VIEW_LEAN
-            ),
-            (MaterialLayoutTier::LeanPbr, false, true, _) => lit_view!(
-                PBR_VIEW_LEAN_WIND_STOCK_LIGHTING,
-                PBR_VIEW_LEAN_WIND_DIRECT_LIGHT,
-                PBR_VIEW_LEAN_WIND_INDIRECT_LIGHT,
-                PBR_VIEW_LEAN_WIND
-            ),
-            (MaterialLayoutTier::UnlitCustom, _, false, _) => PBR_VIEW_UNLIT(),
-            (MaterialLayoutTier::UnlitCustom, _, true, _) => PBR_VIEW_UNLIT_WIND(),
-        };
+            self.hooks.direct_light_custom,
+            self.hooks.indirect_light_custom,
+        ));
         let suffix = &self.source[self.options.shader_base().len()..];
         [base, suffix].concat()
     }

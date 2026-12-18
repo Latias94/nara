@@ -1,7 +1,4 @@
-use std::{
-    any::{Any, TypeId},
-    collections::HashMap,
-};
+use std::any::Any;
 
 use nara_asset::Handle;
 use nara_ecs::World;
@@ -231,25 +228,112 @@ pub trait TargetPresentation: Default + 'static {
 
 type PresentationPublisher = fn(Box<dyn Any>, &World, &RenderFramePacket);
 
+/// Publishes each type once, in the order hooks first requested its snapshot.
 #[derive(Default)]
-pub struct TargetPresentations(HashMap<TypeId, (Box<dyn Any>, PresentationPublisher)>);
+pub struct TargetPresentations(Vec<(Box<dyn Any>, PresentationPublisher)>);
 
 impl TargetPresentations {
     pub fn snapshot<T: TargetPresentation>(&mut self) -> &mut T {
-        let (value, _) = self.0.entry(TypeId::of::<T>()).or_insert_with(|| {
-            (Box::<T>::default(), |value, world, frame| {
+        let index = self.0.iter().position(|(value, _)| value.is::<T>());
+        let index = index.unwrap_or_else(|| {
+            self.0.push((Box::<T>::default(), |value, world, frame| {
                 value
                     .downcast::<T>()
                     .expect("target presentation type")
                     .publish(world, frame);
-            })
+            }));
+            self.0.len() - 1
         });
-        value.downcast_mut().expect("target presentation type")
+        self.0[index]
+            .0
+            .downcast_mut()
+            .expect("target presentation type")
     }
 
     pub(super) fn publish(self, world: &World, frame: &RenderFramePacket) {
-        for (value, publish) in self.0.into_values() {
+        for (value, publish) in self.0 {
             publish(value, world, frame);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use super::*;
+    use crate::{
+        ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, gpu::RenderPassRegistry,
+        graph::PassId,
+    };
+    use nara_window::{Window, WindowResolution};
+
+    type Log = Rc<RefCell<Vec<u8>>>;
+
+    #[derive(Default)]
+    struct Snapshot<const ID: u8>(Log);
+
+    impl<const ID: u8> TargetPresentation for Snapshot<ID> {
+        fn publish(self, _: &World, _: &RenderFramePacket) {
+            self.0.borrow_mut().push(ID);
+        }
+    }
+
+    struct Overlay<const ID: u8>(Log);
+
+    impl<const ID: u8> RenderPass for Overlay<ID> {
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+
+        fn presentation_hook(&mut self) -> Option<&mut dyn RenderPresentationHook> {
+            Some(self)
+        }
+    }
+
+    impl<const ID: u8> RenderPresentationHook for Overlay<ID> {
+        fn collect_target_presentation(
+            &mut self,
+            _: &RenderFramePacket,
+            all: &mut TargetPresentations,
+        ) {
+            all.snapshot::<Snapshot<ID>>().0 = Rc::clone(&self.0);
+        }
+
+        fn on_presented(
+            &mut self,
+            _: &mut World,
+            _: &RenderFramePacket,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.borrow_mut().push(10 + ID);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn presentation_follows_overlay_registration_then_first_snapshot_request() {
+        let mut registry = RenderPassRegistry::default();
+        let log = Log::default();
+        registry
+            .register_overlay(PassId("third"), Overlay::<3>(log.clone()))
+            .unwrap();
+        registry
+            .register_overlay(PassId("first"), Overlay::<1>(log.clone()))
+            .unwrap();
+        registry
+            .register_overlay(PassId("again"), Overlay::<3>(log.clone()))
+            .unwrap();
+        let mut world = World::new();
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(source, 7, &views);
+        let mut window = Window::new("order", WindowResolution::new(64, 64));
+        window.id = WindowId::new(1);
+        builder.add_window(&window, true);
+        let frame = builder.build().unwrap();
+        let packet = &frame.packets()[0];
+        registry.on_submitted(&world, packet, None);
+        registry.on_presented(&mut world, packet).unwrap();
+        assert_eq!(*log.borrow(), [13, 11, 13, 3, 1]);
     }
 }
