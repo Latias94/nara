@@ -851,7 +851,7 @@ fn unused_bridge_removal_never_stalls_256_locals_or_consumes_a_search_slot() {
 
 #[test]
 fn bridge_edits_keep_2048_locals_moving_while_crossers_replan_in_batches() {
-    use nara_nav::{NavRepathConfig, NavStepMetrics3d, OffMeshLinkPolicy};
+    use nara_nav::{NavRepathConfig, NavStepMetrics3d, OffMeshLinkController3d, OffMeshLinkPolicy};
 
     let mut nav = banks();
     let direct = nav.add_off_mesh_link(bridge(1.), 0.).unwrap();
@@ -899,12 +899,15 @@ fn bridge_edits_keep_2048_locals_moving_while_crossers_replan_in_batches() {
     step(&mut app, 0);
     assert_moving(&app, &crossers);
 
-    assert!(
-        app.world_mut()
-            .unwrap()
-            .resource_mut::<NavMesh3dQuery>()
-            .set_off_mesh_link_policy(direct, OffMeshLinkPolicy::Closed)
-    );
+    let mut gate = OffMeshLinkController3d::new(direct);
+    gate.target_closed = true;
+    {
+        let mut query = app.world_mut().unwrap().resource_mut::<NavMesh3dQuery>();
+        let transition = gate.step_and_sync(&mut query, 1.0, 0);
+        assert_eq!(transition.current, OffMeshLinkPolicy::Closed);
+        assert_eq!(query.off_mesh_link_policy(direct), Some(transition.current));
+        assert!(!gate.sync_query(&mut query));
+    }
     for expected_pending in [32, 0] {
         step(&mut app, 32);
         let mut pending = 0;
@@ -921,12 +924,9 @@ fn bridge_edits_keep_2048_locals_moving_while_crossers_replan_in_batches() {
         assert_eq!(pending, expected_pending);
     }
 
-    assert!(
-        app.world_mut()
-            .unwrap()
-            .resource_mut::<NavMesh3dQuery>()
-            .set_off_mesh_link_policy(direct, OffMeshLinkPolicy::Open)
-    );
+    gate.target_closed = false;
+    assert_eq!(gate.step(1.0, 0).current, OffMeshLinkPolicy::Open);
+    assert!(gate.sync_query(&mut app.world_mut().unwrap().resource_mut::<NavMesh3dQuery>()));
     step(&mut app, 32);
 }
 

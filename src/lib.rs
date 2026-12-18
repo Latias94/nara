@@ -351,6 +351,7 @@ pub mod prelude {
         Spline3d, SurfaceAccumulationTargets3d, WindPhase3d, WorldOriginOffset3d,
         WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet, WorldWind3d,
         spatial::{Frustum, MorphWeights3d, ViewVisibility},
+        spline::{CorridorGrant, CorridorInterlock, SplineAdvanceResult, SplineFollower3d},
     };
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{

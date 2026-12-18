@@ -13,6 +13,8 @@ pub mod bake;
 #[cfg(all(feature = "3d", feature = "debug-draw"))]
 pub mod debug_draw;
 mod filter;
+#[cfg(feature = "3d")]
+mod gate;
 mod metrics;
 pub use metrics::NavStepMetrics;
 #[cfg(feature = "3d")]
@@ -56,6 +58,8 @@ pub use filter::{
     OffMeshLinkPolicy,
 };
 #[cfg(feature = "3d")]
+pub use gate::{OffMeshLinkController3d, OffMeshLinkGateTransition};
+#[cfg(feature = "3d")]
 pub use query::{
     NavMesh3dQuery, NavPath3d, NavPath3dResult, NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
 };
@@ -97,8 +101,9 @@ pub mod prelude {
         ActiveOffMeshLink3d, DirtyNavTiles, Nav3dPlugin, Nav3dUpdateSet, NavAgent3d,
         NavMesh3dAsset, NavMesh3dQuery, NavMeshTile3d, NavObstacle3d, NavObstacleShape3d,
         NavPath3d, NavPath3dResult, NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
-        NavStepMetrics3d, NavTileBaker, NavTileConfig, NavTileCoord, OffMeshLink3d, TiledNavMesh3d,
-        TiledNavMesh3dPlugin, TiledNavMeshBakeSettings,
+        NavStepMetrics3d, NavTileBaker, NavTileConfig, NavTileCoord, OffMeshLink3d,
+        OffMeshLinkController3d, OffMeshLinkGateTransition, TiledNavMesh3d, TiledNavMesh3dPlugin,
+        TiledNavMeshBakeSettings,
     };
     pub use crate::{
         MotionMode, NavAreaId, NavAreaMask, NavMeshError, NavPathStatus, NavQueryError,

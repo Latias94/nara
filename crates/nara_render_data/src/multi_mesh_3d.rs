@@ -75,6 +75,7 @@ pub struct MultiMesh3dInstances {
     history: DirtyRevisionHistory,
     geometry_revision: u64,
     geometry_history: DirtyRevisionHistory,
+    pending: Vec<(usize, MultiMesh3dInstance)>,
 }
 
 impl PartialEq for MultiMesh3dInstances {
@@ -108,6 +109,105 @@ impl MultiMesh3dInstances {
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn set_if_changed(
+        &mut self,
+        index: usize,
+        instance: MultiMesh3dInstance,
+    ) -> Result<bool, MultiMesh3dInstancesError> {
+        let old = self.slot(index)?;
+        if old == instance {
+            return Ok(false);
+        }
+        validate(index, Some(&old), &instance)?;
+        let revision = next_revision()?;
+        Arc::make_mut(&mut self.records)[index] = instance;
+        self.history
+            .record_indices(self.revision, std::iter::once(index));
+        self.revision = revision;
+        if old.transform != instance.transform || old.bounds != instance.bounds {
+            self.geometry_history
+                .record_indices(self.geometry_revision, std::iter::once(index));
+            self.geometry_revision = revision;
+        }
+        Ok(true)
+    }
+
+    fn slot(&self, index: usize) -> Result<MultiMesh3dInstance, MultiMesh3dInstancesError> {
+        self.records
+            .get(index)
+            .copied()
+            .ok_or(MultiMesh3dInstancesError::OutOfRange)
+    }
+
+    pub fn set_transform_if_changed(
+        &mut self,
+        index: usize,
+        transform: Affine3A,
+    ) -> Result<bool, MultiMesh3dInstancesError> {
+        let mut instance = self.slot(index)?;
+        instance.transform = transform;
+        self.set_if_changed(index, instance)
+    }
+
+    pub fn set_color_if_changed(
+        &mut self,
+        index: usize,
+        color: Vec4,
+    ) -> Result<bool, MultiMesh3dInstancesError> {
+        let mut instance = self.slot(index)?;
+        instance.color = color;
+        self.set_if_changed(index, instance)
+    }
+
+    /// Streams a single pass into reusable scratch for changed slots only. Invalid
+    /// input leaves both records and revisions intact. Publishes at most one edit.
+    pub fn sync_slots<I>(
+        &mut self,
+        start: usize,
+        instances: I,
+    ) -> Result<usize, MultiMesh3dInstancesError>
+    where
+        I: IntoIterator<Item = MultiMesh3dInstance>,
+    {
+        if start > self.records.len() {
+            return Err(MultiMesh3dInstancesError::OutOfRange);
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        for (index, instance) in (start..).zip(instances) {
+            let old = self.slot(index)?;
+            if old != instance {
+                validate(index, Some(&old), &instance)?;
+                pending.push((index, instance));
+            }
+        }
+        let count = pending.len();
+        if count > 0 {
+            let revision = next_revision()?;
+            let mut geometry = pending
+                .iter()
+                .filter_map(|&(index, instance)| {
+                    let old = self.records[index];
+                    (old.transform != instance.transform || old.bounds != instance.bounds)
+                        .then_some(index)
+                })
+                .peekable();
+            if geometry.peek().is_some() {
+                self.geometry_history
+                    .record_indices(self.geometry_revision, geometry);
+                self.geometry_revision = revision;
+            }
+            self.history
+                .record_indices(self.revision, pending.iter().map(|&(index, _)| index));
+            self.revision = revision;
+            let records = Arc::make_mut(&mut self.records);
+            for (index, instance) in pending.drain(..) {
+                records[index] = instance;
+            }
+        }
+        self.pending = pending;
+        Ok(count)
     }
 
     /// Replaces a range in place without changing the instance identities or count.
@@ -536,6 +636,76 @@ mod tests {
 
     thread_local! {
         pub(super) static TRANSFORM_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn streamed_slots_preserve_idle_storage_and_coalesce_changes() {
+        let base = MultiMesh3dInstance::default();
+        let mut data = MultiMesh3dInstances::new(vec![base; 512]).unwrap();
+        let original = data.clone();
+        let before = data.revision();
+        assert!(!data.set_if_changed(0, base).unwrap());
+        assert_eq!(data.sync_slots(0, [base; 512]), Ok(0));
+        assert_eq!(data.revision(), before);
+        assert!(data.dirty_spans_since(before).is_empty());
+        assert!(data.geometry_spans_since(before).is_empty());
+        assert!(std::ptr::eq(data.as_slice(), original.as_slice()));
+
+        let moved = MultiMesh3dInstance {
+            transform: Affine3A::from_translation(nara_core::Vec3::X),
+            ..base
+        };
+        let stream = (0..512).map(|index| if index < 256 { moved } else { base });
+        assert_eq!(data.sync_slots(0, stream), Ok(256));
+        assert_eq!(
+            data.dirty_spans_since(before),
+            std::iter::once(0..256).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            data.geometry_spans_since(before),
+            data.dirty_spans_since(before)
+        );
+        assert_eq!(original.as_slice()[0], base);
+        let scratch = data.pending.as_ptr();
+        let storage = data.as_slice().as_ptr();
+        assert_eq!(data.sync_slots(0, [base; 256]), Ok(256));
+        assert_eq!(data.pending.as_ptr(), scratch);
+        assert_eq!(data.as_slice().as_ptr(), storage);
+    }
+
+    #[test]
+    fn slot_edits_separate_geometry_and_appearance_and_reject_partial_writes() {
+        use MultiMesh3dInstancesError::{InvalidInstance, OutOfRange};
+        let base = MultiMesh3dInstance::default();
+        let mut data = MultiMesh3dInstances::new(vec![base; 6]).unwrap();
+        let before = data.revision();
+        let tint = MultiMesh3dInstance {
+            color: Vec4::X,
+            ..base
+        };
+        assert_eq!(data.set_if_changed(6, base), Err(OutOfRange));
+        assert_eq!(data.set_color_if_changed(6, Vec4::X), Err(OutOfRange));
+        assert_eq!(data.sync_slots(usize::MAX, []), Err(OutOfRange));
+        assert_eq!(data.sync_slots(5, [tint, base]), Err(OutOfRange));
+        let invalid = MultiMesh3dInstance {
+            custom: Vec4::NAN,
+            ..base
+        };
+        assert_eq!(data.sync_slots(2, [tint, invalid]), Err(InvalidInstance(3)));
+        assert_eq!(data.revision(), before);
+        assert_eq!(data.as_slice(), &[base; 6]);
+        assert_eq!(data.sync_slots(1, [tint, base, tint, tint]), Ok(3));
+        assert_eq!(data.dirty_spans_since(before), [1..2, 3..5]);
+        assert!(!data.set_color_if_changed(1, Vec4::X).unwrap());
+        assert!(data.set_color_if_changed(1, Vec4::Y).unwrap());
+        assert_eq!(data.geometry_revision(), before);
+        let transform = Affine3A::from_translation(nara_core::Vec3::Y);
+        assert!(data.set_transform_if_changed(2, transform).unwrap());
+        assert!(!data.set_transform_if_changed(2, transform).unwrap());
+        assert_eq!(
+            data.geometry_spans_since(before).as_slice(),
+            std::slice::from_ref(&(2..3))
+        );
     }
 
     #[test]

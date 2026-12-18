@@ -11,7 +11,24 @@ const MAX_TOTAL_SPANS: usize = 2_048;
 #[derive(Clone, Debug)]
 struct Edit {
     previous: u64,
-    spans: Arc<[Range<usize>]>,
+    spans: EditSpans,
+}
+
+#[derive(Clone, Debug)]
+enum EditSpans {
+    Single(Range<usize>),
+    Multiple(Arc<[Range<usize>]>),
+}
+
+impl std::ops::Deref for EditSpans {
+    type Target = [Range<usize>];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Single(span) => std::slice::from_ref(span),
+            Self::Multiple(spans) => spans,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -27,10 +44,40 @@ struct HistoryInner {
 pub(crate) struct DirtyRevisionHistory(Arc<HistoryInner>);
 
 impl DirtyRevisionHistory {
+    pub(crate) fn record_indices(
+        &mut self,
+        previous: u64,
+        mut indices: impl Iterator<Item = usize>,
+    ) {
+        let Some(first) = indices.next() else {
+            return;
+        };
+        let mut run = first..first + 1;
+        let mut spans = Vec::new();
+        for index in indices {
+            if index == run.end {
+                run.end += 1;
+            } else {
+                spans.push(run);
+                run = index..index + 1;
+            }
+        }
+        if spans.is_empty() {
+            self.push(previous, EditSpans::Single(run));
+        } else {
+            spans.push(run);
+            self.record(previous, spans);
+        }
+    }
+
     pub(crate) fn record(&mut self, previous: u64, spans: Vec<Range<usize>>) {
         debug_assert!(!spans.is_empty());
         // Coalesce only the retained copy, after applying the exact write set.
         let spans = coalesce_spans(spans, MAX_STORED_SPANS);
+        self.push(previous, EditSpans::Multiple(spans.into()));
+    }
+
+    fn push(&mut self, previous: u64, spans: EditSpans) {
         let added = spans.len();
         let inner = Arc::make_mut(&mut self.0);
         while !inner.edits.is_empty()
@@ -41,10 +88,7 @@ impl DirtyRevisionHistory {
             }
         }
         inner.total_spans += added;
-        inner.edits.push_back(Edit {
-            previous,
-            spans: spans.into(),
-        });
+        inner.edits.push_back(Edit { previous, spans });
     }
 
     // Revision numbers are global, so gaps and sibling snapshots are possible.

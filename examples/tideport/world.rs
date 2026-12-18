@@ -17,9 +17,6 @@ pub struct TideportWorld {
     pub camera: Entity,
 }
 
-#[derive(Resource, Clone, Copy, Debug)]
-pub struct BridgeNavLink(pub OffMeshLinkId);
-
 #[derive(Component, Clone, Copy, Debug)]
 pub struct TideportCamera {
     pub preset: u8,
@@ -135,6 +132,19 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
         ))
         .id();
 
+    install_navigation(world)?;
+    let handles = TideportWorld {
+        water,
+        clouds,
+        sky,
+        wind,
+        camera,
+    };
+    world.insert_resource(handles);
+    Ok(handles)
+}
+
+pub fn install_navigation(world: &mut World) -> DemoResult {
     let nav = NavMesh3dAsset::new(
         vec![
             Vec3::new(-82.0, 0.0, -46.0),
@@ -162,16 +172,8 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
     )?;
     world.insert_resource(nav_query);
     world.insert_resource(NavRepathConfig::new(32));
-    world.insert_resource(BridgeNavLink(bridge_link));
-    let handles = TideportWorld {
-        water,
-        clouds,
-        sky,
-        wind,
-        camera,
-    };
-    world.insert_resource(handles);
-    Ok(handles)
+    world.insert_resource(crate::simulation::TideportSimulation::new(bridge_link));
+    Ok(())
 }
 
 struct Props {

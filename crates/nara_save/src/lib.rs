@@ -22,6 +22,7 @@ mod record;
     all(test, not(target_arch = "wasm32"))
 ))]
 mod resilient_web;
+mod snapshot;
 mod store;
 mod wire;
 
@@ -36,6 +37,9 @@ pub use record::{PreparedSaveCommit, SaveSlotRecord, VerifiedSavePrimary};
 pub use resilient_web::{
     ResilientWebSaveBackend, WebSaveBackendKind, WebSaveInstallError, WebSaveStatus,
     install_web_save_backend,
+};
+pub use snapshot::{
+    SnapshotRecord, SnapshotRecords, decode_typed_snapshot, round_trip_typed_snapshot,
 };
 pub use store::{LoadedSave, LoadedSaveSlot, SaveStore};
 pub use wire::{
@@ -59,7 +63,8 @@ pub mod prelude {
     };
     pub use crate::{
         LoadedSave, SaveBackend, SaveCommitReceipt, SaveError, SaveLimits, SaveRevision,
-        SaveSlotKey, SaveStore,
+        SaveSlotKey, SaveStore, SnapshotRecord, SnapshotRecords, decode_typed_snapshot,
+        round_trip_typed_snapshot,
     };
 }
 
@@ -382,6 +387,8 @@ pub enum SaveError {
     },
     #[error("schema version {0} is outside the NSAV range of 1..=65535")]
     InvalidSchemaVersion(u32),
+    #[error("snapshot record at index {0} does not have a strictly increasing ID")]
+    InvalidRecordOrder(usize),
     #[error("save schema version {found} does not match expected version {expected}")]
     SchemaVersionMismatch { expected: u16, found: u16 },
     #[error("save schema hash does not match the requested Postcard schema")]

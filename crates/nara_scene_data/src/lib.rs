@@ -30,3 +30,4 @@ pub use lifecycle::{DespawnAfter, RetainExpiredFixedEntities, Tags};
 pub use name::Name;
 pub use nara_app::SpatialDiscontinuity;
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};
+pub use spline::{CorridorGrant, CorridorInterlock, SplineAdvanceResult, SplineFollower3d};

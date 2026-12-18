@@ -52,12 +52,6 @@ pub struct ResidentRecord {
     pub route_progress: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SimLodResident {
-    pub record: ResidentRecord,
-    pub next_tick_seconds: f32,
-}
-
 #[derive(Component, Clone, Copy, Debug)]
 pub struct ResidentMarker;
 
@@ -174,18 +168,6 @@ pub fn reconcile_for_focus(world: &mut World, focus_bank: u8) {
             world.resource_mut::<ResidentEntities>().entities[index] = None;
         }
     }
-}
-
-pub fn abstracted_residents(simulation: &TideportSimulation) -> Vec<SimLodResident> {
-    simulation
-        .residents
-        .iter()
-        .filter(|record| record.tier == TIER_ABSTRACTED)
-        .map(|record| SimLodResident {
-            record: *record,
-            next_tick_seconds: 2.0,
-        })
-        .collect()
 }
 
 pub fn live_count(simulation: &TideportSimulation) -> usize {
