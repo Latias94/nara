@@ -21,8 +21,10 @@ use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 #[derive(Component)]
 struct Hydrated<S: Component, T: Component> {
     generation: u64,
+    source: S,
     source_revision: Tick,
-    components: PhantomData<(S, T)>,
+    owns_component: bool,
+    target: PhantomData<T>,
 }
 
 #[derive(Default)]
@@ -170,7 +172,17 @@ fn hydrate_terrains(world: &mut World, heightfields: &mut Heightfields, request_
     );
 }
 
-fn hydrate_source<S: Component, T: Component>(
+fn clear_source<S: Component, T: Component>(world: &mut World, entity: Entity) {
+    let mut entity = world.entity_mut(entity);
+    if entity
+        .take::<Hydrated<S, T>>()
+        .is_some_and(|state| state.owns_component)
+    {
+        entity.remove::<T>();
+    }
+}
+
+fn hydrate_source<S: Component + Clone + PartialEq, T: Component>(
     world: &mut World,
     heightfields: &mut Heightfields,
     request_missing: bool,
@@ -183,7 +195,7 @@ fn hydrate_source<S: Component, T: Component>(
         .iter(world)
         .collect();
     for entity in removed {
-        world.entity_mut(entity).remove::<(T, Hydrated<S, T>)>();
+        clear_source::<S, T>(world, entity);
     }
     let sources: Vec<_> = world
         .query::<(Entity, Ref<S>)>()
@@ -202,29 +214,33 @@ fn hydrate_source<S: Component, T: Component>(
         });
         let Some(asset) = asset else {
             if world.get::<Hydrated<S, T>>(entity).is_some() {
-                world.entity_mut(entity).remove::<(T, Hydrated<S, T>)>();
+                clear_source::<S, T>(world, entity);
             }
             continue;
         };
         let generation = asset.generation();
-        if world.get::<T>(entity).is_some()
-            && world.get::<Hydrated<S, T>>(entity).is_some_and(|current| {
-                current.generation == generation && current.source_revision == source_revision
-            })
-        {
+        let Some(source) = world.get::<S>(entity) else {
+            continue;
+        };
+        let current = world.get::<Hydrated<S, T>>(entity);
+        // Tick equality also covers unchanged NaN values. Equal reinsertions can have a
+        // different tick without changing the authored settings.
+        if current.is_some_and(|state| {
+            state.generation == generation
+                && (state.source_revision == source_revision || state.source == *source)
+        }) {
             continue;
         }
-        if let Some(source) = world.get::<S>(entity) {
-            let value = construct(asset, source, world.get::<T>(entity));
-            world.entity_mut(entity).insert((
-                value,
-                Hydrated::<S, T> {
-                    generation,
-                    source_revision,
-                    components: PhantomData,
-                },
-            ));
-        }
+        let live = world.get::<T>(entity);
+        let value = construct(asset, source, live);
+        let state = Hydrated::<S, T> {
+            generation,
+            source: source.clone(),
+            source_revision,
+            owns_component: live.is_none() || current.is_some_and(|state| state.owns_component),
+            target: PhantomData,
+        };
+        world.entity_mut(entity).insert((value, state));
     }
 }
 
@@ -297,5 +313,66 @@ pub(crate) fn request_product<T: Asset>(
         let _ = world
             .resource_mut::<AssetServer>()
             .load_product::<T>(reference);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_core::Vec2;
+
+    #[test]
+    fn terrain_and_foliage_keep_runtime_edits_and_independent_ownership() {
+        let mut world = World::new();
+        world.init_resource::<AssetServer>();
+        world.init_resource::<Assets<Heightfield3dAsset>>();
+        world.init_resource::<Heightfields>();
+        let id = "0193f990-1111-7000-8000-000000000001".parse().unwrap();
+        let product = AssetProductRef::primary(id);
+        let handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_product::<Heightfield3dAsset>(product)
+            .unwrap();
+        let asset = Heightfield3dAsset::flat(3, 4, Vec2::splat(12.0), 2.0).unwrap();
+        world
+            .resource_mut::<Assets<Heightfield3dAsset>>()
+            .insert(handle, asset.clone());
+        let sources = (
+            Terrain3dSource {
+                heightfield: Some(product),
+                ..Default::default()
+            },
+            FoliageField3dSource {
+                heightfield: Some(product),
+                ..Default::default()
+            },
+        );
+        let owned = world.spawn(sources.clone()).id();
+        let runtime = world
+            .spawn((
+                sources.clone(),
+                Terrain3d::new(asset.clone()),
+                FoliageField3d::new(Arc::new(asset)),
+            ))
+            .id();
+        hydrate(&mut world);
+        for entity in [owned, runtime] {
+            world.get_mut::<Terrain3d>(entity).unwrap().settings.lod_rings = 4;
+            world.get_mut::<FoliageField3d>(entity).unwrap().settings.seed = 42;
+            world.entity_mut(entity).insert(sources.clone());
+        }
+        hydrate(&mut world);
+        for entity in [owned, runtime] {
+            assert_eq!(world.get::<Terrain3d>(entity).unwrap().settings.lod_rings, 4);
+            assert_eq!(world.get::<FoliageField3d>(entity).unwrap().settings.seed, 42);
+            world
+                .entity_mut(entity)
+                .remove::<(Terrain3dSource, FoliageField3dSource)>();
+        }
+        hydrate(&mut world);
+        for entity in [owned, runtime] {
+            assert_eq!(world.get::<Terrain3d>(entity).is_some(), entity == runtime);
+            assert_eq!(world.get::<FoliageField3d>(entity).is_some(), entity == runtime);
+        }
     }
 }

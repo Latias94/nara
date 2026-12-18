@@ -5,12 +5,22 @@ use std::collections::VecDeque;
 use nara_app::VirtualTime;
 use nara_core::{Color, Vec2};
 use nara_ecs::{Commands, Component, Entity, Query, Res, With, Without};
-pub use nara_render_data::Trail2d;
+pub use nara_render_data::{LifetimeRamp, Trail2d};
 use nara_scene::spatial::GlobalTransform2d;
 
 use crate::particles::{ParallaxAnchor2d, ParallaxHistory};
 
 pub const MAX_POINTS_PER_TRAIL: usize = 256;
+
+/// Optional curves on the same entity as a [`Trail2d`]. Each continuous strip runs from
+/// 0 at its newest point to 1 at its oldest, with equal steps between samples.
+/// Width and RGBA stops multiply the age-interpolated width and tint. A missing curve keeps
+/// that channel's original age-based interpolation between the two authored endpoints.
+#[derive(Component, Clone, Debug, Default, PartialEq)]
+pub struct Trail2dRamps {
+    pub width_ramp: Option<LifetimeRamp<f32>>,
+    pub color_ramp: Option<LifetimeRamp<Color>>,
+}
 
 /// The sampled path of a [`Trail2d`], owned by the sprite renderer.
 #[derive(Debug, Default, Component)]
@@ -87,18 +97,42 @@ impl Trail2dState {
     pub(crate) fn segments<'a>(
         &'a self,
         trail: &'a Trail2d,
+        ramps: Option<&'a Trail2dRamps>,
     ) -> impl Iterator<Item = [TrailVertex; 2]> + 'a {
+        let mut tail = 0;
+        let mut head = 0;
         (1..self.points.len()).filter_map(move |end| {
             if self.points[end].break_before {
+                tail = end;
                 return None;
             }
-            let start = self.vertex(trail, end - 1);
-            let end = self.vertex(trail, end);
+            if ramps.is_some() && end > head {
+                head = end;
+                while head + 1 < self.points.len() && !self.points[head + 1].break_before {
+                    head += 1;
+                }
+            }
+            let vertex = |index| {
+                let t = if head > tail {
+                    (head - index) as f32 / (head - tail) as f32
+                } else {
+                    0.0
+                };
+                self.vertex(trail, ramps, index, t)
+            };
+            let start = vertex(end - 1);
+            let end = vertex(end);
             (start.half_width > 0.0 || end.half_width > 0.0).then_some([start, end])
         })
     }
 
-    fn vertex(&self, trail: &Trail2d, index: usize) -> TrailVertex {
+    fn vertex(
+        &self,
+        trail: &Trail2d,
+        ramps: Option<&Trail2dRamps>,
+        index: usize,
+        t: f32,
+    ) -> TrailVertex {
         let point = &self.points[index];
         let sample = |point: &TrailPoint| (point.position, point.parallax_anchor);
         let previous = index
@@ -111,14 +145,29 @@ impl Trail2dState {
             .filter(|next| !next.break_before)
             .map(sample);
         let progress = (point.age / trail.lifetime).clamp(0.0, 1.0);
-        let width = finite_width(trail.width_start) * (1.0 - progress)
+        let base_width = finite_width(trail.width_start) * (1.0 - progress)
             + finite_width(trail.width_end) * progress;
+        let width = ramps
+            .and_then(|ramps| ramps.width_ramp.as_ref())
+            .map_or(base_width, |ramp| finite_width(base_width * ramp.sample(t)));
+        let base_color = trail.color_start.lerp(trail.color_end, progress);
+        let color = if let Some(ramp) = ramps.and_then(|ramps| ramps.color_ramp.as_ref()) {
+            let stop = ramp.sample(t);
+            Color::rgba(
+                base_color.r * stop.r,
+                base_color.g * stop.g,
+                base_color.b * stop.b,
+                base_color.a * stop.a,
+            )
+        } else {
+            base_color
+        };
         TrailVertex {
             center: point.position,
             half_width: 0.5 * width,
             previous,
             next,
-            color: trail.color_start.lerp(trail.color_end, progress),
+            color,
             parallax_anchor: point.parallax_anchor,
         }
     }
@@ -209,6 +258,60 @@ pub(crate) fn record_trails(
     }
     for entity in &orphans {
         commands.entity(entity).try_remove::<Trail2dState>();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ramped_vertices_follow_each_strip_and_missing_curves_keep_age_interpolation() {
+    let tint = Color::rgba(0.5, 0.25, 1.0, 0.5);
+    let trail = Trail2d::default()
+        .with_lifetime(1.0)
+        .with_width(8.0, 4.0)
+        .with_color(tint, Color::TRANSPARENT);
+    let mut state = Trail2dState::default();
+    for i in 0..6 {
+        if i == 3 {
+            state.recording = false;
+        }
+        state.advance(&trail, Vec2::X * (i * 8) as f32, 0.125, Default::default);
+    }
+    let ramps = Trail2dRamps {
+        width_ramp: Some(LifetimeRamp::from_stops([(0.0, 0.5), (0.5, 2.0), (1.0, 0.25)])),
+        color_ramp: Some(LifetimeRamp::from_stops([
+            (0.0, Color::WHITE),
+            (0.5, Color::GREEN.with_alpha(0.5)),
+            (1.0, Color::RED),
+        ])),
+    };
+    let segments: Vec<_> = state.segments(&trail, Some(&ramps)).collect();
+    assert_eq!(segments.len(), 4);
+    for (strip, pair) in segments.chunks_exact(2).enumerate() {
+        let [tail, mid] = pair[0];
+        let [shared, head] = pair[1];
+        assert_eq!(mid, shared);
+        let widths = [[1.625, 6.0, 0.6875], [2.0, 7.5, 0.875]][strip];
+        let colors = [
+            [
+                Color::rgba(0.3125, 0.15625, 0.625, 0.3125),
+                Color::rgba(0.0, 0.125, 0.0, 0.125),
+                Color::rgba(0.1875, 0.0, 0.0, 0.1875),
+            ],
+            [
+                Color::rgba(0.5, 0.25, 1.0, 0.5),
+                Color::rgba(0.0, 0.21875, 0.0, 0.21875),
+                Color::rgba(0.375, 0.0, 0.0, 0.375),
+            ],
+        ][strip];
+        assert_eq!([head.half_width, mid.half_width, tail.half_width], widths);
+        assert_eq!([head.color, mid.color, tail.color], colors);
+    }
+    let empty = Trail2dRamps::default();
+    for ramps in [None, Some(&empty)] {
+        let [mid, head] = state.segments(&trail, ramps).last().unwrap();
+        assert_eq!(head.half_width, 4.0);
+        assert_eq!(mid.half_width, 3.75);
+        assert_eq!(mid.color, tint.lerp(Color::TRANSPARENT, 0.125));
     }
 }
 

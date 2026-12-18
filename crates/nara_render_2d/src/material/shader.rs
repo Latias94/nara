@@ -39,7 +39,7 @@ mod cooked;
 mod interface;
 
 pub use cooked::CookedSpriteShaderError;
-pub(super) use cooked::decode_cooked_sprite_shader;
+pub(super) use cooked::{decode_cooked_sprite_shader, decode_with_interface};
 #[cfg(feature = "shader-reflect")]
 pub use cooked::encode_cooked_sprite_shader;
 #[cfg(feature = "shader-reflect")]
@@ -666,8 +666,11 @@ fn validate_texture(
         || !is_sampled_texture(&module.types[variable.ty].inner)
     {
         return Err(ShaderCompileError::Interface(
-            "texture binding must match its declared name and float-sampled, non-arrayed, non-multisampled 2D type"
-                .to_owned(),
+            concat!(
+                "texture binding must match its declared name and float-sampled, non-arrayed, ",
+                "non-multisampled 2D type"
+            )
+            .to_owned(),
         ));
     }
     Ok(())

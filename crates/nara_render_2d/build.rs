@@ -162,8 +162,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn write_sprite_shader_metadata(resolver: &MultiRootResolver) -> Result<(), Box<dyn Error>> {
-    use sprite_shader_format::{encode, program_digests, stock_base_fingerprint};
-
     const HOOK: &str = include_str!("tests/fixtures/sprite_hook.txt");
     println!("cargo:rerun-if-changed=tests/fixtures/sprite_hook.txt");
     let variants = [FLAT_MATERIAL, NORMAL_MATERIAL, FORWARD_MATERIAL];
@@ -173,12 +171,84 @@ fn write_sprite_shader_metadata(resolver: &MultiRootResolver) -> Result<(), Box<
     let [flat, normal, forward] = bases;
     let (flat, normal, forward) = (flat?, normal?, forward?);
     let bases = [flat.as_str(), normal.as_str(), forward.as_str()];
+    write_hook(
+        &out,
+        bases,
+        "sprite_shader_fixture",
+        HOOK,
+        &[(SPRITE_COLOR_FIELD, "vec4<f32>")],
+    )?;
+    write_combat_hooks(&out, bases)
+}
+
+fn write_combat_hooks(out: &std::path::Path, bases: [&str; 3]) -> Result<(), Box<dyn Error>> {
+    use nara_shader_build::wesl::{WeslSource, lower};
+
+    // Match the field order of the typed MaterialParameters in material::combat_fx.
+    const COLOR: &str = "vec4<f32>";
+    const UV: &str = "vec2<f32>";
+    type Fields = &'static [(&'static str, &'static str)];
+    const EFFECTS: &[(&str, Fields)] = &[
+        ("flash_white", &[("flash_color", COLOR), ("flash_amount", "f32")]),
+        ("outline", &[("outline_color", COLOR), ("thickness_uv", UV)]),
+        (
+            "dissolve",
+            &[("progress", "f32"), ("edge_width", "f32"), ("edge_color", COLOR)],
+        ),
+        (
+            "hsv_shift",
+            &[
+                ("hue_shift", "f32"),
+                ("saturation_scale", "f32"),
+                ("value_scale", "f32"),
+            ],
+        ),
+        ("uv_scroll", &[("uv_offset", UV), ("uv_scale", UV)]),
+        (
+            "back_buffer_distort",
+            &[
+                ("strength", "f32"),
+                ("ripple_freq", "f32"),
+                ("phase", "f32"),
+                ("tint", COLOR),
+            ],
+        ),
+    ];
+    for &(name, fields) in EFFECTS {
+        let path = format!("shaders/render2d/combat/{name}.wesl");
+        println!("cargo:rerun-if-changed={path}");
+        let source = fs::read_to_string(&path)?;
+        let hook = lower(
+            WeslSource::new(&path, &source),
+            &[],
+            |_| true,
+            |path, _| Err(format!("unexpected combat hook import {path}")),
+            false,
+        )?;
+        write_hook(out, bases, name, hook.wgsl(), fields)?;
+    }
+    Ok(())
+}
+
+fn write_hook(
+    out: &std::path::Path,
+    bases: [&str; 3],
+    name: &str,
+    hook: &str,
+    fields: &[(&str, &str)],
+) -> Result<(), Box<dyn Error>> {
+    use sprite_shader_format::{encode, program_digests, stock_base_fingerprint};
+    use std::fmt::Write;
+
+    let mut members = String::new();
+    for (field, ty) in fields {
+        writeln!(members, "    {field}: {ty},")?;
+    }
     let programs = bases.map(|base| {
-        // Match the runtime assembly of the fixed one-field sprite declaration.
         format!(
-            "{base}\nstruct MaterialParameters {{\n    {SPRITE_COLOR_FIELD}: vec4<f32>,\n}};\n\n\
+            "{base}\nstruct MaterialParameters {{\n{members}}};\n\n\
              @group({MATERIAL_BIND_GROUP}) @binding({MATERIAL_UNIFORM_BINDING})\n\
-             var<uniform> material_parameters: MaterialParameters;\n\n{HOOK}\n"
+             var<uniform> material_parameters: MaterialParameters;\n\n{hook}\n"
         )
     });
     let [flat, normal, forward] = programs.each_ref().map(String::as_str);
@@ -188,16 +258,15 @@ fn write_sprite_shader_metadata(resolver: &MultiRootResolver) -> Result<(), Box<
         validate_wgsl(&parse_wgsl(source)?, source)?;
     }
     let interface =
-        shader_interface::interface_digest(&module, [SPRITE_COLOR_FIELD].into_iter(), |_| None)?;
-    let stock_base = stock_base_fingerprint(bases);
-    let fixture = encode(
-        HOOK,
-        &stock_base,
+        shader_interface::interface_digest(&module, fields.iter().map(|field| field.0), |_| None)?;
+    let product = encode(
+        hook,
+        &stock_base_fingerprint(bases),
         &interface,
         &program_digests([flat, normal, forward]),
     )
-    .ok_or("sprite shader fixture exceeds the cooked format size limit")?;
-    fs::write(out.join("sprite_interface.blake3"), interface)?;
-    fs::write(out.join("sprite_shader_fixture.ns2s"), fixture)?;
+    .ok_or("sprite shader exceeds the cooked format size limit")?;
+    fs::write(out.join(format!("{name}.blake3")), interface)?;
+    fs::write(out.join(format!("{name}.ns2s")), product)?;
     Ok(())
 }

@@ -1,6 +1,8 @@
 //! Shared sampling/alpha policy and admitted 2D material declarations, values and Shader artifacts.
 
 #[cfg(feature = "material")]
+pub mod combat_fx;
+#[cfg(feature = "material")]
 mod declaration;
 #[cfg(feature = "material")]
 mod library;
@@ -80,7 +82,7 @@ pub mod prelude {
         MaterialBindings, MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
         MaterialParameterValue, MaterialParameterValues, MaterialParameters,
         MaterialShaderArtifact, MaterialTextureDeclaration, MaterialUniformField,
-        ShaderCompileError,
+        ShaderCompileError, combat_fx,
     };
     #[cfg(feature = "shader-reflect")]
     pub use crate::material::{Material2dLibrary, MaterialUpdateError, PreparedMaterial2dUpdate};

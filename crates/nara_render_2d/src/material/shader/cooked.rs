@@ -23,7 +23,7 @@ use nara_render_core::shader::MAX_SHADER_SOURCE_BYTES;
 static STOCK_BASE: LazyLock<[u8; 32]> =
     LazyLock::new(|| stock_base_fingerprint(stock_material_bases()));
 const SPRITE_INTERFACE: &[u8; 32] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/sprite_interface.blake3"));
+    include_bytes!(concat!(env!("OUT_DIR"), "/sprite_shader_fixture.blake3"));
 
 /// Compiles a sprite hook WGSL source and encodes the validated NS2S product for Cook.
 ///
@@ -34,7 +34,7 @@ pub fn encode_cooked_sprite_shader(source: &str) -> Result<Vec<u8>, SpriteMateri
     let declaration = sprite_material_declaration()?;
     let programs = AssembledMaterialShaders::new(&declaration, source)?;
     let interface = programs.validate(&declaration, compile_wgsl)?;
-    check_interface(&interface)?;
+    check_interface(&interface, SPRITE_INTERFACE)?;
     Ok(encode(source, &STOCK_BASE, &interface, &programs.digests())
         .ok_or(CookedSpriteShaderError::SourceLength)?)
 }
@@ -42,6 +42,14 @@ pub fn encode_cooked_sprite_shader(source: &str) -> Result<Vec<u8>, SpriteMateri
 pub(in crate::material) fn decode_cooked_sprite_shader(
     declaration: &Material2dDeclaration,
     bytes: &[u8],
+) -> Result<MaterialShaderArtifact, CookedSpriteShaderError> {
+    decode_with_interface(declaration, bytes, SPRITE_INTERFACE)
+}
+
+pub(in crate::material) fn decode_with_interface(
+    declaration: &Material2dDeclaration,
+    bytes: &[u8],
+    expected: &[u8; 32],
 ) -> Result<MaterialShaderArtifact, CookedSpriteShaderError> {
     let (header, source) = bytes
         .split_first_chunk::<HEADER_BYTES>()
@@ -71,7 +79,7 @@ pub(in crate::material) fn decode_cooked_sprite_shader(
     if stock_base != &*STOCK_BASE {
         return Err(CookedSpriteShaderError::StockBase);
     }
-    check_interface(interface)?;
+    check_interface(interface, expected)?;
     let programs = AssembledMaterialShaders::new(declaration, source)?;
     let digests = programs.digests();
     for ((variant, stored), actual) in [("flat", flat), ("normal", normal), ("forward", forward)]
@@ -83,13 +91,13 @@ pub(in crate::material) fn decode_cooked_sprite_shader(
         }
     }
     #[cfg(feature = "shader-reflect")]
-    check_interface(&programs.validate(declaration, compile_wgsl)?)?;
+    check_interface(&programs.validate(declaration, compile_wgsl)?, expected)?;
 
     Ok(programs.into_artifact(source, digests[0], *interface))
 }
 
-fn check_interface(digest: &[u8; 32]) -> Result<(), CookedSpriteShaderError> {
-    if digest != SPRITE_INTERFACE {
+fn check_interface(digest: &[u8; 32], expected: &[u8; 32]) -> Result<(), CookedSpriteShaderError> {
+    if digest != expected {
         return Err(CookedSpriteShaderError::InterfaceDigest);
     }
     Ok(())

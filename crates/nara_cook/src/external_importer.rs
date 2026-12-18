@@ -166,6 +166,7 @@ impl ToolRun {
 #[derive(Clone)]
 pub struct ExternalImporterBridge {
     spec: CommandSpec,
+    scratch_dir: Option<PathBuf>,
     fingerprint: String,
     extensions: Vec<&'static str>,
     run: ToolRun,
@@ -209,10 +210,40 @@ impl ExternalImporterBridge {
         let extensions = intern_extensions(std::mem::take(&mut spec.extensions))?;
         Ok(Self {
             spec,
+            scratch_dir: None,
             fingerprint,
             extensions,
             run,
         })
+    }
+
+    /// Selects the parent for private per-import directories. Without an override,
+    /// Cook uses NARA_COOK_SCRATCH_DIR, then the system temporary directory.
+    #[must_use]
+    pub fn with_scratch_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.scratch_dir = Some(directory.into());
+        self
+    }
+
+    fn stage(&self, name: &str, bytes: &[u8]) -> io::Result<tempfile::TempDir> {
+        let parent = self
+            .scratch_dir
+            .clone()
+            .or_else(|| {
+                std::env::var_os("NARA_COOK_SCRATCH_DIR")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        // The tool changes its working directory, so request paths must be absolute.
+        let parent = std::path::absolute(parent)?;
+        fs::create_dir_all(&parent)?;
+        let work = private_tempdir_in(&parent, "nara-import-")?;
+        fs::create_dir(work.path().join("out"))?;
+        let input = work.path().join("in");
+        fs::create_dir(&input)?;
+        fs::write(input.join(source_basename(name)), bytes)?;
+        Ok(work)
     }
 
     pub fn cancellation(&self) -> Arc<AtomicBool> {
@@ -240,26 +271,25 @@ impl ExternalImporterBridge {
                 "request exceeds input limits".into(),
             ));
         }
-        let work = private_tempdir_in(&std::env::temp_dir(), "nara-import-")?;
-        let output = work.path().join("out");
-        fs::create_dir(&output)?;
-        let root = SafeDir::open_for_lookup(&output)?;
         let name = ctx
             .source_path()
-            .and_then(|p| p.as_str().rsplit('/').next());
-        let source = work
-            .path()
-            .join("in")
-            .join(source_basename(name.unwrap_or_default()));
-        fs::create_dir(work.path().join("in"))?;
-        fs::write(&source, bytes)?;
+            .and_then(|p| p.as_str().rsplit('/').next())
+            .unwrap_or_default();
+        let work = self.stage(name, bytes)?;
+        let output = work.path().join("out");
+        let root = SafeDir::open_for_lookup(&output)?;
+        let source = work.path().join("in").join(source_basename(name));
         let mut request = serde_json::to_vec(&serde_json::json!({
             "protocol_version": PROTOCOL,
             "tool_id": spec.tool_id,
             "asset_id": ctx.source_id().to_string(),
-            "source_path": source.to_str().ok_or_else(|| ExternalToolError::Invalid("non-UTF-8 source path".into()))?,
+            "source_path": source
+                .to_str()
+                .ok_or_else(|| ExternalToolError::Invalid("non-UTF-8 source path".into()))?,
             "meta_ron": ctx.meta().as_ron(),
-            "output_dir": output.to_str().ok_or_else(|| ExternalToolError::Invalid("non-UTF-8 output directory".into()))?,
+            "output_dir": output
+                .to_str()
+                .ok_or_else(|| ExternalToolError::Invalid("non-UTF-8 output directory".into()))?,
             "target_profile": ctx.target()
         }))?;
         request.push(b'\n');
@@ -500,6 +530,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_scratch_directory_contains_the_snapshot_until_drop() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("tool"), b"tool").unwrap();
+        let spec = serde_json::json!({
+            "tool_id": "vendor.text", "version": "v1", "executable": "tool",
+            "extensions": ["txt"], "max_stdout_bytes": 128, "max_stderr_bytes": 128,
+            "timeout_ms": 1000
+        });
+        let scratch = root.path().join("staging");
+        let bridge = ExternalImporterBridge::new(root.path(), spec, ProjectTrust::Trusted)
+            .unwrap()
+            .with_scratch_dir(&scratch);
+        let work = bridge.stage("story.txt", b"hello").unwrap();
+        let path = work.path().to_owned();
+        assert_eq!(path.parent(), Some(scratch.as_path()));
+        assert_eq!(fs::read(path.join("in/story.txt")).unwrap(), b"hello");
+        assert!(path.join("out").is_dir());
+        drop(work);
+        assert!(!path.exists());
+        assert!(scratch.is_dir());
+    }
+
+    #[test]
     fn snapshot_name_is_one_portable_component() {
         for name in [
             "",
@@ -577,7 +630,8 @@ mod tests {
         fs::write(&command, b"one").unwrap();
         let mut spec = serde_json::json!({
             "tool_id": "vendor.text", "version": "v1", "args": [], "executable": "text",
-            "extensions": ["txt"], "max_stdout_bytes": 128, "max_stderr_bytes": 128, "timeout_ms": 1000
+            "extensions": ["txt"], "max_stdout_bytes": 128,
+            "max_stderr_bytes": 128, "timeout_ms": 1000
         });
         let fingerprint = |s: &serde_json::Value| {
             ExternalImporterBridge::new(root.path(), s, ProjectTrust::Trusted)

@@ -36,7 +36,7 @@ fn moving_only_parallax_offset_records_a_non_degenerate_ribbon() {
     let state = world.get::<Trail2dState>(entity).unwrap();
     assert_eq!(state.point_count(), 2);
     let [start, end] = state
-        .segments(world.get::<Trail2d>(entity).unwrap())
+        .segments(world.get::<Trail2d>(entity).unwrap(), None)
         .next()
         .unwrap();
     assert_eq!(start.center, end.center);
@@ -107,7 +107,7 @@ fn trail_segment_ends_keep_their_sampled_placement_in_each_view() {
     let world = app.world();
     let state = world.get::<Trail2dState>(entity).unwrap();
     let trail = world.get::<Trail2d>(entity).unwrap();
-    let mut segments = state.segments(trail);
+    let mut segments = state.segments(trail, None);
     let [start, end] = segments.next().unwrap();
     assert!(segments.next().is_none());
     assert_ne!(first, second);

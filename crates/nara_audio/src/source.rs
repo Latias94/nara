@@ -105,17 +105,51 @@ pub(super) struct AudioClipRequest {
     source_generation: u64,
 }
 
-#[derive(Component)]
-struct GeneratedSpatial;
+// Ownership outlives individual requests, including clip switches and mount retries.
+#[derive(Component, Default)]
+struct HydratedAudio {
+    owns_player: bool,
+    owns_spatial: bool,
+    last_applied: Option<AudioPlayer>,
+}
 
-fn remove_generated_spatial(entity: &mut EntityWorldMut) {
-    if entity.take::<GeneratedSpatial>().is_some()
-        && entity.get::<SpatialAudio2d>() == Some(&DEFAULT_SPATIAL)
-    {
-        entity.remove::<SpatialAudio2d>();
+impl HydratedAudio {
+    fn take(entity: &mut EntityWorldMut) -> Self {
+        let mut state = entity.take::<Self>().unwrap_or_default();
+        // A runtime replacement or customization adopts the generated component.
+        state.owns_player &= entity.get::<AudioPlayer>() == state.last_applied.as_ref();
+        state.owns_spatial &= entity.get::<SpatialAudio2d>() == Some(&SpatialAudio2d::DEFAULT);
+        state
+    }
+
+    fn clear(entity: &mut EntityWorldMut) {
+        let state = Self::take(entity);
+        if state.owns_player {
+            entity.remove::<AudioPlayer>();
+        }
+        if state.owns_spatial {
+            entity.remove::<SpatialAudio2d>();
+        }
+    }
+
+    fn apply(entity: &mut EntityWorldMut, player: AudioPlayer, spatial: bool) {
+        let mut state = Self::take(entity);
+        state.owns_player |= !entity.contains::<AudioPlayer>();
+        state.last_applied = state.owns_player.then(|| player.clone());
+        entity.insert(player);
+        if !spatial && state.owns_spatial {
+            entity.remove::<SpatialAudio2d>();
+            state.owns_spatial = false;
+        } else if spatial
+            && !entity.contains::<SpatialAudio2d>()
+            && !entity.contains::<crate::SpatialAudio3d>()
+        {
+            entity.insert(SpatialAudio2d::DEFAULT);
+            state.owns_spatial = true;
+        }
+        entity.insert(state);
     }
 }
-const DEFAULT_SPATIAL: SpatialAudio2d = SpatialAudio2d::DEFAULT;
 
 type ClipSourceQuery = (
     Entity,
@@ -186,8 +220,7 @@ pub(super) fn hydrate_audio_sources(
                             .get_mut::<AudioPlayback>()
                             .map(|mut playback| std::mem::take(&mut *playback))
                             .unwrap_or_default();
-                        entity.remove::<AudioPlayer>();
-                        remove_generated_spatial(&mut entity);
+                        HydratedAudio::clear(&mut entity);
                         let error = AudioError::ClipLoadFailed(error.to_string());
                         if same_clip {
                             playback.fail_same_clip_request(error);
@@ -215,15 +248,10 @@ pub(super) fn hydrate_audio_sources(
         player.volume = source.volume;
         player.looping = source.looping;
         player.autoplay = source.autoplay;
-        entity.try_insert(player);
         let spatial = source.spatial;
         entity.queue_silenced(move |mut entity: EntityWorldMut| {
-            if !spatial {
-                remove_generated_spatial(&mut entity);
-            } else if !entity.contains::<SpatialAudio2d>()
-                && !entity.contains::<crate::SpatialAudio3d>()
-            {
-                entity.insert((DEFAULT_SPATIAL, GeneratedSpatial));
+            if entity.contains::<AudioClipSource>() {
+                HydratedAudio::apply(&mut entity, player, spatial);
             }
         });
     }
@@ -270,8 +298,44 @@ fn remove_audio_source(mut world: DeferredWorld<'_>, context: HookContext) {
         .entity(context.entity)
         .queue_silenced(|mut entity: EntityWorldMut| {
             if !entity.contains::<AudioClipSource>() {
-                entity.remove::<(AudioPlayer, AudioClipRequest)>();
-                remove_generated_spatial(&mut entity);
+                entity.remove::<AudioClipRequest>();
+                HydratedAudio::clear(&mut entity);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_asset::allocate_anonymous_handle;
+    use nara_ecs::World;
+
+    #[test]
+    fn source_removal_only_cleans_up_generated_audio() {
+        let mut world = World::new();
+        let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let player = AudioPlayer::new(allocate_anonymous_handle().unwrap());
+        let source = AudioClipSource::new(id).with_spatial(true);
+        let owned = world.spawn(source.clone()).id();
+        let runtime = world
+            .spawn((source.clone(), player.clone(), SpatialAudio2d::DEFAULT))
+            .id();
+        let adopted = world.spawn(source).id();
+        for entity in [owned, runtime, adopted] {
+            HydratedAudio::apply(&mut world.entity_mut(entity), player.clone(), true);
+            assert!(world.get::<AudioPlayer>(entity).is_some());
+            assert!(world.get::<SpatialAudio2d>(entity).is_some());
+        }
+        world.get_mut::<AudioPlayer>(adopted).unwrap().pitch = 1.5;
+        world.get_mut::<SpatialAudio2d>(adopted).unwrap().max_distance = 22.0;
+        for entity in [owned, runtime, adopted] {
+            world.entity_mut(entity).remove::<AudioClipSource>();
+        }
+        world.flush();
+        for entity in [owned, runtime, adopted] {
+            assert_eq!(world.get::<AudioPlayer>(entity).is_some(), entity != owned);
+            assert_eq!(world.get::<SpatialAudio2d>(entity).is_some(), entity != owned);
+            assert!(world.get::<HydratedAudio>(entity).is_none());
+        }
+    }
 }

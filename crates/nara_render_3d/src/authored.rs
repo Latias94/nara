@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, marker::PhantomData};
+use std::collections::BTreeSet;
 
 use nara_app::{App, PluginError};
 use nara_asset::{
@@ -11,7 +11,7 @@ use nara_ecs::{
 };
 use nara_scene::{
     components::{
-        Camera3dSource, EnvironmentMapSource, Fog3dSource, ModelScene3dSource, Projection3dSource,
+        Camera3dSource, EnvironmentMapSource, ModelScene3dSource, Projection3dSource,
         ReflectionProbe3dSource, SceneAssetLinks, SkyboxSource,
     },
     register_scene_dependency_kinds,
@@ -32,30 +32,30 @@ pub(super) fn register_dependency_kinds(app: &mut App) -> Result<(), PluginError
 }
 
 #[derive(Component)]
-struct Hydrated<S: Component>(PhantomData<S>);
+struct Hydrated<S: Component, R: Send + Sync + 'static> {
+    source: S,
+    revision: R,
+    owns_component: bool,
+}
 
 pub(crate) fn hydrate(world: &mut World) {
     hydrate_cameras(world);
-    sync_source(world, |world, entity, source: Fog3dSource| {
-        let fog = Fog3d::from_source(&source);
-        if fog.is_none() && world.get::<Hydrated<Fog3dSource>>(entity).is_some() {
-            world
-                .entity_mut(entity)
-                .remove::<(Fog3d, Hydrated<Fog3dSource>)>();
-        }
-        fog
-    });
-    sync_source(world, |_, _, source: SkyboxSource| {
-        Some(Skybox {
-            color: source.color,
-            image: source.image.map(Into::into),
-            procedural: source.gradient.then_some(ProceduralSky {
-                zenith: source.zenith,
-                horizon: source.horizon,
-                ground: source.ground,
-            }),
-        })
-    });
+    sync_source(world, |_, _| (), |source, (), _| Fog3d::from_source(source));
+    sync_source(
+        world,
+        |_, _| (),
+        |source: &SkyboxSource, (), _| {
+            Some(Skybox {
+                color: source.color,
+                image: source.image.map(Into::into),
+                procedural: source.gradient.then_some(ProceduralSky {
+                    zenith: source.zenith,
+                    horizon: source.horizon,
+                    ground: source.ground,
+                }),
+            })
+        },
+    );
     let mut environments: Vec<AssetSlot<ImageAsset>> = world
         .query::<&EnvironmentMapSource>()
         .iter(world)
@@ -167,73 +167,96 @@ fn request_slots<T: Asset>(world: &mut World, slots: Vec<AssetSlot<T>>) {
 }
 
 fn hydrate_cameras(world: &mut World) {
-    sync_source(world, |world, entity, source: Camera3dSource| {
-        source.validate().ok()?;
-        let projection = world
-            .get::<Projection3dSource>(entity)
-            .copied()
-            .unwrap_or_default();
-        projection.validate().ok()?;
-        let projection = match projection.orthographic_height {
-            Some(viewport_height) => Projection3d::Orthographic {
-                viewport_height,
-                near: projection.near,
-                far: projection.far.unwrap_or(1_000.0),
-            },
-            None => Projection3d::Perspective {
-                fov_y: projection.fov_y,
-                near: projection.near,
-                far: projection.far,
-            },
-        };
-        Some(Camera3d {
-            enabled: source.enabled,
-            order: source.order,
-            clear_color: source.clear_color,
-            aspect_ratio: source.aspect_ratio,
-            msaa: if source.msaa_4x {
-                MsaaSamples::X4
-            } else {
-                MsaaSamples::Off
-            },
-            projection,
-            ..world.get::<Camera3d>(entity).copied().unwrap_or_default()
-        })
-    });
+    sync_source(
+        world,
+        |world, entity| world.get::<Projection3dSource>(entity).copied(),
+        |source: &Camera3dSource, projection, live: Option<&Camera3d>| {
+            source.validate().ok()?;
+            let projection = projection.unwrap_or_default();
+            projection.validate().ok()?;
+            let projection = match projection.orthographic_height {
+                Some(viewport_height) => Projection3d::Orthographic {
+                    viewport_height,
+                    near: projection.near,
+                    far: projection.far.unwrap_or(1_000.0),
+                },
+                None => Projection3d::Perspective {
+                    fov_y: projection.fov_y,
+                    near: projection.near,
+                    far: projection.far,
+                },
+            };
+            Some(Camera3d {
+                enabled: source.enabled,
+                order: source.order,
+                clear_color: source.clear_color,
+                aspect_ratio: source.aspect_ratio,
+                msaa: if source.msaa_4x {
+                    MsaaSamples::X4
+                } else {
+                    MsaaSamples::Off
+                },
+                projection,
+                ..live.copied().unwrap_or_default()
+            })
+        },
+    );
 }
 
-fn sync_source<S: Component + Clone, T: Component + PartialEq>(
+fn sync_source<S, T, R>(
     world: &mut World,
-    bind: impl Fn(&mut World, Entity, S) -> Option<T>,
-) {
-    let mut query =
-        world.query_filtered::<(Entity, Option<&S>), Or<(With<S>, With<Hydrated<S>>)>>();
-    let sources: Vec<_> = query
-        .iter(world)
-        .map(|(entity, source)| (entity, source.cloned()))
-        .collect();
-    for (entity, source) in sources {
-        match source {
-            Some(source) => {
-                if let Some(value) = bind(world, entity, source)
-                    && world.get::<T>(entity) != Some(&value)
-                {
-                    publish::<S, T>(world, entity, value);
-                }
-            }
-            None => {
-                world.entity_mut(entity).remove::<(T, Hydrated<S>)>();
-            }
+    revision: impl Fn(&World, Entity) -> R,
+    bind: impl Fn(&S, R, Option<&T>) -> Option<T>,
+) where
+    S: Component + Clone + PartialEq,
+    T: Component + PartialEq,
+    R: Copy + PartialEq + Send + Sync + 'static,
+{
+    // This exclusive system also runs outside a schedule. Track removals independently
+    // of the lifetime of the removal event buffer.
+    let mut query = world.query_filtered::<
+        (Entity, Option<&S>, Option<&Hydrated<S, R>>),
+        Or<(With<S>, With<Hydrated<S, R>>)>,
+    >();
+    let mut changes = Vec::new();
+    for (entity, source, applied) in query.iter(world) {
+        let owned = applied.is_some_and(|state| state.owns_component);
+        let Some(source) = source else {
+            changes.push((entity, None, owned));
+            continue;
+        };
+        let revision = revision(world, entity);
+        if applied.is_some_and(|state| state.source == *source && state.revision == revision) {
+            continue;
         }
+        changes.push((entity, Some((source.clone(), revision)), owned));
     }
-}
-
-fn publish<S: Component, T: Component>(world: &mut World, entity: Entity, value: T) {
-    if let Ok(mut entity) = world.get_entity_mut(entity) {
-        if !entity.contains::<T>() {
-            entity.insert(Hydrated::<S>(PhantomData));
+    for (entity, change, owned) in changes {
+        let mut entity = world.entity_mut(entity);
+        let Some((source, revision)) = change else {
+            entity.remove::<Hydrated<S, R>>();
+            if owned {
+                entity.remove::<T>();
+            }
+            continue;
+        };
+        let live = entity.get::<T>();
+        let value = bind(&source, revision, live);
+        let owns_component = value.is_some() && (owned || live.is_none());
+        match value {
+            Some(value) if live != Some(&value) => {
+                entity.insert(value);
+            }
+            None if owned => {
+                entity.remove::<T>();
+            }
+            _ => {}
         }
-        entity.insert(value);
+        entity.insert(Hydrated {
+            source,
+            revision,
+            owns_component,
+        });
     }
 }
 

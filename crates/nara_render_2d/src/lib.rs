@@ -41,7 +41,7 @@ pub use nara_render_data::{
     SpriteMaskMode, SpriteMaskReceiver2d, Trail2d,
 };
 #[cfg(feature = "sprite-render")]
-pub use trail::Trail2dState;
+pub use trail::{Trail2dRamps, Trail2dState};
 
 /// Cameras, drawing components, assets, and plugins for ordinary 2D rendering.
 pub mod prelude {
@@ -79,7 +79,7 @@ pub mod prelude {
     };
     #[cfg(feature = "sprite-render")]
     pub use crate::{
-        Trail2dState,
+        Trail2dRamps, Trail2dState,
         lighting::{
             LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, LightingDefaults2d,
             PointLight2d, SpotLight2d, Unlit2d,
