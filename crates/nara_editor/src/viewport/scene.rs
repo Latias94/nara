@@ -25,6 +25,7 @@ use nara_render_2d::{
     material::Material2dBinding,
     sprite::Sprite,
     sprite_render::{SpriteRenderPlugin, SpriteRenderStats, batching::QueuedSpriteItems},
+    tilemap::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, Tilemap},
 };
 use nara_render_3d::{Camera3d, CameraShading3d, Render3dCorePlugin};
 use nara_render_core::{
@@ -42,7 +43,7 @@ use nara_scene::{
 use nara_scene::{
     components::{
         AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, ModelScene3dSource,
-        PointLight, SkyboxSource, SpotLight,
+        PointLight, SkyboxSource, SpotLight, TilemapSource,
     },
     spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d},
 };
@@ -66,6 +67,7 @@ pub(crate) struct PreviewScene {
     document: Option<SceneDocument>,
     asset_root: Option<PathBuf>,
     entities: HashMap<EntityUuid, Entity>,
+    tilesets: HashMap<AssetId, (Handle<TileSet>, TileSet)>,
     images: HashMap<AssetId, PreviewImage>,
     materials: HashMap<AssetId, Material2dBinding>,
     #[cfg(test)]
@@ -112,6 +114,7 @@ impl PreviewScene {
             document: None,
             asset_root: None,
             entities: HashMap::new(),
+            tilesets: HashMap::new(),
             images: HashMap::new(),
             materials: HashMap::new(),
             #[cfg(test)]
@@ -155,6 +158,7 @@ impl PreviewScene {
         let mut images = HashMap::new();
         let mut materials = HashMap::new();
         let mut pending = Vec::new();
+        let mut tilesets = HashMap::new();
         if let Some(assets) = assets {
             let installed = self.runtime.world().resource::<Assets<ImageAsset>>();
             for row in &rows {
@@ -169,6 +173,12 @@ impl PreviewScene {
                     .and_then(|sprite| sprite.image)
                     .into_iter()
                     .chain(sky)
+                    .chain(
+                        row.map
+                            .as_ref()
+                            .and_then(|map| assets.tilesets.get(&map.tileset))
+                            .map(|set| set.image),
+                    )
                 {
                     if let Entry::Vacant(entry) = images.entry(id) {
                         let prepared = assets
@@ -197,6 +207,24 @@ impl PreviewScene {
                 }
             }
         }
+        if let Some(assets) = assets {
+            for row in &mut rows {
+                let Some(map) = &row.map else { continue };
+                let Some(source) = assets.tilesets.get(&map.tileset) else {
+                    continue;
+                };
+                if let Entry::Vacant(entry) = tilesets.entry(map.tileset) {
+                    let set = TileSet::from_image(images[&source.image].handle, source.layout)
+                        .with_sampler(source.sampler);
+                    let handle = match self.tilesets.get(&map.tileset) {
+                        Some((handle, _)) => *handle,
+                        None => allocate_anonymous_handle()?,
+                    };
+                    entry.insert((handle, set));
+                }
+                row.tileset = Some(tilesets[&map.tileset].0);
+            }
+        }
         let retired = self
             .images
             .iter()
@@ -211,12 +239,23 @@ impl PreviewScene {
         if !same_document
             || !pending.is_empty()
             || !retired.is_empty()
+            || self.tilesets != tilesets
             || self.materials != materials
             || self.shaded.models_changed(assets)
         {
             self.shaded
                 .prepare_rows(self.world(), &self.entities, assets, &mut rows)?;
             let mut batch = AssetBatch::default();
+            for (id, (handle, set)) in &tilesets {
+                if self.tilesets.get(id).is_none_or(|(_, old)| old != set) {
+                    batch.stage(*handle, Some(set.clone()));
+                }
+            }
+            for (id, (handle, _)) in &self.tilesets {
+                if !tilesets.contains_key(id) {
+                    batch.stage(*handle, None);
+                }
+            }
             for (handle, value) in pending {
                 batch.stage(handle, Some(value));
             }
@@ -256,6 +295,7 @@ impl PreviewScene {
                 .output?;
             self.propagate_scene()?;
         }
+        self.tilesets = tilesets;
         self.images = images;
         self.materials = materials;
         if !same_root {
@@ -289,7 +329,13 @@ impl PreviewScene {
             else {
                 return self.install_document(document, Some(assets));
             };
-            let row = SceneRow::read(&document.entities[index])?;
+            let mut row = SceneRow::read(&document.entities[index])?;
+            if let Some(map) = &row.map {
+                let Some((handle, _)) = self.tilesets.get(&map.tileset) else {
+                    return self.install_document(document, Some(assets));
+                };
+                row.tileset = Some(*handle);
+            }
             if let Some(sprite) = &row.sprite
                 && (sprite
                     .image
@@ -464,6 +510,11 @@ impl PreviewScene {
         let world = self.runtime.world();
         output.clear();
         output.extend(
+            self.entities
+                .values()
+                .filter_map(|&entity| tile_quad(world, entity)),
+        );
+        output.extend(
             world
                 .resource::<QueuedSpriteItems>()
                 .as_slice()
@@ -473,7 +524,8 @@ impl PreviewScene {
     }
 
     pub(crate) fn selection_quad(&self, entity: EntityUuid) -> Option<PickCandidate2D> {
-        sprite_quad(self.runtime.world(), *self.entities.get(&entity)?)
+        let id = *self.entities.get(&entity)?;
+        sprite_quad(self.world(), id).or_else(|| tile_quad(self.world(), id))
     }
 
     pub(crate) fn scene_bounds(&self, selection: &[EntityUuid]) -> Option<[Vec2; 2]> {
@@ -482,12 +534,19 @@ impl PreviewScene {
             .entities
             .iter()
             .filter(|(id, _)| selection.is_empty() || selection.contains(id))
-            .filter_map(|(_, &entity)| sprite_quad(world, entity))
+            .filter_map(|(_, &entity)| {
+                sprite_quad(world, entity).or_else(|| tile_quad(world, entity))
+            })
             .flat_map(|quad| quad.world_corners().map(|corner| corner.0));
         let first = corners.next()?;
         Some(corners.fold([first, first], |[min, max], corner| {
             [min.min(corner), max.max(corner)]
         }))
+    }
+
+    pub(super) fn tile_source(&self, entity: EntityUuid) -> Option<&TilemapSource> {
+        self.world()
+            .get::<TilemapSource>(*self.entities.get(&entity)?)
     }
 
     pub(crate) fn world_affine(&self, entity: EntityUuid) -> Option<Affine2> {
@@ -697,6 +756,8 @@ struct SceneRow {
     bounds: Option<SpatialMarker>,
     proxy: Option<(shaded::Proxy, nara_render_3d::Mesh3d)>,
     visibility: Visibility,
+    map: Option<TilemapSource>,
+    tileset: Option<Handle<TileSet>>,
     sprite: Option<SpriteSource>,
     collider: Option<ColliderSource>,
 }
@@ -723,6 +784,8 @@ impl SceneRow {
                 .transpose()?,
             transform: typed::<Transform2d>(entity)?.unwrap_or_default(),
             visibility: typed::<Visibility>(entity)?.unwrap_or_default(),
+            map: typed(entity)?,
+            tileset: None,
             sprite: typed::<SpriteSource>(entity)?,
             collider: typed::<ColliderSource>(entity)?,
         })
@@ -804,10 +867,57 @@ fn apply_rows(
             material.and_then(|id| materials.get(&id)).cloned(),
         );
         set_optional(&mut entity, row.collider);
+        if let (Some(source), Some(handle)) = (&row.map, row.tileset) {
+            sync_tiles(&mut entity, source, handle);
+        } else {
+            entity.remove::<Tilemap>();
+        }
+        set_optional(&mut entity, row.map);
         if entity.get::<ChildOf>().is_none()
             && let Some(parent) = row.parent.and_then(|id| entities.get(&id).copied())
         {
             entity.insert(ChildOf(parent));
+        }
+    }
+}
+
+fn sync_tiles(entity: &mut EntityWorldMut<'_>, source: &TilemapSource, handle: Handle<TileSet>) {
+    if !entity.contains::<Tilemap>() {
+        entity.insert(Tilemap::new(source.tile_size).with_tileset(handle));
+    }
+    let mut map = entity.get_mut::<Tilemap>().expect("inserted preview map");
+    {
+        map.tile_size = source.tile_size;
+        map.tileset = Some(handle);
+        let stale = map
+            .cells()
+            .filter_map(|(coord, _)| {
+                let x = i64::from(coord.x) - i64::from(source.origin_x);
+                let y = i64::from(coord.y) - i64::from(source.origin_y);
+                (!(0..i64::from(source.width)).contains(&x)
+                    || !(0..i64::from(source.height)).contains(&y))
+                .then_some(coord)
+            })
+            .collect::<Vec<_>>();
+        for coord in stale {
+            map.remove_cell(coord);
+        }
+    }
+    map.layer = TileLayer::new(source.layer);
+    for (index, &value) in source.cells.0.iter().enumerate() {
+        let Some((x, y)) = source.cell_coordinates(index) else {
+            continue;
+        };
+        let coord = TileCoord::new(x, y);
+        let cell = value
+            .checked_sub(1)
+            .map(|tile| TileCell::new(TileIndex::new(u32::from(tile))));
+        if map.get_cell(coord) != cell.as_ref() {
+            if let Some(cell) = cell {
+                map.set_cell(coord, cell);
+            } else {
+                map.remove_cell(coord);
+            }
         }
     }
 }
@@ -847,6 +957,18 @@ fn visible_affine(world: &World, entity: Entity) -> Option<Affine2> {
     }
     let affine = world.get::<GlobalTransform2d>(entity)?.affine();
     affine.is_finite().then_some(affine)
+}
+
+fn tile_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {
+    let map = world.get::<TilemapSource>(entity)?;
+    let id = world.get::<PreviewEntity>(entity)?.0;
+    let min = Vec2::new(map.origin_x as f32, map.origin_y as f32) * map.tile_size;
+    let max = min + Vec2::new(map.width as f32, map.height as f32) * map.tile_size;
+    PickCandidate2D::new(
+        id,
+        LocalBounds2D::new(min, max)?,
+        visible_affine(world, entity)?,
+    )
 }
 
 fn sprite_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {

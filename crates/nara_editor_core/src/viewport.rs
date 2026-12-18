@@ -7,7 +7,9 @@ mod gizmo;
 mod picking;
 #[cfg(test)]
 mod tests;
+mod tile_brush;
 mod transform;
+pub use tile_brush::{TileBrushState, TileGrid, TileStroke, selected_tilemap};
 
 use nara_core::{Mat3, Vec2};
 

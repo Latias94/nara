@@ -196,6 +196,19 @@ impl EditorApp {
                 "nara.scene.can_shade",
                 self.viewport.can_cycle_shading_3d(),
             );
+            if self.viewport.brushing() {
+                set_str(
+                    store,
+                    "nara.scene.tile_index",
+                    self.viewport.brush.active_tile.to_string(),
+                );
+                set_str(
+                    store,
+                    "nara.scene.tile_hint",
+                    self.viewport.brush_hint(ws.session()),
+                );
+                set_bool(store, "nara.scene.tile_erase", self.viewport.brush.erase);
+            }
             set_str(store, "nara.scene.space", self.viewport.space_label());
             set_str(
                 store,

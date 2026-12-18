@@ -328,6 +328,36 @@ impl EditorApp {
         ))
     }
 
+    /// Opens an authored map for an explicit brush screenshot without editing the scene.
+    pub fn prepare_tile_capture(&mut self, path: &str) -> anyhow::Result<()> {
+        let ws = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Missing project"))?;
+        anyhow::ensure!(
+            ws.open_asset(&nara_core::vfs::VfsPath::new(path)?),
+            "Cannot open scene {path}"
+        );
+        let entity = ws
+            .session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| {
+                row.typed::<nara_scene::components::TilemapSource>()
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+            .ok_or_else(|| anyhow::anyhow!("No tilemap in {path}"))?
+            .id;
+        ws.select([entity]);
+        self.viewport.tool = ToolMode::TileBrush;
+        self.viewport.brush.active_tile = 1;
+        self.viewport.capture_tile_hover = true;
+        Ok(())
+    }
+
     pub fn log_startup_warning(&mut self, message: String) {
         if let Some(ws) = &mut self.workspace {
             ws.warn(crate::panels::console::display_message(&message).into_owned());
@@ -662,6 +692,13 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_bool(store, "nara.scene.can_undo", false);
     set_bool(store, "nara.scene.can_redo", false);
     set_bool(store, "nara.scene.dirty", false);
+    set_str(store, "nara.scene.tile_index", "0");
+    set_str(
+        store,
+        "nara.scene.tile_hint",
+        "Select a Tilemap entity to paint",
+    );
+    set_bool(store, "nara.scene.tile_erase", false);
     set_str(store, "nara.scene.space", "World");
     set_str(store, "nara.scene.projection", "Persp");
     set_bool(store, "nara.scene.snap", false);

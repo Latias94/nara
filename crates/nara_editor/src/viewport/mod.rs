@@ -1,7 +1,9 @@
 pub mod assets;
+mod brush;
 pub mod gpu;
 pub mod scene;
 mod spatial;
+use nara_editor_core::viewport::{TileBrushState, TileGrid, TileStroke, selected_tilemap};
 use nara_editor_core::viewport3d::GizmoSelection3d;
 use spatial::{Layout, Snapshot, SpatialDrag, orientation_axis_at};
 use std::rc::Rc;
@@ -109,6 +111,8 @@ pub enum ViewportError {
     InvalidExtent,
     #[error("the viewport camera cannot be projected into the physical target")]
     InvalidCamera,
+    #[error("Could not preview tilemap: {0}")]
+    Tilemap(String),
     #[error("the preview scene did not extract its camera")]
     MissingCamera,
     #[error(transparent)]
@@ -177,6 +181,12 @@ enum Start {
 }
 
 enum DragAction {
+    Tiles {
+        stroke: Box<TileStroke>,
+        grid: TileGrid,
+        layout: Layout,
+        camera: ViewportCamera2D,
+    },
     Marquee {
         frame: Rc<Snapshot>,
         start: PanelPoint,
@@ -233,6 +243,12 @@ impl DragAction {
     fn finish(self, workspace: &mut Workspace, commit: bool) -> bool {
         let id = workspace.active_tab().id;
         let result = match self {
+            Self::Tiles { stroke, .. } => {
+                if let Err(error) = stroke.finish(&mut workspace.documents, commit) {
+                    workspace.warn(error.to_string());
+                }
+                return true;
+            }
             Self::Gizmo { selection, .. } => {
                 selection.finish_in_workspace(&mut workspace.documents, id, commit)
             }
@@ -250,6 +266,11 @@ impl DragAction {
     }
 }
 
+struct ActiveDragInput {
+    device: InputDeviceId,
+    pointer: PointerId,
+    button: PointerButton,
+}
 struct ActiveDrag {
     device: InputDeviceId,
     pointer: PointerId,
@@ -276,6 +297,10 @@ pub struct EditorViewport {
     presented_snapshot: Option<Rc<Snapshot>>,
     visible_spatial_count: usize,
     pub tool: ToolMode,
+    pub(crate) brush: TileBrushState,
+    pub(crate) brush_pointer: Option<PanelPoint>,
+    quick_erase: bool,
+    pub(crate) capture_tile_hover: bool,
     pub snap_enabled: bool,
     snap_grid_2d: f32,
     snap_grid_3d: f32,
@@ -322,6 +347,10 @@ impl EditorViewport {
             presented_snapshot: None,
             visible_spatial_count: 0,
             tool: ToolMode::Move,
+            brush: TileBrushState::default(),
+            brush_pointer: None,
+            quick_erase: false,
+            capture_tile_hover: false,
             snap_enabled: false,
             snap_grid_2d: 16.,
             snap_grid_3d: 1.,
@@ -440,6 +469,7 @@ impl EditorViewport {
         } else {
             ViewportMode::TwoD
         };
+        self.check_brush_mode();
         if previous != self.mode {
             self.pending_frame = self.mode == ViewportMode::ThreeD;
         }
@@ -470,6 +500,9 @@ impl EditorViewport {
             revision,
             session.selection().entities(),
         );
+        if self.brushing() {
+            self.brush.clamp(self.tile_count(ws));
+        }
     }
 
     fn finish_sync(&mut self, revision: PreviewStamp, assets: &PreviewAssets) {
@@ -487,6 +520,7 @@ impl EditorViewport {
                 ViewportMode::TwoD
             };
         }
+        self.check_brush_mode();
         self.last_revision = Some(revision);
         self.last_error = None;
         self.dirty = true;
@@ -607,6 +641,17 @@ impl EditorViewport {
             return false;
         };
         self.apply_layout(layout);
+        if self.capture_tile_hover
+            && self.brushing()
+            && let Some((entity, map)) = selected_tilemap(session)
+            && let Some(affine) = self.scene.world_affine(entity)
+            && let Some(grid) = TileGrid::new(&map, affine)
+            && let Some(quad) = grid.quad((map.width / 3, map.height / 3))
+        {
+            self.brush_pointer = self
+                .camera_2d
+                .world_to_panel(WorldPoint((quad[0] + quad[2]) * 0.5));
+        }
         let Ok(extent) = physical_extent(&self.camera_2d, scale) else {
             return false;
         };
@@ -782,7 +827,9 @@ impl EditorViewport {
                 });
             }
         }
-        if let Some(gizmo) = self.active_gizmo(session) {
+        if self.brushing() {
+            self.brush_overlay(session, &mut frame);
+        } else if let Some(gizmo) = self.active_gizmo(session) {
             append_gizmo_2d(&mut frame, gizmo, self.camera_2d, self.tool);
         }
         frame
@@ -829,6 +876,7 @@ impl EditorViewport {
         ws: &mut Workspace,
     ) -> bool {
         let captured = match self.drag.as_ref().map(|d| &d.action) {
+            Some(DragAction::Tiles { layout, .. }) => *layout,
             Some(DragAction::Spatial(drag)) => drag.layout,
             Some(DragAction::Marquee { frame, .. }) => frame.layout,
             _ => return false,
@@ -963,13 +1011,31 @@ impl EditorViewport {
             .and_then(|(node, local)| (node == viewport_node).then_some(local));
         let mut changed = false;
         let mut new_selection = None;
+        if self.brushing() {
+            let pointer = match event {
+                InputEvent::PointerMove { .. }
+                | InputEvent::PointerDown { .. }
+                | InputEvent::PointerUp { .. } => hit.map(|p| PanelPoint(Vec2::from_array(p))),
+                InputEvent::PointerCancel { .. } | InputEvent::WindowFocus(false) => None,
+                _ => self.brush_pointer,
+            };
+            let alt = tree.input_modifiers().alt;
+            if self.brush_pointer != pointer || self.quick_erase != alt {
+                self.brush_pointer = pointer;
+                self.quick_erase = alt;
+                changed = true;
+                self.dirty = true;
+            }
+        }
 
         match event {
             InputEvent::Wheel { .. } | InputEvent::TrackpadScroll { .. } => {
                 if self.drag.as_ref().is_some_and(|d| {
                     matches!(
                         d.action,
-                        DragAction::Spatial(_) | DragAction::Marquee { .. }
+                        DragAction::Tiles { .. }
+                            | DragAction::Spatial(_)
+                            | DragAction::Marquee { .. }
                     )
                 }) {
                     response.consumed = true;
@@ -995,6 +1061,31 @@ impl EditorViewport {
                     response.consumed = true;
                     changed = true;
                 }
+            }
+            InputEvent::PointerDown { id, button, .. }
+                if self.brushing()
+                    && !response.suppressed
+                    && hit.is_some()
+                    && matches!(button, PointerButton::Primary | PointerButton::Secondary)
+                    && selected_tilemap(workspace.session()).is_some() =>
+            {
+                response.consumed = true;
+                if let Some(layout) = Layout::read(tree, viewport_node, scale) {
+                    self.start_brush(
+                        workspace,
+                        layout,
+                        tree.input_modifiers().shift,
+                        ActiveDragInput {
+                            device,
+                            pointer: *id,
+                            button: *button,
+                        },
+                        tree,
+                        viewport_node,
+                    );
+                }
+                self.dirty = true;
+                changed = true;
             }
             InputEvent::PointerDown { id, button, point }
                 if hit.is_some()
@@ -1139,6 +1230,12 @@ impl EditorViewport {
                 let modifiers = tree.input_modifiers();
                 let snap = self.gizmo_snap(modifiers.shift);
                 match self.drag.as_mut().map(|drag| &mut drag.action) {
+                    Some(action @ DragAction::Tiles { .. }) => {
+                        action.sample_tiles(workspace, *point);
+                        self.dirty = true;
+                        changed = true;
+                        response.consumed = true;
+                    }
                     Some(DragAction::Pan { last }) => {
                         let delta = current - *last;
                         *last = current;
@@ -1191,6 +1288,7 @@ impl EditorViewport {
                 if let InputEvent::PointerUp { point, .. } = event {
                     let shift = tree.input_modifiers().shift;
                     match &mut active.action {
+                        action @ DragAction::Tiles { .. } => action.sample_tiles(workspace, *point),
                         action @ (DragAction::Spatial(_) | DragAction::Gizmo { .. }) => {
                             action.sample_gizmo(
                                 workspace,
@@ -1233,7 +1331,9 @@ impl EditorViewport {
                     DragAction::Pan { .. } | DragAction::Fly { .. } | DragAction::Orbit3D { .. },
                 ) => CursorIcon::Grabbing,
                 Some(DragAction::Gizmo { .. } | DragAction::Spatial(_)) => CursorIcon::Move,
-                Some(DragAction::Marquee { .. }) => CursorIcon::Crosshair,
+                Some(DragAction::Tiles { .. } | DragAction::Marquee { .. }) => {
+                    CursorIcon::Crosshair
+                }
                 None if hit.is_some() => CursorIcon::Crosshair,
                 None => CursorIcon::Default,
             };

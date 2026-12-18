@@ -146,7 +146,7 @@ pub struct Workspace {
     pub post_play_review_open: bool,
     pub post_play_summary: String,
     live: live::LiveInspector,
-    ipc: Option<nara_editor_core::editor_ipc::EditorControlServer>,
+    ipc: Option<nara_editor_core::editor_ipc::EditorControlInbox>,
     pending: Option<PendingPlayControl>,
     job: Option<ProjectJob>,
     deferred_schema: Option<DeferredSchema>,
@@ -1081,21 +1081,18 @@ impl Workspace {
     }
 
     fn poll_job(&mut self) -> bool {
-        let mut changed = false;
-        for _ in 0..256 {
-            let Some(job) = &self.job else { break };
-            let origin = Rc::clone(&job.origin);
-            let message = match job.worker.messages.try_recv() {
-                Ok(message) => message,
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.finish_job(Err("The project worker exited unexpectedly".into()));
-                    changed = true;
-                    break;
-                }
-            };
-            changed = true;
+        let Some(job) = &self.job else { return false };
+        let origin = Rc::clone(&job.origin);
+        let (messages, logs) = job.worker.drain();
+        let changed = !messages.is_empty() || !logs.lines.is_empty() || logs.omitted != 0;
+        for message in messages {
             self.receive_job_message(message, &origin);
+        }
+        for line in logs.lines {
+            self.console.push(line);
+        }
+        if logs.omitted != 0 {
+            self.warn(format!("... {} log lines omitted ...", logs.omitted));
         }
         changed
     }
@@ -1104,7 +1101,7 @@ impl Workspace {
         match message {
             Message::Started(play) => self.live.play = Some(play),
             Message::Review(review) => self.review_live(*review),
-            Message::Log(diagnostic) => self.console.push(diagnostic),
+            Message::Sample(sample) => self.live.sample = Some(*sample),
             Message::Schema(catalog) if self.status != JobStatus::Stopping => {
                 self.deferred_schema = Some(DeferredSchema {
                     origin: Rc::clone(origin),
@@ -1372,8 +1369,11 @@ impl Workspace {
     fn retry_reload(&mut self, flags: u8, error: String) -> bool {
         // Retain the strongest outstanding intent without spinning on a permanently invalid file.
         self.pending_reload_flags |= flags;
-        self.retry_reload_after =
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        self.retry_reload_after = Some(deadline);
+        if let Some(hr) = &self.hot_reload {
+            hr.retry_at(deadline);
+        }
         let message = format!("Asset reload kept the current preview: {error}");
         let report = self
             .hot_reload

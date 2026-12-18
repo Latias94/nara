@@ -7,7 +7,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
@@ -21,7 +21,14 @@ use crate::viewport::PreviewAssets;
 pub(super) const PREVIEW: u8 = 1;
 pub(super) const EXTERNAL: u8 = 2;
 pub(super) const DISCOVER: u8 = 4;
-const WATCH_INTERVAL: Duration = Duration::from_millis(25);
+// AssetWatcher batches for at most 100 ms. Fret supplies the native edge,
+// while AssetWatcher owns path filtering, ignore files, and remounts.
+const WATCH_BATCH: Duration = Duration::from_millis(110);
+enum WatchCommand {
+    Files,
+    Retry(Instant),
+    Stop,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReloadGuard {
@@ -79,6 +86,7 @@ pub struct HotReload {
     prepare_tx: Option<Sender<ReloadRequest>>,
     last_error: Option<String>,
     watcher_thread: Option<JoinHandle<()>>,
+    commands: Sender<WatchCommand>,
     loader_thread: Option<JoinHandle<()>>,
     in_flight: Option<u8>,
 }
@@ -94,7 +102,8 @@ impl HotReload {
         let (msg_tx, msg_rx) = mpsc::channel();
         let (prepare_tx, prepare_rx) = mpsc::channel::<ReloadRequest>();
 
-        let w_stop = Arc::clone(&stop);
+        let (commands, events) = mpsc::channel();
+        let notify = commands.clone();
         let w_tx = msg_tx.clone();
         let w_wake = Arc::clone(&wake_slot);
         let watcher_thread = thread::Builder::new()
@@ -104,44 +113,78 @@ impl HotReload {
                     tx: w_tx.clone(),
                     wake: w_wake.clone(),
                 };
-                let watcher = match AssetWatcher::under(&project_root, &asset_directory)
+                let native =
+                    fret_host::hot_reload::FsAssetProvider::with_wakeup(&project_root, move || {
+                        let _ = notify.send(WatchCommand::Files);
+                    });
+                let mut watchers = native
+                    .map_err(anyhow::Error::from)
+                    .and_then(|native| {
+                        Ok((
+                            native,
+                            AssetWatcher::under(&project_root, &asset_directory)?,
+                        ))
+                    })
                     .with_context(|| format!("Could not watch '{}'", asset_directory.display()))
-                {
-                    Ok(watcher) => Some(watcher),
-                    Err(error) => {
+                    .map_err(|error| {
                         let _ = w_tx.send(HotReloadMessage::Warning(format!("{error:#}")));
                         fire_wake(&w_wake);
-                        None
+                    })
+                    .ok();
+                let mut files: Option<Instant> = None;
+                let mut trailing = None;
+                let mut retry = None;
+                loop {
+                    let now = Instant::now();
+                    if retry.is_some_and(|at| now >= at) {
+                        retry = None;
+                        fire_wake(&w_wake);
                     }
-                };
-                let mut tick = std::time::Instant::now();
-                while !w_stop.load(Ordering::Relaxed) {
-                    let external =
-                        match watcher.as_ref().map(AssetWatcher::take_changed).transpose() {
-                            Ok(Some(changed)) => changed,
-                            Ok(None) => false,
-                            Err(error) => {
-                                let _ = w_tx.send(HotReloadMessage::Warning(format!(
-                                    "Could not refresh the asset watch: {error:#}"
-                                )));
-                                false
+                    if files.is_some_and(|at| now >= at) {
+                        // A late edge can still be inside the native quiet window.
+                        files = trailing.take().filter(|at| *at > now);
+                        if let Some((_, watcher)) = &watchers {
+                            let message = match watcher.take_changed() {
+                                Ok(true) => Some(HotReloadMessage::ChangesDetected(EXTERNAL)),
+                                Ok(false) => None,
+                                Err(error) => {
+                                    files = Some(Instant::now() + Duration::from_millis(210));
+                                    Some(HotReloadMessage::Warning(format!(
+                                        "Could not refresh the asset watch: {error:#}"
+                                    )))
+                                }
+                            };
+                            if let Some(message) = message {
+                                if w_tx.send(message).is_err() {
+                                    break;
+                                }
+                                fire_wake(&w_wake);
                             }
-                        };
-                    if external {
-                        if w_tx
-                            .send(HotReloadMessage::ChangesDetected(EXTERNAL))
-                            .is_err()
-                        {
-                            break;
                         }
-                        fire_wake(&w_wake);
                     }
-                    // ControlTransport is polled by the owner, including when the UI is idle.
-                    if tick.elapsed() >= Duration::from_millis(75) {
-                        tick = std::time::Instant::now();
-                        fire_wake(&w_wake);
+                    let command = if let Some(at) = files.into_iter().chain(retry).min() {
+                        match events.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                            Ok(command) => command,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        let Ok(command) = events.recv() else { break };
+                        command
+                    };
+                    match command {
+                        WatchCommand::Files => {
+                            if let Some((native, _)) = &mut watchers {
+                                // Acknowledge the coalesced edge before arming the next batch.
+                                let _ = native.poll_changes();
+                                let deadline = Instant::now() + WATCH_BATCH;
+                                files.get_or_insert(deadline);
+                                trailing = Some(deadline);
+                            }
+                        }
+                        WatchCommand::Retry(at) => retry = Some(at),
+                        WatchCommand::Stop => break,
                     }
-                    thread::sleep(WATCH_INTERVAL);
                 }
             })?;
 
@@ -175,6 +218,7 @@ impl HotReload {
             Ok(handle) => handle,
             Err(error) => {
                 stop.store(true, Ordering::Relaxed);
+                let _ = commands.send(WatchCommand::Stop);
                 let _ = watcher_thread.join();
                 return Err(error);
             }
@@ -188,11 +232,15 @@ impl HotReload {
             prepare_tx: Some(prepare_tx),
             last_error: None,
             watcher_thread: Some(watcher_thread),
+            commands,
             loader_thread: Some(loader_thread),
             in_flight: None,
         })
     }
 
+    pub fn retry_at(&self, at: Instant) {
+        let _ = self.commands.send(WatchCommand::Retry(at));
+    }
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
     }
@@ -249,13 +297,14 @@ struct WorkerExit {
 impl Drop for WorkerExit {
     fn drop(&mut self) {
         let _ = self.tx.send(HotReloadMessage::WorkerExited);
-        fire_wake(&self.wake);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fire_wake(&self.wake)));
     }
 }
 
 impl Drop for HotReload {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = self.commands.send(WatchCommand::Stop);
         drop(self.prepare_tx.take());
         if let Some(handle) = self.watcher_thread.take() {
             let _ = handle.join();
@@ -502,4 +551,77 @@ fn background_prefab_adopts_disk_and_reprojects_consumers_or_flags_local_conflic
     assert!(ws.undo());
     assert_eq!(rotation(ws.session(), root), 1.5);
     assert!(!ws.session().is_dirty());
+}
+
+#[cfg(test)]
+#[test]
+fn idle_watch_sleeps_until_native_change_or_explicit_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    let assets = root.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let watch = HotReload::start(
+        root.path().into(),
+        assets.clone(),
+        Some(Arc::new(move || {
+            let _ = tx.send(());
+        })),
+    )
+    .unwrap();
+    // An immediate deadline is also a startup barrier for both native watchers.
+    watch.retry_at(Instant::now());
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_millis(250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    for value in ["one", "two"] {
+        std::fs::write(assets.join("test.txt"), value).unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(
+            watch.messages.try_recv(),
+            Ok(HotReloadMessage::ChangesDetected(EXTERNAL))
+        ));
+    }
+}
+#[cfg(test)]
+#[test]
+fn failed_watch_stays_asleep_and_shutdown_interrupts_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let watch = HotReload::start(
+        root.path().join("absent"),
+        root.path().join("assets"),
+        Some(Arc::new(move || {
+            let _ = tx.send(());
+        })),
+    )
+    .unwrap();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(
+        watch.messages.try_recv(),
+        Ok(HotReloadMessage::Warning(_))
+    ));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_millis(250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(watch);
+}
+#[cfg(test)]
+#[test]
+fn worker_exit_contains_panicking_callback_during_unwind() {
+    let (tx, rx) = mpsc::channel();
+    let result = std::panic::catch_unwind(move || {
+        let _exit = WorkerExit {
+            tx,
+            wake: Arc::new(Mutex::new(Some(Arc::new(|| panic!("wake failure"))))),
+        };
+        panic!("original failure");
+    });
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"original failure")
+    );
+    assert!(matches!(rx.try_recv(), Ok(HotReloadMessage::WorkerExited)));
 }

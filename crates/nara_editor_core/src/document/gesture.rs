@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use nara_scene::authoring::{SceneDocument, SceneEntity};
 
+use super::history::TilePatch;
 use super::{EditorGesture, RowSlot, SceneChangeSet, ScenePatch, SceneProjection};
 use crate::viewport_common::GizmoReservation;
 
@@ -14,6 +15,7 @@ pub(super) struct ActiveGesture {
 
 #[derive(Clone)]
 enum GestureBaseline {
+    Tiles(RowSlot, TilePatch),
     Rows(BTreeMap<RowSlot, SceneEntity>),
     Document {
         scene: SceneDocument,
@@ -32,8 +34,29 @@ impl ActiveGesture {
 
     pub(super) fn changed(&self, current: &SceneDocument) -> bool {
         match &self.baseline {
+            GestureBaseline::Tiles(_, patch) => !patch.originals.is_empty(),
             GestureBaseline::Rows(rows) => !rows.is_empty(),
             GestureBaseline::Document { scene, .. } => scene != current,
+        }
+    }
+
+    pub(super) fn tiles(&mut self, slot: RowSlot, patch: TilePatch) -> Option<&mut TilePatch> {
+        let entity = patch.entity;
+        if matches!(&self.baseline, GestureBaseline::Rows(rows) if rows.is_empty()) {
+            self.baseline = GestureBaseline::Tiles(slot, patch);
+        }
+        match &mut self.baseline {
+            GestureBaseline::Tiles(_, active) if active.entity == entity => Some(active),
+            _ => None,
+        }
+    }
+
+    // Mixed gestures still use the ordinary row/document rollback path.
+    fn expand_tiles(&mut self, scene: &SceneDocument) {
+        if let GestureBaseline::Tiles(slot, patch) = &self.baseline {
+            let mut original = scene.entities[slot.authored].clone();
+            patch.apply(&mut original, false);
+            self.baseline = GestureBaseline::Rows(BTreeMap::from([(*slot, original)]));
         }
     }
 
@@ -42,6 +65,7 @@ impl ActiveGesture {
         scene: &SceneDocument,
         changes: &[(RowSlot, SceneEntity)],
     ) {
+        self.expand_tiles(scene);
         let GestureBaseline::Rows(rows) = &mut self.baseline else {
             return;
         };
@@ -63,6 +87,7 @@ impl ActiveGesture {
         mut scene: SceneDocument,
         mut projection: SceneProjection,
     ) {
+        self.expand_tiles(&scene);
         if let GestureBaseline::Rows(rows) = &mut self.baseline {
             projection.replace_rows(&mut scene, std::mem::take(rows));
             self.baseline = GestureBaseline::Document { scene, projection };
@@ -70,13 +95,14 @@ impl ActiveGesture {
     }
 
     pub(super) fn record_assets(&mut self, scene: &SceneDocument, projection: &SceneProjection) {
-        if matches!(self.baseline, GestureBaseline::Rows(_)) {
+        if !matches!(self.baseline, GestureBaseline::Document { .. }) {
             self.record_document(scene.clone(), projection.clone());
         }
     }
 
     pub(super) fn finish(self, current: &SceneDocument) -> ScenePatch {
         match self.baseline {
+            GestureBaseline::Tiles(_, patch) => ScenePatch::tiles(patch),
             GestureBaseline::Rows(rows) => ScenePatch::from_rows(
                 rows.into_iter()
                     .map(|(slot, before)| (before, current.entities[slot.authored].clone())),
@@ -91,6 +117,12 @@ impl ActiveGesture {
         preview: &mut SceneProjection,
     ) -> SceneChangeSet {
         match self.baseline {
+            GestureBaseline::Tiles(slot, patch) => {
+                let mut row = current.entities[slot.authored].clone();
+                patch.apply(&mut row, false);
+                preview.replace_rows(current, [(slot, row)]);
+                SceneChangeSet::updates(std::iter::once(patch.entity))
+            }
             GestureBaseline::Rows(rows) => {
                 let changes = SceneChangeSet::updates(rows.values().map(|row| row.id));
                 preview.replace_rows(current, rows);

@@ -25,6 +25,35 @@ impl ScenePatch {
         scene: &SceneDocument,
         registry: &EditorRegistry,
     ) -> Result<Self, EditorError> {
+        if let Some(stroke) = &self.tiles {
+            use nara_reflect::Schema;
+            use nara_scene::components::TilemapSource;
+            let entity = stroke.entity;
+            let conflict = || EditorError::RedoComponentConflict {
+                entity,
+                component: ComponentTypeId::new(TilemapSource::COMPONENT_ID),
+            };
+            let index = row_index(scene, entity).ok_or(EditorError::MissingEntity(entity))?;
+            let map = scene.entities[index]
+                .typed::<TilemapSource>()
+                .ok()
+                .flatten()
+                .ok_or_else(conflict)?;
+            if (map.width, map.height) != stroke.extent
+                || (map.origin_x, map.origin_y) != stroke.origin
+                || map.tileset != stroke.tileset
+                || map.validate().is_err()
+            {
+                return Err(conflict());
+            }
+            // A different disk value at a touched cell becomes the new Undo value.
+            let mut rebased = (**stroke).clone();
+            rebased.originals.retain(|&index, old| {
+                *old = map.cells.0[index];
+                *old != stroke.value
+            });
+            return Ok(Self::tiles(rebased));
+        }
         let before: BTreeMap<_, _> = self.before.iter().map(|row| (row.id, row)).collect();
         let target: BTreeMap<_, _> = self.after.iter().map(|row| (row.id, row)).collect();
         let merged_assets = self

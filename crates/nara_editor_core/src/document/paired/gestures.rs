@@ -38,6 +38,88 @@ impl DocumentWorkspace {
         Ok(lease)
     }
 
+    /// Ordinary local rows can update their already validated packed storage directly.
+    /// Prefab sources and overrides use the regular workspace admission path below.
+    pub(crate) fn paint_local_cells(
+        &mut self,
+        document: DocumentId,
+        lease: &GizmoLease,
+        entity: EntityUuid,
+        map: &nara_scene::components::TilemapSource,
+        value: u16,
+        indices: &[usize],
+    ) -> Result<bool, EditorError> {
+        use crate::document::{RowSlot, SceneChangeSet, history::TilePatch, row_index};
+        if self.source_asset(document).is_some() {
+            return Ok(false);
+        }
+        let session = self.session_mut(document)?;
+        if !session.owns_gesture(lease.gesture()) || !lease.entities().contains(&entity) {
+            return Err(EditorError::StaleGesture);
+        }
+        let scene = &mut session.document.scene;
+        let Some(authored) = row_index(scene, entity) else {
+            return Ok(false);
+        };
+        if scene.entities[authored].prefab.is_some()
+            || matches!(session.projection, SceneProjection::AwaitingPrefabs)
+        {
+            return Ok(false);
+        }
+        let projected = match session.projection.expanded() {
+            Some(expanded) => Some(
+                row_index(&expanded.document, entity).ok_or(EditorError::MissingEntity(entity))?,
+            ),
+            None => None,
+        };
+        let Some(cells) = TilePatch::cells(&mut scene.entities[authored]) else {
+            return Ok(false);
+        };
+        let patch = TilePatch {
+            entity,
+            originals: Default::default(),
+            value,
+            extent: (map.width, map.height),
+            origin: (map.origin_x, map.origin_y),
+            tileset: map.tileset,
+        };
+        let Some(active) = session
+            .gesture
+            .as_mut()
+            .ok_or(EditorError::StaleGesture)?
+            .tiles(
+                RowSlot {
+                    authored,
+                    projected,
+                },
+                patch,
+            )
+        else {
+            return Ok(false);
+        };
+        let preview = if let (SceneProjection::Expanded(expanded), Some(index)) =
+            (&mut session.projection, projected)
+        {
+            Some(
+                TilePatch::cells(&mut std::sync::Arc::make_mut(expanded).document.entities[index])
+                    .ok_or(EditorError::StaleGesture)?,
+            )
+        } else {
+            None
+        };
+        for &i in indices {
+            active.originals.entry(i).or_insert(cells[i]);
+            cells[i] = value;
+        }
+        if let Some(preview) = preview {
+            for &i in indices {
+                preview[i] = value;
+            }
+        }
+        session.publish_changes(SceneChangeSet::updates(std::iter::once(entity)));
+        Ok(true)
+    }
+
     pub fn apply_gesture(
         &mut self,
         document: DocumentId,

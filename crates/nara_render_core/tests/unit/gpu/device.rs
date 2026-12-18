@@ -225,3 +225,31 @@ fn multi_draw_indirect_count_guard_disables_mesa_lavapipe_only() {
         "SwiftShader Device",
     )));
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn foreign_boundary_cannot_drain_or_change_another_hub() {
+    let first = isolated_gpu(None, Default::default());
+    let second = isolated_gpu(None, Default::default());
+    let same_epoch = GpuCallbackHub::new(first.epoch());
+    for foreign in [second.callbacks(), &same_epoch] {
+        let owner = foreign.owner().unwrap();
+        let ticket = owner.reserve_submission(Vec::new()).unwrap();
+        foreign.ingress.enqueue(GpuEvent::Verified(ticket.ticket()));
+        for result in [
+            first.collect(&owner),
+            first.check_device_health(&owner),
+            first.poll_owned(&owner).map(drop),
+        ] {
+            assert!(
+                matches!(result, Err(WgpuRenderError::Validation(message)) if message.contains("callback hub"))
+            );
+            assert!(foreign.has_pending_work());
+            assert_eq!(foreign.completed_serial(), 0);
+            owner.check_live().unwrap();
+        }
+        owner.collect().unwrap();
+        assert!(!foreign.has_pending_work());
+    }
+    first.collect(&first.owner().unwrap()).unwrap();
+}

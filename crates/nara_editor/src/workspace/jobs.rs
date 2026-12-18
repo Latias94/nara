@@ -14,7 +14,11 @@ use std::{
 use nara_core::{AssetId, Diagnostic, DiagnosticSeverity};
 use nara_editor_core::{
     EditorRegistry,
-    play::{PlayControl, PlayError, PlayModeSession, PlayState, PostPlayReview, flatten_snapshot},
+    editor_ipc::{EditorPlayRequest, EditorPlayService},
+    play::{
+        LiveFieldAddress, LiveReply, LiveRequestTicket, PlayBaselineSnapshot, PlayControl,
+        PlayError, PlayModeSession, PlayState, PostPlayReview, flatten_snapshot,
+    },
 };
 use nara_project::{
     EditorPlayMode,
@@ -30,8 +34,8 @@ use nara_scene::authoring::{SceneDocument, builtin_component_schemas};
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub enum Message {
-    Started(SharedPlay),
-    Log(Diagnostic),
+    Started(Sender<PlayRequest>),
+    Sample(Box<InspectorSample>),
     Schema(ComponentSchemaCatalog),
     Play {
         mode: EditorPlayMode,
@@ -47,10 +51,87 @@ pub enum Message {
     Finished(Result<(), String>),
 }
 
-pub type SharedPlay = Arc<Mutex<PlayModeSession>>;
+pub enum PlayRequest {
+    Ipc(EditorPlayRequest),
+    Describe,
+    Read(u64, LiveFieldAddress),
+}
+pub struct InspectorSample {
+    pub reply: Result<LiveReply, String>,
+    pub baseline: Option<PlayBaselineSnapshot>,
+}
+#[derive(Default)]
+struct Requests {
+    ipc: EditorPlayService,
+    inspector: Option<LiveRequestTicket>,
+}
+impl Requests {
+    fn poll(&mut self, play: &mut PlayModeSession, rx: &Receiver<PlayRequest>, sink: &MessageSink) {
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        self.ipc.poll(Some(play));
+        if let Some(ticket) = self.inspector
+            && let Some(reply) = play.take_live_reply(ticket)
+        {
+            self.inspector = None;
+            let baseline = if matches!(reply, Ok(LiveReply::Capabilities(_))) {
+                play.play_baseline().cloned()
+            } else {
+                None
+            };
+            sink.send(Message::Sample(Box::new(InspectorSample {
+                reply: reply.map_err(|error| error.to_string()),
+                baseline,
+            })));
+        }
+        for request in rx.try_iter() {
+            let result = match request {
+                PlayRequest::Ipc(request) => {
+                    self.ipc.start(Some(play), request);
+                    continue;
+                }
+                PlayRequest::Describe => play.describe_live_capabilities(TIMEOUT),
+                PlayRequest::Read(epoch, field) => play.read_live_field(epoch, field, TIMEOUT),
+            };
+            match result {
+                Ok(ticket) => self.inspector = Some(ticket),
+                Err(error) => sink.send(Message::Sample(Box::new(InspectorSample {
+                    reply: Err(error.to_string()),
+                    baseline: None,
+                }))),
+            }
+        }
+    }
+}
+const MAX_LINES: usize = 2048;
+const MAX_BYTES: usize = 512 * 1024;
+#[derive(Default)]
+pub struct Logs {
+    pub lines: Vec<Diagnostic>,
+    bytes: usize,
+    pub omitted: usize,
+}
+impl Logs {
+    fn push(&mut self, line: Diagnostic) {
+        let bytes = line.message.capacity()
+            + line.code.as_ref().map_or(0, String::capacity)
+            + line.location.as_ref().map_or(0, |loc| loc.path.capacity());
+        if self.lines.len() >= MAX_LINES || bytes > MAX_BYTES - self.bytes {
+            self.omitted = self.omitted.saturating_add(1);
+        } else {
+            self.bytes += bytes;
+            self.lines.push(line);
+        }
+    }
+}
+#[derive(Default)]
+struct Output {
+    logs: Mutex<Logs>,
+    wake_pending: AtomicBool,
+}
 
 pub struct Job {
-    pub messages: Receiver<Message>,
+    messages: Receiver<Message>,
+    output: Arc<Output>,
     controls: Sender<PlayControl>,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -115,50 +196,66 @@ impl Job {
                 Err(PlayError::Cancelled) => return Ok(()),
                 result => result?,
             };
-            let mode = play.mode();
-            let shared = Arc::new(Mutex::new(play));
-            messages.send(Message::Started(shared.clone()));
-            let mut previous = None;
-            let result = loop {
-                if cancel.load(Ordering::Relaxed) {
-                    break Ok(());
-                }
-                let mut play = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let delivered =
-                    deliver_controls(&controls, messages, |control| play.control(control));
-                let state = match play.poll(|line| process_line(messages, line)) {
-                    Ok(state) => state,
-                    Err(error) => break Err(error.into()),
-                };
-                let now = (state, play.pending_control(), play.completed_steps());
-                if delivered || previous != Some(now) {
-                    messages.send(Message::Play {
-                        mode,
-                        state,
-                        pending: now.1,
-                        steps: now.2,
-                    });
-                    previous = Some(now);
-                }
-                if let PlayState::Exited(status) = state {
-                    break if status.success() {
-                        Ok(())
-                    } else {
-                        Err(anyhow::anyhow!("Game exited with {status}"))
-                    };
-                }
-                drop(play);
-                thread::sleep(Duration::from_millis(16));
-            };
-            let mut play = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if !matches!(play.state(), PlayState::Exited(_)) {
-                play.stop(|line| process_line(messages, line))?;
-            }
-            if let Some(review) = play.take_post_play_review() {
-                messages.send(Message::Review(Box::new(review)));
-            }
-            result
+            Self::supervise(play, cancel, controls, messages)
         })
+    }
+
+    fn supervise(
+        mut play: PlayModeSession,
+        cancel: &AtomicBool,
+        controls: Receiver<PlayControl>,
+        messages: &MessageSink,
+    ) -> anyhow::Result<()> {
+        let mode = play.mode();
+        let (tx, rx) = mpsc::channel();
+        let mut requests = Requests::default();
+        messages.send(Message::Started(tx));
+        let mut previous = None;
+        let result = loop {
+            if cancel.load(Ordering::Relaxed) {
+                break Ok(());
+            }
+
+            let delivered = deliver_controls(&controls, messages, |control| play.control(control));
+            let state = match play.poll(|line| process_line(messages, line)) {
+                Ok(state) => state,
+                Err(error) => break Err(error.into()),
+            };
+            requests.poll(&mut play, &rx, messages);
+            let now = (state, play.pending_control(), play.completed_steps());
+            if delivered || previous != Some(now) {
+                messages.send(Message::Play {
+                    mode,
+                    state,
+                    pending: now.1,
+                    steps: now.2,
+                });
+                previous = Some(now);
+            }
+            if let PlayState::Exited(status) = state {
+                break if status.success() {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Game exited with {status}"))
+                };
+            }
+            thread::park_timeout(Duration::from_millis(16));
+        };
+        drop(requests);
+        // Close the request channel before the potentially blocking process stop.
+        for request in rx.try_iter() {
+            if let PlayRequest::Ipc(request) = request {
+                request.inactive();
+            }
+        }
+        drop(rx);
+        if !matches!(play.state(), PlayState::Exited(_)) {
+            play.stop(|line| process_line(messages, line))?;
+        }
+        if let Some(review) = play.take_post_play_review() {
+            messages.send(Message::Review(Box::new(review)));
+        }
+        result
     }
 
     fn spawn(
@@ -171,7 +268,12 @@ impl Job {
         let (controls, input) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let token = cancel.clone();
-        let sink = MessageSink { tx: messages, wake };
+        let shared = Arc::new(Output::default());
+        let sink = MessageSink {
+            tx: messages,
+            wake,
+            output: shared.clone(),
+        };
         let worker = thread::Builder::new()
             .name("nara-editor-project".into())
             .spawn(move || {
@@ -180,32 +282,74 @@ impl Job {
             })?;
         Ok(Self {
             messages: output,
+            output: shared,
             controls,
             cancel,
             thread: Some(worker),
         })
     }
 
+    pub fn drain(&self) -> (Vec<Message>, Logs) {
+        // Rearm before reading either lane so a racing producer cannot lose a wake.
+        self.output.wake_pending.store(false, Ordering::Release);
+        let mut status = Vec::new();
+        loop {
+            match self.messages.try_recv() {
+                Ok(message @ Message::Finished(_)) => {
+                    status.push(message);
+                    break;
+                }
+                Ok(message) => status.push(message),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    status.push(Message::Finished(Err(
+                        "The project worker exited unexpectedly".into(),
+                    )));
+                    break;
+                }
+            }
+        }
+        let logs = std::mem::take(&mut *self.output.logs.lock().unwrap());
+        (status, logs)
+    }
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(worker) = &self.thread {
+            worker.thread().unpark();
+        }
     }
 
     pub fn control(&self, control: PlayControl) -> io::Result<()> {
-        self.controls
-            .send(control)
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the Play worker has stopped"))
+        self.controls.send(control).map_err(|_| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "the Play worker has stopped")
+        })?;
+        if let Some(worker) = &self.thread {
+            worker.thread().unpark();
+        }
+        Ok(())
     }
 }
 
 struct MessageSink {
+    output: Arc<Output>,
     tx: Sender<Message>,
     wake: Option<WakeCallback>,
 }
 
 impl MessageSink {
     fn send(&self, message: Message) {
-        let _ = self.tx.send(message);
-        if let Some(wake) = &self.wake {
+        if self.tx.send(message).is_ok() {
+            self.notify();
+        }
+    }
+    fn log(&self, line: Diagnostic) {
+        self.output.logs.lock().unwrap().push(line);
+        self.notify();
+    }
+    fn notify(&self) {
+        if !self.output.wake_pending.swap(true, Ordering::AcqRel)
+            && let Some(wake) = &self.wake
+        {
             wake();
         }
     }
@@ -267,7 +411,7 @@ fn build_message(messages: &MessageSink, event: BuildEvent) {
     match event {
         BuildEvent::Output(line) => process_line(messages, line),
         BuildEvent::Diagnostic { diagnostic, .. } => {
-            messages.send(Message::Log(diagnostic.diagnostic()));
+            messages.log(diagnostic.diagnostic());
         }
     }
 }
@@ -277,12 +421,12 @@ fn process_line(messages: &MessageSink, line: OutputLine) {
         OutputStream::Stdout => DiagnosticSeverity::Info,
         OutputStream::Stderr => DiagnosticSeverity::Warning,
     };
-    messages.send(Message::Log(Diagnostic {
+    messages.log(Diagnostic {
         severity,
         message: line.text,
         code: None,
         location: None,
-    }));
+    });
 }
 
 #[cfg(test)]
@@ -293,7 +437,11 @@ mod tests {
     fn control_delivery_reports_rejections_even_without_play_progress() {
         let (input, controls) = mpsc::channel();
         let (tx, output) = mpsc::channel();
-        let sink = MessageSink { tx, wake: None };
+        let sink = MessageSink {
+            tx,
+            wake: None,
+            output: Arc::default(),
+        };
         input.send(PlayControl::Step).unwrap();
         let delivered = deliver_controls(&controls, &sink, |control| {
             Err(PlayError::ControlUnavailable(control, PlayState::Running))
@@ -316,5 +464,136 @@ mod tests {
                 result: Ok(()),
             }
         ));
+    }
+
+    #[test]
+    fn log_flood_bounds_both_budgets_and_keeps_status_ahead_of_logs() {
+        use std::sync::atomic::AtomicUsize;
+        for (size, kept) in [(1, MAX_LINES), (1024, MAX_BYTES / 1024), (MAX_BYTES + 1, 0)] {
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let count = wakes.clone();
+            let lines = if kept == 0 { 3 } else { 10000 };
+            let mut job = Job::spawn(
+                Some(Arc::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                })),
+                move |_, _, sink| {
+                    for _ in 0..lines {
+                        process_line(
+                            sink,
+                            OutputLine {
+                                stream: OutputStream::Stdout,
+                                text: "x".repeat(size),
+                            },
+                        );
+                    }
+                    sink.send(Message::PlayControlResult {
+                        control: PlayControl::Pause,
+                        result: Ok(()),
+                    });
+                    Ok(())
+                },
+            )
+            .unwrap();
+            job.thread.take().unwrap().join().unwrap();
+            let (status, logs) = job.drain();
+            assert!(matches!(
+                &status[..],
+                [Message::PlayControlResult { .. }, Message::Finished(Ok(()))]
+            ));
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+            assert_eq!(logs.lines.len(), kept);
+            assert!(logs.bytes <= MAX_BYTES);
+            assert_eq!(logs.omitted, lines - kept);
+        }
+    }
+    #[test]
+    fn stop_and_drop_unpark_active_worker_and_drain_rearms_wakes() {
+        for stop in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let job = Job::spawn(
+                Some(Arc::new(move || tx.send(()).unwrap())),
+                |cancel, controls, sink| {
+                    process_line(
+                        sink,
+                        OutputLine {
+                            stream: OutputStream::Stdout,
+                            text: "started".into(),
+                        },
+                    );
+                    let control = controls.recv_timeout(Duration::from_secs(2))?;
+                    sink.send(Message::PlayControlResult {
+                        control,
+                        result: Ok(()),
+                    });
+                    while !cancel.load(Ordering::Relaxed) {
+                        thread::park();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(job.drain().1.lines.len(), 1);
+            job.control(PlayControl::Step).unwrap();
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(job.drain().0.len(), 1);
+            if stop {
+                job.stop();
+            }
+            drop(job);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+    }
+
+    #[test]
+    fn active_play_process_is_reaped_on_stop_and_drop() {
+        const CHILD: &str = "nara-play-worker-test-child";
+        if std::path::Path::new(CHILD).is_file() {
+            // The parent must stop this supervised game before its watchdog fires.
+            thread::park_timeout(Duration::from_secs(20));
+            panic!("supervisor failed to stop the game");
+        }
+        for explicit_stop in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join(CHILD), []).unwrap();
+            let project = root.path().to_owned();
+            let (tx, rx) = mpsc::channel();
+            let job = Job::spawn(None, move |cancel, controls, sink| {
+                let play = PlayModeSession::launch_external(
+                    &project,
+                    &std::env::current_exe()?,
+                    &[
+                        "--exact".into(),
+                        "workspace::jobs::tests::active_play_process_is_reaped_on_stop_and_drop"
+                            .into(),
+                    ],
+                    ProjectTrust::Trusted,
+                )?;
+                let result = Job::supervise(play, cancel, controls, sink);
+                tx.send(result.is_ok()).unwrap();
+                result
+            })
+            .unwrap();
+            let timeout = Duration::from_secs(5);
+            assert!(matches!(
+                job.messages.recv_timeout(timeout),
+                Ok(Message::Started(_))
+            ));
+            assert!(matches!(
+                job.messages.recv_timeout(timeout),
+                Ok(Message::Play {
+                    state: PlayState::Running,
+                    ..
+                })
+            ));
+            let start = std::time::Instant::now();
+            if explicit_stop {
+                job.stop();
+            }
+            drop(job);
+            assert!(start.elapsed() < timeout);
+            assert!(rx.recv_timeout(timeout).unwrap());
+        }
     }
 }

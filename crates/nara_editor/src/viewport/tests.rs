@@ -1453,3 +1453,144 @@ fn incomplete_geometry_keeps_full_and_incremental_spatial_sync_live() {
         }
     }
 }
+
+#[test]
+fn tile_brush_captures_primary_and_secondary_and_rolls_back_focus_loss() {
+    crate::blueprints::with_workbench_stack(|| {
+        let (_copy, mut ws) = crate::workspace::fixture();
+        assert!(ws.open_asset(&nara_core::vfs::VfsPath::new("sector-2.scene.ron").unwrap()));
+        let entity = ws
+            .session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| row.name == "Arena deck")
+            .unwrap()
+            .id;
+        ws.select([entity]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ws.preview_assets().tilesets.is_empty() {
+            ws.poll_background(false);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{:?}",
+                ws.console.entries()
+            );
+            std::thread::yield_now();
+        }
+        let mut viewport = EditorViewport::new().unwrap();
+        viewport.sync_workspace(&ws);
+        assert!(viewport.last_error.is_none(), "{:?}", viewport.last_error);
+        viewport.tool = ToolMode::TileBrush;
+        viewport.brush.active_tile = 1;
+        let (mut ui, _mount, node) = scene_pane();
+        let bounds = ui.tree.bounds(node).unwrap();
+        viewport.apply_layout(Layout::read(&ui.tree, node, 1.).unwrap());
+        let center = viewport
+            .camera_2d
+            .world_to_panel(WorldPoint(Vec2::ZERO))
+            .unwrap()
+            .0
+            + Vec2::new(bounds.x, bounds.y);
+        let end = center + Vec2::X * viewport.camera_2d.zoom() * 96.;
+        let id = PointerId::Mouse;
+        let mut modifiers = fret_core::Modifiers::default();
+        let mut dispatch = |ws: &mut Workspace, event: InputEvent, mods| {
+            ui.tree.set_input_modifiers(mods);
+            let mut response = ui.controls.dispatch(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                event.clone(),
+                Default::default(),
+            );
+            viewport.handle_input(&mut ui.tree, node, &event, &mut response, ws);
+            viewport.sync_workspace(ws);
+        };
+        let values =
+            |ws: &Workspace| selected_tilemap(ws.session()).unwrap().1.cells.0[115..119].to_vec();
+        let doc = ws.active_tab().id;
+        let depth = ws.documents.undo_status(doc).depth;
+        for (button, expected) in [(PointerButton::Primary, 2), (PointerButton::Secondary, 0)] {
+            dispatch(
+                &mut ws,
+                InputEvent::PointerDown {
+                    id,
+                    button,
+                    point: center.to_array(),
+                },
+                modifiers,
+            );
+            assert_eq!(values(&ws)[0], expected, "{:?}", ws.console.entries());
+            let cancel = if button == PointerButton::Primary {
+                InputEvent::WindowFocus(false)
+            } else {
+                InputEvent::KeyDown {
+                    stroke: fret_core::KeyStroke::logical(KeyCode::Escape, modifiers),
+                    repeat: false,
+                }
+            };
+            dispatch(&mut ws, cancel, modifiers);
+            assert_eq!(values(&ws), [1; 4]);
+            assert_eq!(ws.documents.undo_status(doc).depth, depth);
+            dispatch(&mut ws, InputEvent::WindowFocus(true), modifiers);
+            dispatch(
+                &mut ws,
+                InputEvent::PointerDown {
+                    id,
+                    button,
+                    point: center.to_array(),
+                },
+                modifiers,
+            );
+            dispatch(
+                &mut ws,
+                InputEvent::PointerUp {
+                    id,
+                    button,
+                    point: end.to_array(),
+                },
+                modifiers,
+            );
+            assert_eq!(values(&ws), [expected; 4]);
+            assert_eq!(ws.documents.undo_status(doc).depth, depth + 1);
+            assert!(ws.undo());
+            assert_eq!(values(&ws), [1; 4]);
+        }
+        let button = PointerButton::Primary;
+        modifiers.alt = true;
+        dispatch(
+            &mut ws,
+            InputEvent::PointerDown {
+                id,
+                button,
+                point: center.to_array(),
+            },
+            modifiers,
+        );
+        dispatch(
+            &mut ws,
+            InputEvent::PointerUp {
+                id,
+                button,
+                point: center.to_array(),
+            },
+            modifiers,
+        );
+        assert_eq!(values(&ws), [0, 1, 1, 1]);
+        modifiers.alt = false;
+        modifiers.shift = true;
+        dispatch(
+            &mut ws,
+            InputEvent::PointerDown {
+                id,
+                button,
+                point: end.to_array(),
+            },
+            modifiers,
+        );
+        assert_eq!(viewport.brush.active_tile, 0);
+        assert!(!ws.session().gesture_active());
+    })
+    .unwrap();
+}
