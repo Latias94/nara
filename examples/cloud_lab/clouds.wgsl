@@ -223,7 +223,11 @@ fn intersect(origin: vec3f, ray: vec3f) -> vec2f {
     let hi = max(a,b);
     return vec2f(max(0.0,max(lo.x,max(lo.y,lo.z))),min(hi.x,min(hi.y,hi.z)));
 }
-fn atmosphere(ray: vec3f, mu: f32) -> vec3f {
+struct SkySample {
+    air: vec3f,
+    background: vec3f,
+}
+fn atmosphere(ray: vec3f, mu: f32) -> SkySample {
     let elevation = ray.y+0.043;
     let falloff = exp(-7.6*sqrt(elevation*elevation+0.00052));
     let low = frame.shadow.rgb+frame.sky.rgb*0.31;
@@ -242,9 +246,12 @@ fn atmosphere(ray: vec3f, mu: f32) -> vec3f {
         sky += vec3f(star*smoothstep(0.98,1.0,h.x)*smoothstep(0.01,0.26,ray.y));
     }
     let a = max(0.0,1.0-mu);
-    let mie = 0.019*exp(-3.8*a)+0.131*exp(-21.0*a)+0.31*exp(-127.0*a)+1.65*exp(-1750.0*a);
+    let wide_mie = 0.019*exp(-3.8*a)+0.131*exp(-21.0*a);
+    let air = sky+frame.key.rgb*(wide_mie*frame.horizon.w);
+    let tight_mie = 0.31*exp(-127.0*a)+1.65*exp(-1750.0*a);
     let disk = 1.0-smoothstep(0.000043,0.000058,a*select(1.0,0.35,moon));
-    return sky+frame.key.rgb*(mie*frame.horizon.w+disk*16.0);
+    let background = air+frame.key.rgb*(tight_mie*frame.horizon.w+disk*16.0);
+    return SkySample(air,background);
 }
 fn hg(mu: f32,g: f32) -> f32 {
     let den = 1.0+g*g-2.0*mu*g;
@@ -404,12 +411,13 @@ fn integrate(ray: vec3f,jitter: f32,stage: u32) -> vec3f {
         depth += absorbed*t;
         trans -= absorbed;
     }
+    trans *= smoothstep(0.003,0.008,trans);
     if stage!=7u { return radiance+trans*studio_bg(ray); }
     let sky = atmosphere(ray,mu);
     let travel = depth+trans*select(14.0,32.0,deck());
     let mist = 1.0-exp(-travel*frame.zenith.w*select(0.004,0.025,deck()));
-    let horizon = mix(sky,frame.horizon.rgb,smoothstep(7.0,27.0,travel));
-    radiance = mix(radiance,horizon*(1.0-trans),mist)+sky*trans;
+    let horizon = mix(sky.air,frame.horizon.rgb,smoothstep(7.0,27.0,travel));
+    radiance = mix(radiance,horizon*(1.0-trans),mist)+sky.background*trans;
     return shafts(ray,mu,travel,jitter,radiance);
 }
 @compute @workgroup_size(8, 8, 1)

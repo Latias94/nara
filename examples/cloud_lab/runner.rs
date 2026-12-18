@@ -179,6 +179,40 @@ fn review_presets() -> Result {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a native GPU"]
+fn occluded_sun_does_not_bleed_through_cloud_core() -> Result {
+    let extent = Extent2d::new(640, 360).unwrap();
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
+    let mut studio = Studio::new(Family::Cumulus, Rig::Gold);
+    studio.paused = true;
+    // Place the sun directly behind the center of the opaque cloud core (mu = 1.0 at viewport center).
+    studio.sun = studio.angles;
+    let pixels = run(gpu, extent, studio, 12, true)?;
+    if let Ok(path) = std::env::var("CLOUD_LAB_OCCLUDED_SUN_CAPTURE") {
+        write_rgba8_png(path, extent.width, extent.height, &pixels)?;
+    }
+    let cx = extent.width as usize / 2;
+    let cy = extent.height as usize / 2;
+    let mut center_max = 0u8;
+    for dy in -6isize..=6 {
+        for dx in -6isize..=6 {
+            let i = (((cy as isize + dy) as usize) * extent.width as usize
+                + (cx as isize + dx) as usize)
+                * 4;
+            center_max = center_max
+                .max(pixels[i])
+                .max(pixels[i + 1])
+                .max(pixels[i + 2]);
+        }
+    }
+    assert!(
+        center_max < 180,
+        "opaque cloud core leaked the occluded sun disc at center (max channel = {center_max})"
+    );
+    Ok(())
+}
+
 pub fn verify(dir: Option<PathBuf>) -> Result {
     if let Some(path) = &dir {
         fs::create_dir_all(path)?;
