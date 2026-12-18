@@ -44,6 +44,14 @@ impl HistoryEntry {
         &self.intent
     }
 
+    pub(super) fn label(&self) -> &'static str {
+        if self.pair.is_some() {
+            "Apply Prefab Override"
+        } else {
+            self.patch().label()
+        }
+    }
+
     pub(super) fn is_step(&self) -> bool {
         self.pair.is_some() || !self.patch().is_empty()
     }

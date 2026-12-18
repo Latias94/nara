@@ -1,8 +1,8 @@
 use super::*;
 use nara_core::{Aabb3d, Mat4, Quat};
 use nara_editor_core::viewport3d::{
-    AngleSnap, Gizmo3d, GizmoDrag3d, GizmoGeometry3d, GizmoMode3d, GizmoSpace, PickCandidate3D,
-    PlacementPreview3D, ScaleSnap, pick_box_3d,
+    Gizmo3d, GizmoDrag3d, GizmoGeometry3d, GizmoMode3d, GizmoSpace, PickCandidate3D,
+    PlacementPreview3D, pick_box_3d,
 };
 use nara_editor_gizmo::{
     DepthMode3d, GizmoVisual3d, OverlayFrame3d, OverlayGrid3d, OverlayPrimitive3d,
@@ -303,10 +303,14 @@ impl EditorViewport {
         if self.drag.is_some() {
             return false;
         }
+        let grid = self.gizmo_snap(snap).grid;
         if self.mode == ViewportMode::TwoD {
             let center = point
                 .and_then(|p| self.camera_2d.panel_to_world(p))
                 .unwrap_or(self.camera_2d.center());
+            let center = grid
+                .and_then(|grid| grid.snap_point_2d(center))
+                .unwrap_or(center);
             return ws.create(center.0, Some(path), None).is_some();
         }
         let Some(frame) = self.presented_snapshot.as_ref().filter(|s| {
@@ -316,12 +320,7 @@ impl EditorViewport {
             return false;
         };
         let cursor = point.unwrap_or(PanelPoint(frame.camera.panel_size().as_vec2() * 0.5));
-        let Some(preview) = PlacementPreview3D::project(
-            frame.camera,
-            cursor,
-            None,
-            GridSnap::new(1.).filter(|_| snap),
-        ) else {
+        let Some(preview) = PlacementPreview3D::project(frame.camera, cursor, None, grid) else {
             ws.warn("Point the camera at the ground to place a 3D asset.");
             return false;
         };
@@ -530,17 +529,8 @@ impl SpatialDrag {
         &mut self,
         workspace: &mut Workspace,
         point: PanelPoint,
-        snapping: bool,
+        snap: GizmoSnap,
     ) -> bool {
-        let snap = if snapping {
-            GizmoSnap {
-                grid: GridSnap::new(1.0),
-                angle: AngleSnap::from_degrees(15.0),
-                scale: ScaleSnap::new(0.1),
-            }
-        } else {
-            GizmoSnap::default()
-        };
         let Some(delta) = self.drag.update(point, snap) else {
             return false;
         };

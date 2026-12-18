@@ -85,6 +85,9 @@ impl EditorSurfaces {
     }
 }
 
+// Outside the native menu group's 1-based range. History is a Scene overlay.
+const HISTORY_MENU: u64 = 100;
+
 const PANE_BIT_SCENE: u8 = 1 << 0;
 const PANE_BIT_HIERARCHY: u8 = 1 << 1;
 const PANE_BIT_INSPECTOR: u8 = 1 << 2;
@@ -125,6 +128,7 @@ pub struct EditorApp {
     pending_dialog: Option<files::PendingDialog>,
     native_menu: platform::EditorMenu,
     open_menu: Option<u64>,
+    history_stamp: Option<nara_editor_core::DocumentStamp>,
     hierarchy_mount: MountedBlueprint,
     inspector_mount: MountedBlueprint,
     assets_mount: MountedBlueprint,
@@ -285,6 +289,7 @@ impl EditorApp {
             pending_dialog: None,
             native_menu: Default::default(),
             open_menu: None,
+            history_stamp: None,
             scene_mount,
             hierarchy_mount,
             inspector_mount,
@@ -350,8 +355,8 @@ impl EditorApp {
         bottom: SurfaceId,
         path: &Path,
     ) -> anyhow::Result<()> {
-        let list = capture::compose(self, panes, gpu, text, bottom)?;
-        self.write_composite(&list, gpu, text, path)
+        let list = capture::compose(self, panes, gpu, text, bottom, DEFAULT_WINDOW_SIZE)?;
+        self.write_composite(&list, gpu, text, path, DEFAULT_WINDOW_SIZE)
     }
 
     fn write_composite(
@@ -360,8 +365,8 @@ impl EditorApp {
         gpu: &mut SharedGpuContext,
         text: &TextLayoutCache,
         path: &Path,
+        size: [u32; 2],
     ) -> anyhow::Result<()> {
-        let size = DEFAULT_WINDOW_SIZE;
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let target = PassTargetKey::new(format);
         let output = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -660,6 +665,9 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_str(store, "nara.scene.space", "World");
     set_str(store, "nara.scene.projection", "Persp");
     set_bool(store, "nara.scene.snap", false);
+    set_str(store, "nara.scene.snap_grid_step", "16");
+    set_str(store, "nara.scene.snap_angle_deg", "15°");
+    set_value(store, "nara.scene.history", list([]));
     set_value(
         store,
         "nara.scene.menus",

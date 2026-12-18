@@ -245,7 +245,10 @@ pub struct EditorViewport {
     presented_snapshot: Option<Rc<Snapshot>>,
     visible_spatial_count: usize,
     pub tool: ToolMode,
-    pub snap_3d: bool,
+    pub snap_enabled: bool,
+    snap_grid_2d: f32,
+    snap_grid_3d: f32,
+    pub snap_angle_deg: f32,
     pub show_grid: bool,
     pub show_colliders: bool,
     pub dirty: bool,
@@ -288,7 +291,10 @@ impl EditorViewport {
             presented_snapshot: None,
             visible_spatial_count: 0,
             tool: ToolMode::Move,
-            snap_3d: false,
+            snap_enabled: false,
+            snap_grid_2d: 16.,
+            snap_grid_3d: 1.,
+            snap_angle_deg: 15.,
             show_grid: true,
             show_colliders: true,
             dirty: true,
@@ -346,6 +352,47 @@ impl EditorViewport {
         self.gpu = None;
         self.stats.gpu_recoveries += 1;
         self.dirty = true;
+    }
+
+    pub fn snap_grid_step(&self) -> f32 {
+        match self.mode {
+            ViewportMode::TwoD => self.snap_grid_2d,
+            ViewportMode::ThreeD => self.snap_grid_3d,
+        }
+    }
+
+    pub fn cycle_grid_step(&mut self) {
+        let step = match self.mode {
+            ViewportMode::TwoD => &mut self.snap_grid_2d,
+            ViewportMode::ThreeD => &mut self.snap_grid_3d,
+        };
+        *step = match *step {
+            0.25 => 0.5,
+            0.5 => 1.,
+            1. => 2.,
+            2. if self.mode == ViewportMode::TwoD => 16.,
+            _ => 0.25,
+        };
+    }
+
+    pub fn cycle_angle_step(&mut self) {
+        self.snap_angle_deg = match self.snap_angle_deg {
+            15. => 30.,
+            30. => 45.,
+            _ => 15.,
+        };
+    }
+
+    pub fn gizmo_snap(&self, shift: bool) -> GizmoSnap {
+        use nara_editor_core::viewport3d::{AngleSnap, ScaleSnap};
+        if !self.snap_enabled && !shift {
+            return GizmoSnap::default();
+        }
+        GizmoSnap {
+            grid: GridSnap::new(self.snap_grid_step()),
+            angle: AngleSnap::from_degrees(self.snap_angle_deg),
+            scale: ScaleSnap::new(0.1).filter(|_| self.mode == ViewportMode::ThreeD),
+        }
     }
 
     pub fn detect_scene_mode(&mut self, document: &SceneDocument) {
@@ -1060,6 +1107,7 @@ impl EditorViewport {
             InputEvent::PointerMove { point, .. } => {
                 let current = Vec2::new(point[0], point[1]);
                 let modifiers = tree.input_modifiers();
+                let snap = self.gizmo_snap(modifiers.shift);
                 match self.drag.as_mut().map(|drag| &mut drag.action) {
                     Some(DragAction::Pan { last }) => {
                         let delta = current - *last;
@@ -1095,11 +1143,7 @@ impl EditorViewport {
                         changed = true;
                     }
                     Some(DragAction::Spatial(drag)) => {
-                        changed = drag.sample(
-                            workspace,
-                            drag.layout.local(*point),
-                            self.snap_3d || modifiers.shift,
-                        );
+                        changed = drag.sample(workspace, drag.layout.local(*point), snap);
                         self.dirty |= changed;
                         response.consumed = true;
                     }
@@ -1107,10 +1151,6 @@ impl EditorViewport {
                         if let Some(bounds) = tree.bounds(viewport_node) {
                             let local =
                                 PanelPoint(Vec2::new(point[0] - bounds.x, point[1] - bounds.y));
-                            let snap = GizmoSnap {
-                                grid: GridSnap::new(16.0).filter(|_| modifiers.shift),
-                                ..Default::default()
-                            };
                             if let Some(delta) = drag.update(local, snap)
                                 && let Ok(true) = selection.apply_in_workspace(
                                     &mut workspace.documents,
@@ -1142,7 +1182,7 @@ impl EditorViewport {
                             drag.sample(
                                 workspace,
                                 drag.layout.local(*point),
-                                self.snap_3d || shift,
+                                self.gizmo_snap(shift),
                             );
                         }
                         DragAction::Marquee { frame, start }

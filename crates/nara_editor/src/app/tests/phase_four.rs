@@ -1,0 +1,427 @@
+use super::*;
+use fret_core::input::PointerPhase;
+use nara_scene::components::SpriteSource;
+
+pub(super) fn capture_compact(
+    app: &mut EditorApp,
+    panes: &mut EditorSurfaces,
+    gpu: &mut SharedGpuContext,
+    text: &mut TextLayoutCache,
+    dir: &Path,
+) {
+    let size = [1280, 800];
+    if app.viewport.mode == crate::viewport::ViewportMode::TwoD {
+        app.inspector_panel
+            .toggle_picker(&mut panes.inspector.store, "nara.SpriteSource::image");
+    }
+    let list = capture::compose(app, panes, gpu, text, ASSETS, size).unwrap();
+    app.write_composite(&list, gpu, text, &dir.join("compact.png"), size)
+        .unwrap();
+    let scene = &panes.scene;
+    let width = scene.tree.bounds(scene.root).unwrap().width;
+    for key in ["snap-toggle", "snap-grid", "snap-angle"] {
+        let b = scene.tree.bounds(find_key(scene, key).unwrap()).unwrap();
+        assert!(
+            b.width >= 22. && b.x + b.width <= width,
+            "{key}: {b:?} in {width}"
+        );
+    }
+    if app.viewport.mode == crate::viewport::ViewportMode::TwoD {
+        let ui = &panes.inspector;
+        let next = ui
+            .tree
+            .bounds(labeled(ui, "nara.SpriteSource::material"))
+            .unwrap();
+        let options = nodes(ui, "asset-option");
+        assert!(!options.is_empty());
+        for node in options {
+            let b = ui.tree.bounds(node).unwrap();
+            assert!(b.y + b.height <= next.y, "{b:?} overlaps {next:?}");
+        }
+    } else {
+        // Exercise both sides of the cursor on the temporary project copy.
+        let ws = app.workspace.as_mut().unwrap();
+        let entity = ws.session().selection().active().unwrap();
+        for name in ["Station A", "Station B"] {
+            assert!(ws.apply(nara_editor_core::EditorCommand::Rename {
+                entity,
+                name: name.into()
+            }));
+        }
+        assert!(ws.undo());
+        app.open_menu = Some(HISTORY_MENU);
+        let list = capture::compose(app, panes, gpu, text, ASSETS, size).unwrap();
+        app.write_composite(&list, gpu, text, &dir.join("history.png"), size)
+            .unwrap();
+        assert!(app.workspace.as_mut().unwrap().undo());
+    }
+    app.open_menu = None;
+    app.inspector_panel.close_picker();
+}
+
+fn center(ui: &HostedSurface, node: NodeId) -> [f32; 2] {
+    let b = ui.tree.visual_bounds(node).unwrap();
+    assert!(b.width > 0. && b.height > 0., "{b:?}");
+    [b.x + b.width / 2., b.y + b.height / 2.]
+}
+
+fn labeled(ui: &HostedSurface, label: &str) -> NodeId {
+    let mut stack = vec![ui.root];
+    while let Some(node) = stack.pop() {
+        if ui
+            .tree
+            .authored_semantics(node)
+            .and_then(|s| s.label.as_deref())
+            == Some(label)
+        {
+            return node;
+        }
+        stack.extend_from_slice(ui.tree.children(node));
+    }
+    panic!("Missing {label}")
+}
+
+fn press(point: [f32; 2]) -> InputEvent {
+    InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        point,
+        button: PointerButton::Primary,
+    }
+}
+fn release(point: [f32; 2]) -> InputEvent {
+    InputEvent::PointerUp {
+        id: PointerId::Mouse,
+        point,
+        button: PointerButton::Primary,
+    }
+}
+fn motion(from: [f32; 2], point: [f32; 2]) -> InputEvent {
+    InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        point,
+        delta: [point[0] - from[0], point[1] - from[1]],
+    }
+}
+
+impl Workbench {
+    fn hierarchy_drag(&mut self, from: &str, to: Option<&str>) {
+        self.app.hierarchy_panel.sync(
+            &mut self.hierarchy.store,
+            self.app.workspace.as_ref().unwrap(),
+            true,
+        );
+        let ui = &mut self.hierarchy;
+        let input = SurfaceFrameInput::new(ui.root, ViewportMetrics::new([376., 900.]), 1., 0.);
+        ui.step_with_app(HIERARCHY, input, &mut self.text, &mut self.app)
+            .unwrap();
+        let row = |name: &str| {
+            nodes(ui, "entity-row")
+                .into_iter()
+                .find(|&node| {
+                    ui.tree.authored_semantics(node).unwrap().label.as_deref() == Some(name)
+                })
+                .unwrap()
+        };
+        let start = center(ui, row(from));
+        let end = center(
+            ui,
+            to.map(row)
+                .unwrap_or_else(|| find_key(ui, "root-drop").unwrap()),
+        );
+        let mid = [start[0] + 14., start[1]];
+        for event in [
+            press(start),
+            motion(start, mid),
+            motion(mid, end),
+            release(end),
+        ] {
+            dispatch_pane(&mut self.app, ui, &mut self.text, HIERARCHY, input, event);
+        }
+    }
+
+    fn drop_asset(&mut self, path: &str) {
+        self.inspector_frame();
+        let end = self.point(labeled(&self.inspector, "nara.SpriteSource::image"));
+        let ui = &mut self.assets;
+        set_str(&mut ui.store, "nara.assets.query", path);
+        self.app.assets_panel.sync_mode(
+            &mut ui.store,
+            self.app.workspace.as_ref().unwrap(),
+            true,
+            self.app.viewport.mode,
+        );
+        let input = SurfaceFrameInput::new(ui.root, ViewportMetrics::new([960., 340.]), 1., 0.);
+        ui.step_with_app(ASSETS, input, &mut self.text, &mut self.app)
+            .unwrap();
+        let start = center(ui, labeled(ui, path));
+        let mid = [start[0] + 16., start[1]];
+        for event in [press(start), motion(start, mid)] {
+            dispatch_pane(&mut self.app, ui, &mut self.text, ASSETS, input, event);
+        }
+        let key = ui.tree.drag_session().unwrap().pointer_sequence();
+        let (handoff, session) = ui.tree.take_transfer_drag(key).unwrap();
+        let target = &mut self.inspector;
+        target
+            .tree
+            .resume_transfer_drag(target.root, handoff, session, end)
+            .unwrap();
+        for phase in [
+            PointerPhase::Move([1., 0.]),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            let mut response = target.tree.dispatch_transfer_drag(
+                target.root,
+                key,
+                phase,
+                end,
+                Default::default(),
+            );
+            target.settle_input_with_app(
+                &mut self.app,
+                &mut ClipboardService::default(),
+                (HostWindowId::PRIMARY, INSPECTOR),
+                None,
+                &mut response,
+                &mut self.text,
+            );
+        }
+        ui.tree.flush_drag_events();
+    }
+
+    fn jump_history(&mut self, steps: i64) {
+        self.app.sync_chrome(HEADER, &mut self.header.store);
+        click_pane(
+            &mut self.app,
+            &mut self.header,
+            &mut self.text,
+            HEADER,
+            "history-toggle",
+            PointerButton::Primary,
+        );
+        self.frame();
+        let panel = find_key(&self.scene, "history-panel").unwrap();
+        assert!(self.scene.tree.bounds(panel).unwrap().height > 38.);
+        let store = &self.scene.store;
+        let rows = store
+            .get(store.find_path("nara.scene.history").unwrap())
+            .unwrap()
+            .as_list()
+            .unwrap();
+        let index = rows
+            .iter()
+            .position(|r| r.as_object().unwrap()["steps"].as_i64() == Some(steps))
+            .unwrap();
+        let mut entries = nodes(&self.scene, "history-entry");
+        entries.sort_by_key(|&node| center(&self.scene, node)[1] as i32);
+        let point = center(&self.scene, entries[index]);
+        self.dispatch(press(point));
+        self.dispatch(release(point));
+        self.frame();
+        assert!(self.app.open_menu.is_none());
+    }
+}
+
+#[test]
+fn hierarchy_reparents_expands_rejects_cycles_and_unparents() {
+    with_workbench_stack(|| {
+        let (project, _ws) = fixture();
+        let mut ui = Workbench::new(project.path());
+        let before = ui.document().clone();
+        let mut roots = before
+            .entities
+            .iter()
+            .filter(|row| row.parent.is_none() && row.prefab.is_none());
+        let child = roots.next().unwrap();
+        let parent = roots.next().unwrap();
+        ui.workspace().hierarchy.toggle(parent.id);
+        ui.hierarchy_drag(&child.name, Some(&parent.name));
+        assert_eq!(
+            ui.document()
+                .entities
+                .iter()
+                .find(|r| r.id == child.id)
+                .unwrap()
+                .parent,
+            Some(parent.id)
+        );
+        assert!(!ui.workspace().hierarchy.is_collapsed(parent.id));
+        ui.round_trip(&before);
+        let nested = ui.document().clone();
+        ui.workspace().console.clear();
+        ui.hierarchy_drag(&parent.name, Some(&child.name));
+        assert_eq!(ui.document().entities, nested.entities);
+        assert!(!ui.workspace().console.entries().is_empty());
+        ui.hierarchy_drag(&child.name, None);
+        assert_eq!(ui.document().entities, before.entities);
+        ui.round_trip(&nested);
+    })
+    .unwrap();
+}
+
+#[test]
+fn search_pick_clear_and_transfer_assets_to_a_mounted_slot() {
+    with_workbench_stack(|| {
+        let (project, _ws) = fixture();
+        let mut ui = Workbench::new(project.path());
+        let id = ui.inspect("Courier");
+        let image = |ui: &Workbench| {
+            ui.document()
+                .entities
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap()
+                .typed::<SpriteSource>()
+                .unwrap()
+                .unwrap()
+                .image
+        };
+        let before = ui.document().clone();
+        let original = image(&ui).unwrap();
+        let pick =
+            |ui: &mut Workbench| ui.tap_at(ui.point(labeled(&ui.inspector, "Pick PNG Image")));
+        pick(&mut ui);
+        let options = |ui: &Workbench| {
+            let store = &ui.inspector.store;
+            store
+                .get(
+                    store
+                        .find_path("nara.inspector.asset_picker_options")
+                        .unwrap(),
+                )
+                .unwrap()
+                .as_list()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(options(&ui).len() > 1);
+        ui.tap_at(ui.point(labeled(&ui.inspector, "Pick Set")));
+        assert_eq!(options(&ui), ["courier.flipbook.ron"]);
+        assert!(find_key(&ui.inspector, "asset-clear").is_err());
+        pick(&mut ui);
+        assert!(options(&ui).iter().all(|p| p.ends_with(".png")));
+        ui.replace_text("asset-query", "POWER");
+        assert_eq!(options(&ui), ["power-cell.png"]);
+        ui.tap("asset-option");
+        assert!(find_key(&ui.inspector, "asset-query").is_err());
+        assert_ne!(image(&ui).unwrap(), original);
+        ui.round_trip(&before);
+        let assigned = ui.document().clone();
+        pick(&mut ui);
+        ui.tap("asset-clear");
+        assert_eq!(image(&ui), None);
+        ui.round_trip(&assigned);
+        let empty = ui.document().clone();
+        ui.drop_asset("arrival.wav");
+        assert!(
+            ui.workspace()
+                .console
+                .entries()
+                .iter()
+                .any(|e| e.message.contains("Incompatible asset"))
+        );
+        assert_eq!(ui.document().entities, empty.entities);
+        ui.drop_asset("courier.png");
+        assert_eq!(image(&ui), Some(original));
+        ui.round_trip(&empty);
+    })
+    .unwrap();
+}
+
+#[test]
+fn particle_mesh_uses_the_imported_product_and_undoes_in_one_step() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        let id = ui.inspect("Maintenance station");
+        assert!(ui.app.inspector_panel.add_component(
+            "nara.ParticleEmitter3dSource",
+            ui.app.workspace.as_mut().unwrap()
+        ));
+        ui.inspector_frame();
+        let before = ui.document().clone();
+        let path = VfsPath::new("relay-robot.glb").unwrap();
+        assert!(ui.app.inspector_panel.assign_asset(
+            "nara.ParticleEmitter3dSource::mesh",
+            Some(&path),
+            ui.app.workspace.as_mut().unwrap()
+        ));
+        let mesh = ui
+            .document()
+            .entities
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .typed::<nara_scene::components::ParticleEmitter3dSource>()
+            .unwrap()
+            .unwrap()
+            .mesh
+            .unwrap();
+        assert!(!mesh.is_primary());
+        assert_eq!(
+            mesh.source_id(),
+            ui.workspace().project.asset_reference(&path).unwrap().id
+        );
+        ui.round_trip(&before);
+    })
+    .unwrap();
+}
+
+#[test]
+fn snap_chips_persist_across_frames_and_modes() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        assert_eq!(ui.app.viewport.snap_grid_step(), 1.);
+        assert_eq!(ui.app.viewport.gizmo_snap(false).grid, None);
+        ui.click("snap-toggle");
+        for (grid, angle, value) in [("2", "30°", 2.), ("0.25", "45°", 0.25)] {
+            ui.click("snap-grid");
+            ui.click("snap-angle");
+            ui.frame();
+            assert_eq!(
+                get_str(&ui.scene.store, "nara.scene.snap_grid_step"),
+                Some(grid)
+            );
+            assert_eq!(
+                get_str(&ui.scene.store, "nara.scene.snap_angle_deg"),
+                Some(angle)
+            );
+            let snap = ui.app.viewport.gizmo_snap(false);
+            assert_eq!(snap.grid.unwrap().step(), value);
+            assert_eq!(
+                snap.angle.unwrap().step_radians(),
+                f64::from(ui.app.viewport.snap_angle_deg).to_radians()
+            );
+            ui.command(CMD_TOGGLE_MODE);
+        }
+        assert_eq!(ui.app.viewport.snap_grid_step(), 2.);
+        ui.click("snap-toggle");
+        assert_eq!(ui.app.viewport.gizmo_snap(true).grid.unwrap().step(), 2.);
+    })
+    .unwrap();
+}
+
+#[test]
+fn history_jumps_between_document_states() {
+    with_workbench_stack(|| {
+        let (project, _ws) = fixture();
+        let mut ui = Workbench::new(project.path());
+        let before = ui.document().clone();
+        ui.command(CMD_CREATE_ENTITY);
+        ui.command(CMD_CREATE_ENTITY);
+        let second = ui.document().clone();
+        ui.command(CMD_CREATE_ENTITY);
+        assert_eq!(ui.workspace().session().history_window(2).1, 2);
+        ui.jump_history(-3);
+        assert_eq!(ui.document().entities, before.entities);
+        assert!(!ui.workspace().session().is_dirty());
+        assert!(ui.workspace().session().selection().entities().is_empty());
+        ui.jump_history(2);
+        assert_eq!(ui.document().entities, second.entities);
+        assert!(ui.workspace().session().is_dirty());
+        assert_eq!(ui.workspace().session().history_window(24).1, 2);
+    })
+    .unwrap();
+}

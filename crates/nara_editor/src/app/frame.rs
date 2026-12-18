@@ -202,7 +202,50 @@ impl EditorApp {
                 "nara.scene.projection",
                 self.viewport.projection_label(),
             );
-            set_bool(store, "nara.scene.snap", self.viewport.snap_3d);
+            set_bool(store, "nara.scene.snap", self.viewport.snap_enabled);
+            set_str(
+                store,
+                "nara.scene.snap_grid_step",
+                self.viewport.snap_grid_step().to_string(),
+            );
+            set_str(
+                store,
+                "nara.scene.snap_angle_deg",
+                format!("{}°", self.viewport.snap_angle_deg),
+            );
+            self.history_stamp = None;
+            if self.open_menu == Some(HISTORY_MENU) {
+                self.history_stamp = Some(ws.session().stamp());
+                let (labels, cursor) = ws.session().history_window(24);
+                let id = ws.active_tab().id;
+                let undo = ws.documents.undo_status(id);
+                let redo = ws.documents.redo_status(id);
+                // Each row represents the state immediately after the named edit.
+                let rows = (0..=labels.len()).rev().map(|index| {
+                    let steps = index as i64 - cursor as i64;
+                    let label = if index == 0 {
+                        if undo.depth > cursor {
+                            "Earlier state"
+                        } else {
+                            "Initial state"
+                        }
+                    } else {
+                        labels[index - 1]
+                    };
+                    let enabled = if steps < 0 {
+                        undo.available
+                    } else {
+                        steps > 0 && redo.available
+                    };
+                    obj([
+                        ("id", UiValue::U64(index as u64 + 1)),
+                        ("label", label.into()),
+                        ("steps", UiValue::I64(steps)),
+                        ("enabled", UiValue::Bool(enabled)),
+                    ])
+                });
+                set_value(store, "nara.scene.history", list(rows));
+            }
             let badge = if ws.status.is_playing() {
                 format!("PLAYING · {}", ws.status.label())
             } else {

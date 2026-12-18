@@ -108,11 +108,61 @@ impl EditorApp {
         let cancelled = actions
             .iter()
             .any(|action| action.edit_phase() == Some(EditPhase::Cancel));
+        // Fret publishes the handles in DragDrop and the authored row key in
+        // the target's on-drop trigger. Match them by node within this batch.
+        let drop_key = |store: &DataStore, target: NodeId, name: &str| {
+            actions
+                .iter()
+                .find_map(|published| match &published.action {
+                    UiAction::Trigger {
+                        source,
+                        action,
+                        payload,
+                        ..
+                    } if *source == target
+                        && store.action_interner().resolve(*action) == Some(name) =>
+                    {
+                        payload.clone()
+                    }
+                    _ => None,
+                })
+        };
         let mut settled = std::collections::HashSet::new();
         for published in &actions {
             let action = &published.action;
             let edit_key = ui.controls.edit_key_for_action(action);
             match action {
+                UiAction::DragDrop {
+                    target, payload, ..
+                } if id == HIERARCHY
+                    && i64::from(payload.kind.0)
+                        == crate::panels::hierarchy::HIERARCHY_DRAG_KIND =>
+                {
+                    if let [source] = payload.handles.as_slice()
+                        && let Some(parent) = drop_key(&ui.store, *target, "nara.hierarchy.drop")
+                            .and_then(|v| v.as_u64())
+                        && let Some(ws) = &mut self.workspace
+                    {
+                        self.hierarchy_panel.drop_row(ws, *source, parent);
+                        mutated = true;
+                    }
+                }
+                UiAction::DragDrop {
+                    target, payload, ..
+                } if id == INSPECTOR
+                    && i64::from(payload.kind.0) == crate::panels::assets::ASSET_DRAG_KIND =>
+                {
+                    if let [key] = payload.handles.as_slice()
+                        && let Some(path) = self.assets_panel.path_for_key(*key)
+                        && let Some(field) =
+                            drop_key(&ui.store, *target, "nara.inspector.asset_drop")
+                        && let Some(row) = field.as_str()
+                        && let Some(ws) = &mut self.workspace
+                    {
+                        self.inspector_panel.assign_asset(row, Some(path), ws);
+                        mutated = true;
+                    }
+                }
                 UiAction::DragDrop {
                     target, payload, ..
                 } if id == SCENE
@@ -179,6 +229,33 @@ impl EditorApp {
                             if self.open_menu.is_some() {
                                 commands.push(HostCommand::Show(SCENE));
                             }
+                            mutated = true;
+                        }
+                        "nara.scene.history_jump" => {
+                            if let Some(steps) = payload.as_ref().and_then(UiValue::as_i64)
+                                && steps.unsigned_abs() <= 24
+                                && self.workspace.as_ref().is_some_and(|ws| {
+                                    Some(ws.session().stamp()) == self.history_stamp
+                                })
+                            {
+                                let command = if steps < 0 { CMD_UNDO } else { CMD_REDO };
+                                for _ in 0..steps.unsigned_abs() {
+                                    if !self.execute_command(command, &mut commands) {
+                                        if let Some(ws) = &mut self.workspace {
+                                            ws.warn("History jump stopped at a blocked edit");
+                                        }
+                                        break;
+                                    }
+                                }
+                                mutated = true;
+                            }
+                        }
+                        "nara.scene.cycle_grid" => {
+                            self.viewport.cycle_grid_step();
+                            mutated = true;
+                        }
+                        "nara.scene.cycle_angle" => {
+                            self.viewport.cycle_angle_step();
                             mutated = true;
                         }
                         "nara.menu.command" | "nara.toolbar.command" => {
@@ -421,12 +498,28 @@ impl EditorApp {
                                 mutated |= self.inspector_panel.switch_collider_2d(shape, ws);
                             }
                         }
-                        "nara.inspector.assign_asset" => {
-                            if let (Some(row_id), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                mutated |= self.inspector_panel.assign_selected_asset(row_id, ws);
+                        "nara.inspector.pick_asset" => {
+                            if let Some(row) = payload.as_ref().and_then(UiValue::as_str) {
+                                self.inspector_panel.toggle_picker(&mut ui.store, row);
+                                mutated = true;
+                            }
+                        }
+                        "nara.inspector.choose_asset" | "nara.inspector.clear_asset" => {
+                            if let Some(ws) = &mut self.workspace {
+                                let path = if name == "nara.inspector.clear_asset" {
+                                    None
+                                } else {
+                                    let Some(path) = payload
+                                        .as_ref()
+                                        .and_then(UiValue::as_str)
+                                        .and_then(|s| nara_core::vfs::VfsPath::new(s).ok())
+                                    else {
+                                        continue;
+                                    };
+                                    Some(path)
+                                };
+                                self.inspector_panel.choose_asset(path.as_ref(), ws);
+                                mutated = true;
                             }
                         }
                         "nara.inspector.revert" => {
@@ -710,7 +803,8 @@ impl EditorApp {
             && !response.suppressed
             && !response.ime_owned
             && matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape)
-            && self.inspector_panel.cancel_drafts(&mut ui.store, false)
+            && (self.inspector_panel.close_picker()
+                || self.inspector_panel.cancel_drafts(&mut ui.store, false))
         {
             mutated = true;
             response.consumed = true;

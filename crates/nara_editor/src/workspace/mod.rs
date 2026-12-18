@@ -628,6 +628,21 @@ impl Workspace {
         true
     }
 
+    pub fn reparent_entity(&mut self, child: EntityUuid, parent: Option<EntityUuid>) -> bool {
+        if !self.apply(EditorCommand::Reparent {
+            entities: vec![child],
+            parent,
+        }) {
+            return false;
+        }
+        if let Some(id) = parent
+            && self.hierarchy.is_collapsed(id)
+        {
+            self.hierarchy.toggle(id);
+        }
+        true
+    }
+
     pub fn unparent_selection(&mut self) -> bool {
         let entities = self.session().selection().entities().to_vec();
         !entities.is_empty()

@@ -11,6 +11,7 @@ use nara_editor_core::{DocumentStamp, HierarchyModel};
 use super::{get_str, list, obj, set_bool, set_str, set_value};
 use crate::workspace::{OutlinerLensKind, Workspace};
 
+pub const HIERARCHY_DRAG_KIND: i64 = 0x4E41_5248;
 const MAX_VISIBLE_ROWS: usize = 200;
 
 #[derive(Default)]
@@ -54,6 +55,7 @@ impl Default for HierarchyPanel {
 
 impl HierarchyPanel {
     pub fn seed(store: &mut DataStore) {
+        super::set_i64(store, "nara.hierarchy.drag_kind", HIERARCHY_DRAG_KIND);
         set_value(store, "nara.hierarchy.presets", list([]));
         set_value(store, "nara.hierarchy.context_x", UiValue::F64(0.));
         set_value(store, "nara.hierarchy.context_y", UiValue::F64(0.));
@@ -67,6 +69,29 @@ impl HierarchyPanel {
 
     pub fn entity_for_row(&self, row_key: u64) -> Option<EntityUuid> {
         self.row_to_entity.get(&row_key).copied()
+    }
+
+    pub fn drop_row(&self, ws: &mut Workspace, source: u64, destination: u64) -> bool {
+        if ws.outliner_lens != OutlinerLensKind::Spatial
+            || self.last_lens != ws.outliner_lens
+            || self
+                .snapshot
+                .as_ref()
+                .is_none_or(|(stamp, _)| *stamp != ws.session().stamp())
+        {
+            return false;
+        }
+        let Some(child) = self.entity_for_row(source) else {
+            return false;
+        };
+        let parent = match destination {
+            0 => None,
+            key => match self.entity_for_row(key) {
+                Some(id) if id != child => Some(id),
+                _ => return false,
+            },
+        };
+        ws.reparent_entity(child, parent)
     }
 
     pub(crate) fn visible_order(&self) -> &[EntityUuid] {

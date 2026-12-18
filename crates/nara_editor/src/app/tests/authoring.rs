@@ -43,8 +43,10 @@ impl Workbench {
     }
 
     fn assign_mesh(&mut self) -> bool {
-        self.app.inspector_panel.assign_selected_asset(
+        let selected = self.workspace().selected_asset.clone().unwrap();
+        self.app.inspector_panel.assign_asset(
             "nara.Collider3dSource::mesh",
+            Some(&selected),
             self.app.workspace.as_mut().unwrap(),
         )
     }

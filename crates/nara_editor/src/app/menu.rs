@@ -59,7 +59,7 @@ actions! {
     CMD_SHADING_3D: CycleShading3d = 31, "View", "Cycle 3D Shading", "", ["V"], "";
     CMD_PROJECTION: ToggleProjection = 29, "View", "Perspective / Orthographic", "", ["P", "Numpad5"], "";
     CMD_GIZMO_SPACE: ToggleSpace = 30, "View", "World / Local Gizmo", "", ["L"], "";
-    CMD_SNAP: ToggleSnap = 32, "View", "Toggle 3D Snap", "", [], "";
+    CMD_SNAP: ToggleSnap = 32, "View", "Toggle Snap", "", [], "";
     CMD_TOGGLE_GRID: ToggleGrid = 7, "View", "Toggle Grid", "Grid", [], "";
     CMD_TOGGLE_COLLIDERS: ToggleColliders = 8, "View", "Toggle Colliders", "Colliders", [], "";
     CMD_FLOAT_INSPECTOR: FloatInspector = 18, "View", "Float / Dock Inspector", "", [], "";
@@ -115,8 +115,7 @@ impl ActionDescriptor {
             || (!spatial
                 && matches!(
                     self.id,
-                    CMD_SNAP
-                        | CMD_VIEW_FRONT
+                    CMD_VIEW_FRONT
                         | CMD_VIEW_RIGHT
                         | CMD_VIEW_TOP
                         | CMD_PROJECTION

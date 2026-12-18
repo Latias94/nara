@@ -57,6 +57,7 @@ pub(super) fn compose(
     gpu: &mut SharedGpuContext,
     text: &mut TextLayoutCache,
     bottom: SurfaceId,
+    size: [u32; 2],
 ) -> anyhow::Result<DrawList> {
     let (layout, _, items) = docking::default_layout()?;
     let mut dock = Dockspace::from_layout(layout, DockPolicy::default())?;
@@ -73,7 +74,7 @@ pub(super) fn compose(
         font_size: 13.,
         ..style.resolve(Direction::Ltr, None, 16.)
     };
-    let size = DEFAULT_WINDOW_SIZE.map(|v| v as f32);
+    let size = size.map(|v| v as f32);
     let work = docking::chrome_slots().work_rect(size);
     let solved = DockChromeState::new().solve(
         &dock,
