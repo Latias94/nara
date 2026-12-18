@@ -211,19 +211,21 @@ mod tests {
 
     #[test]
     fn deterministic_studio_cards_and_malformed_sources() {
-        let cards = || [
-            AssetThumbnail::material(b"("),
-            AssetThumbnail::animation(&[0xff]),
-            AssetThumbnail::flipbook(b"(clips: [])", None),
-            AssetThumbnail::model(&[[Vec3::ZERO; 3]], 1),
-            AssetThumbnail::model(&[[Vec3::ZERO, Vec3::X, Vec3::Y]], 1),
-        ];
+        let cards = || {
+            [
+                AssetThumbnail::material(b"("),
+                AssetThumbnail::animation(&[0xff]),
+                AssetThumbnail::flipbook(b"(clips: [])", None),
+                AssetThumbnail::model(&[[Vec3::ZERO; 3]], 1),
+                AssetThumbnail::model(&[[Vec3::ZERO, Vec3::X, Vec3::Y]], 1),
+            ]
+        };
         for (a, b) in cards().into_iter().zip(cards()) {
             assert_eq!(a.extent, ImageExtent::new(64, 64));
             assert_eq!(a.rgba.len(), 64 * 64 * 4);
             assert_eq!(a.rgba, b.rgba);
-            assert!(a.rgba.chunks_exact(4).all(|p| p[3] == 255));
-            assert!(a.rgba.chunks_exact(4).any(|p| p[1] > 50));
+            assert!(a.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            assert!(a.rgba.as_chunks::<4>().0.iter().any(|p| p[1] > 50));
         }
         let fallback = AssetThumbnail::model(&[], 0);
         let triangle = AssetThumbnail::model(&[[Vec3::ZERO, Vec3::X, Vec3::Y]], 1);
@@ -258,7 +260,7 @@ mod tests {
             let offset = (y * 64 + x) * 4;
             assert_eq!(&eased.rgba[offset..offset + 4], &[227, 179, 65, 255]);
         }
-        assert!(eased.rgba.chunks_exact(4).any(|p| p == [94, 200, 191, 255]));
+        assert!(eased.rgba.as_chunks::<4>().0.contains(&[94, 200, 191, 255]));
     }
 
     #[test]

@@ -436,12 +436,7 @@ pub(super) fn palette_items(
     // Cache static labels only. Extensions follow the active document's current registry.
     let matches = index.search(
         0,
-        || {
-            ACTIONS
-                .iter()
-                .map(|a| a.palette_label(a.label))
-                .collect()
-        },
+        || ACTIONS.iter().map(|a| a.palette_label(a.label)).collect(),
         query,
     );
     let builtins = matches
@@ -457,10 +452,7 @@ pub(super) fn palette_items(
             let a = &ACTIONS[i];
             obj([
                 ("id", UiValue::U64(a.id)),
-                (
-                    "label",
-                    a.palette_label(&a.live_label(ws, spatial)).into(),
-                ),
+                ("label", a.palette_label(&a.live_label(ws, spatial)).into()),
                 (
                     "disabled",
                     UiValue::Bool(a.disabled(ws, has_drafts, shading_enabled, spatial)),

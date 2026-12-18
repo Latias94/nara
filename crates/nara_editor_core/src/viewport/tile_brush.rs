@@ -438,7 +438,10 @@ mod tests {
         }
         assert_eq!(grid.cells.0[7], 17 + 5);
         assert!(apply_autotile_cell(&mut grid, 7, 17, 32, true));
-        assert_eq!([grid.cells.0[2], grid.cells.0[7], grid.cells.0[12]], [17, 0, 17]);
+        assert_eq!(
+            [grid.cells.0[2], grid.cells.0[7], grid.cells.0[12]],
+            [17, 0, 17]
+        );
         for i in [6, 7, 8] {
             apply_autotile_cell(&mut grid, i, 1, 2, false);
         }

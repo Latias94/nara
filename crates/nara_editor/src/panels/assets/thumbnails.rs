@@ -67,29 +67,31 @@ impl Thumbnails {
             ImageAsset::from_png(bytes, ImageColorSpace::Srgb).map_err(std::io::Error::other)
         };
         let image = match importer {
-            MATERIAL_IMPORTER | MATERIAL_3D_IMPORTER => self
-                .cache
-                .get_or_render(root, path, 0, None, |bytes, _| AssetThumbnail::material(bytes)),
-            PROPERTY_ANIMATION_IMPORTER => self
-                .cache
-                .get_or_render(root, path, 0, None, |bytes, _| AssetThumbnail::animation(bytes)),
-            SPRITE_ANIMATION_IMPORTER => {
-                let atlas = self.atlases.get(&id).map(VfsPath::as_str);
-                self.cache.get_or_render(root, path, 0, atlas, |bytes, png| {
-                    let image = png.and_then(|data| decode(data).ok());
-                    AssetThumbnail::flipbook(bytes, image.as_ref())
+            MATERIAL_IMPORTER | MATERIAL_3D_IMPORTER => {
+                self.cache.get_or_render(root, path, 0, None, |bytes, _| {
+                    AssetThumbnail::material(bytes)
                 })
             }
-            MODEL_IMPORTER => self.cache.get_or_render(
-                root,
-                path,
-                ws.thumbnail_revision,
-                None,
-                |bytes, _| {
-                    crate::viewport::assets::model_thumbnail(&ws.project, id, bytes)
-                        .unwrap_or_else(|_| AssetThumbnail::model(&[], 0))
-                },
-            ),
+            PROPERTY_ANIMATION_IMPORTER => {
+                self.cache.get_or_render(root, path, 0, None, |bytes, _| {
+                    AssetThumbnail::animation(bytes)
+                })
+            }
+            SPRITE_ANIMATION_IMPORTER => {
+                let atlas = self.atlases.get(&id).map(VfsPath::as_str);
+                self.cache
+                    .get_or_render(root, path, 0, atlas, |bytes, png| {
+                        let image = png.and_then(|data| decode(data).ok());
+                        AssetThumbnail::flipbook(bytes, image.as_ref())
+                    })
+            }
+            MODEL_IMPORTER => {
+                self.cache
+                    .get_or_render(root, path, ws.thumbnail_revision, None, |bytes, _| {
+                        crate::viewport::assets::model_thumbnail(&ws.project, id, bytes)
+                            .unwrap_or_else(|_| AssetThumbnail::model(&[], 0))
+                    })
+            }
             _ if crate::viewport::assets::supports_image(path) => {
                 self.cache.get_or_decode_in(root, path, decode)
             }

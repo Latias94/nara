@@ -256,8 +256,8 @@ pub(crate) fn model_thumbnail(
     let source = ProjectAssetSource::new(&directory, database);
     let root = AssetSourcePath::new(project.manifest().paths.assets.as_str())?;
     let target = nara_asset::cook::host_import_target();
-    let context = ImportContext::new(meta, &target)
-        .with_project_source(&source, AssetPathScope::under(root));
+    let context =
+        ImportContext::new(meta, &target).with_project_source(&source, AssetPathScope::under(root));
     let bundle = nara_import_baozi::import_with_report(bytes, &context)?.bundle;
     ensure!(
         bundle.primary().bytes.len() <= 2 * 1024 * 1024,

@@ -32,7 +32,10 @@ fn scene_toolbar_fill_and_auto_commit_one_edit_per_pointer_stroke() {
             .viewport
             .sync_workspace(ui.app.workspace.as_ref().unwrap());
         ui.command(TOOL_BRUSH);
-        assert_eq!(get_bool(&ui.scene.store, "nara.viewport.brushing"), Some(true));
+        assert_eq!(
+            get_bool(&ui.scene.store, "nara.viewport.brushing"),
+            Some(true)
+        );
         let original = deck(&ui);
         let document = ui.workspace().active_tab().id;
         let depth = ui.workspace().documents.undo_status(document).depth;
@@ -60,7 +63,10 @@ fn scene_toolbar_fill_and_auto_commit_one_edit_per_pointer_stroke() {
                 }
                 assert_eq!(painted[113], 1);
             }
-            assert_eq!(ui.workspace().documents.undo_status(document).depth, depth + 1);
+            assert_eq!(
+                ui.workspace().documents.undo_status(document).depth,
+                depth + 1
+            );
             ui.command(CMD_UNDO);
             assert_eq!(deck(&ui), original);
             ui.command(CMD_REDO);
@@ -74,7 +80,14 @@ fn scene_toolbar_fill_and_auto_commit_one_edit_per_pointer_stroke() {
 fn check_card(image: &AssetThumbnail) {
     assert_eq!(image.extent, ImageExtent::new(64, 64));
     assert_eq!(image.rgba.len(), 64 * 64 * 4);
-    assert!(image.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+    assert!(
+        image
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 0)
+    );
 }
 
 #[test]
@@ -102,16 +115,33 @@ fn asset_cards_use_clip_data_and_invalidate_changed_materials_and_atlases() {
     }
     let red = Arc::clone(panel.thumbnail("phase-nine.mat3d.ron").unwrap());
     let clip = Arc::clone(panel.thumbnail("cell-breathe.anim.ron").unwrap());
-    assert!(clip.rgba.chunks_exact(4).any(|p| p == [94, 200, 191, 255]));
-    assert!(clip.rgba.chunks_exact(4).any(|p| p == [227, 179, 65, 255]));
-    fs::write(&material, "(base_color: (r: 0., g: 0., b: 1., a: 1.), roughness: 0.8)").unwrap();
+    assert!(clip.rgba.as_chunks::<4>().0.contains(&[94, 200, 191, 255]));
+    assert!(clip.rgba.as_chunks::<4>().0.contains(&[227, 179, 65, 255]));
+    fs::write(
+        &material,
+        "(base_color: (r: 0., g: 0., b: 1., a: 1.), roughness: 0.8)",
+    )
+    .unwrap();
     let png = encode_rgba8_png(2, 1, &[15, 80, 10, 255, 5, 10, 220, 255]).unwrap();
     fs::write(assets.join("courier.png"), png).unwrap();
     panel.sync(&mut store, &ws, true);
-    assert!(Arc::ptr_eq(&clip, panel.thumbnail("cell-breathe.anim.ron").unwrap()));
-    assert_ne!(red.rgba, panel.thumbnail("phase-nine.mat3d.ron").unwrap().rgba);
+    assert!(Arc::ptr_eq(
+        &clip,
+        panel.thumbnail("cell-breathe.anim.ron").unwrap()
+    ));
+    assert_ne!(
+        red.rgba,
+        panel.thumbnail("phase-nine.mat3d.ron").unwrap().rgba
+    );
     let first = panel.thumbnail("courier.flipbook.ron").unwrap();
-    assert!(first.rgba.chunks_exact(4).all(|p| p == [15, 80, 10, 255]));
+    assert!(
+        first
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [15, 80, 10, 255])
+    );
 }
 
 #[test]
@@ -160,9 +190,15 @@ fn remote_tab_follows_the_play_document_and_selects_sampled_entities() {
         let (project, _ws) = fixture();
         let mut ui = Workbench::new(project.path());
         sync_hierarchy(&mut ui);
-        assert_eq!(get_str(&ui.hierarchy.store, "nara.hierarchy.tab"), Some("tree"));
+        assert_eq!(
+            get_str(&ui.hierarchy.store, "nara.hierarchy.tab"),
+            Some("tree")
+        );
         click_hierarchy(&mut ui, "hierarchy-tab-remote");
-        assert_eq!(get_bool(&ui.hierarchy.store, "nara.hierarchy.remote_empty"), Some(true));
+        assert_eq!(
+            get_bool(&ui.hierarchy.store, "nara.hierarchy.remote_empty"),
+            Some(true)
+        );
         assert_eq!(
             get_str(&ui.hierarchy.store, "nara.hierarchy.remote_status"),
             Some("Start Play to inspect live runtime entities")
@@ -170,7 +206,11 @@ fn remote_tab_follows_the_play_document_and_selects_sampled_entities() {
         let entity = ui.workspace().create(Vec2::ZERO, None, None).unwrap();
         stage_post_play_review(ui.workspace(), entity);
         ui.workspace().select([]);
-        set_str(&mut ui.hierarchy.store, "nara.hierarchy.query", "New Entity");
+        set_str(
+            &mut ui.hierarchy.store,
+            "nara.hierarchy.query",
+            "New Entity",
+        );
         for status in [JobStatus::Running, JobStatus::Idle] {
             ui.workspace().status = status;
             sync_hierarchy(&mut ui);
@@ -195,8 +235,15 @@ fn remote_tab_follows_the_play_document_and_selects_sampled_entities() {
         );
         click_hierarchy(&mut ui, "hierarchy-tab-tree");
         assert_eq!(ui.workspace().outliner_lens, OutlinerLensKind::Spatial);
-        assert_eq!(get_bool(&ui.hierarchy.store, "nara.hierarchy.remote_active"), Some(false));
-        set_str(&mut ui.scene.store, "nara.palette.query", "View: Remote Scene Tree");
+        assert_eq!(
+            get_bool(&ui.hierarchy.store, "nara.hierarchy.remote_active"),
+            Some(false)
+        );
+        set_str(
+            &mut ui.scene.store,
+            "nara.palette.query",
+            "View: Remote Scene Tree",
+        );
         ui.frame();
         let palette = ui
             .scene
@@ -221,7 +268,10 @@ fn remote_tab_follows_the_play_document_and_selects_sampled_entities() {
         assert!(ui.workspace().switch_tab(owner));
         ui.workspace().dismiss_post_play();
         sync_hierarchy(&mut ui);
-        assert_eq!(get_bool(&ui.hierarchy.store, "nara.hierarchy.remote_empty"), Some(true));
+        assert_eq!(
+            get_bool(&ui.hierarchy.store, "nara.hierarchy.remote_empty"),
+            Some(true)
+        );
     })
     .unwrap();
 }

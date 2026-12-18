@@ -47,7 +47,7 @@ impl AssetThumbnail {
         let power = 5. + 150. * (1. - rough).powi(2);
         let specular = Vec3::ONE.lerp(tint, metal) * (0.85 - rough * 0.58);
         let mut card = Self::studio("Material".into());
-        for (i, pixel) in card.rgba.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in card.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = i % SIDE;
             let y = i / SIDE;
             let p = Vec2::new(x as f32 - 31.5, y as f32 - 30.5) / 26.;
@@ -55,7 +55,9 @@ impl AssetThumbnail {
             if coverage == 0. {
                 continue;
             }
-            let normal = p.extend((1. - p.length_squared()).max(0.).sqrt()).normalize();
+            let normal = p
+                .extend((1. - p.length_squared()).max(0.).sqrt())
+                .normalize();
             let diffuse = 0.14 + 0.86 * normal.dot(key).max(0.);
             let highlight = normal.dot(halfway).max(0.).powf(power);
             let rim = (1. - normal.z).powi(3) * Vec3::new(0.08, 0.17, 0.2);
@@ -104,7 +106,9 @@ impl AssetThumbnail {
             if low == high {
                 32
             } else {
-                (54. - 44. * (v - low) / (high - low)).round().clamp(10., 54.) as usize
+                (54. - 44. * (v - low) / (high - low))
+                    .round()
+                    .clamp(10., 54.) as usize
             }
         };
         for (i, pair) in values.windows(2).enumerate() {
@@ -178,10 +182,7 @@ impl AssetThumbnail {
         let bounds = Vec2::new(extent.width as f32, extent.height as f32);
         let start = (min * bounds).round();
         let end = ((min + size) * bounds).round();
-        if !start.cmpge(Vec2::ZERO).all()
-            || !end.cmple(bounds).all()
-            || !end.cmpgt(start).all()
-        {
+        if !start.cmpge(Vec2::ZERO).all() || !end.cmple(bounds).all() || !end.cmpgt(start).all() {
             return false;
         }
         let span = end - start;
@@ -266,7 +267,9 @@ fn material_preview(bytes: &[u8]) -> MaterialPreview {
             && let Some((_, value)) = rest.split_once(':')
             && let Some(value) = value.trim().strip_prefix(['(', '['])
         {
-            let mut channels = value.split([',', ')', ']']).map(|s| s.trim().parse::<f32>());
+            let mut channels = value
+                .split([',', ')', ']'])
+                .map(|s| s.trim().parse::<f32>());
             if let (Some(Ok(r)), Some(Ok(g)), Some(Ok(b))) =
                 (channels.next(), channels.next(), channels.next())
             {
