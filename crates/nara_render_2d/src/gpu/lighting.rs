@@ -12,6 +12,8 @@ use crate::lighting::{
 
 use super::{RenderPassContext, RenderTargetView, WgpuRenderError};
 use pipelines::Pipelines;
+#[cfg(test)]
+pub(super) use pipelines::normal_entries;
 pub(super) use pipelines::normal_lighting_layout;
 pub(super) use resources::ShadowGrid;
 use resources::ShadowViews;
@@ -22,7 +24,7 @@ mod resources;
 mod seed_raster;
 
 pub(super) const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const LABEL: &str = "nara_2d_lighting";
+const LABEL: &str = "nara.2d.lighting";
 const RETAIN_VIEW_FRAMES: u64 = 2;
 type ViewKey = (RenderTarget, RenderViewId);
 
@@ -30,6 +32,7 @@ type ViewKey = (RenderTarget, RenderViewId);
 #[derive(Default)]
 pub struct LightPass2d {
     pipelines: Option<Pipelines>,
+    unlit: Option<pipelines::UnlitComposite>,
     views: HashMap<ViewKey, Vec<GpuView>>,
     frame: u64,
     diagnostics_frame: Option<Arc<()>>,
@@ -119,6 +122,7 @@ impl LightPass2d {
         *self = Self::default();
     }
 
+    /// Without compute, composites the input unchanged using a raster pass.
     /// Clears or loads `context.target` and blends the lit layer within `view.viewport`.
     /// `source` must be a separate, single-sampled `Rgba16Float` layer at the scene extent.
     pub fn execute(
@@ -150,6 +154,21 @@ impl LightPass2d {
         lighting: &LightingSnapshot2d,
     ) -> Result<(), WgpuRenderError> {
         validate_layers(context.target, view, &layers)?;
+        // Standalone callers already rendered their sprites into a separate layer.
+        // Preserve it without creating any storage-backed lighting layouts.
+        if !context.gpu_context().capabilities().compute_shaders {
+            if self
+                .unlit
+                .as_ref()
+                .is_some_and(|pass| pass.device != *context.device)
+            {
+                self.unlit = None;
+            }
+            return self
+                .unlit
+                .get_or_insert_with(|| pipelines::UnlitComposite::new(context.device))
+                .draw(context, view, layers.lit.view);
+        }
         let prepared = self.prepare_view(context, view, lighting, layers.shadow.take())?;
         self.composite_prepared(context, view, &layers, &prepared)
     }

@@ -168,7 +168,7 @@ struct DrawSlot {
 pub(super) struct LastGoodMaterials(HashMap<DrawSlot, (Rc<BoundMaterial>, u64)>);
 
 impl LastGoodMaterials {
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(all(test, feature = "shader-reflect", not(target_family = "wasm")))]
     pub(super) fn len(&self) -> usize {
         self.0.len()
     }

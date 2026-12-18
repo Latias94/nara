@@ -95,7 +95,7 @@ pub(super) fn queue_sprites(
     {
         queued.canvas_order.enabled = subtrees
             .as_ref()
-            .is_some_and(|subtrees| subtrees.has_groups);
+            .is_some_and(|subtrees| subtrees.has_groups || !subtrees.copies.is_empty());
     }
     queue_for_views(
         &mut queued,
@@ -525,7 +525,7 @@ impl SpriteBatches {
         let mut queued = QueuedSpriteItems::default();
         queued.canvas_order.enabled = world
             .get_resource::<super::subtrees::ExtractedSubtrees>()
-            .is_some_and(|subtrees| subtrees.has_groups);
+            .is_some_and(|subtrees| subtrees.has_groups || !subtrees.copies.is_empty());
         let mut placements = HashMap::new();
         queue_for_views(
             &mut queued,

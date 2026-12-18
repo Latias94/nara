@@ -333,6 +333,10 @@ class BoundaryCliTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[:2], ["cargo", "test"])
             self.assertIn("webgpu_core_", command)
+            self.assertIn("nara_render_2d", command)
+            features = command[command.index("--features") + 1].split(",")
+            self.assertIn("nara_render_2d/wgpu", features)
+            self.assertIn("nara_render_2d/sprite-render", features)
             self.assertIn("nara_vfx_3d", command)
             self.assertIn("nara_post_process_3d", command)
             self.assertIn("nara_vfx_3d/wgpu", command[command.index("--features") + 1].split(","))

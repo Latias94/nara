@@ -1,5 +1,7 @@
 //! WGPU view rendering for sprites, tilemaps, and 2D lights.
 
+#[cfg(all(test, feature = "sprite-render"))]
+mod binding_budget;
 #[cfg(feature = "sprite-render")]
 mod frame_cache;
 #[cfg(feature = "sprite-render")]

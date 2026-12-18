@@ -82,6 +82,7 @@ const SHADERS: &[BuiltinShader] = &[
     stock("SHADOW_FIELD_2D", "render2d::shadow_field"),
     stock("TRAIL_VERTEX_2D", "render2d::trail_vertex"),
     stock("CANVAS_COMPOSITE_2D", "render2d::canvas_composite"),
+    stock("SPRITE_MASK_2D", "render2d::sprite_mask"),
     stock("CLIP_MASK_2D", "render2d::clip_mask"),
     stock("GPU_PARTICLES_2D", "render2d::gpu_particles_2d"),
     BuiltinShader {

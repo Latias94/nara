@@ -25,8 +25,8 @@ type ImageBindings = HashMap<SamplerDescriptor, wgpu::BindGroup>;
 impl SpriteTextureCache {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_scene_texture"),
-            entries: &[texture_layout_entry(0), sampler_layout_entry(1)],
+            label: Some("nara.2d.sprite_texture"),
+            entries: &sprite_entries(),
         });
         Self {
             layout,
@@ -131,7 +131,7 @@ impl SpriteTextureCache {
         Ok(self.bind_view(ctx, view, sampler, frame))
     }
 
-    fn bind_view(
+    pub(super) fn bind_view(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         view: wgpu::TextureView,
@@ -143,7 +143,7 @@ impl SpriteTextureCache {
             nara_render_core::gpu::GpuContext::create_bind_group(
                 ctx.device,
                 &wgpu::BindGroupDescriptor {
-                    label: Some("nara_scene_texture"),
+                    label: Some("nara.2d.sprite_texture"),
                     layout: &self.layout,
                     entries: &[
                         wgpu::BindGroupEntry {
@@ -198,4 +198,8 @@ fn create_flat_normal(
         size,
     );
     texture.create_view(&Default::default())
+}
+
+pub(super) fn sprite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+    [texture_layout_entry(0), sampler_layout_entry(1)]
 }

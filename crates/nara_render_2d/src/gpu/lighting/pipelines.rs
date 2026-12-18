@@ -23,6 +23,62 @@ const _: () = {
     assert!(SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE[2] == 1);
 };
 
+pub(super) struct UnlitComposite {
+    pub(super) device: wgpu::Device,
+    cache: RenderPipelineCache<wgpu::TextureFormat, wgpu::BindGroupLayout>,
+    groups: BindGroups,
+}
+
+impl UnlitComposite {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        Self {
+            device: device.clone(),
+            cache: RenderPipelineCache::new(device, 8),
+            groups: BindGroups::default(),
+        }
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        view: &nara_render_core::ExtractedView,
+        source: &wgpu::TextureView,
+    ) -> Result<(), WgpuRenderError> {
+        use nara_render_core::{
+            ViewLoadOp,
+            gpu::{RasterPipeline, premultiplied_clear_color},
+            shader::builtin::POST_PROCESS,
+        };
+        const COPY: &str = "nara.2d.lighting.unlit";
+        self.groups.begin_frame();
+        let (pipeline, layout) =
+            self.cache
+                .get_or_try_create(ctx.target.format, self.groups.frame, |device| {
+                    let module = shader(device, COPY, POST_PROCESS);
+                    let colors = [Some(wgpu::ColorTargetState {
+                        format: ctx.target.format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })];
+                    let mut raster =
+                        RasterPipeline::fullscreen(COPY, &module, "fs_passthrough", &colors);
+                    raster.vertex = (&module, "vs_main");
+                    let pipeline = raster.create(device);
+                    let layout = pipeline.get_bind_group_layout(0);
+                    Ok((pipeline, layout))
+                })?;
+        let group = self
+            .groups
+            .get(ctx.device, &layout, [None; 2], &[texture(0, source)]);
+        let load = match view.load {
+            ViewLoadOp::Clear(color) => wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
+            _ => wgpu::LoadOp::Load,
+        };
+        composite_pass(ctx, view.viewport, load, &pipeline, &group);
+        Ok(())
+    }
+}
+
 pub(super) struct Pipelines {
     pub(super) device: wgpu::Device,
     binning: Option<ComputeKernel>,
@@ -67,17 +123,7 @@ impl Pipelines {
         }
         let kernel = self.binning.get_or_insert_with(|| {
             let shader = shader(ctx.device, "nara_2d_tile_lights", TILED_LIGHTS_2D());
-            let stage = wgpu::ShaderStages::COMPUTE;
-            ComputeKernel::new(
-                ctx.device,
-                &shader,
-                "bin_lights",
-                &[
-                    buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
-                    storage_layout(3, stage, true),
-                    storage_layout(4, stage, false),
-                ],
-            )
+            ComputeKernel::new(ctx.device, &shader, "bin_lights", &bin_entries())
         });
         let entries = [
             view.uniform.binding(1)?,
@@ -222,16 +268,9 @@ impl Pipelines {
 }
 
 pub(in crate::gpu) fn normal_lighting_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    let stage = wgpu::ShaderStages::FRAGMENT;
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("nara_2d_normal_lighting"),
-        entries: &[
-            buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
-            storage_layout(3, stage, true),
-            storage_layout(4, stage, true),
-            texture_layout(5, stage),
-            texture_layout_entry(6),
-        ],
+        entries: &normal_entries(),
     })
 }
 
@@ -246,33 +285,10 @@ struct ShadowKernels {
 impl ShadowKernels {
     fn new(ctx: &mut RenderPassContext<'_>) -> Self {
         let shader = shader(ctx.device, "nara_2d_shadow_field", SHADOW_FIELD_2D());
-        let stage = wgpu::ShaderStages::COMPUTE;
-        let params = buffer_layout(1, stage, wgpu::BufferBindingType::Uniform);
-        let dest = storage_texture_layout(3, SEED_FORMAT);
-        let source = texture_layout(4, stage);
-        let seed = ComputeKernel::new(
-            ctx.device,
-            &shader,
-            "seed",
-            &[storage_layout(0, stage, true), params, dest],
-        );
-        let flood = ComputeKernel::new(
-            ctx.device,
-            &shader,
-            "flood",
-            &[
-                params,
-                dest,
-                source,
-                buffer_layout(5, stage, wgpu::BufferBindingType::Uniform),
-            ],
-        );
-        let evaluate = ComputeKernel::new(
-            ctx.device,
-            &shader,
-            "evaluate",
-            &[params, source, storage_texture_layout(6, DISTANCE_FORMAT)],
-        );
+        let (seed, flood, evaluate) = shadow_entries();
+        let seed = ComputeKernel::new(ctx.device, &shader, "seed", &seed);
+        let flood = ComputeKernel::new(ctx.device, &shader, "flood", &flood);
+        let evaluate = ComputeKernel::new(ctx.device, &shader, "evaluate", &evaluate);
         let jump_stride = u64::from(ctx.device.limits().min_uniform_buffer_offset_alignment).max(4);
         let size = jump_stride * u64::from(JUMP_COUNT);
         let jumps = ctx.create_buffer(&wgpu::BufferDescriptor {
@@ -386,14 +402,7 @@ impl CompositePipelines {
         let stage = wgpu::ShaderStages::FRAGMENT;
         let rgb_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
-            entries: &[
-                texture_layout(0, stage),
-                buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
-                texture_layout(2, stage),
-                storage_layout(3, stage, true),
-                storage_layout(4, stage, true),
-                texture_layout(5, stage),
-            ],
+            entries: &composite_entries(),
         });
         let alpha_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
@@ -485,7 +494,7 @@ fn composite_pass(
         physical_width,
         physical_height,
     } = viewport;
-    ctx.insert_debug_marker("2d.lighting.draw");
+    ctx.insert_debug_marker("nara.2d.lighting.draw");
     let mut pass = ctx.begin_color_pass(LABEL, load);
     pass.set_viewport(
         physical_x as f32,
@@ -647,4 +656,68 @@ fn buffer_layout(
             min_binding_size: None,
         },
     }
+}
+
+pub(in crate::gpu) fn normal_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+    let stage = wgpu::ShaderStages::FRAGMENT;
+    [
+        buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
+        storage_layout(3, stage, true),
+        storage_layout(4, stage, true),
+        texture_layout(5, stage),
+        texture_layout_entry(6),
+    ]
+}
+
+fn composite_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+    let stage = wgpu::ShaderStages::FRAGMENT;
+    [
+        texture_layout(0, stage),
+        buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
+        texture_layout(2, stage),
+        storage_layout(3, stage, true),
+        storage_layout(4, stage, true),
+        texture_layout(5, stage),
+    ]
+}
+
+fn bin_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+    let stage = wgpu::ShaderStages::COMPUTE;
+    [
+        buffer_layout(1, stage, wgpu::BufferBindingType::Uniform),
+        storage_layout(3, stage, true),
+        storage_layout(4, stage, false),
+    ]
+}
+
+fn shadow_entries() -> (
+    [wgpu::BindGroupLayoutEntry; 3],
+    [wgpu::BindGroupLayoutEntry; 4],
+    [wgpu::BindGroupLayoutEntry; 3],
+) {
+    let stage = wgpu::ShaderStages::COMPUTE;
+    let params = buffer_layout(1, stage, wgpu::BufferBindingType::Uniform);
+    let dest = storage_texture_layout(3, SEED_FORMAT);
+    let source = texture_layout(4, stage);
+    (
+        [storage_layout(0, stage, true), params, dest],
+        [
+            params,
+            dest,
+            source,
+            buffer_layout(5, stage, wgpu::BufferBindingType::Uniform),
+        ],
+        [params, source, storage_texture_layout(6, DISTANCE_FORMAT)],
+    )
+}
+
+#[test]
+fn webgpu_core_lighting_and_jfa_layouts() {
+    use crate::gpu::binding_budget::check_layout;
+    let (seed, flood, evaluate) = shadow_entries();
+    check_layout("light binning", &[&bin_entries()]);
+    check_layout("lighting composite", &[&composite_entries()]);
+    check_layout("JFA seed", &[&seed]);
+    check_layout("JFA flood", &[&flood]);
+    check_layout("JFA evaluate", &[&evaluate]);
 }

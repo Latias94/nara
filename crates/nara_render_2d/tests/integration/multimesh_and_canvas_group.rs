@@ -10,8 +10,9 @@ use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, World, bevy_ecs::entity_disabling::Disabled};
 use nara_picking::RayPickQuery2d;
 use nara_render_2d::{
-    Camera2d, Camera2dPlugin, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, MultiMesh2d,
-    MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d, RenderLayers,
+    BackBufferCopy2d, BackBufferSprite2d, Camera2d, Camera2dPlugin, CanvasBlendMode2d,
+    CanvasGroup2d, ClipMask2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d,
+    RenderLayers, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
     lighting::{LightOccluder2d, LightShadow2d, Lighting2d, PointLight2d, Unlit2d},
     material::AlphaMode,
     sprite::{Sprite, TextureRegion},
@@ -20,7 +21,7 @@ use nara_render_2d::{
 use nara_render_core::{
     Extent2d, NormalizedViewport, PostProcessMode, RenderFrameTarget, RenderImage2d,
     RenderImagePacket, RenderPlugin, RenderTarget,
-    gpu::RenderFrameOutput,
+    gpu::{GpuDeviceRequirements, RenderFrameOutput, pass::GpuFeatureTier},
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin},
 };
 use nara_render_data::ParallaxLayer2d;
@@ -63,7 +64,26 @@ fn camera(image: RenderImagePacket, clear: Color) -> Camera2d {
 }
 
 fn start(app: App, packet: RenderImagePacket) -> OffscreenRunner {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    start_tier(app, packet, None)
+}
+
+fn start_tier(
+    app: App,
+    packet: RenderImagePacket,
+    tier: Option<GpuFeatureTier>,
+) -> OffscreenRunner {
+    let gpu = OffscreenRunner::request_gpu(
+        Some(wgpu::Backends::VULKAN),
+        Some(GpuDeviceRequirements {
+            max_feature_tier: tier,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    if let Some(tier) = tier {
+        assert_eq!(gpu.feature_tier(), tier);
+        assert!(!gpu.capabilities().compute_shaders);
+    }
     let adapter = gpu.adapter().get_info();
     assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
     eprintln!("Vulkan adapter: {}", adapter.name);
@@ -1499,5 +1519,168 @@ fn multi_mesh_shrinks_and_reuploads_only_on_low_frame_64() {
                 [0, 255, 0, 255]
             );
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn downlevel_keeps_raster_sprites_and_skips_lights_shadows_and_gpu_particles() {
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        camera(packet, Color::BLACK),
+        Lighting2d {
+            ambient: Color::BLACK,
+        },
+    ));
+    world.spawn(Sprite::from_color(Vec2::splat(6.0), GREEN));
+    world.spawn((
+        PointLight2d {
+            radius: 10.0,
+            ..Default::default()
+        },
+        LightShadow2d::default(),
+        Transform2d::from_xy(-3.0, 0.0),
+    ));
+    world.spawn(LightOccluder2d {
+        half_extents: Vec2::ONE,
+    });
+    world.spawn(nara_render_2d::GpuParticleEmitter2d {
+        initial_burst: 32,
+        ..Default::default()
+    });
+    let mut runner = start_tier(app, packet, Some(GpuFeatureTier::DownlevelNoCompute));
+    let frame = runner.step_frames(7, STEP).unwrap();
+    capture(&runner, &frame, "downlevel.png");
+    let pixels = runner.readback_primary(&frame).unwrap();
+    rgba_eq(at(&pixels, 0., 0.), [0, 255, 0, 255], 1);
+    rgba_eq(at(&pixels, 5., 0.), [0, 0, 0, 255], 1);
+    runner.renderer_mut().check_errors().unwrap();
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn sprite_mask_alpha_inversion_and_unmasked_runs_on_both_tiers() {
+    for tier in [None, Some(GpuFeatureTier::DownlevelNoCompute)] {
+        let (mut app, packet) = fixture();
+        let world = app.world_mut().unwrap();
+        world.spawn(camera(packet, Color::BLACK));
+        let alpha = texture(world, &[[255, 255, 255, 204], [255, 255, 255, 153]]);
+        world.spawn((
+            Sprite::from_image(alpha, Vec2::new(8., 10.)),
+            SpriteMask2d {
+                channel: 255,
+                alpha_threshold: 0.75,
+                ..Default::default()
+            },
+        ));
+        // A second, overlapping channel cannot erase the first one.
+        world.spawn((
+            Sprite::from_color(Vec2::splat(6.), BLUE),
+            SpriteMask2d::default(),
+        ));
+        world.spawn((
+            Sprite::from_color(Vec2::new(14., 0.5), Color::WHITE),
+            Transform2d::from_xy(0., 1.5),
+            SpriteMaskReceiver2d::default(),
+        ));
+        for (y, color, mode) in [
+            (3., RED, SpriteMaskMode::KeepInside),
+            (0., GREEN, SpriteMaskMode::KeepOutside),
+        ] {
+            world.spawn((
+                Sprite::from_color(Vec2::new(14., 2.), color),
+                Transform2d::from_xy(0., y),
+                SpriteMaskReceiver2d { channel: 255, mode },
+            ));
+        }
+        world.spawn((
+            Sprite::from_color(Vec2::new(14., 2.), BLUE),
+            Transform2d::from_xy(0., -3.),
+        ));
+        let mut runner = start_tier(app, packet, tier);
+        let frame = runner.step_frames(7, STEP).unwrap();
+        capture(
+            &runner,
+            &frame,
+            if tier.is_some() {
+                "sprite-mask-downlevel.png"
+            } else {
+                "sprite-mask.png"
+            },
+        );
+        let pixels = runner.readback_primary(&frame).unwrap();
+        rgba_eq(at(&pixels, 2., 1.5), [255; 4], 1);
+        rgba_eq(at(&pixels, 4., 1.5), [0, 0, 0, 255], 1);
+        for x in [-6., -2., 2., 6.] {
+            let inside = x == -2.;
+            rgba_eq(
+                at(&pixels, x, 3.),
+                [if inside { 255 } else { 0 }, 0, 0, 255],
+                1,
+            );
+            rgba_eq(
+                at(&pixels, x, 0.),
+                [0, if inside { 0 } else { 255 }, 0, 255],
+                1,
+            );
+            rgba_eq(at(&pixels, x, -3.), [0, 0, 255, 255], 1);
+        }
+        runner.renderer_mut().check_errors().unwrap();
+        runner.finish().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn back_buffer_snapshot_freezes_color_and_refreshes_at_next_sort_key() {
+    for tier in [None, Some(GpuFeatureTier::DownlevelNoCompute)] {
+        let (mut app, packet) = fixture();
+        let world = app.world_mut().unwrap();
+        world.spawn(camera(packet, Color::BLACK));
+        for (x, color) in [(-4., RED), (4., GREEN)] {
+            world.spawn((
+                Sprite::from_color(Vec2::new(8., 12.), color),
+                Transform2d::from_xy(x, 0.),
+            ));
+        }
+        world.spawn(BackBufferCopy2d::default());
+        world.spawn(Sprite::from_color(Vec2::new(16., 12.), BLUE).with_sort_key(1));
+        world.spawn((
+            Sprite::from_color(Vec2::new(16., 4.), Color::WHITE)
+                .with_sort_key(2)
+                .with_flip_x(true),
+            BackBufferSprite2d,
+            Transform2d::from_xy(0., 4.),
+        ));
+        world.spawn(BackBufferCopy2d {
+            sort_key: 2,
+            ..Default::default()
+        });
+        world.spawn((
+            Sprite::from_color(Vec2::new(16., 4.), Color::WHITE).with_sort_key(3),
+            BackBufferSprite2d,
+            Transform2d::from_xy(0., -4.),
+        ));
+        let mut runner = start_tier(app, packet, tier);
+        let frame = runner.step_frames(7, STEP).unwrap();
+        capture(
+            &runner,
+            &frame,
+            if tier.is_some() {
+                "back-buffer-downlevel.png"
+            } else {
+                "back-buffer.png"
+            },
+        );
+        let pixels = runner.readback_primary(&frame).unwrap();
+        rgba_eq(at(&pixels, -4., 4.), [0, 255, 0, 255], 1);
+        rgba_eq(at(&pixels, 4., 4.), [255, 0, 0, 255], 1);
+        rgba_eq(at(&pixels, -4., 0.), [0, 0, 255, 255], 1);
+        rgba_eq(at(&pixels, 4., -4.), [0, 0, 255, 255], 1);
+        rgba_eq(at(&pixels, -4., -2.4), [0, 255, 0, 255], 1);
+        runner.renderer_mut().check_errors().unwrap();
+        runner.finish().unwrap();
     }
 }

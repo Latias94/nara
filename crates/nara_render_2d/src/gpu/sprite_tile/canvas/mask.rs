@@ -1,0 +1,137 @@
+use super::super::{DrawGeometry, geometry, pipeline::UniformBindings};
+use super::{MaskDraw, PreparedView, stencil_state};
+use crate::shader::builtin::{SPRITE_MASK_2D, SPRITE_QUAD};
+use nara_render_core::gpu::{GpuContext, WgpuRenderError};
+
+/// Reuse the sprite vertex transform, atlas coordinates and sampler. Normal
+/// streams have the same quad prefix but a larger per-instance stride.
+pub(super) struct SpriteStencil {
+    pipelines: [wgpu::RenderPipeline; 2],
+    layout: wgpu::BindGroupLayout,
+    thresholds: Vec<wgpu::BindGroup>,
+}
+
+impl SpriteStencil {
+    pub(super) fn new(device: &wgpu::Device, textures: &wgpu::BindGroupLayout) -> Self {
+        let label = Some("nara.2d.sprite_mask");
+        let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label,
+            source: wgpu::ShaderSource::Wgsl(SPRITE_QUAD().into()),
+        });
+        let fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label,
+            source: wgpu::ShaderSource::Wgsl(SPRITE_MASK_2D().into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label,
+            entries: &threshold_entries(),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label,
+            bind_group_layouts: &[Some(textures), Some(&layout)],
+            immediate_size: 0,
+        });
+        let mut stencil = stencil_state(true);
+        stencil.stencil.front.pass_op = wgpu::StencilOperation::Replace;
+        stencil.stencil.back = stencil.stencil.front;
+        let pipelines =
+            [geometry::vertex_layout(), geometry::normal_vertex_layout()].map(|buffer| {
+                GpuContext::create_render_pipeline(
+                    device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label,
+                        layout: Some(&pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: &vertex,
+                            entry_point: Some("vs_main"),
+                            compilation_options: Default::default(),
+                            buffers: &[Some(buffer)],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &fragment,
+                            entry_point: Some("fs_main"),
+                            compilation_options: Default::default(),
+                            targets: &[],
+                        }),
+                        depth_stencil: Some(stencil.clone()),
+                        primitive: Default::default(),
+                        multisample: Default::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    },
+                )
+            });
+        Self {
+            pipelines,
+            layout,
+            thresholds: Vec::new(),
+        }
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        writers: &[MaskDraw],
+        channel: u8,
+        prepared: &PreparedView,
+        bindings: &mut UniformBindings,
+        frame: u64,
+    ) -> Result<(), WgpuRenderError> {
+        self.thresholds.clear();
+        for writer in writers.iter().filter(|w| w.channel == channel) {
+            let buffer = prepared
+                .canvas_uniforms
+                .as_ref()
+                .ok_or(WgpuRenderError::Capacity("missing sprite mask thresholds"))?;
+            self.thresholds.push(bindings.bind(
+                device,
+                &self.layout,
+                wgpu::BufferBinding {
+                    buffer,
+                    offset: writer.offset,
+                    size: wgpu::BufferSize::new(4),
+                },
+                Vec::new(),
+                frame,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        writers: &[MaskDraw],
+        channel: u8,
+    ) -> usize {
+        nara_render_core::gpu::insert_render_pass_marker(pass, "nara.2d.sprite_mask.write");
+        for (writer, threshold) in writers
+            .iter()
+            .filter(|w| w.channel == channel)
+            .zip(&self.thresholds)
+        {
+            let DrawGeometry::Quads(buffer) = &writer.draw.geometry else {
+                continue;
+            };
+            pass.set_pipeline(&self.pipelines[usize::from(writer.normal)]);
+            pass.set_bind_group(0, &writer.draw.texture, &[]);
+            pass.set_bind_group(1, threshold, &[]);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..6, writer.draw.instances.clone());
+        }
+        self.thresholds.len()
+    }
+}
+
+pub(super) fn threshold_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(4),
+        },
+        count: None,
+    }]
+}

@@ -178,8 +178,8 @@ def check_webgpu_binding_budgets():
     subprocess.run([
         "cargo", "test", "--locked", "--lib",
         "-p", "nara_pbr_shader", "-p", "nara_gpu_driven_3d", "-p", "nara_ibl_3d", "-p", "nara_render_3d", "-p", "nara_world_3d", "-p", "nara_gi_3d",
-        "-p", "nara_vfx_3d", "-p", "nara_post_process_3d",
-        "--features", "nara_world_3d/render,nara_vfx_3d/wgpu", "webgpu_core_",
+        "-p", "nara_vfx_3d", "-p", "nara_post_process_3d", "-p", "nara_render_2d",
+        "--features", "nara_world_3d/render,nara_vfx_3d/wgpu,nara_render_2d/wgpu,nara_render_2d/sprite-render", "webgpu_core_",
     ], check=True)
 
 

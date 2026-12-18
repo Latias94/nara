@@ -128,3 +128,119 @@ impl ClipMask2d {
         self
     }
 }
+
+/// Which side of the union of all writers on one channel receives color.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, SchemaValue)]
+pub enum SpriteMaskMode {
+    #[default]
+    #[schema(discriminant = 0)]
+    KeepInside,
+    #[schema(discriminant = 1)]
+    KeepOutside,
+}
+
+/// Attach to a sprite to write its textured silhouette, independent of painter order.
+/// Solid sprites cover their entire quad. Tint and material hooks only affect color.
+#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.SpriteMask2d",
+    version = 1,
+    group = "Rendering",
+    default,
+    authoring_initial
+)]
+pub struct SpriteMask2d {
+    /// Channels 1 through 255 are independent. Zero disables the component.
+    #[schema(default = 1)]
+    pub channel: u8,
+    /// Minimum sampled alpha, inclusive. Defaults to 0.5.
+    #[schema(default = 0.5)]
+    pub alpha_threshold: f32,
+    /// Also draw the writer's ordinary color at its painter position.
+    #[schema(default)]
+    pub visible: bool,
+}
+
+impl Default for SpriteMask2d {
+    fn default() -> Self {
+        Self {
+            channel: 1,
+            alpha_threshold: 0.5,
+            visible: false,
+        }
+    }
+}
+
+/// Tests this sprite against the channel in the current view. Zero disables masking.
+/// Views with no visible mask writers render receivers as ordinary sprites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Component, Schema)]
+#[schema(
+    id = "nara.SpriteMaskReceiver2d",
+    version = 1,
+    group = "Rendering",
+    default,
+    authoring_initial
+)]
+pub struct SpriteMaskReceiver2d {
+    #[schema(default = 1)]
+    pub channel: u8,
+    #[schema(default)]
+    pub mode: SpriteMaskMode,
+}
+
+impl Default for SpriteMaskReceiver2d {
+    fn default() -> Self {
+        Self {
+            channel: 1,
+            mode: SpriteMaskMode::KeepInside,
+        }
+    }
+}
+
+/// Snapshot the whole view after all equal painter keys. Canvas groups are
+/// atomic at the root. Later copies replace the snapshot within this view.
+#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.BackBufferCopy2d",
+    version = 1,
+    group = "Rendering",
+    default,
+    authoring_initial
+)]
+pub struct BackBufferCopy2d {
+    #[schema(default)]
+    pub layer: i32,
+    #[schema(default)]
+    pub z: f32,
+    #[schema(default)]
+    pub sort_key: i32,
+    #[schema(default)]
+    pub sort_y: f32,
+    #[schema(default = true)]
+    pub enabled: bool,
+}
+
+impl Default for BackBufferCopy2d {
+    fn default() -> Self {
+        Self {
+            layer: 0,
+            z: 0.0,
+            sort_key: 0,
+            sort_y: 0.0,
+            enabled: true,
+        }
+    }
+}
+
+/// Use the latest preceding back-buffer copy as the sprite's main texture.
+/// Sprite UVs span the captured viewport. Custom material hooks receive linear,
+/// premultiplied scene color. Before the first copy the regular texture is used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Component, Schema)]
+#[schema(
+    id = "nara.BackBufferSprite2d",
+    version = 1,
+    group = "Rendering",
+    default,
+    authoring_initial
+)]
+pub struct BackBufferSprite2d;

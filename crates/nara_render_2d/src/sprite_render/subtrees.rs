@@ -8,7 +8,8 @@ use nara_ecs::{
     bevy_ecs::{entity_disabling::Disabled, query::Allow},
 };
 use nara_render_data::{
-    CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d, MeshSkin2d, MultiMesh2d, RenderLayers, Unlit2d,
+    BackBufferCopy2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d, MeshSkin2d, MultiMesh2d,
+    RenderLayers, SpriteMask2d, Unlit2d,
 };
 use nara_scene::{
     SceneUpdateSet,
@@ -19,6 +20,7 @@ use nara_render_core::image::{ImageAsset, PreparedImageResource, PreparedImageSn
 use nara_render_data::TextureRef;
 
 use crate::mesh2d::{Mesh2d, Mesh2dSourceHydrationSet};
+use crate::sprite::PainterOrder;
 
 use super::{NormalMapState, PreparedTexture2d};
 
@@ -109,6 +111,7 @@ pub(crate) struct ExtractedSubtrees {
     pub multi_meshes: Vec<ExtractedMultiMesh2d>,
     pub has_effects: bool,
     pub has_groups: bool,
+    pub copies: Vec<(PainterOrder, RenderLayers)>,
 }
 
 type MultiMeshes<'w, 's> = Query<
@@ -127,7 +130,10 @@ type SubtreeEffects<'w, 's> = Query<
     'w,
     's,
     Has<CanvasGroup2d>,
-    (Allow<Disabled>, Or<(With<CanvasGroup2d>, With<ClipMask2d>)>),
+    (
+        Allow<Disabled>,
+        Or<(With<CanvasGroup2d>, With<ClipMask2d>, With<SpriteMask2d>)>,
+    ),
 >;
 
 #[derive(SystemParam)]
@@ -200,9 +206,32 @@ pub(super) fn extract_subtrees(
     mut extracted: ResMut<ExtractedSubtrees>,
     meshes: MultiMeshes,
     effects: SubtreeEffects,
+    copies: Query<(
+        &BackBufferCopy2d,
+        Option<&RenderLayers>,
+        Option<&InheritedVisibility>,
+    )>,
     assets: SubtreeAssets,
 ) {
-    extracted.has_effects = !effects.is_empty();
+    extracted.copies.clear();
+    for (copy, layers, visibility) in &copies {
+        if copy.enabled
+            && copy.z.is_finite()
+            && copy.sort_y.is_finite()
+            && visibility.is_none_or(|v| v.get())
+        {
+            extracted.copies.push((
+                PainterOrder {
+                    layer: copy.layer,
+                    z: copy.z,
+                    sort_key: copy.sort_key,
+                    sort_y: copy.sort_y,
+                },
+                layers.copied().unwrap_or_default(),
+            ));
+        }
+    }
+    extracted.has_effects = !effects.is_empty() || !extracted.copies.is_empty();
     extracted.has_groups = effects.iter().any(|group| group);
     extracted.multi_meshes.clear();
     for (entity, mesh, global, visibility, layers, unlit) in &meshes {

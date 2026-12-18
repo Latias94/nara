@@ -25,7 +25,13 @@ use nara_render_core::{
 #[cfg(feature = "render-diagnostics")]
 use nara_render_core::{RenderFramePacket, gpu::RenderDiagnostics};
 #[cfg(feature = "timestamp-support")]
-use nara_render_core::{RenderTarget, gpu::SubmissionTicket, graph::PassId};
+use nara_render_core::{
+    RenderTarget,
+    gpu::{GpuScopeKind, SubmissionTicket},
+    graph::PassId,
+};
+#[cfg(feature = "timestamp-support")]
+use std::collections::BTreeMap;
 
 use crate::png::{ReadbackError, unpremultiply_srgb_rgba8, write_rgba8_png};
 
@@ -676,6 +682,10 @@ pub struct OffscreenTimingSummary {
     /// Timings grouped by target and pass ID in order of first appearance in the compiled graph.
     #[cfg(feature = "timestamp-support")]
     pub passes: Vec<OffscreenPassSummary>,
+    /// Inclusive GPU subpass durations by label. Repeated occurrences in a
+    /// submission contribute one summed sample. Missing timestamps are skipped.
+    #[cfg(feature = "timestamp-support")]
+    pub scope_timings: BTreeMap<String, OffscreenDurationSummary>,
 }
 
 impl fmt::Display for OffscreenTimingSummary {
@@ -703,6 +713,9 @@ impl fmt::Display for OffscreenTimingSummary {
                     pass.target, pass.id.0, pass.duration
                 )?;
             }
+            for (label, duration) in &self.scope_timings {
+                write!(f, "\n    scope / {label:<30} {duration}")?;
+            }
         }
         Ok(())
     }
@@ -713,6 +726,8 @@ struct TimingSamples {
     cpu: Vec<Duration>,
     #[cfg(feature = "timestamp-support")]
     gpu: Vec<Duration>,
+    #[cfg(feature = "timestamp-support")]
+    scopes: BTreeMap<&'static str, Vec<Duration>>,
     #[cfg(feature = "timestamp-support")]
     passes: Vec<(RenderTarget, PassId, Vec<Duration>)>,
 }
@@ -725,6 +740,14 @@ impl TimingSamples {
         };
         self.gpu.push(timing.duration);
         if let Some(timings) = passes {
+            // Use this ticket's tree. The latest completed sample may belong to another frame.
+            self.record_scopes(
+                timings
+                    .scopes()
+                    .flat()
+                    .iter()
+                    .map(|scope| (scope.kind, scope.gpu_duration)),
+            );
             for pass in timings.passes.iter() {
                 if let Some(duration) = pass.duration {
                     if let Some((_, _, samples)) = self
@@ -741,11 +764,35 @@ impl TimingSamples {
         }
     }
 
+    #[cfg(feature = "timestamp-support")]
+    fn record_scopes(&mut self, scopes: impl Iterator<Item = (GpuScopeKind, Option<Duration>)>) {
+        let mut frame = BTreeMap::<_, Duration>::new();
+        for (kind, duration) in scopes {
+            if let (GpuScopeKind::Subpass(label), Some(elapsed)) = (kind, duration) {
+                *frame.entry(label).or_default() += elapsed;
+            }
+        }
+        for (label, elapsed) in frame {
+            self.scopes.entry(label).or_default().push(elapsed);
+        }
+    }
+
     fn summarize(&self) -> OffscreenTimingSummary {
         OffscreenTimingSummary {
             cpu: OffscreenDurationSummary::from_samples(&self.cpu),
             #[cfg(feature = "timestamp-support")]
             gpu: OffscreenDurationSummary::from_samples(&self.gpu),
+            #[cfg(feature = "timestamp-support")]
+            scope_timings: self
+                .scopes
+                .iter()
+                .filter_map(|(&label, samples)| {
+                    Some((
+                        label.to_owned(),
+                        OffscreenDurationSummary::from_samples(samples)?,
+                    ))
+                })
+                .collect(),
             #[cfg(feature = "timestamp-support")]
             passes: self
                 .passes
@@ -759,5 +806,42 @@ impl TimingSamples {
                 })
                 .collect(),
         }
+    }
+}
+
+#[cfg(all(test, feature = "timestamp-support"))]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn nested_scopes_count_once_per_measured_frame() {
+        let mut samples = TimingSamples::default();
+        let empty = samples.summarize().to_string();
+        assert_eq!(empty, "CPU frame: unavailable | GPU total: unavailable");
+        for ms in 1..=20 {
+            let scope = GpuScopeKind::Subpass("nara.test.child");
+            samples.record_scopes(
+                [
+                    (GpuScopeKind::Frame, Some(Duration::from_secs(1))),
+                    (scope, Some(Duration::from_millis(ms))),
+                    (scope, Some(Duration::from_millis(1))),
+                    (GpuScopeKind::Subpass("nara.test.missing"), None),
+                ]
+                .into_iter(),
+            );
+        }
+        let summary = samples.summarize();
+        assert_eq!(summary.scope_timings.len(), 1);
+        let stats = summary.scope_timings["nara.test.child"];
+        assert_eq!(stats.samples, 20);
+        assert_eq!(stats.median, Duration::from_micros(11500));
+        assert_eq!(stats.p95, Duration::from_millis(20));
+        assert!((stats.mean_ms - 11.5).abs() < 1e-9);
+        assert!(
+            summary
+                .to_string()
+                .starts_with(&format!("{empty}\n    scope / nara.test.child"))
+        );
+        assert!(summary.to_string().ends_with(&stats.to_string()));
     }
 }

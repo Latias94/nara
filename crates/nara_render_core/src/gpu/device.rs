@@ -34,7 +34,75 @@ struct SharedSignals {
     cursor: AtomicU64,
 }
 
+/// Effective rendering tier after applying caller and environment ceilings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GpuFeatureTier {
+    /// WebGL2 or another adapter without usable compute shaders.
+    DownlevelNoCompute,
+    /// Compute shaders and storage buffers are available.
+    FullCompute,
+}
+
+/// Negotiated capabilities. A tier cap disables compute without hiding
+/// independent raster resources such as vertex storage buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuCapabilitiesSummary {
+    pub tier: GpuFeatureTier,
+    pub compute_shaders: bool,
+    pub storage_buffers: bool,
+    pub storage_textures: bool,
+    /// Four samples on the linear HDR scene format.
+    pub msaa_4x: bool,
+    pub timestamp_queries: bool,
+}
+
+impl GpuCapabilitiesSummary {
+    fn capture(
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        cap: Option<GpuFeatureTier>,
+    ) -> Self {
+        Self::derive(
+            adapter.get_downlevel_capabilities().flags,
+            &device.limits(),
+            device.features(),
+            adapter
+                .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
+                .flags
+                .sample_count_supported(4),
+            cap,
+        )
+    }
+
+    fn derive(
+        flags: wgpu::DownlevelFlags,
+        limits: &wgpu::Limits,
+        features: wgpu::Features,
+        msaa_4x: bool,
+        cap: Option<GpuFeatureTier>,
+    ) -> Self {
+        let storage_buffers = limits.max_storage_buffers_per_shader_stage > 0;
+        let compute_shaders = flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+            && limits.max_compute_invocations_per_workgroup > 0
+            && storage_buffers
+            && cap != Some(GpuFeatureTier::DownlevelNoCompute);
+        Self {
+            tier: if compute_shaders {
+                GpuFeatureTier::FullCompute
+            } else {
+                GpuFeatureTier::DownlevelNoCompute
+            },
+            compute_shaders,
+            storage_buffers,
+            storage_textures: limits.max_storage_textures_per_shader_stage > 0,
+            msaa_4x,
+            timestamp_queries: features.contains(wgpu::Features::TIMESTAMP_QUERY),
+        }
+    }
+}
+
 struct DeviceBinding {
+    capabilities: GpuCapabilitiesSummary,
     queue: wgpu::Queue,
     device: wgpu::Device,
     adapter: wgpu::Adapter,
@@ -66,6 +134,8 @@ impl GpuMapBuffer {
 /// Device capabilities requested by a renderer when opening its own device.
 #[derive(Clone, Debug, Default, nara_ecs::Resource)]
 pub struct GpuDeviceRequirements {
+    /// Optional ceiling on the effective tier. Never promotes adapter capabilities.
+    pub max_feature_tier: Option<GpuFeatureTier>,
     pub required_features: wgpu::Features,
     pub required_limits: wgpu::Limits,
     /// Enable immediate data at this byte limit when the selected adapter supports it.
@@ -140,8 +210,19 @@ impl GpuContext {
         let error_observer = errors
             .on_uncaptured_error(&error_observer)
             .then_some(error_observer);
+        #[cfg(not(target_family = "wasm"))]
+        let cap = match force_no_compute() {
+            Ok(force) => force.then_some(GpuFeatureTier::DownlevelNoCompute),
+            Err(error) => {
+                hub.ingress.record_error(error.to_string());
+                Some(GpuFeatureTier::DownlevelNoCompute)
+            }
+        };
+        #[cfg(target_family = "wasm")]
+        let cap = None;
         Self {
             binding: Arc::new(DeviceBinding {
+                capabilities: GpuCapabilitiesSummary::capture(&adapter, &device, cap),
                 instance,
                 adapter,
                 device,
@@ -278,6 +359,24 @@ impl GpuContext {
         };
         let supported_limits = adapter.limits();
         #[cfg(not(target_family = "wasm"))]
+        if env.force_no_compute {
+            requirements.max_feature_tier = Some(GpuFeatureTier::DownlevelNoCompute);
+        }
+        // Default WebGPU limits would reject a downlevel adapter before extraction.
+        // Keep custom requirements intact so stricter callers still get an error.
+        if requirements.required_limits == wgpu::Limits::default()
+            && (!adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+                || supported_limits.max_compute_invocations_per_workgroup == 0
+                || supported_limits.max_storage_buffers_per_shader_stage == 0)
+        {
+            requirements.required_limits = wgpu::Limits::downlevel_webgl2_defaults()
+                .using_resolution(supported_limits.clone())
+                .using_alignment(supported_limits.clone());
+        }
+        #[cfg(not(target_family = "wasm"))]
         {
             let mut native_optional = optional_features | wgpu::Features::PIPELINE_CACHE;
             if supports_safe_multi_draw_indirect_count(&info) {
@@ -323,6 +422,11 @@ impl GpuContext {
         }
 
         let binding = Arc::new(DeviceBinding {
+            capabilities: GpuCapabilitiesSummary::capture(
+                &adapter,
+                &device,
+                requirements.max_feature_tier,
+            ),
             instance,
             adapter,
             device,
@@ -348,6 +452,14 @@ impl GpuContext {
             }));
 
         Ok(Self { binding })
+    }
+
+    pub fn capabilities(&self) -> GpuCapabilitiesSummary {
+        self.binding.capabilities
+    }
+
+    pub fn feature_tier(&self) -> GpuFeatureTier {
+        self.capabilities().tier
     }
 
     pub fn instance(&self) -> &wgpu::Instance {
@@ -799,20 +911,22 @@ pub fn supports_safe_multi_draw_indirect_count(info: &wgpu::AdapterInfo) -> bool
     !is_lavapipe
 }
 
-/// Native GPU runtime overrides parsed from `NARA_WGPU_FORCE_FALLBACK` and
+/// Native GPU overrides include `NARA_WGPU_FORCE_NO_COMPUTE`, `NARA_WGPU_FORCE_FALLBACK` and
 /// `NARA_WGPU_MEMORY_SAVING` (each must be `0`, `1`, or unset).
 #[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuEnvConfig {
     pub force_fallback_adapter: bool,
+    pub force_no_compute: bool,
     pub memory_saving: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl GpuEnvConfig {
-    /// Parses `NARA_WGPU_FORCE_FALLBACK` and `NARA_WGPU_MEMORY_SAVING`.
+    /// Parses the compute override, `NARA_WGPU_FORCE_FALLBACK` and `NARA_WGPU_MEMORY_SAVING`.
     pub fn from_env() -> Result<Self, WgpuRenderError> {
         Ok(Self {
+            force_no_compute: force_no_compute()?,
             force_fallback_adapter: parse_env_flag(
                 "NARA_WGPU_FORCE_FALLBACK",
                 std::env::var("NARA_WGPU_FORCE_FALLBACK").as_deref(),
@@ -840,6 +954,12 @@ impl GpuEnvConfig {
             requested
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn force_no_compute() -> Result<bool, WgpuRenderError> {
+    const NAME: &str = "NARA_WGPU_FORCE_NO_COMPUTE";
+    parse_env_flag(NAME, std::env::var(NAME).as_deref())
 }
 
 #[cfg(not(target_family = "wasm"))]

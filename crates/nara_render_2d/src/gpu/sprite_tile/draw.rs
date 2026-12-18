@@ -117,7 +117,7 @@ fn draw_run(
     };
     let mut pass = if let Some(stencil) = clip.stencil {
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("nara_2d_masked_sprite_tile"),
+            label: Some("nara.2d.masked_sprite_tile"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,
                 depth_slice: None,
@@ -135,9 +135,9 @@ fn draw_run(
             ..Default::default()
         })
     } else {
-        begin_color_pass(encoder, target, "nara_sprite_tile", load)
+        begin_color_pass(encoder, target, "nara.2d.sprite_tile", load)
     };
-    pass.insert_debug_marker("2d.sprite_tile.draw");
+    nara_render_core::gpu::insert_render_pass_marker(&mut pass, "nara.2d.sprite_tile.draw");
     let ViewportRect {
         physical_x,
         physical_y,
@@ -217,7 +217,10 @@ fn draw_run(
                 pass.draw_indexed(0..indices.count, 0, draw.instances.clone());
             }
             DrawGeometry::Indirect { args, .. } => {
-                pass.insert_debug_marker("2d.particles.draw");
+                nara_render_core::gpu::insert_render_pass_marker(
+                    &mut pass,
+                    "nara.2d.particles.draw",
+                );
                 pass.draw_indirect(args, 0);
             }
         }

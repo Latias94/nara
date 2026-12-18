@@ -303,6 +303,18 @@ fn shadow_grid_includes_world_margin_and_halves_to_one() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn standalone_lighting_slots_preserve_distinct_captures_in_one_submission() {
+    check_standalone_lighting(false);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn downlevel_standalone_lighting_preserves_input_without_storage() {
+    check_standalone_lighting(true);
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn check_standalone_lighting(downlevel: bool) {
     use nara_ecs::Entity;
     use nara_render_core::{
         Color, Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -310,11 +322,15 @@ fn standalone_lighting_slots_preserve_distinct_captures_in_one_submission() {
         gpu::{GpuContext, GpuFrameResources, WgpuNativeWorkStats, begin_color_pass},
     };
 
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    let mut requirements = nara_render_core::gpu::GpuDeviceRequirements::default();
+    if downlevel {
+        descriptor.backends = wgpu::Backends::VULKAN;
+        requirements.required_limits = wgpu::Limits::downlevel_webgl2_defaults();
+    }
+    let gpu =
+        GpuContext::request_with_requirements(wgpu::Instance::new(descriptor), None, requirements)
+            .unwrap();
     let device = gpu.device();
     let extent = Extent2d::new(1, 1).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -340,7 +356,7 @@ fn standalone_lighting_slots_preserve_distinct_captures_in_one_submission() {
     .unwrap();
     let texture = |format, usage| {
         device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
+            label: Some("nara.2d.test.lighting"),
             size: wgpu::Extent3d {
                 width: 1,
                 height: 1,
@@ -379,7 +395,7 @@ fn standalone_lighting_slots_preserve_distinct_captures_in_one_submission() {
     for frame in 0..2 {
         lighting.begin_frame();
         let mut work = WgpuNativeWorkStats::default();
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut encoder = gpu.create_command_encoder("nara.2d.test.lighting");
         begin_color_pass(
             &mut encoder,
             &source_view,
@@ -416,7 +432,14 @@ fn standalone_lighting_slots_preserve_distinct_captures_in_one_submission() {
         let pixels = targets
             .each_ref()
             .map(|texture| crate::gpu::tests::read(device, gpu.queue(), texture, extent)[0]);
-        assert_eq!(pixels, [[0, 64, 0, 255], [0, 191, 0, 255]]);
+        if downlevel {
+            assert!(!gpu.capabilities().compute_shaders);
+            assert!(!gpu.capabilities().storage_buffers);
+            assert!(lighting.pipelines.is_none());
+            assert_eq!(pixels, [[255; 4]; 2]);
+        } else {
+            assert_eq!(pixels, [[0, 64, 0, 255], [0, 191, 0, 255]]);
+        }
         if frame == 1 {
             assert_eq!(work.created_buffer_calls, 0);
             assert_eq!(work.created_texture_calls, 0);

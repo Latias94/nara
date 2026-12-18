@@ -35,6 +35,7 @@ enum CompositeBlend {
 }
 
 pub(in super::super) struct CanvasComposite {
+    textures: wgpu::BindGroupLayout,
     shader: wgpu::ShaderModule,
     layout: wgpu::BindGroupLayout,
     pipelines: RenderPipelineCache<(wgpu::TextureFormat, CompositeBlend)>,
@@ -44,39 +45,21 @@ pub(in super::super) struct CanvasComposite {
 }
 
 impl CanvasComposite {
-    pub(in super::super) fn new(device: &wgpu::Device, frame: u64) -> Self {
+    pub(in super::super) fn new(
+        device: &wgpu::Device,
+        frame: u64,
+        textures: &wgpu::BindGroupLayout,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_2d_canvas"),
+            label: Some("nara.2d.canvas"),
             source: wgpu::ShaderSource::Wgsl(CANVAS_COMPOSITE_2D().into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_2d_canvas"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            size_of::<CompositeUniform>() as u64
-                        ),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            label: Some("nara.2d.canvas"),
+            entries: &composite_entries(),
         });
         Self {
+            textures: textures.clone(),
             shader,
             layout,
             pipelines: RenderPipelineCache::new(device, 16),
@@ -112,7 +95,14 @@ impl CanvasComposite {
             .stencil
             .then(|| pass.write(texture::STENCIL).map(|bound| bound.target.view))
             .transpose()?;
+        let snapshot = (!canvas.copies.is_empty())
+            .then(|| {
+                pass.write(texture::BACK_BUFFER)
+                    .map(|bound| bound.target.view.texture())
+            })
+            .transpose()?;
         let mut recorder = CanvasRecorder {
+            snapshot,
             ctx,
             view: *view,
             targets: &targets,
@@ -137,7 +127,7 @@ impl CanvasComposite {
             drop(begin_color_pass(
                 recorder.ctx.encoder,
                 target.view,
-                "nara_2d_canvas_clear",
+                "nara.2d.canvas_clear",
                 wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
             ));
         }
@@ -145,13 +135,34 @@ impl CanvasComposite {
             load: ViewLoadOp::Load,
             ..recorder.view
         };
-        let commands = &recorder.commands.0[scope];
+        let commands = &recorder.commands.scopes[scope];
         for command in &commands.commands {
             match command {
+                Command::Copy => {
+                    let snapshot = recorder
+                        .snapshot
+                        .ok_or(WgpuRenderError::InvalidTarget("missing 2D back buffer"))?;
+                    let viewport = view.viewport;
+                    let mut source = target.view.texture().as_image_copy();
+                    source.origin = wgpu::Origin3d {
+                        x: viewport.physical_x,
+                        y: viewport.physical_y,
+                        z: 0,
+                    };
+                    nara_render_core::gpu::insert_encoder_marker(
+                        recorder.ctx.encoder,
+                        "nara.2d.back_buffer.copy",
+                    );
+                    recorder.ctx.encoder.copy_texture_to_texture(
+                        source,
+                        snapshot.as_image_copy(),
+                        snapshot.size(),
+                    );
+                }
                 Command::Draws(clip, range) => {
                     let draws = &commands.draws[range.clone()];
                     if let Some(stencil) = recorder.stencil
-                        && recorder.mask != Some(clip.mask)
+                        && recorder.mask != Some((clip.view.mask, clip.receiver))
                     {
                         let writer = self
                             .stencil
@@ -159,13 +170,14 @@ impl CanvasComposite {
                         writer.write(
                             recorder,
                             stencil,
-                            clip.mask,
+                            *clip,
+                            &self.textures,
                             (&mut self.bindings, self.frame),
                         )?;
-                        recorder.mask = Some(clip.mask);
+                        recorder.mask = Some((clip.view.mask, clip.receiver));
                     }
                     let clip = RasterClip {
-                        scissor: clip.scissor,
+                        scissor: clip.view.scissor,
                         stencil: recorder.stencil,
                     };
                     draw_list(
@@ -182,7 +194,7 @@ impl CanvasComposite {
                         draws.iter().map(|draw| draw.instances.len()).sum(),
                     );
                 }
-                Command::Composite(child) if recorder.commands.0[*child].used => {
+                Command::Composite(child) if recorder.commands.scopes[*child].used => {
                     self.scope(
                         recorder,
                         *child,
@@ -230,7 +242,7 @@ impl CanvasComposite {
         let mut pass = begin_color_pass(
             ctx.encoder,
             target.view,
-            "nara_2d_canvas_composite",
+            "nara.2d.canvas_composite",
             wgpu::LoadOp::Load,
         );
         pass.set_viewport(
@@ -272,7 +284,11 @@ struct CanvasRecorder<'a, 'gpu> {
     view: ExtractedView,
     targets: &'a [RenderTargetView<'a>],
     stencil: Option<&'a wgpu::TextureView>,
-    mask: Option<Option<usize>>,
+    snapshot: Option<&'a wgpu::Texture>,
+    mask: Option<(
+        Option<usize>,
+        Option<nara_render_data::SpriteMaskReceiver2d>,
+    )>,
     canvas: &'a CanvasView,
     commands: &'a CanvasCommands,
     prepared: &'a PreparedView,
@@ -294,6 +310,7 @@ impl<'a> CanvasRecorder<'a, '_> {
 }
 
 struct StencilWriter {
+    sprites: Option<super::mask::SpriteStencil>,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     groups: Vec<wgpu::BindGroup>,
@@ -302,13 +319,13 @@ struct StencilWriter {
 impl StencilWriter {
     fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_2d_clip_mask"),
+            label: Some("nara.2d.clip_mask"),
             source: wgpu::ShaderSource::Wgsl(CLIP_MASK_2D().into()),
         });
         let pipeline = nara_render_core::gpu::GpuContext::create_render_pipeline(
             device,
             &wgpu::RenderPipelineDescriptor {
-                label: Some("nara_2d_clip_mask"),
+                label: Some("nara.2d.clip_mask"),
                 layout: None,
                 vertex: wgpu::VertexState {
                     module: &shader,
@@ -331,6 +348,7 @@ impl StencilWriter {
         );
         let layout = pipeline.get_bind_group_layout(0);
         Self {
+            sprites: None,
             pipeline,
             layout,
             groups: Vec::new(),
@@ -341,9 +359,27 @@ impl StencilWriter {
         &mut self,
         recorder: &mut CanvasRecorder<'_, '_>,
         stencil: &wgpu::TextureView,
-        mut mask: Option<usize>,
+        clip: super::Clip,
+        textures: &wgpu::BindGroupLayout,
         (bindings, frame): (&mut UniformBindings, u64),
     ) -> Result<(), WgpuRenderError> {
+        let mut mask = clip.view.mask;
+        let inside = clip
+            .receiver
+            .is_some_and(|r| r.mode == nara_render_data::SpriteMaskMode::KeepInside);
+        if let Some(receiver) = clip.receiver {
+            let sprites = self.sprites.get_or_insert_with(|| {
+                super::mask::SpriteStencil::new(recorder.ctx.device, textures)
+            });
+            sprites.prepare(
+                recorder.ctx.device,
+                &recorder.commands.writers,
+                receiver.channel,
+                recorder.prepared,
+                bindings,
+                frame,
+            )?;
+        }
         self.groups.clear();
         while let Some(index) = mask {
             let entry = &recorder.canvas.masks[index];
@@ -357,17 +393,17 @@ impl StencilWriter {
             ));
             mask = entry.parent;
         }
-        // Start covered and clear the outside of each mask. Intersections are order
-        // independent and use a single stencil bit regardless of hierarchy depth.
+        // Build the channel union (or its complement), then intersect it with
+        // every ancestor clip. Unmasked runs start with full coverage.
         let ctx = &mut *recorder.ctx;
         let viewport = recorder.view.viewport;
         let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("nara_2d_clip_mask"),
+            label: Some("nara.2d.canvas.stencil"),
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: stencil,
                 depth_ops: None,
                 stencil_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1),
+                    load: wgpu::LoadOp::Clear(u32::from(!inside)),
                     store: wgpu::StoreOp::Store,
                 }),
             }),
@@ -381,13 +417,20 @@ impl StencilWriter {
             0.0,
             1.0,
         );
+        let mut writers = 0;
+        if let Some(sprites) = &self.sprites
+            && let Some(receiver) = clip.receiver
+        {
+            pass.set_stencil_reference(u32::from(inside));
+            writers = sprites.draw(&mut pass, &recorder.commands.writers, receiver.channel);
+        }
         pass.set_pipeline(&self.pipeline);
         for group in &self.groups {
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
         drop(pass);
-        ctx.record_draw_calls(self.groups.len());
+        ctx.record_draw_calls(self.groups.len() + writers);
         self.groups.clear();
         Ok(())
     }
@@ -457,14 +500,14 @@ fn create_pipeline(
         alpha: BlendComponent::OVER,
     };
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("nara_2d_canvas"),
+        label: Some("nara.2d.canvas"),
         bind_group_layouts: &[Some(bindings)],
         immediate_size: 0,
     });
     nara_render_core::gpu::GpuContext::create_render_pipeline(
         device,
         &wgpu::RenderPipelineDescriptor {
-            label: Some("nara_2d_canvas"),
+            label: Some("nara.2d.canvas"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: shader,
@@ -489,4 +532,29 @@ fn create_pipeline(
             cache: None,
         },
     )
+}
+
+pub(super) fn composite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+    [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(size_of::<CompositeUniform>() as u64),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+    ]
 }

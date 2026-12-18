@@ -903,8 +903,41 @@ impl UniformBindings {
                     resource: wgpu::BindingResource::TextureView(view),
                 }),
         );
-        let group = bind_group_with_kind(device, kind, "nara_scene_uniforms", layout, &entries);
+        let group = bind_group_with_kind(device, kind, "nara.2d.scene_uniforms", layout, &entries);
         self.entries.insert(key, group.clone(), frame);
         group
     }
+}
+
+#[test]
+fn webgpu_core_sprite_tile_mesh_skin_back_buffer_and_particle_layouts() {
+    use crate::gpu::{binding_budget::check_layout, lighting::normal_entries};
+    use wgpu::ShaderStages as Stages;
+    let main = super::textures::sprite_entries();
+    let normal = normal_entries();
+    let view = [uniform_layout_entry(
+        VIEW_UNIFORM_BYTES,
+        Stages::VERTEX_FRAGMENT,
+        false,
+    )];
+    let multi = [uniform_layout_entry(
+        MULTI_MESH_UNIFORM_BYTES,
+        Stages::VERTEX,
+        true,
+    )];
+    let particles = [uniform_layout_entry(
+        size_of::<ParticleViewUniform>() as u64,
+        Stages::VERTEX,
+        true,
+    )];
+    check_layout("sprite / tile / back buffer", &[&main, &[], &view, &normal]);
+    check_layout(
+        "mesh / skin",
+        &[&main, &[], &super::skin::skin_entries(), &normal],
+    );
+    check_layout("multi mesh", &[&main, &[], &multi, &normal]);
+    check_layout(
+        "particle draw",
+        &[&main, &super::particles::draw_entries(), &particles],
+    );
 }

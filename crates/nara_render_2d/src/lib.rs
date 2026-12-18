@@ -34,10 +34,11 @@ pub use camera::{CAMERA_2D_PLUGIN_ID, Camera2d, Camera2dPlugin};
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub use gpu::GpuParticlePlayback;
 pub use nara_render_data::{
-    Aabb2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
-    GpuParticleSpawnShape2d, MAX_GPU_PARTICLES_PER_EMITTER_2D, MeshSkin2d, MultiMesh2d,
-    MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError, Pickable2d, RenderLayers,
-    Skeleton2d, SkeletonEntity2d, SkinWeight2d, Trail2d,
+    Aabb2d, BackBufferCopy2d, BackBufferSprite2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d,
+    ClipMask2d, GpuParticleEmitter2d, GpuParticleSpawnShape2d, MAX_GPU_PARTICLES_PER_EMITTER_2D,
+    MeshSkin2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError,
+    Pickable2d, RenderLayers, Skeleton2d, SkeletonEntity2d, SkinWeight2d, SpriteMask2d,
+    SpriteMaskMode, SpriteMaskReceiver2d, Trail2d,
 };
 #[cfg(feature = "sprite-render")]
 pub use trail::Trail2dState;
@@ -70,9 +71,10 @@ pub mod prelude {
         TileSetAsset, TileTerrain, TileTerrainId, Tilemap,
     };
     pub use crate::{
-        Bone2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
-        GpuParticleSpawnShape2d, MeshSkin2d, MultiMesh2d, MultiMesh2dInstance,
-        MultiMesh2dInstances, Pickable2d, RenderLayers, Skeleton2d, SkeletonEntity2d, SkinWeight2d,
+        BackBufferCopy2d, BackBufferSprite2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
+        GpuParticleEmitter2d, GpuParticleSpawnShape2d, MeshSkin2d, MultiMesh2d,
+        MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d, RenderLayers, Skeleton2d,
+        SkeletonEntity2d, SkinWeight2d, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
         Trail2d,
     };
     #[cfg(feature = "sprite-render")]

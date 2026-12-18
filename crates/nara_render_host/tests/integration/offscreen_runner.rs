@@ -896,3 +896,63 @@ fn vulkan_last_frame_fails_when_diagnostics_publication_faults() {
     assert_eq!(runner.timing_summary(), before);
     runner.finish().unwrap();
 }
+
+#[cfg(feature = "timestamp-support")]
+#[test]
+#[ignore = "requires a native Vulkan adapter with encoder timestamp queries"]
+fn vulkan_runner_collects_nested_scopes_only_after_warmup() {
+    use nara_render_core::gpu::GpuProfilerConfig;
+    let features =
+        wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    let descriptor = instance_descriptor(Some(wgpu::Backends::VULKAN));
+    let Some(shared) = request_shared_gpu(descriptor, Some(features)) else {
+        return;
+    };
+    struct Nested;
+    impl RenderPass for Nested {
+        fn execute(&mut self, ctx: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            ctx.record_scope("nara.test.outer", |ctx| {
+                ctx.record_scope("nara.test.inner", |ctx| {
+                    drop(begin_color_pass(
+                        ctx.encoder,
+                        ctx.target.view,
+                        "nara.render_core.scope_test",
+                        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    ));
+                });
+            });
+            Ok(())
+        }
+    }
+    let mut app = App::new();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let config = OffscreenRunnerConfig {
+        warmup_frames: 2,
+        ..Default::default()
+    };
+    let mut builder = OffscreenRunner::builder(
+        shared.context(),
+        app,
+        Extent2d::new(32, 32).unwrap(),
+        config,
+    )
+    .unwrap();
+    let world = builder.app_mut().world_mut().unwrap();
+    world.init_resource::<GpuProfilerConfig>();
+    world.resource_mut::<GpuProfilerConfig>().scope_profiling = true;
+    let mut registry = RenderPassRegistry::default();
+    registry
+        .register_overlay(PassId("nara.test.scope_probe"), Nested)
+        .unwrap();
+    world.insert_non_send(registry);
+    let mut runner = builder.start().unwrap();
+    runner.step_frames(2, FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(runner.timing_summary().scope_timings.is_empty());
+    runner.step_frames(4, FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let summary = runner.timing_summary();
+    for label in ["nara.test.outer", "nara.test.inner"] {
+        assert_eq!(summary.scope_timings[label].samples, 4);
+        assert!(summary.to_string().contains(label));
+    }
+    runner.finish().unwrap();
+}

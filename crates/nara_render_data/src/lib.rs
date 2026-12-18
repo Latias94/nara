@@ -84,7 +84,10 @@ pub use atmosphere3d::{
     DayNightCycle3d, DayNightSample, HeroCloudVolume3d,
 };
 pub use auto_exposure3d::AutoExposure3d;
-pub use canvas_group_2d::{CanvasBlendMode2d, CanvasGroup2d, ClipMask2d};
+pub use canvas_group_2d::{
+    BackBufferCopy2d, BackBufferSprite2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
+    SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
+};
 pub use gi3d::{AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
 pub use gi3d::{GiDirtyRegion3d, GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d};
 pub use gpu_particle_playback::{
@@ -208,6 +211,10 @@ macro_rules! render_components {
             RenderLayers,
             CanvasGroup2d,
             ClipMask2d,
+            BackBufferCopy2d,
+            BackBufferSprite2d,
+            SpriteMask2d,
+            SpriteMaskReceiver2d,
             MultiMesh2d,
             MultiMesh3d,
             AreaLight3d,

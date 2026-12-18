@@ -61,6 +61,10 @@ pub use nara_physics3d as physics3d;
 pub use nara_picking as picking;
 #[cfg(any(feature = "runtime-2d", feature = "material-authoring"))]
 pub use nara_render_2d as render2d;
+#[cfg(feature = "runtime-2d")]
+pub use nara_render_2d::{
+    BackBufferCopy2d, BackBufferSprite2d, SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
+};
 #[cfg(any(feature = "render-3d", feature = "camera-rig-3d"))]
 pub mod render3d;
 #[cfg(feature = "render-wgpu")]
@@ -80,12 +84,15 @@ pub use nara_render_core as render_core;
 #[cfg(feature = "render-wgpu")]
 pub use nara_render_host as render_host;
 #[cfg(feature = "render-wgpu")]
+pub use render_wgpu::{GpuCapabilitiesSummary, GpuFeatureTier};
+#[cfg(feature = "render-wgpu")]
 pub mod render_wgpu {
     pub use nara_post_process::{
         CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,
         FullscreenShader, PostProcessPlugin, PostProcessRegistryExt, SelectionOutline,
         register_stock_post_process,
     };
+    pub use nara_render_core::gpu::pass::{GpuCapabilitiesSummary, GpuFeatureTier};
     pub use nara_render_core::gpu::*;
     #[cfg(all(
         feature = "desktop-winit",

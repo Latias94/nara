@@ -250,7 +250,9 @@ impl DeviceParticles {
     ) {
         self.emitters.clear();
         self.error = None;
-        if self.gpu.is_lost() {
+        // Keep a registered owner on downlevel devices so extraction does not
+        // accumulate startup playback while waiting for a compute device.
+        if !self.gpu.capabilities().compute_shaders || self.gpu.is_lost() {
             self.residents.clear();
             self.shaders = None;
             return;
@@ -524,8 +526,8 @@ impl ParticleViewUniform {
     }
 }
 
-pub(super) fn draw_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    let entries = [0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
+pub(super) fn draw_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+    [0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::VERTEX,
         ty: wgpu::BindingType::Buffer {
@@ -534,7 +536,11 @@ pub(super) fn draw_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             min_binding_size: None,
         },
         count: None,
-    });
+    })
+}
+
+pub(super) fn draw_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entries = draw_entries();
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(LABEL),
         entries: &entries,

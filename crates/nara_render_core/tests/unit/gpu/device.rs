@@ -78,7 +78,11 @@ fn gpu_env_config_resolves_memory_hints() {
 fn gpu_env_config_parses_flags_without_mutating_process_environment() {
     use std::env::VarError;
 
-    for name in ["NARA_WGPU_FORCE_FALLBACK", "NARA_WGPU_MEMORY_SAVING"] {
+    for name in [
+        "NARA_WGPU_FORCE_FALLBACK",
+        "NARA_WGPU_MEMORY_SAVING",
+        "NARA_WGPU_FORCE_NO_COMPUTE",
+    ] {
         assert!(!parse_env_flag(name, Err(&VarError::NotPresent)).unwrap());
         assert!(!parse_env_flag(name, Ok("0")).unwrap());
         assert!(parse_env_flag(name, Ok("1")).unwrap());
@@ -252,4 +256,46 @@ fn foreign_boundary_cannot_drain_or_change_another_hub() {
         assert!(!foreign.has_pending_work());
     }
     first.collect(&first.owner().unwrap()).unwrap();
+}
+
+#[test]
+fn feature_tier_requires_all_compute_prerequisites_and_obeys_ceiling() {
+    use GpuFeatureTier::*;
+    let flags = wgpu::DownlevelFlags::COMPUTE_SHADERS;
+    let limits = wgpu::Limits::default();
+    let derive = |flags, limits: &wgpu::Limits, cap| {
+        GpuCapabilitiesSummary::derive(flags, limits, wgpu::Features::TIMESTAMP_QUERY, true, cap)
+    };
+    let full = derive(flags, &limits, None);
+    assert_eq!(full.tier, FullCompute);
+    assert!(
+        full.compute_shaders
+            && full.storage_buffers
+            && full.storage_textures
+            && full.msaa_4x
+            && full.timestamp_queries
+    );
+    for summary in [
+        derive(flags, &limits, Some(DownlevelNoCompute)),
+        derive(wgpu::DownlevelFlags::empty(), &limits, Some(FullCompute)),
+        derive(
+            flags,
+            &wgpu::Limits {
+                max_compute_invocations_per_workgroup: 0,
+                ..Default::default()
+            },
+            None,
+        ),
+        derive(
+            flags,
+            &wgpu::Limits {
+                max_storage_buffers_per_shader_stage: 0,
+                ..Default::default()
+            },
+            None,
+        ),
+    ] {
+        assert!(!summary.compute_shaders);
+        assert_eq!(summary.tier, DownlevelNoCompute);
+    }
 }

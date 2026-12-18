@@ -50,6 +50,8 @@ pub(super) mod texture {
         GraphResourceKey::new("nara.2d", "2d.unlit_layer");
     pub(in crate::gpu::sprite_tile) const CANVAS_GROUP: GraphResourceKey =
         GraphResourceKey::new("nara.2d", "2d.canvas_group");
+    pub(in crate::gpu::sprite_tile) const BACK_BUFFER: GraphResourceKey =
+        GraphResourceKey::new("nara.2d", "nara.2d.back_buffer");
     pub(in crate::gpu::sprite_tile) const STENCIL: GraphResourceKey =
         GraphResourceKey::new("nara.2d", "2d.clip_stencil");
     pub(in crate::gpu::sprite_tile) const SHADOWS: [GraphResourceKey; 2] = [
@@ -237,7 +239,14 @@ impl RenderViewPass for SpriteTilePass {
         {
             self.draw_owners = DrawOwners::capture(&self.sprites, frame);
         }
-        if self.view_lighting.iter().any(|lighting| lighting.has_lit) {
+        // Without a snapshot both the layer and canvas paths use raster-only pipelines.
+        if self
+            .native
+            .get_mut()
+            .as_ref()
+            .is_none_or(|native| native.gpu.capabilities().compute_shaders)
+            && self.view_lighting.iter().any(|lighting| lighting.has_lit)
+        {
             let sources = LightingSources::capture(world);
             for (view, lighting) in frame.views().iter().zip(&mut self.view_lighting) {
                 if lighting.has_lit {
@@ -264,7 +273,7 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn requires_linear_scene(&self) -> bool {
-        self.needs_hdr() || self.canvas.has_groups()
+        self.needs_hdr() || self.canvas.needs_linear_scene()
     }
 
     fn frame_image_reads(
@@ -356,6 +365,15 @@ impl RenderViewPass for SpriteTilePass {
                 .extend((0..canvas.depth).map(|layer| {
                     graph.transient(texture::CANVAS_GROUP.indexed(layer), descriptor)
                 }));
+            if !canvas.copies.is_empty() {
+                writes.push(graph.transient(
+                    texture::BACK_BUFFER,
+                    PooledTextureDescriptor {
+                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                        ..PooledTextureDescriptor::target(view.viewport.extent(), graph.format())
+                    },
+                ));
+            }
             if canvas.stencil {
                 let stencil = PooledTextureDescriptor {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -576,9 +594,41 @@ impl RenderViewPass for SpriteTilePass {
                 view_draws,
             );
             let native = NativeScene::get(self.native.get_mut(), ctx.gpu_context(), self.frame);
+            if !canvas.copies.is_empty() {
+                let snapshot = pass.write(texture::BACK_BUFFER)?.target.view;
+                view_draws.canvas_commands.bind_snapshots(0, &mut |draw| {
+                    if let DrawSource::Sprite(start) = draw.source
+                        && self.canvas.samples_copy(index, &self.sprites, start)
+                    {
+                        let batch = &self.sprites.as_slice()[start.0];
+                        draw.texture = native.textures.bind_view(
+                            ctx,
+                            snapshot.clone(),
+                            batch.material.sampler,
+                            self.frame,
+                        );
+                        if draw.material.is_none() {
+                            let lighting = &self.view_lighting[index];
+                            let mut key = native.pipeline_key(
+                                batch,
+                                lighting.draw_target(ctx.target.format),
+                                lighting,
+                            );
+                            key.premultiplied_texture = true;
+                            draw.pipeline = native
+                                .pipelines
+                                .stock(ctx.device, &native.textures.layout, key, self.frame)?
+                                .color;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
             native
                 .canvas
-                .get_or_insert_with(|| CanvasComposite::new(ctx.device, self.frame))
+                .get_or_insert_with(|| {
+                    CanvasComposite::new(ctx.device, self.frame, &native.textures.layout)
+                })
                 .record(ctx, pass, &view, canvas, view_draws)?;
         } else {
             let clip = RasterClip {
