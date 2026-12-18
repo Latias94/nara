@@ -10,9 +10,7 @@ use nara_render_core::{
         post_process::{DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL},
         texture_layout_entry,
     },
-};
-use nara_shader_build::post_process::{
-    POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture,
+    shader::{POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture},
 };
 
 use super::{LABEL, binding, buffer_layout};

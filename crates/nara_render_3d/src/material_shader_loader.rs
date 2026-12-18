@@ -1,6 +1,8 @@
+#[cfg(not(feature = "shader-reflect"))]
+use nara_pbr_shader::ShaderCompileError;
 use nara_pbr_shader::{Material3dShaderAsset, Material3dShaderAssetError};
 
-/// Loads validated NM3S products in the asset runtime.
+/// Loads NM3S products with runtime revalidation via `shader-reflect`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Material3dShaderLoader;
 
@@ -20,7 +22,15 @@ impl nara_asset::AssetLoader for Material3dShaderLoader {
         if context.mode() != nara_asset::RuntimeAssetMode::Cooked {
             return Err(Material3dShaderAssetError::SourceUnsupported);
         }
-        Material3dShaderAsset::from_cooked(bytes)
+        #[cfg(feature = "shader-reflect")]
+        {
+            Material3dShaderAsset::from_cooked(bytes)
+        }
+        #[cfg(not(feature = "shader-reflect"))]
+        {
+            let _ = bytes;
+            Err(ShaderCompileError::RequiresShaderReflect.into())
+        }
     }
 }
 

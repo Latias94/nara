@@ -303,6 +303,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
     const EPSILON: f32 = 0.02;
     let no_v: f32 = 0.02;
@@ -616,6 +617,7 @@ fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations() {
     use nara_scene::components::Fog3dSource;
 

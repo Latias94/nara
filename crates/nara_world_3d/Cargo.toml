@@ -26,7 +26,8 @@ wgpu = { workspace = true, optional = true }
 [features]
 default = ["render"]
 physics = ["dep:nara_physics3d"]
-render = ["dep:bytemuck", "dep:nara_pbr_shader", "dep:nara_render_3d", "dep:nara_render_core", "dep:nara_render_shaders", "dep:nara_shader_build", "dep:wgpu"]
+render = ["dep:bytemuck", "dep:nara_pbr_shader", "dep:nara_render_3d", "dep:nara_render_core", "dep:nara_render_frame", "dep:nara_render_shaders", "dep:nara_shader_build", "dep:wgpu"]
+shader-reflect = ["nara_pbr_shader?/shader-reflect", "nara_render_3d?/shader-reflect"]
 
 [dev-dependencies]
 nara_vfx_3d = { workspace = true, features = ["wgpu"] }
@@ -35,6 +36,8 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 wesl.workspace = true
 
 [build-dependencies]
+nara_pbr_shader = { workspace = true, optional = true, features = ["shader-reflect"] }
+nara_render_frame = { workspace = true, optional = true, features = ["material"] }
 nara_shader_build = { workspace = true, optional = true, features = ["wesl"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]

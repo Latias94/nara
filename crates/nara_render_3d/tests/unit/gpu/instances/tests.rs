@@ -215,6 +215,7 @@ struct Tint {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
     let mut world = World::new();
     let material = allocate_anonymous_handle().unwrap();
@@ -568,6 +569,7 @@ fn multi_mesh_uploads_changes_to_the_sub_ulp_translation() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn vertex_padding_expands_the_world_aabb_and_does_not_accumulate() {
     use crate::Material3dOptions;
 
@@ -893,6 +895,7 @@ fn static_mesh_same_table_sparse_rows_and_swap_removal() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn static_mesh_parent_propagation_and_custom_material_fallback() {
     use nara_scene::spatial::ChildOf;
     let mut world = World::new();
@@ -1284,6 +1287,7 @@ fn multi_mesh_3d_sparse_and_consecutive_edits_extract_only_dirty_slots() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn static_mesh_custom_parameter_and_instance_changes_refresh_only_dirty_rows() {
     let mut world = World::new();
     let mesh = Mesh3d::from_mesh(triangle(MeshAttributes::default()));
@@ -1420,6 +1424,7 @@ fn static_mesh_detects_bypassed_instance_bits_once() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn static_mesh_textured_custom_material_keeps_authored_generation() {
     use nara_asset::{
         TextureRef,

@@ -9,7 +9,11 @@ use std::{
 };
 
 use nara_ecs::{Entity, World};
-use nara_pbr_shader::{Material3dBindingKind, Material3dOptions};
+#[cfg(feature = "shader-reflect")]
+use nara_pbr_shader::Material3dBindingKind;
+use nara_pbr_shader::Material3dOptions;
+#[cfg(not(feature = "shader-reflect"))]
+use nara_pbr_shader::ShaderCompileError;
 use nara_render_core::gpu::RenderPassContext;
 #[cfg(not(target_family = "wasm"))]
 use nara_render_core::gpu::validate_custom_pipeline;
@@ -18,11 +22,12 @@ use crate::Material3d;
 
 #[cfg(not(target_family = "wasm"))]
 use super::create_custom_layout;
+#[cfg(feature = "shader-reflect")]
+use super::custom_entry;
 use super::{
     CompiledMaterial3d, CustomPipelineKey, MaterialLayoutTier, MaterialPipelineKey, PassPipeline,
     PbrViewLayoutKey, PipelineKey, Pipelines, PreparedPipeline, ReplayShaders, WgpuRenderError,
     compiler::PipelineCompiler,
-    custom_entry,
     promotion::{Promotion, ValidationState, resource_readiness},
     requests::{MaterialRequest, MaterialRequests},
 };
@@ -887,6 +892,7 @@ impl PipelineCompiler {
         variants: &mut HashMap<([u8; 32], bool), CustomShaderEntry>,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
+        #[cfg(feature = "shader-reflect")]
         let mut motion_layout = None;
         for (pass, key, view) in views {
             let CustomShaderEntry {
@@ -912,16 +918,25 @@ impl PipelineCompiler {
                     }
                 });
             *used = frame;
-            let (replay, layout) = if let Some(binding) = previous_parameters(pass, shader) {
-                if motion_layout.is_none() {
-                    motion_layout = Some(self.create_motion_layout(shader, binding)?);
+            let (replay, layout) = match previous_parameters(pass, shader) {
+                #[cfg(feature = "shader-reflect")]
+                Some(binding) => {
+                    if motion_layout.is_none() {
+                        motion_layout = Some(self.create_motion_layout(shader, binding)?);
+                    }
+                    let replay = replays.parameter_motion(&self.device, shader, source, pass)?;
+                    (Some(replay), motion_layout.as_ref())
                 }
-                let replay = replays.parameter_motion(&self.device, shader, source, pass)?;
-                (Some(replay), motion_layout.as_ref())
-            } else {
-                let replay =
-                    replays.for_pass(&self.device, pass, group.material.tier, source, false);
-                (replay, layout.as_ref())
+                #[cfg(not(feature = "shader-reflect"))]
+                Some(_) => {
+                    return Err(WgpuRenderError::Pass(Arc::new(
+                        ShaderCompileError::RequiresShaderReflect,
+                    )));
+                }
+                None => (
+                    replays.for_pass(&self.device, pass, group.material.tier, source, false),
+                    layout.as_ref(),
+                ),
             };
             let pipeline = self.create(pass, &view, module, layout, replay);
             group.passes.insert(pass, (pipeline, layout.cloned()));
@@ -929,6 +944,7 @@ impl PipelineCompiler {
         Ok(())
     }
 
+    #[cfg(feature = "shader-reflect")]
     fn create_motion_layout(
         &self,
         shader: &CompiledMaterial3d,
@@ -961,6 +977,6 @@ impl PipelineCompiler {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(target_family = "wasm"), feature = "shader-reflect"))]
 #[path = "../../../tests/unit/gpu/extension_render_tests/pso/native_groups.rs"]
 mod tests;

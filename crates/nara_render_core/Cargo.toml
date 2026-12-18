@@ -13,7 +13,6 @@ blake3.workspace = true
 bytemuck = { workspace = true, optional = true }
 encase = { workspace = true, optional = true }
 glam = { workspace = true, optional = true, features = ["encase-013"] }
-naga = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset.workspace = true
 nara_core.workspace = true
@@ -25,7 +24,7 @@ nara_render_shaders.workspace = true
 nara_window.workspace = true
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
-nara_shader_build.workspace = true
+nara_shader_build = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -55,8 +54,9 @@ serde = ["nara_render_frame/serde", "dep:serde", "nara_asset/serde", "nara_core/
 image = ["nara_render_frame/image"]
 image-runtime = ["image", "runtime", "nara_render_frame/image-runtime"]
 image-import = ["image-runtime", "nara_render_frame/image-import", "nara_asset/image-import"]
-material = ["nara_render_frame/material", "dep:bytemuck", "dep:encase", "dep:glam", "dep:naga", "dep:nara_material_derive"]
-shader-wesl = ["nara_render_frame/shader-wesl", "nara_shader_build/wesl"]
+material = ["nara_render_frame/material", "dep:bytemuck", "dep:encase", "dep:glam", "dep:nara_material_derive"]
+shader-reflect = ["dep:nara_shader_build", "nara_render_frame/shader-reflect"]
+shader-wesl = ["shader-reflect", "nara_render_frame/shader-wesl", "nara_shader_build/wesl"]
 authoring = ["nara_render_frame/authoring", "dep:serde", "nara_asset/authoring"]
 render-prepare = ["image", "nara_render_frame/render-prepare"]
 wgpu = ["runtime", "nara_app/diagnostics", "material", "dep:nara_render_settings", "dep:bcdec_rs", "dep:pollster", "dep:wgpu"]

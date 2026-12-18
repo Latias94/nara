@@ -1,7 +1,10 @@
 use std::time::Duration;
 
-use nara_asset::{AssetEvents, AssetPath, AssetStates, Assets, Handle};
+#[cfg(feature = "shader-reflect")]
+use nara_asset::AssetPath;
+use nara_asset::{AssetEvents, AssetStates, Assets, Handle};
 
+#[cfg(feature = "shader-reflect")]
 use crate::material::{Material2dLibrary, MaterialTextureDeclaration};
 use crate::sprite_render::batching::SpriteBatches;
 use nara_ecs::World;
@@ -211,6 +214,7 @@ fn native_sprite_tile_pass_draws_ordered_views_and_reuses_static_gpu_resources()
     runtime.finish().unwrap();
 }
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn native_dirty_tiles_and_custom_materials_follow_frozen_geometry_and_resource_generations() {
@@ -341,6 +345,7 @@ fn assert_pixel(actual: [u8; 4], expected: [u8; 4]) {
     );
 }
 
+#[cfg(feature = "shader-reflect")]
 fn publish_material(
     library: &mut Material2dLibrary,
     id: &str,

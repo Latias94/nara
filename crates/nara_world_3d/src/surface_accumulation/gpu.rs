@@ -630,6 +630,7 @@ fn webgpu_core_surface_accumulation_layout() {
     ] {
         nara_render_3d::assert_webgpu_core_layout(name, &[layout]);
     }
+    #[cfg(feature = "shader-reflect")]
     for (entry, counts) in
         nara_pbr_shader::binding_budget::assert_webgpu_core("surface accumulation", SHADER(), false)
     {

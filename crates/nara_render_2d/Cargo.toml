@@ -70,9 +70,10 @@ image = ["nara_render_core/image"]
 image-runtime = ["image", "runtime", "nara_render_core/image-runtime"]
 render-prepare = ["image", "nara_render_core/render-prepare"]
 debug-draw = ["nara_render_core/debug-draw"]
-material = ["image", "dep:naga", "dep:nara_ecs", "nara_render_core/material"]
-material-authoring = ["material", "nara_render_data/authoring", "nara_asset/authoring", "nara_render_core/authoring"]
-shader-wesl = ["material", "nara_render_core/shader-wesl"]
+material = ["image", "dep:nara_ecs", "nara_render_core/material"]
+shader-reflect = ["material", "dep:naga", "nara_render_core/shader-reflect"]
+material-authoring = ["shader-reflect", "nara_render_data/authoring", "nara_asset/authoring", "nara_render_core/authoring"]
+shader-wesl = ["shader-reflect", "nara_render_core/shader-wesl"]
 sprites = ["runtime", "image", "material"]
 tiles = ["runtime", "image", "material"]
 animation = ["sprites"]
@@ -85,4 +86,6 @@ camera-scene = ["runtime", "nara_scene/runtime"]
 wgpu = ["runtime", "material", "dep:bytemuck", "dep:wgpu", "nara_render_core/wgpu"]
 
 [build-dependencies]
+blake3.workspace = true
+naga.workspace = true
 nara_shader_build = { workspace = true, features = ["wesl"] }

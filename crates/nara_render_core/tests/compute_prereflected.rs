@@ -35,6 +35,7 @@ const ENTRY: Entry = Entry {
 #[test]
 fn static_validation_skips_wgsl_and_rejects_mismatched_or_duplicate_bindings() {
     let limits = Limits::default();
+    #[cfg(feature = "shader-reflect")]
     assert!(SPEC.validate(&limits).is_err());
     assert_eq!(
         SPEC.validate_prereflected(&limits, &ENTRY).unwrap(),

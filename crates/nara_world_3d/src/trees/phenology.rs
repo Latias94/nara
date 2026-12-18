@@ -1,6 +1,8 @@
 use nara_core::Vec3;
 #[cfg(feature = "render")]
 use nara_core::Vec4;
+#[cfg(feature = "render")]
+use nara_render_3d::material;
 use nara_scene::EnvironmentFrame3d;
 
 use super::TreeSpecies3d;
@@ -122,27 +124,7 @@ impl Default for PhenologyCurve {
 }
 
 #[cfg(feature = "render")]
-#[derive(nara_render_3d::material::MaterialParameters)]
-pub(super) struct TreePhenologyParameters {
-    #[material(id = "tree.spring.leaf")]
-    leaf_spring: Vec4,
-    #[material(id = "tree.summer.leaf")]
-    leaf_summer: Vec4,
-    #[material(id = "tree.autumn.leaf")]
-    leaf_autumn: Vec4,
-    #[material(id = "tree.winter.leaf")]
-    leaf_winter: Vec4,
-    #[material(id = "tree.spring.blossom")]
-    blossom_spring: Vec4,
-    #[material(id = "tree.summer.blossom")]
-    blossom_summer: Vec4,
-    #[material(id = "tree.autumn.blossom")]
-    blossom_autumn: Vec4,
-    #[material(id = "tree.winter.blossom")]
-    blossom_winter: Vec4,
-    #[material(id = "tree.snow")]
-    snow: Vec4,
-}
+include!("phenology_parameters.rs");
 
 #[cfg(feature = "render")]
 impl From<PhenologyCurve> for TreePhenologyParameters {

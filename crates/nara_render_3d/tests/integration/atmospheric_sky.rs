@@ -1305,6 +1305,7 @@ mod gpu_tests {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
+    #[cfg(feature = "shader-reflect")]
     fn discarded_scalar_atlas_is_repacked_for_a_sibling_with_exact_repeated_texels() {
         use nara_asset::{
             AssetProductRef, AssetServer, Assets,

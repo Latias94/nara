@@ -10,7 +10,7 @@ description = "Compiled WESL physically based shading modules and binding contra
 
 [dependencies]
 blake3.workspace = true
-naga = { workspace = true, features = ["wgsl-out"] }
+naga = { workspace = true, features = ["wgsl-out"], optional = true }
 nara_asset.workspace = true
 nara_core.workspace = true
 nara_render_frame = { workspace = true, features = ["material"] }
@@ -24,4 +24,5 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 [features]
 default = []
 authoring = ["dep:serde", "nara_asset/authoring", "nara_render_frame/authoring"]
-shader-wesl = ["nara_render_frame/shader-wesl"]
+shader-reflect = ["dep:naga", "nara_render_frame/shader-reflect"]
+shader-wesl = ["shader-reflect", "nara_render_frame/shader-wesl"]

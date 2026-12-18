@@ -2,6 +2,9 @@
 
 mod geometry;
 mod phenology;
+#[cfg(all(test, feature = "render"))]
+#[path = "../tests/unit/tree_wind.rs"]
+mod wind_shader_tests;
 
 pub use geometry::{BranchSkeleton, CanopyCluster, PART_BARK, PART_BLOSSOM, PART_LEAF, TreeBranch};
 pub use phenology::{PhenologyCurve, PhenologyState3d};
@@ -23,10 +26,10 @@ use nara_core::{AssetId, Color, Vec4};
 #[cfg(feature = "render")]
 use nara_ecs::{ChildOf, Entity, Mut, World, bevy_ecs::world::WorldId};
 #[cfg(feature = "render")]
-use nara_pbr_shader::{Material3dShaderAsset, ShaderCompileError, compile_material_3d};
+use nara_pbr_shader::{Material3dShaderAsset, ShaderCompileError};
 #[cfg(feature = "render")]
 use nara_render_3d::{
-    Material3d, Material3dOptions, Mesh3d, StandardMaterial,
+    Material3d, Mesh3d, StandardMaterial,
     material::{MaterialBindingError, MaterialBuildError, MaterialParameters},
 };
 use nara_render_data::{LodGroup3d, LodLevel3d, MaterialInstanceData3d};
@@ -35,11 +38,9 @@ use nara_render_data::{MultiMesh3d, MultiMesh3dInstances, MultiMeshLod3d};
 #[cfg(feature = "render")]
 use nara_scene::spatial::Transform3d;
 #[cfg(feature = "render")]
-use phenology::TreePhenologyParameters;
+use phenology::{TreePhenologyParameters, WIND_BOUNDS_PADDING};
 
 const CANOPY_ALPHA_CUTOFF: f32 = 0.42;
-#[cfg(feature = "render")]
-const WIND_BOUNDS_PADDING: f32 = 1.75;
 
 /// Shape and foliage profiles with optional seasonal curves for seeded trees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -715,23 +716,19 @@ impl ProceduralTree3d {
         self.lods.export_glb_to_path(path)
     }
 
-    /// Compiles the stock tree wind and seasonal hooks using the shipping material path.
+    /// Returns the build-time validated tree wind and seasonal hooks.
     #[cfg(feature = "render")]
     pub fn wind_sway_shader() -> Result<Arc<Material3dShaderAsset>, ShaderCompileError> {
+        use nara_pbr_shader::{
+            BuiltinMaterial3d, Material3dBinding, Material3dBindingKind::*, Material3dHooks,
+            Material3dOptions, Material3dViewResources, MaterialLayoutTier::*,
+        };
+
+        const WIND: BuiltinMaterial3d = include!(concat!(env!("OUT_DIR"), "/tree_wind.rs"));
         static SHADER: OnceLock<Arc<Material3dShaderAsset>> = OnceLock::new();
-        if let Some(shader) = SHADER.get() {
-            return Ok(Arc::clone(shader));
-        }
-        let compiled = compile_material_3d(
-            include_str!("trees/seasonal.3d.wesl"),
-            Some(&TreePhenologyParameters::parameter_layout().expect("tree uniform layout")),
-            Material3dOptions {
-                vertex_bounds_padding: WIND_BOUNDS_PADDING,
-                ..Default::default()
-            },
-        )?;
         Ok(Arc::clone(SHADER.get_or_init(|| {
-            Arc::new(Material3dShaderAsset::from_compiled(compiled))
+            let layout = TreePhenologyParameters::parameter_layout().expect("tree uniform layout");
+            Arc::new(Material3dShaderAsset::from_compiled(WIND.into_compiled(layout)))
         })))
     }
 

@@ -1,5 +1,6 @@
 //! WebGPU Core resource limits for shader reflection and pipeline layout tests.
 
+#[cfg(feature = "shader-reflect")]
 use naga::{AddressSpace, ImageClass, ShaderStage, TypeInner, valid};
 
 pub const WEBGPU_CORE: [u32; 5] = [16, 16, 8, 4, 12];
@@ -17,6 +18,7 @@ pub fn assert_webgpu_core_counts(label: &str, counts: [u32; 5]) {
 
 /// Counts sampled textures, samplers, storage buffers, storage textures and uniform buffers.
 /// Material group 3 slots have layout visibility even if the hook leaves them unused.
+#[cfg(feature = "shader-reflect")]
 pub fn assert_webgpu_core(name: &str, source: &str, material: bool) -> Vec<(String, [u32; 5])> {
     let module = naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));

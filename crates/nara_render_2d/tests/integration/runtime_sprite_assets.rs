@@ -11,11 +11,10 @@ use nara_render_2d::material::{
 };
 use nara_render_core::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
 
-const SHADER: &str = r#"
-fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
-    return sampled * tint * material_parameters.color;
-}
-"#;
+#[cfg(feature = "sprite-render")]
+const SHADER: &str = include_str!("../fixtures/sprite_hook.wgsl");
+const COOKED_SHADER: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sprite_shader_fixture.ns2s"));
 
 fn id(suffix: u128) -> AssetId {
     AssetId::try_from_uuid(uuid::Uuid::from_u128(
@@ -42,7 +41,7 @@ fn material_red(binding: &Material2dBinding) -> f32 {
     f32::from_le_bytes(binding.uniform_bytes()[..4].try_into().unwrap())
 }
 
-fn archive(shader_kind: NpakEntryKind) -> RuntimeAssetSource {
+fn archive(shader_kind: NpakEntryKind, shader: &[u8]) -> RuntimeAssetSource {
     let first_image = image(17).encode_cooked().unwrap();
     let second_image = image(42).encode_cooked().unwrap();
     let first_material = material(0.25).to_cooked();
@@ -52,7 +51,7 @@ fn archive(shader_kind: NpakEntryKind) -> RuntimeAssetSource {
         (id(2), NpakEntryKind::Image, second_image.as_slice()),
         (id(3), NpakEntryKind::Material, first_material.as_slice()),
         (id(4), NpakEntryKind::Material, second_material.as_slice()),
-        (id(5), shader_kind, SHADER.as_bytes()),
+        (id(5), shader_kind, shader),
     ]
     .map(|(id, kind, bytes)| NpakInput::new(id, kind, bytes, NpakCompression::None));
     let archive = NpakArchive::from_bytes(encode_npak(&entries).unwrap()).unwrap();
@@ -62,7 +61,10 @@ fn archive(shader_kind: NpakEntryKind) -> RuntimeAssetSource {
 #[cfg(feature = "sprite-render")]
 mod loader {
     use nara_asset::{AssetLoadError, AssetStates, cooked::NpakError, load_asset_sync};
-    use nara_render_2d::{material::SpriteMaterialLoaderError, sprite_render::SpriteRenderPlugin};
+    use nara_render_2d::{
+        material::{CookedSpriteShaderError, SpriteMaterialAssetError, SpriteMaterialLoaderError},
+        sprite_render::SpriteRenderPlugin,
+    };
     use nara_render_core::{RenderPlugin, image::ImagePreparePlugin};
     use nara_scene::SpatialPlugin;
 
@@ -104,9 +106,9 @@ mod loader {
 
     #[test]
     fn sprite_render_loads_cooked_materials_and_checks_the_shader_kind() {
-        assert_binding(render_app(archive(NpakEntryKind::Shader)));
+        assert_binding(render_app(archive(NpakEntryKind::Shader, COOKED_SHADER)));
 
-        let mut app = render_app(archive(NpakEntryKind::Raw));
+        let mut app = render_app(archive(NpakEntryKind::Raw, COOKED_SHADER));
         let error = load_asset_sync::<SpriteMaterialBindingAsset>(app.world_mut().unwrap(), id(3))
             .unwrap_err();
         let AssetLoadError::Decode { source, .. } = error else {
@@ -122,6 +124,46 @@ mod loader {
                 })
             ))
         ));
+    }
+
+    #[test]
+    fn sprite_render_rejects_cooked_shader_with_changed_hook_bytes() {
+        let mut shader = COOKED_SHADER.to_vec();
+        *shader.last_mut().unwrap() = b' ';
+        let mut app = render_app(archive(NpakEntryKind::Shader, &shader));
+        let error = load_asset_sync::<SpriteMaterialBindingAsset>(app.world_mut().unwrap(), id(3))
+            .unwrap_err();
+        let AssetLoadError::Decode { source, .. } = error else {
+            panic!("expected a material load error, got {error}");
+        };
+        assert!(matches!(
+            source.downcast_ref::<SpriteMaterialLoaderError>(),
+            Some(SpriteMaterialLoaderError::Material(SpriteMaterialAssetError::CookedShader(
+                CookedSpriteShaderError::ProgramDigest("flat")
+            )))
+        ));
+    }
+
+    #[test]
+    fn sprite_render_loads_legacy_raw_cooked_shader_only_with_reflection() {
+        let app = render_app(archive(NpakEntryKind::Shader, SHADER.as_bytes()));
+        #[cfg(feature = "shader-reflect")]
+        assert_binding(app);
+        #[cfg(not(feature = "shader-reflect"))]
+        {
+            let mut app = app;
+            let error = load_asset_sync::<SpriteMaterialBindingAsset>(app.world_mut().unwrap(), id(3))
+                .unwrap_err();
+            let AssetLoadError::Decode { source, .. } = error else {
+                panic!("expected a material load error, got {error}");
+            };
+            assert!(matches!(
+                source.downcast_ref::<SpriteMaterialLoaderError>(),
+                Some(SpriteMaterialLoaderError::Material(SpriteMaterialAssetError::CookedShader(
+                    CookedSpriteShaderError::Header
+                )))
+            ));
+        }
     }
 
     #[cfg(feature = "wgpu")]
@@ -255,7 +297,7 @@ mod hydration {
         let mut app = App::new();
         app.add_plugins((AssetPlugin, ImagePlugin, SpriteSourceHydrationPlugin))
             .unwrap();
-        app.set_asset_source(archive(NpakEntryKind::Shader))
+        app.set_asset_source(archive(NpakEntryKind::Shader, COOKED_SHADER))
             .unwrap();
         app
     }
@@ -398,7 +440,8 @@ mod hydration {
 
         let world = app.world_mut().unwrap();
         let handle = world.resource_mut::<AssetServer>().load_id(id(4)).unwrap();
-        let updated = SpriteMaterialBindingAsset(material(0.75).bind(SHADER).unwrap());
+        let updated =
+            SpriteMaterialBindingAsset(material(0.75).bind_cooked_shader(COOKED_SHADER).unwrap());
         world
             .resource_mut::<Assets<SpriteMaterialBindingAsset>>()
             .insert(handle, updated);
@@ -445,7 +488,7 @@ mod hydration {
         let world = app.world_mut().unwrap();
         let handle = add_asset(world, image(80)).unwrap();
         let sprite = Sprite::from_image(handle, Vec2::splat(8.0)).with_texture_region(REGION);
-        let binding = material(1.0).bind(SHADER).unwrap();
+        let binding = material(1.0).bind_cooked_shader(COOKED_SHADER).unwrap();
         let manual = world
             .spawn((source(), sprite.clone(), binding.clone()))
             .id();

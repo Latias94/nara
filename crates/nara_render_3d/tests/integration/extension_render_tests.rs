@@ -3,19 +3,27 @@ use nara_vfx_3d::{Billboard3d, install_vfx_3d};
 include!("../common/extensions.rs");
 
 mod audit;
+#[cfg(feature = "shader-reflect")]
 mod aux_vertex;
+#[cfg(feature = "shader-reflect")]
 mod binding_limits;
+#[cfg(feature = "shader-reflect")]
 mod hook_coverage;
 mod lod_presentation;
 mod lod_render_tests;
+#[cfg(feature = "shader-reflect")]
 mod multimesh_lod;
 #[cfg(feature = "shader-wesl")]
 mod per_light_material;
 mod scale;
+#[cfg(feature = "shader-reflect")]
 mod scene_color;
+#[cfg(feature = "shader-reflect")]
 mod shared_textures;
+#[cfg(feature = "shader-reflect")]
 mod surface_outputs;
 mod transparent_state;
+#[cfg(feature = "shader-reflect")]
 mod wind;
 
 // Full instance upload combines DrawData (224 bytes) and DrawAppearance (32 bytes).
@@ -23,6 +31,7 @@ const DRAW_DATA_BYTES: u64 = 256;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
     let gpu = request_gpu();
     let image = image_target(96, 40);

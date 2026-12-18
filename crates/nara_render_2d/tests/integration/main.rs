@@ -4,7 +4,7 @@ mod camera_extraction;
 mod clip;
 #[cfg(feature = "sprite-render")]
 mod ergonomics;
-#[cfg(feature = "material")]
+#[cfg(feature = "shader-reflect")]
 mod generation_workflow;
 #[cfg(feature = "material")]
 mod material_declaration;

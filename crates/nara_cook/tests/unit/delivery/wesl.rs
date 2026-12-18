@@ -15,7 +15,7 @@ use nara_pbr_shader::{
     stock_shader_digest,
 };
 use nara_render_2d::material::SpriteMaterialAsset;
-use nara_render_frame::shader::{PostProcessShaderLoader, wesl_library_fingerprint};
+use nara_render_frame::shader::{PostProcessShaderAsset, PostProcessShaderLoader, wesl_library_fingerprint};
 
 use super::{
     DeliveryError, ExportTarget, MATERIAL, ProjectTrust, SHADER, cook_project,
@@ -115,24 +115,23 @@ fn read_shaders(bytes: Vec<u8>) -> [String; 2] {
     let archive = NpakArchive::from_bytes(bytes).unwrap();
     assert_eq!(archive.entries().len(), 6);
     assert!(archive.entry(SHARED_MODULE.parse().unwrap()).is_none());
-    let [sprite, post] = [
-        (SHADER, NpakEntryKind::Shader),
-        (POST_SHADER, NpakEntryKind::PostProcessShader),
-    ]
-    .map(|(id, kind)| {
-        String::from_utf8(archive.read_kind(id.parse().unwrap(), kind).unwrap()).unwrap()
-    });
+    let shader = archive.read_kind(SHADER.parse().unwrap(), NpakEntryKind::Shader).unwrap();
+    assert!(shader.starts_with(b"NS2S"));
+    let material = archive
+        .read_kind(MATERIAL.parse().unwrap(), NpakEntryKind::Material)
+        .unwrap();
+    let binding = SpriteMaterialAsset::from_cooked(&material)
+        .unwrap()
+        .bind_cooked_shader(&shader)
+        .unwrap();
+    let sprite = binding.generation().shader().user_source().to_owned();
+    let cooked_post = archive.read_kind(POST_SHADER.parse().unwrap(), NpakEntryKind::PostProcessShader).unwrap();
+    assert!(cooked_post.starts_with(b"NPPS"));
+    let post = PostProcessShaderAsset::from_cooked(&cooked_post).unwrap().wgsl().to_owned();
     for shader in [&sprite, &post] {
         assert!(!shader.contains("import "), "{shader}");
         assert!(!shader.contains("@if"), "{shader}");
     }
-    let material = archive
-        .read_kind(MATERIAL.parse().unwrap(), NpakEntryKind::Material)
-        .unwrap();
-    SpriteMaterialAsset::from_cooked(&material)
-        .unwrap()
-        .bind(&sprite)
-        .unwrap();
     let source = RuntimeAssetSource::from_npak_archive(Arc::new(archive));
     let loaded = prepare_asset(
         &source,
@@ -220,12 +219,10 @@ fn cook_discovers_and_validates_post_process_wgsl_as_an_entry_shader() {
     let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
     let report = cook().unwrap();
     let archive = NpakArchive::from_bytes(fs::read(&report.archive).unwrap()).unwrap();
-    assert_eq!(
-        archive
-            .read_kind(id, NpakEntryKind::PostProcessShader)
-            .unwrap(),
-        shader.as_bytes()
-    );
+    let bytes = archive.read_kind(id, NpakEntryKind::PostProcessShader).unwrap();
+    assert!(bytes.starts_with(b"NPPS"));
+    let asset = PostProcessShaderAsset::from_cooked(&bytes).unwrap();
+    assert_eq!(asset.wgsl(), shader);
 
     let sidecar = project.join(entry.meta_path());
     fs::write(
@@ -316,7 +313,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     );
     assert_eq!(
         registry.get(WESL_SHADER_IMPORTER).unwrap().version(),
-        format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint())
+        format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint())
     );
     assert_eq!(
         registry
@@ -324,7 +321,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
             .unwrap()
             .version(),
         format!(
-            "nara.post-process.wgsl.v1.uniformity1.{}",
+            "nara.post-process.wgsl.v2.uniformity1.{}",
             wesl_library_fingerprint()
         )
     );

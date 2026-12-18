@@ -129,6 +129,7 @@ fn stock_scene_color_manifest_prewarms_the_first_transmissive_draw() {
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 fn custom_inventory() -> (PsoManifest, Material3dShaderAsset) {
     let shader = Material3dShaderAsset::from_compiled(
         compile_material_3d(
@@ -176,6 +177,7 @@ fn cook_state_requires_a_lock_before_reading_an_archive_but_exports_do_not() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn invalid_stock_and_fallback_prewarm_variants_stay_out_of_the_shared_cache() {
     let gpu = request_gpu();
     let (custom, _) = custom_inventory();
@@ -209,6 +211,7 @@ fn invalid_stock_and_fallback_prewarm_variants_stay_out_of_the_shared_cache() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
     let gpu = request_gpu();
     let (manifest, shader) = custom_inventory();
@@ -265,6 +268,7 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
     let gpu = request_gpu();
     let (manifest, shader) = custom_inventory();
@@ -329,6 +333,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
     use nara_asset::{NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource};
 
@@ -382,6 +387,7 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn startup_prewarm_reacts_to_late_residency_once() {
     use std::sync::atomic::AtomicBool;
 
@@ -478,6 +484,7 @@ fn startup_prewarm_reacts_to_late_residency_once() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
     let gpu = request_gpu();
     let image = image_target(64, 64).with_post_process_mode(PostProcessMode::Disabled);
@@ -576,6 +583,7 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
     let gpu = request_gpu();
     let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
@@ -840,6 +848,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
     use nara_render_core::gpu::GpuDeviceRequirements;
 
@@ -931,6 +940,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn pso_shares_one_validation_and_custom_bind_group_for_instanced_materials() {
     let gpu = request_gpu();
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
@@ -989,6 +999,7 @@ fn pso_shares_one_validation_and_custom_bind_group_for_instanced_materials() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
     use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll};
 
@@ -1101,6 +1112,7 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn new_live_material_entities_wait_for_reloaded_pass_variants() {
     use std::time::{Duration, Instant};
 
@@ -1175,6 +1187,7 @@ fn new_live_material_entities_wait_for_reloaded_pass_variants() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work() {
     use std::time::{Duration, Instant};
 
@@ -1274,6 +1287,7 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn pso_candidate_waits_for_bc_array_upload_and_keeps_last_good_on_resource_rejection() {
     use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
     use nara_render_core::gpu::GpuDeviceErrors;
@@ -1389,6 +1403,7 @@ fn pso_candidate_waits_for_bc_array_upload_and_keeps_last_good_on_resource_rejec
     ));
 }
 
+#[cfg(feature = "shader-reflect")]
 fn rgba_texel(bytes: [u8; 4]) -> nara_asset::image::ImageAsset {
     use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
     ImageAsset::new(
@@ -1400,6 +1415,7 @@ fn rgba_texel(bytes: [u8; 4]) -> nara_asset::image::ImageAsset {
     .unwrap()
 }
 
+#[cfg(feature = "shader-reflect")]
 fn array_material() -> Material3d {
     let mut material = Material3d::from_wgsl_with_options(
         r#"
@@ -1423,6 +1439,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn startup_prewarm_reserves_all_custom_depth_keys_across_msaa_demands() {
     use nara_asset::{NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource};
     let gpu = request_gpu();
@@ -1505,6 +1522,7 @@ fn startup_prewarm_reserves_all_custom_depth_keys_across_msaa_demands() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn exact_prewarm_promoted_full_lighting_uses_lean_depth_and_shadow() {
     let gpu = request_gpu();
     let (manifest, shader) = custom_inventory();
@@ -1575,6 +1593,7 @@ fn exact_prewarm_promoted_full_lighting_uses_lean_depth_and_shadow() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn step_startup_prewarm_slices_queue_and_skips_cache_hits() {
     use nara_asset::{NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource};
 
@@ -1643,6 +1662,7 @@ fn step_startup_prewarm_slices_queue_and_skips_cache_hits() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn set_pso_manifest_with_shaders_resolves_matching_digest_only() {
     let (manifest, shader) = custom_inventory();
     let custom_ref = manifest.entries()[0].custom_shader.unwrap();

@@ -9,14 +9,12 @@ use nara_asset::{
     tilemap::TileSetAsset,
 };
 use nara_audio::{AudioCodec, cooked_audio_fits_static_limit, validate_cooked_audio};
-#[cfg(feature = "2d")]
-use nara_core::Vec4;
 #[cfg(feature = "3d")]
 use nara_pbr_shader::Material3dShaderAsset;
 #[cfg(feature = "2d")]
-use nara_render_2d::material::SpriteMaterialAsset;
+use nara_render_2d::material::encode_cooked_sprite_shader;
 use nara_render_data::{SpriteMaterialData, animation::SpriteAnimationSet};
-use nara_render_frame::shader::validate_post_process_wgsl;
+use nara_render_frame::shader::PostProcessShaderAsset;
 use nara_scene::cooked::{CookedPrefab, CookedScene, UnknownComponentPolicy};
 
 use super::{
@@ -38,7 +36,7 @@ impl Cooker {
         let ImportedProduct {
             reference,
             kind,
-            bytes,
+            mut bytes,
             mut dependencies,
             compression,
         } = product;
@@ -70,18 +68,18 @@ impl Cooker {
             }
             #[cfg(feature = "2d")]
             NpakEntryKind::Shader => {
-                let shader = asset.utf8(&bytes)?;
-                SpriteMaterialAsset::new(reference.source_id(), Vec4::ONE)
-                    .and_then(|material| material.bind(shader))
+                bytes = encode_cooked_sprite_shader(asset.utf8(&bytes)?)
                     .map_err(|error| asset.error(error))?;
+                compress = bytes.len() >= 1_024;
             }
             #[cfg(not(feature = "2d"))]
             NpakEntryKind::Shader => {
                 return Err(asset.error("sprite shader products require the 2d Cook feature"));
             }
             NpakEntryKind::PostProcessShader => {
-                validate_post_process_wgsl(asset.utf8(&bytes)?)
+                bytes = PostProcessShaderAsset::cook_wgsl(asset.utf8(&bytes)?)
                     .map_err(|error| asset.error(error))?;
+                compress = bytes.len() >= 1_024;
             }
             NpakEntryKind::FretBundle => {
                 let document = nara_asset::fret::FretDocumentAsset::from_cooked(&bytes)

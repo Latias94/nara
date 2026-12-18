@@ -1,20 +1,21 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+#[cfg(feature = "shader-reflect")]
+use std::{collections::BTreeMap, sync::Arc};
+use std::time::Duration;
 
 use nara_app::{App, CoreStage, RuntimeInstance};
-use nara_asset::{AssetEvents, AssetPath, AssetStates, Assets, Handle};
+#[cfg(feature = "shader-reflect")]
+use nara_asset::AssetPath;
+use nara_asset::{AssetEvents, AssetStates, Assets, Handle};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, World, schedule::IntoScheduleConfigs};
 use nara_render_2d::{
     Camera2d, Camera2dPlugin,
-    material::{
-        AlphaMode, Material2dDeclaration, Material2dLibrary, MaterialParameters,
-        MaterialTextureDeclaration, SamplerDescriptor,
-    },
+    material::{AlphaMode, SamplerDescriptor},
     sprite::{Sprite, TextureRegion},
     sprite_render::{
         SpriteRenderPlugin, SpriteRenderStats,
         batching::{
-            ExtractedSpriteKind, ExtractedSprites, PreparedTexture2d, QueuedSpriteItems,
+            ExtractedSpriteKind, ExtractedSprites, QueuedSpriteItems,
             SpriteBatchKind, SpriteBatches, TextureUvRect,
         },
     },
@@ -22,20 +23,30 @@ use nara_render_2d::{
 };
 use nara_render_core::image::{
     ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin,
-    PreparedImageSnapshot, PreparedImages, image_resource_key,
+    PreparedImages, image_resource_key,
 };
 use nara_render_core::{
     ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, RenderViewId,
     ViewLoadOp, ViewMapping2d, ViewportRect, runtime_integration::RenderExtractSet,
 };
+#[cfg(feature = "shader-reflect")]
+use nara_render_2d::{
+    material::{Material2dDeclaration, Material2dLibrary, MaterialParameters, MaterialTextureDeclaration},
+    sprite_render::batching::PreparedTexture2d,
+};
+#[cfg(feature = "shader-reflect")]
+use nara_render_core::image::PreparedImageSnapshot;
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d, Visibility};
 
 mod gameplay;
+#[cfg(feature = "shader-reflect")]
 mod material;
+#[cfg(feature = "shader-reflect")]
 mod visibility;
 mod visual;
 
+#[cfg(feature = "shader-reflect")]
 const PALETTE_WGSL: &str = r#"
 fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {
     let width = i32(textureDimensions(material_texture).x);
@@ -46,6 +57,7 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
 }
 "#;
 
+#[cfg(feature = "shader-reflect")]
 #[derive(MaterialParameters)]
 struct PaletteParameters {
     #[material(id = "palette.offset")]
@@ -58,6 +70,7 @@ struct PaletteParameters {
     w: f32,
 }
 
+#[cfg(feature = "shader-reflect")]
 fn palette_materials(id: &str, alpha_mode: AlphaMode) -> Material2dLibrary {
     let mut materials = Material2dLibrary::default();
     materials
@@ -746,6 +759,7 @@ fn queueing_uses_prepared_image_resource_keys_and_uvs() {
     runtime.finish().unwrap();
 }
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 fn custom_material_captures_second_texture_and_preserves_stock_order() {
     let texture = nara_asset::allocate_anonymous_handle().unwrap();
@@ -840,6 +854,7 @@ fn custom_material_captures_second_texture_and_preserves_stock_order() {
     assert_eq!(batches.total_instances(), 3);
 }
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 fn missing_custom_material_texture_skips_only_that_item() {
     let materials = palette_materials(

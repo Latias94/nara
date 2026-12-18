@@ -27,12 +27,12 @@ const ENTRY: &str = "import package::tuning::gain;\n\
     }";
 
 #[test]
-fn sprite_wesl_importer_uses_the_v1_cache_identity() {
+fn sprite_wesl_importer_uses_the_v2_cache_identity() {
     let mut importers = ImporterRegistry::new();
     register_wesl_importers(&mut importers).unwrap();
     assert_eq!(
         importers.get(WESL_SHADER_IMPORTER).unwrap().version(),
-        format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint()),
+        format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint()),
     );
 }
 

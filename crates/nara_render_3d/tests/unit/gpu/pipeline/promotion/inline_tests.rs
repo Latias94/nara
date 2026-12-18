@@ -35,6 +35,7 @@ impl Wake for Redraws {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn parameter_edits_keep_the_pending_pipeline_and_promote_the_latest_values() {
     let mut material = Material3d::from_parameters(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(material_parameters.tint); }",

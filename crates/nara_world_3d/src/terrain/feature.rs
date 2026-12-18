@@ -330,6 +330,7 @@ fn webgpu_core_terrain_layout() {
             &nara_render_3d::scene_lighting_layout_entries(),
         ],
     );
+    #[cfg(feature = "shader-reflect")]
     for (entry, counts) in
         nara_pbr_shader::binding_budget::assert_webgpu_core(TERRAIN_LABEL, TERRAIN_3D(), false)
     {

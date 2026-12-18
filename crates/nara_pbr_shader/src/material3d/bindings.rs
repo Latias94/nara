@@ -1,11 +1,15 @@
+#[cfg(feature = "shader-reflect")]
 use std::collections::BTreeMap;
 
+#[cfg(feature = "shader-reflect")]
 use naga::{
     AddressSpace, GlobalVariable, ImageClass, ImageDimension, Module, ScalarKind, StorageAccess,
     TypeInner,
 };
 
+#[cfg(feature = "shader-reflect")]
 use super::{Material3dOptions, MaterialLayoutTier, ShaderCompileError};
+#[cfg(feature = "shader-reflect")]
 use nara_render_frame::material::{
     MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_UNIFORM_BYTES, MaterialParameterLayout,
     MaterialUniformField,
@@ -13,10 +17,15 @@ use nara_render_frame::material::{
 };
 
 // WebGPU default limits. Group 3 is shared by the mesh vertex and fragment stages.
+#[cfg(feature = "shader-reflect")]
 const MAX_SAMPLED_TEXTURES: usize = 16;
+#[cfg(feature = "shader-reflect")]
 const MAX_SAMPLERS: usize = 16;
+#[cfg(feature = "shader-reflect")]
 pub(super) const MAX_CUSTOM_BINDINGS: usize = 2 + MAX_SAMPLED_TEXTURES + MAX_SAMPLERS;
+#[cfg(feature = "shader-reflect")]
 const MAX_BINDINGS_PER_GROUP: u32 = 1000;
+#[cfg(feature = "shader-reflect")]
 const MAX_STORAGE_BINDING_SIZE: u64 = 128 << 20;
 
 /// The shader-side type of a group 3 binding.
@@ -45,6 +54,12 @@ pub struct Material3dResourceLayout {
 }
 
 impl Material3dResourceLayout {
+    pub(super) fn from_builtin(bindings: &[Material3dBinding]) -> Self {
+        Self {
+            bindings: bindings.to_vec(),
+        }
+    }
+
     #[must_use]
     pub fn bindings(&self) -> &[Material3dBinding] {
         &self.bindings
@@ -59,6 +74,7 @@ impl Material3dResourceLayout {
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 pub(super) fn reflect(
     module: &Module,
     base_len: usize,
@@ -141,6 +157,7 @@ pub(super) fn reflect(
     Ok((resources, parameters))
 }
 
+#[cfg(feature = "shader-reflect")]
 fn reflect_parameters(module: &Module, global: &GlobalVariable) -> Option<MaterialParameterLayout> {
     let TypeInner::Struct { members, span } = &module.types[global.ty].inner else {
         return None;
@@ -160,6 +177,7 @@ fn reflect_parameters(module: &Module, global: &GlobalVariable) -> Option<Materi
     MaterialParameterLayout::new(fields, *span).ok()
 }
 
+#[cfg(feature = "shader-reflect")]
 fn binding_kind(
     module: &Module,
     global: &GlobalVariable,
@@ -247,6 +265,7 @@ fn binding_kind(
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 fn check_texture_sampler_budgets(
     tier: MaterialLayoutTier,
     bindings: impl Iterator<Item = Material3dBindingKind>,
@@ -294,6 +313,7 @@ fn check_texture_sampler_budgets(
     Ok(())
 }
 
+#[cfg(feature = "shader-reflect")]
 fn invalid_binding(binding: u32, reason: &'static str) -> ShaderCompileError {
     ShaderCompileError::InvalidBinding { binding, reason }
 }

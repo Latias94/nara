@@ -39,6 +39,7 @@ SHIPPING_ASSET_BANS = re.compile(
     rf"{SHIPPING_BANS.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$"
 )
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
+STOCK_WASM_SHADER_COMPILERS = re.compile(rf"^(?:naga|nara_shader_build)$|{RUNTIME_WESL.pattern}")
 PHYSICS_3D_PACKAGES = r"^(?:nara_physics3d|(?:rapier|parry)3d.*|rerecast)$"
 NET_HOST_PACKAGES = r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_window|nara_render_.*|nara_ui|nara_audio)$"
 TOOL_COMMAND_DOCS = (
@@ -445,6 +446,13 @@ def check_pbr_ownership(
 
 def check_runtime_wesl(package, *options):
     check_dependencies(package, RUNTIME_WESL, *options, edges="normal")
+
+
+def check_stock_wasm_shader_compilers(profile):
+    check_dependencies(
+        "nara", STOCK_WASM_SHADER_COMPILERS, "--target", "wasm32-unknown-unknown",
+        "--no-default-features", "--features", profile, edges="normal",
+    )
 
 
 def resolved_features(*arguments, edges="normal,build"):
@@ -1284,7 +1292,9 @@ def main(argv=None):
                 check_play_features("-p", "nara", *options)
             if profile in ("full-2d", "full-3d"):
                 check_game_ui("nara", *options)
-            if profile in SHIPPING_PROFILES:
+            if target == wasm and profile in ("full-2d", "full-3d"):
+                check_stock_wasm_shader_compilers(profile)
+            elif profile in SHIPPING_PROFILES:
                 check_runtime_wesl("nara", *options)
     for profile in ("full-2d", "full-3d"):
         navigation = packages("-p", "nara", "--no-default-features", "--features", profile, edges="normal")

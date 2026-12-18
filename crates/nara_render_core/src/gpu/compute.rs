@@ -8,6 +8,7 @@ use std::{
     task::{Poll, Waker},
 };
 
+#[cfg(feature = "shader-reflect")]
 use nara_shader_build::compute;
 
 use super::{
@@ -16,8 +17,9 @@ use super::{
 };
 use crate::{
     ComputeBindingKind, ComputeBindingReflection, ComputeEntryReflection, ComputeStorageAccess,
-    shader::wgsl::{parse_wgsl, validate_wgsl},
 };
+#[cfg(feature = "shader-reflect")]
+use crate::shader::wgsl::{parse_wgsl, validate_wgsl};
 
 /// A whole-buffer storage or uniform binding owned by one GPU epoch.
 #[derive(Debug, Clone)]
@@ -222,10 +224,12 @@ struct ShaderGroup {
 #[derive(Debug)]
 pub struct ReflectedComputeEntry {
     pub workgroup_size: [u32; 3],
+    #[cfg(feature = "shader-reflect")]
     pub workgroup_storage_bytes: u32,
     pub groups: BTreeMap<u32, BTreeMap<u32, ComputeBindingKind>>,
 }
 
+#[cfg(feature = "shader-reflect")]
 impl From<compute::ReflectedBinding> for ComputeBindingReflection {
     fn from(binding: compute::ReflectedBinding) -> Self {
         use compute::{Resource, StorageTextureAccess};
@@ -258,6 +262,7 @@ impl From<compute::ReflectedBinding> for ComputeBindingReflection {
 impl ComputePipelineSpec<'_> {
     /// Checks WGSL, workgroup uniformity, the selected entry point and core/device limits on the CPU.
     /// Workgroup dimensions and workgroup storage sizes must be fixed at shader creation.
+    #[cfg(feature = "shader-reflect")]
     pub fn validate(&self, limits: &wgpu::Limits) -> Result<[u32; 3], WgpuRenderError> {
         self.reflect(limits).map(|entry| entry.workgroup_size)
     }
@@ -293,12 +298,13 @@ impl ComputePipelineSpec<'_> {
         self.create_pipeline(gpu, entry).await
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "shader-reflect", not(target_family = "wasm")))]
     pub fn compile(&self, gpu: &GpuContext) -> Result<ComputeShader, WgpuRenderError> {
         pollster::block_on(self.compile_async(gpu))
     }
 
     /// Compiles against the device. On WebGPU the validation result arrives asynchronously.
+    #[cfg(feature = "shader-reflect")]
     pub async fn compile_async(&self, gpu: &GpuContext) -> Result<ComputeShader, WgpuRenderError> {
         let entry = self.reflect(&gpu.device().limits())?;
         self.create_pipeline(gpu, entry).await
@@ -350,6 +356,7 @@ impl ComputePipelineSpec<'_> {
     }
 
     /// Parses and validates dynamic WGSL, returning the selected entry's resource layout.
+    #[cfg(feature = "shader-reflect")]
     pub fn reflect(&self, limits: &wgpu::Limits) -> Result<ReflectedComputeEntry, WgpuRenderError> {
         let module = parse_wgsl(self.source).map_err(WgpuRenderError::Validation)?;
         let info = validate_wgsl(&module, self.source).map_err(WgpuRenderError::Validation)?;
@@ -475,6 +482,7 @@ impl ComputePipelineSpec<'_> {
         }
         Ok(ReflectedComputeEntry {
             workgroup_size: size,
+            #[cfg(feature = "shader-reflect")]
             workgroup_storage_bytes,
             groups,
         })

@@ -8,9 +8,11 @@ use nara_asset::{
     image::{ImageAsset, SamplerDescriptor},
 };
 use nara_ecs::Component;
+use nara_pbr_shader::CompiledMaterial3d;
+#[cfg(feature = "shader-reflect")]
+use nara_pbr_shader::compile_material_3d;
 #[cfg(feature = "shader-wesl")]
 use nara_pbr_shader::compile_material_3d_wesl;
-use nara_pbr_shader::{CompiledMaterial3d, compile_material_3d};
 #[cfg(feature = "shader-wesl")]
 use nara_render_core::shader::WeslSource;
 
@@ -54,11 +56,13 @@ pub struct Material3d {
 impl Material3d {
     /// Compiles WGSL containing a vertex, surface, direct light, indirect light, or final lighting
     /// hook. The default tier is [`MaterialLayoutTier::FullPbr`].
+    #[cfg(feature = "shader-reflect")]
     pub fn from_wgsl(source: &str) -> Result<Self, ShaderCompileError> {
         Self::from_wgsl_with_options(source, Material3dOptions::default())
     }
 
     /// Compiles WGSL with the specified layout tier, bounds padding, and scene color access.
+    #[cfg(feature = "shader-reflect")]
     pub fn from_wgsl_with_options(
         source: &str,
         options: Material3dOptions,
@@ -67,6 +71,7 @@ impl Material3d {
     }
 
     /// Compiles WGSL with `material_parameters` generated from [`MaterialParameters`].
+    #[cfg(feature = "shader-reflect")]
     pub fn from_parameters<T: MaterialParameters>(
         source: &str,
         parameters: &T,
@@ -75,6 +80,7 @@ impl Material3d {
     }
 
     /// Compiles WGSL and generates the parameter uniform for the specified material options.
+    #[cfg(feature = "shader-reflect")]
     pub fn from_parameters_with_options<T: MaterialParameters>(
         source: &str,
         parameters: &T,
@@ -136,7 +142,7 @@ impl Material3d {
         })
     }
 
-    /// Instantiates an admitted NM3S shader. Supply any declared custom bindings before drawing.
+    /// Instantiates a validated material shader. Supply any declared custom bindings before drawing.
     #[must_use]
     pub fn from_cooked(asset: &Material3dShaderAsset) -> Self {
         Self::new(asset.compiled().clone(), None)
@@ -176,6 +182,7 @@ impl Material3d {
             .ok_or(MaterialBindingError::MissingParameters)
     }
 
+    #[cfg(feature = "shader-reflect")]
     fn from_parameters_with<T: MaterialParameters>(
         parameters: &T,
         compile: impl FnOnce(&MaterialParameterLayout) -> Result<CompiledMaterial3d, ShaderCompileError>,
@@ -526,6 +533,6 @@ pub enum MaterialBuildError {
     Bindings(#[from] MaterialBindingError),
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shader-reflect"))]
 #[path = "../tests/unit/material/tests.rs"]
 mod tests;

@@ -61,6 +61,7 @@ fn static_groups_batch_across_gaps_and_other_draws_keep_their_order() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
     let mut world = World::new();
     let mesh = geometry::quad(Vec2::ONE).unwrap();
@@ -438,6 +439,7 @@ fn batch_frame(world: &mut World) -> RenderFramePacket {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn parameterized_batch_admission_and_requests_scale_with_hosts() {
     use crate::{
         MsaaSamples, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
@@ -670,6 +672,7 @@ fn subpixel_draws_do_not_reserve_pool_or_lightmap_capacity() {
 }
 
 #[test]
+#[cfg(feature = "shader-reflect")]
 fn indirect_outline_requests_only_sample_visible_host_variants() {
     use nara_core::Affine3A;
     let mut world = World::new();

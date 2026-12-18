@@ -9,10 +9,7 @@ use nara_render_core::material::{
 
 use super::{AlphaMode, hash_string};
 
-/// The bind group reserved for a material's uniform and additional textures.
-pub const MATERIAL_BIND_GROUP: u32 = 1;
-/// The material parameter uniform's binding within [`MATERIAL_BIND_GROUP`].
-pub const MATERIAL_UNIFORM_BINDING: u32 = 0;
+pub use super::sprite_shader_format::{MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING};
 /// The maximum number of additional sampled 2D textures in a material.
 pub const MAX_MATERIAL_TEXTURES: usize = 8;
 

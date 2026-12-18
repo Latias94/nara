@@ -3,13 +3,6 @@ use naga::{Block, Expression, Function, Handle, ResourceBinding, Span, Statement
 use super::{CompiledMaterial3d, ShaderCompileError, visit_statements, wgsl};
 
 impl CompiledMaterial3d {
-    /// Returns the motion-only group 3 slot for an authored uniform read by displacement.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn previous_parameters_binding(&self) -> Option<u32> {
-        self.previous_parameters_binding
-    }
-
     /// Assembles a motion replay module whose previous-pose evaluator reads a second uniform.
     /// Each evaluator has its own parameter-dependent call graph, preserving pointer types,
     /// lexical scope, and shared helpers. Only the replay entry points are emitted.

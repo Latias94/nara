@@ -215,6 +215,7 @@ fn sliced_borders_clamp_in_source_and_destination_without_gaps() {
     runtime.finish().unwrap();
 }
 
+#[cfg(feature = "shader-reflect")]
 #[test]
 fn additive_sprite_keeps_its_custom_material_and_splits_the_blend_batch() {
     let (mut app, texture) = visual_app(ImageExtent::new(2, 2));

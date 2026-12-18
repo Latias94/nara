@@ -340,6 +340,10 @@ class BoundaryCliTests(unittest.TestCase):
             self.assertTrue(checks["check_fret_adr"].called)
             self.assertTrue(checks["check_rust_sources"].called)
             self.assertTrue(checks["check_shipping_profile_selection"].called)
+            self.assertEqual(
+                [call.args for call in checks["check_stock_wasm_shader_compilers"].call_args_list],
+                [("full-2d",), ("full-3d",)],
+            )
             mocks = [*checks.values(), packages]
             baseline = [list(mock.call_args_list) for mock in mocks]
             for mock in [*mocks, run]:
@@ -1090,6 +1094,19 @@ class PbrBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "includes forbidden packages: wesl"):
                 check_boundaries.check_runtime_wesl("nara", "--features", "full-3d")
         graph.assert_called_once_with("-p", "nara", "--features", "full-3d", edges="normal")
+
+    def test_stock_wasm_profiles_reject_runtime_shader_compilers(self):
+        for profile in ("full-2d", "full-3d"):
+            for compiler in ("naga", "nara_shader_build", "wesl"):
+                with self.subTest(profile=profile, compiler=compiler), patch.object(
+                    check_boundaries, "packages", return_value={"nara", "wgpu", compiler},
+                ) as graph:
+                    with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {compiler}$"):
+                        check_boundaries.check_stock_wasm_shader_compilers(profile)
+                    graph.assert_called_once_with(
+                        "-p", "nara", "--target", "wasm32-unknown-unknown",
+                        "--no-default-features", "--features", profile, edges="normal",
+                    )
 
 
 class Dev2dGraphTests(unittest.TestCase):

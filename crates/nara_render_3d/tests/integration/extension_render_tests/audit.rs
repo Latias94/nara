@@ -380,6 +380,7 @@ fn view_normals_use_inverse_transpose_for_a_scaled_camera() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn custom_post_process_uses_the_captured_eye_and_material_clock() {
     use std::time::Duration;
 
@@ -485,6 +486,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn late_velocity_effect_requests_motion_unless_the_camera_disables_it() {
     use nara_asset::{Assets, allocate_anonymous_handle};
     use nara_post_process::CustomPostProcess;
@@ -552,6 +554,7 @@ fn late_velocity_effect_requests_motion_unless_the_camera_disables_it() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
 fn decal_exclusions_skip_indirect_displaced_multimesh_depth() {
     use nara_render_3d::{GpuDrivenConfig, GpuDrivenMode, Material3d};
     use nara_render_data::{
