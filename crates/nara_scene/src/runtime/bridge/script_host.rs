@@ -3,6 +3,8 @@
 use std::{cmp::Reverse, collections::btree_map::Entry, fmt, time::Duration};
 
 use super::*;
+use nara_app::{App, CoreStage, FixedSimSet, FixedTime, PluginError, VirtualTime};
+use nara_ecs::IntoScheduleConfigs;
 use nara_reflect::RuntimeComponentPermissions;
 use transforms::PackedTransform;
 
@@ -193,6 +195,28 @@ pub struct ScriptModuleFault {
     pub error: ScriptHostError,
 }
 
+/// A committed replacement. The initially registered module has generation zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptReloadOutcome {
+    pub module_id: ScriptModuleId,
+    pub snapshot_bytes: usize,
+    pub generation: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptHostMetrics {
+    /// Current number of registered modules, including those awaiting first dispatch.
+    pub modules_loaded: usize,
+    /// Committed replacements across all modules.
+    pub total_reloads: u64,
+    pub failed_reloads: u64,
+    pub fixed_steps: u64,
+    pub update_steps: u64,
+    /// Confirmed component writes, insertions and removals. A bulk write counts once.
+    /// Actions have opaque side effects and are excluded.
+    pub total_applied_mutations: u64,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 #[must_use]
 pub struct ScriptBatchReport {
@@ -274,6 +298,7 @@ pub trait GuestScriptModule {
 
     fn on_shutdown(&mut self) {}
 
+    /// Must leave the live guest unchanged, including on failure.
     fn snapshot_state(&self) -> Result<Vec<u8>, GuestScriptError> {
         Ok(Vec::new())
     }
@@ -308,6 +333,7 @@ struct ScriptModuleEntry {
     limits: ScriptStepLimits,
     priority: i32,
     initialized: bool,
+    generation: u64,
 }
 
 impl ScriptModuleEntry {
@@ -318,6 +344,7 @@ impl ScriptModuleEntry {
             limits,
             priority,
             initialized: false,
+            generation: 0,
         }
     }
 
@@ -350,6 +377,7 @@ pub struct GuestScriptHost {
     session: u64,
     transport: ScriptTransport,
     modules: BTreeMap<ScriptModuleId, ScriptModuleEntry>,
+    metrics: ScriptHostMetrics,
 }
 
 impl GuestScriptHost {
@@ -361,6 +389,7 @@ impl GuestScriptHost {
             session,
             transport,
             modules: BTreeMap::new(),
+            metrics: ScriptHostMetrics::default(),
         })
     }
 
@@ -402,6 +431,17 @@ impl GuestScriptHost {
         self.modules.len()
     }
 
+    pub fn metrics(&self) -> ScriptHostMetrics {
+        ScriptHostMetrics {
+            modules_loaded: self.modules.len(),
+            ..self.metrics
+        }
+    }
+
+    pub fn generation(&self, id: &ScriptModuleId) -> Option<u64> {
+        self.modules.get(id).map(|entry| entry.generation)
+    }
+
     pub fn reload_module(
         &mut self,
         id: &ScriptModuleId,
@@ -410,17 +450,43 @@ impl GuestScriptHost {
         priority: i32,
         world: &World,
     ) -> Result<(), ScriptHostError> {
-        check_stamp(world, self.session, None)?;
-        let current = self
-            .modules
-            .get_mut(id)
-            .ok_or_else(|| ScriptHostError::UnknownModule(id.clone()))?;
-        let mut candidate = ScriptModuleEntry::new(replacement, limits, priority);
-        candidate.bind(world)?;
-        let snapshot = current.module.snapshot_state()?;
-        candidate.module.restore_state(&snapshot)?;
-        *current = candidate;
-        Ok(())
+        self.reload_module_atomic(id, replacement, limits, priority, world)
+            .map(|_| ())
+    }
+
+    /// Bind and restore a private candidate before replacing the live module, grants and limits.
+    pub fn reload_module_atomic(
+        &mut self,
+        id: &ScriptModuleId,
+        replacement: Box<dyn GuestScriptModule>,
+        limits: ScriptStepLimits,
+        priority: i32,
+        world: &World,
+    ) -> Result<ScriptReloadOutcome, ScriptHostError> {
+        let result = (|| {
+            check_stamp(world, self.session, None)?;
+            let current = self
+                .modules
+                .get_mut(id)
+                .ok_or_else(|| ScriptHostError::UnknownModule(id.clone()))?;
+            let mut candidate = ScriptModuleEntry::new(replacement, limits, priority);
+            candidate.bind(world)?;
+            let snapshot = current.module.snapshot_state()?;
+            candidate.module.restore_state(&snapshot)?;
+            candidate.generation = current.generation.saturating_add(1);
+            *current = candidate;
+            Ok(ScriptReloadOutcome {
+                module_id: id.clone(),
+                snapshot_bytes: snapshot.len(),
+                generation: current.generation,
+            })
+        })();
+        if result.is_ok() {
+            self.metrics.total_reloads += 1;
+        } else {
+            self.metrics.failed_reloads += 1;
+        }
+        result
     }
 
     pub fn step_fixed(
@@ -428,9 +494,11 @@ impl GuestScriptHost {
         world: &mut World,
         ctx: &GuestStepContext,
     ) -> Result<ScriptBatchReport, ScriptHostError> {
-        self.run(world, ctx.expected_revision, |module, client| {
+        let report = self.run(world, ctx.expected_revision, |module, client| {
             module.step(ctx, client)
-        })
+        })?;
+        self.metrics.fixed_steps += 1;
+        Ok(report)
     }
 
     pub fn step_update(
@@ -438,9 +506,11 @@ impl GuestScriptHost {
         world: &mut World,
         delta: Duration,
     ) -> Result<ScriptBatchReport, ScriptHostError> {
-        self.run(world, None, |module, client| {
+        let report = self.run(world, None, |module, client| {
             module.on_update(delta, client)
-        })
+        })?;
+        self.metrics.update_steps += 1;
+        Ok(report)
     }
 
     pub fn dispatch_event(
@@ -527,6 +597,7 @@ impl GuestScriptHost {
                         transport: self.transport,
                         limits,
                         remaining: entry.budget(limits.script),
+                        mutations: &mut self.metrics.total_applied_mutations,
                         failure: None,
                     };
                     let result = callback(entry.module.as_mut(), &mut client);
@@ -545,6 +616,119 @@ impl GuestScriptHost {
     }
 }
 
+struct PendingReload {
+    id: ScriptModuleId,
+    module: Box<dyn GuestScriptModule>,
+    limits: ScriptStepLimits,
+    priority: i32,
+}
+
+/// Main-thread owner for guest VMs, including guests with non-Send state.
+/// Access through `world.non_send_mut::<ScriptHostRunner>()` between steps.
+pub struct ScriptHostRunner {
+    host: GuestScriptHost,
+    pending: Vec<PendingReload>,
+    completed: Vec<Result<ScriptReloadOutcome, ScriptModuleFault>>,
+    pub last_fixed: Option<Result<ScriptBatchReport, ScriptHostError>>,
+    pub last_update: Option<Result<ScriptBatchReport, ScriptHostError>>,
+}
+
+impl ScriptHostRunner {
+    /// Installs one runner in the host's session. Fixed scripts run in GameplayIntent.
+    pub fn install(app: &mut App, host: GuestScriptHost) -> Result<(), PluginError> {
+        let setup_error = |message| PluginError::SetupFailed {
+            plugin: super::super::SCENE_PLUGIN_ID,
+            message,
+        };
+        if app.world().contains_non_send::<Self>() {
+            return Err(setup_error(
+                "a script host runner is already installed".into(),
+            ));
+        }
+        check_stamp(app.world(), host.session, None).map_err(|e| setup_error(e.to_string()))?;
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            Self::fixed.in_set(FixedSimSet::GameplayIntent),
+        )?
+        .add_systems(CoreStage::Update, Self::update)?;
+        app.world_mut()?.insert_non_send(Self {
+            host,
+            pending: Vec::new(),
+            completed: Vec::new(),
+            last_fixed: None,
+            last_update: None,
+        });
+        Ok(())
+    }
+
+    pub fn host(&self) -> &GuestScriptHost {
+        &self.host
+    }
+
+    /// Requests are processed in submission order before the next fixed or display step.
+    pub fn queue_reload(
+        &mut self,
+        id: ScriptModuleId,
+        module: Box<dyn GuestScriptModule>,
+        limits: ScriptStepLimits,
+        priority: i32,
+    ) {
+        self.pending.push(PendingReload {
+            id,
+            module,
+            limits,
+            priority,
+        });
+    }
+
+    /// Collect all results since the previous drain, including across catch-up ticks.
+    pub fn drain_reload_results(
+        &mut self,
+    ) -> impl Iterator<Item = Result<ScriptReloadOutcome, ScriptModuleFault>> + '_ {
+        self.completed.drain(..)
+    }
+
+    fn fixed(world: &mut World) {
+        Self::dispatch(world, |runner, world| {
+            let ctx = GuestStepContext {
+                tick: world.resource::<FixedTime>().tick(),
+                expected_revision: None,
+            };
+            runner.last_fixed = Some(runner.host.step_fixed(world, &ctx));
+        });
+    }
+
+    fn update(world: &mut World) {
+        Self::dispatch(world, |runner, world| {
+            let delta = world.resource::<VirtualTime>().delta();
+            runner.last_update = Some(runner.host.step_update(world, delta));
+        });
+    }
+
+    fn dispatch(world: &mut World, step: impl FnOnce(&mut Self, &mut World)) {
+        let Some(mut runner) = world.remove_non_send::<Self>() else {
+            return;
+        };
+        for request in runner.pending.drain(..) {
+            let result = runner.host.reload_module_atomic(
+                &request.id,
+                request.module,
+                request.limits,
+                request.priority,
+                world,
+            );
+            runner
+                .completed
+                .push(result.map_err(|error| ScriptModuleFault {
+                    id: request.id,
+                    error,
+                }));
+        }
+        step(&mut runner, world);
+        world.insert_non_send(runner);
+    }
+}
+
 pub struct ScriptBridgeClient<'a> {
     world: &'a mut World,
     session: u64,
@@ -553,6 +737,7 @@ pub struct ScriptBridgeClient<'a> {
     transport: ScriptTransport,
     limits: RuntimeBridgeLimits,
     remaining: ScriptStepLimits,
+    mutations: &'a mut u64,
     failure: Option<GuestScriptError>,
 }
 
@@ -615,6 +800,18 @@ impl ScriptBridgeClient<'_> {
             #[cfg(any(feature = "serde", feature = "postcard"))]
             codec => codec.round_trip(self.world, request, self.grants, &mut budget, maximum)?,
         };
+        *self.mutations += response
+            .results
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    RuntimeOpResult::Written
+                        | RuntimeOpResult::Inserted
+                        | RuntimeOpResult::Removed(true)
+                )
+            })
+            .count() as u64;
         if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
             step.max_response_bytes = 0;
             if response.results.is_empty() {

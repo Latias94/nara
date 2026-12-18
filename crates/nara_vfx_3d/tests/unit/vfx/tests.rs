@@ -694,6 +694,50 @@ fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
 }
 
 #[test]
+fn authored_decal_hydrates_projector_and_updates_coverage() {
+    use nara_scene::components::Decal3dSource;
+
+    let mut app = App::new();
+    app.add_plugins((
+        nara_asset::AssetPlugin,
+        Spatial3dPlugin,
+        crate::Vfx3dSimulationPlugin,
+    ))
+    .unwrap();
+    let source = Decal3dSource {
+        half_extents: Vec3::new(0.6, 0.4, 0.2),
+        color: Color::rgba(1.0, 0.5, 0.25, 0.75),
+        ellipse: false,
+        feather: 0.125,
+        order: -3,
+    };
+    let id = app.world_mut().unwrap().spawn(source).id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let decal = app.world().get::<Decal3d>(id).unwrap();
+    assert_eq!(decal.order, source.order);
+    assert_eq!(decal.half_extents, source.half_extents);
+    assert_eq!(decal.color, source.color);
+    assert_eq!(
+        decal.coverage,
+        DecalCoverage3d::Box {
+            feather: source.feather
+        }
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Decal3dSource>(id)
+        .unwrap()
+        .ellipse = true;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<Decal3d>(id).unwrap().coverage,
+        DecalCoverage3d::Ellipse {
+            feather: source.feather
+        }
+    );
+}
+
+#[test]
 fn authored_effect_edits_keep_live_particles_and_points_and_reload_the_mesh() {
     use std::sync::Arc;
 

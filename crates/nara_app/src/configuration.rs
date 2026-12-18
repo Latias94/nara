@@ -54,11 +54,13 @@ impl App {
 
     pub fn insert_resource<R: Resource>(&mut self, resource: R) -> Result<&mut Self, PluginError> {
         self.world_mut()?.insert_resource(resource);
+        self.ambiguity.register_resource::<R>();
         Ok(self)
     }
 
     pub fn init_resource<R: Resource + FromWorld>(&mut self) -> Result<&mut Self, PluginError> {
         self.world_mut()?.init_resource::<R>();
+        self.ambiguity.register_resource::<R>();
         Ok(self)
     }
 
@@ -122,7 +124,8 @@ impl App {
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
         let label = schedule.intern();
-        self.schedules_mut().add_systems(label, systems);
+        let names = ambiguity::Registration::new::<M>(&systems);
+        self.add_registered_systems(label, systems.into_configs(), names);
         Ok(self)
     }
 
@@ -133,7 +136,7 @@ impl App {
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
         let label = schedule.intern();
-        self.schedules_mut().configure_sets(label, sets);
+        self.schedule_entry(label).configure_sets(sets);
         Ok(self)
     }
 
@@ -152,7 +155,7 @@ impl App {
         schedule: impl ScheduleLabel,
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.schedules_mut().entry(schedule);
+        self.schedule_entry(schedule.intern());
         Ok(self)
     }
 
@@ -168,7 +171,7 @@ impl App {
             .get_resource_or_init::<IncludeDisabledSchedules>()
             .0
             .insert(label);
-        self.schedules_mut().entry(label);
+        self.schedule_entry(label);
         Ok(self)
     }
 
@@ -178,9 +181,7 @@ impl App {
         settings: ScheduleBuildSettings,
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.schedules_mut()
-            .entry(schedule)
-            .set_build_settings(settings);
+        ambiguity::set_settings(self.schedule_entry(schedule.intern()), settings);
         Ok(self)
     }
 
@@ -192,8 +193,7 @@ impl App {
         self.check_configuration()?;
         let schedule = schedule.intern();
         self.final_deferred.insert(schedule, apply);
-        self.schedules_mut()
-            .entry(schedule)
+        self.schedule_entry(schedule)
             .set_apply_final_deferred(apply);
         Ok(self)
     }
@@ -423,7 +423,7 @@ impl App {
                         .initialize(world)
                         .map_err(|error| ScheduleGraphError::BuildFailed {
                             schedule: label,
-                            message: error.to_string(schedule.graph(), world),
+                            message: self.ambiguity.build_error(&error, world, schedule),
                         });
                 if !world.contains_resource::<Schedules>() {
                     world.init_resource::<Schedules>();

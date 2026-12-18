@@ -459,6 +459,20 @@ struct Probe {
 
 impl Probe {
     fn new(camera_entity: Entity, camera_pose: Mat4, projection: Projection3d) -> Self {
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        Self::with_gpu(gpu, camera_entity, camera_pose, projection)
+    }
+
+    fn with_gpu(
+        gpu: GpuContext,
+        camera_entity: Entity,
+        camera_pose: Mat4,
+        projection: Projection3d,
+    ) -> Self {
         let extent = Extent2d::new(88, 80).unwrap();
         let viewport = ViewportRect::new(7, 9, 64, 64).unwrap();
         let image =
@@ -477,11 +491,6 @@ impl Probe {
         };
         let mut views = ExtractedViews::default();
         views.push(view);
-        let gpu = GpuContext::request(
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-            None,
-        )
-        .unwrap();
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()
@@ -510,6 +519,123 @@ impl Probe {
     fn pixel(&self, pixels: &[[u8; 4]], point: Vec3) -> [u8; 4] {
         let raster = self.view.world_to_viewport_3d(point).unwrap();
         pixels[(raster.y as u32 * self.image.extent().width + raster.x as u32) as usize]
+    }
+}
+
+#[test]
+fn projected_decal_excludes_only_the_marked_foreground() {
+    use std::task::{Context, Poll, Waker};
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    // Native WGPU enumerates synchronously. Device creation and validation errors must fail.
+    let adapters = std::pin::pin!(instance.enumerate_adapters(wgpu::Backends::all()));
+    if matches!(adapters.poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(list) if list.is_empty())
+    {
+        eprintln!("Skipping projected decal test: no native adapter");
+        return;
+    }
+    let gpu = GpuContext::request(instance.clone(), None).unwrap();
+    let info = gpu.adapter().get_info();
+    let mut world = World::new();
+    let camera = world
+        .spawn((
+            Camera3d {
+                msaa: MsaaSamples::Off,
+                ..Default::default()
+            },
+            HdrSettings::linear(),
+        ))
+        .id();
+    world.spawn((
+        rect(Vec2::splat(-0.9375), Vec2::splat(0.9375), 0.0),
+        unlit(Color::rgb(0.2, 0.2, 0.2)),
+    ));
+    let foreground = world
+        .spawn((
+            rect(Vec2::new(-0.5, -0.375), Vec2::new(0.0, 0.375), 0.125),
+            unlit(Color::rgb(0.0, 0.25, 0.5)),
+        ))
+        .id();
+    let mut probe = Probe::with_gpu(
+        gpu,
+        camera,
+        Mat4::from_translation(Vec3::Z * 2.0),
+        Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        },
+    );
+    let mut capture = |world: &mut World, frame| {
+        prepare_world(world);
+        let (output, _) = probe.render(world, frame);
+        read_image(&probe.gpu, &output)
+    };
+    let bare = capture(&mut world, 1);
+    world.spawn(
+        Decal3d::new(Vec3::new(0.75, 0.5, 0.25))
+            .with_color(Color::rgb(1.0, 0.0, 0.0))
+            .with_coverage(DecalCoverage3d::Box { feather: 0.0 }),
+    );
+    let projected = capture(&mut world, 2);
+    world.entity_mut(foreground).insert(NotDecalReceiver);
+    let masked = capture(&mut world, 3);
+    probe.renderer.check_errors().unwrap();
+
+    // Pixel-aligned rectangles in the 64 x 64 viewport. Check for spill outside the box too.
+    let extent = probe.image.extent();
+    let mut excluded = 0;
+    let mut retained = 0;
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = ((probe.view.viewport.physical_y + y) * extent.width
+                + probe.view.viewport.physical_x
+                + x) as usize;
+            if !(8..56).contains(&x) || !(16..48).contains(&y) {
+                assert_pixel_near(projected[i], bare[i], MsaaSamples::Off);
+                assert_pixel_near(masked[i], bare[i], MsaaSamples::Off);
+                continue;
+            }
+            let front = (16..32).contains(&x) && (20..44).contains(&y);
+            let original = if front {
+                [0, 137, 188, 255]
+            } else {
+                [124, 124, 124, 255]
+            };
+            assert_pixel_near(bare[i], original, MsaaSamples::Off);
+            assert_pixel_near(projected[i], [255, 0, 0, 255], MsaaSamples::Off);
+            if front {
+                assert_pixel_near(masked[i], bare[i], MsaaSamples::Off);
+                excluded += 1;
+            } else {
+                assert_pixel_near(masked[i], projected[i], MsaaSamples::Off);
+                retained += 1;
+            }
+        }
+    }
+    assert_eq!((excluded, retained), (384, 1152));
+    eprintln!(
+        "{} {:?}: projected={}, excluded={excluded}, retained={retained}",
+        info.name,
+        info.backend,
+        excluded + retained
+    );
+    if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
+        let pixels: Vec<_> = (0..extent.height as usize)
+            .flat_map(|row| {
+                let width = extent.width as usize;
+                [&bare, &projected, &masked]
+                    .into_iter()
+                    .flat_map(move |image| image[row * width..(row + 1) * width].iter().copied())
+            })
+            .collect();
+        nara_render_host::write_rgba8_png(
+            std::path::PathBuf::from(directory).join("projected-decal.png"),
+            extent.width * 3,
+            extent.height,
+            bytemuck::cast_slice(&pixels),
+        )
+        .unwrap();
     }
 }
 

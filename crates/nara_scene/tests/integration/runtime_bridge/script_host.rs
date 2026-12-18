@@ -145,12 +145,20 @@ struct Observer {
     log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     name: &'static str,
     state: u8,
+    fail_bind: bool,
     fail_snapshot: bool,
     fail_restore: bool,
     intercept: Option<Result<ScriptActionIntercept, GuestScriptError>>,
 }
 
 impl GuestScriptModule for Observer {
+    fn initialize(&mut self) -> Result<(), GuestScriptError> {
+        if self.fail_bind {
+            return Err(GuestScriptError::Guest("bind".into()));
+        }
+        Ok(())
+    }
+
     fn declared_grants(&self) -> ScriptGrantRequirements {
         let mut grants = ScriptGrantRequirements::default();
         if self.intercept.is_some() {
@@ -335,6 +343,104 @@ fn failed_snapshot_keeps_the_original_module_and_state() {
     );
     fixed(&mut host, world, &Default::default()).unwrap();
     assert_eq!(*log.borrow(), ["counter 1", "counter 2"]);
+    assert_eq!(host.generation(&id), Some(0));
+    assert_eq!(host.metrics().failed_reloads, 1);
+    assert_eq!(host.metrics().total_reloads, 0);
+}
+
+#[test]
+fn runner_drains_reloads_before_fixed_and_display_steps_and_preserves_live_state() {
+    let mut f = Fixture::new();
+    let delta = Duration::from_millis(20);
+    f.app
+        .insert_resource(nara_app::FixedTime::new(delta).unwrap())
+        .unwrap();
+    let id = script_id("counter");
+    let mut host = GuestScriptHost::new(f.world(), ScriptTransport::Value).unwrap();
+    let template = Observer::default();
+    let module = |name| {
+        Box::new(Observer {
+            name,
+            ..template.clone()
+        })
+    };
+    host.register_module(id.clone(), module("old"), Default::default(), 0)
+        .unwrap();
+    ScriptHostRunner::install(&mut f.app, host).unwrap();
+    f.app.update_with_delta(delta * 2).unwrap();
+    let queue = |f: &mut Fixture, module| {
+        f.world().non_send_mut::<ScriptHostRunner>().queue_reload(
+            id.clone(),
+            module,
+            Default::default(),
+            0,
+        );
+    };
+    let mut bad = module("bad-bind");
+    bad.fail_bind = true;
+    queue(&mut f, bad);
+    let mut bad = module("bad-restore");
+    bad.fail_restore = true;
+    queue(&mut f, bad);
+    f.app.update_with_delta(delta).unwrap();
+    {
+        let mut runner = f.world().non_send_mut::<ScriptHostRunner>();
+        assert_eq!(runner.host().generation(&id), Some(0));
+        assert_eq!(
+            runner.drain_reload_results().collect::<Vec<_>>(),
+            ["bind", "restore"].map(|reason| Err(ScriptModuleFault {
+                id: id.clone(),
+                error: GuestScriptError::Guest(reason.into()).into(),
+            }))
+        );
+    }
+    queue(&mut f, module("new"));
+    f.app.update_with_delta(delta).unwrap();
+    queue(&mut f, module("display"));
+    f.app.update_with_delta(Duration::ZERO).unwrap();
+    f.app.update_with_delta(delta).unwrap();
+    let mut runner = f.world().non_send_mut::<ScriptHostRunner>();
+    assert_eq!(
+        runner.drain_reload_results().collect::<Vec<_>>(),
+        [1, 2].map(|generation| Ok(ScriptReloadOutcome {
+            module_id: id.clone(),
+            snapshot_bytes: 1,
+            generation,
+        }))
+    );
+    assert_eq!(runner.host().generation(&id), Some(2));
+    assert_eq!(
+        runner.host().metrics(),
+        ScriptHostMetrics {
+            modules_loaded: 1,
+            total_reloads: 2,
+            failed_reloads: 2,
+            fixed_steps: 5,
+            update_steps: 5,
+            total_applied_mutations: 0,
+        }
+    );
+    assert_eq!(runner.last_fixed, Some(Ok(ScriptBatchReport::default())));
+    assert_eq!(runner.last_update, Some(Ok(ScriptBatchReport::default())));
+    assert_eq!(
+        *template.log.borrow(),
+        [
+            "old 1",
+            "old 2",
+            "40ms",
+            "stop bad-bind",
+            "stop bad-restore",
+            "old 3",
+            "20ms",
+            "stop old",
+            "new 4",
+            "20ms",
+            "stop new",
+            "0ms",
+            "display 5",
+            "20ms"
+        ]
+    );
 }
 
 #[test]
@@ -523,6 +629,8 @@ fn exercise(transport: ScriptTransport) -> Vec<RuntimeOpResult> {
         ],
     );
     let results = execute_runtime_batch(f.world(), req).results;
+    assert_eq!(host.metrics().total_applied_mutations, 6);
+    assert_eq!(host.metrics().failed_reloads, 2);
     assert_eq!(results[1], RuntimeOpResult::Value(ComponentValue::U64(4)));
     RuntimeBridgeSession::open(f.world(), Default::default()).unwrap();
     assert!(matches!(

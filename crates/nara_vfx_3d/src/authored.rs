@@ -74,12 +74,12 @@ pub(super) fn hydrate(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>)
             } else {
                 DecalCoverage3d::Box { feather }
             };
-            Some(Decal3d {
-                half_extents: source.half_extents,
-                color: source.color,
-                coverage,
-                order: source.order,
-            })
+            Some(
+                Decal3d::new(source.half_extents)
+                    .with_color(source.color)
+                    .with_coverage(coverage)
+                    .with_sort_order(source.order),
+            )
         },
         |live, next| *live = next,
     );
