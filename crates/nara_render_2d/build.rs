@@ -2,7 +2,7 @@ use std::{env, error::Error, path::PathBuf};
 
 use nara_shader_build::build::{
     BuiltinCapabilities, BuiltinShader, HookMetadata, MultiRootResolver, dependency_shaders_dir,
-    write_builtins_dedup,
+    write_builtins_dedup, write_builtins_dedup_with_compute_reflections,
 };
 
 const SPRITE_HOOKS: &[&str] = &["material_fragment"];
@@ -137,6 +137,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             .join("shaders");
     let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders, core_shaders]);
-    write_builtins_dedup(&resolver, SHADERS)?;
+    if env::var_os("CARGO_FEATURE_WGPU").is_some() {
+        write_builtins_dedup_with_compute_reflections(&resolver, SHADERS, "::nara_render_core")?;
+    } else {
+        write_builtins_dedup(&resolver, SHADERS)?;
+    }
     Ok(())
 }

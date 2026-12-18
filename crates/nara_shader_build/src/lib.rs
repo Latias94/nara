@@ -2,6 +2,7 @@
 
 #[cfg(feature = "wesl")]
 pub mod build;
+pub mod compute;
 #[cfg(feature = "wesl")]
 mod dedup;
 #[cfg(feature = "wesl")]

@@ -57,6 +57,9 @@ pub use cache::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use compute::readback_compute_buffer;
+pub use crate::{
+    ComputeBindingKind, ComputeBindingReflection, ComputeEntryReflection, ComputeStorageAccess,
+};
 pub use compute::{
     ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePingPongBuffer,
     ComputePipelineSpec, ComputeShader, GpuComputeGraph, readback_compute_buffer_async,

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use naga::valid::{Capabilities, ValidationFlags, Validator};
+use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use wesl::{
     CompileOptions, Feature, Features, ManglerKind, Resolver,
     error::ResolveError,
@@ -19,7 +19,7 @@ use wesl::{
     syntax::{GlobalDeclaration, ModulePath, Statement, TranslationUnit, TypeExpression},
 };
 
-use crate::{dedup, lowering, uniformity};
+use crate::{compute, dedup, lowering, uniformity};
 
 /// Resolves package modules from mounted shader roots in search order.
 pub struct MultiRootResolver {
@@ -161,7 +161,7 @@ pub fn write_builtins<'a>(
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let mut catalog = String::from("#[cfg(test)]\npub const ALL_BUILTINS: &[(&str, &str)] = &[\n");
-    let mut compiled = compile_builtins(resolver, shaders, |symbols, _, name, origin| {
+    let mut compiled = compile_builtins(resolver, shaders, None, |symbols, _, name, origin| {
         symbols.insert(
             name.into(),
             origin.into(),
@@ -190,20 +190,40 @@ pub fn write_builtins_dedup<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
 ) -> Result<PathBuf, Box<dyn Error>> {
+    write_dedup(resolver, shaders, None)
+}
+
+/// Like `write_builtins_dedup`, also emitting `*_REFLECTION` constants using the
+/// supplied Rust module path for the renderer's compute metadata types.
+pub fn write_builtins_dedup_with_compute_reflections<'a>(
+    resolver: &MultiRootResolver,
+    shaders: impl IntoIterator<Item = &'a BuiltinShader>,
+    type_prefix: &str,
+) -> Result<PathBuf, Box<dyn Error>> {
+    write_dedup(resolver, shaders, Some(type_prefix))
+}
+
+fn write_dedup<'a>(
+    resolver: &MultiRootResolver,
+    shaders: impl IntoIterator<Item = &'a BuiltinShader>,
+    compute_types: Option<&str>,
+) -> Result<PathBuf, Box<dyn Error>> {
     let mut catalog = String::from(
         "#[cfg(test)]\n#[allow(dead_code)]\npub fn all_builtins() -> Vec<(&'static str, &'static str)> {\n    vec![\n",
     );
-    let mut compiled = compile_builtins(resolver, shaders, |symbols, index, name, origin| {
-        symbols.insert(
-            name.into(),
-            origin.into(),
-            format!(
+    let mut compiled = compile_builtins(
+        resolver,
+        shaders,
+        compute_types,
+        |symbols, index, name, origin| {
+            let accessor = format!(
                 "#[allow(dead_code, non_snake_case)]\npub fn {name}() -> &'static str {{\n    decode({index})\n}}"
-            ),
-        )?;
-        let _ = writeln!(catalog, "        ({name:?}, {name}()),");
-        Ok(())
-    })?;
+            );
+            symbols.insert(name.into(), origin.into(), accessor)?;
+            let _ = writeln!(catalog, "        ({name:?}, {name}()),");
+            Ok(())
+        },
+    )?;
     catalog.push_str("    ]\n}\n");
 
     let names: Vec<&str> = compiled.sources.iter().map(|(name, _)| *name).collect();
@@ -283,6 +303,7 @@ struct CompiledBuiltins {
 fn compile_builtins<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
+    compute_types: Option<&str>,
     mut declare_shader: impl FnMut(&mut GeneratedSymbols, usize, &str, &str) -> Result<(), String>,
 ) -> Result<CompiledBuiltins, Box<dyn Error>> {
     for (root, _, _) in &resolver.roots {
@@ -311,8 +332,18 @@ fn compile_builtins<'a>(
         let mut compiled =
             wesl::compile(&root, &options, resolver).map_err(|error| format!("{name}: {error}"))?;
         let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
-        let module = validate_wgsl(name, &wgsl, shader.capabilities.into_naga())?;
-        has_compute |= collect_workgroup_sizes(&mut symbols, name, &origin, &module)?;
+        let (module, info) = validate_wgsl(name, &wgsl, shader.capabilities.into_naga())?;
+        let compute = collect_workgroup_sizes(&mut symbols, name, &origin, &module)?;
+        has_compute |= compute;
+        if compute && let Some(types) = compute_types {
+            if !hooks.is_empty() {
+                return Err(format!(
+                    "{origin}: compute reflection requires a complete shader without stripped hooks"
+                )
+                .into());
+            }
+            collect_compute_reflections(&mut symbols, name, &origin, &module, &info, types)?;
+        }
 
         let wgsl = if hooks.is_empty() {
             wgsl
@@ -420,6 +451,77 @@ fn collect_workgroup_sizes(
     Ok(has_compute)
 }
 
+fn collect_compute_reflections(
+    symbols: &mut GeneratedSymbols,
+    shader: &str,
+    origin: &str,
+    module: &naga::Module,
+    info: &ModuleInfo,
+    types: &str,
+) -> Result<(), Box<dyn Error>> {
+    for entry in module
+        .entry_points
+        .iter()
+        .filter(|entry| entry.stage == naga::ShaderStage::Compute)
+    {
+        let origin = format!("compute entry {} in {origin}", entry.name);
+        // Mixed raster/compute modules can have overrides used only by raster stages.
+        if !module.overrides.is_empty() {
+            let mut selected = module.clone();
+            selected
+                .entry_points
+                .retain(|candidate| candidate.stage == entry.stage && candidate.name == entry.name);
+            naga::compact::compact(&mut selected, naga::compact::KeepUnused::No);
+            if !selected.overrides.is_empty() {
+                return Err(format!("{origin}: compute overrides are unsupported").into());
+            }
+        }
+        let reflected =
+            compute::reflect(module, info, &entry.name).map_err(|e| format!("{origin}: {e}"))?;
+        let prefix = format!("{shader}_{}", entry.name.to_uppercase());
+        let name = format!("{prefix}_REFLECTION");
+        let mut declaration = format!(
+            "#[allow(dead_code)]
+pub const {name}: {types}::ComputeEntryReflection = {types}::ComputeEntryReflection {{
+    entry_point: {:?},
+    workgroup_size: {prefix}_WORKGROUP_SIZE,
+    workgroup_storage_bytes: {},
+    bindings: &[\n",
+            reflected.entry_point, reflected.workgroup_storage_bytes,
+        );
+        for binding in reflected.bindings {
+            use compute::{Resource, StorageTextureAccess};
+            let kind = match binding.kind {
+                Resource::UniformBuffer { min_size } => {
+                    format!("UniformBuffer {{ min_size: {min_size} }}")
+                }
+                Resource::StorageBuffer {
+                    read_only,
+                    min_size,
+                } => format!("StorageBuffer {{ read_only: {read_only}, min_size: {min_size} }}"),
+                Resource::SampledTexture => "SampledTexture".into(),
+                Resource::StorageTexture(access) => {
+                    let access = match access {
+                        StorageTextureAccess::ReadOnly => "ReadOnly",
+                        StorageTextureAccess::WriteOnly => "WriteOnly",
+                        StorageTextureAccess::ReadWrite => "ReadWrite",
+                    };
+                    format!("StorageTexture({types}::ComputeStorageAccess::{access})")
+                }
+                Resource::Sampler => "Sampler".into(),
+            };
+            writeln!(
+                declaration,
+                "        {types}::ComputeBindingReflection {{ group: {}, binding: {}, kind: {types}::ComputeBindingKind::{kind} }},",
+                binding.group, binding.binding
+            )?;
+        }
+        declaration.push_str("    ],\n};");
+        symbols.insert(name, origin, declaration)?;
+    }
+    Ok(())
+}
+
 fn material_reserved_names(unit: &TranslationUnit, hooks: &[&str]) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut locals = Vec::new();
@@ -480,7 +582,7 @@ fn validate_wgsl(
     name: &str,
     wgsl: &str,
     capabilities: Capabilities,
-) -> Result<naga::Module, Box<dyn Error>> {
+) -> Result<(naga::Module, ModuleInfo), Box<dyn Error>> {
     let module = naga::front::wgsl::parse_str(wgsl)
         .map_err(|error| format!("{name}: {}", error.emit_to_string(wgsl)))?;
     let info = Validator::new(ValidationFlags::all(), capabilities)
@@ -493,7 +595,7 @@ fn validate_wgsl(
             location.line_number, location.line_position
         )
     })?;
-    Ok(module)
+    Ok((module, info))
 }
 
 fn compiler_options() -> CompileOptions {
@@ -537,7 +639,7 @@ pub fn write_public_helpers(
         let compiled = wesl::compile(&root, &options, &resolver)
             .map_err(|error| format!("{name}: {error}"))?;
         let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
-        let module = validate_wgsl(&name, &wgsl, Capabilities::empty())?;
+        let (module, _) = validate_wgsl(&name, &wgsl, Capabilities::empty())?;
         if !module.entry_points.is_empty() {
             return Err(
                 format!("{name} is a public shader helper and must have no entry points").into(),

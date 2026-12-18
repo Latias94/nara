@@ -8,13 +8,16 @@ use std::{
     task::{Poll, Waker},
 };
 
-use naga::{AddressSpace, ImageClass, StorageAccess, TypeInner};
+use nara_shader_build::compute;
 
 use super::{
     GpuContext, GpuEpoch, GpuMap, GpuSubmission, GpuWorkStatus, WgpuImageOutput, WgpuRenderError,
     device::{capture_gpu_errors, scoped_gpu_error},
 };
-use crate::shader::wgsl::{parse_wgsl, validate_wgsl};
+use crate::{
+    ComputeBindingKind, ComputeBindingReflection, ComputeEntryReflection, ComputeStorageAccess,
+    shader::wgsl::{parse_wgsl, validate_wgsl},
+};
 
 /// A whole-buffer storage or uniform binding owned by one GPU epoch.
 #[derive(Debug, Clone)]
@@ -212,26 +215,82 @@ pub struct ComputeShader {
 #[derive(Debug)]
 struct ShaderGroup {
     layout: wgpu::BindGroupLayout,
-    bindings: BTreeMap<u32, BindingKind>,
+    bindings: BTreeMap<u32, ComputeBindingKind>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum BindingKind {
-    Buffer {
-        ty: wgpu::BufferBindingType,
-        min_size: u32,
-    },
-    Texture(Option<StorageAccess>),
-    Sampler,
+/// Per-entry reflection after validation against WebGPU core and device limits.
+#[derive(Debug)]
+pub struct ReflectedComputeEntry {
+    pub workgroup_size: [u32; 3],
+    pub workgroup_storage_bytes: u32,
+    pub groups: BTreeMap<u32, BTreeMap<u32, ComputeBindingKind>>,
 }
 
-type ReflectedGroups = BTreeMap<u32, BTreeMap<u32, BindingKind>>;
+impl From<compute::ReflectedBinding> for ComputeBindingReflection {
+    fn from(binding: compute::ReflectedBinding) -> Self {
+        use compute::{Resource, StorageTextureAccess};
+
+        let kind = match binding.kind {
+            Resource::UniformBuffer { min_size } => ComputeBindingKind::UniformBuffer { min_size },
+            Resource::StorageBuffer {
+                read_only,
+                min_size,
+            } => ComputeBindingKind::StorageBuffer {
+                read_only,
+                min_size,
+            },
+            Resource::SampledTexture => ComputeBindingKind::SampledTexture,
+            Resource::StorageTexture(access) => ComputeBindingKind::StorageTexture(match access {
+                StorageTextureAccess::ReadOnly => ComputeStorageAccess::ReadOnly,
+                StorageTextureAccess::WriteOnly => ComputeStorageAccess::WriteOnly,
+                StorageTextureAccess::ReadWrite => ComputeStorageAccess::ReadWrite,
+            }),
+            Resource::Sampler => ComputeBindingKind::Sampler,
+        };
+        Self {
+            group: binding.group,
+            binding: binding.binding,
+            kind,
+        }
+    }
+}
 
 impl ComputePipelineSpec<'_> {
     /// Checks WGSL, workgroup uniformity, the selected entry point and core/device limits on the CPU.
     /// Workgroup dimensions and workgroup storage sizes must be fixed at shader creation.
     pub fn validate(&self, limits: &wgpu::Limits) -> Result<[u32; 3], WgpuRenderError> {
-        self.reflect(limits).map(|(size, _)| size)
+        self.reflect(limits).map(|entry| entry.workgroup_size)
+    }
+
+    /// Checks trusted metadata generated from this exact source without parsing WGSL.
+    /// Use validate for dynamically supplied or untrusted source.
+    pub fn validate_prereflected(
+        &self,
+        limits: &wgpu::Limits,
+        reflection: &ComputeEntryReflection,
+    ) -> Result<[u32; 3], WgpuRenderError> {
+        self.check_static(limits, reflection)
+            .map(|entry| entry.workgroup_size)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn compile_prereflected(
+        &self,
+        gpu: &GpuContext,
+        reflection: &ComputeEntryReflection,
+    ) -> Result<ComputeShader, WgpuRenderError> {
+        pollster::block_on(self.compile_prereflected_async(gpu, reflection))
+    }
+
+    /// Compiles a stock shader using trusted reflection from the same build. WebGPU
+    /// still validates the WGSL and inferred pipeline layout on the device.
+    pub async fn compile_prereflected_async(
+        &self,
+        gpu: &GpuContext,
+        reflection: &ComputeEntryReflection,
+    ) -> Result<ComputeShader, WgpuRenderError> {
+        let entry = self.check_static(&gpu.device().limits(), reflection)?;
+        self.create_pipeline(gpu, entry).await
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -241,8 +300,21 @@ impl ComputePipelineSpec<'_> {
 
     /// Compiles against the device. On WebGPU the validation result arrives asynchronously.
     pub async fn compile_async(&self, gpu: &GpuContext) -> Result<ComputeShader, WgpuRenderError> {
+        let entry = self.reflect(&gpu.device().limits())?;
+        self.create_pipeline(gpu, entry).await
+    }
+
+    async fn create_pipeline(
+        &self,
+        gpu: &GpuContext,
+        entry: ReflectedComputeEntry,
+    ) -> Result<ComputeShader, WgpuRenderError> {
         let device = gpu.device();
-        let (workgroup_size, bindings) = self.reflect(&device.limits())?;
+        let ReflectedComputeEntry {
+            workgroup_size,
+            groups: bindings,
+            ..
+        } = entry;
         let (pipeline, groups) = validated_creation(gpu, || {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(self.label),
@@ -277,120 +349,113 @@ impl ComputePipelineSpec<'_> {
         })
     }
 
-    fn reflect(
-        &self,
-        limits: &wgpu::Limits,
-    ) -> Result<([u32; 3], ReflectedGroups), WgpuRenderError> {
+    /// Parses and validates dynamic WGSL, returning the selected entry's resource layout.
+    pub fn reflect(&self, limits: &wgpu::Limits) -> Result<ReflectedComputeEntry, WgpuRenderError> {
         let module = parse_wgsl(self.source).map_err(WgpuRenderError::Validation)?;
         let info = validate_wgsl(&module, self.source).map_err(WgpuRenderError::Validation)?;
-        let (index, entry) = module
-            .entry_points
-            .iter()
-            .enumerate()
-            .find(|(_, entry)| {
-                entry.stage == naga::ShaderStage::Compute && entry.name == self.entry_point
-            })
-            .ok_or_else(|| {
-                invalid(format!(
-                    "missing compute entry point {:?}",
-                    self.entry_point
-                ))
-            })?;
+        let entry = compute::reflect(&module, &info, self.entry_point)
+            .map_err(WgpuRenderError::Validation)?;
+        self.check_entry(
+            limits,
+            entry.entry_point,
+            entry.workgroup_size,
+            entry.workgroup_storage_bytes,
+            entry
+                .bindings
+                .into_iter()
+                .map(ComputeBindingReflection::from),
+        )
+    }
+
+    fn check_static(
+        &self,
+        limits: &wgpu::Limits,
+        entry: &ComputeEntryReflection,
+    ) -> Result<ReflectedComputeEntry, WgpuRenderError> {
+        self.check_entry(
+            limits,
+            entry.entry_point,
+            entry.workgroup_size,
+            entry.workgroup_storage_bytes,
+            entry.bindings.iter().copied(),
+        )
+    }
+
+    fn check_entry(
+        &self,
+        limits: &wgpu::Limits,
+        name: &str,
+        size: [u32; 3],
+        workgroup_storage_bytes: u32,
+        bindings: impl Iterator<Item = ComputeBindingReflection>,
+    ) -> Result<ReflectedComputeEntry, WgpuRenderError> {
+        if name.is_empty() || name != self.entry_point {
+            return Err(invalid(format!(
+                "compute entry point {name:?} does not match {:?}",
+                self.entry_point
+            )));
+        }
         let limits = core_limits(limits);
-        let size = entry.workgroup_size;
         let maxima = [
             limits.max_compute_workgroup_size_x,
             limits.max_compute_workgroup_size_y,
             limits.max_compute_workgroup_size_z,
         ];
-        if entry.workgroup_size_overrides.is_some()
-            || size
-                .into_iter()
-                .zip(maxima)
-                .any(|(size, max)| size == 0 || size > max)
+        if size
+            .into_iter()
+            .zip(maxima)
+            .any(|(size, max)| size == 0 || size > max)
             || size.into_iter().product::<u32>() > limits.max_compute_invocations_per_workgroup
         {
             return Err(invalid(
                 "compute workgroup size must be fixed, nonzero, and within core/device limits",
             ));
         }
-        let mut groups = ReflectedGroups::new();
+        if workgroup_storage_bytes > limits.max_compute_workgroup_storage_size {
+            return Err(WgpuRenderError::Capacity("compute workgroup storage"));
+        }
+        let mut groups = BTreeMap::<u32, BTreeMap<u32, ComputeBindingKind>>::new();
         let mut counts = [0_u32; 5];
-        let mut workgroup_bytes = 0_u64;
-        for (handle, global) in module.global_variables.iter() {
-            if info.get_entry_point(index)[handle].is_empty() {
-                continue;
-            }
-            let ty = &module.types[global.ty].inner;
-            if global.space == AddressSpace::WorkGroup {
-                if matches!(
-                    ty,
-                    TypeInner::Array {
-                        size: naga::ArraySize::Pending(_),
-                        ..
-                    }
-                ) {
-                    return Err(invalid("compute workgroup storage size must be fixed"));
-                }
-                workgroup_bytes += u64::from(ty.size(module.to_ctx())).next_multiple_of(16);
-            }
-            let Some(binding) = global.binding else {
-                continue;
-            };
-            if binding.group >= limits.max_bind_groups
-                || binding.binding >= limits.max_bindings_per_bind_group
-            {
+        for ComputeBindingReflection {
+            group,
+            binding,
+            kind,
+        } in bindings
+        {
+            if group >= limits.max_bind_groups || binding >= limits.max_bindings_per_bind_group {
                 return Err(WgpuRenderError::Capacity(
                     "compute bind group or binding index",
                 ));
             }
-            use wgpu::BufferBindingType::{Storage, Uniform};
-            if matches!(ty, TypeInner::BindingArray { .. }) {
-                return Err(invalid("unsupported compute resource type"));
+            if groups
+                .entry(group)
+                .or_default()
+                .insert(binding, kind)
+                .is_some()
+            {
+                return Err(invalid(format!(
+                    "duplicate compute binding {group}:{binding}"
+                )));
             }
-            let min_size = || ty.size(module.to_ctx());
-            let kind = match (global.space, ty) {
-                (AddressSpace::Storage { access }, _) => BindingKind::Buffer {
-                    ty: Storage {
-                        read_only: access == StorageAccess::LOAD,
-                    },
-                    min_size: min_size(),
-                },
-                (AddressSpace::Uniform, _) => BindingKind::Buffer {
-                    ty: Uniform,
-                    min_size: min_size(),
-                },
-                (AddressSpace::Handle, TypeInner::Image { class, .. }) => match class {
-                    ImageClass::Storage { access, .. } => BindingKind::Texture(Some(*access)),
-                    ImageClass::Sampled { .. } | ImageClass::Depth { .. } => {
-                        BindingKind::Texture(None)
-                    }
-                    _ => return Err(invalid("unsupported compute resource type")),
-                },
-                (AddressSpace::Handle, TypeInner::Sampler { .. }) => BindingKind::Sampler,
-                _ => return Err(invalid("unsupported compute resource type")),
-            };
             let counter = match kind {
-                BindingKind::Buffer { ty, min_size } => {
-                    let (index, max_size) = if ty == Uniform {
-                        (1, limits.max_uniform_buffer_binding_size)
-                    } else {
-                        (0, limits.max_storage_buffer_binding_size)
-                    };
+                ComputeBindingKind::StorageBuffer { min_size, .. }
+                | ComputeBindingKind::UniformBuffer { min_size } => {
+                    let (index, max_size) =
+                        if matches!(kind, ComputeBindingKind::UniformBuffer { .. }) {
+                            (1, limits.max_uniform_buffer_binding_size)
+                        } else {
+                            (0, limits.max_storage_buffer_binding_size)
+                        };
                     if u64::from(min_size) > max_size.min(limits.max_buffer_size) {
                         return Err(WgpuRenderError::Capacity("compute buffer binding size"));
                     }
                     index
                 }
-                BindingKind::Texture(None) => 2,
-                BindingKind::Texture(Some(_)) => 3,
-                BindingKind::Sampler => 4,
+                ComputeBindingKind::SampledTexture => 2,
+                ComputeBindingKind::StorageTexture(_) => 3,
+                ComputeBindingKind::Sampler => 4,
             };
             counts[counter] += 1;
-            groups
-                .entry(binding.group)
-                .or_default()
-                .insert(binding.binding, kind);
         }
         for (count, maximum) in counts.into_iter().zip([
             limits.max_storage_buffers_per_shader_stage,
@@ -408,10 +473,11 @@ impl ComputePipelineSpec<'_> {
         if max_buffers != 0 && counts[0] + counts[1] > max_buffers {
             return Err(WgpuRenderError::Capacity("compute buffers"));
         }
-        if workgroup_bytes > u64::from(limits.max_compute_workgroup_storage_size) {
-            return Err(WgpuRenderError::Capacity("compute workgroup storage"));
-        }
-        Ok((size, groups))
+        Ok(ReflectedComputeEntry {
+            workgroup_size: size,
+            workgroup_storage_bytes,
+            groups,
+        })
     }
 }
 
@@ -489,11 +555,21 @@ impl<'a> ComputeBinding<'a> {
     fn resource(
         self,
         gpu: &GpuContext,
-        kind: BindingKind,
+        kind: ComputeBindingKind,
         textures: &mut Vec<TextureAccess<'a>>,
     ) -> Result<PassResource<'a>, WgpuRenderError> {
         use wgpu::BindingResource as Resource;
-        if let BindingKind::Buffer { ty, min_size } = kind
+        let expected_buffer = match kind {
+            ComputeBindingKind::UniformBuffer { min_size } => {
+                Some((wgpu::BufferBindingType::Uniform, min_size))
+            }
+            ComputeBindingKind::StorageBuffer {
+                read_only,
+                min_size,
+            } => Some((wgpu::BufferBindingType::Storage { read_only }, min_size)),
+            _ => None,
+        };
+        if let Some((ty, min_size)) = expected_buffer
             && let Some((buffer, binding_type)) = self.buffer()
             && ty == binding_type
         {
@@ -512,27 +588,43 @@ impl<'a> ComputeBinding<'a> {
             return Ok(PassResource::Borrowed(buffer.raw.as_entire_binding()));
         }
         let resource = match (self, kind) {
-            (Self::TextureView { view, storage, .. }, BindingKind::Texture(expected))
-                if storage == expected.is_some() =>
-            {
-                Resource::TextureView(view)
-            }
-            (Self::Texture { texture, view, .. }, BindingKind::Texture(storage)) => {
+            (
+                Self::TextureView {
+                    view,
+                    storage: false,
+                    ..
+                },
+                ComputeBindingKind::SampledTexture,
+            )
+            | (
+                Self::TextureView {
+                    view,
+                    storage: true,
+                    ..
+                },
+                ComputeBindingKind::StorageTexture(_),
+            ) => Resource::TextureView(view),
+            (
+                Self::Texture { texture, view, .. },
+                ComputeBindingKind::SampledTexture | ComputeBindingKind::StorageTexture(_),
+            ) => {
                 TextureAccess {
                     texture,
                     opaque_view: None,
                     range: Some(view_range(texture, view)?),
                     aspect: view.aspect,
-                    writable: texture_writable(storage),
+                    writable: texture_writable(kind),
                 }
                 .register(textures)?;
                 return Ok(PassResource::CreatedView(texture.create_view(view)));
             }
-            (Self::ImageOutput { image, .. }, BindingKind::Texture(None)) => {
+            (Self::ImageOutput { image, .. }, ComputeBindingKind::SampledTexture) => {
                 image.texture_for_submission(gpu)?;
                 Resource::TextureView(image.0.target().view)
             }
-            (Self::Sampler { sampler, .. }, BindingKind::Sampler) => Resource::Sampler(sampler),
+            (Self::Sampler { sampler, .. }, ComputeBindingKind::Sampler) => {
+                Resource::Sampler(sampler)
+            }
             _ => {
                 return Err(invalid(format!(
                     "compute binding {} does not match the shader's resource type or access",
@@ -540,7 +632,7 @@ impl<'a> ComputeBinding<'a> {
                 )));
             }
         };
-        if let (Resource::TextureView(view), BindingKind::Texture(storage)) = (&resource, kind) {
+        if let Resource::TextureView(view) = &resource {
             let view = *view;
             let texture = view.texture();
             // A pooled image output views the sole mip, layer, and color aspect.
@@ -554,7 +646,7 @@ impl<'a> ComputeBinding<'a> {
                 opaque_view: Some(view),
                 range: single_subresource.then_some((0..1, 0..1)),
                 aspect: wgpu::TextureAspect::All,
-                writable: texture_writable(storage),
+                writable: texture_writable(kind),
             }
             .register(textures)?;
         }
@@ -567,8 +659,13 @@ enum PassResource<'a> {
     CreatedView(wgpu::TextureView),
 }
 
-fn texture_writable(storage: Option<StorageAccess>) -> bool {
-    storage.is_some_and(|access| access.intersects(StorageAccess::STORE | StorageAccess::ATOMIC))
+fn texture_writable(kind: ComputeBindingKind) -> bool {
+    matches!(
+        kind,
+        ComputeBindingKind::StorageTexture(
+            ComputeStorageAccess::WriteOnly | ComputeStorageAccess::ReadWrite
+        )
+    )
 }
 
 struct TextureAccess<'a> {
