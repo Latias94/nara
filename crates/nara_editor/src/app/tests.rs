@@ -986,6 +986,33 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
                     &dir.join("workbench_console.png"),
                 )
                 .unwrap();
+                if mode == ViewportMode::ThreeD {
+                    click_pane(
+                        &mut app,
+                        &mut panes.inspector,
+                        &mut text,
+                        INSPECTOR,
+                        "inspector-swatch",
+                        PointerButton::Primary,
+                    );
+                    app.capture_workbench_composite_png(
+                        &mut panes,
+                        &mut gpu,
+                        &mut text,
+                        ASSETS,
+                        &dir.join("color_picker.png"),
+                    )
+                    .unwrap();
+                    assert!(find_key(&panes.inspector, "picker-hue").is_ok());
+                }
+                app.workspace.as_mut().unwrap().select([]);
+                capture::from_host(
+                    &mut app,
+                    &mut gpu,
+                    &mut text,
+                    &dir.join("overview/workbench_composite.png"),
+                )
+                .unwrap();
                 if mode == ViewportMode::TwoD {
                     capture_tile_brush(&mut app, &mut panes, &mut gpu, &mut text, &dir);
                 }
@@ -1272,6 +1299,22 @@ fn mounted_select_commits_choice_and_undoes() {
             collider.value().unwrap().get("shape").unwrap().as_str(),
             Some("sphere")
         );
+        ui.round_trip(&before);
+    })
+    .unwrap();
+}
+
+#[test]
+fn mounted_hue_strip_changes_the_scene_and_undoes() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        ui.inspect("Skylight");
+        ui.tap("inspector-swatch");
+        ui.replace_text("picker-hex", "#FF0000");
+        ui.press(KeyCode::Enter, Modifiers::default());
+        let before = ui.document().clone();
+        ui.tap("picker-hue");
         ui.round_trip(&before);
     })
     .unwrap();

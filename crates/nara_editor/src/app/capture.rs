@@ -61,6 +61,7 @@ pub(super) fn compose(
 ) -> anyhow::Result<DrawList> {
     let (layout, _, items) = docking::default_layout()?;
     let mut dock = Dockspace::from_layout(layout, DockPolicy::default())?;
+    dock.config_mut().tabs_chrome.header_height = docking::chrome_metrics().header_height;
     dock.activate_item(items.item_for(bottom).unwrap())?;
     let mut titles = TabTextNodes::new();
     for (id, _, title) in docking::ALL_PANES {
@@ -204,7 +205,18 @@ impl DockPainter for Painter<'_> {
         if let Some(strip) = strip {
             for tab in &strip.tabs {
                 if tab.selected {
-                    self.fill(tab.visible_bounds, self.theme.selected);
+                    let bounds = tab.visible_bounds;
+                    self.fill(bounds, self.theme.selected);
+                    let height = f64::from(self.theme.active_tab_indicator_height);
+                    self.fill(
+                        LogicalRect::new(
+                            bounds.x(),
+                            bounds.y(),
+                            bounds.width(),
+                            height.min(bounds.height()),
+                        )?,
+                        self.theme.resolved_active_tab_indicator(),
+                    );
                 }
                 if let Some(member) = tabs.members.iter().find(|m| m.key == tab.key) {
                     let b = rect(tab.text_layout_bounds);
@@ -213,7 +225,11 @@ impl DockPainter for Painter<'_> {
                         .push(DrawCmd::PushClip(ClipShape::rect(rect(tab.text_bounds))));
                     self.list.push_glyph_run_at(
                         glyphs,
-                        self.theme.ink,
+                        if tab.selected {
+                            self.theme.resolved_active_tab_ink()
+                        } else {
+                            self.theme.resolved_inactive_tab_ink()
+                        },
                         (b.x, b.y + (b.height - 16.).max(0.) * 0.5),
                     );
                     self.list.push(DrawCmd::PopClip);
@@ -227,7 +243,7 @@ impl DockPainter for Painter<'_> {
         _: dockspace::SurfaceId,
         splitter: &SolvedSplitter,
     ) -> anyhow::Result<()> {
-        self.fill(splitter.draw_bounds, self.theme.chrome);
+        self.fill(splitter.draw_bounds, self.theme.resolved_splitter());
         Ok(())
     }
     fn paint_pane(&mut self, pane: PanePlacement) -> anyhow::Result<()> {

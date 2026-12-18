@@ -164,6 +164,7 @@ struct AddComponentOption {
 }
 
 struct AssetTileItem {
+    dimensions: String
     id: RowKey
     label: String
     kind: String
@@ -325,18 +326,17 @@ skin PaneRootSkin {
     w: 100vw
     h: 100vh
     bg: $Studio.surface.panel
-    border_top_width: 1px
-    border_top_color: $Studio.accent.primary
+    border_top_width: 0px
     color: $Studio.text.primary
     text_style: $Studio.font.body
 }
 
 skin BarSkin {
     w: .fill
-    h: 30dp
+    h: 32dp
     align_y: .center
-    gap: $Studio.space.xs
-    pad_x: $Studio.space.sm
+    gap: 6dp
+    pad_x: 10dp
     bg: $Studio.surface.frame
     border_bottom_width: 1px
     border_bottom_color: $Studio.border.subtle
@@ -344,23 +344,23 @@ skin BarSkin {
 
 skin SubBarSkin {
     w: .fill
-    h: 28dp
+    h: 30dp
     align_y: .center
-    gap: $Studio.space.xs
-    pad_x: $Studio.space.sm
-    bg: $Studio.surface.section
+    gap: 6dp
+    pad_x: 10dp
+    bg: $Studio.surface.panel
     border_bottom_width: 1px
     border_bottom_color: $Studio.border.hairline
 }
 
 skin ActionButtonSkin(accent: Bool = false, danger: Bool = false) {
     w: .fit
-    h: clamp(22dp, .fit, 34dp)
+    h: clamp(26dp, .fit, 34dp)
     align_x: .center
     align_y: .center
-    pad_x: $Studio.space.sm
+    pad_x: 10dp
     gap: $Studio.space.xs
-    radius: $Studio.radius.xs
+    radius: 4dp
     bg: $Studio.surface.control
     color: $Studio.text.primary
     border: { width: 1px, color: $Studio.border.default }
@@ -377,6 +377,7 @@ skin ActionButtonSkin(accent: Bool = false, danger: Bool = false) {
     }
     when .hover && !.disabled {
         bg: accent ? $Studio.accent.hover : $Studio.surface.hover
+        border_color: accent ? $Studio.accent.hover : $Studio.border.strong
     }
     when .pressed && !.disabled {
         bg: accent ? $Studio.accent.active : $Studio.surface.pressed
@@ -390,39 +391,64 @@ skin ActionButtonSkin(accent: Bool = false, danger: Bool = false) {
 
 skin SmallInputSkin {
     w: 1fr
-    h: clamp(22dp, .fit, 36dp)
-    pad_x: $Studio.space.sm
+    h: clamp(26dp, .fit, 36dp)
+    pad_x: 8dp
     bg: $Studio.surface.input
     color: $Studio.text.primary
-    border: { width: 1px, color: $Studio.border.control }
-    radius: $Studio.radius.xs
+    border: { width: 1px, color: $Studio.border.default }
+    radius: 4dp
     font_size: $Studio.font.size_sm
+    when .hover && !.disabled { border_color: $Studio.border.control }
     when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
     when .disabled { color: $Studio.text.disabled }
 }
 
 skin TabChipSkin(active: Bool = false) {
-    h: 22dp
-    pad_x: $Studio.space.sm
-    gap: $Studio.space.xs
+    h: 24dp
+    pad_x: 8dp
+    gap: 4dp
     align_y: .center
-    radius: $Studio.radius.xs
-    bg: $Studio.surface.frame
+    radius: 4dp
+    bg: #0000
     color: $Studio.text.secondary
-    border: { width: 1px, color: $Studio.border.hairline }
+    border: { width: 1px, color: #0000 }
+    font_size: $Studio.font.size_sm
     when active {
         bg: $Studio.accent.subtle
         color: $Studio.accent.text
         border_color: $Studio.accent.primary
     }
-    when .hover && !active { bg: $Studio.surface.hover }
+    when .hover && !active && !.disabled { bg: $Studio.surface.hover }
+    when .pressed && !.disabled { bg: $Studio.surface.pressed }
+    when .disabled { color: $Studio.text.disabled }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
 }
 
 skin ToolSkin(active: Bool = false) {
     ...TabChipSkin(active: active)
     pad_x: 5dp
-    when !active { border_color: #0000 }
-    when .disabled { color: $Studio.text.disabled }
+}
+
+skin CapsuleSkin {
+    align_y: .center
+    pad: 2dp
+    gap: 2dp
+    bg: $Studio.surface.input
+    border: { width: 1px, color: $Studio.border.subtle }
+    radius: 5dp
+}
+
+skin DetailCardSkin {
+    w: .fill
+    pad: 12dp
+    gap: 10dp
+    bg: $Studio.surface.section
+    border: { width: 1px, color: $Studio.border.subtle }
+    radius: 6dp
+}
+
+component Divider() {
+    frame(w: 1px, h: 16dp, bg: $Studio.border.separator, hit: .none)
 }
 
 skin CheckSkin(checked: Bool) {
@@ -477,32 +503,41 @@ component ViewportTool(item: studio::ToolItem, active: Bool, ...root: Props<Layo
         row(align_y: .center, gap: 4dp, hit: .none) {
             if let key_hint = item.shortcut {
                 Icon(glyph: item.id == 101u64 ? $Icons.keyframe : (item.id == 102u64 ? $Icons.arrow_right : (item.id == 103u64 ? $Icons.refresh : (item.id == 104u64 ? $Icons.external_link : (item.id == 105u64 ? $Icons.edit : $Icons.camera)))), size: 12dp, color: null, a11y: .decorative)
-                text(item.label, font_size: $Studio.font.size_sm, selectable: false)
-                text(key_hint, font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                if 100vw >= 620dp {
+                    text(item.label, font_size: $Studio.font.size_sm, selectable: false)
+                }
+                if 100vw >= 490dp {
+                    text(key_hint, font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs,
+                        color: active ? $Studio.accent.text : $Studio.text.muted, selectable: false)
+                }
             }
         }
     }
 }
 
 component ViewportToolbar() wraps headless::Toolbar {
-    row(skin: BarSkin, orientation: .horizontal, a11y_label: "Viewport tools") {
-        for item in editor_tools key item.id {
-            if item.shortcut != null {
-                ViewportTool(item: item, active: item.id == editor_active_tool) as part item
+    row(skin: BarSkin, gap: 2dp, orientation: .horizontal, a11y_label: "Viewport tools") {
+        row(skin: CapsuleSkin) {
+            for item in editor_tools key item.id {
+                if item.shortcut != null {
+                    ViewportTool(item: item, active: item.id == editor_active_tool) as part item
+                }
             }
         }
         spacer(1fr)
         if scene_mode == "3D" {
-            button(key: "space-toggle", skin: TabChipSkin(), a11y_label: "World / Local") {
+            Divider()
+            button(key: "space-toggle", skin: ToolSkin(), a11y_label: "World / Local") {
                 on click => emit editor_toolbar_command(30u64)
                 text(scene_space, selectable: false)
             }
-            button(key: "projection-toggle", skin: TabChipSkin(), a11y_label: "Perspective / Orthographic") {
+            button(key: "projection-toggle", skin: ToolSkin(), a11y_label: "Perspective / Orthographic") {
                 on click => emit editor_toolbar_command(29u64)
                 text(scene_projection, selectable: false)
             }
         }
-        button(key: "snap-toggle", skin: TabChipSkin(active: scene_snap), a11y_label: "Snap") {
+        Divider()
+        button(key: "snap-toggle", skin: ToolSkin(active: scene_snap), a11y_label: "Snap") {
             on click => emit editor_toolbar_command(32u64)
             text("Snap", selectable: false)
         }
@@ -518,17 +553,20 @@ component ViewportToolbar() wraps headless::Toolbar {
 }
 
 export component EditorHeader() {
-    row(skin: PaneRootSkin, align_y: .center, pad_x: 8dp, bg: $Studio.surface.frame, border_top_width: 0px, border_bottom_width: 1px, border_bottom_color: $Studio.border.default)
+    row(skin: PaneRootSkin, h: 36dp, align_y: .center, pad_x: 10dp, bg: $Studio.surface.frame, border_bottom_width: 1px, border_bottom_color: $Studio.border.subtle)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
-        row(w: 1fr, align_y: .center, gap: 3dp) {
+        row(w: 1fr, align_y: .center, gap: 6dp) {
+            text("nara", pad_x: 7dp, pad_y: 2dp, radius: 5dp, bg: $Studio.surface.selected_secondary,
+                font_size: 15dp, font_weight: 700, color: $Studio.accent.primary, selectable: false)
+            Divider()
+            row(w: clamp(0dp, 1fr, 142dp), pad_x: 8dp, h: 22dp, align_y: .center, radius: $Studio.radius.pill, bg: $Studio.surface.section) {
+                text(project_name, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+            }
             for menu in editor_menus key menu.id {
                 button(key: "menu-trigger", skin: ToolSkin(active: active_menu == menu.id), a11y_label: menu.label) {
                     on click => emit editor_menu_toggle(menu.id)
                     text(menu.label, selectable: false)
                 }
-            }
-            row(w: clamp(0dp, 1fr, 170dp), pad_x: 8dp, h: 22dp, align_y: .center, radius: $Studio.radius.pill, bg: $Studio.surface.section) {
-                text(project_name, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
             }
             if project_open && !project_trusted {
                 button(key: "trust-btn", skin: ActionButtonSkin(), color: $Studio.status.warning, a11y_label: "Trust Project") {
@@ -538,22 +576,22 @@ export component EditorHeader() {
             }
         }
         row(gap: 6dp, align_y: .center, pad_x: 8dp) {
-            row(gap: $Studio.space.xs, align_y: .center) {
+            row(skin: CapsuleSkin) {
                 button(
                     key: "play-btn",
-                    skin: ActionButtonSkin(accent: play_active || play_can_start),
+                    skin: ActionButtonSkin(accent: play_active || play_can_start), h: 24dp,
                     disabled: !play_can_start,
                     a11y_label: "Play",
                 ) {
                     on click => emit editor_play()
-                    row(gap: $Studio.space.xs, align_y: .center, hit: .none) {
+                    row(gap: 4dp, align_y: .center, hit: .none) {
                         Icon(glyph: $Icons.play, size: 12dp, color: null, a11y: .decorative)
                         text("Play", selectable: false)
                     }
                 }
                 button(
                     key: "pause-btn",
-                    skin: ActionButtonSkin(),
+                    skin: ToolSkin(),
                     disabled: !play_can_pause,
                     a11y_label: "Pause or Resume",
                 ) {
@@ -562,7 +600,7 @@ export component EditorHeader() {
                 }
                 button(
                     key: "step-btn",
-                    skin: ActionButtonSkin(),
+                    skin: ToolSkin(),
                     disabled: !play_can_step,
                     a11y_label: "Step one fixed tick",
                 ) {
@@ -571,7 +609,7 @@ export component EditorHeader() {
                 }
                 button(
                     key: "stop-btn",
-                    skin: ActionButtonSkin(danger: play_can_stop),
+                    skin: ToolSkin(), color: play_can_stop ? $Studio.status.danger : $Studio.text.disabled,
                     disabled: !play_can_stop,
                     a11y_label: "Stop",
                 ) {
@@ -581,7 +619,7 @@ export component EditorHeader() {
                 if live_changes_count > 0 {
                     button(
                         key: "keep-live-btn",
-                        skin: ActionButtonSkin(accent: true),
+                        skin: ActionButtonSkin(accent: true), h: 24dp,
                         a11y_label: "Keep Live Changes",
                     ) {
                         on click => emit editor_keep_live_all()
@@ -590,13 +628,12 @@ export component EditorHeader() {
                 }
             }
             if project_open {
-                text(
-                    play_status_label,
-                    w: .fit,
-                    font_size: $Studio.font.size_sm,
-                    color: play_active ? $Studio.accent.text : $Studio.text.muted,
-                    selectable: false,
-                )
+                row(align_y: .center, h: 22dp, pad_x: 8dp, gap: 6dp, radius: $Studio.radius.pill,
+                    bg: play_active ? $Studio.accent.subtle : $Studio.surface.section) {
+                    frame(w: 6dp, h: 6dp, radius: 3dp, bg: play_active ? $Studio.status.success : $Studio.text.muted)
+                    text(play_status_label, font_size: $Studio.font.size_sm,
+                        color: play_active ? $Studio.accent.text : $Studio.text.secondary, selectable: false)
+                }
             }
             if play_steps_label != "" {
                 text(
@@ -610,27 +647,31 @@ export component EditorHeader() {
             }
         }
         row(w: 1fr, align_y: .center, align_x: .end, gap: 4dp) {
-            button(key: "save-btn", skin: ActionButtonSkin(), disabled: !scene_can_save, a11y_label: "Save All") {
+            button(key: "save-btn", skin: ToolSkin(), disabled: !scene_can_save, a11y_label: "Save All") {
                 on click => emit editor_save()
                 text(scene_dirty ? "● Save" : "Save", selectable: false)
             }
-            button(key: "undo-btn", skin: ActionButtonSkin(), disabled: !scene_can_undo, a11y_label: "Undo") {
+            button(key: "undo-btn", skin: ToolSkin(), disabled: !scene_can_undo, a11y_label: "Undo") {
                 on click => emit editor_undo()
                 Icon(glyph: $Icons.undo, size: 14dp, color: null, a11y: .decorative)
             }
-            button(key: "redo-btn", skin: ActionButtonSkin(), disabled: !scene_can_redo, a11y_label: "Redo") {
+            button(key: "redo-btn", skin: ToolSkin(), disabled: !scene_can_redo, a11y_label: "Redo") {
                 on click => emit editor_redo()
                 Icon(glyph: $Icons.redo, size: 14dp, color: null, a11y: .decorative)
             }
             button(key: "history-toggle", skin: TabChipSkin(active: active_menu == 100u64), disabled: !project_open, a11y_label: "Undo history") {
                 on click => emit editor_menu_toggle(100u64)
-                text("History", selectable: false)
+                Icon(glyph: $Icons.reset, size: 15dp, color: null, a11y: .decorative)
             }
-            button(key: "palette-open", skin: ActionButtonSkin(), a11y_label: "Command Palette") {
+            // Relative to the window, not the right-hand group.
+            button(key: "palette-open", skin: ActionButtonSkin(), w: clamp(148dp, 18vw, 220dp), h: 26dp,
+                pad_x: 7dp, bg: $Studio.surface.input, a11y_label: "Command Palette") {
                 on click => emit editor_palette_open()
-                row(gap: 5dp, align_y: .center, hit: .none) {
-                    Icon(glyph: $Icons.search, size: 12dp, color: null, a11y: .decorative)
-                    text("Ctrl+K", selectable: false)
+                row(w: 1fr, gap: 6dp, align_y: .center, hit: .none) {
+                    Icon(glyph: $Icons.search, size: 14dp, color: $Studio.text.muted, a11y: .decorative)
+                    text("Search commands", w: 1fr, max_lines: 1, truncate: true, color: $Studio.text.muted, selectable: false)
+                    text("Ctrl+K", pad_x: 4dp, radius: 3dp, bg: $Studio.surface.control, color: $Studio.text.secondary,
+                        font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs, selectable: false)
                 }
             }
         }
@@ -638,12 +679,14 @@ export component EditorHeader() {
 }
 
 export component EditorStatusBar() {
-    row(skin: PaneRootSkin, align_y: .center, pad_x: 10dp, gap: 12dp, bg: $Studio.surface.frame, border_top_width: 1px, border_top_color: $Studio.border.default)
+    row(skin: PaneRootSkin, h: 24dp, align_y: .center, pad_x: 10dp, gap: 8dp, bg: $Studio.surface.frame, border_top_width: 1px, border_top_color: $Studio.border.default)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        frame(w: 7dp, h: 7dp, radius: 4dp, bg: play_active ? $Studio.status.success : $Studio.accent.primary)
         text(scene_path, w: clamp(0dp, .fit, 36%), truncate: true, font_size: $Studio.font.size_sm, selectable: true)
+        Divider()
         text(status_text, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
-        text(status_metric, font_size: $Studio.font.size_sm, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
-        text(scene_mode == "3D" ? f"3D · {scene_shading}" : "2D", pad_x: 6dp, radius: 3dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, font_size: $Studio.font.size_sm, selectable: false)
+        text(status_metric, font_family: $Studio.font.mono, font_size: $Studio.font.size_sm, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
+        text(scene_mode == "3D" ? f"3D · {scene_shading}" : "2D", pad_x: 8dp, radius: $Studio.radius.pill, bg: $Studio.accent.subtle, color: $Studio.accent.text, font_size: $Studio.font.size_sm, selectable: false)
     }
 }
 
@@ -653,34 +696,38 @@ export component ScenePane() {
         col(skin: PaneRootSkin) {
             // Document tabs & viewport tool strip
             row(skin: SubBarSkin) {
-                row(gap: $Studio.space.xs, align_y: .center, w: 1fr) {
-                    for tab in editor_tabs key tab.id {
-                        button(skin: TabChipSkin(active: tab.active), a11y_label: tab.title) {
-                            on click => emit editor_switch_tab(tab.id)
-                            text(tab.dirty ? f"{tab.title} *" : tab.title, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
+                scroll_view(w: 1fr, h: 26dp, axis: .x, overscroll: .contain, focusable: false) {
+                    row(w: .fit, align_y: .center, gap: 4dp, h: .fill) {
+                        for tab in editor_tabs key tab.id {
+                            button(skin: TabChipSkin(active: tab.active), a11y_label: tab.title) {
+                                on click => emit editor_switch_tab(tab.id)
+                                text(tab.dirty ? f"{tab.title} *" : tab.title, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
+                            }
                         }
                     }
                 }
-                for item in editor_tools key item.id {
-                    if item.id == 28u64 {
-                        button(skin: TabChipSkin(active: true), disabled: item.disabled, a11y_label: "Toggle 2D / 3D") {
-                            on click => emit editor_toolbar_command(item.id)
-                            text(scene_mode, font_weight: 600, selectable: false)
-                        }
-                        if scene_mode == "3D" {
-                            button(skin: TabChipSkin(), radius: $Studio.radius.pill, disabled: !scene_can_shade, a11y_label: "Cycle shading mode") {
-                                on click => emit editor_toolbar_command(31u64)
-                                row(align_y: .center, gap: 4dp, hit: .none) {
-                                    Icon(glyph: $Icons.material, size: 13dp, color: null, a11y: .decorative)
-                                    text(scene_shading, selectable: false)
-                                    Icon(glyph: $Icons.refresh, size: 10dp, color: $Studio.text.secondary, a11y: .decorative)
+                row(skin: CapsuleSkin, pad: 1dp) {
+                    for item in editor_tools key item.id {
+                        if item.id == 28u64 {
+                            button(skin: TabChipSkin(active: true), disabled: item.disabled, a11y_label: "Toggle 2D / 3D") {
+                                on click => emit editor_toolbar_command(item.id)
+                                text(scene_mode, font_weight: 600, selectable: false)
+                            }
+                            if scene_mode == "3D" {
+                                button(skin: TabChipSkin(), radius: $Studio.radius.pill, disabled: !scene_can_shade, a11y_label: "Cycle shading mode") {
+                                    on click => emit editor_toolbar_command(31u64)
+                                    row(align_y: .center, gap: 4dp, hit: .none) {
+                                        Icon(glyph: $Icons.material, size: 13dp, color: null, a11y: .decorative)
+                                        text(scene_shading, selectable: false)
+                                        Icon(glyph: $Icons.refresh, size: 10dp, color: $Studio.text.secondary, a11y: .decorative)
+                                    }
                                 }
                             }
-                        }
-                    } else if item.checked != null {
-                        button(skin: TabChipSkin(active: item.checked == true), disabled: item.disabled, a11y_label: item.label) {
-                            on click => emit editor_toolbar_command(item.id)
-                            text(item.label, selectable: false)
+                        } else if item.checked != null {
+                            button(skin: TabChipSkin(active: item.checked == true), disabled: item.disabled, a11y_label: item.label) {
+                                on click => emit editor_toolbar_command(item.id)
+                                text(item.label, selectable: false)
+                            }
                         }
                     }
                 }
@@ -740,11 +787,11 @@ export component ScenePane() {
                     anchor: .top_start,
                     offset_x: 10dp,
                     offset_y: 8dp,
-                    pad_x: $Studio.space.md,
-                    pad_y: $Studio.space.xs,
-                    gap: $Studio.space.md,
-                    radius: $Studio.radius.sm,
-                    bg: #0E121ACC,
+                    pad_x: 10dp,
+                    pad_y: 4dp,
+                    gap: 8dp,
+                    radius: 5dp,
+                    bg: #14171BD9,
                     border: { width: 1px, color: play_active ? $Studio.accent.primary : $Studio.border.subtle },
                     hit: .none,
                 ) {
@@ -1062,39 +1109,43 @@ export component HierarchyPane() {
     state context_open: Bool = false
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
-        row(skin: BarSkin) {
+        row(skin: BarSkin, h: 34dp) {
+            Icon(glyph: $Icons.search, size: 15dp, color: $Studio.text.muted, a11y: .decorative)
             text_input(
                 key: "hierarchy-search",
                 skin: SmallInputSkin,
                 value <=> hierarchy_query using .change,
-                placeholder: "Filter…",
+                placeholder: "Search hierarchy…",
                 a11y_label: "Search hierarchy",
             )
         }
-        row(skin: SubBarSkin, gap: 2dp) {
-            button(
-                skin: TabChipSkin(active: hierarchy_lens_name == "spatial"),
-                a11y_label: "Spatial tree lens",
-            ) {
-                on click => emit hierarchy_lens("spatial")
-                text("Tree", font_size: $Studio.font.size_sm, selectable: false)
+        row(skin: SubBarSkin, gap: 2dp, pad_x: 6dp) {
+            row(skin: CapsuleSkin, pad: 1dp) {
+                button(
+                    skin: ToolSkin(active: hierarchy_lens_name == "spatial"),
+                    a11y_label: "Spatial tree lens",
+                ) {
+                    on click => emit hierarchy_lens("spatial")
+                    text("Tree", font_size: $Studio.font.size_sm, selectable: false)
+                }
+                button(
+                    skin: ToolSkin(active: hierarchy_lens_name == "prefab"),
+                    a11y_label: "Prefab source lens",
+                ) {
+                    on click => emit hierarchy_lens("prefab")
+                    text("Prefabs", font_size: $Studio.font.size_sm, selectable: false)
+                }
             }
-            button(
-                skin: TabChipSkin(active: hierarchy_lens_name == "prefab"),
-                a11y_label: "Prefab source lens",
-            ) {
-                on click => emit hierarchy_lens("prefab")
-                text("Prefabs", font_size: $Studio.font.size_sm, selectable: false)
-            }
-            button(key: "hierarchy-create", skin: ActionButtonSkin(), a11y_label: "Create Entity") {
+            spacer(1fr)
+            button(key: "hierarchy-create", skin: ToolSkin(), a11y_label: "Create Entity") {
                 on click => set presets_open = !presets_open
                 Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
             }
-            button(key: "hierarchy-create-child", skin: ActionButtonSkin(), a11y_label: "Create Child Entity") {
+            button(key: "hierarchy-create-child", skin: ToolSkin(), a11y_label: "Create Child Entity") {
                 on click => emit hierarchy_create_child()
                 text("Child", selectable: false)
             }
-            button(key: "hierarchy-delete", skin: ActionButtonSkin(), a11y_label: "Delete Selected") {
+            button(key: "hierarchy-delete", skin: ToolSkin(), a11y_label: "Delete Selected") {
                 on click => emit hierarchy_delete()
                 Icon(glyph: $Icons.trash, size: 12dp, color: null, a11y: .decorative)
             }
@@ -1128,28 +1179,35 @@ export component HierarchyPane() {
             }
         }
         if hierarchy_lens_name == "spatial" {
-            row(key: "root-drop", w: .fill, h: 22dp, align_y: .center, pad_x: 8dp, bg: $Studio.surface.section, hit: .opaque, drop_kinds: hierarchy_drag_kind) {
+            row &root_drop(key: "root-drop", w: .fill, h: 24dp, align_y: .center, pad_x: 10dp,
+                border_bottom_width: 1px, border_bottom_color: $Studio.border.hairline,
+                hit: .opaque, drop_kinds: hierarchy_drag_kind) {
+                when .hover { bg: $Studio.surface.hover }
                 when .drop_target { bg: $Studio.accent.subtle }
                 on drop => emit hierarchy_drop(0u64)
-                text("Scene root", font_size: $Studio.font.size_sm, selectable: false)
+                text("Scene Root", color: $Studio.text.muted, font_size: $Studio.font.size_sm, selectable: false)
                 spacer(1fr)
-                text("Drop to unparent", color: $Studio.text.muted, font_size: $Studio.font.size_2xs, selectable: false)
+                text("Drop to unparent", color: #0000, font_size: $Studio.font.size_2xs, selectable: false)
+                    @visual_from(&root_drop, .hover, .drop_target) {
+                    when .hover || .drop_target { color: $Studio.accent.text }
+                }
             }
         }
         scroll_view(key: "hierarchy-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
-            col(w: .fill, pad: $Studio.space.xs, gap: 1px) {
+            col(w: .fill, pad_y: 4dp, gap: 2dp) {
                 for row_item in hierarchy_rows key row_item.id {
                     stack(w: .fill, h: .fit) {
                         studio::OutlinerRow(
                             row_key: row_item.id, label: row_item.label, selected: row_item.selected,
-                            compact: false, branch: row_item.has_children, expanded: !row_item.collapsed,
+                            compact: false, h: 26dp, branch: row_item.has_children, expanded: !row_item.collapsed,
                             indent: 1dp * row_item.indent_px,
                             glyph: row_item.icon == "camera" ? $Icons.camera : (row_item.icon == "light" ? $Icons.light : (row_item.icon == "mesh" ? $Icons.mesh : (row_item.icon == "prefab" ? $Icons.layers : (row_item.icon == "sprite" ? $Icons.texture : $Icons.keyframe)))),
                         ) {
                             on expand(key) => emit hierarchy_toggle_fold(key)
                             fill accessories {
                                 if row_item.badge != "" {
-                                    text(row_item.badge, font_size: $Studio.font.size_2xs, color: $Studio.override.bar, selectable: false)
+                                    text(row_item.badge, pad_x: 5dp, radius: 3dp, bg: $Studio.accent.subtle,
+                                        font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
                                 }
                             }
                         }
@@ -1201,6 +1259,24 @@ component EnumSelect(label: String, options: List<String>, inout choice: String?
     }
 }
 
+component HueStrip(inout hue: Number?, locked: Bool) wraps headless::Slider {
+    stack(key: "picker-hue", w: 1fr, h: 14dp, direction: .ltr, value <=>? hue,
+        min: 0.0, max: 360.0, step: 1.0, disabled: locked, a11y_label: "Hue") {
+        frame(w: 1fr, h: 14dp, radius: 4dp, bg: linear_gradient(0deg, [
+            ($Studio.picker.hue_red, 0.0), ($Studio.picker.hue_yellow, 0.166667),
+            ($Studio.picker.hue_green, 0.333333), ($Studio.picker.hue_cyan, 0.5),
+            ($Studio.picker.hue_blue, 0.666667), ($Studio.picker.hue_magenta, 0.833333),
+            ($Studio.picker.hue_red, 1.0),
+        ])) as part track {}
+        frame(w: 14dp, h: 14dp, anchor: .top_start, radius: 7dp,
+            border: { width: 2px, color: $Studio.picker.marker_light },
+            outline: { width: 1px, color: $Studio.picker.marker_dark },
+            a11y_label: "Hue") as part thumb {
+            when .focus_visible { outline: { width: 2px, color: $Studio.border.focus } }
+        }
+    }
+}
+
 component ColorEditor(
     label: String, locked: Bool, mixed: Bool, view: studio::ColorPickerView,
     inout hue: Number?, inout saturation: Number?, inout tone: Number?,
@@ -1214,9 +1290,11 @@ component ColorEditor(
             text(mixed ? "Mixed" : view.hex, w: 1fr, font_family: $Studio.font.mono, font_numeric: .tabular, truncate: true, selectable: false)
             Icon(glyph: $Icons.chevron_down, size: 12dp, color: $Studio.text.secondary, a11y: .decorative)
         }
-        col(skin: ModalCardSkin, w: min(336dp, 100vw), pad: 10dp, gap: 8dp) as part content {
+        col(skin: ModalCardSkin, w: min(360dp, 100vw), radius: 6dp, pad: 12dp, gap: 8dp) as part content {
             text(label, font_weight: 600, selectable: false)
-            frame(w: 1fr, h: 30dp, radius: 3dp, bg: view.linear ?? #0000)
+            frame(w: 1fr, h: 32dp, radius: 4dp, bg: view.linear ?? #0000,
+                border: { width: 1px, color: $Studio.border.control })
+            HueStrip(hue <=>? hue, locked: locked)
             row(w: 1fr, gap: 3dp) {
                 studio::ScrubNumber(label: "H", value <=>? hue, min: 0.0, max: 360.0, drag_speed: 1.0, precision: 0, read_only: locked)
                 studio::ScrubNumber(label: "S", value <=>? saturation, min: 0.0, max: 1.0, read_only: locked)
@@ -1229,8 +1307,8 @@ component ColorEditor(
                 studio::ScrubNumber(label: "A", axis: .W, value <=>? alpha, min: 0.0, max: 1.0, read_only: locked)
             }
             row(w: 1fr, align_y: .center, gap: 6dp) {
-                text("Hex", color: $Studio.text.secondary, selectable: false)
-                text_input(key: "picker-hex", skin: SmallInputSkin, value <=>? hex using .change, font_family: $Studio.font.mono, font_numeric: .tabular, readonly: locked, a11y_label: "Hex color") {
+                text("sRGB Hex", color: $Studio.text.secondary, selectable: false)
+                text_input(key: "picker-hex", skin: SmallInputSkin, placeholder: "#RRGGBB", value <=>? hex using .change, font_family: $Studio.font.mono, font_numeric: .tabular, readonly: locked, a11y_label: "Hex color") {
                     on submit => emit self::submit()
                 }
                 button(skin: ActionButtonSkin(), disabled: locked, a11y_label: "Apply color") {
@@ -1244,7 +1322,8 @@ component ColorEditor(
 
 component AddComponentPopover() wraps headless::Popover {
     col(w: .fill, open <=> inspector_adding) {
-        row(key: "add-component", skin: ActionButtonSkin(), w: .fill, align_y: .center, gap: 4dp, a11y_label: "Add Component") as part trigger {
+        row(key: "add-component", skin: ActionButtonSkin(), w: .fill, h: 30dp, gap: 6dp,
+            bg: #26444266, border: { width: 1px, color: $Studio.accent.primary }, color: $Studio.accent.text, a11y_label: "Add Component") as part trigger {
             Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
             text("Add Component", font_weight: 600, selectable: false)
         }
@@ -1265,12 +1344,14 @@ component AddComponentPopover() wraps headless::Popover {
     }
 }
 
+// Include asset_controls.fret
+
 // ---- 3. Schema-Driven Inspector Pane ----
 export component InspectorPane() {
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         row(skin: BarSkin) {
-            text(inspector_empty ? "Scene Overview" : inspector_title, w: 1fr, font_weight: 600, truncate: true, selectable: false)
+            text(flipbook_visible ? "Flipbook" : (import_visible ? "Asset Details" : (inspector_empty ? "Scene Overview" : inspector_title)), w: 1fr, font_weight: 600, truncate: true, selectable: false)
             button(
                 key: "inspector-pin",
                 disabled: inspector_empty,
@@ -1282,7 +1363,7 @@ export component InspectorPane() {
             }
             button(
                 key: "inspector-float",
-                skin: ActionButtonSkin(),
+                skin: ToolSkin(),
                 a11y_label: inspector_floating_label,
             ) {
                 on click => emit inspector_float_toggle()
@@ -1376,16 +1457,28 @@ export component InspectorPane() {
         }
         scroll_view(key: "inspector-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
             col(w: .fill, pad: $Studio.space.xs, gap: $Studio.space.xs) {
-                if inspector_empty && project_open {
-                    col(w: .fill, gap: 10dp, pad: 12dp) {
-                        text(scene_path, w: .fill, truncate: true, font_weight: 600, selectable: true)
-                        text(f"{scene_mode} · {scene_counts}", color: $Studio.text.secondary, font_numeric: .tabular, selectable: false)
-                        row(w: .fill, gap: 6dp) {
-                            button(key: "overview-create", skin: ActionButtonSkin(accent: true), a11y_label: "Create Entity") {
-                                on click => emit hierarchy_create()
-                                text("+ Create Entity", selectable: false)
+                if flipbook_visible {
+                    FlipbookDopeSheet()
+                } else if import_visible {
+                    ImportSettings()
+                } else if inspector_empty && project_open {
+                    col(w: .fill, pad: 8dp) {
+                        col(skin: DetailCardSkin) {
+                            row(w: .fill, align_y: .center, gap: 8dp) {
+                                Icon(glyph: $Icons.scene, size: 16dp, color: $Studio.text.secondary, a11y: .decorative)
+                                text(scene_path, w: 1fr, truncate: true, font_weight: 600, selectable: true)
                             }
-                            button(key: "overview-save", skin: ActionButtonSkin(), disabled: !scene_can_save, a11y_label: "Save Scene") {
+                            row(w: .fill, gap: 6dp, align_y: .center) {
+                                text(scene_mode, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle,
+                                    color: $Studio.accent.text, font_size: $Studio.font.size_sm, selectable: false)
+                                text(scene_counts, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.surface.frame,
+                                    color: $Studio.text.secondary, font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
+                            }
+                            button(key: "overview-create", skin: ActionButtonSkin(accent: true), w: .fill, h: 30dp, a11y_label: "Create Entity") {
+                                on click => emit hierarchy_create()
+                                text("+ Create Entity", font_weight: 600, selectable: false)
+                            }
+                            button(key: "overview-save", skin: ActionButtonSkin(), w: .fill, h: 28dp, disabled: !scene_can_save, a11y_label: "Save Scene") {
                                 on click => emit editor_save()
                                 text("Save Scene", selectable: false)
                             }
@@ -1396,13 +1489,14 @@ export component InspectorPane() {
                     if item.role == "section" {
                         row(
                             w: .fill,
-                            h: 28dp,
-                            border: { width: 1px, color: $Studio.border.subtle },
-                            pad_x: $Studio.space.sm,
+                            h: 30dp,
+                            border_top_width: 1px,
+                            border_top_color: $Studio.border.subtle,
+                            pad_x: 8dp,
                             gap: $Studio.space.xs,
                             align_y: .center,
                             bg: $Studio.surface.section,
-                            radius: $Studio.radius.xs,
+                            radius: 0dp,
                         ) {
                             button(w: 1fr, h: .fill, align_x: .start, align_y: .center, gap: $Studio.space.xs, a11y_label: item.label) {
                                 on click => emit inspector_toggle_section(item.id)
@@ -1413,7 +1507,7 @@ export component InspectorPane() {
                                         color: $Studio.text.secondary,
                                         a11y: .decorative,
                                     )
-                                    text(item.label, font_weight: 600, truncate: true, selectable: false)
+                                    text(item.label, font_weight: 600, font_size: 13dp, truncate: true, selectable: false)
                                 }
                             }
                             if item.kind == "collider2d" {
@@ -1429,9 +1523,9 @@ export component InspectorPane() {
                                 text(item.subtitle, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
                             }
                             if item.can_remove {
-                                button(skin: ActionButtonSkin(), a11y_label: f"Remove {item.label}") {
+                                button(skin: ToolSkin(), a11y_label: f"Remove {item.label}") {
                                     on click => emit inspector_remove_component(item.id)
-                                    Icon(glyph: $Icons.trash, size: 11dp, color: null, a11y: .decorative)
+                                    Icon(glyph: $Icons.trash, size: 14dp, color: null, a11y: .decorative)
                                 }
                             }
                         }
@@ -1451,7 +1545,7 @@ export component InspectorPane() {
                             }
                         }
                     } else {
-                        col(w: .fill, h: clamp(24dp, .fit, .unbounded), gap: 2px) {
+                        col(w: .fill, h: clamp(26dp, .fit, .unbounded), pad_x: 6dp, gap: 2px) {
                             if item.kind == "vec2" {
                                 studio::Vec2Row(
                                     label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y,
@@ -1602,7 +1696,7 @@ export component InspectorPane() {
                     }
                 }
                 if len(inspector_add_options) > 0 || inspector_search != "" {
-                    AddComponentPopover()
+                    col(w: .fill, pad: 8dp) { AddComponentPopover() }
                 }
             }
         }
@@ -1643,77 +1737,63 @@ export component AssetsPane() {
                     text("Place", selectable: false)
                 }
             }
-            button(key: "assets-refresh", skin: ActionButtonSkin(), a11y_label: "Refresh Assets") {
+            button(key: "assets-refresh", skin: ToolSkin(), a11y_label: "Refresh Assets") {
                 on click => emit assets_refresh()
                 Icon(glyph: $Icons.refresh, size: 12dp, color: null, a11y: .decorative)
             }
         }
         row(w: .fill, h: 1fr, gap: 1px) {
             if folders_open {
-            scroll_view(key: "assets-folders", w: 136dp, h: .fill, axis: .y, overscroll: .contain, focusable: false) {
-                col(w: .fill, pad: $Studio.space.xs, gap: 2px) {
-                    for folder in assets_folders key folder.id {
-                        button(w: .fill, skin: TabChipSkin(active: folder.active), a11y_label: f"Open {folder.label}") {
-                            on click => emit assets_folder(folder.id)
-                            row(w: .fill, gap: 4dp, align_y: .center) {
-                                frame(w: 7dp * folder.depth, hit: .none)
-                                Icon(glyph: $Icons.folder, size: 12dp, color: null, a11y: .decorative)
-                                text(folder.label, w: 1fr, truncate: true, selectable: false)
-                                text(f"{folder.count}", font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                scroll_view(key: "assets-folders", w: 152dp, bg: $Studio.surface.frame, border_end_width: 1px, border_end_color: $Studio.border.subtle, h: .fill, axis: .y, overscroll: .contain, focusable: false) {
+                    col(w: .fill, pad: 6dp, gap: 2dp) {
+                        for folder in assets_folders key folder.id {
+                            button(w: .fill, skin: ListRowSkin(selected: folder.active), h: 26dp, radius: 4dp, a11y_label: f"Open {folder.label}") {
+                                on click => emit assets_folder(folder.id)
+                                row(w: .fill, gap: 4dp, align_y: .center) {
+                                    frame(w: 7dp * folder.depth, hit: .none)
+                                    Icon(glyph: folder.active ? $Icons.folder_open : $Icons.folder, size: 14dp, color: null, a11y: .decorative)
+                                    text(folder.label, w: 1fr, truncate: true, selectable: false)
+                                    text(f"{folder.count}", font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                                }
                             }
                         }
                     }
                 }
-            }
             }
             col(w: 1fr, h: .fill) {
                 row(skin: SubBarSkin, gap: 2dp) {
                     scroll_view(w: 1fr, h: 28dp, axis: .x, overscroll: .contain, focusable: false) {
-                    row(w: .fit, h: .fill, gap: 2dp) {
-                    for filter in [
-                        { id: "all", label: "All" }, { id: "scenes", label: "Scenes" },
-                        { id: "prefabs", label: "Prefabs" }, { id: "models", label: "Models" },
-                        { id: "audio", label: "Audio" }, { id: "ui", label: "UI" }, { id: "other", label: "Other" },
-                    ] key filter.id {
-                        button(skin: TabChipSkin(active: assets_type_filter == filter.id), a11y_label: f"Filter {filter.label}") {
-                            on click => emit assets_filter(filter.id)
-                            text(filter.label, font_size: $Studio.font.size_2xs, selectable: false)
+                        row(w: .fit, h: .fill, gap: 2dp, align_y: .center) {
+                            for filter in [
+                                { id: "all", label: "All" }, { id: "scenes", label: "Scenes" },
+                                { id: "prefabs", label: "Prefabs" }, { id: "models", label: "Models" },
+                                { id: "audio", label: "Audio" }, { id: "ui", label: "UI" }, { id: "other", label: "Other" },
+                            ] key filter.id {
+                                button(skin: ToolSkin(active: assets_type_filter == filter.id), border_width: 0px, a11y_label: f"Filter {filter.label}") {
+                                    on click => emit assets_filter(filter.id)
+                                    text(filter.label, font_size: $Studio.font.size_2xs, selectable: false)
+                                }
+                            }
                         }
                     }
-                    }
-                    }
-                    button(skin: ActionButtonSkin(), a11y_label: "Create Scene") {
+                    button(skin: ToolSkin(), a11y_label: "Create Scene") {
                         on click => emit assets_create("scene")
                         text("+ Scene", selectable: false)
                     }
-                    button(skin: ActionButtonSkin(), a11y_label: "Create Prefab") {
+                    button(skin: ToolSkin(), a11y_label: "Create Prefab") {
                         on click => emit assets_create("prefab")
                         text("+ Prefab", selectable: false)
                     }
-                    button(skin: ActionButtonSkin(), a11y_label: "Create Folder") {
+                    button(skin: ToolSkin(), a11y_label: "Create Folder") {
                         on click => emit assets_create("folder")
                         text("+ Folder", selectable: false)
                     }
                 }
+                AssetActions()
                 scroll_view(key: "assets-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
-                    flow(w: .fill, wrap: true, pad: $Studio.space.sm, gap: $Studio.space.sm) {
+                    flow(w: .fill, wrap: true, pad: 8dp, gap: 8dp) {
                         for asset in assets_tiles key asset.id {
-                            stack(w: 124dp, h: 88dp) {
-                            studio::AssetTile(
-                                asset_key: asset.id, w: 124dp, h: 88dp,
-                                label: asset.label,
-                                kind_label: asset.kind,
-                                glyph: asset.icon == "Scene" ? $Icons.scene : (asset.icon == "Prefab" ? $Icons.layers : (asset.icon == "Model" ? $Icons.mesh : (asset.icon == "Image" ? $Icons.texture : (asset.icon == "Audio" ? $Icons.play : (asset.icon == "Material" ? $Icons.material : (asset.icon == "Shader" ? $Icons.terminal : (asset.icon == "UI" ? $Icons.sliders : $Icons.file))))))),
-                                selected: asset.selected,
-                                draggable: true,
-                                drag_kind: assets_drag_kind,
-                                drag_handle: asset.id,
-                                drag_preview: "self",
-                            ) {
-                                on select(key) => emit assets_select(key)
-                            }
-                            frame(w: 3dp, h: 88dp, hit: .none, bg: asset.kind == "Scene" ? #6CB4FF : (asset.kind == "Prefab" ? #BE97FF : (asset.kind == "Model" ? #F4B76D : (asset.kind == "Audio" ? #78D9A4 : (asset.kind == "UI" || asset.kind == "UI shader" ? #65D9DF : #68758C)))))
-                            }
+                            AssetCard(asset: asset)
                         }
                     }
                 }

@@ -32,7 +32,7 @@ extern readonly asset_operation: String = "nara.assets.operation"
 extern asset_filename: String = "nara.assets.filename"
 
 component ImportSettings() {
-    col(w: .fill, pad: 10dp, gap: 8dp) {
+    col(skin: DetailCardSkin) {
         text(import_path, w: .fill, truncate: true, font_weight: 600, selectable: true)
         text(import_identity, w: .fill, overflow_wrap: .anywhere, selectable: true,
             font_size: $Studio.font.size_sm, color: $Studio.text.secondary)
@@ -92,12 +92,12 @@ component ImportSettings() {
 }
 
 component FlipbookDopeSheet() {
-    col(w: .fill, pad: 10dp, gap: 6dp) {
+    col(skin: DetailCardSkin) {
         row(w: .fill, align_y: .center) {
             text(flipbook_clip, w: 1fr, font_weight: 600, truncate: true, selectable: false)
             if flipbook_dirty { text("Unapplied", color: $Studio.status.warning, selectable: false) }
         }
-        row(w: .fill, gap: 5dp) {
+        row(w: .fill, gap: 8dp, align_y: .center) {
             button(key: "flipbook-mode", skin: ActionButtonSkin(), a11y_label: "Playback mode") {
                 on click => emit flipbook_edit("mode")
                 text(flipbook_mode, selectable: false)
@@ -105,17 +105,17 @@ component FlipbookDopeSheet() {
             text(flipbook_duration, w: 1fr, color: $Studio.text.secondary, selectable: false)
         }
         for row_item in flipbook_rows key row_item.id {
-            row(key: "flipbook-frame", w: .fill, gap: 5dp, align_y: .center) {
-                text(row_item.time, w: 72dp, font_numeric: .tabular, selectable: false)
+            row(key: "flipbook-frame", w: .fill, h: 26dp, pad_x: 8dp, gap: 8dp, align_y: .center, bg: $Studio.surface.input, radius: 4dp) {
+                text(row_item.time, w: 72dp, color: $Studio.accent.text, font_family: $Studio.font.mono, font_numeric: .tabular, selectable: false)
                 text(row_item.event == "" ? "—" : row_item.event, w: 1fr, truncate: true, selectable: false)
             }
         }
-        row(w: .fill, gap: 5dp) {
-            button(key: "flipbook-undo", disabled: !flipbook_can_undo, skin: ActionButtonSkin(), a11y_label: "Undo flipbook edit") {
+        flow(w: .fill, wrap: true, gap: 6dp) {
+            button(key: "flipbook-undo", disabled: !flipbook_can_undo, skin: ToolSkin(), a11y_label: "Undo flipbook edit") {
                 on click => emit flipbook_edit("undo")
                 text("Undo", selectable: false)
             }
-            button(key: "flipbook-redo", disabled: !flipbook_can_redo, skin: ActionButtonSkin(), a11y_label: "Redo flipbook edit") {
+            button(key: "flipbook-redo", disabled: !flipbook_can_redo, skin: ToolSkin(), a11y_label: "Redo flipbook edit") {
                 on click => emit flipbook_edit("redo")
                 text("Redo", selectable: false)
             }
@@ -166,12 +166,39 @@ component AssetActions() {
     }
 }
 
-component ThumbnailTile(item: AssetTileItem) {
-    row(anchor: .top_start, offset_x: 5dp, offset_y: 3dp, w: 114dp, h: 48dp,
-        align_x: .center, align_y: .center, gap: 4dp, hit: .none, bg: $Studio.surface.input) {
-        viewport(key: "asset-thumbnail", interactive: false, w: 44dp, h: 44dp,
-            fit: .contain, hit: .none, a11y_label: item.path)
-        text(item.dimensions, w: 1fr, font_size: $Studio.font.size_2xs,
-            color: $Studio.text.secondary, selectable: false, truncate: true)
+component AssetCard(asset: AssetTileItem) {
+    col(key: "tile", item_key: asset.id, selected: asset.selected, focusable: true,
+        a11y_role: .button, a11y_label: asset.label, draggable: true, drag_kind: assets_drag_kind,
+        drag_handle: asset.id, drag_preview: "self", w: 112dp, h: 122dp, radius: 6dp,
+        pad: 4dp, gap: 3dp, overflow: .clip, bg: $Studio.surface.section,
+        border: { width: 1px, color: $Studio.border.subtle }) {
+        on click => emit assets_select(asset.id)
+        when .hover { border_color: $Studio.border.strong }
+        when .selected {
+            border_width: 2px
+            border_color: $Studio.accent.primary
+            bg: $Studio.accent.subtle
+        }
+        when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
+        row(w: .fill, h: 74dp, align_x: .center, align_y: .center, hit: .none,
+            bg: $Studio.surface.input, radius: 4dp) {
+            if asset.dimensions != "" {
+                viewport(key: "asset-thumbnail", interactive: false, w: 64dp, h: 64dp,
+                    fit: .contain, hit: .none, a11y_label: asset.path)
+            } else {
+                Icon(
+                    glyph: asset.icon == "Scene" ? $Icons.scene : (asset.icon == "Prefab" ? $Icons.layers : (asset.icon == "Model" ? $Icons.mesh : (asset.icon == "Image" ? $Icons.texture : (asset.icon == "Audio" ? $Icons.play : (asset.icon == "Material" ? $Icons.material : (asset.icon == "Shader" ? $Icons.terminal : (asset.icon == "UI" ? $Icons.sliders : $Icons.file))))))),
+                    color: asset.icon == "Scene" ? $Studio.axis.z.base : (asset.icon == "Prefab" ? $Studio.accent.primary : (asset.icon == "Model" ? $Studio.status.warning : (asset.icon == "Audio" ? $Studio.axis.y.base : (asset.icon == "Material" ? $Studio.axis.x.base : $Studio.text.secondary)))),
+                    size: 26dp, a11y: .decorative,
+                )
+            }
+        }
+        col(w: .fill, pad_x: 6dp, hit: .none) {
+            text(asset.label, w: .fill, max_lines: 1, truncate: true, font_weight: 500,
+                font_size: $Studio.font.size_sm, color: $Studio.text.primary, selectable: false)
+            text(asset.dimensions != "" ? f"{asset.kind} · {asset.dimensions}" : asset.kind,
+                w: .fill, max_lines: 1, truncate: true, font_size: $Studio.font.size_2xs,
+                color: $Studio.text.muted, selectable: false)
+        }
     }
 }

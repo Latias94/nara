@@ -1,94 +1,160 @@
 @fret(1)
 import { StudioTokens } from "@fret_ui/studio/themes"
 
-// Nara obsidian-slate Studio token skin layered directly on @fret_ui/studio.
+// Nara v0.4 graphite and teal Studio token skin layered directly on @fret_ui/studio.
 export theme nara_dark for StudioTokens {
     surface {
-        viewport = #0E1015
-        track = #12151C
-        input = #161A22
-        frame = #181C24
-        panel = #1E222C
-        section = #242936
-        control = #2B3140
-        hover = #343C4F
-        pressed = #262C3A
-        overlay = #282E3D
-        selected_secondary = #1B3644
+        viewport = #111419
+        track = #14171B
+        input = #14171B
+        frame = #171A1F
+        panel = #1D2128
+        section = #222730
+        control = #252B34
+        hover = #2A323C
+        pressed = #34404B
+        overlay = #252B34
+        selected_secondary = #1F3635
     }
     text {
-        primary = #EDF0F6
-        secondary = #B0B7C6
-        muted = #8891A5
-        disabled = #727E93
+        primary = #E6EAF0
+        secondary = #A4ADB9
+        muted = #7D8796
+        disabled = #697381
+        on_accent = #102522
     }
     accent {
-        primary = #2D8CFF
-        hover = #479BFF
-        active = #1D72E0
-        text = #7CC0FF
-        subtle = #1B2C42
+        primary = #5EC8BF
+        hover = #75D7CF
+        active = #46A89F
+        text = #78E0D5
+        subtle = #264442
     }
     border {
-        hairline = #262C38
-        subtle = #2E3545
-        separator = #373F52
-        default = #384257
-        control = #444F65
-        strong = #7886A6
-        focus = #63B3FF
+        hairline = #252B34
+        subtle = #303741
+        separator = #303741
+        default = #38414E
+        control = #545E6D
+        strong = #6B7584
+        focus = #78E0D5
+    }
+    scrub {
+        fill = #1F3635
+        range = #78E0D5
+    }
+    status {
+        danger = #F08F95
+        warning = #E4BF7B
+        success = #91C99A
+        info = #87B5EC
     }
     axis {
+        x {
+            base = #E89797
+            ink = #E89797
+            fill = #E8979733
+        }
+        y {
+            base = #A2D09C
+            ink = #A2D09C
+            fill = #A2D09C33
+        }
+        z {
+            base = #96BAED
+            ink = #96BAED
+            fill = #96BAED33
+        }
         w {
-            base = #EFB34E
-            ink = #FFCA71
-            fill = #EFB34E33
+            base = #E4BF7B
+            ink = #E4BF7B
+            fill = #E4BF7B33
         }
     }
     override {
-        bar = #5CE1D8
+        bar = #5EC8BF
+    }
+    font {
+        size_sm = 0.75rem
+        size_md = 0.8125rem
     }
 }
 
-// Play-mode shell tint over @fret_ui/studio (clear visual separation during live Play).
+// Tint live Play chrome emerald while keeping content neutral.
 export theme nara_play for StudioTokens {
     surface {
-        viewport = #0E1412
-        track = #111A16
-        input = #15201B
-        frame = #16241E
-        panel = #1B2B24
-        section = #21342C
-        control = #273E34
-        hover = #2F4B3F
-        pressed = #20352C
-        overlay = #243930
-        selected_secondary = #1E4438
+        viewport = #111419
+        track = #14171B
+        input = #14171B
+        frame = #16322C
+        panel = #1D2128
+        section = #20312F
+        control = #252B34
+        hover = #2A323C
+        pressed = #34404B
+        overlay = #252B34
+        selected_secondary = #1F3635
+    }
+    text {
+        primary = #E6EAF0
+        secondary = #A4ADB9
+        muted = #7D8796
+        disabled = #697381
+        on_accent = #102522
     }
     accent {
-        primary = #2FB872
-        hover = #3CCB82
-        active = #259A5E
-        text = #7BE6AE
-        subtle = #193829
+        primary = #75D6AC
+        hover = #75D7CF
+        active = #46A89F
+        text = #78E0D5
+        subtle = #264442
     }
     border {
-        hairline = #243C31
-        subtle = #2B483B
-        separator = #345647
-        default = #3D6654
-        control = #52846E
-        strong = #6FA88F
-        focus = #64E6A2
+        hairline = #252B34
+        subtle = #325048
+        separator = #325048
+        default = #38414E
+        control = #545E6D
+        strong = #6B7584
+        focus = #78E0D5
+    }
+    scrub {
+        fill = #1F3635
+        range = #78E0D5
+    }
+    status {
+        danger = #F08F95
+        warning = #E4BF7B
+        success = #91C99A
+        info = #87B5EC
     }
     axis {
+        x {
+            base = #E89797
+            ink = #E89797
+            fill = #E8979733
+        }
+        y {
+            base = #A2D09C
+            ink = #A2D09C
+            fill = #A2D09C33
+        }
+        z {
+            base = #96BAED
+            ink = #96BAED
+            fill = #96BAED33
+        }
         w {
-            base = #EFB34E
-            ink = #FFCA71
-            fill = #EFB34E33
+            base = #E4BF7B
+            ink = #E4BF7B
+            fill = #E4BF7B33
         }
     }
     override {
-        bar = #F5C361
+        bar = #75D6AC
+    }
+    font {
+        size_sm = 0.75rem
+        size_md = 0.8125rem
     }
 }
