@@ -17,11 +17,14 @@ use crate::{
 };
 
 mod authoring;
+mod phase_four;
 mod phase_three;
 mod phase_two;
 
 struct Workbench {
     app: EditorApp,
+    header: HostedSurface,
+    assets: HostedSurface,
     scene: HostedSurface,
     status: HostedSurface,
     inspector: HostedSurface,
@@ -46,6 +49,8 @@ impl Workbench {
         .unwrap();
         let mut workbench = Self {
             app,
+            header: surfaces.header,
+            assets: surfaces.assets,
             scene: surfaces.scene,
             status: surfaces.status_bar,
             inspector: surfaces.inspector,
@@ -684,7 +689,7 @@ fn spatial_toolbar_and_status_follow_the_active_document() {
             assert_eq!(get_str(&editor.scene.store, binding), Some(expected));
         }
         editor.click("snap-toggle");
-        assert!(editor.app.viewport.snap_3d);
+        assert!(editor.app.viewport.snap_enabled);
     })
     .unwrap();
 }
@@ -909,6 +914,7 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
                     &dir.join("workbench_composite.png"),
                 )
                 .unwrap();
+                phase_four::capture_compact(&mut app, &mut panes, &mut gpu, &mut text, &dir);
                 if mode == ViewportMode::TwoD {
                     let ws = app.workspace.as_mut().unwrap();
                     let id = ws.session().preview_scene().entities.iter()

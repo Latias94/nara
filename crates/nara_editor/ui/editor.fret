@@ -29,6 +29,9 @@ action editor_stop() = "nara.play.stop"
 action editor_trust() = "nara.project.trust"
 action editor_refresh_schema() = "nara.project.refresh_schema"
 action editor_save() = "nara.scene.save"
+action history_jump(Int) = "nara.scene.history_jump"
+action cycle_grid() = "nara.scene.cycle_grid"
+action cycle_angle() = "nara.scene.cycle_angle"
 action editor_undo() = "nara.scene.undo"
 action editor_redo() = "nara.scene.redo"
 action editor_keep_live_all() = "nara.live.keep_all"
@@ -47,6 +50,7 @@ action editor_duplicate() = "nara.editor.duplicate"
 action editor_rename() = "nara.editor.rename"
 
 // ---- Hierarchy Actions ----
+action hierarchy_drop(RowKey) = "nara.hierarchy.drop"
 action hierarchy_page(String) = "nara.hierarchy.page"
 action hierarchy_select(RowKey) = "nara.hierarchy.select"
 action hierarchy_toggle_fold(RowKey) = "nara.hierarchy.fold"
@@ -69,7 +73,10 @@ action inspector_commit_name() = "nara.inspector.commit_name"
 action inspector_apply_drafts() = "nara.inspector.apply_drafts"
 action inspector_cancel_drafts() = "nara.inspector.cancel_drafts"
 action inspector_collider_2d(String) = "nara.inspector.collider_2d"
-action inspector_assign_asset(String) = "nara.inspector.assign_asset"
+action inspector_pick_asset(String) = "nara.inspector.pick_asset"
+action inspector_choose_asset(String) = "nara.inspector.choose_asset"
+action inspector_clear_asset() = "nara.inspector.clear_asset"
+action inspector_asset_drop(String) = "nara.inspector.asset_drop"
 action inspector_float_toggle() = "nara.inspector.float_toggle"
 action inspector_pin_toggle() = "nara.inspector.pin_toggle"
 
@@ -89,6 +96,13 @@ action console_clear() = "nara.console.clear"
 action console_float_toggle() = "nara.console.float_toggle"
 
 // ---- Data Structs ----
+struct HistoryItem {
+    id: RowKey
+    label: String
+    steps: Int
+    enabled: Bool
+}
+
 struct DocumentTabItem {
     id: RowKey
     title: String
@@ -194,6 +208,9 @@ extern readonly scene_can_redo: Bool = "nara.scene.can_redo"
 extern readonly scene_dirty: Bool = "nara.scene.dirty"
 extern readonly scene_space: String = "nara.scene.space"
 extern readonly scene_projection: String = "nara.scene.projection"
+extern readonly history_rows: List<HistoryItem> = "nara.scene.history"
+extern readonly snap_grid_step: String = "nara.scene.snap_grid_step"
+extern readonly snap_angle_deg: String = "nara.scene.snap_angle_deg"
 extern readonly scene_snap: Bool = "nara.scene.snap"
 extern readonly editor_menus: List<studio::MenuItem> = "nara.scene.menus"
 extern readonly editor_tools: List<studio::ToolItem> = "nara.scene.tools"
@@ -235,6 +252,7 @@ extern readonly prefab_modal_detail: String = "nara.prefab.detail"
 extern readonly prefab_modal_blocked: Bool = "nara.prefab.blocked"
 
 // ---- Hierarchy Bindings ----
+extern readonly hierarchy_drag_kind: Int = "nara.hierarchy.drag_kind"
 extern readonly hierarchy_presets: List<studio::MenuItem> = "nara.hierarchy.presets"
 extern readonly context_x: Number = "nara.hierarchy.context_x"
 extern readonly context_y: Number = "nara.hierarchy.context_y"
@@ -257,6 +275,10 @@ extern readonly inspector_draft_count: Int = "nara.inspector.draft_count"
 extern readonly inspector_name_pending: Bool = "nara.inspector.name_pending"
 extern readonly inspector_cook_notice: String = "nara.inspector.cook_notice"
 extern readonly inspector_notice: String = "nara.inspector.notice"
+extern asset_picker_query: String = "nara.inspector.asset_picker_query"
+extern readonly asset_picker_field: String = "nara.inspector.asset_picker_field"
+extern readonly asset_picker_clear: Bool = "nara.inspector.asset_picker_clear"
+extern readonly asset_picker_options: List<String> = "nara.inspector.asset_picker_options"
 extern inspector_rows: List<InspectorRowItem> = "nara.inspector.rows"
 extern inspector_adding: Bool = "nara.inspector.adding"
 extern inspector_search: String = "nara.inspector.search"
@@ -463,8 +485,8 @@ component ViewportToolbar() wraps headless::Toolbar {
                 ViewportTool(item: item, active: item.id == editor_active_tool) as part item
             }
         }
+        spacer(1fr)
         if scene_mode == "3D" {
-            spacer(1fr)
             button(key: "space-toggle", skin: TabChipSkin(), a11y_label: "World / Local") {
                 on click => emit editor_toolbar_command(30u64)
                 text(scene_space, selectable: false)
@@ -473,10 +495,18 @@ component ViewportToolbar() wraps headless::Toolbar {
                 on click => emit editor_toolbar_command(29u64)
                 text(scene_projection, selectable: false)
             }
-            button(key: "snap-toggle", skin: TabChipSkin(active: scene_snap), a11y_label: "Snap") {
-                on click => emit editor_toolbar_command(32u64)
-                text("Snap", selectable: false)
-            }
+        }
+        button(key: "snap-toggle", skin: TabChipSkin(active: scene_snap), a11y_label: "Snap") {
+            on click => emit editor_toolbar_command(32u64)
+            text("Snap", selectable: false)
+        }
+        button(key: "snap-grid", skin: TabChipSkin(), pad_x: 4dp, a11y_label: "Cycle grid step") {
+            on click => emit cycle_grid()
+            text(scene_mode == "3D" ? f"{snap_grid_step}m" : f"{snap_grid_step}px", selectable: false)
+        }
+        button(key: "snap-angle", skin: TabChipSkin(), pad_x: 4dp, a11y_label: "Cycle rotation step") {
+            on click => emit cycle_angle()
+            text(snap_angle_deg, selectable: false)
         }
     }
 }
@@ -585,6 +615,10 @@ export component EditorHeader() {
             button(key: "redo-btn", skin: ActionButtonSkin(), disabled: !scene_can_redo, a11y_label: "Redo") {
                 on click => emit editor_redo()
                 Icon(glyph: $Icons.redo, size: 14dp, color: null, a11y: .decorative)
+            }
+            button(key: "history-toggle", skin: TabChipSkin(active: active_menu == 100u64), disabled: !project_open, a11y_label: "Undo history") {
+                on click => emit editor_menu_toggle(100u64)
+                text("History", selectable: false)
             }
             button(key: "palette-open", skin: ActionButtonSkin(), a11y_label: "Command Palette") {
                 on click => emit editor_palette_open()
@@ -716,6 +750,30 @@ export component ScenePane() {
                                         if let hint = entry.shortcut {
                                             text(hint, color: $Studio.text.muted, font_size: $Studio.font.size_sm, selectable: false)
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if active_menu == 100u64 {
+            stack(w: .fill, h: .fill) {
+                button(w: .fill, h: .fill, bg: #0000, a11y_label: "Dismiss history") {
+                    on click => emit editor_menu_toggle(0u64)
+                }
+                col(key: "history-panel", anchor: .top_end, w: min(268dp, 100vw), h: clamp(0dp, .fit, 100vh), bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
+                    text("Undo history", pad: 8dp, font_weight: 600, color: $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
+                    scroll_view(w: .fill, h: clamp(0dp, .fit, min(340dp, 100vh - 36dp)), axis: .y, overscroll: .contain) {
+                        col(w: .fill, pad: 4dp) {
+                            for entry in history_rows key entry.id {
+                                button(key: "history-entry", skin: ToolSkin(active: entry.steps == 0), w: .fill, h: 25dp, disabled: !entry.enabled, a11y_label: entry.label) {
+                                    on click => emit history_jump(entry.steps)
+                                    row(w: .fill, align_y: .center, hit: .none) {
+                                        text(entry.label, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: entry.steps == 0 ? $Studio.accent.text : $Studio.text.primary, selectable: false)
+                                        text(entry.steps == 0 ? "Current" : (entry.steps > 0 ? f"Redo +{entry.steps}" : f"Undo {entry.steps}"), font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
                                     }
                                 }
                             }
@@ -1025,6 +1083,15 @@ export component HierarchyPane() {
                 }
             }
         }
+        if hierarchy_lens_name == "spatial" {
+            row(key: "root-drop", w: .fill, h: 22dp, align_y: .center, pad_x: 8dp, bg: $Studio.surface.section, hit: .opaque, drop_kinds: hierarchy_drag_kind) {
+                when .drop_target { bg: $Studio.accent.subtle }
+                on drop => emit hierarchy_drop(0u64)
+                text("Scene root", font_size: $Studio.font.size_sm, selectable: false)
+                spacer(1fr)
+                text("Drop to unparent", color: $Studio.text.muted, font_size: $Studio.font.size_2xs, selectable: false)
+            }
+        }
         scroll_view(key: "hierarchy-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
             col(w: .fill, pad: $Studio.space.xs, gap: 1px) {
                 for row_item in hierarchy_rows key row_item.id {
@@ -1048,7 +1115,11 @@ export component HierarchyPane() {
                             if row_item.has_children {
                                 frame(w: 1dp * row_item.indent_px + 2px + 2 * $Studio.space.sm + ($env.pointer_coarse ? 44dp : 20dp), hit: .none)
                             }
-                            row(key: "entity-row", w: 1fr, h: .fill, hit: .opaque, a11y_label: row_item.label) {
+                            row(key: "entity-row", w: 1fr, h: .fill, hit: .opaque, a11y_label: row_item.label,
+                                draggable: hierarchy_lens_name == "spatial", drag_kind: hierarchy_drag_kind,
+                                drag_handle: row_item.id, drop_kinds: hierarchy_lens_name == "spatial" ? hierarchy_drag_kind : null) {
+                                on drop => emit hierarchy_drop(row_item.id)
+                                when .drop_target { bg: $Studio.accent.subtle }
                                 when .hover { bg: #FFFFFF0A }
                                 on click => emit hierarchy_select(row_item.id)
                                 on context_menu => {
@@ -1336,7 +1407,7 @@ export component InspectorPane() {
                             }
                         }
                     } else {
-                        col(w: .fill, gap: 2px) {
+                        col(w: .fill, h: clamp(24dp, .fit, .unbounded), gap: 2px) {
                             if item.kind == "vec2" {
                                 studio::Vec2Row(
                                     label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y,
@@ -1398,18 +1469,22 @@ export component InspectorPane() {
                                             } else if item.kind == "enum" {
                                                 EnumSelect(label: item.label, locked: item.read_only, options: item.options, choice <=> inspector_rows[index].choice)
                                             } else if item.kind == "asset" {
-                                                text(
-                                                    item.mixed ? "Mixed" : item.value_text,
-                                                    w: 1fr,
-                                                    truncate: true,
-                                                    font_family: $Studio.font.mono,
-                                                    font_size: $Studio.font.size_sm,
-                                                    color: $Studio.text.secondary,
-                                                    selectable: false,
-                                                )
-                                                button(skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: "Use selected asset") {
-                                                    on click => emit inspector_assign_asset(item.id)
-                                                    text("Use", selectable: false)
+                                                row(key: "asset-slot", w: 1fr, align_y: .center, hit: .opaque, drop_kinds: item.read_only ? null : assets_drag_kind, a11y_label: item.id) {
+                                                    on drop => emit inspector_asset_drop(item.id)
+                                                    when .drop_target { bg: $Studio.accent.subtle }
+                                                    text(
+                                                        item.mixed ? "Mixed" : item.value_text,
+                                                        w: 1fr,
+                                                        truncate: true,
+                                                        font_family: $Studio.font.mono,
+                                                        font_size: $Studio.font.size_sm,
+                                                        color: $Studio.text.secondary,
+                                                        selectable: false,
+                                                    )
+                                                    button(key: "asset-pick", skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: f"Pick {item.label}") {
+                                                        on click => emit inspector_pick_asset(item.id)
+                                                        text("Pick", selectable: false)
+                                                    }
                                                 }
                                             } else {
                                                 text_input(
@@ -1452,6 +1527,32 @@ export component InspectorPane() {
                                     color: $Studio.accent.text,
                                     selectable: false,
                                 )
+                            }
+                        }
+                        if item.kind == "asset" && item.id == asset_picker_field {
+                            col(w: .fill, h: 126dp, gap: 3dp, pad: 4dp, bg: $Studio.surface.section) {
+                                row(w: .fill, gap: 4dp, align_y: .center) {
+                                    text_input(key: "asset-query", skin: SmallInputSkin, value <=> asset_picker_query using .change, placeholder: "Search assets…", a11y_label: "Search compatible assets")
+                                    if asset_picker_clear {
+                                        button(key: "asset-clear", skin: ActionButtonSkin(), a11y_label: "Clear asset") {
+                                            on click => emit inspector_clear_asset()
+                                            text("Clear", selectable: false)
+                                        }
+                                    }
+                                }
+                                scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
+                                    col(w: .fill) {
+                                        if len(asset_picker_options) == 0 {
+                                            text("No compatible assets", color: $Studio.text.muted, font_size: $Studio.font.size_sm, selectable: false)
+                                        }
+                                        for path in asset_picker_options key path {
+                                            button(key: "asset-option", skin: ToolSkin(), w: .fill, h: 23dp, a11y_label: path) {
+                                                on click => emit inspector_choose_asset(path)
+                                                text(path, w: 1fr, truncate: true, selectable: false)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

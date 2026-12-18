@@ -305,14 +305,7 @@ impl DocumentWorkspace {
                             .values()
                             .any(|session| session.document.has_disk_conflict())
                 }),
-            label: Some(
-                if entry.pair.is_some() {
-                    "Apply Prefab Override"
-                } else {
-                    entry.patch().label()
-                }
-                .into(),
-            ),
+            label: Some(entry.label().into()),
             depth: steps.iter().filter(|step| step.is_step()).count(),
         }
     }

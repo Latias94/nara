@@ -607,6 +607,29 @@ impl EditorSession {
                 .is_some_and(|gesture| gesture.changed(&self.document.scene))
     }
 
+    /// Chronological labels and the number of applied steps in this window.
+    /// Like undo and redo, skip satisfied edits while retaining paired boundaries.
+    pub fn history_window(&self, limit: usize) -> (Vec<&'static str>, usize) {
+        let (past, future) = self.history.entries.split_at(self.history.cursor);
+        let mut labels: Vec<_> = past
+            .iter()
+            .rev()
+            .filter(|entry| entry.is_step())
+            .take(limit)
+            .map(|entry| entry.label())
+            .collect();
+        labels.reverse();
+        let cursor = labels.len();
+        labels.extend(
+            future
+                .iter()
+                .filter(|entry| entry.is_step())
+                .take(limit)
+                .map(|entry| entry.label()),
+        );
+        (labels, cursor)
+    }
+
     pub fn can_undo(&self) -> bool {
         self.gesture.is_none() && self.history_index(false).is_some()
     }

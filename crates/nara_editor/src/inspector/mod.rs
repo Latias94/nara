@@ -1,3 +1,4 @@
+mod assets;
 mod color;
 mod controls;
 mod drafts;
@@ -40,6 +41,7 @@ struct BoundField {
     expected: Vec<Option<ComponentValue>>,
     override_edit: Option<PrefabFieldOverride>,
     kind: FieldWidgetKind,
+    read_only: bool,
     initial_text: String,
     bool_value: bool,
 }
@@ -76,6 +78,8 @@ impl BoundField {
 #[derive(Default)]
 pub struct InspectorPanel {
     shape_override: Option<PrefabFieldOverride>,
+    active_asset_picker: Option<String>,
+    last_picker_query: String,
     last_assets: Option<(crate::workspace::AssetRevision, u64)>,
     collapsed_sections: BTreeSet<ComponentTypeId>,
     fields: HashMap<String, BoundField>,
@@ -97,6 +101,15 @@ pub struct InspectorPanel {
 
 impl InspectorPanel {
     pub fn seed(store: &mut DataStore) {
+        set_i64(
+            store,
+            "nara.assets.drag_kind",
+            crate::panels::assets::ASSET_DRAG_KIND,
+        );
+        set_str(store, "nara.inspector.asset_picker_query", "");
+        set_str(store, "nara.inspector.asset_picker_field", "");
+        set_bool(store, "nara.inspector.asset_picker_clear", false);
+        set_value(store, "nara.inspector.asset_picker_options", list([]));
         set_bool(store, "nara.inspector.empty", true);
         set_str(store, "nara.inspector.title", "Inspector");
         set_str(store, "nara.inspector.subtitle", "");
@@ -204,6 +217,12 @@ impl InspectorPanel {
             && self.last_live_count == live_count
             && self.last_assets == Some(assets)
             && self.last_property_query == property_query
+            && self.last_picker_query
+                == crate::panels::get_str(store, "nara.inspector.asset_picker_query")
+                    .unwrap_or_default()
+            && self.active_asset_picker.as_deref().unwrap_or_default()
+                == crate::panels::get_str(store, "nara.inspector.asset_picker_field")
+                    .unwrap_or_default()
         {
             return;
         }
@@ -225,6 +244,7 @@ impl InspectorPanel {
         if self.selection_snapshot.as_ref() != Some(&selection) {
             // Retire mounted row controls (including open overlays) only on target changes.
             self.target_generation += 1;
+            self.active_asset_picker = None;
             set_bool(store, "nara.inspector.adding", false);
             set_str(store, "nara.inspector.search", "");
             set_str(store, "nara.inspector.notice", "");
@@ -433,6 +453,7 @@ impl InspectorPanel {
                         _ if !mixed => expected.first().and_then(Option::as_ref),
                         _ => None,
                     };
+                    let declared_shape = shape;
                     let shape = match shape {
                         ComponentValueShape::Optional { value }
                             if expected
@@ -529,7 +550,12 @@ impl InspectorPanel {
                             key,
                             version,
                             field: Rc::new(field.schema.clone()),
-                            shape: shape.clone(),
+                            shape: if widget_kind == FieldWidgetKind::Asset {
+                                declared_shape
+                            } else {
+                                shape
+                            }
+                            .clone(),
                         };
                         self.fields.insert(
                             row_id.clone(),
@@ -539,6 +565,7 @@ impl InspectorPanel {
                                 expected,
                                 override_edit,
                                 kind: widget_kind,
+                                read_only,
                                 initial_text: value_text.clone(),
                                 bool_value,
                             },
@@ -654,6 +681,7 @@ impl InspectorPanel {
             });
         }
 
+        self.sync_picker(store, workspace, &ui_rows);
         set_value(store, "nara.inspector.rows", list(ui_rows));
 
         let add_opts = AddComponent::options(session, &rows_ref);
@@ -739,70 +767,6 @@ impl InspectorPanel {
             }
         }
         !targets.is_empty() && workspace.apply(shape.switch(targets))
-    }
-
-    pub fn assign_selected_asset(&mut self, row_id: &str, workspace: &mut Workspace) -> bool {
-        let Some(bound) = self
-            .fields
-            .get(row_id)
-            .filter(|b| b.kind == FieldWidgetKind::Asset)
-        else {
-            workspace.warn(format!(
-                "{row_id} is not an available asset slot for the current shape or selection"
-            ));
-            return false;
-        };
-        let Some(rows) = self
-            .current_selection(workspace.session())
-            .and_then(|s| s.rows(workspace.session()))
-        else {
-            workspace.warn(target::CHANGED);
-            return false;
-        };
-        let Some(selected) = workspace.selected_asset.clone() else {
-            workspace.warn("Select an asset in Assets first");
-            return false;
-        };
-        let Some(asset) = workspace.project.asset_reference(&selected) else {
-            workspace.warn("Selected asset is missing from the asset index");
-            return false;
-        };
-        let value = if bound.target.key.component.as_str() == Collider3dSource::COMPONENT_ID {
-            let Some(kind) = ColliderProduct::common(
-                rows.iter()
-                    .map(|row| row.components.get(&bound.target.key.component)?.value()),
-            ) else {
-                workspace.warn("Select colliders that use the same kind of mesh product");
-                return false;
-            };
-            match workspace
-                .project
-                .collider_product(asset.id, kind)
-                .and_then(|product| product.encode().map_err(|error| error.to_string()))
-            {
-                Ok(value) => value,
-                Err(error) => {
-                    workspace.warn(format!("Cannot assign collider geometry · {error}"));
-                    return false;
-                }
-            }
-        } else {
-            ComponentValue::AssetReference(asset.id)
-        };
-        match bound
-            .target
-            .command(workspace.session(), &bound.expected, value)
-        {
-            Ok(Some(cmd)) => {
-                let decl = EditorCommand::DeclareAsset(asset);
-                workspace.apply(EditorCommand::Batch(vec![decl, cmd]))
-            }
-            Ok(None) => false,
-            Err(error) => {
-                workspace.warn(error);
-                false
-            }
-        }
     }
 
     fn override_for(&self, row_id: &str) -> Option<PrefabFieldOverride> {

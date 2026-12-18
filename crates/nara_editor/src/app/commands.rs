@@ -5,7 +5,7 @@ impl EditorApp {
             return false;
         };
         let spatial = self.viewport.mode == crate::viewport::ViewportMode::ThreeD;
-        if (spatial && cmd_id == TOOL_BRUSH) || (!spatial && cmd_id == CMD_SNAP) {
+        if spatial && cmd_id == TOOL_BRUSH {
             return false;
         }
         if !action.enabled(self.workspace.as_ref(), self.inspector_panel.has_drafts())
@@ -174,7 +174,7 @@ impl EditorApp {
             Command::ToggleProjection => changed = self.viewport.toggle_projection(),
             Command::ToggleSpace => changed = self.viewport.toggle_space(),
             Command::ToggleSnap => {
-                self.viewport.snap_3d = !self.viewport.snap_3d;
+                self.viewport.snap_enabled = !self.viewport.snap_enabled;
                 changed = true;
             }
             Command::ToggleGrid => {
