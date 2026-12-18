@@ -373,8 +373,8 @@ fn value_impl(
         .flat_map(|case| case.fields.iter().map(|field| &field.ty))
         .collect();
     let shapes = cases.iter().map(|case| case.shape(support));
-    let shape = if tagged {
-        quote!(#support::ComponentValueShape::enum_variants([#(#shapes),*]))
+    let value_shape_body = if tagged {
+        quote!(::core::result::Result::Ok(#support::ComponentValueShape::enum_variants([#(#shapes),*])))
     } else {
         quote!(#(#shapes)*)
     };
@@ -418,7 +418,7 @@ fn value_impl(
             const HAS_NESTED_OPTION: bool = false #(|| <#types as #support::SchemaValue>::HAS_NESTED_OPTION)*;
 
             fn value_shape() -> ::core::result::Result<#support::ComponentValueShape, #support::ComponentCodecError> {
-                ::core::result::Result::Ok(#shape)
+                #value_shape_body
             }
 
             fn encode(&self) -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError> {
@@ -644,21 +644,21 @@ impl Case {
             Style::Named => {
                 let members = self.fields.iter().map(|field| {
                     let id = &field.id;
-                    let shape = field_shape(field, support);
+                    let shape_fn = field_shape_fn(field, support);
                     let default = field_default(field, support, None);
                     let choices = field.metadata.choices.as_deref().unwrap_or_default();
                     quote!(#support::MemberDescriptor {
                         id: #id,
-                        shape: || ::core::result::Result::Ok(#shape),
+                        shape: #shape_fn,
                         default: || ::core::result::Result::Ok(#default),
                         choices: &[#(#choices),*],
                     })
                 });
-                let record = quote!(#support::record_shape(&[#(#members),*])?);
+                let record = quote!(#support::record_shape(&[#(#members),*]));
                 if self.tag.is_none() {
                     return record;
                 }
-                quote!(::core::option::Option::Some(#record))
+                quote!(::core::option::Option::Some(#record?))
             }
         };
         let name = self.variant_name();

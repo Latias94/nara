@@ -387,6 +387,22 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         &support,
     );
 
+    let build_fields = quote! {
+        #support::component_fields(
+            schema, &[#(#field_schemas),*], &|index| {
+                ::core::result::Result::Ok(match index {
+                    #(#field_defaults,)*
+                    _ => ::core::option::Option::None,
+                })
+            },
+        )
+    };
+    let finish_schema = if authoring_initial.is_empty() && validator.is_none() {
+        build_fields
+    } else {
+        quote!(::core::result::Result::Ok(#build_fields? #authoring_initial #validator))
+    };
+
     Ok(quote! {
         #finite_literal_checks
         #asset_demand_checks
@@ -401,16 +417,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
                     #primary_alias, &[#(#aliases),*], &[#(#component_capability_tokens),*],
                     &[#(#tombstone_values),*],
                 )? #group #attributes;
-                ::core::result::Result::Ok(#support::component_fields(
-                    schema, &[#(#field_schemas),*], &|index| {
-                        ::core::result::Result::Ok(match index {
-                            #(#field_defaults,)*
-                            _ => ::core::option::Option::None,
-                        })
-                    },
-                )?
-                #authoring_initial
-                #validator)
+                #finish_schema
             }
 
             #schema_cache
@@ -1154,7 +1161,7 @@ fn validate_field_subset(field: &[Capability], component: &[Capability], span: S
 
 fn field_schema(field: &PersistentField, support: &TokenStream2) -> TokenStream2 {
     let ty = &field.ty;
-    let shape = field_shape(field, support);
+    let shape_fn = field_shape_fn(field, support);
     let id = &field.id;
     let primary_alias = &field.aliases[0];
     let aliases = &field.aliases[1..];
@@ -1175,10 +1182,29 @@ fn field_schema(field: &PersistentField, support: &TokenStream2) -> TokenStream2
             aliases: &[#(#aliases),*],
             capabilities: &[#(#capabilities),*],
             hint: #hint,
-            shape: || ::core::result::Result::Ok(#shape),
+            shape: #shape_fn,
             metadata: |field| ::core::result::Result::Ok(field #metadata),
         }
     }
+}
+
+fn field_shape_fn(field: &PersistentField, support: &TokenStream2) -> TokenStream2 {
+    let ty = &field.ty;
+    if field.asset_demand.is_none() && field.range.is_none() {
+        return quote!(<#ty as #support::SchemaValue>::value_shape);
+    }
+    if field.range.is_none()
+        && let Some((demand, span)) = field.asset_demand
+    {
+        let demand = demand.tokens(support);
+        return quote_spanned! {span=>
+            || <#ty as #support::SchemaValue>::value_shape()?
+                .with_asset_reference_demand(#demand)
+                .map_err(|error| #support::ComponentCodecError::Message(error.to_string()))
+        };
+    }
+    let shape = field_shape(field, support);
+    quote!(|| ::core::result::Result::Ok(#shape))
 }
 
 fn field_shape(field: &PersistentField, support: &TokenStream2) -> TokenStream2 {
