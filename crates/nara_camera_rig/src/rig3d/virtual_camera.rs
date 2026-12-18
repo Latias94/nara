@@ -229,7 +229,7 @@ fn advance_brains(
 ) {
     if brains.is_empty() {
         // Consume timeline edges even when no brain is present to receive them.
-        cuts.for_each::<false>(|_| {});
+        cuts.discard::<false>();
         return;
     }
     index_shots(&shots, &mut index);
@@ -255,6 +255,10 @@ pub(super) fn queue_fixed_timeline_cuts(
     mut cuts: CameraCutReader,
     mut index: Local<ShotIndex>,
 ) {
+    if brains.is_empty() {
+        cuts.discard::<true>();
+        return;
+    }
     let mut indexed = false;
     cuts.for_each::<true>(|cut| {
         if !indexed {

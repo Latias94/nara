@@ -48,7 +48,7 @@ use ducking::{BusFader, BusFaderControl, DuckingInput};
 pub use sends::{AudioSendId, MAX_SEND_TRACKS, ReverbSendConfig, SendPoolConfig};
 use sends::{SendPool, SendRouteControls, SendTap};
 pub use voice::AudioClockMode;
-pub(super) use voice::RoutedVoice;
+pub(super) use voice::{RoutedVoice, VoiceActivity};
 use voice::{ClockGate, PauseGate, VoiceConfig, VoiceSlots};
 
 /// Maximum number of buses below master, including the three built-in buses.
@@ -216,7 +216,7 @@ pub enum AudioError {
     InvalidPitch,
     #[error("pan must be finite and between -1.0 and 1.0")]
     InvalidPan,
-    #[error("audio variation needs finite, non-negative jitter and ordered ranges")]
+    #[error("audio variation needs finite, non-negative jitter and cooldown, and ordered ranges")]
     InvalidVariation,
     #[error(
         "bus ducking requires distinct buses, a non-negative finite threshold, and gain in 0.0..=1.0"
@@ -231,6 +231,7 @@ pub enum AudioError {
 pub struct AudioMixer {
     backend: OutputBackend,
     pub(crate) manual_delta: Duration,
+    pub(super) cue_time: Duration,
     master: BusMix,
     master_limiter: LookaheadLimiterHandle,
     buses: BTreeMap<AudioBusId, AudioBus>,
@@ -325,6 +326,7 @@ impl AudioMixer {
             paused: Arc::default(),
             clock: Arc::default(),
             manual_delta: Duration::ZERO,
+            cue_time: Duration::ZERO,
             random: AudioRandom::default(),
             bgm: None,
             device_error: None,
@@ -366,9 +368,13 @@ impl AudioMixer {
     /// output device. Mock hosts already supply it through advance_mock.
     pub fn advance_logical(&mut self, delta: Duration) {
         self.manual_delta = self.manual_delta.saturating_add(delta);
+        self.cue_time = self.cue_time.saturating_add(delta);
     }
 
     pub(super) fn advance_clock(&mut self, elapsed: Duration, clock: AudioClockMode) {
+        if clock == AudioClockMode::Gameplay {
+            self.cue_time = self.cue_time.saturating_add(elapsed);
+        }
         let _ = self.sync_dsp();
         if self.output() == AudioOutput::Mock
             && (clock == AudioClockMode::Gameplay

@@ -107,6 +107,7 @@ impl RayPickQuery2d {
     }
 
     /// Picks submitted geometry from a successfully rendered 2D view, including an offscreen image.
+    /// Eligibility is frozen at submission. Despawned entities are skipped in painter order.
     /// Use the physical target and stamp from the render report or image lease, and pass
     /// pixels in the final output, including any canvas scale and letterboxing.
     #[must_use]

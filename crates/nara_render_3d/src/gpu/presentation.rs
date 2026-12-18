@@ -3,11 +3,12 @@ use super::{
     instances::InstanceTable,
 };
 use crate::presented_meshes::MeshSnapshot;
-use nara_ecs::World;
+use nara_ecs::{CachedQuery, Entity, EntityHashMap, World};
 use nara_render_core::{
     PresentedMeshDraw, PresentedMeshes3d, RenderFramePacket, RenderPresentationStamp, RenderTarget,
-    RenderViewId, ViewDraws, gpu::TargetPresentations,
+    RenderViewId, ViewDraws, gpu::TargetPresentations, runtime_integration::PresentedMeshPick3d,
 };
+use nara_render_data::Pickable3d;
 use std::{collections::HashMap, sync::Arc};
 
 type TargetStamp = (RenderTarget, RenderPresentationStamp);
@@ -15,12 +16,25 @@ type TargetStamp = (RenderTarget, RenderPresentationStamp);
 #[derive(Default)]
 pub(super) struct MeshPresentation {
     enabled: bool,
+    markers: CachedQuery<(Entity, &'static Pickable3d)>,
+    pickable: EntityHashMap<PresentedMeshPick3d>,
     recorded: HashMap<TargetStamp, ViewDraws>,
 }
 
 impl MeshPresentation {
     pub(super) fn set_enabled(&mut self, world: &World) {
         self.enabled = world.contains_resource::<PresentedMeshes3d>();
+        // Presentation can lag extraction by several frames. Copy eligibility before recording.
+        self.pickable.clear();
+        if self.enabled {
+            for (entity, mode) in self.markers.iter(world) {
+                let precision = match mode {
+                    Pickable3d::Bounds => PresentedMeshPick3d::Bounds,
+                    Pickable3d::Triangles => PresentedMeshPick3d::Triangles,
+                };
+                self.pickable.insert(entity, precision);
+            }
+        }
     }
 
     pub(super) fn abort_recording(&mut self) {
@@ -57,7 +71,7 @@ impl MeshPresentation {
             {
                 return None;
             }
-            Some(PresentedMeshDraw::new(
+            let mesh = PresentedMeshDraw::new(
                 draw.entity,
                 Arc::clone(&draw.mesh.0),
                 draw.transform,
@@ -65,7 +79,8 @@ impl MeshPresentation {
                 instances.materials.get(draw.material).alpha_mode(),
                 draw.double_sided,
                 instances.data[slot].lod_fade(),
-            ))
+            );
+            Some(mesh.with_pickable(self.pickable.get(&draw.entity).copied()))
         });
         views.insert(view, draws.collect());
     }
@@ -91,6 +106,8 @@ impl MeshPresentation {
     }
 
     pub(super) fn detach(&mut self, world: &World) {
+        self.markers.clear();
+        self.pickable.clear();
         self.recorded.clear();
         if let Some(presented) = world.get_resource::<PresentedMeshes3d>() {
             presented.clear();

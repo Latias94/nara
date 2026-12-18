@@ -132,6 +132,53 @@ fn explicit_2d_cut_overrides_the_brain_blend_and_respects_channels() {
 }
 
 #[test]
+fn cuts_without_a_2d_brain_expire_before_the_next_tick() {
+    use nara_animation::{AnimationPlugin, timeline::TimelinePlugin};
+    use nara_app::SimClock;
+    use nara_asset::AssetPlugin;
+    use nara_camera_rig::{CameraBrain2d, VirtualCamera2d};
+
+    for (clock, fresh) in [
+        (SimClock::Fixed, false),
+        (SimClock::Fixed, true),
+        (SimClock::Virtual, false),
+        (SimClock::Virtual, true),
+    ] {
+        let mut app = app(false);
+        app.add_plugins((AssetPlugin, AnimationPlugin, TimelinePlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let preferred = world
+            .spawn((
+                VirtualCamera2d {
+                    priority: 1,
+                    ..Default::default()
+                },
+                Transform2d::IDENTITY,
+            ))
+            .id();
+        let cut = world
+            .spawn((VirtualCamera2d::default(), Transform2d::IDENTITY))
+            .id();
+        super::schedule_cut(world, cut, clock);
+        advance(&mut app, 0);
+        advance(&mut app, 20);
+        super::assert_cut_buffered(&app, clock);
+        let output = app
+            .world_mut()
+            .unwrap()
+            .spawn((image_camera(100.0), CameraBrain2d::default()))
+            .id();
+        if fresh {
+            super::schedule_cut(app.world_mut().unwrap(), cut, clock);
+        }
+        advance(&mut app, 20);
+        let active = app.world().get::<CameraBrain2d>(output).unwrap().active();
+        assert_eq!(active, Some(if fresh { cut } else { preferred }));
+    }
+}
+
+#[test]
 fn fixed_timeline_cut_survives_batches_without_2d_presentation() {
     use nara_animation::{AnimationPlugin, timeline::TimelinePlugin};
     use nara_asset::AssetPlugin;

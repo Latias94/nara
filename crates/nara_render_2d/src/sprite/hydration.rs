@@ -200,7 +200,7 @@ fn merge_source_field<T: Clone + PartialEq>(mut current: Mut<'_, T>, applied: &m
     }
 }
 
-fn authored_sprite(source: &SpriteSource) -> Sprite {
+pub(super) fn authored_sprite(source: &SpriteSource) -> Sprite {
     let scale_mode = source.slice.map_or(SpriteScaleMode::Stretch, |slice| {
         SpriteScaleMode::Sliced(NineSlice::new(slice.x, slice.y, slice.z, slice.w))
     });

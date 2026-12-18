@@ -3,11 +3,11 @@ use nara_animation::{
     SPRITE_COMPONENT_ID,
 };
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_core::{Color, Vec2};
+use nara_core::{Color, Vec2, Vec4};
 use nara_ecs::{DetectChangesMut, Entity, World};
 use nara_scene::components::SpriteSource;
 
-use super::Sprite;
+use super::{Sprite, SpriteAnchor, TextureRegion};
 
 #[cfg(test)]
 #[path = "../../tests/unit/sprite/property_animation/tests.rs"]
@@ -17,6 +17,9 @@ const ID: PluginId = PluginId::new("nara.sprite-property-animation");
 const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime);
 
 /// Registers typed `nara.Sprite` properties for animation players, graphs, and tweens.
+/// Use Bool for `flip_x` and `flip_y`, I64 in the i32 range for `layer` and `sort_key`,
+/// and Vec2 for the normalized `anchor`. The optional `texture_region` is one Vec4 of
+/// normalized (min.x, min.y, size.x, size.y). A zero vector restores an absent region.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpritePropertyAnimationPlugin;
 
@@ -61,13 +64,38 @@ impl Plugin for SpritePropertyAnimationPlugin {
 enum SpriteField {
     Size(Vec2),
     Tint(Color),
+    FlipX(bool),
+    FlipY(bool),
+    Layer(i32),
+    SortKey(i32),
+    Anchor(Vec2),
+    TextureRegion(Option<TextureRegion>),
 }
 
 fn sprite_field(field: Option<&str>, value: &KeyframeValue) -> Result<Option<SpriteField>, ()> {
     let field = match (field, value) {
         (Some("size"), KeyframeValue::Vec2(size)) => SpriteField::Size(*size),
         (Some("tint"), KeyframeValue::Color(tint)) => SpriteField::Tint(*tint),
-        (Some("size" | "tint"), _) => return Err(()),
+        (Some("flip_x"), KeyframeValue::Bool(x)) => SpriteField::FlipX(*x),
+        (Some("flip_y"), KeyframeValue::Bool(y)) => SpriteField::FlipY(*y),
+        (Some("layer"), KeyframeValue::I64(layer)) => {
+            SpriteField::Layer(i32::try_from(*layer).map_err(|_| ())?)
+        }
+        (Some("sort_key"), KeyframeValue::I64(key)) => {
+            SpriteField::SortKey(i32::try_from(*key).map_err(|_| ())?)
+        }
+        (Some("anchor"), KeyframeValue::Vec2(anchor)) if anchor.is_finite() => {
+            SpriteField::Anchor(*anchor)
+        }
+        (Some("texture_region"), KeyframeValue::Vec4(uv)) => {
+            let region = TextureRegion::new(Vec2::new(uv.x, uv.y), Vec2::new(uv.z, uv.w));
+            if *uv != Vec4::ZERO && !region.is_valid_uv() {
+                return Err(());
+            }
+            SpriteField::TextureRegion((*uv != Vec4::ZERO).then_some(region))
+        }
+        (Some("size" | "tint" | "flip_x" | "flip_y" | "layer" | "sort_key"), _)
+        | (Some("anchor" | "texture_region"), _) => return Err(()),
         _ => return Ok(None),
     };
     Ok(Some(field))
@@ -78,19 +106,29 @@ fn read_sprite_rest(
     entity: Entity,
     field: SpriteField,
 ) -> Result<KeyframeValue, PropertyAnimationError> {
-    let (size, tint) =
-        if let Some(sprite) = world.get::<Sprite>(entity) {
-            (sprite.size, sprite.material.tint)
-        } else {
-            // Hydration seeds both fields from the source before the prepared writer can commit.
-            let source = world.get::<SpriteSource>(entity).ok_or(
-                PropertyAnimationError::MissingComponent(SPRITE_COMPONENT_ID),
-            )?;
-            (source.size, source.tint)
-        };
+    let hydrated;
+    let sprite = if let Some(sprite) = world.get::<Sprite>(entity) {
+        sprite
+    } else {
+        let source = world.get::<SpriteSource>(entity).ok_or(
+            PropertyAnimationError::MissingComponent(SPRITE_COMPONENT_ID),
+        )?;
+        hydrated = super::hydration::authored_sprite(source);
+        &hydrated
+    };
     Ok(match field {
-        SpriteField::Size(_) => KeyframeValue::Vec2(size),
-        SpriteField::Tint(_) => KeyframeValue::Color(tint),
+        SpriteField::Size(_) => KeyframeValue::Vec2(sprite.size),
+        SpriteField::Tint(_) => KeyframeValue::Color(sprite.material.tint),
+        SpriteField::FlipX(_) => KeyframeValue::Bool(sprite.flip_x),
+        SpriteField::FlipY(_) => KeyframeValue::Bool(sprite.flip_y),
+        SpriteField::Layer(_) => KeyframeValue::I64(sprite.layer.into()),
+        SpriteField::SortKey(_) => KeyframeValue::I64(sprite.sort_key.into()),
+        SpriteField::Anchor(_) => KeyframeValue::Vec2(sprite.anchor.normalized),
+        SpriteField::TextureRegion(_) => KeyframeValue::Vec4(
+            sprite.texture_region.map_or(Vec4::ZERO, |uv| {
+                Vec4::new(uv.min.x, uv.min.y, uv.size.x, uv.size.y)
+            }),
+        ),
     })
 }
 
@@ -120,6 +158,20 @@ fn prepare_sprite(
                 SpriteField::Tint(tint) => sprite
                     .map_unchanged(|sprite| &mut sprite.material.tint)
                     .set_if_neq(tint),
+                SpriteField::FlipX(x) => sprite.map_unchanged(|s| &mut s.flip_x).set_if_neq(x),
+                SpriteField::FlipY(y) => sprite.map_unchanged(|s| &mut s.flip_y).set_if_neq(y),
+                SpriteField::Layer(layer) => sprite
+                    .map_unchanged(|s| &mut s.layer)
+                    .set_if_neq(layer),
+                SpriteField::SortKey(key) => sprite
+                    .map_unchanged(|s| &mut s.sort_key)
+                    .set_if_neq(key),
+                SpriteField::Anchor(normalized) => sprite
+                    .map_unchanged(|s| &mut s.anchor)
+                    .set_if_neq(SpriteAnchor { normalized }),
+                SpriteField::TextureRegion(region) => sprite
+                    .map_unchanged(|s| &mut s.texture_region)
+                    .set_if_neq(region),
             };
         }
     })))

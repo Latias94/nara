@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 use nara_app::{
     App, CoreStage, FixedUpdateSet, RuntimeControl, RuntimeControlRequestResult, RuntimeInstance,
@@ -30,6 +32,19 @@ use nara_scene::spatial::{
 
 const CLIP_ID: &str = "0193a100-1111-7000-8000-000000000001";
 const STEP: Duration = Duration::from_millis(20);
+
+// Bound asynchronous asset polling even on hosts without a native monotonic clock.
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_budget() -> impl FnMut() -> bool {
+    let start = Instant::now();
+    move || start.elapsed() < Duration::from_secs(5)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn poll_budget() -> impl FnMut() -> bool {
+    let mut remaining = 0..250;
+    move || remaining.next().is_some()
+}
 
 #[test]
 fn authored_sources_hydrate_and_use_the_existing_transport() {
@@ -201,9 +216,9 @@ fn authored_autoplay_recovers_from_request_and_decode_failures_after_remounts() 
         .get_mut::<AudioPlayback>(stopped)
         .unwrap()
         .stop();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut can_poll = poll_budget();
     while state(app.world(), entity) != PlaybackState::Playing {
-        assert!(Instant::now() < deadline, "the remounted clip did not play");
+        assert!(can_poll(), "the remounted clip did not play");
         app.update_with_delta(Duration::ZERO).unwrap();
         app.step_fixed(STEP).unwrap();
         std::thread::yield_now();
@@ -268,12 +283,9 @@ fn same_clip_request_error_observes_pending_play_and_stop() {
     assert!(playback.error().is_none());
 
     install_clip_source(&mut app, clip, RuntimeAssetMode::Source, &bytes);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut can_poll = poll_budget();
     while state(app.world(), play) != PlaybackState::Playing {
-        assert!(
-            Instant::now() < deadline,
-            "the pending play did not recover"
-        );
+        assert!(can_poll(), "the pending play did not recover");
         app.step_fixed(STEP).unwrap();
         app.update_with_delta(Duration::ZERO).unwrap();
         std::thread::yield_now();
@@ -453,12 +465,9 @@ fn authored_autoplay_retries_corrected_settings_and_respects_manual_transport() 
         });
     });
     world.get_mut::<AudioPlayback>(entity).unwrap().play();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut can_poll = poll_budget();
     while state(app.world(), entity) != PlaybackState::Playing {
-        assert!(
-            Instant::now() < deadline,
-            "the retired clip did not reload after play"
-        );
+        assert!(can_poll(), "the retired clip did not reload after play");
         app.step_fixed(STEP).unwrap();
         app.update_with_delta(Duration::ZERO).unwrap();
         std::thread::yield_now();
@@ -1671,6 +1680,80 @@ fn clip_bank_round_robins_distinct_handles_and_samples_repeatable_ranges() {
 }
 
 #[test]
+fn bank_cooldown_uses_successful_starts_and_preserves_selection() {
+    let first = allocate_anonymous_handle().unwrap();
+    let second = allocate_anonymous_handle().unwrap();
+    let mut clips = Assets::default();
+    clips.insert(first, tone(500));
+    clips.insert(second, tone(10));
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut bank = AudioClipBank::new([first, second]).with_cooldown_secs(0.1);
+    let long = bank.play_one_shot(&mut mixer, &clips).unwrap().unwrap();
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_none());
+    mixer.advance_mock(Duration::from_millis(99));
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_none());
+    mixer.advance_mock(Duration::from_millis(1));
+    let short = bank.play_one_shot(&mut mixer, &clips).unwrap().unwrap();
+    mixer.advance_mock(Duration::from_millis(30));
+    assert!(long.is_playing());
+    assert!(short.is_finished());
+    for invalid in [-1.0, f32::NAN, f32::INFINITY] {
+        bank.cooldown_secs = invalid;
+        assert!(matches!(
+            bank.play_one_shot(&mut mixer, &clips),
+            Err(AudioError::InvalidVariation)
+        ));
+    }
+}
+
+#[test]
+fn missing_clips_and_failed_routes_do_not_consume_bank_limits() {
+    let missing = allocate_anonymous_handle().unwrap();
+    let ready = allocate_anonymous_handle().unwrap();
+    let mut clips = Assets::default();
+    clips.insert(ready, tone(100));
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut bank = AudioClipBank::new([missing, ready])
+        .with_cooldown_secs(1.0)
+        .with_max_polyphony(1)
+        .with_bus("missing");
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_none());
+    assert!(matches!(
+        bank.play_one_shot(&mut mixer, &clips),
+        Err(AudioError::UnknownBus(_))
+    ));
+    bank.bus = AudioBusId::SFX;
+    clips.insert(missing, tone(100));
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_some());
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_none());
+}
+
+#[test]
+fn bank_slots_follow_voices_through_handle_drop_stop_and_completion() {
+    let clip = allocate_anonymous_handle().unwrap();
+    let mut clips = Assets::default();
+    clips.insert(clip, tone(100));
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut bank = AudioClipBank::new([clip]).with_max_polyphony(2);
+    let first = bank.play_one_shot(&mut mixer, &clips).unwrap().unwrap();
+    drop(bank.play_one_shot(&mut mixer, &clips).unwrap().unwrap());
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_none());
+    first.stop();
+    assert_eq!(first.state(), PlaybackState::Stopped);
+    let next = bank.play_one_shot(&mut mixer, &clips).unwrap().unwrap();
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_none());
+    mixer.advance_mock(Duration::from_millis(150));
+    assert!(next.is_finished());
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_some());
+    let mut muted = AudioClipBank::new([clip]).with_max_polyphony(0);
+    assert!(muted.play_one_shot(&mut mixer, &clips).unwrap().is_none());
+    let mut unlimited = AudioClipBank::new([clip]);
+    for _ in 0..4 {
+        assert!(unlimited.play_one_shot(&mut mixer, &clips).unwrap().is_some());
+    }
+}
+
+#[test]
 fn clip_bank_plays_resident_clips_without_stalling_on_a_missing_handle() {
     let missing = allocate_anonymous_handle().unwrap();
     let ready = allocate_anonymous_handle().unwrap();
@@ -2037,16 +2120,13 @@ fn authored_clip_waiters_resume_when_the_same_mount_becomes_resident() {
     world.get_mut::<AudioPlayback>(manual).unwrap().play();
     app.step_fixed(STEP).unwrap();
     let clip = app.world().get::<AudioPlayer>(autoplay).unwrap().clip;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut can_poll = poll_budget();
     loop {
         let load = app.world().resource::<AssetStates>().state(clip.id());
         if load.is_some_and(|state| matches!(state.load_state(), LoadState::NotResident { .. })) {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "clip load never deferred: {load:?}"
-        );
+        assert!(can_poll(), "clip load never deferred: {load:?}");
         app.step_fixed(STEP).unwrap();
         std::thread::yield_now();
     }
@@ -2056,15 +2136,12 @@ fn authored_clip_waiters_resume_when_the_same_mount_becomes_resident() {
     assert_eq!(state(app.world(), idle), PlaybackState::Idle);
 
     ready.store(true, Ordering::Release);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut can_poll = poll_budget();
     while [autoplay, manual]
         .into_iter()
         .any(|entity| state(app.world(), entity) != PlaybackState::Playing)
     {
-        assert!(
-            Instant::now() < deadline,
-            "resident clip did not resume both waiters"
-        );
+        assert!(can_poll(), "resident clip did not resume both waiters");
         app.step_fixed(STEP).unwrap();
         std::thread::yield_now();
     }

@@ -215,6 +215,10 @@ pub(super) fn queue_timeline_cuts<const FIXED: bool>(
     mut cuts: CameraCutReader,
     mut index: ResMut<ShotIndex>,
 ) {
+    if brains.is_empty() {
+        cuts.discard::<FIXED>();
+        return;
+    }
     // The presentation systems share this index. Fixed cuts only need it if a cut arrives.
     let mut indexed = !FIXED;
     if indexed {

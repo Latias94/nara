@@ -6,7 +6,7 @@ use nara_ecs::Component;
 
 use crate::{
     AudioBusId, AudioClip, AudioError, AudioMixer, PlaybackState,
-    mixer::{RoutedVoice, VoiceSettings, validate_pitch, validate_volume},
+    mixer::{RoutedVoice, VoiceActivity, VoiceSettings, validate_pitch, validate_volume},
 };
 
 /// Controls a single play of a clip. Jitter is an additive half-width about the base value.
@@ -88,6 +88,12 @@ pub struct AudioClipBank {
     pub pitch_range: (f32, f32),
     pub volume_range: (f32, f32),
     pub bus: AudioBusId,
+    /// Minimum gameplay seconds between successful starts. Zero disables the cooldown.
+    pub cooldown_secs: f32,
+    /// Concurrent bank voices, including paused sounds. Zero silences this bank.
+    pub max_polyphony: Option<u32>,
+    last_start: Option<Duration>,
+    voices: Vec<VoiceActivity>,
     cursor: usize,
     previous: Option<Handle<AudioClip>>,
     random: AudioRandom,
@@ -107,6 +113,10 @@ impl AudioClipBank {
             pitch_range: (1.0, 1.0),
             volume_range: (1.0, 1.0),
             bus: AudioBusId::SFX,
+            cooldown_secs: 0.0,
+            max_polyphony: None,
+            last_start: None,
+            voices: Vec::new(),
             cursor: 0,
             previous: None,
             random: AudioRandom::default(),
@@ -131,24 +141,63 @@ impl AudioClipBank {
         self
     }
 
-    /// Plays the next selected variation. Returns `Ok(None)` for an empty bank or a selected
-    /// clip that is not resident; an unavailable clip does not stall round-robin selection.
+    /// Uses the plugin's fixed gameplay clock, or the elapsed time supplied through
+    /// [`AudioMixer::advance_mock`] or [`AudioMixer::advance_logical`] for manual hosts.
+    #[must_use]
+    pub fn with_cooldown_secs(mut self, seconds: f32) -> Self {
+        self.cooldown_secs = seconds;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_polyphony(mut self, voices: u32) -> Self {
+        self.max_polyphony = Some(voices);
+        self
+    }
+
+    /// Returns `Ok(None)` for a throttled cue, empty bank or nonresident clip. Only a
+    /// successful start consumes a slot or starts the cooldown. Throttling preserves selection.
     pub fn play_one_shot(
         &mut self,
         mixer: &mut AudioMixer,
         clips: &Assets<AudioClip>,
     ) -> Result<Option<OneShot>, AudioError> {
+        if self.cooldown_secs != 0.0 {
+            if !self.cooldown_secs.is_finite() || self.cooldown_secs < 0.0 {
+                return Err(AudioError::InvalidVariation);
+            }
+            if let Some(last) = self.last_start
+                && let Some(elapsed) = mixer.cue_time.checked_sub(last)
+                && elapsed.as_secs_f32() < self.cooldown_secs
+            {
+                return Ok(None);
+            }
+        }
+        if let Some(limit) = self.max_polyphony {
+            self.voices.retain(VoiceActivity::active);
+            if self.voices.len() >= limit as usize {
+                return Ok(None);
+            }
+        }
         let Some((handle, options)) = self.select()? else {
             return Ok(None);
         };
-        clips
-            .get(handle)
-            .map(|clip| mixer.play_one_shot_with(clip, options))
-            .transpose()
+        let Some(clip) = clips.get(handle) else {
+            return Ok(None);
+        };
+        let shot = mixer.play_one_shot_with(clip, options)?;
+        if self.cooldown_secs > 0.0 {
+            self.last_start = Some(mixer.cue_time);
+        }
+        if self.max_polyphony.is_some() {
+            self.voices.push(shot.0.activity());
+        }
+        Ok(Some(shot))
     }
 
     /// Selects the next clip in round-robin order, skipping duplicate entries of the previous
     /// handle if another clip is available. The returned options contain the sampled settings.
+    /// Selection alone does not start playback or apply bank playback limits.
     pub fn select(&mut self) -> Result<Option<(Handle<AudioClip>, OneShotOptions)>, AudioError> {
         let len = self.clips.len();
         if len == 0 {
@@ -196,6 +245,11 @@ impl fmt::Debug for OneShot {
 }
 
 impl OneShot {
+    /// Stops this voice and immediately releases its mixer and bank slots.
+    pub fn stop(&self) {
+        self.0.stop();
+    }
+
     #[must_use]
     pub fn state(&self) -> PlaybackState {
         if self.0.was_stolen() {

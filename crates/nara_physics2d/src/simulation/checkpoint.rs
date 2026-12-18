@@ -1,5 +1,16 @@
 use super::*;
+use nara_app::FixedBytes;
 use nara_physics::PhysicsBodySample;
+
+// A disabled entity is invisible to normal body queries. Restore its ECS policy along
+// with the fixed timeline so the first reconciliation keeps the saved native handles.
+impl nara_app::FixedCheckpoint for PhysicsDisablePolicy2d {
+    const KEY: &'static str = "nara.physics-disable-policy-2d.v1";
+
+    fn encode(&self, _: &nara_ecs::World, _: Entity, out: &mut FixedBytes<'_>) {
+        out.flag(*self == Self::Sleep);
+    }
+}
 
 /// In-memory solver and synchronization state captured at a completed fixed tick.
 /// Entity handles belong to the originating world. Restore the matching ECS components
@@ -145,8 +156,6 @@ fn clone_native(world: &PhysicsWorld) -> PhysicsWorld {
     }
 }
 
-use nara_app::FixedBytes;
-
 fn pose(out: &mut FixedBytes<'_>, value: PhysicsPose2d) {
     out.floats(value.translation.to_array());
     out.f32(value.rotation);
@@ -190,7 +199,11 @@ impl PhysicsWorld2d {
             out.option(self.bodies.get(&e), |out, entry| {
                 let body = &self.native.bodies[entry.handle];
                 let sleep = body.activation();
-                out.tag(body.body_type() as u8);
+                // Preserve the encoding of active bodies while distinguishing parked slots.
+                out.tag(body.body_type() as u8 | (u8::from(entry.parked) << 7));
+                if entry.parked {
+                    out.flag(entry.explicit_body);
+                }
                 out.tag(body.dominance_group() as u8);
                 out.tag(body.locked_axes().bits());
                 out.flag(body.is_ccd_enabled());

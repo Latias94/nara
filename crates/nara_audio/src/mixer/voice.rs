@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
@@ -142,6 +142,15 @@ impl VoiceStatus {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct VoiceActivity(Weak<VoiceStatus>);
+
+impl VoiceActivity {
+    pub(crate) fn active(&self) -> bool {
+        self.0.upgrade().is_some_and(|status| status.active())
+    }
+}
+
 pub(crate) struct RoutedVoice<H> {
     pub(crate) handle: H,
     pause_gate: PauseGate,
@@ -152,6 +161,14 @@ pub(crate) struct RoutedVoice<H> {
 }
 
 impl<H> RoutedVoice<H> {
+    pub(crate) fn activity(&self) -> VoiceActivity {
+        VoiceActivity(Arc::downgrade(&self.status))
+    }
+
+    pub(crate) fn stop(&self) {
+        self.status.end(STOLEN);
+    }
+
     pub(crate) fn is_paused(&self) -> bool {
         self.status.is_paused(&self.pause_gate)
     }

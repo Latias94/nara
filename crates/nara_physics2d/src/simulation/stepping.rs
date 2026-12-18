@@ -1,6 +1,18 @@
 use super::*;
 use nara_ecs::DetectChanges;
 
+type DisabledBodies<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static PhysicsDisablePolicy2d,
+        Has<RigidBody2d>,
+        Has<Collider2d>,
+        Has<CompoundCollider2d>,
+    ),
+    With<nara_ecs::Disabled>,
+>;
+
 // Keep the solver's runtime fallback in ECS index order, including slot reuse.
 pub(super) fn registration_order(key: BodyOrder) -> (Option<u32>, BodyOrder) {
     let index = match key.0 {
@@ -13,17 +25,19 @@ pub(super) fn registration_order(key: BodyOrder) -> (Option<u32>, BodyOrder) {
 pub(crate) fn step_physics(
     (time, settings): (Res<FixedTime>, Res<PhysicsInterpolationSettings>),
     (mut physics, mut edits): (ResMut<PhysicsWorld2d>, dirty::BodyEdits),
-    (bodies, area_inputs, mut drop_throughs): (
+    (bodies, disabled, area_inputs, mut drop_throughs): (
         Query<BodyInput, BodyFilter>,
+        DisabledBodies,
         AreaInputs,
         Query<(Entity, &mut OneWayPassThrough2d)>,
     ),
     joints: Query<(Entity, &Joint2d, Option<&EntityIdentity>)>,
     mut messages: PhysicsMessages2d<'_>,
     mut commands: Commands,
-    (mut events, mut ordered, mut warnings, entities): (
+    (mut events, mut ordered, mut parked, mut warnings, entities): (
         Local<RapierEvents>,
         Local<Vec<Entity>>,
+        Local<Vec<RigidBodyHandle>>,
         Local<RejectionWarnings>,
         &Entities,
     ),
@@ -38,7 +52,26 @@ pub(crate) fn step_physics(
     physics.errors.clear();
     for (present, entity) in changes {
         if !present {
-            physics.retire_body(entity);
+            let entry = &physics.bodies[&entity];
+            let park = disabled
+                .get(entity)
+                .is_ok_and(|(policy, kind, shape, compound)| {
+                    *policy == PhysicsDisablePolicy2d::Sleep
+                        && (!entry.explicit_body || kind)
+                        && entry
+                            .collider
+                            .as_ref()
+                            .is_none_or(|collider| match &collider.spec {
+                                ColliderSpec::Primitive(_) => shape,
+                                ColliderSpec::Compound(_) => compound,
+                            })
+                });
+            if !park {
+                physics.retire_body(entity);
+            } else if !entry.parked {
+                parked.push(entry.handle);
+                physics.park_body(entity);
+            }
             continue;
         }
         let Ok(input) = bodies.get(entity) else {
@@ -97,6 +130,12 @@ pub(crate) fn step_physics(
     let areas = physics.active_areas(&area_inputs);
     physics.apply_areas(&areas, &mut messages.areas);
     physics.step_native(dt, &passes, events.handler());
+    // Removing a contact wakes both parents in Rapier, including the disabled endpoint.
+    for handle in parked.drain(..) {
+        if !physics.native.bodies[handle].is_sleeping() {
+            physics.native.bodies[handle].sleep();
+        }
+    }
     physics.areas.restore_authored(&mut physics.native);
     if !areas.is_empty() {
         physics.finish_areas(&areas, &mut messages.areas);
@@ -156,6 +195,7 @@ pub(crate) fn write_back_dynamic_state(
     *committed_tick = time.tick();
     for entity in moving_bodies.drain(..) {
         if let Some(entry) = bodies.get_mut(&entity)
+            && !entry.parked
             && !native.bodies[entry.handle].is_fixed()
         {
             entry.pose.previous = entry.pose.current;
@@ -187,7 +227,8 @@ pub(crate) fn write_back_dynamic_state(
             continue;
         };
         let body = &native.bodies[entry.handle];
-        if !body.is_fixed()
+        if !entry.parked
+            && !body.is_fixed()
             && let Ok((mut transform, velocity)) = state.get_mut(entity)
         {
             #[cfg(test)]
@@ -223,6 +264,10 @@ pub(crate) fn write_back_dynamic_state(
         physics.writeback_candidates_last_tick = candidates;
     }
 }
+
+#[cfg(test)]
+#[path = "pooling_tests.rs"]
+mod pooling_tests;
 
 #[cfg(test)]
 mod tests {

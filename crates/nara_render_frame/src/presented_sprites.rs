@@ -137,6 +137,9 @@ impl PresentedSpritePicks2d {
         if snapshot.stamp != stamp || !snapshot.geometry.is_live() {
             return None;
         }
-        snapshot.geometry.pick(view, position, entities)
+        snapshot
+            .geometry
+            .pick(view, position, entities)
+            .filter(|hit| entities.contains_spawned(hit.entity))
     }
 }
