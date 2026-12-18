@@ -327,14 +327,20 @@ mod tests {
             assert!(world.get::<SpatialAudio2d>(entity).is_some());
         }
         world.get_mut::<AudioPlayer>(adopted).unwrap().pitch = 1.5;
-        world.get_mut::<SpatialAudio2d>(adopted).unwrap().max_distance = 22.0;
+        world
+            .get_mut::<SpatialAudio2d>(adopted)
+            .unwrap()
+            .max_distance = 22.0;
         for entity in [owned, runtime, adopted] {
             world.entity_mut(entity).remove::<AudioClipSource>();
         }
         world.flush();
         for entity in [owned, runtime, adopted] {
             assert_eq!(world.get::<AudioPlayer>(entity).is_some(), entity != owned);
-            assert_eq!(world.get::<SpatialAudio2d>(entity).is_some(), entity != owned);
+            assert_eq!(
+                world.get::<SpatialAudio2d>(entity).is_some(),
+                entity != owned
+            );
             assert!(world.get::<HydratedAudio>(entity).is_none());
         }
     }

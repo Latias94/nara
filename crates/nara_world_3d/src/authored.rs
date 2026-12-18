@@ -357,14 +357,28 @@ mod tests {
             .id();
         hydrate(&mut world);
         for entity in [owned, runtime] {
-            world.get_mut::<Terrain3d>(entity).unwrap().settings.lod_rings = 4;
-            world.get_mut::<FoliageField3d>(entity).unwrap().settings.seed = 42;
+            world
+                .get_mut::<Terrain3d>(entity)
+                .unwrap()
+                .settings
+                .lod_rings = 4;
+            world
+                .get_mut::<FoliageField3d>(entity)
+                .unwrap()
+                .settings
+                .seed = 42;
             world.entity_mut(entity).insert(sources.clone());
         }
         hydrate(&mut world);
         for entity in [owned, runtime] {
-            assert_eq!(world.get::<Terrain3d>(entity).unwrap().settings.lod_rings, 4);
-            assert_eq!(world.get::<FoliageField3d>(entity).unwrap().settings.seed, 42);
+            assert_eq!(
+                world.get::<Terrain3d>(entity).unwrap().settings.lod_rings,
+                4
+            );
+            assert_eq!(
+                world.get::<FoliageField3d>(entity).unwrap().settings.seed,
+                42
+            );
             world
                 .entity_mut(entity)
                 .remove::<(Terrain3dSource, FoliageField3dSource)>();
@@ -372,7 +386,10 @@ mod tests {
         hydrate(&mut world);
         for entity in [owned, runtime] {
             assert_eq!(world.get::<Terrain3d>(entity).is_some(), entity == runtime);
-            assert_eq!(world.get::<FoliageField3d>(entity).is_some(), entity == runtime);
+            assert_eq!(
+                world.get::<FoliageField3d>(entity).is_some(),
+                entity == runtime
+            );
         }
     }
 }

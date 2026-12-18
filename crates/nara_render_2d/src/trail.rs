@@ -277,7 +277,11 @@ fn ramped_vertices_follow_each_strip_and_missing_curves_keep_age_interpolation()
         state.advance(&trail, Vec2::X * (i * 8) as f32, 0.125, Default::default);
     }
     let ramps = Trail2dRamps {
-        width_ramp: Some(LifetimeRamp::from_stops([(0.0, 0.5), (0.5, 2.0), (1.0, 0.25)])),
+        width_ramp: Some(LifetimeRamp::from_stops([
+            (0.0, 0.5),
+            (0.5, 2.0),
+            (1.0, 0.25),
+        ])),
         color_ramp: Some(LifetimeRamp::from_stops([
             (0.0, Color::WHITE),
             (0.5, Color::GREEN.with_alpha(0.5)),
@@ -286,7 +290,7 @@ fn ramped_vertices_follow_each_strip_and_missing_curves_keep_age_interpolation()
     };
     let segments: Vec<_> = state.segments(&trail, Some(&ramps)).collect();
     assert_eq!(segments.len(), 4);
-    for (strip, pair) in segments.chunks_exact(2).enumerate() {
+    for (strip, pair) in segments.as_chunks::<2>().0.iter().enumerate() {
         let [tail, mid] = pair[0];
         let [shared, head] = pair[1];
         assert_eq!(mid, shared);

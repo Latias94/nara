@@ -205,22 +205,29 @@ mod tests {
         for ((binding, other), fields) in samples().into_iter().zip(samples()).zip(expected) {
             assert_eq!(binding.generation(), other.generation());
             assert!(binding.textures().is_empty());
-            let bytes: Vec<_> = fields.iter().flat_map(|field| field.to_le_bytes()).collect();
+            let bytes: Vec<_> = fields
+                .iter()
+                .flat_map(|field| field.to_le_bytes())
+                .collect();
             assert_eq!(binding.uniform_bytes(), bytes);
         }
     }
 
     #[test]
     fn rejects_non_finite_parameters() {
-        assert!(flash_white(FlashWhite {
-            flash_color: Color::WHITE,
-            flash_amount: f32::INFINITY,
-        })
-        .is_err());
-        assert!(uv_scroll(UvScroll {
-            uv_offset: Vec2::splat(f32::NAN),
-            uv_scale: Vec2::ONE,
-        })
-        .is_err());
+        assert!(
+            flash_white(FlashWhite {
+                flash_color: Color::WHITE,
+                flash_amount: f32::INFINITY,
+            })
+            .is_err()
+        );
+        assert!(
+            uv_scroll(UvScroll {
+                uv_offset: Vec2::splat(f32::NAN),
+                uv_scale: Vec2::ONE,
+            })
+            .is_err()
+        );
     }
 }

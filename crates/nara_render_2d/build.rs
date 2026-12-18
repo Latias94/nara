@@ -189,11 +189,18 @@ fn write_combat_hooks(out: &std::path::Path, bases: [&str; 3]) -> Result<(), Box
     const UV: &str = "vec2<f32>";
     type Fields = &'static [(&'static str, &'static str)];
     const EFFECTS: &[(&str, Fields)] = &[
-        ("flash_white", &[("flash_color", COLOR), ("flash_amount", "f32")]),
+        (
+            "flash_white",
+            &[("flash_color", COLOR), ("flash_amount", "f32")],
+        ),
         ("outline", &[("outline_color", COLOR), ("thickness_uv", UV)]),
         (
             "dissolve",
-            &[("progress", "f32"), ("edge_width", "f32"), ("edge_color", COLOR)],
+            &[
+                ("progress", "f32"),
+                ("edge_width", "f32"),
+                ("edge_color", COLOR),
+            ],
         ),
         (
             "hsv_shift",

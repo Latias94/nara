@@ -17,7 +17,7 @@ use super::*;
 pub(super) enum DiskReload {
     Unchanged,
     Relocated(PathBuf, Option<FileIdentity>),
-    Adopt(EditorDocument),
+    Adopt(Box<EditorDocument>),
 }
 
 struct PreparedDiskReload {
@@ -345,7 +345,7 @@ impl EditorSession {
                 _ => DiskReload::Unchanged,
             });
         }
-        Ok(DiskReload::Adopt(disk))
+        Ok(DiskReload::Adopt(Box::new(disk)))
     }
 
     /// Prepares the reload's Undo entry and rebases pending Redo against the new disk scene.

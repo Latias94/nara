@@ -39,9 +39,9 @@ mod cooked;
 mod interface;
 
 pub use cooked::CookedSpriteShaderError;
-pub(super) use cooked::{decode_cooked_sprite_shader, decode_with_interface};
 #[cfg(feature = "shader-reflect")]
 pub use cooked::encode_cooked_sprite_shader;
+pub(super) use cooked::{decode_cooked_sprite_shader, decode_with_interface};
 #[cfg(feature = "shader-reflect")]
 use interface::{STOCK_ENTRY_POINTS, is_sampled_texture};
 
