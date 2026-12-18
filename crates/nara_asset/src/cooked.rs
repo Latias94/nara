@@ -36,6 +36,7 @@ use nara_core::{
 
 use crate::{AssetProductRef, AssetSourcePath, ImportedProductId, source::asset_product_path};
 
+mod distribution;
 mod manifest;
 mod paths;
 pub(crate) mod segment_budget;
@@ -44,6 +45,7 @@ mod write;
 mod zstd_decode;
 
 pub use crate::NpakEntryKind;
+pub use distribution::*;
 pub use manifest::*;
 pub use segment_budget::SegmentBudgetConfig;
 #[cfg(not(target_family = "wasm"))]

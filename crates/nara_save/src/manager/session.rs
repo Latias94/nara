@@ -57,6 +57,7 @@ pub(super) fn is_terminal_write_error(error: &SaveError) -> bool {
             | SaveError::InvalidSchemaVersion(_)
             | SaveError::Codec(_)
             | SaveError::UnsupportedFormatVersion(_)
+            | SaveError::UnsupportedFlags { .. }
             | SaveError::UnsupportedContainerVersion(_)
             | SaveError::RevisionExhausted
     )
@@ -547,8 +548,13 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 }
                 Err(error) => {
                     let deleting = matches!(self.queued, Some(Pending::Delete { .. }));
+                    let historical = match &error {
+                        SaveError::SchemaHashMismatch => true,
+                        SaveError::SchemaVersionMismatch { expected, found } => found < expected,
+                        _ => false,
+                    };
                     if !deleting
-                        && matches!(&error, SaveError::SchemaVersionMismatch { expected, found } if found < expected)
+                        && historical
                         && let Some(migration) = &self.migration
                         && let Some(schema) = self.schema
                         && self.store.backend().capabilities().writable

@@ -228,6 +228,75 @@ fn delivery_profiles() -> [ProjectDelivery; 2] {
 }
 
 #[test]
+fn named_presets_preserve_host_and_web_delivery_and_round_trip() {
+    let original = "features = ['desktop']\nweb_features = ['web']\n";
+    let plain: ProjectDelivery = toml::from_str(original).unwrap();
+    assert!(plain.default_preset.is_none() && plain.presets.is_empty());
+    let text = toml::to_string(&plain).unwrap();
+    assert!(!text.contains("preset"));
+    assert_eq!(plain, toml::from_str::<ProjectDelivery>(&text).unwrap());
+    let settings = r#"
+default_preset = "desktop"
+[delivery.presets.desktop]
+target = "host"
+features = ["desktop"]
+[delivery.presets.web]
+target = "wasm32-unknown-unknown"
+max_segment_mib = 128
+[delivery.presets.android_astc]
+target = "aarch64-linux-android"
+texture_profile = "astc"
+audio_profile = "opus"
+feature_tags = ["mobile", "gpu.astc"]
+[delivery.presets.android_etc2]
+target = "aarch64-linux-android"
+texture_profile = "etc2"
+"#;
+    let source = format!("{PROJECT}[delivery]\n{original}{settings}");
+    let manifest = ProjectManifest::parse_toml(&source).unwrap();
+    let profile = manifest.delivery.unwrap();
+    assert_eq!(profile.features.as_slice(), ["desktop"]);
+    assert_eq!(profile.web_features, plain.web_features);
+    assert_eq!(profile.default_preset.as_deref(), Some("desktop"));
+    assert_eq!(profile.presets.len(), 4);
+    assert_eq!(profile.presets["web"].max_segment_mib, Some(128));
+    assert_eq!(
+        profile.presets["web"].target.as_str(),
+        "wasm32-unknown-unknown"
+    );
+    assert_eq!(
+        profile.presets["android_astc"].feature_tags,
+        ["mobile", "gpu.astc"]
+    );
+    assert_eq!(
+        profile.presets["android_etc2"].texture_profile.as_deref(),
+        Some("etc2")
+    );
+    let text = toml::to_string(&profile).unwrap();
+    assert_eq!(toml::from_str::<ProjectDelivery>(&text).unwrap(), profile);
+    let bytes = nara_reflect::runtime_wire::encode_postcard(&profile).unwrap();
+    let (copy, tail) =
+        nara_reflect::runtime_wire::decode_postcard_prefix::<ProjectDelivery>(&bytes).unwrap();
+    assert_eq!(copy, profile);
+    assert!(tail.is_empty());
+}
+
+#[test]
+fn invalid_preset_configuration_is_rejected_at_parse_time() {
+    for invalid in [
+        "default_preset = 'missing'",
+        "[delivery.presets.'bad name']\ntarget = 'host'",
+        "[delivery.presets.a]\ntarget = ''",
+        "[delivery.presets.a]\ntarget = 'bad/path'",
+        "[delivery.presets.a]\ntarget = 'host'\nmax_segment_mib = 0",
+        "[delivery.presets.a]\ntarget = 'host'\nfeature_tags = ['a', 'a']",
+    ] {
+        let source = format!("{PROJECT}[delivery]\n{invalid}\n");
+        assert!(ProjectManifest::parse_toml(&source).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn delivery_profiles_round_trip_through_json_and_toml() {
     for profile in delivery_profiles() {
         let json = serde_json::to_string(&profile).unwrap();

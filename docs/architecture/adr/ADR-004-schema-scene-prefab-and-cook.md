@@ -55,6 +55,14 @@ and decoded length, followed by `u32` compression. UUID bytes use network order,
 A nil product UUID selects the primary. Archives and memory sources use flat `UUID` and `UUID.UUID`
 virtual names. Entries support independent raw (0), LZ4 (1), or Zstd (2) reads, up to 262,144
 entries and 256 MiB per decoded entry. Stored LZ4 blocks are capped at 15 MiB.
+After the rows the TOC always includes `path_count: u32`, even when zero. Each path stores a u32
+primary row index, u16 length and UTF-8 bytes in strict path order. The TOC ends at EOF.
+
+An optional `DistributionRootV1` (`NDR1`) binds a manifest digest and parent build ID outside NMAN
+and NPAK. Reject unknown required features or sections and bounds-check skipped optional rows.
+Read patches by descending priority. Overlay inherits missing products, FullSnapshot ends lookup,
+and a tombstone hides the exact product and its primary path from lower layers.
+See the [wire format index](../wire-formats.md) for section IDs, limits and compatibility rules.
 
 `NpakEntryKind::Custom(u64)` reserves bit 63 for extensions. Derive the tag from the first eight
 BLAKE3 bytes of a portable dot-separated name, read little-endian, with bit 63 set. Built-in tags
@@ -102,8 +110,11 @@ store the codec actually used.
 flags, payload length, and BLAKE3 digest under `SaveLimits` (default 64 MiB payload excluding the
 64-byte header and 2,097,152 collection elements, configurable up to 512 MiB / 16,777,216 hard
 caps; tightening limits never silently overwrites a newer valid revision). The game defines its
-save Schema and an optional `migrate` hook for older versions. It commits explicitly at gameplay
-checkpoints rather than browser exit events (`unload` / `pagehide`).
+save Schema and an optional `migrate` hook for older versions. For a same-version change, register
+the exact historical Postcard hash through `SaveStore::register_same_version_migration` or supply
+the matching old type to a typed migration. Other hash mismatches fail. Unknown NSAV flags and
+future versions are unsupported and never select a stale backup. Commit explicitly at gameplay
+checkpoints before browser exit events (`unload` / `pagehide`).
 
 `SaveBackend` exposes explicit-commit async `load_slot` and `commit(key, expected_revision,
 operation_id, mutation)` returning typed receipts (`Conflict`, `Aborted`, quota, permission,

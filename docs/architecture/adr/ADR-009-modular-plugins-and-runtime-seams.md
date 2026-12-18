@@ -25,10 +25,12 @@ contracts must be usable on hosts with different execution and transport capabil
   reuse. Importers with untracked inputs skip persistent caching. Extensions expose versioned
   `.meta` remediation or remap policies, structured warnings, and source-slot overrides when
   supported. See [the import contract](ADR-005-asset-identity-and-hot-reload.md).
-- `nara_editor_core` owns UI-agnostic `EditorRegistry` descriptors and Schema field hints for
-  inspectors, gizmos, asset-drop handlers, and actions. Shells bind widgets to those descriptors
-  and route authored mutations through `EditorSession` for validation, Undo, and confirmed
-  prefab Apply.
+- `nara_editor_core::EditorRegistry` combines Schema metadata with UI-independent descriptors.
+  `EditorMenuExtension`, `EditorValidationCommand`, `EditorAssetAction` and `EditorPanelDescriptor`
+  share a unique dotted ID namespace and iterate in ID order. A bundle registers atomically.
+  The shell projects menu items into the workbench and command palette and routes structured
+  `EditorExtensionCommand` notifications to the host. Hosts supply validation, asset handlers and
+  panel widgets. Route authored mutations through `EditorSession` for validation and Undo.
 
 ### Runtime grants and actions
 
@@ -64,10 +66,11 @@ contracts must be usable on hosts with different execution and transport capabil
   ordered live addresses (default cap 4,096 targets) and packed local `f32` rows (bulk writes
   carry one `values` array). The 2D stride is `[tx, ty, rotation, sx, sy]` and preserves `z`
   depth. The 3D stride is `[tx, ty, tz, qx, qy, qz, qw, sx, sy, sz]`. Separate read and write
-  grants cover translation, rotation, and scale of the built-in components. Reads return identity
-  for a near-zero quaternion. Writes validate stride, finite values, and every target before
-  mutation, then normalize 3D quaternions with finite length greater than `1e-6`. Repeated targets
-  apply in request order and unchanged values preserve ECS change detection.
+  grants cover translation, rotation, and scale of the built-in components. Reads map an exact
+  zero quaternion to identity. Writes reject exact zero, NaN and infinity. Any finite nonzero
+  quaternion is accepted. Scale by the maximum absolute component before normalization to avoid
+  overflow and underflow. Validate all rows and targets before mutation. Repeated targets apply
+  in request order and unchanged values preserve ECS change detection.
 - `nara_scene/serde` enables `execute_runtime_batch_json`. `nara_scene/postcard` enables
   `execute_runtime_batch_postcard`. Both cap requests at 1 MiB and responses at 4 MiB. Decoders
   accept up to 4,096 operations per batch, 64 required component IDs per query, 256 unique
@@ -75,6 +78,13 @@ contracts must be usable on hosts with different execution and transport capabil
   bulk limit at decode time. Default execution limits are 256 operations and 256 results per page.
 - Charge results to a cumulative response memory budget and stop execution when it runs out.
   Earlier commits remain applied if execution or response encoding hits its cap.
+- `InvokeAction` accepts an optional u64 `operation_id`. Reserve confirmation space before invocation.
+  A keyed success returns `ActionReceipt` with the ID, logical result size and optional value.
+  An unkeyed success returns `Value` when it fits. Either can return a committed receipt with
+  `result_truncated` and no value. Never repeat side effects to retrieve a truncated value.
+  The session remembers 256 keyed commits with a separate 8 MiB value budget. Matching retries
+  replay the receipt. Changed arguments or action return `OperationConflict` and a pending ID
+  returns `OperationInProgress`. Deduplication ends on eviction or session replacement.
 - JSON uses externally tagged snake_case operations, snake_case kinds, and `type` and `value`
   for tagged component values. Guest codecs preserve 64-bit integer precision. Postcard uses
   declaration order for fields and explicit `u16` discriminants for derived `SchemaValue`/`Schema`

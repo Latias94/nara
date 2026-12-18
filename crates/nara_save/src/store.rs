@@ -1,8 +1,9 @@
-#[cfg(any(unix, windows))]
 use std::{
+    any::{Any, TypeId},
     collections::BTreeMap,
-    sync::{Arc, Mutex},
 };
+#[cfg(any(unix, windows))]
+use std::sync::{Arc, Mutex};
 
 use nara_reflect::Schema;
 
@@ -193,29 +194,23 @@ impl LoadedSaveSlot {
         }
     }
 
-    fn select_migration<'a, T: Schema, Old>(
-        &'a self,
-        schema: SaveSchema,
-        decode_old: impl Fn(SaveFile<'a>) -> Result<Old, SaveError>,
-    ) -> Result<SelectedCopy<MigrationCandidate<T, Old>>, SaveError> {
-        self.select_copy(true, |file| {
-            if file.schema.version < schema.version {
-                decode_old(file).map(MigrationCandidate::Old)
-            } else {
-                file.decode_with_limits(schema, self.limits, || self.location.clone())
-                    .map(MigrationCandidate::Current)
-            }
-        })
-    }
-
     fn select_typed_migration<T: Schema, Old: Schema>(
         &self,
         schema: SaveSchema,
     ) -> Result<SelectedCopy<MigrationCandidate<T, Old>>, SaveError> {
-        self.select_migration(schema, |file| {
-            file.decode_with_limits(SaveSchema::of::<Old>()?, self.limits, || {
-                self.location.clone()
-            })
+        self.select_copy(true, |file| {
+            let location = || self.location.clone();
+            if file.schema == schema || file.schema.version > schema.version {
+                return file
+                    .decode_with_limits(schema, self.limits, location)
+                    .map(MigrationCandidate::Current);
+            }
+            let old = SaveSchema::of::<Old>()?;
+            if file.schema.version == schema.version && file.schema != old {
+                return Err(SaveError::SchemaHashMismatch);
+            }
+            file.decode_with_limits(old, self.limits, location)
+                .map(MigrationCandidate::Old)
         })
     }
 
@@ -284,11 +279,15 @@ impl<T> LoadedSave<Option<T>> {
     }
 }
 
+type HistoricalMigration<T> =
+    Box<dyn Fn(SaveFile<'_>, SaveLimits, &SaveLocation) -> Result<T, SaveError> + Send + Sync>;
+
 /// Owns NSAV encoding, schema validation, migration, and typed recovery over byte storage.
 #[derive(Debug)]
 pub struct SaveStore<B> {
     limits: SaveLimits,
     backend: B,
+    historical: BTreeMap<(TypeId, SaveSchema), Box<dyn Any + Send + Sync>>,
     #[cfg(any(unix, windows))]
     blocking_baselines: Mutex<BTreeMap<SaveSlotKey, Arc<Mutex<BlockingBaseline>>>>,
 }
@@ -335,6 +334,7 @@ impl<B: SaveBackend> SaveStore<B> {
         Self {
             limits: SaveLimits::DEFAULT,
             backend,
+            historical: BTreeMap::new(),
             #[cfg(any(unix, windows))]
             blocking_baselines: Mutex::new(BTreeMap::new()),
         }
@@ -364,12 +364,81 @@ impl<B: SaveBackend> SaveStore<B> {
         &self.backend
     }
 
+    /// Registers an exact historical version and hash for ordinary loads of `T`.
+    /// Conversion is read-only. Use `commit_migration_async` to publish it with CAS.
+    pub fn register_same_version_migration<Old: Schema, T: Schema>(
+        &mut self,
+        migrate: impl Fn(Old) -> Result<T, SaveError> + Send + Sync + 'static,
+    ) -> Result<(), SaveError> {
+        let source = SaveSchema::of::<Old>()?;
+        let target = SaveSchema::of::<T>()?;
+        if source.version != target.version
+            || source == target
+            || Old::COMPONENT_ID != T::COMPONENT_ID
+        {
+            return Err(SaveError::Migration(
+                "expected the same schema ID and version with a distinct historical hash".into(),
+            ));
+        }
+        let key = (TypeId::of::<T>(), source);
+        let std::collections::btree_map::Entry::Vacant(entry) = self.historical.entry(key) else {
+            return Err(SaveError::Migration("duplicate historical schema".into()));
+        };
+        let convert: HistoricalMigration<T> = Box::new(move |file, limits, location| {
+            migrate(file.decode_with_limits(source, limits, || location.clone())?)
+        });
+        entry.insert(Box::new(convert));
+        Ok(())
+    }
+
+    fn decode_registered<T: Schema>(
+        &self,
+        slot: &LoadedSaveSlot,
+        recover: bool,
+    ) -> Result<LoadedSave<Option<T>>, SaveError> {
+        let schema = SaveSchema::of::<T>()?;
+        self.decode_with_history(slot, recover, schema, |found, _| {
+            Err(SaveError::SchemaVersionMismatch {
+                expected: schema.version,
+                found,
+            })
+        })
+    }
+
+    fn decode_with_history<T: Schema>(
+        &self,
+        slot: &LoadedSaveSlot,
+        recover: bool,
+        schema: SaveSchema,
+        older: impl FnOnce(u16, &[u8]) -> Result<T, SaveError>,
+    ) -> Result<LoadedSave<Option<T>>, SaveError> {
+        let selected = slot.select_copy(recover, |file| {
+            if file.schema != schema && file.schema.version <= schema.version {
+                return Ok(MigrationCandidate::Old(file));
+            }
+            file.decode_with_limits(schema, slot.limits, || slot.location.clone())
+                .map(MigrationCandidate::Current)
+        })?;
+        // A conversion error must never select a stale replica or run the hook twice.
+        slot.finish_migration(selected, |file| {
+            if file.schema.version < schema.version {
+                return older(file.schema.version, file.payload());
+            }
+            let migrate = self
+                .historical
+                .get(&(TypeId::of::<T>(), file.schema))
+                .and_then(|convert| convert.downcast_ref::<HistoricalMigration<T>>())
+                .ok_or(SaveError::SchemaHashMismatch)?;
+            migrate(file, slot.limits, &slot.location)
+        })
+    }
+
     pub async fn load_async<T: Schema>(
         &self,
         key: &SaveSlotKey,
     ) -> Result<LoadedSave<Option<T>>, SaveError> {
         match self.load_raw(key).await? {
-            Some(slot) => slot.decode(),
+            Some(slot) => self.decode_registered(&slot, true),
             None => Ok(self.missing()),
         }
     }
@@ -385,9 +454,7 @@ impl<B: SaveBackend> SaveStore<B> {
         let Some(slot) = self.load_raw(key).await? else {
             return Ok(self.missing());
         };
-        slot.finish_migration(slot.select_migration(SaveSchema::of::<T>()?, Ok)?, |file| {
-            migrate(file.schema.version, file.payload())
-        })
+        self.decode_with_history(&slot, true, SaveSchema::of::<T>()?, migrate)
     }
 
     /// Reads the current schema or migrates a snapshot matching `Old`'s version, hash, and codec.
@@ -707,7 +774,7 @@ impl<B: SaveBackend> SaveStore<B> {
         let baseline = self.slot_baseline(&key)?;
         let mut baseline = baseline.lock().map_err(|_| SaveError::Aborted)?;
         let loaded = match self.backend.load_slot_blocking(&key)? {
-            Some(raw) => raw.with_limits(self.limits).decode_snapshot(recover)?,
+            Some(raw) => self.decode_registered(&raw.with_limits(self.limits), recover)?,
             None => self.missing(),
         };
         baseline.revision = loaded.revision;

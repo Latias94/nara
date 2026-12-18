@@ -282,3 +282,224 @@ impl RuntimeAssetBackend for ProductOverlay {
 fn cooked_payload(bytes: &[u8]) -> RuntimeAssetPayload {
     RuntimeAssetPayload::new(bytes.to_vec(), RuntimeAssetMode::Cooked)
 }
+
+#[cfg(feature = "cooked-portable")]
+mod distribution {
+    use super::*;
+    use crate::{
+        OverlayAssetBackend, OverlayLayer, RuntimeAssetRequest, SegmentCancellation, SegmentError,
+        cooked::{DistributionError, DistributionRootV1, PatchMode, PatchPolicy, TombstoneSet},
+    };
+
+    impl OverlayAssetBackend {
+        pub fn new(base: RuntimeAssetSource, base_build_id: [u8; 32]) -> Self {
+            Self {
+                base_build_id,
+                base,
+                patches: Vec::new(),
+            }
+        }
+
+        /// The caller verifies the patch manifest and its source before mounting.
+        pub fn mount_patch(
+            &mut self,
+            source: RuntimeAssetSource,
+            root: DistributionRootV1,
+        ) -> Result<(), DistributionError> {
+            root.validate()?;
+            root.verify_parent(self.base_build_id)?;
+            let policy = root
+                .patch_policy
+                .ok_or(DistributionError::Invalid("missing patch policy"))?;
+            self.mount_layer(source, policy, root.tombstones);
+            Ok(())
+        }
+
+        /// Mounts a trusted in-memory layer. Later mounts win ties.
+        pub fn mount_layer(
+            &mut self,
+            source: RuntimeAssetSource,
+            policy: PatchPolicy,
+            tombstones: TombstoneSet,
+        ) {
+            let index = self
+                .patches
+                .partition_point(|p| p.policy.priority > policy.priority);
+            self.patches.insert(
+                index,
+                OverlayLayer {
+                    source,
+                    policy,
+                    tombstones,
+                },
+            );
+        }
+
+        fn layers(&self) -> impl Iterator<Item = (&RuntimeAssetSource, Option<&TombstoneSet>)> {
+            let snapshot = self
+                .patches
+                .iter()
+                .position(|layer| layer.policy.mode == PatchMode::FullSnapshot);
+            let visible = snapshot.map_or(self.patches.len(), |index| index + 1);
+            self.patches[..visible]
+                .iter()
+                .map(|layer| (&layer.source, Some(&layer.tombstones)))
+                .chain(snapshot.is_none().then_some((&self.base, None)))
+        }
+
+        fn candidates(&self, key: AssetProductRef) -> impl Iterator<Item = &RuntimeAssetSource> {
+            self.layers()
+                .take_while(move |(_, deleted)| !deleted.is_some_and(|set| set.contains(&key)))
+                .map(|(source, _)| source)
+        }
+
+        fn lookup<T>(
+            &self,
+            reference: AssetProductRef,
+            read: impl Fn(&dyn RuntimeAssetBackend) -> Result<T, AssetLoadError>,
+        ) -> Result<T, AssetLoadError> {
+            for source in self.candidates(reference) {
+                match read(source.backend()) {
+                    Err(AssetLoadError::NotFound { reference: key }) if key == reference => {}
+                    result => return result,
+                }
+            }
+            Err(AssetLoadError::NotFound { reference })
+        }
+    }
+
+    impl RuntimeAssetBackend for OverlayAssetBackend {
+        fn mode(&self) -> RuntimeAssetMode {
+            self.base.backend().mode()
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.read_product(AssetProductRef::primary(id), expected)
+                .map(|payload| payload.bytes)
+        }
+
+        fn read_product(
+            &self,
+            reference: AssetProductRef,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+            self.lookup(reference, |backend| backend.read_product(reference, expected))
+        }
+
+        fn read_resident(
+            &self,
+            reference: AssetProductRef,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+            self.lookup(reference, |backend| backend.read_resident(reference, expected))
+        }
+
+        fn probe_resident(
+            &self,
+            reference: AssetProductRef,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<(), AssetLoadError> {
+            self.lookup(reference, |backend| {
+                backend.residency(reference, expected).into_result(reference)
+            })
+        }
+
+        fn request<'a>(
+            &'a self,
+            reference: AssetProductRef,
+            cancel: &'a SegmentCancellation,
+        ) -> RuntimeAssetRequest<'a> {
+            Box::pin(async move {
+                for source in self.candidates(reference) {
+                    if cancel.is_cancelled() {
+                        return Err(SegmentError::Cancelled.into());
+                    }
+                    match source.request_product(reference, cancel).await {
+                        Err(AssetLoadError::NotFound { reference: key }) if key == reference => {}
+                        result => return result,
+                    }
+                }
+                Err(AssetLoadError::NotFound { reference })
+            })
+        }
+
+        fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
+            let (index, id) = self.layers().enumerate().find_map(|(index, (source, _))| {
+                source.resolve_path(path).map(|id| (index, id))
+            })?;
+            // A pathless higher layer can replace or delete the indexed primary.
+            let key = AssetProductRef::primary(id);
+            for (source, deleted) in self.layers().take(index + 1) {
+                if deleted.is_some_and(|set| set.contains(&key)) {
+                    return None;
+                }
+                if matches!(
+                    source.residency(key, None),
+                    AssetResidency::Resident | AssetResidency::Cold(_)
+                ) {
+                    break;
+                }
+            }
+            Some(id)
+        }
+
+        fn supports_path_lookup(&self) -> bool {
+            self.layers().any(|(source, _)| source.supports_path_lookup())
+        }
+
+        fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+            self.product_kind(AssetProductRef::primary(id))
+        }
+
+        fn product_kind(
+            &self,
+            reference: AssetProductRef,
+        ) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+            self.lookup(reference, |backend| {
+                let kind = backend.product_kind(reference)?;
+                if kind.is_none()
+                    && (backend.has_product_kind_index()
+                        || matches!(
+                            backend.residency(reference, None),
+                            AssetResidency::Missing(k) if k == reference
+                        ))
+                {
+                    return Err(AssetLoadError::NotFound { reference });
+                }
+                Ok(kind)
+            })
+        }
+
+        fn has_product_kind_index(&self) -> bool {
+            self.layers()
+                .all(|(source, _)| source.backend().has_product_kind_index())
+        }
+
+        fn has_verified_product_kinds(&self) -> bool {
+            self.layers()
+                .any(|(source, _)| source.backend().has_verified_product_kinds())
+        }
+
+        fn attach_lease_registry(&self, leases: &Arc<AssetLeaseRegistry>) {
+            for (source, _) in self.layers() {
+                source.backend().attach_lease_registry(leases);
+            }
+        }
+
+        fn reserve_gpu_staging(
+            &self,
+            bytes: usize,
+        ) -> Result<Option<GpuStagingLease>, AssetLoadError> {
+            for (source, _) in self.layers() {
+                if let Some(lease) = source.reserve_gpu_staging(bytes)? {
+                    return Ok(Some(lease));
+                }
+            }
+            Ok(None)
+        }
+    }
+}

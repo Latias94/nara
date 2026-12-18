@@ -8,7 +8,23 @@ impl EditorApp {
                 .is_some_and(|ws| self.viewport.brush_command(ws, cmd_id));
         }
         let Some(action) = action(cmd_id) else {
-            return false;
+            let Some(ws) = self.workspace.as_mut() else {
+                return false;
+            };
+            let Some(command) = extension_command(ws, cmd_id) else {
+                return false;
+            };
+            if let Some(sender) = &self.extension_commands {
+                if sender.send(command).is_err() {
+                    ws.warn("Editor extension command receiver disconnected");
+                }
+            } else {
+                ws.info(format!(
+                    "Editor extension command requested: {}",
+                    command.command_id.as_str()
+                ));
+            }
+            return true;
         };
         let spatial = self.viewport.mode == crate::viewport::ViewportMode::ThreeD;
         if spatial && cmd_id == TOOL_BRUSH {

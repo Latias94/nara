@@ -128,6 +128,21 @@ pub use source::{
 };
 pub use texture_ref::{RenderImage2d, TextureRef};
 
+/// Immutable runtime view over a base release and prioritized distribution patches.
+#[cfg(all(feature = "runtime", feature = "cooked-portable"))]
+pub struct OverlayAssetBackend {
+    base_build_id: [u8; 32],
+    base: RuntimeAssetSource,
+    patches: Vec<OverlayLayer>,
+}
+
+#[cfg(all(feature = "runtime", feature = "cooked-portable"))]
+struct OverlayLayer {
+    policy: cooked::PatchPolicy,
+    tombstones: cooked::TombstoneSet,
+    source: RuntimeAssetSource,
+}
+
 /// Common asset types and the loading and authoring APIs enabled by the selected features.
 pub mod prelude {
     #[cfg(feature = "cooked-portable")]

@@ -371,6 +371,8 @@ pub enum SaveError {
     },
     #[error("unsupported NSAV format version {0}")]
     UnsupportedFormatVersion(u16),
+    #[error("unsupported NSAV flags {flags:#010x}")]
+    UnsupportedFlags { flags: u32 },
     #[error("unsupported save container version {0}")]
     UnsupportedContainerVersion(u16),
     #[error("save limits exceed the hard payload or collection ceiling")]

@@ -473,6 +473,113 @@ fn rejects_header_damage_before_migration_and_never_resets_metadata() {
 }
 
 #[test]
+fn future_flags_block_recovery_and_overwrite_even_with_a_valid_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    store.save("slot", &Progress { checkpoint: 2 }).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    let start = primary_offset(&bytes);
+    let end = start + Store::encode_snapshot(&Progress { checkpoint: 2 }).unwrap().len();
+    assert!(bytes[end..].starts_with(b"NSAV"));
+    bytes[start + 8] = 1;
+    let mut hash = blake3::Hasher::new();
+    hash.update(&bytes[start..start + 32]);
+    hash.update(&bytes[start + 64..end]);
+    bytes[start + 32..start + 64].copy_from_slice(hash.finalize().as_bytes());
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        store.load_with_backup::<Progress>("slot"),
+        Err(SaveError::UnsupportedFlags { flags: 1 })
+    ));
+    assert!(matches!(
+        block_on(store.load_with_typed_migration_async(&key, upgrade_progress)),
+        Err(SaveError::UnsupportedFlags { flags: 1 })
+    ));
+    assert!(matches!(
+        block_on(store.export_async(&key)),
+        Err(SaveError::UnsupportedFlags { flags: 1 })
+    ));
+    assert!(matches!(
+        store.save("slot", &Progress { checkpoint: 3 }),
+        Err(SaveError::UnsupportedFlags { flags: 1 })
+    ));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn same_version_migration_requires_the_exact_historical_hash() {
+    #[derive(Schema, Debug, PartialEq)]
+    #[schema(crate = "nara_reflect", id = "game.Progress", version = 1)]
+    struct Revised {
+        checkpoint: u16,
+        gems: u32,
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    store.save("slot", &Progress { checkpoint: 7 }).unwrap();
+    let original = block_on(store.export_async(&key)).unwrap();
+    assert!(matches!(store.load::<Revised>("slot"), Err(SaveError::SchemaHashMismatch)));
+    let convert = |old: Progress| Ok(Revised { checkpoint: old.checkpoint, gems: 0 });
+    store.register_same_version_migration(convert).unwrap();
+    assert!(store.register_same_version_migration(convert).is_err());
+    let value = store.load::<Revised>("slot").unwrap();
+    assert_eq!(value, Revised { checkpoint: 7, gems: 0 });
+    let loaded = block_on(store.load_async::<Revised>(&key)).unwrap();
+    assert!(!loaded.recovered);
+    assert_eq!(loaded.value, Some(value));
+    let registered = block_on(store.load_with_migration_async::<Revised>(&key, |_, _| {
+        panic!("same-version data must never reach the raw version hook")
+    }))
+    .unwrap();
+    assert_eq!(registered.value, loaded.value);
+    assert_eq!(block_on(store.export_async(&key)).unwrap(), original);
+    block_on(store.commit_migration_async(&key, SaveOperationId(10), convert))
+        .unwrap()
+        .unwrap();
+    assert_eq!(Store::in_dir(temp.path()).load::<Revised>("slot").unwrap().checkpoint, 7);
+    store.save("other", &OtherSnapshot { checkpoint: 1 }).unwrap();
+    assert!(matches!(store.load::<Revised>("other"), Err(SaveError::SchemaHashMismatch)));
+}
+
+#[test]
+fn typed_migration_chain_commits_each_generation() {
+    #[derive(Schema)]
+    #[schema(crate = "nara_reflect", id = "game.Progress", version = 3)]
+    struct ProgressV3 {
+        checkpoint: u16,
+        finished: bool,
+        gems: u32,
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    store.save("slot", &Progress { checkpoint: 5 }).unwrap();
+    block_on(store.commit_migration_async(&key, SaveOperationId(11), upgrade_progress))
+        .unwrap()
+        .unwrap();
+    let receipt = block_on(store.commit_migration_async(
+        &key,
+        SaveOperationId(12),
+        |v2: ProgressV2| {
+            Ok(ProgressV3 {
+                checkpoint: v2.checkpoint,
+                finished: v2.finished,
+                gems: 9,
+            })
+        },
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(receipt.revision.revision, 3);
+    let latest = store.load::<ProgressV3>("slot").unwrap();
+    assert_eq!((latest.checkpoint, latest.gems), (5, 9));
+}
+
+#[test]
 fn unknown_wire_version_blocks_backup_load_migration_and_export() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::in_dir(temp.path());

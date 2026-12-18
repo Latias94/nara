@@ -70,7 +70,7 @@ impl Default for SaveLimits {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct SaveSchema {
     pub(super) version: u16,
     hash: [u8; 16],
@@ -123,13 +123,16 @@ impl<'a> SaveFile<'a> {
         if bytes.len() > limits.max_save_bytes() {
             return Err(SaveError::PayloadTooLarge(bytes.len() - HEADER_BYTES));
         }
-        let (Ok(version), Ok(flags), Ok(len), Ok(hash), Ok(checksum)) = (
-            reader.u16(),
-            reader.u32(),
-            reader.u32(),
-            reader.array::<16>(),
-            reader.array::<32>(),
-        ) else {
+        let (Ok(version), Ok(flags)) = (reader.u16(), reader.u32()) else {
+            return Err(corrupt("truncated NSAV header"));
+        };
+        // Future capabilities can change the interpretation of length and digest.
+        if flags != 0 {
+            return Err(SaveError::UnsupportedFlags { flags });
+        }
+        let (Ok(len), Ok(hash), Ok(checksum)) =
+            (reader.u32(), reader.array::<16>(), reader.array::<32>())
+        else {
             return Err(corrupt("truncated NSAV header"));
         };
         let payload = reader.as_slice();
@@ -138,9 +141,6 @@ impl<'a> SaveFile<'a> {
         }
         if digest(&bytes[..PREFIX_BYTES], payload).as_bytes() != &checksum {
             return Err(corrupt("BLAKE3 digest mismatch"));
-        }
-        if flags != 0 {
-            return Err(corrupt("nonzero NSAV v1 flags"));
         }
         if version == 0 {
             return Err(corrupt("zero schema version"));
