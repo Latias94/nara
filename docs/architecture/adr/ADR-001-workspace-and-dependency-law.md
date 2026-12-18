@@ -18,7 +18,7 @@ dependencies. Shared textures require Cargo to resolve the same WGPU package ide
 | `nara` | Own the engine, reference games, and workflows. Use Rust Edition 2024 and MSRV `1.100.0`. |
 | `baozi` | Import GLB, glTF, OBJ, PLY, and STL through the authoring-only `nara_import_baozi`. Use crates.io `baozi = "0.2"`, currently locked to `0.2.2`. |
 | `dockspace` | Use the crates.io `0.4` release (currently `0.4.2`) as the docking session engine integrated directly by `fret-host` in `nara_editor`. |
-| `fret` | Pin every `fret-*` package, including hostless `fret-base` and native `fret-host`, to `9d4a43f502efbe814352daa63b392352f26414c8` from `https://github.com/fret-ui/fret` across the active lockfiles. |
+| `fret` | Pin every `fret-*` package, including hostless `fret-base` and native `fret-host`, to `485bb9328642113dda77b957f4c3e5d021910810` from `https://github.com/fret-ui/fret` across the active lockfiles. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
 crates own game services. `nara_scene_data` owns scene authoring documents, built-in component
