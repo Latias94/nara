@@ -89,8 +89,20 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
     ));
     world.spawn(AmbientLight::default());
 
-    spawn_island(world, &props, "West Port Island", -49.0, Color::rgb(0.28, 0.42, 0.32))?;
-    spawn_island(world, &props, "East Rail Island", 49.0, Color::rgb(0.34, 0.39, 0.28))?;
+    spawn_island(
+        world,
+        &props,
+        "West Port Island",
+        -49.0,
+        Color::rgb(0.28, 0.42, 0.32),
+    )?;
+    spawn_island(
+        world,
+        &props,
+        "East Rail Island",
+        49.0,
+        Color::rgb(0.34, 0.39, 0.28),
+    )?;
     spawn_channel_edges(world, &props)?;
     spawn_lighthouse(world, &props)?;
     spawn_trees(world)?;
@@ -190,21 +202,57 @@ fn spawn_island(
     ground_color: Color,
 ) -> DemoResult {
     let island = world
-        .spawn((Name::new(name), Transform3d::from_translation(Vec3::new(center_x, 0.0, 0.0))))
+        .spawn((
+            Name::new(name),
+            Transform3d::from_translation(Vec3::new(center_x, 0.0, 0.0)),
+        ))
         .id();
-    world.entity_mut(island).insert((
+    world.spawn((
+        ChildOf(island),
         Mesh3d::from_mesh(Arc::clone(&props.cube)),
         material(ground_color, 0.92),
         Transform3d {
-            scale: Vec3::new(64.0, 1.8, 92.0),
-            translation: Vec3::new(center_x, -0.9, 0.0),
+            scale: Vec3::new(64.0, 2.2, 92.0),
+            translation: Vec3::new(0.0, -1.1, 0.0),
             ..Default::default()
         },
     ));
-    for (offset, size, color) in [
-        (Vec3::new(-15.0, 4.0, -15.0), Vec3::new(11.0, 8.0, 10.0), Color::rgb(0.45, 0.22, 0.13)),
-        (Vec3::new(9.0, 3.0, 17.0), Vec3::new(15.0, 6.0, 9.0), Color::rgb(0.24, 0.30, 0.36)),
-        (Vec3::new(20.0, 2.2, -18.0), Vec3::new(9.0, 4.4, 12.0), Color::rgb(0.48, 0.38, 0.20)),
+    // Raised railway embankment leading into the central drawbridge.
+    world.spawn((
+        ChildOf(island),
+        Mesh3d::from_mesh(Arc::clone(&props.cube)),
+        material(Color::rgb(0.32, 0.30, 0.28), 0.88),
+        Transform3d {
+            scale: Vec3::new(60.0, 0.6, 5.2),
+            translation: Vec3::new(0.0, 0.3, if center_x < 0.0 { 4.5 } else { -3.5 }),
+            ..Default::default()
+        },
+    ));
+    for (offset, size, color, roof_color) in [
+        (
+            Vec3::new(-16.0, 4.0, -16.0),
+            Vec3::new(11.0, 8.0, 10.0),
+            Color::rgb(0.86, 0.82, 0.74),
+            Color::rgb(0.62, 0.24, 0.16),
+        ),
+        (
+            Vec3::new(8.0, 3.2, 18.0),
+            Vec3::new(16.0, 6.4, 9.5),
+            Color::rgb(0.76, 0.80, 0.84),
+            Color::rgb(0.22, 0.34, 0.44),
+        ),
+        (
+            Vec3::new(18.0, 2.5, -19.0),
+            Vec3::new(10.0, 5.0, 12.0),
+            Color::rgb(0.84, 0.78, 0.66),
+            Color::rgb(0.56, 0.36, 0.18),
+        ),
+        (
+            Vec3::new(-10.0, 2.4, 24.0),
+            Vec3::new(12.0, 4.8, 8.0),
+            Color::rgb(0.80, 0.79, 0.73),
+            Color::rgb(0.28, 0.42, 0.36),
+        ),
     ] {
         world.spawn((
             ChildOf(island),
@@ -216,12 +264,23 @@ fn spawn_island(
                 ..Default::default()
             },
         ));
+        world.spawn((
+            ChildOf(island),
+            Mesh3d::from_mesh(Arc::clone(&props.cube)),
+            material(roof_color, 0.65),
+            Transform3d {
+                translation: offset + Vec3::Y * (size.y * 0.5 + 0.55),
+                scale: Vec3::new(size.x + 1.0, 1.1, size.z + 1.0),
+                ..Default::default()
+            },
+        ));
     }
     Ok(())
 }
 
 fn spawn_channel_edges(world: &mut World, props: &Props) -> DemoResult {
-    let quay = material(Color::rgb(0.29, 0.31, 0.29), 0.84);
+    let quay = material(Color::rgb(0.32, 0.34, 0.33), 0.84);
+    let tower = material(Color::rgb(0.58, 0.20, 0.14), 0.52);
     for x in [CHANNEL_LEFT - 2.5, CHANNEL_RIGHT + 2.5] {
         world.spawn((
             Mesh3d::from_mesh(Arc::clone(&props.cube)),
@@ -232,13 +291,27 @@ fn spawn_channel_edges(world: &mut World, props: &Props) -> DemoResult {
                 ..Default::default()
             },
         ));
+        for z in [-4.5, 4.5] {
+            world.spawn((
+                Mesh3d::from_mesh(Arc::clone(&props.cube)),
+                tower.clone(),
+                Transform3d {
+                    translation: Vec3::new(x, 5.5, z),
+                    scale: Vec3::new(2.2, 10.0, 2.2),
+                    ..Default::default()
+                },
+            ));
+        }
     }
     Ok(())
 }
 
 fn spawn_lighthouse(world: &mut World, props: &Props) -> DemoResult {
     let root = world
-        .spawn((Name::new("West lighthouse"), Transform3d::from_translation(Vec3::new(-68.0, 0.0, 27.0))))
+        .spawn((
+            Name::new("West lighthouse"),
+            Transform3d::from_translation(Vec3::new(-68.0, 0.0, 27.0)),
+        ))
         .id();
     world.spawn((
         ChildOf(root),

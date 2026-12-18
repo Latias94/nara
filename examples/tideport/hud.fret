@@ -17,7 +17,7 @@ action camera_resident() = "tideport.camera_resident"
 
 skin Panel {
     margin: 16px
-    w: 390px
+    w: 420px
     pad: 14px
     gap: 6px
     bg: #101c27e8
@@ -34,6 +34,9 @@ skin Button {
     border_color: #668894
     radius: 4px
     font_size: 12px
+    align: .center
+    pad_x: 6px
+    pad_y: 4px
     when .hover { bg: #385c6b }
     when .pressed { bg: #4f7d8b }
 }
@@ -55,24 +58,27 @@ export component TideportHud() {
         Label(value: residents)
         Label(value: lod)
         row(gap: 5px) {
-            button(key: "bridge", label: "Bridge", skin: Button, w: 82px, h: 25px) {
+            button(key: "bridge", skin: Button, w: 68px, h: 25px) {
                 on click => emit bridge_toggle()
+                text("Bridge", color: #edf6f4, font_size: 12px, hit: .none)
             }
-            button(key: "overview", label: "1 Overview", skin: Button, w: 92px, h: 25px) {
+            button(key: "overview", skin: Button, w: 86px, h: 25px) {
                 on click => emit camera_overview()
+                text("1 Overview", color: #edf6f4, font_size: 12px, hit: .none)
             }
-            button(key: "bridge_view", label: "2 Harbor", skin: Button, w: 82px, h: 25px) {
+            button(key: "bridge_view", skin: Button, w: 74px, h: 25px) {
                 on click => emit camera_bridge()
+                text("2 Harbor", color: #edf6f4, font_size: 12px, hit: .none)
             }
-            button(key: "train_view", label: "3 Train", skin: Button, w: 74px, h: 25px) {
+            button(key: "train_view", skin: Button, w: 64px, h: 25px) {
                 on click => emit camera_train()
+                text("3 Train", color: #edf6f4, font_size: 12px, hit: .none)
             }
-        }
-        row(gap: 5px) {
-            button(key: "resident_view", label: "4 Resident", skin: Button, w: 92px, h: 25px) {
+            button(key: "resident_view", skin: Button, w: 84px, h: 25px) {
                 on click => emit camera_resident()
+                text("4 Resident", color: #edf6f4, font_size: 12px, hit: .none)
             }
-            Label(value: controls)
         }
+        text(controls, color: #b7d2dc, font_size: 11px, hit: .none)
     }
 }

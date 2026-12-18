@@ -2,17 +2,10 @@ use std::{fs, path::Path};
 
 use nara::{
     prelude::*,
-    render_wgpu::{
-        OffscreenRunnerConfig, OffscreenRunner, SteadyStateBudget, write_rgba8_png,
-    },
+    render_wgpu::{OffscreenRunner, OffscreenRunnerConfig, SteadyStateBudget, write_rgba8_png},
 };
 
-use crate::{
-    DemoResult,
-    install_app,
-    save_state,
-    simulation,
-};
+use crate::{DemoResult, install_app, save_state, simulation};
 
 pub const WARMUP_FRAMES: u64 = 16;
 const EXTENT: Extent2d = Extent2d {
@@ -27,7 +20,10 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     }
     let gpu = OffscreenRunner::request_gpu(None, None)?;
     let info = gpu.adapter().get_info();
-    println!("GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+    println!(
+        "GPU: {} ({:?}, {:?})",
+        info.name, info.backend, info.device_type
+    );
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::offscreen())?;
     let defaults = OffscreenRunnerConfig::default();
@@ -38,21 +34,62 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
             max_pipeline_creations: 0,
             ..Default::default()
         },
-        gpu_timeout: crate::showcase_verify::submission_timeout(info.device_type, defaults.gpu_timeout),
-        readback_timeout: crate::showcase_verify::submission_timeout(info.device_type, defaults.readback_timeout),
+        gpu_timeout: crate::showcase_verify::submission_timeout(
+            info.device_type,
+            defaults.gpu_timeout,
+        ),
+        readback_timeout: crate::showcase_verify::submission_timeout(
+            info.device_type,
+            defaults.readback_timeout,
+        ),
         diagnostics: true,
         ..defaults
     };
     let mut builder = OffscreenRunner::builder(gpu, app, EXTENT, config)?;
     let image = builder.primary_image();
-    install_app(
-        builder.app_mut(),
-        RenderTarget::Image(image.image()),
-        true,
-    )?;
+    install_app(builder.app_mut(), RenderTarget::Image(image.image()), true)?;
     let mut runner = builder.start()?;
-    let overview = runner.step_frames(WARMUP_FRAMES + 4, FixedTime::DEFAULT_TIMESTEP)?;
+    let raster_bytes = u64::from(EXTENT.width) * u64::from(EXTENT.height) * 128;
+    runner.renderer_mut().set_idle_texture_budget_bytes(
+        raster_bytes.max(nara::render_wgpu::TextureCache::DEFAULT_IDLE_BUDGET_BYTES),
+    );
+    // Warm up Harbor storm close-up (trees/sky/cull buffers) and Overview within the warmup window.
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        {
+            let mut simulation = world.resource_mut::<simulation::TideportSimulation>();
+            simulation.sim_seconds = 560.0;
+            simulation.bridge_target = 1.0;
+            simulation.lift_progress = 0.5;
+            simulation.train_distance = 34.0;
+            simulation.ferry_distance = 44.0;
+            simulation.bridge_policy = simulation::BRIDGE_RAISED;
+            simulation.camera_preset = 1;
+        }
+        crate::world::update_weather(world, 560.0);
+        crate::scene_visuals::sync(world);
+        crate::scene_visuals::update_camera(world);
+    })?;
+    drop(runner.step_frames(4, FixedTime::DEFAULT_TIMESTEP)?);
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        {
+            let mut simulation = world.resource_mut::<simulation::TideportSimulation>();
+            simulation.sim_seconds = 0.0;
+            simulation.tide_height = 0.0;
+            simulation.bridge_target = 0.0;
+            simulation.lift_progress = 0.0;
+            simulation.train_distance = 0.0;
+            simulation.ferry_distance = 0.0;
+            simulation.bridge_policy = simulation::BRIDGE_LOWERED;
+            simulation.camera_preset = 1;
+        }
+        simulation::apply_bridge_policy(world, simulation::BRIDGE_LOWERED);
+        crate::world::update_weather(world, 0.0);
+        crate::scene_visuals::sync(world);
+        crate::scene_visuals::update_camera(world);
+    })?;
+    let overview = runner.step_frames(WARMUP_FRAMES, FixedTime::DEFAULT_TIMESTEP)?;
     let overview_pixels = runner.readback_primary(&overview)?;
+    drop(overview);
     save_capture(out_dir, "overview.png", &overview_pixels)?;
     let metrics = runner.runtime().world().resource::<NavStepMetrics3d>();
     let simulation = runner
@@ -66,15 +103,16 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
         )
         .into());
     }
-    runner.runtime_mut().apply_command(|world| {
+    runner.runtime_mut().apply_command(|world: &mut World| {
         {
             let mut simulation = world.resource_mut::<simulation::TideportSimulation>();
             simulation.sim_seconds = 560.0;
             simulation.bridge_target = 1.0;
             simulation.lift_progress = 0.5;
-            simulation.train_distance = 17.25;
-            simulation.ferry_distance = 8.75;
+            simulation.train_distance = 34.0;
+            simulation.ferry_distance = 44.0;
             simulation.bridge_policy = simulation::BRIDGE_RAISED;
+            simulation.camera_preset = 1;
         }
         simulation::apply_bridge_policy(world, simulation::BRIDGE_RAISED);
         crate::world::update_weather(world, 560.0);
@@ -94,7 +132,10 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
 pub fn run_bench(extent: Extent2d, frames: u64) -> DemoResult {
     let gpu = OffscreenRunner::request_gpu(None, None)?;
     let info = gpu.adapter().get_info();
-    println!("GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+    println!(
+        "GPU: {} ({:?}, {:?})",
+        info.name, info.backend, info.device_type
+    );
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::offscreen())?;
     let mut builder = OffscreenRunner::builder(
@@ -108,21 +149,18 @@ pub fn run_bench(extent: Extent2d, frames: u64) -> DemoResult {
         },
     )?;
     let image = builder.primary_image();
-    install_app(
-        builder.app_mut(),
-        RenderTarget::Image(image.image()),
-        false,
-    )?;
+    install_app(builder.app_mut(), RenderTarget::Image(image.image()), false)?;
     let mut runner = builder.start()?;
+    let raster_bytes = u64::from(extent.width) * u64::from(extent.height) * 128;
+    runner.renderer_mut().set_idle_texture_budget_bytes(
+        raster_bytes.max(nara::render_wgpu::TextureCache::DEFAULT_IDLE_BUDGET_BYTES),
+    );
     let output = runner.step_frames(frames, FixedTime::DEFAULT_TIMESTEP)?;
     let timing = runner.timing_summary();
     println!("{timing}");
     #[cfg(feature = "gpu-timestamps")]
     if let Some(gpu) = timing.gpu {
-        println!(
-            "gpu_equivalent_fps={:.2}",
-            1.0 / gpu.median.as_secs_f64()
-        );
+        println!("gpu_equivalent_fps={:.2}", 1.0 / gpu.median.as_secs_f64());
     }
     #[cfg(not(feature = "gpu-timestamps"))]
     println!("gpu_equivalent_fps=unavailable (GPU timestamps disabled)");

@@ -1,8 +1,7 @@
 use nara::prelude::*;
 
 use crate::{
-    DemoResult,
-    sim_lod,
+    DemoResult, sim_lod,
     simulation::{self, TideportSimulation},
 };
 
@@ -63,12 +62,18 @@ pub fn install(app: &mut App, target: RenderTarget) -> DemoResult {
 fn refresh(simulation: Res<TideportSimulation>, mut hud: ResMut<TideportHud>) {
     hud.countdown = simulation.countdown_label();
     hud.tide = format!("Tide +{:.2} m", simulation.tide_height * 2.4);
-    hud.bridge = format!("Bridge {}  lift {:.0}%", simulation.bridge_label(), simulation.lift_progress * 100.0);
+    hud.bridge = format!(
+        "Bridge {}  lift {:.0}%",
+        simulation.bridge_label(),
+        simulation.lift_progress * 100.0
+    );
     hud.train = format!("Last train {}", train_label(simulation.train_status));
     hud.ferry = format!("Ferry {}", ferry_label(simulation.ferry_status));
     hud.residents = format!(
         "Residents {} active / {} evacuated / {} stranded",
-        simulation.active_count(), simulation.evacuated, simulation.stranded
+        simulation.active_count(),
+        simulation.evacuated,
+        simulation.stranded
     );
     hud.lod = format!(
         "Sim-LOD live {} abstract {}  +{} / -{}",
@@ -105,7 +110,11 @@ fn apply_actions(
     for action in actions.read().filter(|action| action.ui == runtime.id) {
         match action.name.as_deref() {
             Some("tideport.bridge_toggle") => {
-                simulation.bridge_target = if simulation.bridge_target > 0.5 { 0.0 } else { 1.0 };
+                simulation.bridge_target = if simulation.bridge_target > 0.5 {
+                    0.0
+                } else {
+                    1.0
+                };
             }
             Some("tideport.camera_overview") => simulation.camera_preset = 1,
             Some("tideport.camera_bridge") => simulation.camera_preset = 2,
@@ -160,7 +169,11 @@ fn controls(world: &mut World) {
 
     if bridge {
         let mut simulation = world.resource_mut::<TideportSimulation>();
-        simulation.bridge_target = if simulation.bridge_target > 0.5 { 0.0 } else { 1.0 };
+        simulation.bridge_target = if simulation.bridge_target > 0.5 {
+            0.0
+        } else {
+            1.0
+        };
     }
     if let Some(preset) = preset {
         world.resource_mut::<TideportSimulation>().camera_preset = preset;
@@ -180,7 +193,8 @@ fn controls(world: &mut World) {
     }
     if quality {
         let current = world.resource::<TideportSimulation>().quality_tier;
-        let next_quality = RenderQualityTier::ALL[(current as usize + 1) % RenderQualityTier::ALL.len()];
+        let next_quality =
+            RenderQualityTier::ALL[(current as usize + 1) % RenderQualityTier::ALL.len()];
         world.resource_mut::<TideportSimulation>().quality_tier = next_quality;
         world.insert_resource(next_quality);
     }

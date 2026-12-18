@@ -3,12 +3,11 @@ use nara::prelude::*;
 use crate::{
     DemoResult,
     scene_visuals::TransitRoutes,
-    sim_lod::{self, ResidentRecord, ResidentState, RESIDENT_COUNT, TIER_LIVE},
+    sim_lod::{self, RESIDENT_COUNT, ResidentRecord, ResidentState, TIER_LIVE},
     world::{self, BridgeNavLink},
 };
 
 pub const BRIDGE_LOWERED: u8 = 0;
-pub const BRIDGE_RAISING: u8 = 1;
 pub const BRIDGE_RAISED: u8 = 2;
 pub const TRAIN_APPROACHING: u8 = 0;
 pub const TRAIN_WAITING: u8 = 1;
@@ -91,11 +90,8 @@ impl TideportSimulation {
 }
 
 pub fn install(app: &mut App) -> DemoResult {
-    app.add_systems(
-        FixedUpdate,
-        tick.in_set(FixedSimSet::GameplayIntent),
-    )?
-    .add_systems(Update, crate::scene_visuals::update_camera)?;
+    app.add_systems(FixedUpdate, tick.in_set(FixedSimSet::GameplayIntent))?
+        .add_systems(Update, crate::scene_visuals::update_camera)?;
     Ok(())
 }
 
@@ -153,9 +149,12 @@ pub fn apply_bridge_policy(world: &mut World, policy: u8) {
 }
 
 fn request_live_repaths(world: &mut World) {
-    let entities = world.resource::<sim_lod::ResidentEntities>().entities.clone();
+    let entities = world
+        .resource::<sim_lod::ResidentEntities>()
+        .entities
+        .clone();
     for entity in entities.into_iter().flatten() {
-        if let Ok(mut agent) = world.get_mut::<NavAgent3d>(entity) {
+        if let Some(mut agent) = world.get_mut::<NavAgent3d>(entity) {
             agent.request_repath();
         }
     }
@@ -172,8 +171,8 @@ pub(crate) fn update_transit(world: &mut World, delta: f32, _bridge_target: f32)
             simulation.train_status = TRAIN_WAITING;
         } else {
             simulation.train_status = TRAIN_CROSSING;
-            simulation.train_distance = (simulation.train_distance + delta * 8.0)
-                .min(route_lengths.0);
+            simulation.train_distance =
+                (simulation.train_distance + delta * 8.0).min(route_lengths.0);
         }
     } else if simulation.train_distance >= route_lengths.0 {
         simulation.train_status = TRAIN_ARRIVED;
@@ -183,8 +182,8 @@ pub(crate) fn update_transit(world: &mut World, delta: f32, _bridge_target: f32)
             simulation.ferry_status = FERRY_WAITING;
         } else {
             simulation.ferry_status = FERRY_SAILING;
-            simulation.ferry_distance = (simulation.ferry_distance + delta * 4.5)
-                .min(route_lengths.1);
+            simulation.ferry_distance =
+                (simulation.ferry_distance + delta * 4.5).min(route_lengths.1);
         }
     } else if simulation.ferry_distance >= route_lengths.1 {
         simulation.ferry_status = FERRY_ARRIVED;
@@ -202,17 +201,19 @@ pub(crate) fn update_residents(world: &mut World, delta: f32) {
         let mut simulation = world.resource_mut::<TideportSimulation>();
         for record in &mut simulation.residents {
             let state = ResidentState::from_u8(record.state);
-            let crosses_bank = record.destination[0].signum() != record.position[0].signum();
+            let crosses_bank = record.destination.x.signum() != record.position.x.signum();
             let allowed_to_move = !crosses_bank || bridge_open;
             if record.tier == TIER_LIVE && allowed_to_move && state != ResidentState::Evacuated {
                 record.route_progress = (record.route_progress + delta / 180.0).min(1.0);
-                let start = Vec3::from_array(record.position);
-                let goal = Vec3::from_array(record.destination);
-                record.position = start.lerp(goal, delta / 180.0).to_array();
+                record.position = record.position.lerp(record.destination, delta / 180.0);
                 if record.route_progress >= 1.0 {
                     record.state = ResidentState::Evacuated.as_u8();
                 }
-            } else if record.tier == TIER_LIVE && crosses_bank && !bridge_open && sim_seconds > 570.0 {
+            } else if record.tier == TIER_LIVE
+                && crosses_bank
+                && !bridge_open
+                && sim_seconds > 570.0
+            {
                 record.state = ResidentState::Stranded.as_u8();
             }
             if ResidentState::from_u8(record.state) == ResidentState::Evacuated {
@@ -264,16 +265,20 @@ fn update_abstracted_schedule(world: &mut World) {
 fn advance_abstracted(resident: &mut sim_lod::SimLodResident, delta: f32) {
     resident.next_tick_seconds = 2.0;
     resident.record.route_progress = (resident.record.route_progress + delta / 180.0).min(1.0);
-    let start = Vec3::from_array(resident.record.position);
-    let goal = Vec3::from_array(resident.record.destination);
-    resident.record.position = start.lerp(goal, delta / 180.0).to_array();
+    resident.record.position = resident
+        .record
+        .position
+        .lerp(resident.record.destination, delta / 180.0);
     if resident.record.route_progress >= 1.0 {
         resident.record.state = ResidentState::Evacuated.as_u8();
     }
 }
 
 fn sync_live_resident_poses(world: &mut World, records: &[ResidentRecord]) {
-    let entities = world.resource::<sim_lod::ResidentEntities>().entities.clone();
+    let entities = world
+        .resource::<sim_lod::ResidentEntities>()
+        .entities
+        .clone();
     let mut active_agents = 0;
     for (index, entity) in entities.into_iter().enumerate() {
         let Some(entity) = entity else {
@@ -286,10 +291,10 @@ fn sync_live_resident_poses(world: &mut World, records: &[ResidentRecord]) {
             continue;
         }
         if let Some(mut pose) = world.get_mut::<Transform3d>(entity) {
-            pose.translation = Vec3::from_array(record.position);
+            pose.translation = record.position;
         }
         if let Some(mut agent) = world.get_mut::<NavAgent3d>(entity) {
-            agent.set_destination(Vec3::from_array(record.destination));
+            agent.set_destination(record.destination);
             active_agents += 1;
         }
     }

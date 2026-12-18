@@ -121,7 +121,11 @@ pub fn save_file(world: &World) -> DemoResult {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_file(world: &mut World) -> DemoResult<bool> {
-    let value = match world.resource::<FileSaveRuntime>().store.load::<TideportSnapshot>("level1") {
+    let value = match world
+        .resource::<FileSaveRuntime>()
+        .store
+        .load::<TideportSnapshot>("level1")
+    {
         Ok(value) => value,
         Err(nara::save::SaveError::NotFound(_)) => return Ok(false),
         Err(error) => return Err(error.into()),

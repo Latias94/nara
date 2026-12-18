@@ -44,8 +44,8 @@ impl ResidentState {
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub struct ResidentRecord {
     pub id: u32,
-    pub position: [f32; 3],
-    pub destination: [f32; 3],
+    pub position: Vec3,
+    pub destination: Vec3,
     pub home_bank: u8,
     pub state: u8,
     pub tier: u8,
@@ -59,9 +59,7 @@ pub struct SimLodResident {
 }
 
 #[derive(Component, Clone, Copy, Debug)]
-pub struct ResidentMarker {
-    pub index: usize,
-}
+pub struct ResidentMarker;
 
 #[derive(Resource, Default, Debug)]
 pub struct ResidentEntities {
@@ -79,12 +77,16 @@ pub fn initial_residents() -> Vec<ResidentRecord> {
             } else {
                 35.0 + row * 1.35
             };
-            let position = [x, 1.2, lane * 1.8];
+            let position = Vec3::new(x, 1.2, lane * 1.8);
             let crosses = index % 7 == 0;
             let destination = if crosses {
-                [if home_bank == 0 { 58.0 } else { -58.0 }, 1.2, -lane * 1.8]
+                Vec3::new(if home_bank == 0 { 58.0 } else { -58.0 }, 1.2, -lane * 1.8)
             } else {
-                [x + if home_bank == 0 { 8.0 } else { -8.0 }, 1.2, -lane * 1.2]
+                Vec3::new(
+                    x + if home_bank == 0 { 8.0 } else { -8.0 },
+                    1.2,
+                    -lane * 1.2,
+                )
             };
             ResidentRecord {
                 id: index as u32,
@@ -96,7 +98,11 @@ pub fn initial_residents() -> Vec<ResidentRecord> {
                 } else {
                     ResidentState::Commuting.as_u8()
                 },
-                tier: if home_bank == 0 { TIER_LIVE } else { TIER_ABSTRACTED },
+                tier: if home_bank == 0 {
+                    TIER_LIVE
+                } else {
+                    TIER_ABSTRACTED
+                },
                 route_progress: 0.0,
             }
         })
@@ -106,20 +112,24 @@ pub fn initial_residents() -> Vec<ResidentRecord> {
 pub fn spawn_initial_live_residents(world: &mut World) -> DemoResult {
     let records = world.resource::<TideportSimulation>().residents.clone();
     let mut entities = vec![None; records.len()];
-    for (index, record) in records.iter().enumerate().filter(|(_, record)| record.tier == TIER_LIVE) {
-        entities[index] = Some(spawn_live_resident(world, index, *record));
+    for (index, record) in records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.tier == TIER_LIVE)
+    {
+        entities[index] = Some(spawn_live_resident(world, *record));
     }
     world.resource_mut::<ResidentEntities>().entities = entities;
     Ok(())
 }
 
-pub fn spawn_live_resident(world: &mut World, index: usize, record: ResidentRecord) -> Entity {
+pub fn spawn_live_resident(world: &mut World, record: ResidentRecord) -> Entity {
     world
         .spawn((
             Name::new(format!("Resident {:03}", record.id)),
-            ResidentMarker { index },
-            Transform3d::from_translation(Vec3::from_array(record.position)),
-            NavAgent3d::autonomous(Vec3::from_array(record.destination)),
+            ResidentMarker,
+            Transform3d::from_translation(record.position),
+            NavAgent3d::autonomous(record.destination),
         ))
         .id()
 }
@@ -155,7 +165,7 @@ pub fn reconcile_for_focus(world: &mut World, focus_bank: u8) {
     for (index, live, record) in desired {
         let entity = world.resource::<ResidentEntities>().entities[index];
         if live {
-            let spawned = spawn_live_resident(world, index, record);
+            let spawned = spawn_live_resident(world, record);
             world.resource_mut::<ResidentEntities>().entities[index] = Some(spawned);
         } else {
             if let Some(entity) = entity {

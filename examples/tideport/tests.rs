@@ -3,7 +3,7 @@ use nara::prelude::*;
 use crate::{
     save_state,
     scene_visuals::TransitRoutes,
-    sim_lod::{self, ResidentEntities, RESIDENT_COUNT},
+    sim_lod::{self, RESIDENT_COUNT, ResidentEntities},
     simulation::{self, TideportSimulation},
     world::BridgeNavLink,
 };
@@ -47,18 +47,12 @@ fn drawbridge_policy_interlocks_transit_and_nav_link() {
     world.insert_resource(TideportSimulation::default());
     world.insert_resource(ResidentEntities::default());
     world.insert_resource(NavStepMetrics3d::default());
-    let train = Spline3d::try_catmull_rom(
-        [Vec3::ZERO, Vec3::X * 20.0],
-        CatmullRomKind::Chordal,
-        false,
-    )
-    .expect("train spline");
-    let ferry = Spline3d::try_catmull_rom(
-        [Vec3::ZERO, Vec3::Z * 20.0],
-        CatmullRomKind::Chordal,
-        false,
-    )
-    .expect("ferry spline");
+    let train =
+        Spline3d::try_catmull_rom([Vec3::ZERO, Vec3::X * 20.0], CatmullRomKind::Chordal, false)
+            .expect("train spline");
+    let ferry =
+        Spline3d::try_catmull_rom([Vec3::ZERO, Vec3::Z * 20.0], CatmullRomKind::Chordal, false)
+            .expect("ferry spline");
     world.insert_resource(TransitRoutes { train, ferry });
     {
         let mut simulation = world.resource_mut::<TideportSimulation>();

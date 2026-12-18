@@ -117,10 +117,13 @@ fn parse_cli() -> DemoResult<Option<CliMode>> {
                 let (width, height) = value
                     .split_once(['x', 'X'])
                     .ok_or("--resolution requires WIDTHxHEIGHT")?;
-                extent = Some(Extent2d::new(
-                    width.parse().map_err(|_| "invalid resolution width")?,
-                    height.parse().map_err(|_| "invalid resolution height")?,
-                ).ok_or("resolution dimensions must be positive")?);
+                extent = Some(
+                    Extent2d::new(
+                        width.parse().map_err(|_| "invalid resolution width")?,
+                        height.parse().map_err(|_| "invalid resolution height")?,
+                    )
+                    .ok_or("resolution dimensions must be positive")?,
+                );
             }
             _ => return Err(format!("unknown argument {flag:?}").into()),
         }

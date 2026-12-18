@@ -36,46 +36,64 @@ pub fn spawn(world: &mut World, _: &TideportWorld) -> DemoResult {
     )?;
     let ferry = Spline3d::try_catmull_rom(
         [
-            Vec3::new(28.0, -0.2, -31.0),
-            Vec3::new(8.0, -0.8, -17.0),
-            Vec3::new(-8.0, -0.8, -17.0),
-            Vec3::new(-31.0, -0.2, -31.0),
+            Vec3::new(0.0, 0.2, -62.0),
+            Vec3::new(0.0, 0.2, -20.0),
+            Vec3::new(0.0, 0.2, 20.0),
+            Vec3::new(0.0, 0.2, 62.0),
         ],
         CatmullRomKind::Chordal,
-        true,
+        false,
     )?;
+    let train_start = train.sample_at_distance(0.0);
+    let ferry_start = ferry.sample_at_distance(0.0);
     world.insert_resource(TransitRoutes { train, ferry });
 
-    let bridge = world.spawn((
-        Name::new("Single bascule drawbridge"),
-        Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?),
-        StandardMaterial::matte(Color::rgb(0.18, 0.21, 0.24), 0.62),
-        Transform3d {
-            translation: Vec3::new(0.0, 1.8, 0.0),
-            scale: Vec3::new(36.0, 0.65, 4.5),
-            ..Default::default()
-        },
-    )).id();
-    let train = world.spawn((
-        Name::new("Last train"),
-        Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?),
-        StandardMaterial::matte(Color::rgb(0.82, 0.18, 0.08), 0.42),
-        Transform3d::from_translation(train.sample_at_distance(0.0)),
-    )).id();
-    let ferry = world.spawn((
-        Name::new("Passenger ferry"),
-        Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?),
-        StandardMaterial::matte(Color::rgb(0.86, 0.88, 0.72), 0.35),
-        Transform3d::from_translation(ferry.sample_at_distance(0.0)),
-    )).id();
+    let bridge = world
+        .spawn((
+            Name::new("Single bascule drawbridge"),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?),
+            StandardMaterial::matte(Color::rgb(0.18, 0.21, 0.24), 0.62),
+            Transform3d {
+                translation: Vec3::new(0.0, 1.8, 0.0),
+                scale: Vec3::new(36.0, 0.65, 4.5),
+                ..Default::default()
+            },
+        ))
+        .id();
+    let train = world
+        .spawn((
+            Name::new("Last train"),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?),
+            StandardMaterial::matte(Color::rgb(0.84, 0.20, 0.10), 0.42),
+            Transform3d {
+                translation: train_start,
+                scale: Vec3::new(11.0, 2.6, 2.8),
+                ..Default::default()
+            },
+        ))
+        .id();
+    let ferry = world
+        .spawn((
+            Name::new("Passenger ferry"),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?),
+            StandardMaterial::matte(Color::rgb(0.92, 0.91, 0.84), 0.35),
+            Transform3d {
+                translation: ferry_start,
+                scale: Vec3::new(12.5, 3.0, 4.8),
+                ..Default::default()
+            },
+        ))
+        .id();
 
     let resident_mesh = geometry::cylinder(0.22, 1.0, 12)?;
     let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); 512])?;
-    let residents = world.spawn((
-        Name::new("512 resident simulation LOD instances"),
-        MultiMesh3d::from_mesh(resident_mesh, instances),
-        StandardMaterial::matte(Color::rgb(0.96, 0.64, 0.24), 0.78),
-    )).id();
+    let residents = world
+        .spawn((
+            Name::new("512 resident simulation LOD instances"),
+            MultiMesh3d::from_mesh(resident_mesh, instances),
+            StandardMaterial::matte(Color::rgb(0.96, 0.64, 0.24), 0.78),
+        ))
+        .id();
     world.insert_resource(SceneVisuals {
         bridge,
         train,
@@ -91,7 +109,12 @@ pub fn sync(world: &mut World) {
     let state = world.resource::<TideportSimulation>().clone();
     let routes = world.resource::<TransitRoutes>().clone();
     if let Some(mut bridge) = world.get_mut::<Transform3d>(handles.bridge) {
-        bridge.rotation = Quat::from_rotation_z(state.lift_progress * 1.18);
+        let angle = state.lift_progress * 1.12;
+        let half_span = 18.0;
+        let pivot = Vec3::new(-half_span, 1.8, 0.0);
+        let rot = Quat::from_rotation_z(angle);
+        bridge.rotation = rot;
+        bridge.translation = pivot + rot * Vec3::new(half_span, 0.0, 0.0);
     }
     if let Some(mut train) = world.get_mut::<Transform3d>(handles.train) {
         let t = routes.train.distance_to_t(state.train_distance);
@@ -115,7 +138,7 @@ pub fn sync(world: &mut World) {
             transform: Affine3A::from_scale_rotation_translation(
                 Vec3::new(0.72, 1.0, 0.72),
                 Quat::IDENTITY,
-                Vec3::from_array(resident.position),
+                resident.position,
             ),
             color: if resident.tier == 0 {
                 Vec4::new(1.0, 0.66, 0.22, 1.0)
@@ -132,14 +155,13 @@ pub fn sync(world: &mut World) {
 
 pub fn update_camera(world: &mut World) {
     let handles = *world.resource::<TideportWorld>();
-    let requested_preset = world
-        .get::<TideportCamera>(handles.camera)
-        .map_or(1, |camera| camera.preset);
+    let requested_preset = world.resource::<TideportSimulation>().camera_preset;
+    if let Some(mut camera) = world.get_mut::<TideportCamera>(handles.camera) {
+        camera.preset = requested_preset;
+    }
     if requested_preset == 4 && world.resource::<TideportSimulation>().lod_focus_bank != 2 {
         crate::sim_lod::reconcile_for_focus(world, 2);
-    } else if requested_preset == 1
-        && world.resource::<TideportSimulation>().lod_focus_bank != 0
-    {
+    } else if requested_preset == 1 && world.resource::<TideportSimulation>().lod_focus_bank != 0 {
         crate::sim_lod::reconcile_for_focus(world, 0);
     }
     let state = world.resource::<TideportSimulation>().clone();
@@ -156,13 +178,20 @@ pub fn update_camera(world: &mut World) {
         3 => {
             let t = routes.train.distance_to_t(state.train_distance);
             let subject = routes.train.sample_position(t) + Vec3::new(0.0, 1.4, 0.0);
-            (subject - routes.train.sample_tangent(t) * 5.0 + Vec3::Y * 2.0, subject)
+            (
+                subject - routes.train.sample_tangent(t) * 5.0 + Vec3::Y * 2.0,
+                subject,
+            )
         }
         4 => {
             let subject = resident_entities
                 .into_iter()
                 .flatten()
-                .find_map(|entity| world.get::<Transform3d>(entity).map(|pose| pose.translation))
+                .find_map(|entity| {
+                    world
+                        .get::<Transform3d>(entity)
+                        .map(|pose| pose.translation)
+                })
                 .unwrap_or(Vec3::new(-50.0, 1.0, 0.0));
             (subject - Vec3::new(0.0, -2.8, -6.0), subject + Vec3::Y)
         }
