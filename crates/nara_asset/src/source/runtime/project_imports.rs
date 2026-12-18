@@ -1,10 +1,14 @@
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, PoisonError},
 };
 
 #[cfg(feature = "cook")]
-use std::{path::Path, sync::OnceLock};
+use std::{
+    path::Path,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 use crate::{
     ImportContext, ImportedBundle, ImporterRegistry, ProjectAssetDatabase,
@@ -14,7 +18,7 @@ use crate::{
 };
 
 #[cfg(feature = "cook")]
-use crate::cook::{ImportCache, ImportCacheError};
+use crate::cook::{ImportCache, ImportCacheError, ImportCacheOptions};
 
 #[cfg(feature = "cook")]
 #[path = "project_imports/idle_gc.rs"]
@@ -22,6 +26,10 @@ mod idle_gc;
 
 #[cfg(feature = "cook")]
 use idle_gc::IdleCacheGc;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/project_imports.rs"]
+mod tests;
 
 use super::{
     AssetId, AssetLoadError, AssetProductRef, ProjectBackend, ProjectImport, ProjectImportInputs,
@@ -37,7 +45,61 @@ pub(super) struct ProjectImports {
     disk: Option<ProjectImportCache>,
 }
 
-type BundleSlot = Arc<Mutex<Option<Arc<ProjectImport>>>>;
+type BundleSlot = Arc<ImportSlot>;
+
+#[derive(Default)]
+struct ImportSlot {
+    state: Mutex<ImportState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+enum ImportState {
+    #[default]
+    Empty,
+    Loading,
+    Ready(Arc<ProjectImport>),
+    Failed,
+}
+
+struct ImportLeader<'a> {
+    slot: &'a ImportSlot,
+    outcome: ImportState,
+}
+
+impl ImportSlot {
+    fn begin(&self) -> (ImportLeader<'_>, Option<Arc<ProjectImport>>) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self
+            .changed
+            .wait_while(state, |state| matches!(state, ImportState::Loading))
+            .unwrap_or_else(PoisonError::into_inner);
+        let previous = std::mem::replace(&mut *state, ImportState::Loading);
+        let cached = match previous {
+            ImportState::Ready(import) => Some(import),
+            _ => None,
+        };
+        let leader = ImportLeader {
+            slot: self,
+            outcome: ImportState::Failed,
+        };
+        (leader, cached)
+    }
+}
+
+impl Drop for ImportLeader<'_> {
+    fn drop(&mut self) {
+        // Errors and unwinding leave the slot retryable. No importer runs under this mutex.
+        let mut state = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *state = std::mem::take(&mut self.outcome);
+        drop(state);
+        self.slot.changed.notify_all();
+    }
+}
 
 #[cfg(feature = "cook")]
 #[derive(Default)]
@@ -88,19 +150,32 @@ impl ProjectImports {
         if let Some((root, disk)) = cache_root.zip(self.disk.as_ref())
             && let Some(cache) = disk.open(root)
         {
-            let (bundle, dependencies, _) = cache
-                .get_or_import_bundle_observed(&self.registry, bytes, context, || {
-                    disk.gc.request(cache)
-                })
-                .map_err(|error| match error {
-                    ImportCacheError::Produce(source) => {
-                        AssetLoadError::ImportProduct { reference, source }
+            const DEV_CACHE_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+            let deadline = Instant::now() + DEV_CACHE_LOCK_TIMEOUT;
+            let mut options = ImportCacheOptions {
+                max_bytes: usize::MAX,
+                max_entries: usize::MAX,
+                stop: &mut || Instant::now() >= deadline,
+            };
+            match cache.get_or_import_bundle_bounded(&self.registry, bytes, context, &mut options) {
+                Ok((bundle, dependencies, hit)) => {
+                    if !hit && dependencies.is_some() {
+                        disk.gc.request(cache);
                     }
-                    ImportCacheError::Io(source) => {
-                        AssetLoadError::ReadProduct { reference, source }
-                    }
-                })?;
-            return Ok((bundle, dependencies));
+                    return Ok((bundle, dependencies));
+                }
+                Err(ImportCacheError::Produce(source)) => {
+                    return Err(AssetLoadError::ImportProduct { reference, source });
+                }
+                Err(ImportCacheError::Io(source))
+                    if source.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    // A preview can still import directly while another process holds the cache.
+                }
+                Err(ImportCacheError::Io(source)) => {
+                    return Err(AssetLoadError::ReadProduct { reference, source });
+                }
+            }
         }
         self.registry
             .import_with_dependencies(bytes, context)
@@ -217,7 +292,7 @@ impl ProjectBackend {
         let source = ProjectAssetSource::new(&self.directory, database);
         catch_asset_load(reference, || {
             let slot = imports.slot(id);
-            let mut cached = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let (mut leader, cached) = slot.begin();
             let (mut file, meta) = open_indexed_source(&self.directory, record)
                 .map_err(|source| AssetLoadError::Read { id, source })?;
             let importer = imports
@@ -245,9 +320,10 @@ impl ProjectBackend {
                             .is_some_and(|dependencies| context.dependencies_match(dependencies))
                 })
             {
+                leader.outcome = ImportState::Ready(Arc::clone(cached));
                 return Ok(Some(Arc::clone(cached)));
             }
-            *cached = None;
+            drop(cached);
             let (bundle, dependencies) = imports.import(
                 reference,
                 &bytes,
@@ -276,9 +352,11 @@ impl ProjectBackend {
                     dependencies,
                 }),
             });
-            if cache_outputs && import.inputs.dependencies.is_some() {
-                *cached = Some(Arc::clone(&import));
-            }
+            leader.outcome = if cache_outputs && import.inputs.dependencies.is_some() {
+                ImportState::Ready(Arc::clone(&import))
+            } else {
+                ImportState::Empty
+            };
             Ok(Some(import))
         })
     }

@@ -425,27 +425,31 @@ fn wire_budgets_stop_before_mutation_and_keep_the_host_usable() {
         host.stage_candidate(f.world(), valid).unwrap();
         host.step(f.world(), &Default::default()).unwrap();
         assert_eq!(f.world().resource::<ActionCalls>().0, [7; 4]);
-        RuntimeBridgeSession::open(
-            f.world(),
-            RuntimeBridgeLimits {
-                script: ScriptStepLimits {
-                    max_response_bytes: 1,
+        // Exercise both an undersized envelope and a frame with space for the envelope
+        // but too little remaining for a guaranteed commit receipt.
+        for max_response_bytes in [1, 600] {
+            RuntimeBridgeSession::open(
+                f.world(),
+                RuntimeBridgeLimits {
+                    script: ScriptStepLimits {
+                        max_response_bytes,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut host = GuestScriptHost::new(f.world(), transport).unwrap();
-        let (_, mut valid) = setup();
-        valid.probe = Some(invoke(&action, count_arg(8)));
-        host.stage_candidate(f.world(), valid).unwrap();
-        assert_eq!(
-            host.step(f.world(), &Default::default()),
-            Err(ScriptHostError::Guest(GuestScriptError::BudgetExceeded(
-                "max_response_bytes"
-            )))
-        );
-        assert_eq!(f.world().resource::<ActionCalls>().0, [7; 4]);
+            )
+            .unwrap();
+            let mut host = GuestScriptHost::new(f.world(), transport).unwrap();
+            let (_, mut valid) = setup();
+            valid.probe = Some(invoke(&action, count_arg(8)));
+            host.stage_candidate(f.world(), valid).unwrap();
+            assert_eq!(
+                host.step(f.world(), &Default::default()),
+                Err(ScriptHostError::Guest(GuestScriptError::BudgetExceeded(
+                    "max_response_bytes"
+                )))
+            );
+            assert_eq!(f.world().resource::<ActionCalls>().0, [7; 4]);
+        }
     }
 }

@@ -588,7 +588,7 @@ fn dispatch(
             }
             let value = read_field(world, target, &component, &path)
                 .map_err(|error| LiveBridgeError::ReadFailed(error.into()))?;
-            budget
+            let value = budget
                 .reserve_value(&value)
                 .map_err(|_| LiveBridgeError::ResponseUnavailable)?;
             LiveBridgeResponse::Field { stamp, value }
@@ -758,7 +758,14 @@ fn apply_write(
         world.change_tick()
     });
     let mut budget = ResponseBudget(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
-    let result = execute_operation(world, limits, write.operation, &mut budget, None)?;
+    let result = execute_operation(
+        world,
+        limits,
+        write.operation,
+        &mut budget,
+        None,
+        &mut |_| true,
+    )?;
     Ok(match result {
         RuntimeOpResult::Removed(removed) => removed,
         RuntimeOpResult::Written => written_entity.zip(tick).is_some_and(|(entity, tick)| {

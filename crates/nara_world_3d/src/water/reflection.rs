@@ -595,6 +595,26 @@ fn rebase_planar_reflection_rigs(
     }
 }
 
+impl ManagedPlanarReflections {
+    fn stale_images(&self) -> Vec<Handle<RenderImage2d>> {
+        let mut images: Vec<_> = self
+            .active_consumers
+            .keys()
+            .chain(self.owned_cameras.keys())
+            .copied()
+            .filter(|image| !self.seen_images.contains(image))
+            .collect();
+        images.sort_unstable_by_key(|image| {
+            (
+                self.owned_cameras.get(image).map(|camera| camera.to_bits()),
+                *image,
+            )
+        });
+        images.dedup();
+        images
+    }
+}
+
 fn extract_planar_reflections(world: &mut World) {
     let mut managed = world
         .remove_resource::<ManagedPlanarReflections>()
@@ -646,15 +666,7 @@ fn extract_planar_reflections(world: &mut World) {
         }
     }
 
-    let stale_images: Vec<Handle<RenderImage2d>> = managed
-        .active_consumers
-        .keys()
-        .chain(managed.owned_cameras.keys())
-        .copied()
-        .filter(|image| !managed.seen_images.contains(image))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let stale_images = managed.stale_images();
     if !stale_images.is_empty() {
         // A disabled rig still owns its producer. Only the default query above may schedule
         // a draw. Look through disabling filters only when an image would be retired.

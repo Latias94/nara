@@ -247,7 +247,152 @@ fn invoke(action: &RuntimeActionId, args: BTreeMap<String, ComponentValue>) -> R
     RuntimeOp::InvokeAction {
         action: action.clone(),
         args,
+        operation_id: None,
     }
+}
+
+#[derive(Resource)]
+struct Coins(u64);
+
+fn purchase(fixture: &mut Fixture, payload: String) -> RuntimeBatchRequest {
+    fixture.world().insert_resource(Coins(500));
+    let action = action_descriptor("game.buy_item", vec![]);
+    fixture
+        .app
+        .register_runtime_action(action.clone(), move |world, _| {
+            world.commands().queue(|world: &mut World| {
+                world.resource_mut::<Coins>().0 -= 100;
+            });
+            Ok(ComponentValue::String(payload.clone()))
+        })
+        .unwrap();
+    request(
+        fixture.session,
+        None,
+        vec![RuntimeOp::InvokeAction {
+            action: action.id,
+            args: BTreeMap::new(),
+            operation_id: Some(42),
+        }],
+    )
+}
+
+fn truncated(bytes: usize) -> RuntimeOpResult {
+    RuntimeOpResult::ActionReceipt {
+        operation_id: Some(42),
+        result_bytes: bytes as u64,
+        result_truncated: true,
+        value: None,
+    }
+}
+
+#[test]
+fn committed_purchase_survives_truncation_replay_and_conflicts() {
+    let mut fixture = Fixture::new();
+    let bytes = 5 * 1024 * 1024;
+    let batch = purchase(&mut fixture, "x".repeat(bytes));
+    for _ in 0..2 {
+        let response = execute_runtime_batch(fixture.world(), batch.clone());
+        assert_eq!(response.error, None);
+        assert_eq!(response.results, [truncated(bytes)]);
+        assert_eq!(fixture.world().resource::<Coins>().0, 400);
+    }
+    for (name, args) in [
+        ("game.buy_item", count_arg(2)),
+        ("game.refund", BTreeMap::new()),
+    ] {
+        let operation = RuntimeOp::InvokeAction {
+            action: RuntimeActionId::new(name).unwrap(),
+            args,
+            operation_id: Some(42),
+        };
+        let conflict = request(fixture.session, None, vec![operation]);
+        let response = execute_runtime_batch(fixture.world(), conflict);
+        assert_eq!(
+            response.results,
+            [RuntimeOpResult::Error(
+                RuntimeBridgeError::OperationConflict { operation_id: 42 }
+            )]
+        );
+    }
+    assert_eq!(fixture.world().resource::<Coins>().0, 400);
+}
+
+#[test]
+fn failed_actions_leave_the_id_available_and_receipts_expire_in_fifo_order() {
+    let mut fixture = Fixture::new();
+    let record = register_record_action(&mut fixture.app);
+    let session = fixture.session;
+    let world = fixture.world();
+    let invoke = |world: &mut World, operation_id, args| {
+        let op = RuntimeOp::InvokeAction {
+            action: record.id.clone(),
+            args,
+            operation_id: Some(operation_id),
+        };
+        execute_runtime_batch(world, request(session, None, vec![op]))
+    };
+    let failed = invoke(world, 1, BTreeMap::new());
+    assert!(matches!(
+        failed.results.as_slice(),
+        [RuntimeOpResult::Error(RuntimeBridgeError::Action(_))]
+    ));
+    for id in 1..=256 {
+        let response = invoke(world, id, count_arg(id));
+        assert!(matches!(
+            response.results.as_slice(),
+            [RuntimeOpResult::ActionReceipt {
+                result_truncated: false,
+                ..
+            }]
+        ));
+    }
+    invoke(world, 1, count_arg(1));
+    assert_eq!(world.resource::<ActionCalls>().0.len(), 256);
+    invoke(world, 257, count_arg(257));
+    invoke(world, 1, count_arg(1));
+    assert_eq!(&world.resource::<ActionCalls>().0[256..], &[257, 1]);
+}
+
+#[test]
+fn committed_results_are_session_scoped_and_ignore_spare_capacity() {
+    let mut fixture = Fixture::new();
+    let record = register_record_action(&mut fixture.app);
+    let op = RuntimeOp::InvokeAction {
+        action: record.id,
+        args: count_arg(7),
+        operation_id: Some(1),
+    };
+    let session = fixture.session;
+    let world = fixture.world();
+    let batch = request(session, None, vec![op.clone(), op.clone()]);
+    let response = execute_runtime_batch(world, batch);
+    assert_eq!(response.results[0], response.results[1]);
+    assert!(matches!(
+        &response.results[0],
+        RuntimeOpResult::ActionReceipt {
+            result_truncated: false,
+            value: Some(ComponentValue::List(_)),
+            ..
+        }
+    ));
+    assert_eq!(world.resource::<ActionCalls>().0, [7]);
+    let next = RuntimeBridgeSession::open(world, Default::default()).unwrap();
+    execute_runtime_batch(world, request(next, None, vec![op]));
+    assert_eq!(world.resource::<ActionCalls>().0, [7, 7]);
+
+    let action = action_descriptor("game.slack", vec![]);
+    fixture
+        .app
+        .register_runtime_action(action.clone(), |_, _| {
+            let mut result = String::with_capacity(5 * 1024 * 1024);
+            result.push_str("ok");
+            Ok(ComponentValue::String(result))
+        })
+        .unwrap();
+    let batch = request(next, None, vec![invoke(&action.id, BTreeMap::new())]);
+    let response = execute_runtime_batch(fixture.world(), batch);
+    assert_eq!(response.results, [RuntimeOpResult::Value("ok".into())]);
 }
 
 fn count_arg(count: u64) -> BTreeMap<String, ComponentValue> {
@@ -1259,24 +1404,100 @@ mod byte_bridge_validation {
     type EncodeRequest = fn(&RuntimeBatchRequest) -> Vec<u8>;
     type ExecuteBytes = fn(&mut World, &[u8]) -> Result<Vec<u8>, RuntimeBridgeCodecError>;
 
-    const CODECS: &[(EncodeRequest, ExecuteBytes)] = &[
+    type DecodeResponse = fn(&[u8]) -> RuntimeBatchResponse;
+    type Codec = (EncodeRequest, ExecuteBytes, DecodeResponse);
+
+    const CODECS: &[Codec] = &[
         #[cfg(feature = "serde")]
         (
             |request| nara_reflect::runtime_wire::encode_json(request).unwrap(),
             nara_scene::bridge::execute_runtime_batch_json,
+            |bytes| serde_json::from_slice(bytes).unwrap(),
         ),
         #[cfg(feature = "postcard")]
         (
             |request| nara_reflect::runtime_wire::encode_postcard(request).unwrap(),
             nara_scene::bridge::execute_runtime_batch_postcard,
+            |bytes| {
+                let (response, tail) =
+                    nara_reflect::runtime_wire::decode_postcard_prefix(bytes).unwrap();
+                assert!(tail.is_empty());
+                response
+            },
         ),
     ];
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn json_confirms_commits_even_when_escaping_exceeds_the_wire_budget() {
+        use nara_scene::bridge::execute_runtime_batch_json;
+        for payload in ["x".repeat(5 * 1024 * 1024), "\0".repeat(1024 * 1024)] {
+            let mut fixture = Fixture::new();
+            let len = payload.len();
+            let batch = purchase(&mut fixture, payload);
+            let input = serde_json::to_vec(&batch).unwrap();
+            for _ in 0..2 {
+                let bytes = execute_runtime_batch_json(fixture.world(), &input).unwrap();
+                let response: RuntimeBatchResponse = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(response.error, None);
+                assert_eq!(response.results, [truncated(len)]);
+            }
+            assert_eq!(fixture.world().resource::<Coins>().0, 400);
+            let mut json = serde_json::to_value(&batch).unwrap();
+            json["operations"][0]["invoke_action"]
+                .as_object_mut()
+                .unwrap()
+                .remove("operation_id");
+            let bytes =
+                execute_runtime_batch_json(fixture.world(), &serde_json::to_vec(&json).unwrap())
+                    .unwrap();
+            let response: RuntimeBatchResponse = serde_json::from_slice(&bytes).unwrap();
+            assert!(matches!(
+                response.results.as_slice(),
+                [RuntimeOpResult::ActionReceipt {
+                    operation_id: None,
+                    result_truncated: true,
+                    ..
+                }]
+            ));
+        }
+    }
+
+    #[cfg(feature = "postcard")]
+    #[test]
+    fn postcard_replays_committed_receipts_across_transports() {
+        use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
+        use nara_scene::bridge::execute_runtime_batch_postcard;
+        for size in [8, 5 * 1024 * 1024] {
+            let mut fixture = Fixture::new();
+            let batch = purchase(&mut fixture, "x".repeat(size));
+            let input = encode_postcard(&batch).unwrap();
+            let bytes = execute_runtime_batch_postcard(fixture.world(), &input).unwrap();
+            let (response, tail): (RuntimeBatchResponse, _) =
+                decode_postcard_prefix(&bytes).unwrap();
+            assert!(tail.is_empty());
+            assert_eq!(response.error, None);
+            let expected = if size == 8 {
+                RuntimeOpResult::ActionReceipt {
+                    operation_id: Some(42),
+                    result_bytes: 8,
+                    result_truncated: false,
+                    value: Some("xxxxxxxx".into()),
+                }
+            } else {
+                truncated(size)
+            };
+            assert_eq!(response.results, [expected]);
+            assert_eq!(execute_runtime_batch(fixture.world(), batch), response);
+            assert_eq!(fixture.world().resource::<Coins>().0, 400);
+        }
+    }
 
     #[test]
     fn oversized_requests_are_rejected_before_decode() {
         let mut fixture = Fixture::new();
         let bytes = vec![0; MAX_RUNTIME_BRIDGE_REQUEST_BYTES + 1];
-        for &(_, execute) in CODECS {
+        for &(_, execute, _) in CODECS {
             assert!(matches!(
                 execute(fixture.world(), &bytes),
                 Err(RuntimeBridgeCodecError::RequestTooLarge)
@@ -1292,7 +1513,7 @@ mod byte_bridge_validation {
             None,
             vec![RuntimeOp::DescribeCapabilities; 5_000],
         );
-        for &(encode, execute) in CODECS {
+        for &(encode, execute, _) in CODECS {
             let bytes = encode(&request);
             assert!(bytes.len() < MAX_RUNTIME_BRIDGE_REQUEST_BYTES);
             assert!(matches!(
@@ -1312,7 +1533,7 @@ mod byte_bridge_validation {
             .collect();
         for operation in [oversized_filter, invoke(&record.id, oversized_args)] {
             let request = request(fixture.session, None, vec![operation]);
-            for &(encode, execute) in CODECS {
+            for &(encode, execute, _) in CODECS {
                 assert!(matches!(
                     execute(fixture.world(), &encode(&request)),
                     Err(RuntimeBridgeCodecError::Decode(_))
@@ -1338,7 +1559,7 @@ mod byte_bridge_validation {
             },
         ] {
             let request = request(fixture.session, None, vec![operation]);
-            for &(encode, execute) in CODECS {
+            for &(encode, execute, _) in CODECS {
                 let bytes = encode(&request);
                 assert!(bytes.len() < MAX_RUNTIME_BRIDGE_REQUEST_BYTES);
                 assert!(matches!(
@@ -1356,7 +1577,7 @@ mod byte_bridge_validation {
         let mut args = count_arg(1);
         args.insert("extra".into(), ComponentValue::U64(2));
         let request = request(fixture.session, None, vec![invoke(&record.id, args)]);
-        for &(encode, execute) in CODECS {
+        for &(encode, execute, _) in CODECS {
             let mut bytes = encode(&request);
             // Both codecs write argument keys as UTF-8, so rewrite the second key in place.
             let offset = bytes
@@ -1400,7 +1621,7 @@ mod byte_bridge_validation {
                 None,
                 vec![invoke(&record.id, count_arg(1)), operation],
             );
-            for &(encode, execute) in CODECS {
+            for &(encode, execute, _) in CODECS {
                 assert!(matches!(
                     execute(world, &encode(&request)),
                     Err(RuntimeBridgeCodecError::Decode(_))
@@ -1436,10 +1657,17 @@ mod byte_bridge_validation {
         operations.extend(std::iter::repeat_n(page, 250));
         operations.push(invoke(&record.id, count_arg(2)));
         let batch = request(session, None, operations);
-        for &(encode, execute) in CODECS {
+        for &(encode, execute, decode) in CODECS {
+            let bytes = execute(world, &encode(&batch)).unwrap();
+            assert!(bytes.len() <= MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
+            let response = decode(&bytes);
+            assert_eq!(
+                response.error,
+                Some(RuntimeBridgeError::ResponseBudgetExceeded)
+            );
             assert!(matches!(
-                execute(world, &encode(&batch)),
-                Err(RuntimeBridgeCodecError::ResponseTooLarge)
+                response.results.first(),
+                Some(RuntimeOpResult::Value(_))
             ));
         }
         let native = execute_runtime_batch(world, batch);
@@ -1471,7 +1699,7 @@ mod byte_bridge_validation {
     }
 
     #[test]
-    fn oversized_responses_fail_encoding_after_the_batch_commits() {
+    fn cumulative_action_results_keep_the_second_commit_receipt() {
         let mut fixture = Fixture::new();
         fixture.world().init_resource::<ActionCalls>();
         let action = action_descriptor("game.large_response", vec![]);
@@ -1489,10 +1717,22 @@ mod byte_bridge_validation {
             None,
             vec![invoke(&action.id, BTreeMap::new()); 2],
         );
-        for &(encode, execute) in CODECS {
+        for &(encode, execute, decode) in CODECS {
+            let bytes = execute(fixture.world(), &encode(&request)).unwrap();
+            assert!(bytes.len() <= MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
+            let response = decode(&bytes);
+            assert_eq!(response.error, None);
             assert!(matches!(
-                execute(fixture.world(), &encode(&request)),
-                Err(RuntimeBridgeCodecError::ResponseTooLarge)
+                response.results.as_slice(),
+                [
+                    RuntimeOpResult::Value(ComponentValue::String(_)),
+                    RuntimeOpResult::ActionReceipt {
+                        operation_id: None,
+                        result_truncated: true,
+                        value: None,
+                        ..
+                    }
+                ]
             ));
         }
         assert_eq!(

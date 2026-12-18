@@ -227,8 +227,5 @@ pub async fn open_web_scene_archive()
 -> Result<nara_asset::RuntimeAssetSource, nara_asset::AssetLoadError> {
     use nara_asset::{RuntimeAssetSource, SegmentBudgetConfig};
 
-    RuntimeAssetSource::preload_web(SegmentBudgetConfig::default()).await?;
-    RuntimeAssetSource::from_web_preload()?.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "missing prepared boot pack").into()
-    })
+    RuntimeAssetSource::preload_web_source(SegmentBudgetConfig::default()).await
 }

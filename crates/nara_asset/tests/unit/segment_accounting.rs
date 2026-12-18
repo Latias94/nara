@@ -19,6 +19,43 @@ use fixtures::{
     BOOT_BYTES, LATER, LATER_BYTES, Manual, descriptor, feed, key, manifest, pack, poll, product,
 };
 
+#[test]
+fn interleaved_boot_preloads_return_independent_sources() {
+    let later = pack(key(2), LATER_BYTES);
+    let first = pack(key(1), b"first");
+    let second = pack(key(1), b"second");
+    let start = |boot: &[u8], manual: Manual| {
+        SegmentedAssetBackend::new(
+            manifest(boot, &later),
+            manual,
+            SegmentBudgetConfig::default(),
+        )
+        .preload_boot()
+    };
+    let a = Manual::default();
+    let b = Manual::default();
+    let mut one = std::pin::pin!(start(&first, a.clone()));
+    let mut two = std::pin::pin!(start(&second, b.clone()));
+    assert!(poll(one.as_mut()).is_pending());
+    assert!(poll(two.as_mut()).is_pending());
+    feed(&b, &second, SegmentHttpResponse::Full);
+    feed(&a, &first, SegmentHttpResponse::Full);
+    let (Poll::Ready(Ok(one)), Poll::Ready(Ok(two))) = (poll(one), poll(two)) else {
+        panic!("both boot packs should be ready");
+    };
+    let first = RuntimeAssetSource::new(one);
+    let second = RuntimeAssetSource::new(two);
+    let read = |source: &RuntimeAssetSource| {
+        source
+            .backend()
+            .read_asset(key(1).source_id(), None)
+            .unwrap()
+    };
+    assert_eq!(read(&second), b"second");
+    drop(second);
+    assert_eq!(read(&first), b"first");
+}
+
 fn output_bytes(bytes: &[u8]) -> usize {
     bytes.len() + std::mem::size_of::<ResidentProduct>()
 }

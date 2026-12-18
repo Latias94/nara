@@ -3,6 +3,36 @@ use nara_scene::spatial::GlobalTransform3d;
 
 use super::*;
 
+#[test]
+fn stale_reflections_retire_in_camera_order_across_insertion_orders() {
+    let mut world = World::new();
+    let mut pairs = std::array::from_fn::<_, 3, _>(|_| {
+        (
+            world.spawn_empty().id(),
+            nara_asset::allocate_anonymous_handle::<RenderImage2d>().unwrap(),
+        )
+    });
+    pairs.sort_unstable_by_key(|(camera, _)| camera.to_bits());
+    // Deliberately oppose the handle order to exercise the camera key.
+    let mut images = pairs.map(|(_, image)| image);
+    images.sort_unstable_by(|left, right| right.cmp(left));
+    for (pair, image) in pairs.iter_mut().zip(images) {
+        pair.1 = image;
+    }
+    let expected = images;
+    for order in [[2, 0, 1], [1, 0, 2]] {
+        let mut managed = ManagedPlanarReflections::default();
+        for index in order {
+            let (camera, image) = pairs[index];
+            managed.owned_cameras.insert(image, camera);
+            managed
+                .active_consumers
+                .insert(image, RenderTarget::Image(image));
+        }
+        assert_eq!(managed.stale_images(), expected);
+    }
+}
+
 fn extent() -> Extent2d {
     Extent2d::new(64, 64).unwrap()
 }

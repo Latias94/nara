@@ -394,15 +394,120 @@ fn web_boot_budget_charges_the_resident_record_for_the_entire_closure() {
         resident_output_bytes: bytes as usize,
         ..Default::default()
     };
-    validate_web_boot(&grouping, budget).unwrap();
+    let size = |key| pack.products[&key].bytes.len() as u64;
+    validate_web_segments(&grouping, budget, size).unwrap();
     budget.resident_output_bytes -= 1;
-    let error = validate_web_boot(&grouping, budget).unwrap_err();
-    assert!(
-        matches!(error, DeliveryError::WebBootBudget { bytes: needed, excess: 1, .. } if needed == bytes)
-    );
+    let error = validate_web_segments(&grouping, budget, size).unwrap_err();
+    let failure = error.web_segment_budget().unwrap();
+    assert_eq!(failure.segment, SegmentId::BOOT);
+    assert_eq!(failure.bytes, bytes);
+    assert_eq!(failure.limit, bytes - 1);
     assert!(error.to_string().contains("first.scene.ron"));
     assert!(error.to_string().contains(&dependency.to_string()));
     assert!(!error.to_string().contains("second.scene.ron"));
+}
+
+#[cfg(feature = "web-export")]
+#[test]
+fn web_export_rejects_oversized_later_segments_including_directory_bytes() {
+    const MIB: u64 = 1024 * 1024;
+    let mut pack = two_scene_pack(b"boot");
+    pack.products
+        .insert(key(3), payload(NpakEntryKind::Raw, vec![], b"texture"));
+    pack.products
+        .get_mut(&key(2))
+        .unwrap()
+        .dependencies
+        .push(key(3));
+    let grouping = Grouping::boot(&pack, &scene_ids(), &[]).complete(&scene_ids());
+    for size in [300 * MIB, 256 * MIB] {
+        // Simulate lengths without allocating hundreds of MiB in a unit test.
+        let error = validate_web_segments(&grouping, SegmentBudgetConfig::default(), |product| {
+            if product == key(1) {
+                20 * MIB
+            } else {
+                size / 2
+            }
+        })
+        .unwrap_err();
+        let failure = error.web_segment_budget().unwrap();
+        assert_eq!(failure.segment, SegmentId(1));
+        assert_eq!(failure.budget, WebSegmentLimit::Resident);
+        assert_eq!(
+            failure.bytes,
+            2 * SegmentBudgetConfig::web_resident_product_bytes(size / 2)
+        );
+        assert_eq!(failure.limit, 256 * MIB);
+        assert!(failure.largest.contains("second.scene.ron"));
+        assert!(failure.largest.contains(&key(3).to_string()));
+        assert!(error.to_string().contains("Split"));
+    }
+}
+
+#[cfg(feature = "web-export")]
+#[test]
+fn web_peak_counts_boot_and_transitive_dependencies_once_and_excludes_unrelated_packs() {
+    let mut pack = two_scene_pack(b"boot");
+    for (id, links) in [(3, vec![key(2)]), (4, vec![key(3)]), (5, vec![])] {
+        pack.products
+            .insert(key(id), payload(NpakEntryKind::Raw, links, b"later"));
+    }
+    let grouping = Grouping::boot(&pack, &scene_ids(), &[]).complete(&scene_ids());
+    let mut budget = SegmentBudgetConfig::default();
+    let size = |_| 70 * 1024 * 1024;
+    let error = validate_web_segments(&grouping, budget, size).unwrap_err();
+    let failure = error.web_segment_budget().unwrap();
+    assert_eq!(failure.segment, SegmentId(3));
+    assert_eq!(failure.budget, WebSegmentLimit::Closure);
+    assert!(failure.largest.contains("second.scene.ron"));
+    budget.resident_output_bytes = failure.bytes as usize;
+    validate_web_segments(&grouping, budget, size).unwrap();
+    pack.products
+        .get_mut(&key(4))
+        .unwrap()
+        .dependencies
+        .push(key(2));
+    let grouping = Grouping::boot(&pack, &scene_ids(), &[]).complete(&scene_ids());
+    validate_web_segments(&grouping, budget, size).unwrap();
+}
+
+#[cfg(feature = "web-export")]
+#[test]
+fn web_input_uses_actual_stored_lengths_and_zstd_workspace() {
+    let pack = two_scene_pack(b"boot");
+    let bytes = nara_asset::cooked::encode_npak(&[NpakInput::for_product(
+        key(2),
+        NpakEntryKind::Raw,
+        &[42; 4096],
+        NpakCompression::Zstd,
+    )])
+    .unwrap();
+    let encoded = bytes.len() as u64;
+    let validate = |input_decode_bytes| {
+        validate_web_input(
+            &pack,
+            SegmentId(1),
+            &mut io::Cursor::new(&bytes),
+            encoded,
+            1,
+            SegmentBudgetConfig {
+                input_decode_bytes,
+                ..Default::default()
+            },
+        )
+    };
+    let error = validate(bytes.len() - 1).unwrap_err();
+    assert_eq!(
+        error.web_segment_budget().unwrap().budget,
+        WebSegmentLimit::Encoded
+    );
+    let base = SegmentBudgetConfig::staged_input_bytes(encoded, 1);
+    let error = validate(base as usize).unwrap_err();
+    let failure = error.web_segment_budget().unwrap();
+    assert_eq!(failure.budget, WebSegmentLimit::Decode);
+    assert!(failure.bytes > base + 4096);
+    assert!(failure.largest.contains("second.scene.ron"));
+    validate(failure.bytes as usize).unwrap();
 }
 
 #[test]
