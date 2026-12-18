@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::{AssetSource, VfsPath, is_portable_component};
@@ -224,22 +224,77 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
 /// Returns `Ok(true)` once acquired, `Ok(false)` if `stop()` returned `true` first, or any
 /// underlying OS locking error.
 pub fn wait_for_lock(
+    try_lock: impl FnMut() -> Result<(), fs::TryLockError>,
+    stop: impl FnMut() -> bool,
+) -> io::Result<bool> {
+    wait_for_lock_until(try_lock, stop, None)
+}
+
+fn wait_for_lock_until(
     mut try_lock: impl FnMut() -> Result<(), fs::TryLockError>,
     mut stop: impl FnMut() -> bool,
+    deadline: Option<Instant>,
 ) -> io::Result<bool> {
     const MAX_BACKOFF: Duration = Duration::from_millis(10);
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for file lock");
     let mut delay = Duration::from_millis(1);
     while !stop() {
         match try_lock() {
             Ok(()) => return Ok(true),
             Err(fs::TryLockError::WouldBlock) => {
-                thread::sleep(delay);
+                if let Some(deadline) = deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(timed_out());
+                    }
+                    thread::sleep(delay.min(remaining));
+                    if Instant::now() >= deadline {
+                        return Err(timed_out());
+                    }
+                } else {
+                    thread::sleep(delay);
+                }
                 delay = (delay * 2).min(MAX_BACKOFF);
             }
             Err(fs::TryLockError::Error(error)) => return Err(error),
         }
     }
     Ok(false)
+}
+
+/// Acquires an exclusive lock, returning `Interrupted` on cancellation or `TimedOut`
+/// on contention past the deadline. A zero timeout allows one non-blocking attempt.
+pub fn lock_file_exclusive_with_timeout(
+    file: &fs::File,
+    timeout: Duration,
+    cancel: impl FnMut() -> bool,
+) -> io::Result<()> {
+    lock_with_timeout(|| file.try_lock(), timeout, cancel)
+}
+
+/// Acquires a shared lock with the same deadline and cancellation semantics as
+/// [`lock_file_exclusive_with_timeout`].
+pub fn lock_file_shared_with_timeout(
+    file: &fs::File,
+    timeout: Duration,
+    cancel: impl FnMut() -> bool,
+) -> io::Result<()> {
+    lock_with_timeout(|| file.try_lock_shared(), timeout, cancel)
+}
+
+fn lock_with_timeout(
+    try_lock: impl FnMut() -> Result<(), fs::TryLockError>,
+    timeout: Duration,
+    cancel: impl FnMut() -> bool,
+) -> io::Result<()> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    if wait_for_lock_until(try_lock, cancel, Some(deadline))? {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::Interrupted.into())
+    }
 }
 
 fn write_atomic_inner(path: &Path, bytes: &[u8], sync_parent: bool) -> io::Result<()> {
@@ -378,6 +433,47 @@ impl Drop for TempFileGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusive_lock_times_out_under_contention() {
+        let holder = tempfile::NamedTempFile::new().unwrap();
+        let contender = holder.reopen().unwrap();
+        holder.as_file().try_lock().unwrap();
+        let error =
+            lock_file_exclusive_with_timeout(&contender, Duration::from_millis(5), || false)
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn lock_wait_observes_cancellation_on_the_next_retry() {
+        let holder = tempfile::NamedTempFile::new().unwrap();
+        let contender = holder.reopen().unwrap();
+        holder.as_file().try_lock().unwrap();
+        let mut checks = 0;
+        let error = lock_file_shared_with_timeout(&contender, Duration::from_secs(5), || {
+            checks += 1;
+            checks == 2
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn shared_readers_coexist_but_wait_for_an_exclusive_writer() {
+        let holder = tempfile::NamedTempFile::new().unwrap();
+        let reader = holder.reopen().unwrap();
+        let writer = holder.reopen().unwrap();
+        lock_file_shared_with_timeout(holder.as_file(), Duration::ZERO, || false).unwrap();
+        lock_file_shared_with_timeout(&reader, Duration::ZERO, || false).unwrap();
+        reader.unlock().unwrap();
+        holder.as_file().unlock().unwrap();
+        lock_file_exclusive_with_timeout(&writer, Duration::ZERO, || false).unwrap();
+        let error =
+            lock_file_shared_with_timeout(&reader, Duration::from_millis(5), || false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn wait_for_lock_succeeds_without_retry() {

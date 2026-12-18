@@ -411,7 +411,27 @@ pub fn with_cook_snapshot<T>(
     project: &Path,
     read: impl FnOnce(&SourceDirectory) -> io::Result<T>,
 ) -> io::Result<T> {
-    read_snapshot(project, || false, read)
+    use std::time::{Duration, Instant};
+
+    const DEFAULT_SNAPSHOT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+    let start = Instant::now();
+    let mut timed_out = false;
+    let result = read_snapshot(
+        project,
+        || {
+            timed_out = start.elapsed() >= DEFAULT_SNAPSHOT_LOCK_TIMEOUT;
+            timed_out
+        },
+        read,
+    );
+    // Preserve Interrupted errors from the reader itself.
+    if timed_out {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for Cook snapshot lock",
+        ));
+    }
+    result
 }
 
 pub(super) fn read_snapshot<T>(

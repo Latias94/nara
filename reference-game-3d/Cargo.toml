@@ -11,7 +11,7 @@ publish = false
 resolver = "3"
 
 [features]
-default = ["desktop", "editor-play"]
+default = ["desktop"]
 desktop = ["nara/full-3d"]
 web = ["desktop"]
 debug-hud = ["desktop", "nara/debug-hud"]

@@ -11,7 +11,8 @@ use super::{
     io_at, stage,
 };
 
-const MAGIC: &[u8; 4] = b"NBP1";
+// Keep the lighting bake journal distinct from the NBP1 scene boot index.
+const MAGIC: &[u8; 4] = b"NBL1";
 const FILES: usize = 3;
 
 pub(super) struct Bundle<'a> {
@@ -304,6 +305,11 @@ mod tests {
             };
             let journal = JournaledDirCommit::new(&directory, spec);
             let pending = bundle.begin_with_journal(&journal, false).unwrap();
+            assert!(
+                fs::read(parent.join(&bundle.pending))
+                    .unwrap()
+                    .starts_with(b"NBL1")
+            );
             for path in &bundle.paths[..published] {
                 stage(&directory, path, b"partial first bake")
                     .unwrap()

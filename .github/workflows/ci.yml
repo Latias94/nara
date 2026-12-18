@@ -504,6 +504,13 @@ jobs:
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: >-
           cargo nextest run --locked --profile ci-sw-gpu -p nara_editor_gizmo --run-ignored all --no-tests fail
+      - name: Test offscreen editor viewports on software Vulkan
+        if: matrix.suite == 'overlays'
+        env:
+          WGPU_BACKEND: vulkan
+          NARA_WGPU_FORCE_FALLBACK: "1"
+        run: >-
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_editor --run-ignored only --no-tests fail
       - name: Present the game menu and developer overlays on software Vulkan
         if: matrix.suite == 'overlays'
         env:
@@ -519,7 +526,7 @@ jobs:
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: |
           cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
-          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
+          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --features editor-play --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-replay
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-3d
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-audio
@@ -580,7 +587,7 @@ jobs:
         run: |
           cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
+          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --features editor-play --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-audio
       - *prune-rust-cache
