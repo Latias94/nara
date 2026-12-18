@@ -8,6 +8,8 @@ use crate::source::directory::CacheEntry;
 
 use super::{ImportCache, LOCK_FILE, STAGING_PREFIX, coordination_file, missing_as_none};
 
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
 const STAGING_GRACE: Duration = Duration::from_hours(1);
 
 /// Limits for project-local import bundles. Hits refresh the age at a bounded frequency.
@@ -22,7 +24,7 @@ pub struct ImportCacheGcPolicy {
 impl Default for ImportCacheGcPolicy {
     fn default() -> Self {
         Self {
-            max_bytes: 512 * 1024 * 1024,
+            max_bytes: DEFAULT_MAX_CACHE_BYTES,
             max_age: Some(Duration::from_hours(24 * 30)),
             min_touch_interval: Duration::from_hours(1),
         }

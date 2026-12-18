@@ -1,5 +1,7 @@
 //! Stable asset IDs in a flat virtual byte source.
 
+pub mod fetcher;
+
 use std::io;
 
 pub use nara_core::vfs::MemoryAssetSource;

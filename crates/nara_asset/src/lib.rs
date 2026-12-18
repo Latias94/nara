@@ -36,6 +36,9 @@ mod runtime;
 mod scan;
 mod server;
 pub mod source;
+#[cfg(any(unix, windows))]
+pub use source::fetcher::DiskAssetFetcher;
+pub use source::fetcher::{AssetFetchError, AssetFetcher, MemoryAssetFetcher};
 mod texture_ref;
 pub mod tilemap;
 #[cfg(feature = "cooked-portable")]

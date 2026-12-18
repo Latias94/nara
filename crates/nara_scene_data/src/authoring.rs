@@ -103,6 +103,8 @@ pub struct SceneDocument {
     pub id: DocumentId,
     pub assets: BTreeMap<String, SceneAssetRecord>,
     pub entities: Vec<SceneEntity>,
+    /// A sparse prefab definition. A variant stores new rows in its added_children.
+    pub variant: Option<prefab::PrefabVariant>,
     /// Runtime lookup data retained when a flattened document is used as a Play snapshot.
     pub animation_targets: AnimationTargetBindings,
 }
@@ -114,6 +116,7 @@ impl SceneDocument {
             id,
             assets: BTreeMap::new(),
             entities: Vec::new(),
+            variant: None,
             animation_targets: AnimationTargetBindings::default(),
         }
     }
@@ -264,7 +267,11 @@ impl SceneDocument {
     ) -> Result<Vec<SceneDocumentError>, SceneDocumentError> {
         self.validate()?;
         let schemas = compact::Schemas::new(schemas)?;
-        rebind_rows(&mut self.entities, &self.assets, None, &schemas)
+        let rows = self
+            .variant
+            .as_mut()
+            .map_or(&mut self.entities, |v| &mut v.added_children);
+        rebind_rows(rows, &self.assets, None, &schemas)
     }
 
     /// Checks document-local identities, parent links, asset aliases, and record metadata.
@@ -282,8 +289,16 @@ impl SceneDocument {
             }
         }
 
-        let mut indices = HashMap::with_capacity(self.entities.len());
-        for (index, entity) in self.entities.iter().enumerate() {
+        let rows = if let Some(variant) = &self.variant {
+            if !self.entities.is_empty() || !self.animation_targets.is_empty() {
+                return Err(SceneDocumentError::MixedVariant);
+            }
+            &variant.added_children
+        } else {
+            &self.entities
+        };
+        let mut indices = HashMap::with_capacity(rows.len());
+        for (index, entity) in rows.iter().enumerate() {
             if indices.insert(entity.id, index).is_some() {
                 return Err(SceneDocumentError::DuplicateEntity { entity: entity.id });
             }
@@ -316,11 +331,11 @@ impl SceneDocument {
             }
         }
 
-        let mut visited_by = vec![None; self.entities.len()];
-        for origin in 0..self.entities.len() {
+        let mut visited_by = vec![None; rows.len()];
+        for origin in 0..rows.len() {
             let mut next = Some(origin);
             while let Some(index) = next {
-                let entity = &self.entities[index];
+                let entity = &rows[index];
                 match visited_by[index] {
                     Some(visitor) if visitor == origin => {
                         return Err(SceneDocumentError::HierarchyCycle { entity: entity.id });
@@ -329,6 +344,8 @@ impl SceneDocument {
                     None => visited_by[index] = Some(origin),
                 }
                 next = match entity.parent {
+                    // Inherited parents are validated after loading the base.
+                    Some(parent) if self.variant.is_some() => indices.get(&parent).copied(),
                     Some(parent) => Some(*indices.get(&parent).ok_or(
                         SceneDocumentError::MissingParent {
                             entity: entity.id,
@@ -668,6 +685,10 @@ fn provider_schema<T: Schema>() -> Result<ComponentSchema, SceneComponentError> 
 
 #[derive(Debug, Error)]
 pub enum SceneDocumentError {
+    #[error("a prefab variant cannot also contain concrete entities or animation bindings")]
+    MixedVariant,
+    #[error("resolve prefab variants before using a concrete scene")]
+    UnresolvedVariant,
     #[error("scene document exceeds 64 MiB")]
     DocumentTooLarge,
     #[error("invalid flattened animation target bindings")]

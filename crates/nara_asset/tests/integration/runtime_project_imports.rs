@@ -15,6 +15,43 @@ use fixtures::{ENTRY, IMPORTER, app, project};
 
 #[cfg(feature = "cook")]
 #[test]
+fn cached_mount_honors_the_configured_budget_on_shutdown() {
+    let (directory, _, _) = project(compound_registry(), b"first|auxiliary");
+    let root = directory.path();
+    for (budget, expected) in [(u64::MAX, 1), (0, 0)] {
+        let source = RuntimeAssetSource::from_project_dir_with_cache_budget(
+            root,
+            "assets",
+            compound_registry(),
+            Default::default(),
+            budget,
+        )
+        .unwrap();
+        assert_eq!(
+            source
+                .backend()
+                .read_asset(ENTRY.parse().unwrap(), None)
+                .unwrap(),
+            b"first"
+        );
+        drop(source);
+        let bundles = std::fs::read_dir(root.join(".nara/cache"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("bundle-")
+            })
+            .count();
+        assert_eq!(bundles, expected);
+    }
+}
+
+#[cfg(feature = "cook")]
+#[test]
 fn preview_imports_survive_an_unavailable_cache_and_reject_non_regular_entries() {
     use std::fs;
 

@@ -25,6 +25,28 @@ fn set_modified(path: &Path, modified: SystemTime) {
 }
 
 #[test]
+fn configured_budget_controls_maintenance_and_survives_clone() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(root.path()).unwrap();
+    assert_eq!(cache.gc_policy().max_bytes, 512 * 1024 * 1024);
+    let directory = root.path().join(".nara/cache");
+    for name in ['a', 'b'] {
+        fs::write(entry(&directory, name), [0; 5]).unwrap();
+    }
+    let cache = cache.with_max_cache_bytes(5);
+    let report = cache.clone().prune_configured().unwrap();
+    assert_eq!((report.removed_entries, report.retained_bytes), (1, 5));
+    assert_eq!(
+        cache
+            .with_max_cache_bytes(0)
+            .prune_configured()
+            .unwrap()
+            .retained_bytes,
+        0
+    );
+}
+
+#[test]
 fn age_then_capacity_collect_oldest_bundles_with_filename_ties() {
     let root = tempfile::tempdir().unwrap();
     let cache = ImportCache::new(root.path()).unwrap();

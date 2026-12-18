@@ -46,6 +46,7 @@ fn document(entities: impl IntoIterator<Item = SceneEntity>) -> SceneDocument {
         id: DocumentId::try_from_uuid(Uuid::from_u128(1)).unwrap(),
         assets: BTreeMap::new(),
         entities: entities.into_iter().collect(),
+        variant: None,
         animation_targets: Default::default(),
     }
 }

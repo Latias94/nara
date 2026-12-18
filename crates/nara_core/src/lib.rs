@@ -2,6 +2,8 @@
 
 mod affine;
 pub mod diagnostic;
+pub mod diagnostics;
+pub use diagnostics::*;
 #[cfg(all(feature = "native-fs", any(unix, windows)))]
 pub mod fs;
 mod geometry;

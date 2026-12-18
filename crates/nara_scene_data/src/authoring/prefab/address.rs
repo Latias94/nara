@@ -168,6 +168,19 @@ impl PrefabOverridePath {
         })
     }
 
+    pub(super) fn decode_replacement(
+        &self,
+        raw: &RawRon,
+        schemas: &ComponentSchemaCatalog,
+        assets: &BTreeMap<String, SceneAssetRecord>,
+    ) -> Result<ComponentValue, PrefabOverrideError> {
+        let mut replacement = decode_override_value(self, raw, schemas, assets)?;
+        if let Some(shape) = self.value_shape(schemas)? {
+            shape.materialize_defaults(&mut replacement);
+        }
+        Ok(replacement)
+    }
+
     /// Returns the declared shape of the addressed value, or `None` for a dynamic entry.
     pub fn value_shape<'a>(
         &self,

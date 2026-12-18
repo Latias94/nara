@@ -55,6 +55,7 @@ fn document(value: u128, entities: Vec<SceneEntity>) -> SceneDocument {
         id: DocumentId::try_from_uuid(Uuid::from_u128(value)).unwrap(),
         assets: BTreeMap::new(),
         entities,
+        variant: None,
         animation_targets: Default::default(),
     }
 }

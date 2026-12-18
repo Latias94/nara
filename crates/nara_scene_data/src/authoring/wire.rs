@@ -54,7 +54,24 @@ pub(super) fn decode(
         .into_iter()
         .map(|entity| entity.decode(schemas, &input.assets))
         .collect::<Result<_, _>>()?;
+    let variant = input
+        .variant
+        .map(|v| {
+            let added_children = v
+                .added_children
+                .into_iter()
+                .map(|entity| entity.decode(schemas, &input.assets))
+                .collect::<Result<_, _>>()?;
+            Ok::<_, SceneDocumentError>(super::prefab::PrefabVariant {
+                base_prefab: v.base_prefab,
+                added_children,
+                removed_children: v.removed_children.into_iter().map(|id| id.0).collect(),
+                overrides: v.overrides,
+            })
+        })
+        .transpose()?;
     let document = SceneDocument {
+        variant,
         id: input.id,
         assets: input.assets,
         entities,
@@ -79,7 +96,25 @@ pub(super) fn encode(
 ) -> Result<String, SceneDocumentError> {
     let mut entities = document.entities.iter().collect::<Vec<_>>();
     entities.sort_unstable_by_key(|entity| entity.id);
+    let variant = document
+        .variant
+        .as_ref()
+        .map(|v| {
+            let mut added = v.added_children.iter().collect::<Vec<_>>();
+            added.sort_unstable_by_key(|row| row.id);
+            Ok::<_, SceneDocumentError>(VariantOutput {
+                base_prefab: v.base_prefab,
+                removed_children: v.removed_children.iter().copied().map(BindingId).collect(),
+                added_children: added
+                    .into_iter()
+                    .map(|row| EntityOutput::encode(row, schemas, &document.assets))
+                    .collect::<Result<_, _>>()?,
+                overrides: &v.overrides,
+            })
+        })
+        .transpose()?;
     let output = DocumentOutput {
+        variant,
         version: VERSION,
         id: document.id,
         assets: &document.assets,
@@ -116,6 +151,21 @@ struct DocumentInput {
     animation_targets: AnimationTargets,
     #[serde(default)]
     entities: Vec<EntityInput>,
+    #[serde(default, deserialize_with = "present")]
+    variant: Option<VariantInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VariantInput {
+    #[serde(deserialize_with = "uuid_text::deserialize")]
+    base_prefab: AssetId,
+    #[serde(default)]
+    added_children: Vec<EntityInput>,
+    #[serde(default)]
+    removed_children: Vec<BindingId>,
+    #[serde(default, deserialize_with = "unique_map")]
+    overrides: BTreeMap<String, RawRon>,
 }
 
 struct DocumentVisitor;
@@ -142,6 +192,23 @@ struct DocumentOutput<'a> {
     #[serde(skip_serializing_if = "AnimationTargets::is_empty")]
     animation_targets: AnimationTargets,
     entities: Vec<EntityOutput<'a>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_present"
+    )]
+    variant: Option<VariantOutput<'a>>,
+}
+
+#[derive(Serialize)]
+struct VariantOutput<'a> {
+    #[serde(serialize_with = "uuid_text::serialize")]
+    base_prefab: AssetId,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    added_children: Vec<EntityOutput<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    removed_children: Vec<BindingId>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    overrides: &'a BTreeMap<String, RawRon>,
 }
 
 #[derive(Default, Deserialize, Serialize)]

@@ -32,6 +32,8 @@ mod clocks;
 mod configuration;
 #[cfg(feature = "diagnostics")]
 pub mod diagnostics;
+#[cfg(feature = "diagnostics")]
+pub use nara_core::diagnostics::*;
 mod drive;
 mod execution;
 mod failure_metadata;

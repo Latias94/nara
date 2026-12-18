@@ -14,8 +14,8 @@ pub use crate::importer::project_dependencies::{
 };
 #[cfg(all(feature = "cook", any(unix, windows)))]
 pub use cache::{
-    ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheGcReport, ImportCacheKey,
-    ImportCacheOptions,
+    DEFAULT_MAX_CACHE_BYTES, ImportCache, ImportCacheError, ImportCacheGcPolicy,
+    ImportCacheGcReport, ImportCacheKey, ImportCacheOptions,
 };
 
 #[cfg(feature = "cook")]

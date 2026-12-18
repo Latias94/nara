@@ -2,6 +2,10 @@
 
 mod address;
 mod expansion;
+mod variant;
+pub use variant::{
+    MAX_PREFAB_VARIANT_DEPTH, PrefabVariant, PrefabVariantError, resolve_prefab_variant_chain,
+};
 
 pub use address::{
     PrefabOverrideError, PrefabOverridePath, decode_override_value, encode_override_value,
@@ -238,7 +242,7 @@ pub fn expand_prefabs_for_editor<E: Display>(
 fn expand<E: Display>(
     source: &SceneDocument,
     schemas: &ComponentSchemaCatalog,
-    mut load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
     mode: expansion::Mode,
 ) -> Result<ExpandedScene, PrefabError> {
     expansion::expand(
@@ -247,12 +251,7 @@ fn expand<E: Display>(
         mode,
         #[cfg(feature = "cook")]
         None,
-        |asset| {
-            load(asset).map_err(|error| PrefabError::Load {
-                asset,
-                message: error.to_string(),
-            })
-        },
+        variant::loader(schemas, load),
     )
 }
 
@@ -285,7 +284,15 @@ fn expand_template_with<E: Display>(
     mut load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
     mode: expansion::Mode,
 ) -> Result<(EntityUuid, ExpandedScene, TemplateMountBindings), PrefabError> {
-    let root = expansion::prefab_root(source, prefab)?;
+    let mut resolve = variant::loader(schemas, |asset| {
+        if asset == prefab {
+            Ok(source.clone())
+        } else {
+            load(asset)
+        }
+    });
+    let source = resolve(prefab)?;
+    let root = expansion::prefab_root(&source, prefab)?;
     let mut scene = SceneDocument::new(source.id);
     let mut mount = SceneEntity::new(root, "");
     mount.prefab = Some(super::PrefabInstance::new(prefab));
@@ -293,12 +300,9 @@ fn expand_template_with<E: Display>(
     let mut bindings = TemplateMountBindings::default();
     let expanded = expansion::expand(&scene, schemas, mode, Some(&mut bindings), |asset| {
         if asset == prefab {
-            Ok(source.clone())
+            Ok(std::rc::Rc::clone(&source))
         } else {
-            load(asset).map_err(|error| PrefabError::Load {
-                asset,
-                message: error.to_string(),
-            })
+            resolve(asset)
         }
     })?;
     Ok((root, expanded, bindings))
@@ -306,6 +310,8 @@ fn expand_template_with<E: Display>(
 
 #[derive(Debug, Error)]
 pub enum PrefabError {
+    #[error(transparent)]
+    Variant(Box<PrefabVariantError>),
     #[error("could not load prefab asset {asset}: {message}")]
     Load { asset: AssetId, message: String },
     #[error(transparent)]

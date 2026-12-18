@@ -33,6 +33,45 @@ fn patch() -> DistributionRootV1 {
 }
 
 #[test]
+fn optional_labels_are_canonical_and_skippable() {
+    let mut root = patch();
+    root.set_label("locale:ja", vec![id(2)]).unwrap();
+    root.set_label("boot", vec![id(3), id(1), id(3)]).unwrap();
+    assert!(root.set_label("", vec![]).is_err());
+    let mut bytes = root.encode().unwrap();
+    let decoded = DistributionRootV1::decode(&bytes).unwrap();
+    assert_eq!(decoded, root);
+    assert_eq!(decoded.labels().collect::<Vec<_>>(), ["boot", "locale:ja"]);
+    assert_eq!(decoded.assets_with_label("boot"), &[id(1), id(3)]);
+    assert!(decoded.assets_with_label("missing").is_empty());
+    let row = 104 + 2 * 24;
+    assert_eq!(&bytes[row + 4..row + 8], &[0; 4]);
+    bytes[row + 4] = 2;
+    assert_eq!(DistributionRootV1::decode(&bytes).unwrap(), patch());
+    bytes[row + 4] = 0;
+    bytes[row] = 99;
+    assert_eq!(
+        DistributionRootV1::decode(&bytes)
+            .unwrap()
+            .encode()
+            .unwrap(),
+        patch().encode().unwrap()
+    );
+}
+
+#[test]
+fn malformed_label_counts_and_duplicate_ids_are_rejected() {
+    let mut root = DistributionRootV1::default();
+    root.set_label("boot", vec![id(1), id(2)]).unwrap();
+    let mut bytes = root.encode().unwrap();
+    let end = bytes.len();
+    bytes.copy_within(end - 32..end - 16, end - 16);
+    assert!(DistributionRootV1::decode(&bytes).is_err());
+    bytes[128..132].fill(255);
+    assert!(DistributionRootV1::decode(&bytes).is_err());
+}
+
+#[test]
 fn root_layout_round_trips_and_checks_parent() {
     let base = DistributionRootV1::default();
     let bytes = base.encode().unwrap();

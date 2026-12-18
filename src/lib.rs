@@ -176,7 +176,7 @@ pub use {
 };
 #[cfg(any(feature = "runtime-core", feature = "net"))]
 pub use {
-    nara_core as core,
+    nara_core::{self as core, diagnostics},
     nara_reflect::{self as reflect, SchemaValue},
 };
 
