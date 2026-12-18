@@ -1,0 +1,174 @@
+@fret(1)
+
+extern readonly status: String = "lab.status"
+extern readonly pause_label: String = "lab.pause_label"
+extern readonly visible: Bool = "lab.visible"
+extern readonly mode: Number = "lab.mode"
+extern readonly family: Number = "lab.family"
+extern readonly rig: Number = "lab.rig"
+extern readonly show_compare: Bool = "lab.show_compare"
+extern readonly show_slice: Bool = "lab.show_slice"
+extern readonly show_inspect: Bool = "lab.show_inspect"
+
+action orbit() = "lab.orbit"
+action sun() = "lab.sun"
+action fly() = "lab.fly"
+action pause() = "lab.pause"
+action new_seed() = "lab.new_seed"
+action reset() = "lab.reset"
+action cumulus() = "lab.cumulus"
+action cnimbus() = "lab.cnimbus"
+action cirrus() = "lab.cirrus"
+action lenticular() = "lab.lenticular"
+action mammatus() = "lab.mammatus"
+action strato() = "lab.strato"
+action supercell() = "lab.supercell"
+action sea() = "lab.sea"
+action inspect() = "lab.inspect"
+action alpine() = "lab.alpine"
+action silver() = "lab.silver"
+action dawn() = "lab.dawn"
+action gold() = "lab.gold"
+action ember() = "lab.ember"
+action storm() = "lab.storm"
+action moon() = "lab.moon"
+action compare() = "lab.compare"
+action slice() = "lab.slice"
+
+skin Glass {
+    pad: 7px
+    gap: 5px
+    align: .center
+    bg: #081525d9
+    border_width: 1px
+    border_color: #b6e2ff40
+    radius: 18px
+}
+
+skin Pill {
+    h: 26px
+    bg: #263649b8
+    border_width: 1px
+    border_color: #aac6df20
+    radius: 13px
+    when .hover { border_color: #85dbfc }
+    when .focused { border_color: #f2bb75 }
+    when .pressed { border_color: #ffffff }
+}
+
+component Caption(title: String) {
+    text(title, anchor: .center, font_size: 12px, color: #f1f7fa, hit: .none)
+}
+
+export component Studio() {
+    col(w: 100vw, h: 100vh, pad: 12px, align: .center, distribute: .space_between,
+        hit: .passthrough, display: visible == true ? .auto : .none) {
+        row(skin: Glass) {
+            frame(w: 5px, h: 17px, radius: 3px, bg: #ffbb77, margin_start: 7px)
+            text("CLOUD LAB", color: #ffe1af, font_weight: 700, font_size: 14px)
+            text(status, margin_start: 8px, margin_end: 10px, color: #ccdeec, font_size: 13px)
+            button(key: "orbit", label: "Orbit", skin: Pill, w: 62px, bg: mode == 0.0 ? #276584 : #263649b8) {
+                on click => emit orbit()
+                Caption(title: "Orbit")
+            }
+            button(key: "sun", label: "Sun", skin: Pill, w: 62px, bg: mode == 1.0 ? #276584 : #263649b8) {
+                on click => emit sun()
+                Caption(title: "Sun")
+            }
+            button(key: "fly", label: "Fly", skin: Pill, w: 62px, bg: mode == 2.0 ? #276584 : #263649b8) {
+                on click => emit fly()
+                Caption(title: "Fly")
+            }
+            button(key: "pause", label: pause_label, skin: Pill, w: 62px) {
+                on click => emit pause()
+                Caption(title: pause_label)
+            }
+            button(key: "new_seed", label: "New Seed", skin: Pill, w: 82px) {
+                on click => emit new_seed()
+                Caption(title: "New Seed")
+            }
+            button(key: "reset", label: "Reset", skin: Pill, w: 62px) {
+                on click => emit reset()
+                Caption(title: "Reset")
+            }
+        }
+        col(skin: Glass) {
+            row(gap: 5px) {
+                button(key: "cumulus", label: "Cumulus", skin: Pill, w: 82px, bg: family == 0.0 ? #276584 : #263649b8) {
+                    on click => emit cumulus()
+                    Caption(title: "Cumulus")
+                }
+                button(key: "cnimbus", label: "C.nimbus", skin: Pill, w: 82px, bg: family == 1.0 ? #276584 : #263649b8) {
+                    on click => emit cnimbus()
+                    Caption(title: "C.nimbus")
+                }
+                button(key: "cirrus", label: "Cirrus", skin: Pill, w: 82px, bg: family == 2.0 ? #276584 : #263649b8) {
+                    on click => emit cirrus()
+                    Caption(title: "Cirrus")
+                }
+                button(key: "lenticular", label: "Lenticular", skin: Pill, w: 82px, bg: family == 3.0 ? #276584 : #263649b8) {
+                    on click => emit lenticular()
+                    Caption(title: "Lenticular")
+                }
+                button(key: "mammatus", label: "Mammatus", skin: Pill, w: 82px, bg: family == 4.0 ? #276584 : #263649b8) {
+                    on click => emit mammatus()
+                    Caption(title: "Mammatus")
+                }
+                button(key: "strato", label: "Strato", skin: Pill, w: 82px, bg: family == 5.0 ? #276584 : #263649b8) {
+                    on click => emit strato()
+                    Caption(title: "Strato")
+                }
+                button(key: "supercell", label: "Supercell", skin: Pill, w: 82px, bg: family == 6.0 ? #276584 : #263649b8) {
+                    on click => emit supercell()
+                    Caption(title: "Supercell")
+                }
+                button(key: "sea", label: "Sea", skin: Pill, w: 82px, bg: family == 7.0 ? #276584 : #263649b8) {
+                    on click => emit sea()
+                    Caption(title: "Sea")
+                }
+                button(key: "inspect", label: "Inspect", skin: Pill, w: 82px, bg: show_inspect == true ? #276584 : #263649b8) {
+                    on click => emit inspect()
+                    Caption(title: "Inspect")
+                }
+            }
+            row(gap: 5px) {
+                button(key: "alpine", label: "Alpine", skin: Pill, w: 82px, bg: rig == 0.0 ? #276584 : #263649b8) {
+                    on click => emit alpine()
+                    Caption(title: "Alpine")
+                }
+                button(key: "silver", label: "Silver", skin: Pill, w: 82px, bg: rig == 1.0 ? #276584 : #263649b8) {
+                    on click => emit silver()
+                    Caption(title: "Silver")
+                }
+                button(key: "dawn", label: "Dawn", skin: Pill, w: 82px, bg: rig == 2.0 ? #276584 : #263649b8) {
+                    on click => emit dawn()
+                    Caption(title: "Dawn")
+                }
+                button(key: "gold", label: "Gold", skin: Pill, w: 82px, bg: rig == 3.0 ? #276584 : #263649b8) {
+                    on click => emit gold()
+                    Caption(title: "Gold")
+                }
+                button(key: "ember", label: "Ember", skin: Pill, w: 82px, bg: rig == 4.0 ? #276584 : #263649b8) {
+                    on click => emit ember()
+                    Caption(title: "Ember")
+                }
+                button(key: "storm", label: "Storm", skin: Pill, w: 82px, bg: rig == 5.0 ? #276584 : #263649b8) {
+                    on click => emit storm()
+                    Caption(title: "Storm")
+                }
+                button(key: "moon", label: "Moon", skin: Pill, w: 82px, bg: rig == 6.0 ? #276584 : #263649b8) {
+                    on click => emit moon()
+                    Caption(title: "Moon")
+                }
+                button(key: "compare", label: "Compare", skin: Pill, w: 92px, bg: show_compare == true ? #276584 : #263649b8) {
+                    on click => emit compare()
+                    Caption(title: "Compare")
+                }
+                button(key: "slice", label: "Slice", skin: Pill, w: 82px, bg: show_slice == true ? #276584 : #263649b8) {
+                    on click => emit slice()
+                    Caption(title: "Slice")
+                }
+            }
+        }
+    }
+}

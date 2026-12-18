@@ -80,6 +80,24 @@ controls = "1–4 Shots · 5 Free Orbit · Right-drag Orbit · Scroll Zoom · F1
 source = "examples/ghibli_seasons/main.rs"
 
 [[example]]
+slug = "cloud_lab"
+title = "Volumetric Cloud Lab"
+category = "World & Atmosphere"
+description = "Sculpt eight cloud families, move the sun and compare the seed geometry with the finished volumetric sky."
+run = "cargo run --release --locked --example cloud_lab --no-default-features --features desktop-winit,render-3d,debug-hud"
+features = ["desktop-winit", "render-3d", "debug-hud"]
+primary_capture = "cloud_lab_cumulus_gold.png"
+secondary_captures = ["cloud_lab_supercell_storm.png", "cloud_lab_sea_dawn.png", "cloud_lab_inspect_split.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = true
+web_kind = "example"
+web_features = ["desktop-winit", "render-3d", "debug-hud"]
+web_group = "examples-3d-dev"
+controls = "Drag Orbit · Right-drag Sun · Wheel Zoom · WASD/QE Fly · 1–8 Family · F1–F7 Light (Shift+F3 Dawn) · N Seed · I Inspect · C Compare · X Slice · Space Pause · H HUD · R Reset · F3 Debug HUD"
+source = "examples/cloud_lab/main.rs"
+
+[[example]]
 slug = "archipelago_stress"
 title = "Tropical Archipelago"
 category = "World & Atmosphere"
