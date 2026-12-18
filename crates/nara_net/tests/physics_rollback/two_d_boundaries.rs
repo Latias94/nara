@@ -315,8 +315,15 @@ fn an_uninstalled_physics_dimension_contributes_no_digest_bytes() {
     let mut solver = nara_app::FixedBytes::new(&|_| None);
     physics.encode_solver_state(&[], &mut solver);
     expected.push_bytes(&solver.finish());
-    for _ in 0..3 {
-        expected.push_u64(0);
+    expected.push_u64(0);
+    expected.push_u64(0);
+    let mut fixed = nara_app::FixedBytes::new(&|_| None);
+    runner.app().encode_fixed_checkpoints(&[], &mut fixed);
+    let fixed = fixed.finish();
+    if !fixed.is_empty() {
+        expected.push_str("fixed-plugins");
+        expected.push_bytes(&fixed);
     }
+    expected.push_u64(0);
     assert_eq!(runner.canonical_digest().unwrap(), expected.finish());
 }
