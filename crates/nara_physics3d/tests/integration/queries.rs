@@ -13,6 +13,21 @@ fn physics_app() -> App {
 }
 
 #[test]
+fn sweeps_reject_finite_displacements_with_overflowing_squared_length() {
+    let app = physics_app();
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    assert_eq!(
+        physics.cast_shape(
+            &Collider3d::sphere(1.0),
+            PhysicsPose3d::IDENTITY,
+            Vec3::X * 1e20,
+            PhysicsQueryFilter3d::default()
+        ),
+        Err(PhysicsError3d::InvalidDisplacement)
+    );
+}
+
+#[test]
 fn equal_distance_ray_hits_use_entity_order() {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();

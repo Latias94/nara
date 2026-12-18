@@ -127,12 +127,8 @@ fn build_collider(
     } else {
         parented_collider_rotation_2d(frame, local.scale).ok_or_else(invalid_pose)?
     };
-    let shape = match source.radius {
-        Some(radius) => Collider2d::Circle { radius },
-        None => Collider2d::Box {
-            half_extents: source.half_extents,
-        },
-    };
+    let shape = nara_physics2d::resolve_authored_collider(&source, &local)
+        .map_err(GeometryProblem::invalid::<ColliderSource>)?;
     shape_collider(&shape, PhysicsPose2d::new(frame.translation, rotation))
         .map_err(GeometryProblem::invalid::<ColliderSource>)
 }

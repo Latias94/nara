@@ -2,7 +2,7 @@ use nara_core::Vec3;
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
 
-use crate::{CollisionLayerMask, PhysicsAreaOverrideMode, nonnegative_finite};
+use crate::{CollisionLayerMask, PhysicsAreaOverrideMode, Sensor3d, nonnegative_finite};
 
 /// Radial acceleration centered at an offset in the area collider's local space.
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
@@ -75,7 +75,9 @@ impl Buoyancy3d {
 /// Bilateral collision groups and `affected_layers` both apply. Gravity and damping resolve
 /// independently against the body's authored settings. Wind, buoyancy, and fluid drag add
 /// across all overlapping areas. Invalid areas report through [`crate::PhysicsWorld3d::body_error`].
+/// Spawning an area supplies [`Sensor3d`]. Also give the entity a collider shape.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
+#[require(Sensor3d)]
 #[schema(
     id = "nara.PhysicsArea3d",
     version = 1,

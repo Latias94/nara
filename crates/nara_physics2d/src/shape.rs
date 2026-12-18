@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nara_core::Vec2;
 use nara_ecs::Component;
-use nara_scene::spatial::Transform2d;
+use nara_scene::{components::ColliderSource, spatial::Transform2d};
 use rapier2d::prelude::SharedShape;
 
 use crate::{PhysicsError2d, native_vector, positive_finite, validate_local_shape};
@@ -46,6 +46,30 @@ pub enum Collider2d {
     ConvexPolygon {
         points: Arc<[Vec2]>,
     },
+}
+
+/// Bakes the entity's absolute local scale into a centered shape at hydration.
+/// Boxes scale per axis. Circles use the larger magnitude to enclose both axes.
+/// Later visual scale changes leave the runtime shape unchanged until rehydrated.
+///
+/// Returns [`PhysicsError2d::InvalidCollider`] for collapsed or nonfinite scale, or
+/// dimensions that cannot produce a valid Rapier shape.
+pub fn resolve_authored_collider(
+    source: &ColliderSource,
+    transform: &Transform2d,
+) -> Result<Collider2d, PhysicsError2d> {
+    let scale = transform.scale.abs();
+    if !scale.is_finite() || scale.min_element() == 0.0 {
+        return Err(PhysicsError2d::InvalidCollider);
+    }
+    let shape = match source.radius {
+        Some(radius) => Collider2d::circle(radius * scale.max_element()),
+        None => Collider2d::Box {
+            half_extents: source.half_extents * scale,
+        },
+    };
+    shape.native_shape()?;
+    Ok(shape)
 }
 
 impl Collider2d {

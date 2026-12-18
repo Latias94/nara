@@ -203,6 +203,52 @@ fn cross_fade_waits_for_assets_and_uses_the_reloaded_destination_at_its_current_
 }
 
 #[test]
+fn cross_fade_markers_use_the_weight_at_each_crossing() {
+    let run = |steps: &[u32]| {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let source = PropertyAnimationClip::new(
+            STEP * 20,
+            PropertyPlaybackMode::Once,
+            vec![constant(
+                Transform2d::COMPONENT_ID,
+                "translation.y",
+                KeyframeValue::F32(1.0),
+            )],
+            [50, 100, 110]
+                .map(|ms| PropertyMarker {
+                    time: Duration::from_millis(ms),
+                    name: format!("{ms}ms"),
+                })
+                .into(),
+        )
+        .unwrap();
+        let a = add_asset(world, source).unwrap();
+        let b = add_asset(world, translation_clip(10.0)).unwrap();
+        let mut player = AnimationPlayer::new(a);
+        player.cross_fade_to(b, STEP * 10);
+        world.spawn((Transform2d::default(), player));
+        let mut events = world
+            .resource::<Messages<PropertyAnimationEvent>>()
+            .get_cursor_current();
+        let mut names = Vec::new();
+        for &step in steps {
+            app.step_fixed(STEP * step).unwrap();
+            for event in events.read(app.world().resource()) {
+                if let PropertyAnimationEvent::Marker { name, .. } = event {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names
+    };
+    assert_eq!(run(&[5, 5]), ["50ms"]);
+    assert_eq!(run(&[10]), ["50ms"]);
+    assert_eq!(run(&[12]), ["50ms"]);
+    assert_eq!(run(&[3, 9]), ["50ms"]);
+}
+
+#[test]
 fn redirecting_a_fade_keeps_applied_weights_and_active_clip_times() {
     let mut app = app();
     let world = app.world_mut().unwrap();

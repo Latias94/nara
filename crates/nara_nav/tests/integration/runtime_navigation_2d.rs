@@ -467,6 +467,38 @@ fn autonomous_motion_accumulates_sub_ulp_steps_on_a_distant_surface() {
 }
 
 #[test]
+fn large_x_does_not_skip_a_waypoint_one_unit_away_on_y() {
+    let start = Vec2::new(8_388_608.0, 0.0);
+    let goal = start + Vec2::X * 8.0;
+    let nav = query(
+        NavMesh2dAsset::new(vec![start, goal, start + Vec2::Y * 8.0], vec![[0, 1, 2]]).unwrap(),
+    );
+    let path = nav
+        .find_path(start, goal, &NavQueryFilter::default())
+        .unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(nav);
+    let [offset, exact, adjacent] = [start + Vec2::Y, start, Vec2::new(start.x.next_up(), 0.0)]
+        .map(|position| {
+            let mut agent = NavAgent2d::default()
+                .with_motion_mode(MotionMode::Velocity)
+                .with_radius(0.0)
+                .with_arrival_distance(0.0);
+            agent.follow_path(path.clone());
+            world
+                .spawn((Transform2d::from_translation(position), agent))
+                .id()
+        });
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    let remaining = |id| app.world().get::<NavAgent2d>(id).unwrap().remaining();
+    assert_eq!(remaining(offset), [start, goal]);
+    assert_eq!(remaining(exact), [goal]);
+    assert_eq!(remaining(adjacent), [goal]);
+}
+
+#[test]
 fn autonomous_disc_avoids_a_stationary_obstacle_while_manual_cursor_stays_put() {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();

@@ -384,9 +384,10 @@ impl NavAgent3d {
         Some((self.link_entry()?, self.next_waypoint()?))
     }
 
-    fn entry_tolerance(&self, start: DVec3) -> f64 {
-        (start.abs().max_element() * f64::from(f32::EPSILON) * 2.)
-            .max(crate::traversal::WAYPOINT_TOLERANCE)
+    fn within_entry_tolerance(start: DVec3, offset: DVec3) -> bool {
+        let margin = (start.abs().max_element() * f64::from(f32::EPSILON) * 2.)
+            .max(crate::traversal::WAYPOINT_TOLERANCE);
+        offset.length() <= margin
     }
 
     fn next_waypoint(&self) -> Option<DVec3> {

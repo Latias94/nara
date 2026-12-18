@@ -24,6 +24,17 @@ pub use static_query::{
 use nara_app::{App, CoreStage, FixedSimSet, PluginError};
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, Resource, SystemSet};
 
+/// Whether a displacement or AABB extent has a representable squared length
+/// in Rapier's f32 arithmetic. Nonfinite components also make the sum nonfinite.
+#[must_use]
+pub fn has_finite_squared_length<const N: usize>(components: [f32; N]) -> bool {
+    components
+        .into_iter()
+        .map(|v| v * v)
+        .sum::<f32>()
+        .is_finite()
+}
+
 /// Geometry for an active contact query. The point is in world space and the normal points
 /// from `a` to `b`. A zero normal indicates that geometry was unavailable for the overlap.
 #[derive(Clone, Copy, Debug, PartialEq)]

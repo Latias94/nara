@@ -608,10 +608,21 @@ fn invalid_areas_report_diagnostics_and_repair_without_poisoning_the_world() {
         ..Default::default()
     };
     let field = area(&mut app, settings, Vec3::ZERO, Vec3::splat(3.0));
+    let auto_sensor = app
+        .world_mut()
+        .unwrap()
+        .spawn((PhysicsArea3d::default(), Collider3d::sphere(2.0)))
+        .id();
+    assert!(app.world().get::<Sensor3d>(auto_sensor).is_some());
     let missing_sensor = app
         .world_mut()
         .unwrap()
-        .spawn(PhysicsArea3d::default())
+        .spawn((
+            PhysicsArea3d::default(),
+            Collider3d::sphere(2.0),
+            Transform3d::from_translation(Vec3::X * 10.0),
+        ))
+        .remove::<Sensor3d>()
         .id();
     let body = ball(&mut app, Vec3::ZERO, Vec3::X);
     step(&mut app, 1);
@@ -623,6 +634,12 @@ fn invalid_areas_report_diagnostics_and_repair_without_poisoning_the_world() {
     assert_eq!(
         physics.body_error(missing_sensor),
         Some(PhysicsError3d::AreaRequiresSensor)
+    );
+    assert_eq!(physics.body_error(auto_sensor), None);
+    assert!(
+        physics
+            .colliders()
+            .any(|collider| collider.entity == auto_sensor && collider.sensor)
     );
     assert_eq!(velocity(&app, body).linear, Vec3::X);
     let repaired = PhysicsArea3d {

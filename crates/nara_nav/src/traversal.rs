@@ -361,13 +361,12 @@ macro_rules! traversal {
                     }
                     return;
                 }
-                if external && self.committed_progress.is_none() {
-                    let margin = self.entry_tolerance(start);
-                    if start.distance(position) <= margin
-                        || start.lerp(end, t).distance(position) > margin
-                    {
-                        return;
-                    }
+                if external
+                    && self.committed_progress.is_none()
+                    && (Self::within_entry_tolerance(start, position - start)
+                        || !Self::within_entry_tolerance(start, position - start.lerp(end, t)))
+                {
+                    return;
                 }
                 let progress = (t as f32).clamp(f32::MIN_POSITIVE, 1_f32.next_down());
                 if let Some(resumed) = &mut self.resumed {

@@ -969,6 +969,67 @@ mod playback {
     }
 
     #[test]
+    fn hermite_zero_norm_matches_the_property_track_limiting_rotation() {
+        use nara_animation::{Easing, PropertyKeyframe, PropertyTrack};
+        use nara_core::{Quat, Vec4};
+        use nara_scene::spatial::Transform3d;
+
+        let mut app = app();
+        let value = KeyframeValue::Quat(Quat::IDENTITY);
+        let incoming = KeyframeValue::Vec4(Vec4::new(2.0, 0.0, 0.0, 4.0));
+        let outgoing = KeyframeValue::Vec4(Vec4::new(2.0, 0.0, 0.0, -4.0));
+        let keys = [0.0, 1.0].map(|time_secs| TimelineKeyframe {
+            time_secs,
+            value: value.clone(),
+            interpolation: TimelineInterpolation::Hermite(Box::new(PropertyTangents {
+                incoming: incoming.clone(),
+                outgoing: outgoing.clone(),
+            })),
+        });
+        let track = PropertyTrack::new(
+            None,
+            nara_reflect::ComponentTypeId::new(Transform3d::COMPONENT_ID),
+            "rotation".parse().unwrap(),
+            keys.iter()
+                .map(|key| {
+                    PropertyKeyframe::new(
+                        Duration::from_secs_f32(key.time_secs),
+                        value.clone(),
+                        Easing::Linear,
+                    )
+                    .with_tangents(incoming.clone(), outgoing.clone())
+                })
+                .collect(),
+        )
+        .unwrap();
+        let handle = add(
+            &mut app,
+            1.0,
+            vec![property(
+                TimelineTarget::SelfEntity,
+                Transform3d::COMPONENT_ID,
+                "rotation",
+                keys.into(),
+            )],
+        );
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((fixed(handle), Transform3d::default()))
+            .id();
+        let midpoint = Duration::from_millis(500);
+        app.step_fixed(midpoint).unwrap();
+        let KeyframeValue::Quat(expected) = track.sample(midpoint).into_owned() else {
+            panic!("expected rotation")
+        };
+        assert_eq!(expected.x.abs(), 1.0);
+        assert_eq!(
+            app.world().get::<Transform3d>(entity).unwrap().rotation,
+            expected
+        );
+    }
+
+    #[test]
     fn one_property_transaction_uses_registered_and_schema_writers_and_releases_pose_driver() {
         let mut app = App::new();
         app.add_plugins((

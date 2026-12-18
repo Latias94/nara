@@ -227,6 +227,43 @@ fn digest_and_query_share_document_revisions_and_prefab_reads() {
 }
 
 #[test]
+fn planar_inspection_uses_hydrated_local_collider_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let mut scene = SceneDocument::new(DOCUMENT.parse().unwrap());
+    for (id, x, radius) in [(1, 0.0, None), (2, 10.0, Some(1.0))] {
+        let mut row = entity(id, "Scaled shape");
+        let mut transform = Transform2d::from_xy(x, 0.0);
+        transform.scale = Vec2::new(2.0, 3.0);
+        row.set(&transform).unwrap();
+        row.set(&ColliderSource {
+            half_extents: Vec2::ONE,
+            radius,
+        })
+        .unwrap();
+        scene.entities.push(row);
+    }
+    asset(
+        root,
+        SCENE_FILE,
+        SCENE,
+        "nara.scene",
+        &scene.to_ron_with(schemas().components()).unwrap(),
+    );
+    for (x, distance) in [(0.0, 3.0), (10.0, 2.0)] {
+        let result = query(
+            root,
+            json!({ "kind": "raycast_2d", "origin": [x - 5.0, 0.0], "direction": [1.0, 0.0], "max_distance": 6.0 }),
+        );
+        let SpatialQueryResult::Raycast2d { hit: Some(hit) } = result else {
+            panic!("expected a scaled shape hit")
+        };
+        assert!((hit.distance - distance).abs() < 1e-5, "{hit:?}");
+    }
+}
+
+#[test]
 fn placement_distinguishes_real_contacts_from_unavailable_geometry() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

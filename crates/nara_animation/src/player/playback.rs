@@ -54,12 +54,12 @@ struct Fade {
 }
 
 impl Fade {
-    fn weight(self, index: usize, base: f64) -> f64 {
-        let duration = self.duration.as_secs_f64();
-        let remaining = (self.duration - self.elapsed).as_secs_f64() / duration;
-        let weighted_base = base * remaining;
+    fn weight_at(self, index: usize, base: f64, offset_ns: u128) -> f64 {
+        let duration = self.duration.as_nanos();
+        let elapsed = (self.elapsed.as_nanos() + offset_ns).min(duration);
+        let weighted_base = base * ((duration - elapsed) as f64 / duration as f64);
         if index == self.destination {
-            weighted_base + self.elapsed.as_secs_f64() / duration
+            weighted_base + elapsed as f64 / duration as f64
         } else {
             weighted_base
         }
@@ -126,7 +126,7 @@ impl Playback {
             Self::Blended(mut blend) => {
                 if let Some(fade) = blend.fade {
                     for (index, clip) in blend.clips.iter_mut().enumerate() {
-                        clip.weight = fade.weight(index, clip.weight);
+                        clip.weight = fade.weight_at(index, clip.weight, 0);
                     }
                     blend.clips.retain(|clip| clip.weight > 0.0);
                 }
@@ -234,28 +234,34 @@ impl Playback {
             let step = ClipStep::new(*self.primary(), assets, delta)?;
             return step.changed().then_some(PlaybackStep::Single(step));
         };
-        let mut changed = false;
-        let fade = blend.fade.map(|mut fade| {
-            let elapsed = fade.elapsed.saturating_add(delta).min(fade.duration);
-            changed = elapsed != fade.elapsed;
-            fade.elapsed = elapsed;
-            fade
-        });
+        let fade = blend.fade;
+        let mut changed = fade.is_some() && !delta.is_zero();
         let mut clips = Vec::with_capacity(blend.clips.len());
         for (index, clip) in blend.clips.iter().enumerate() {
-            let weight = fade.map_or(clip.weight, |fade| fade.weight(index, clip.weight));
-            if weight == 0.0 {
+            if delta.is_zero() && fade.is_some_and(|f| f.weight_at(index, clip.weight, 0) == 0.0) {
                 continue;
             }
-            let step = ClipStep::new(clip.state, assets, delta)?;
+            // A source can cross markers up to the fade boundary even if it
+            // contributes nothing to the final pose. Only the destination runs on.
+            let remaining = fade
+                .filter(|f| index != f.destination)
+                .map(|f| f.duration - f.elapsed);
+            let clip_delta = remaining.map_or(delta, |time| time.min(delta));
+            let Some(step) = ClipStep::new(clip.state, assets, clip_delta) else {
+                // An unloaded source cannot emit events, but must not stall the destination.
+                if remaining.is_some_and(|time| delta >= time) {
+                    continue;
+                }
+                return None;
+            };
             changed |= step.changed();
             clips.push(WeightedStep {
                 index,
-                weight,
+                weight: clip.weight,
                 step,
             });
         }
-        changed.then_some(PlaybackStep::Blended(BlendStep { clips, fade }))
+        changed.then_some(PlaybackStep::Blended(BlendStep { clips, fade, delta }))
     }
 }
 
@@ -266,13 +272,23 @@ pub(super) enum PlaybackStep {
 
 pub(super) struct BlendStep {
     clips: Vec<WeightedStep>,
+    // Keep the start of the fade for event crossings, even after committing the pose.
     fade: Option<Fade>,
+    delta: Duration,
 }
 
 struct WeightedStep {
     index: usize,
     weight: f64,
     step: ClipStep,
+}
+
+impl WeightedStep {
+    fn weight_at(&self, fade: Option<Fade>, offset_ns: u128) -> f64 {
+        fade.map_or(self.weight, |f| {
+            f.weight_at(self.index, self.weight, offset_ns)
+        })
+    }
 }
 
 impl PlaybackStep {
@@ -287,7 +303,10 @@ impl PlaybackStep {
             Self::Blended(step) => apply_blend(
                 world,
                 entity,
-                step.clips.iter().map(|clip| (clip.weight, &clip.step)),
+                step.clips.iter().filter_map(|clip| {
+                    let weight = clip.weight_at(step.fade, step.delta.as_nanos());
+                    (weight > 0.0).then_some((weight, &clip.step))
+                }),
                 is_current,
             ),
         }
@@ -300,11 +319,11 @@ impl PlaybackStep {
                 for clip in &step.clips {
                     blend.clips[clip.index].state = clip.step.after;
                 }
-                blend.fade = step.fade;
-                if let Some(fade) = step.fade
-                    && fade.elapsed == fade.duration
-                {
-                    *playback = Playback::Single(blend.clips[fade.destination].state);
+                if let Some(fade) = &mut blend.fade {
+                    fade.elapsed = fade.elapsed.saturating_add(step.delta);
+                    if fade.elapsed >= fade.duration {
+                        *playback = Playback::Single(blend.clips[fade.destination].state);
+                    }
                 }
             }
             (Self::Blended(_), Playback::Single(_)) => {}
@@ -313,10 +332,12 @@ impl PlaybackStep {
 
     pub(super) fn write_events(&self, world: &mut World, entity: Entity, clock: SimClock) {
         match self {
-            Self::Single(step) => step.write_events(world, entity, clock),
+            Self::Single(step) => step.write_events(world, entity, clock, |_| true),
             Self::Blended(step) => {
                 for clip in &step.clips {
-                    clip.step.write_events(world, entity, clock);
+                    clip.step.write_events(world, entity, clock, |offset| {
+                        clip.weight_at(step.fade, offset) > 0.0
+                    });
                 }
             }
         }
@@ -370,7 +391,13 @@ impl ClipStep {
         })
     }
 
-    fn write_events(&self, world: &mut World, entity: Entity, clock: SimClock) {
+    fn write_events(
+        &self,
+        world: &mut World,
+        entity: Entity,
+        clock: SimClock,
+        active: impl Fn(u128) -> bool,
+    ) {
         if !self.changed() {
             return;
         }
@@ -381,7 +408,10 @@ impl ClipStep {
             !self.before.sampled,
             self.before.elapsed,
             self.after.elapsed,
-            |_, marker| {
+            |offset, marker| {
+                if !active(offset.saturating_sub(self.before.elapsed.as_nanos())) {
+                    return;
+                }
                 emit(PropertyAnimationEvent::Marker {
                     entity,
                     clip: self.before.clip,
@@ -390,7 +420,15 @@ impl ClipStep {
                 })
             },
         );
-        if self.after.completed && !self.before.completed {
+        if self.after.completed
+            && !self.before.completed
+            && active(
+                self.after
+                    .elapsed
+                    .saturating_sub(self.before.elapsed)
+                    .as_nanos(),
+            )
+        {
             emit(PropertyAnimationEvent::Completed {
                 entity,
                 clip: self.before.clip,

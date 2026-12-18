@@ -10,6 +10,111 @@ use nara_physics2d::{
 use nara_scene::spatial::Transform2d;
 
 #[test]
+fn authored_collider_bakes_local_scale_once_and_rejects_invalid_dimensions() {
+    use nara_physics2d::resolve_authored_collider;
+    use nara_scene::components::ColliderSource;
+
+    let rect = ColliderSource {
+        half_extents: Vec2::ONE,
+        radius: None,
+    };
+    let circle = ColliderSource {
+        radius: Some(0.5),
+        ..rect
+    };
+    let mut pose = Transform2d {
+        scale: Vec2::new(2.0, 3.0),
+        ..Default::default()
+    };
+    let shape = resolve_authored_collider(&rect, &pose).unwrap();
+    let expected = Collider2d::Box {
+        half_extents: Vec2::new(2.0, 3.0),
+    };
+    assert_eq!(shape, expected);
+    assert_eq!(
+        resolve_authored_collider(&circle, &pose),
+        Ok(Collider2d::circle(1.5))
+    );
+    pose.scale = Vec2::new(-2.0, -3.0);
+    assert_eq!(resolve_authored_collider(&rect, &pose), Ok(shape.clone()));
+    assert_eq!(
+        resolve_authored_collider(&circle, &pose),
+        Ok(Collider2d::circle(1.5))
+    );
+    pose.scale = Vec2::splat(4.0);
+    assert_eq!(
+        resolve_authored_collider(&circle, &pose),
+        Ok(Collider2d::circle(2.0))
+    );
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    app.world_mut().unwrap().spawn((shape, pose));
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    let physics = app.world().resource::<PhysicsWorld2d>();
+    let hit = physics
+        .cast_ray(
+            Vec2::X * 5.0,
+            Vec2::NEG_X,
+            6.0,
+            PhysicsQueryFilter2d::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.distance, 3.0);
+    for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::MAX] {
+        for source in [
+            ColliderSource {
+                half_extents: Vec2::new(invalid, 1.0),
+                ..rect
+            },
+            ColliderSource {
+                radius: Some(invalid),
+                ..circle
+            },
+        ] {
+            assert_eq!(
+                resolve_authored_collider(&source, &pose),
+                Err(PhysicsError2d::InvalidCollider)
+            );
+        }
+    }
+    for invalid in [0.0, f32::NAN, f32::INFINITY] {
+        pose.scale = Vec2::new(invalid, 3.0);
+        for source in [rect, circle] {
+            assert_eq!(
+                resolve_authored_collider(&source, &pose),
+                Err(PhysicsError2d::InvalidCollider)
+            );
+        }
+    }
+}
+
+#[test]
+fn sweeps_reject_finite_displacements_with_overflowing_squared_length() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let physics = app.world().resource::<PhysicsWorld2d>();
+    assert_eq!(
+        physics.cast_shape(
+            Collider2d::circle(1.0),
+            PhysicsPose2d::IDENTITY,
+            Vec2::X * 1e20,
+            PhysicsQueryFilter2d::default()
+        ),
+        Err(PhysicsError2d::InvalidDisplacement)
+    );
+}
+
+#[test]
+fn polyline_rejects_overflowing_bounds_even_when_each_edge_is_valid() {
+    let shape = Collider2d::polyline([Vec2::ZERO, Vec2::X * 1e19, Vec2::X * 2e19]);
+    assert!(matches!(
+        nara_physics2d::PreparedShape2d::new(shape),
+        Err(PhysicsError2d::InvalidCollider)
+    ));
+}
+
+#[test]
 fn lines_and_polygons_participate_in_rays_sweeps_and_point_projections() {
     let mut app = App::new();
     app.add_plugin(Physics2dPlugin).unwrap();
