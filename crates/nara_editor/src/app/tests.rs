@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod authoring;
+mod phase_eight;
 mod phase_five;
 mod phase_four;
 mod phase_seven;
@@ -26,6 +27,7 @@ mod phase_two;
 
 struct Workbench {
     app: EditorApp,
+    console: HostedSurface,
     header: HostedSurface,
     assets: HostedSurface,
     scene: HostedSurface,
@@ -52,6 +54,7 @@ impl Workbench {
         .unwrap();
         let mut workbench = Self {
             app,
+            console: surfaces.console,
             header: surfaces.header,
             assets: surfaces.assets,
             scene: surfaces.scene,
@@ -195,6 +198,8 @@ fn click_pane(
 ) {
     let size = if id == HEADER {
         [1440., 38.]
+    } else if id == CONSOLE {
+        [1000., 220.]
     } else {
         [376., 868.]
     };

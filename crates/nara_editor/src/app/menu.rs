@@ -68,6 +68,10 @@ actions! {
     CMD_TOGGLE_COLLIDERS: ToggleColliders = 8, "View", "Toggle Colliders", "Colliders", [], "";
     CMD_FLOAT_INSPECTOR: FloatInspector = 18, "View", "Float / Dock Inspector", "", [], "";
     CMD_FLOAT_CONSOLE: FloatConsole = 19, "View", "Float / Dock Console", "", [], "";
+    CMD_TAB_CONSOLE: TabConsole = 58, "View", "Show Console", "", [], "";
+    CMD_TAB_PROFILER: TabProfiler = 59, "View", "Show Profiler", "", [], "";
+    CMD_PROFILER_PAUSE: ProfilerPause = 60, "View", "Pause / Resume Profiler", "", [], "";
+    CMD_PROFILER_CLEAR: ProfilerClear = 61, "View", "Clear Profiler", "", [], "";
     CMD_DOCK_ALL: DockAll = 20, "View", "Dock All Panes", "", [], "";
     CMD_TRUST: Trust = 10, "Project", "Trust Project", "", [], "";
     CMD_REFRESH_SCHEMA: RefreshSchema = 11, "Project", "Refresh Schema", "", [], "";

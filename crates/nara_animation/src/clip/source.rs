@@ -3,7 +3,7 @@ use std::{fmt, marker::PhantomData, time::Duration};
 use nara_core::Color;
 use nara_reflect::ComponentTypeId;
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{Error, IgnoredAny, SeqAccess, Visitor},
 };
 
@@ -14,7 +14,7 @@ use super::{
     PropertyTangents, PropertyTrack, check_limit,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename = "PropertyAnimationClip", deny_unknown_fields)]
 struct ClipSource {
     duration_ns: u64,
@@ -26,10 +26,10 @@ struct ClipSource {
     markers: Vec<MarkerSource>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TrackSource {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     target_child: Option<String>,
     component: ComponentTypeId,
     path: String,
@@ -37,25 +37,53 @@ struct TrackSource {
     keyframes: Vec<KeyframeSource>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct KeyframeSource {
     time_ns: u64,
     value: KeyframeValue,
-    #[serde(default)]
+    #[serde(default, serialize_with = "EasingSource::serialize")]
     easing: Easing,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     tangents: Option<Box<PropertyTangents>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize)]
+#[serde(remote = "Easing")]
+enum EasingSource {
+    Step,
+    Linear,
+    QuadIn,
+    QuadOut,
+    QuadInOut,
+    CubicIn,
+    CubicOut,
+    CubicInOut,
+    SineIn,
+    SineOut,
+    SineInOut,
+    ExpoIn,
+    ExpoOut,
+    ExpoInOut,
+    BackIn,
+    BackOut,
+    BackInOut,
+    ElasticIn,
+    ElasticOut,
+    ElasticInOut,
+    BounceIn,
+    BounceOut,
+    BounceInOut,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct MarkerSource {
     time_ns: u64,
     name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(remote = "Color", deny_unknown_fields)]
 pub(super) struct ColorSource {
     r: f32,
@@ -65,6 +93,46 @@ pub(super) struct ColorSource {
 }
 
 impl PropertyAnimationClip {
+    /// Writes the validated track and marker order with exact nanosecond timestamps.
+    pub fn to_ron(&self) -> Result<String, PropertyAnimationClipError> {
+        let source = ClipSource {
+            duration_ns: self.duration().as_nanos() as u64,
+            mode: self.mode(),
+            tracks: self
+                .tracks()
+                .iter()
+                .map(|track| TrackSource {
+                    target_child: track.target_child.map(|id| id.to_string()),
+                    component: track.component.clone(),
+                    path: track.path.to_string(),
+                    keyframes: track
+                        .keyframes()
+                        .iter()
+                        .map(|key| KeyframeSource {
+                            time_ns: key.time.as_nanos() as u64,
+                            value: key.value.clone(),
+                            easing: key.easing,
+                            tangents: key.tangents.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            markers: self
+                .markers()
+                .iter()
+                .map(|marker| MarkerSource {
+                    time_ns: marker.time.as_nanos() as u64,
+                    name: marker.name.clone(),
+                })
+                .collect(),
+        };
+        let pretty = ron::ser::PrettyConfig::new().new_line("\n").depth_limit(4);
+        let mut text = ron::ser::to_string_pretty(&source, pretty)?;
+        text.push('\n');
+        validate_source_len(text.len())?;
+        Ok(text)
+    }
+
     /// Parses a bounded `.anim.ron` document. Times are integer nanoseconds relative to the clip.
     /// Tracks use quoted component IDs and relative field paths. An optional `target_child`
     /// selects a child by its quoted UUID. Playback defaults to `Once` and easing to `Linear`.
@@ -159,4 +227,64 @@ where
     }
 
     deserializer.deserialize_seq(BoundedList::<T, MAX>(PhantomData))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_core::{Quat, Vec2, Vec3, Vec4};
+
+    #[test]
+    fn pretty_source_is_stable_and_lossless() {
+        use KeyframeValue as V;
+        let values = [
+            (V::F32(-0.125), Easing::Linear),
+            (V::Vec2(Vec2::X), Easing::QuadInOut),
+            (V::Vec3(Vec3::Y), Easing::SineOut),
+            (V::Vec4(Vec4::Z), Easing::BackIn),
+            (V::Quat(Quat::IDENTITY), Easing::CubicInOut),
+            (V::Color(Color::rgba(0.1, 0.2, 0.3, 0.4)), Easing::ExpoIn),
+            (V::Bool(true), Easing::Step),
+            (V::I64(i64::MIN), Easing::BounceOut),
+            (V::String("say \"hello\"\n雪".into()), Easing::ElasticInOut),
+        ];
+        let child = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let tracks: Vec<_> = values
+            .into_iter()
+            .enumerate()
+            .map(|(index, (value, easing))| {
+                let mut key = PropertyKeyframe::new(Duration::from_nanos(7), value, easing);
+                if index == 0 {
+                    key = key.with_tangents(V::F32(-2.0), V::F32(1.25));
+                }
+                PropertyTrack::new(
+                    (index == 0).then_some(child),
+                    ComponentTypeId::new("game.Light"),
+                    format!("lights[{index}].value").parse().unwrap(),
+                    vec![key],
+                )
+                .unwrap()
+            })
+            .collect();
+        for mode in [
+            PropertyPlaybackMode::Once,
+            PropertyPlaybackMode::Loop,
+            PropertyPlaybackMode::PingPong,
+        ] {
+            let clip = PropertyAnimationClip::new(
+                Duration::from_nanos(u64::MAX),
+                mode,
+                tracks.clone(),
+                vec![PropertyMarker {
+                    time: Duration::from_nanos(29),
+                    name: "start".into(),
+                }],
+            )
+            .unwrap();
+            let text = clip.to_ron().unwrap();
+            let parsed = PropertyAnimationClip::from_ron(&text).unwrap();
+            assert_eq!(parsed, clip);
+            assert_eq!(parsed.to_ron().unwrap(), text);
+        }
+    }
 }

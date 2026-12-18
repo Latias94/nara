@@ -1,4 +1,6 @@
 use super::*;
+use nara_editor_core::ProfilerFrameSample;
+use std::time::Instant;
 
 pub(crate) fn format_vram_metric(
     residency: Option<nara_render_core::gpu::GpuResidencySnapshot>,
@@ -12,6 +14,30 @@ pub(crate) fn format_vram_metric(
     ))
 }
 impl EditorApp {
+    pub(super) fn record_viewport_frame(&mut self, started: Instant) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let stats = self.viewport.stats();
+        let (used, reserved) = stats.residency.map_or((0.0, 0.0), |snapshot| {
+            const MB: f32 = 1024.0 * 1024.0;
+            (
+                snapshot.active_bytes as f32 / MB,
+                snapshot.reserved_bytes as f32 / MB,
+            )
+        });
+        self.console_panel.profiler.push(ProfilerFrameSample {
+            cpu_ms: started.elapsed().as_secs_f32() * 1000.0,
+            gpu_ms: None,
+            entities: ws.session().preview_scene().entities.len(),
+            draw_calls: stats.draw_calls,
+            uploaded_bytes: stats.last_work.total_uploaded_bytes,
+            vram_used_mb: used,
+            vram_budget_mb: reserved,
+            gpu_recoveries: stats.gpu_recoveries,
+        });
+    }
+
     pub(super) fn sync_shared_bindings(&self, store: &mut DataStore) {
         let Some(ws) = &self.workspace else {
             set_bool(store, "nara.project.open", false);
@@ -334,6 +360,7 @@ impl EditorApp {
         let mut siblings = Vec::new();
         let has_drafts = self.inspector_panel.has_drafts();
         if id == SCENE {
+            let started = Instant::now();
             if self.poll_platform(ui) {
                 self.dirty_panes = PANE_BITS_ALL;
                 siblings = Self::all_siblings();
@@ -362,6 +389,7 @@ impl EditorApp {
                     self.dirty_panes = PANE_BITS_ALL;
                 }
                 self.viewport.tick_fly(input.delta_seconds);
+                let before = self.viewport.stats().rendered_frames;
                 let rendered = self.viewport.render_if_needed(
                     &self.instance,
                     gpu,
@@ -370,6 +398,10 @@ impl EditorApp {
                     scale,
                     ws.session(),
                 );
+                // Busy render targets request another redraw without submitting a frame.
+                if self.viewport.stats().rendered_frames != before {
+                    self.record_viewport_frame(started);
+                }
                 if rendered {
                     siblings = Self::all_siblings();
                 }

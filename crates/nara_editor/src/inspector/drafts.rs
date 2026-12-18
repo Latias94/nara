@@ -2,7 +2,7 @@ use super::*;
 
 impl InspectorPanel {
     pub fn review_drafts(&mut self, ws: &mut Workspace) {
-        if self.import.dirty() {
+        if self.import.dirty() || self.animation_pending() {
             self.follow_selection();
             ws.select([]);
             return;

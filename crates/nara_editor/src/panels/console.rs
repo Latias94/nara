@@ -1,6 +1,7 @@
 use fret_core::UiValue;
 use fret_data::DataStore;
 use nara_core::DiagnosticSeverity;
+use nara_editor_core::{ProfilerHistory, ProfilerSeverity};
 
 use super::{get_bool, get_str, list, obj, set_bool, set_str, set_value};
 use crate::workspace::Workspace;
@@ -35,6 +36,8 @@ pub(crate) fn display_message(message: &str) -> std::borrow::Cow<'_, str> {
 
 #[derive(Default)]
 pub struct ConsolePanel {
+    pub(crate) profiler: ProfilerHistory,
+    pub(crate) profiler_active: bool,
     last_revision: u64,
     last_search: String,
     last_filters: [bool; 5],
@@ -43,6 +46,15 @@ pub struct ConsolePanel {
 
 impl ConsolePanel {
     pub fn seed(store: &mut DataStore) {
+        set_bool(store, "nara.console.profiler_active", false);
+        set_bool(store, "nara.profiler.paused", false);
+        set_str(store, "nara.profiler.fps", "—");
+        set_str(store, "nara.profiler.cpu_p50", "—");
+        set_str(store, "nara.profiler.cpu_p95", "—");
+        set_str(store, "nara.profiler.cpu_p99", "—");
+        set_str(store, "nara.profiler.vram_label", "");
+        set_str(store, "nara.profiler.counts_label", "");
+        set_value(store, "nara.profiler.bars", list([]));
         set_str(store, "nara.console.count", "0 entries");
         set_value(store, "nara.console.rows", list([]));
         set_value(
@@ -59,6 +71,56 @@ impl ConsolePanel {
         set_str(store, "nara.console.floating_label", "Float");
     }
 
+    fn sync_profiler(&self, store: &mut DataStore) {
+        let summary = self.profiler.summary();
+        let ms = |value: f32| format!("{value:.2} ms");
+        set_str(
+            store,
+            "nara.profiler.fps",
+            format!("{:.0}", summary.fps_estimate),
+        );
+        set_str(store, "nara.profiler.cpu_p50", ms(summary.p50_cpu_ms));
+        set_str(store, "nara.profiler.cpu_p95", ms(summary.p95_cpu_ms));
+        set_str(store, "nara.profiler.cpu_p99", ms(summary.p99_cpu_ms));
+        set_str(
+            store,
+            "nara.profiler.vram_label",
+            if summary.vram_budget_mb > 0.0 {
+                format!(
+                    "VRAM {:.1} / {:.1} MB reserved",
+                    summary.vram_used_mb, summary.vram_budget_mb
+                )
+            } else {
+                "VRAM unavailable".to_owned()
+            },
+        );
+        set_str(
+            store,
+            "nara.profiler.counts_label",
+            format!(
+                "{} frames · {} entities · {} draws · {} KiB uploaded · {} GPU recoveries",
+                summary.sample_count,
+                summary.latest_entities,
+                summary.latest_draw_calls,
+                summary.latest_uploaded_bytes / 1024,
+                summary.gpu_recoveries,
+            ),
+        );
+        let bars = self.profiler.bars(120, 1000.0 / 60.0);
+        let rows = bars.iter().enumerate().map(|(index, bar)| {
+            obj([
+                ("id", UiValue::U64(index as u64 + 1)),
+                ("height_px", UiValue::F64(f64::from(bar.height_px))),
+                (
+                    "warning",
+                    UiValue::Bool(bar.severity == ProfilerSeverity::Warn),
+                ),
+                ("over", UiValue::Bool(bar.severity == ProfilerSeverity::Over)),
+            ])
+        });
+        set_value(store, "nara.profiler.bars", list(rows));
+    }
+
     pub fn sync(
         &mut self,
         store: &mut DataStore,
@@ -66,6 +128,11 @@ impl ConsolePanel {
         floating: bool,
         force: bool,
     ) {
+        set_bool(store, "nara.console.profiler_active", self.profiler_active);
+        set_bool(store, "nara.profiler.paused", self.profiler.is_paused());
+        if self.profiler_active || force {
+            self.sync_profiler(store);
+        }
         let revision = workspace.console.revision();
         let entries = workspace.console.entries();
         let search = get_str(store, "nara.console.search")

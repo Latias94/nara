@@ -1,0 +1,1078 @@
+//! Property animation authoring. Only Dopesheet owns the undo and redo history.
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use dopesheet::{
+    DocId, DopesheetWorkspace, FLICKS_PER_SECOND, KeyId, PayloadId, Tick, TickRange, TrackId,
+    curve::{EasingDir, EasingKind, EasingSpec, Interpolation, KeyTangent, TangentMode},
+    model::{
+        CurveKey, CurveTrack, DiscreteTrack, Marker, MarkerTrack, TimelineDoc, TrackFlags,
+        TrackKind, TrackProperties,
+    },
+    transaction::{EditDelta, EditOp},
+    view::Viewport2D,
+};
+pub use nara_animation::{Easing, KeyframeValue, PropertyAnimationClip, PropertyPlaybackMode};
+use nara_animation::{PropertyAnimationClipError, PropertyKeyframe, PropertyMarker, PropertyTrack};
+
+const NS_PER_SECOND: i128 = 1_000_000_000;
+
+#[must_use]
+pub fn ns_to_tick(ns: u64) -> Tick {
+    let ticks = (i128::from(ns) * i128::from(FLICKS_PER_SECOND) + NS_PER_SECOND / 2)
+        / NS_PER_SECOND;
+    Tick::new(ticks.min(i128::from(i64::MAX)) as i64)
+}
+
+#[must_use]
+pub fn tick_to_ns(tick: Tick) -> u64 {
+    let rate = i128::from(FLICKS_PER_SECOND);
+    ((i128::from(tick.as_i64().max(0)) * NS_PER_SECOND + rate / 2) / rate) as u64
+}
+
+fn tick(time: Duration) -> Tick {
+    ns_to_tick(time.as_nanos() as u64)
+}
+
+fn millis(time: Duration) -> u64 {
+    time.as_millis() as u64
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AnimationTimelineError {
+    #[error(transparent)]
+    Clip(#[from] PropertyAnimationClipError),
+    #[error(transparent)]
+    Timeline(#[from] dopesheet::CoreError),
+    #[error("animation track {0} does not exist")]
+    MissingTrack(usize),
+    #[error("key {0} does not exist on this track")]
+    MissingKey(usize),
+    #[error("marker {0} does not exist")]
+    MissingMarker(usize),
+    #[error("select an F32 track to insert a scalar key")]
+    NotScalar,
+    #[error("per-key easing requires an interpolated track without explicit derivatives")]
+    FixedInterpolation,
+    #[error("time exceeds the Dopesheet tick range")]
+    TimeOverflow,
+    #[error("multiple keys on this track round to the same Dopesheet tick")]
+    TickCollision,
+    #[error("the timeline no longer matches its property bindings")]
+    InvalidBinding,
+    #[error("the animation path has no filename")]
+    MissingFilename,
+    #[cfg(any(unix, windows))]
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[cfg(not(any(unix, windows)))]
+    #[error("animation disk save is unavailable on this target")]
+    DiskSaveUnavailable,
+}
+
+use AnimationTimelineError as Error;
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnimationTimelineCommand {
+    SetPlaybackMode(PropertyPlaybackMode),
+    SetDurationMs(u64),
+    SelectTrack(usize),
+    SetPlayheadMs(u64),
+    UpsertScalarKey {
+        track_index: usize,
+        time_ms: u64,
+        value: f32,
+        easing: Easing,
+    },
+    RemoveKey {
+        track_index: usize,
+        key_index: usize,
+    },
+    CycleKeyEasing {
+        track_index: usize,
+        key_index: usize,
+    },
+    AddMarker {
+        time_ms: u64,
+        name: String,
+    },
+    RemoveMarker {
+        index: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnimationTrackSummary {
+    pub label: String,
+    pub key_count: usize,
+    pub scalar: bool,
+    pub editable_easing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationKeySummary {
+    pub time_ms: u64,
+    pub value: KeyframeValue,
+    pub easing: Easing,
+    pub explicit_tangents: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnimationMarkerSummary {
+    pub time_ms: u64,
+    pub name: String,
+}
+
+fn check_time(time: Duration) -> Result<()> {
+    if time > Duration::from_nanos(tick_to_ns(Tick::new(i64::MAX))) {
+        return Err(Error::TimeOverflow);
+    }
+    Ok(())
+}
+
+fn marker(value: &PropertyMarker) -> Result<Marker> {
+    Ok(Marker::new(
+        TickRange::try_new(tick(value.time), Tick::ZERO)?,
+        PayloadId(value.time.as_nanos() as u64),
+        value.name.clone(),
+    ))
+}
+
+// Each row lists In, Out, InOut in that order. CubicIn also has an exact
+// single-span Bezier representation, used by the tangent cycle below.
+const FAMILIES: [(EasingKind, [Easing; 3]); 7] = {
+    use Easing::*;
+    [
+        (EasingKind::Quad, [QuadIn, QuadOut, QuadInOut]),
+        (EasingKind::Cubic, [CubicIn, CubicOut, CubicInOut]),
+        (EasingKind::Sine, [SineIn, SineOut, SineInOut]),
+        (EasingKind::Expo, [ExpoIn, ExpoOut, ExpoInOut]),
+        (EasingKind::Back, [BackIn, BackOut, BackInOut]),
+        (EasingKind::Elastic, [ElasticIn, ElasticOut, ElasticInOut]),
+        (EasingKind::Bounce, [BounceIn, BounceOut, BounceInOut]),
+    ]
+};
+const DIRECTIONS: [EasingDir; 3] = [EasingDir::In, EasingDir::Out, EasingDir::InOut];
+
+fn interpolation(easing: Easing) -> Interpolation {
+    match easing {
+        Easing::Step => Interpolation::Constant,
+        Easing::Linear => Interpolation::Linear,
+        Easing::CubicIn => Interpolation::CubicBezier,
+        _ => {
+            for (kind, family) in FAMILIES {
+                if let Some(index) = family.iter().position(|&e| e == easing) {
+                    return Interpolation::Easing(EasingSpec {
+                        kind,
+                        dir: DIRECTIONS[index],
+                    });
+                }
+            }
+            unreachable!("all Nara easing families are listed")
+        }
+    }
+}
+
+fn easing(interpolation: Interpolation) -> Result<Easing> {
+    match interpolation {
+        Interpolation::Constant => Ok(Easing::Step),
+        Interpolation::Linear => Ok(Easing::Linear),
+        Interpolation::CubicBezier => Ok(Easing::CubicIn),
+        Interpolation::Easing(spec) => {
+            let (_, family) = FAMILIES
+                .iter()
+                .find(|(kind, _)| *kind == spec.kind)
+                .ok_or(Error::InvalidBinding)?;
+            Ok(family[match spec.dir {
+                EasingDir::In => 0,
+                EasingDir::Out => 1,
+                EasingDir::InOut => 2,
+            }])
+        }
+    }
+}
+
+fn channels(value: &KeyframeValue) -> usize {
+    match value {
+        KeyframeValue::F32(_) => 1,
+        KeyframeValue::Vec2(_) => 2,
+        KeyframeValue::Vec3(_) => 3,
+        KeyframeValue::Vec4(_) | KeyframeValue::Color(_) | KeyframeValue::Quat(_) => 4,
+        KeyframeValue::Bool(_) | KeyframeValue::I64(_) | KeyframeValue::String(_) => 0,
+    }
+}
+
+fn component(value: &KeyframeValue, channel: usize) -> f64 {
+    f64::from(match value {
+        KeyframeValue::F32(v) => *v,
+        KeyframeValue::Vec2(v) => v[channel],
+        KeyframeValue::Vec3(v) => v[channel],
+        KeyframeValue::Vec4(v) => v[channel],
+        KeyframeValue::Quat(v) => v.to_array()[channel],
+        KeyframeValue::Color(v) => [v.r, v.g, v.b, v.a][channel],
+        _ => unreachable!("discrete values use payloads"),
+    })
+}
+
+fn curve_key(keys: &[PropertyKeyframe], index: usize, channel: usize) -> CurveKey {
+    let key = &keys[index];
+    let time = tick(key.time);
+    let value = component(&key.value, channel);
+    let mut tangent = KeyTangent {
+        interpolation: interpolation(key.easing),
+        tangent_mode: match key.easing {
+            Easing::Linear | Easing::Step => TangentMode::Vector,
+            Easing::CubicIn => TangentMode::Free,
+            _ => TangentMode::AutoClamped,
+        },
+        ..Default::default()
+    };
+    // One third of the span makes Bezier time linear. Hermite derivatives are
+    // in units per second, while Dopesheet handles use relative ticks.
+    if let Some(previous) = index.checked_sub(1).map(|i| &keys[i]) {
+        tangent.in_dt = (tick(previous.time).as_i64() - time.as_i64()) as f64 / 3.0;
+        if previous.easing == Easing::CubicIn {
+            tangent.in_dv = component(&previous.value, channel) - value;
+            tangent.tangent_mode = TangentMode::Free;
+        }
+    }
+    if let Some(next) = keys.get(index + 1) {
+        tangent.out_dt = (tick(next.time).as_i64() - time.as_i64()) as f64 / 3.0;
+    }
+    if let Some(handles) = &key.tangents {
+        tangent.interpolation = Interpolation::CubicBezier;
+        tangent.tangent_mode = TangentMode::Free;
+        tangent.in_dv =
+            component(&handles.incoming, channel) * tangent.in_dt / FLICKS_PER_SECOND as f64;
+        tangent.out_dv =
+            component(&handles.outgoing, channel) * tangent.out_dt / FLICKS_PER_SECOND as f64;
+    }
+    CurveKey::new(time, value, tangent)
+}
+
+// Original IDs retain exact sub-tick times and imported derivatives across
+// undo, save and redo. Discrete payloads index the immutable source directly.
+struct Binding {
+    tracks: Vec<TrackId>,
+    original_ids: Vec<KeyId>,
+}
+
+impl Binding {
+    fn build(doc: &mut TimelineDoc, source: &PropertyTrack) -> Result<Self> {
+        let keys = source.keyframes();
+        if keys
+            .windows(2)
+            .any(|pair| tick(pair[0].time) == tick(pair[1].time))
+        {
+            return Err(Error::TickCollision);
+        }
+        let mut tracks = Vec::new();
+        let mut original_ids = Vec::new();
+        for channel in 0..channels(&keys[0].value) {
+            let mut curve = CurveTrack::default();
+            for index in 0..keys.len() {
+                let id = curve.insert_key(curve_key(keys, index, channel))?;
+                if channel == 0 {
+                    original_ids.push(id);
+                }
+            }
+            tracks.push(doc.add_track(None, TrackKind::Curve(curve))?);
+        }
+        if tracks.is_empty() {
+            let mut discrete = DiscreteTrack::default();
+            for (index, key) in keys.iter().enumerate() {
+                discrete.insert_key(tick(key.time), PayloadId(index as u64))?;
+            }
+            tracks.push(doc.add_track(None, TrackKind::Discrete(discrete))?);
+        }
+        Ok(Self {
+            tracks,
+            original_ids,
+        })
+    }
+}
+
+pub struct AnimationTimelineSession {
+    path: PathBuf,
+    source: PropertyAnimationClip,
+    saved: PropertyAnimationClip,
+    current: PropertyAnimationClip,
+    dirty: bool,
+    workspace: DopesheetWorkspace,
+    bindings: Vec<Binding>,
+    markers: TrackId,
+    settings: TrackId,
+    selected: Option<usize>,
+    playhead_ms: u64,
+}
+
+impl AnimationTimelineSession {
+    pub fn new(path: impl Into<PathBuf>, clip: PropertyAnimationClip) -> Result<Self> {
+        check_time(clip.duration())?;
+        let mut doc = TimelineDoc::new(DocId(1));
+        let bindings = clip
+            .tracks()
+            .iter()
+            .map(|track| Binding::build(&mut doc, track))
+            .collect::<Result<Vec<_>>>()?;
+        let markers = doc.add_track(None, TrackKind::Marker(MarkerTrack::default()))?;
+        for value in clip.markers() {
+            doc.add_marker(markers, marker(value)?)?;
+        }
+        // Hidden discrete payloads keep clip settings and navigation in the
+        // same history as the curves, without adding rows to the snapshot.
+        let mut settings = DiscreteTrack::default();
+        settings.insert_key(Tick::ZERO, PayloadId(clip.duration().as_nanos() as u64))?;
+        settings.insert_key(Tick::new(1), PayloadId(clip.mode() as u64))?;
+        settings.insert_key(Tick::new(2), PayloadId(0))?;
+        settings.insert_key(Tick::new(3), PayloadId(0))?;
+        let settings = doc.add_track(None, TrackKind::Discrete(settings))?;
+        doc.set_track_properties(
+            settings,
+            TrackProperties {
+                flags: TrackFlags::HIDDEN,
+                ..Default::default()
+            },
+        )?;
+        Ok(Self {
+            path: path.into(),
+            selected: (!bindings.is_empty()).then_some(0),
+            playhead_ms: 0,
+            source: clip.clone(),
+            saved: clip.clone(),
+            current: clip,
+            dirty: false,
+            workspace: DopesheetWorkspace::from_doc(doc, Viewport2D::default()),
+            bindings,
+            markers,
+            settings,
+        })
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let bytes = nara_core::vfs::open_and_read_bounded(
+            path,
+            nara_animation::MAX_PROPERTY_ANIMATION_SOURCE_BYTES,
+        )?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Self::new(path, PropertyAnimationClip::from_ron(text)?)
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn save(&mut self) -> Result<()> {
+        use std::io::Write as _;
+        let clip = self.to_clip()?;
+        let text = clip.to_ron()?;
+        let name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(Error::MissingFilename)?;
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let directory = nara_core::fs::SafeDir::open_root(parent)?;
+        let mut staged = directory.stage_file(true)?;
+        staged.file().write_all(text.as_bytes())?;
+        staged.file().sync_all()?;
+        staged.publish(name, true)?;
+        directory.sync_entries()?;
+        self.saved = clip;
+        self.dirty = false;
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn save(&mut self) -> Result<()> {
+        Err(Error::DiskSaveUnavailable)
+    }
+
+    pub fn revert(&mut self) -> Result<()> {
+        *self = Self::new(self.path.clone(), self.saved.clone())?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[must_use]
+    pub fn playhead_ms(&self) -> u64 {
+        self.playhead_ms
+    }
+
+    #[must_use]
+    pub fn duration_ms(&self) -> u64 {
+        millis(self.current.duration())
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> PropertyPlaybackMode {
+        self.current.mode()
+    }
+
+    #[must_use]
+    pub fn selected_track_index(&self) -> Option<usize> {
+        self.selected
+    }
+
+    #[must_use]
+    pub fn track_summaries(&self) -> Vec<AnimationTrackSummary> {
+        self.current
+            .tracks()
+            .iter()
+            .map(|track| {
+                let first = &track.keyframes()[0];
+                let target = track
+                    .target_child
+                    .map_or_else(String::new, |id| format!("{id} · "));
+                AnimationTrackSummary {
+                    label: format!("{target}{}.{}", track.component, track.path),
+                    key_count: track.keyframes().len(),
+                    scalar: matches!(first.value, KeyframeValue::F32(_)),
+                    editable_easing: channels(&first.value) != 0 && first.tangents.is_none(),
+                }
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn selected_track_keys(&self) -> Vec<AnimationKeySummary> {
+        let Some(index) = self.selected else {
+            return Vec::new();
+        };
+        self.current.tracks()[index]
+            .keyframes()
+            .iter()
+            .map(|key| AnimationKeySummary {
+                time_ms: millis(key.time),
+                value: key.value.clone(),
+                easing: key.easing,
+                explicit_tangents: key.tangents.is_some(),
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn marker_summaries(&self) -> Vec<AnimationMarkerSummary> {
+        self.current
+            .markers()
+            .iter()
+            .map(|m| AnimationMarkerSummary {
+                time_ms: millis(m.time),
+                name: m.name.clone(),
+            })
+            .collect()
+    }
+
+    pub fn rebuild_snapshot_row_count(&mut self) -> Result<usize> {
+        Ok(self.workspace.rebuild_snapshot()?.visible_rows.len())
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.workspace.can_undo()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.workspace.can_redo()
+    }
+
+    #[must_use]
+    pub fn undo_label(&self) -> Option<&str> {
+        self.workspace.undo_label()
+    }
+
+    #[must_use]
+    pub fn redo_label(&self) -> Option<&str> {
+        self.workspace.redo_label()
+    }
+
+    pub fn undo(&mut self) -> Result<bool> {
+        if self.workspace.undo()?.is_none() {
+            return Ok(false);
+        }
+        self.refresh()
+    }
+
+    pub fn redo(&mut self) -> Result<bool> {
+        if self.workspace.redo()?.is_none() {
+            return Ok(false);
+        }
+        self.refresh()
+    }
+
+    fn refresh(&mut self) -> Result<bool> {
+        self.current = self.to_clip()?;
+        self.dirty = self.current != self.saved;
+        let settings = self.settings()?.payloads();
+        let selected = settings[2].0 as usize;
+        self.playhead_ms = settings[3].0;
+        self.selected = (!self.bindings.is_empty()).then_some(selected);
+        Ok(true)
+    }
+
+    fn kind(&self, track: TrackId) -> Result<&TrackKind> {
+        Ok(self
+            .workspace
+            .doc()
+            .track(track)
+            .ok_or(Error::InvalidBinding)?
+            .kind())
+    }
+
+    fn settings(&self) -> Result<&DiscreteTrack> {
+        match self.kind(self.settings)? {
+            TrackKind::Discrete(settings) => Ok(settings),
+            _ => Err(Error::InvalidBinding),
+        }
+    }
+
+    fn markers(&self) -> Result<impl Iterator<Item = &Marker>> {
+        let TrackKind::Marker(track) = self.kind(self.markers)? else {
+            return Err(Error::InvalidBinding);
+        };
+        Ok(track
+            .markers()
+            .iter()
+            .filter_map(|&id| self.workspace.doc().marker(id)))
+    }
+
+    /// Project the history head into validated Nara data. Only scalar values can
+    /// be inserted. Other channels share their original value and derivatives.
+    pub fn to_clip(&self) -> Result<PropertyAnimationClip> {
+        let settings = self.settings()?.payloads();
+        let duration = Duration::from_nanos(settings[0].0);
+        let mode = match settings[1].0 {
+            0 => PropertyPlaybackMode::Once,
+            1 => PropertyPlaybackMode::Loop,
+            2 => PropertyPlaybackMode::PingPong,
+            _ => return Err(Error::InvalidBinding),
+        };
+        let mut tracks = Vec::with_capacity(self.bindings.len());
+        for (binding, template) in self.bindings.iter().zip(self.source.tracks()) {
+            let original = template.keyframes();
+            let mut keys = Vec::new();
+            match self.kind(binding.tracks[0])? {
+                TrackKind::Discrete(track) => {
+                    for payload in track.payloads() {
+                        keys.push(original[payload.0 as usize].clone());
+                    }
+                }
+                TrackKind::Curve(curve) => {
+                    for (i, &time) in curve.times().iter().enumerate() {
+                        let source = original
+                            .binary_search_by_key(&time, |key| tick(key.time))
+                            .ok()
+                            .filter(|&j| binding.original_ids[j] == curve.dense_to_key()[i]);
+                        let scalar = KeyframeValue::F32(curve.values()[i] as f32);
+                        let mut key = if let Some(j) = source {
+                            original[j].clone()
+                        } else {
+                            let key = PropertyKeyframe::new(
+                                Duration::from_nanos(tick_to_ns(time)),
+                                scalar.clone(),
+                                Easing::Linear,
+                            );
+                            if original[0].tangents.is_some() {
+                                key.with_tangents(KeyframeValue::F32(0.0), KeyframeValue::F32(0.0))
+                            } else {
+                                key
+                            }
+                        };
+                        if matches!(key.value, KeyframeValue::F32(_)) {
+                            key.value = scalar;
+                        }
+                        if key.tangents.is_none() {
+                            key.easing = easing(curve.tangents()[i].interpolation)?;
+                        }
+                        keys.push(key);
+                    }
+                }
+                _ => return Err(Error::InvalidBinding),
+            }
+            tracks.push(replace_keys(template, keys)?);
+        }
+        let markers = self
+            .markers()?
+            .map(|m| PropertyMarker {
+                time: Duration::from_nanos(m.payload.0),
+                name: m.label.clone(),
+            })
+            .collect();
+        Ok(PropertyAnimationClip::new(duration, mode, tracks, markers)?)
+    }
+
+    /// Commit one undoable operation. Navigation alone never dirties the clip.
+    pub fn apply(&mut self, command: AnimationTimelineCommand) -> Result<bool> {
+        use AnimationTimelineCommand as Cmd;
+        let mut selected = self.selected;
+        let mut playhead = self.playhead_ms;
+        let mut ops = Vec::new();
+        let mut duration = self.current.duration();
+        let mut mode = self.mode();
+        let mut tracks = self.current.tracks().to_vec();
+        let mut markers = self.current.markers().to_vec();
+        let label = match command {
+            Cmd::SelectTrack(index) => {
+                self.track(index)?;
+                selected = Some(index);
+                "Select track"
+            }
+            Cmd::SetPlayheadMs(ms) => {
+                playhead = ms;
+                "Move playhead"
+            }
+            Cmd::SetPlaybackMode(value) => {
+                mode = value;
+                "Change playback mode"
+            }
+            Cmd::SetDurationMs(ms) => {
+                duration = Duration::from_millis(ms);
+                "Change clip duration"
+            }
+            Cmd::UpsertScalarKey {
+                track_index,
+                time_ms,
+                value,
+                easing,
+            } => {
+                let track = self.track(track_index)?;
+                let mut keys = track.keyframes().to_vec();
+                if !matches!(keys[0].value, KeyframeValue::F32(_)) {
+                    return Err(Error::NotScalar);
+                }
+                let time = Duration::from_millis(time_ms);
+                check_time(time)?;
+                playhead = time_ms;
+                let value = KeyframeValue::F32(value);
+                let label = match keys.binary_search_by_key(&tick(time), |k| tick(k.time)) {
+                    Ok(index) => {
+                        keys[index].value = value;
+                        keys[index].easing = easing;
+                        "Update key"
+                    }
+                    Err(index) => {
+                        let mut key = PropertyKeyframe::new(time, value, easing);
+                        if keys[0].tangents.is_some() {
+                            let zero = KeyframeValue::F32(0.0);
+                            key = key.with_tangents(zero.clone(), zero);
+                        }
+                        keys.insert(index, key);
+                        duration = duration.max(time);
+                        "Insert key"
+                    }
+                };
+                tracks[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
+                label
+            }
+            Cmd::RemoveKey {
+                track_index,
+                key_index,
+            } => {
+                let mut keys = self.track(track_index)?.keyframes().to_vec();
+                if key_index >= keys.len() {
+                    return Err(Error::MissingKey(key_index));
+                }
+                keys.remove(key_index);
+                tracks[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
+                "Remove key"
+            }
+            Cmd::CycleKeyEasing {
+                track_index,
+                key_index,
+            } => {
+                let mut keys = self.track(track_index)?.keyframes().to_vec();
+                let key = keys.get_mut(key_index).ok_or(Error::MissingKey(key_index))?;
+                if key.tangents.is_some() || channels(&key.value) == 0 {
+                    return Err(Error::FixedInterpolation);
+                }
+                key.easing = match key.easing {
+                    Easing::Linear => Easing::QuadInOut,
+                    Easing::QuadInOut => Easing::CubicIn,
+                    Easing::CubicIn => Easing::Step,
+                    _ => Easing::Linear,
+                };
+                tracks[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
+                "Cycle key easing"
+            }
+            Cmd::AddMarker { time_ms, name } => {
+                let time = Duration::from_millis(time_ms);
+                check_time(time)?;
+                let value = PropertyMarker { time, name };
+                ops.push(EditOp::AddMarker {
+                    track: self.markers,
+                    marker: marker(&value)?,
+                });
+                markers.push(value);
+                duration = duration.max(time);
+                "Add marker"
+            }
+            Cmd::RemoveMarker { index } => {
+                let value = markers.get(index).ok_or(Error::MissingMarker(index))?;
+                // Dopesheet orders simultaneous markers by ID, Nara by name.
+                let found = self
+                    .markers()?
+                    .find(|m| {
+                        m.payload.0 == value.time.as_nanos() as u64 && m.label == value.name
+                    })
+                    .ok_or(Error::InvalidBinding)?;
+                ops.push(EditOp::RemoveMarker {
+                    track: self.markers,
+                    id: found.id,
+                });
+                markers.remove(index);
+                "Remove marker"
+            }
+        };
+        check_time(duration)?;
+        let next = PropertyAnimationClip::new(duration, mode, tracks, markers)?;
+        playhead = playhead.min(millis(duration));
+        if next == self.current && selected == self.selected && playhead == self.playhead_ms {
+            return Ok(false);
+        }
+        let settings = self.settings()?;
+        let values = [
+            duration.as_nanos() as u64,
+            mode as u64,
+            selected.unwrap_or_default() as u64,
+            playhead,
+        ];
+        for (index, payload) in values.into_iter().enumerate() {
+            if settings.payloads()[index].0 != payload {
+                ops.push(EditOp::UpdateDiscreteKey {
+                    track: self.settings,
+                    id: settings.dense_to_key()[index],
+                    tick: settings.times()[index],
+                    payload: PayloadId(payload),
+                });
+            }
+        }
+        let delta = EditDelta::new(self.workspace.doc(), ops);
+        self.workspace.apply_edit(&delta, label)?;
+        self.dirty = next != self.saved;
+        self.current = next;
+        self.selected = selected;
+        self.playhead_ms = playhead;
+        Ok(true)
+    }
+
+    fn track(&self, index: usize) -> Result<&PropertyTrack> {
+        self.current
+            .tracks()
+            .get(index)
+            .ok_or(Error::MissingTrack(index))
+    }
+
+    // Diff by tick so existing handles survive updates. Neighbouring Bezier
+    // handles can also change when a key is inserted, removed or re-eased.
+    fn plan_keys(
+        &self,
+        index: usize,
+        keys: Vec<PropertyKeyframe>,
+        ops: &mut Vec<EditOp>,
+    ) -> Result<PropertyTrack> {
+        let next = replace_keys(self.track(index)?, keys)?;
+        let keys = next.keyframes();
+        for (channel, &track) in self.bindings[index].tracks.iter().enumerate() {
+            match self.kind(track)? {
+                TrackKind::Curve(curve) => {
+                    for (i, &time) in curve.times().iter().enumerate() {
+                        if keys.binary_search_by_key(&time, |k| tick(k.time)).is_err() {
+                            ops.push(EditOp::RemoveCurveKey {
+                                track,
+                                id: curve.dense_to_key()[i],
+                            });
+                        }
+                    }
+                    for i in 0..keys.len() {
+                        let key = curve_key(keys, i, channel);
+                        if let Ok(j) = curve.times().binary_search(&key.tick) {
+                            let id = curve.dense_to_key()[j];
+                            if curve.key(id) != Some(key) {
+                                ops.push(EditOp::UpdateCurveKey { track, id, key });
+                            }
+                        } else {
+                            ops.push(EditOp::InsertCurveKey { track, key });
+                        }
+                    }
+                }
+                TrackKind::Discrete(discrete) => {
+                    for (i, &time) in discrete.times().iter().enumerate() {
+                        if keys.binary_search_by_key(&time, |k| tick(k.time)).is_err() {
+                            ops.push(EditOp::RemoveDiscreteKey {
+                                track,
+                                id: discrete.dense_to_key()[i],
+                            });
+                        }
+                    }
+                }
+                _ => return Err(Error::InvalidBinding),
+            }
+        }
+        Ok(next)
+    }
+}
+
+fn replace_keys(template: &PropertyTrack, keys: Vec<PropertyKeyframe>) -> Result<PropertyTrack> {
+    Ok(PropertyTrack::new(
+        template.target_child,
+        template.component.clone(),
+        template.path.clone(),
+        keys,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use AnimationTimelineCommand::*;
+
+    const SOURCE: &str = r#"(
+        duration_ns: 1000000001,
+        tracks: [
+            (component: "game.Test", path: "amount", keyframes: [
+                (time_ns: 2, value: F32(1.0)), (time_ns: 500000000, value: F32(2.0)),
+            ]),
+            (component: "game.Test", path: "caption", keyframes: [
+                (time_ns: 3, value: String("first")), (time_ns: 9, value: String("last")),
+            ]),
+            (component: "game.Test", path: "position", keyframes: [
+                (time_ns: 0, value: Vec3((1.0, 2.0, 3.0))),
+                (time_ns: 500000000, value: Vec3((3.0, 5.0, 7.0))),
+            ]),
+        ],
+        markers: [(time_ns: 2, name: "intro")],
+    )"#;
+
+    fn session() -> AnimationTimelineSession {
+        let clip = PropertyAnimationClip::from_ron(SOURCE).unwrap();
+        AnimationTimelineSession::new("test.anim.ron", clip).unwrap()
+    }
+
+    fn upsert(value: f32) -> AnimationTimelineCommand {
+        UpsertScalarKey {
+            track_index: 0,
+            time_ms: 1500,
+            value,
+            easing: Easing::Linear,
+        }
+    }
+
+    #[test]
+    fn nearest_ticks_saturate_and_preserve_source_precision() {
+        assert_eq!(ns_to_tick(1_000_000_000), Tick::new(FLICKS_PER_SECOND));
+        assert_eq!(ns_to_tick(u64::MAX), Tick::new(i64::MAX));
+        assert_eq!(tick_to_ns(Tick::new(-1)), 0);
+        for ns in [0, 1, 2, 17, 999_999_999, 4_500_000_000] {
+            assert!(tick_to_ns(ns_to_tick(ns)).abs_diff(ns) <= 1);
+        }
+        let mut editor = session();
+        assert!(editor.rebuild_snapshot_row_count().unwrap() >= 6);
+        assert_eq!(editor.to_clip().unwrap(), editor.source);
+        for (_, family) in FAMILIES {
+            for value in family {
+                assert_eq!(easing(interpolation(value)).unwrap(), value);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_changes_are_atomic_and_preserve_redo() {
+        let mut editor = session();
+        assert!(editor.apply(upsert(4.0)).unwrap());
+        assert_eq!(editor.duration_ms(), 1500);
+        assert_eq!(editor.undo_label(), Some("Insert key"));
+        assert!(editor.apply(upsert(5.0)).unwrap());
+        assert!(!editor.apply(upsert(5.0)).unwrap());
+        assert_eq!(editor.selected_track_keys().len(), 3);
+        assert!(editor.undo().unwrap());
+        assert_eq!(editor.selected_track_keys()[2].value, KeyframeValue::F32(4.0));
+        assert!(editor.undo().unwrap());
+        assert_eq!(editor.duration_ms(), 1000);
+        assert!(!editor.is_dirty());
+        assert_eq!(editor.playhead_ms(), 0);
+        assert_eq!(editor.redo_label(), Some("Insert key"));
+        assert!(editor.apply(upsert(f32::NAN)).is_err());
+        assert!(editor.apply(SetDurationMs(100)).is_err());
+        assert!(editor.apply(SetDurationMs(u64::MAX)).is_err());
+        assert!(editor.redo().unwrap());
+        editor
+            .apply(SetPlaybackMode(PropertyPlaybackMode::Loop))
+            .unwrap();
+        assert!(!editor.can_redo());
+        assert_eq!(editor.to_clip().unwrap().mode(), PropertyPlaybackMode::Loop);
+        editor.undo().unwrap();
+        assert_eq!(editor.mode(), PropertyPlaybackMode::Once);
+    }
+
+    #[test]
+    fn duration_changes_validate_endpoints_and_restore_exact_nanoseconds() {
+        let mut editor = session();
+        assert!(editor.apply(SetDurationMs(500)).unwrap());
+        assert_eq!(editor.to_clip().unwrap().duration(), Duration::from_millis(500));
+        assert!(editor.apply(SetDurationMs(499)).is_err());
+        assert!(editor.undo().unwrap());
+        assert_eq!(editor.to_clip().unwrap(), editor.source);
+        assert!(editor.redo().unwrap());
+        assert_eq!(editor.duration_ms(), 500);
+    }
+
+    #[test]
+    fn navigation_is_undoable_without_dirtying_the_clip() {
+        let mut editor = session();
+        editor.apply(SelectTrack(1)).unwrap();
+        editor.apply(SetPlayheadMs(3000)).unwrap();
+        assert_eq!(editor.playhead_ms(), 1000);
+        assert_eq!(editor.selected_track_index(), Some(1));
+        assert!(!editor.is_dirty());
+        editor.undo().unwrap();
+        assert_eq!(editor.playhead_ms(), 0);
+        editor.undo().unwrap();
+        assert_eq!(editor.selected_track_index(), Some(0));
+        editor.redo().unwrap();
+        assert_eq!(editor.selected_track_index(), Some(1));
+        assert!(editor.apply(SelectTrack(99)).is_err());
+        assert!(!editor.is_dirty());
+    }
+
+    #[test]
+    fn cycle_and_remove_update_all_channels_and_keep_discrete_payloads() {
+        let mut editor = session();
+        for expected in [
+            Easing::QuadInOut,
+            Easing::CubicIn,
+            Easing::Step,
+            Easing::Linear,
+        ] {
+            editor
+                .apply(CycleKeyEasing {
+                    track_index: 2,
+                    key_index: 0,
+                })
+                .unwrap();
+            for &id in &editor.bindings[2].tracks {
+                let TrackKind::Curve(curve) = editor.kind(id).unwrap() else {
+                    panic!("expected a vector channel");
+                };
+                assert_eq!(curve.tangents()[0].interpolation, interpolation(expected));
+            }
+            let clip = editor.to_clip().unwrap();
+            assert_eq!(clip.tracks()[2].keyframes()[0].easing, expected);
+        }
+        for track_index in [1, 2] {
+            let remove = RemoveKey {
+                track_index,
+                key_index: 0,
+            };
+            editor.apply(remove.clone()).unwrap();
+            assert!(editor.apply(remove).is_err());
+            let clip = editor.to_clip().unwrap();
+            assert_eq!(
+                clip.tracks()[track_index].keyframes(),
+                &editor.source.tracks()[track_index].keyframes()[1..]
+            );
+            editor.undo().unwrap();
+            assert_eq!(editor.to_clip().unwrap(), editor.source);
+        }
+    }
+
+    #[test]
+    fn simultaneous_markers_follow_nara_order_and_undo_duration_growth() {
+        let mut editor = session();
+        for name in ["z", "a"] {
+            editor
+                .apply(AddMarker {
+                    time_ms: 2000,
+                    name: name.into(),
+                })
+                .unwrap();
+        }
+        let duplicate = AddMarker {
+            time_ms: 2000,
+            name: "a".into(),
+        };
+        assert!(editor.apply(duplicate).is_err());
+        editor.apply(RemoveMarker { index: 1 }).unwrap();
+        assert_eq!(editor.to_clip().unwrap().markers()[1].name, "z");
+        for _ in 0..3 {
+            editor.undo().unwrap();
+        }
+        assert_eq!(editor.to_clip().unwrap(), editor.source);
+    }
+
+    #[test]
+    fn imported_derivatives_and_large_integers_survive_edit_history() {
+        let source = r#"(
+            duration_ns: 1000000000,
+            tracks: [
+                (component: "game.Test", path: "amount", keyframes: [
+                    (time_ns: 0, value: F32(1.0), tangents: Some((
+                        incoming: F32(-1.0), outgoing: F32(3.0)))),
+                ]),
+                (component: "game.Test", path: "counter", keyframes: [
+                    (time_ns: 0, value: I64(9223372036854775807)),
+                ]),
+            ],
+        )"#;
+        let clip = PropertyAnimationClip::from_ron(source).unwrap();
+        let mut editor = AnimationTimelineSession::new("test.anim.ron", clip.clone()).unwrap();
+        let cycle = CycleKeyEasing {
+            track_index: 0,
+            key_index: 0,
+        };
+        assert!(matches!(editor.apply(cycle), Err(Error::FixedInterpolation)));
+        editor.apply(upsert(9.0)).unwrap();
+        assert_eq!(editor.to_clip().unwrap(), editor.current);
+        editor.undo().unwrap();
+        assert_eq!(editor.to_clip().unwrap(), clip);
+        editor.redo().unwrap();
+        assert_eq!(editor.to_clip().unwrap().tracks()[1], clip.tracks()[1]);
+    }
+
+    #[test]
+    fn indistinguishable_source_ticks_are_rejected_without_losing_a_key() {
+        let text = SOURCE
+            .replace("time_ns: 2, value", "time_ns: 1, value")
+            .replace("time_ns: 500000000, value: F32", "time_ns: 2, value: F32");
+        let clip = PropertyAnimationClip::from_ron(&text).unwrap();
+        assert!(matches!(
+            AnimationTimelineSession::new("test.anim.ron", clip),
+            Err(Error::TickCollision)
+        ));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn save_reopen_revert_and_undo_across_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.anim.ron");
+        std::fs::write(&path, SOURCE).unwrap();
+        let mut editor = AnimationTimelineSession::open(&path).unwrap();
+        editor.apply(upsert(3.0)).unwrap();
+        editor.save().unwrap();
+        assert!(!editor.is_dirty());
+        editor.undo().unwrap();
+        assert!(editor.is_dirty());
+        editor.revert().unwrap();
+        assert!(!editor.can_redo());
+        assert!(!editor.is_dirty());
+        let reopened = AnimationTimelineSession::open(&path).unwrap();
+        assert_eq!(editor.to_clip().unwrap(), reopened.to_clip().unwrap());
+    }
+}
