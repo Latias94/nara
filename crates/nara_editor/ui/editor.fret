@@ -59,6 +59,7 @@ action hierarchy_create_child() = "nara.hierarchy.create_child"
 action hierarchy_delete() = "nara.hierarchy.delete"
 action hierarchy_unparent() = "nara.hierarchy.unparent"
 action hierarchy_parent_previous() = "nara.hierarchy.parent_previous"
+action hierarchy_remote() = "nara.hierarchy.tab.remote"
 action hierarchy_lens(String) = "nara.hierarchy.lens"
 
 // ---- Inspector Actions ----
@@ -181,6 +182,15 @@ struct DocumentTabItem {
     dirty: Bool
 }
 
+struct RemoteRowItem {
+    id: RowKey
+    label: String
+    indent_px: Number
+    badge: String
+    summary: String
+    selected: Bool
+}
+
 struct HierarchyRowItem {
     id: RowKey
     label: String
@@ -288,7 +298,8 @@ extern readonly editor_menus: List<studio::MenuItem> = "nara.scene.menus"
 extern readonly editor_tools: List<studio::ToolItem> = "nara.scene.tools"
 extern readonly tile_index: String = "nara.scene.tile_index"
 extern readonly tile_hint: String = "nara.scene.tile_hint"
-extern readonly tile_erase: Bool = "nara.scene.tile_erase"
+extern readonly brushing: Bool = "nara.viewport.brushing"
+extern readonly tile_mode: String = "nara.scene.tile_mode"
 extern readonly editor_active_tool: RowKey? = "nara.scene.active_tool"
 extern readonly editor_tabs: List<DocumentTabItem> = "nara.scene.tabs"
 extern readonly prefab_stage_active: Bool = "nara.stage.active"
@@ -339,6 +350,11 @@ extern readonly hierarchy_back: Bool = "nara.hierarchy.back"
 extern hierarchy_query: String = "nara.hierarchy.query"
 extern readonly hierarchy_lens_name: String = "nara.hierarchy.lens"
 extern readonly hierarchy_summary: String = "nara.hierarchy.summary"
+extern readonly hierarchy_tab: String = "nara.hierarchy.tab"
+extern readonly remote_active: Bool = "nara.hierarchy.remote_active"
+extern readonly remote_empty: Bool = "nara.hierarchy.remote_empty"
+extern readonly remote_status: String = "nara.hierarchy.remote_status"
+extern readonly remote_rows: List<RemoteRowItem> = "nara.hierarchy.remote_rows"
 extern readonly hierarchy_rows: List<HierarchyRowItem> = "nara.hierarchy.rows"
 
 // ---- Inspector Bindings ----
@@ -364,6 +380,35 @@ extern inspector_property_search: String = "nara.inspector.property_search"
 extern readonly inspector_add_options: List<AddComponentOption> = "nara.inspector.add_options"
 
 // ---- Assets Bindings ----
+struct FlipbookFrameItem {
+    id: String
+    time: String
+    event: String
+}
+extern readonly import_visible: Bool = "nara.import.visible"
+extern readonly import_dirty: Bool = "nara.import.dirty"
+extern readonly import_can_apply: Bool = "nara.import.can_apply"
+extern readonly import_image: Bool = "nara.import.image"
+extern readonly import_path: String = "nara.import.path"
+extern readonly import_identity: String = "nara.import.identity"
+extern readonly import_settings: String = "nara.import.settings"
+extern readonly import_filter: String = "nara.import.filter"
+extern readonly import_color: String = "nara.import.color"
+extern readonly import_mips: String = "nara.import.mips"
+extern readonly import_format: String = "nara.import.format"
+extern readonly import_error: String = "nara.import.error"
+extern readonly flipbook_visible: Bool = "nara.flipbook.visible"
+extern readonly flipbook_dirty: Bool = "nara.flipbook.dirty"
+extern readonly flipbook_can_undo: Bool = "nara.flipbook.can_undo"
+extern readonly flipbook_can_redo: Bool = "nara.flipbook.can_redo"
+extern readonly flipbook_clip: String = "nara.flipbook.clip"
+extern readonly flipbook_mode: String = "nara.flipbook.mode"
+extern readonly flipbook_duration: String = "nara.flipbook.duration"
+extern readonly flipbook_error: String = "nara.flipbook.error"
+extern readonly flipbook_rows: List<FlipbookFrameItem> = "nara.flipbook.rows"
+extern readonly asset_operation: String = "nara.assets.operation"
+extern asset_filename: String = "nara.assets.filename"
+
 extern assets_query: String = "nara.assets.query"
 extern assets_type_filter: String = "nara.assets.type_filter"
 extern readonly assets_breadcrumbs: List<studio::BreadcrumbItem> = "nara.assets.breadcrumbs"
@@ -820,7 +865,7 @@ export component ScenePane() {
                 }
             }
             ViewportToolbar()
-            if scene_mode == "2D" && editor_active_tool == 105u64 {
+            if brushing {
                 row(skin: SubBarSkin, gap: 5dp, align_y: .center) {
                     button(key: "tile-prev", skin: TabChipSkin(), a11y_label: "Previous tile") {
                         on click => emit editor_toolbar_command(106u64)
@@ -831,11 +876,19 @@ export component ScenePane() {
                         on click => emit editor_toolbar_command(107u64)
                         text("+", selectable: false)
                     }
-                    button(key: "tile-paint", skin: TabChipSkin(active: !tile_erase), radius: $Studio.radius.pill, a11y_label: "Paint tiles") {
+                    button(key: "tile-paint", skin: TabChipSkin(active: tile_mode == "Paint"), radius: $Studio.radius.pill, a11y_label: "Paint tiles") {
                         on click => emit editor_toolbar_command(108u64)
                         text("Paint", selectable: false)
                     }
-                    button(key: "tile-erase", skin: TabChipSkin(active: tile_erase), radius: $Studio.radius.pill, a11y_label: "Erase tiles") {
+                    button(key: "tile-fill", skin: TabChipSkin(active: tile_mode == "Fill"), radius: $Studio.radius.pill, a11y_label: "Flood fill connected tiles") {
+                        on click => emit editor_toolbar_command(110u64)
+                        text("Fill", selectable: false)
+                    }
+                    button(key: "tile-auto", skin: TabChipSkin(active: tile_mode == "Auto"), radius: $Studio.radius.pill, a11y_label: "Autotile cardinal neighbors") {
+                        on click => emit editor_toolbar_command(111u64)
+                        text("Auto", selectable: false)
+                    }
+                    button(key: "tile-erase", skin: TabChipSkin(active: tile_mode == "Erase"), radius: $Studio.radius.pill, a11y_label: "Erase tiles") {
                         on click => emit editor_toolbar_command(109u64)
                         text("Erase", selectable: false)
                     }
@@ -1193,35 +1246,41 @@ export component HierarchyPane() {
         row(skin: SubBarSkin, gap: 2dp, pad_x: 6dp) {
             row(skin: CapsuleSkin, pad: 1dp) {
                 button(
-                    skin: ToolSkin(active: hierarchy_lens_name == "spatial"),
+                    key: "hierarchy-tab-tree", skin: ToolSkin(active: hierarchy_tab == "tree"),
                     a11y_label: "Spatial tree lens",
                 ) {
                     on click => emit hierarchy_lens("spatial")
                     text("Tree", font_size: $Studio.font.size_sm, selectable: false)
                 }
                 button(
-                    skin: ToolSkin(active: hierarchy_lens_name == "prefab"),
+                    key: "hierarchy-tab-prefabs", skin: ToolSkin(active: hierarchy_tab == "prefabs"),
                     a11y_label: "Prefab source lens",
                 ) {
                     on click => emit hierarchy_lens("prefab")
                     text("Prefabs", font_size: $Studio.font.size_sm, selectable: false)
                 }
+                button(key: "hierarchy-tab-remote", skin: ToolSkin(active: remote_active), a11y_label: "Remote Scene Tree") {
+                    on click => { set presets_open = false; set context_open = false; emit hierarchy_remote() }
+                    text("Remote", font_size: $Studio.font.size_sm, selectable: false)
+                }
             }
             spacer(1fr)
-            button(key: "hierarchy-create", skin: ToolSkin(), a11y_label: "Create Entity") {
-                on click => set presets_open = !presets_open
-                Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
-            }
-            button(key: "hierarchy-create-child", skin: ToolSkin(), a11y_label: "Create Child Entity") {
-                on click => emit hierarchy_create_child()
-                text("Child", selectable: false)
-            }
-            button(key: "hierarchy-delete", skin: ToolSkin(), a11y_label: "Delete Selected") {
-                on click => emit hierarchy_delete()
-                Icon(glyph: $Icons.trash, size: 12dp, color: null, a11y: .decorative)
+            if !remote_active {
+                button(key: "hierarchy-create", skin: ToolSkin(), a11y_label: "Create Entity") {
+                    on click => set presets_open = !presets_open
+                    Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
+                }
+                button(key: "hierarchy-create-child", skin: ToolSkin(), a11y_label: "Create Child Entity") {
+                    on click => emit hierarchy_create_child()
+                    text("Child", selectable: false)
+                }
+                button(key: "hierarchy-delete", skin: ToolSkin(), a11y_label: "Delete Selected") {
+                    on click => emit hierarchy_delete()
+                    Icon(glyph: $Icons.trash, size: 12dp, color: null, a11y: .decorative)
+                }
             }
         }
-        if presets_open {
+        if presets_open && !remote_active {
             col(w: .fill, pad: 4dp, bg: $Studio.surface.panel) {
                 for preset in hierarchy_presets key preset.id {
                     button(skin: ToolSkin(), w: .fill, h: 24dp, a11y_label: preset.label) {
@@ -1264,48 +1323,79 @@ export component HierarchyPane() {
                 }
             }
         }
-        scroll_view(key: "hierarchy-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
-            col(w: .fill, pad_y: 4dp, gap: 2dp) {
-                for row_item in hierarchy_rows key row_item.id {
-                    stack(w: .fill, h: .fit) {
-                        studio::OutlinerRow(
-                            row_key: row_item.id, label: row_item.label, selected: row_item.selected,
-                            compact: false, h: 26dp, branch: row_item.has_children, expanded: !row_item.collapsed,
-                            indent: 1dp * row_item.indent_px,
-                            glyph: row_item.icon == "camera" ? $Icons.camera : (row_item.icon == "light" ? $Icons.light : (row_item.icon == "mesh" ? $Icons.mesh : (row_item.icon == "prefab" ? $Icons.layers : (row_item.icon == "sprite" ? $Icons.texture : $Icons.keyframe)))),
-                        ) {
-                            on expand(key) => emit hierarchy_toggle_fold(key)
-                            fill accessories {
-                                if row_item.badge != "" {
-                                    text(row_item.badge, pad_x: 5dp, radius: 3dp, bg: $Studio.accent.subtle,
-                                        font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
+        if remote_active {
+            text(remote_status, key: "remote-status", w: .fill, pad: 8dp, max_lines: 3,
+                color: $Studio.text.secondary, font_size: $Studio.font.size_sm, selectable: false)
+            if !remote_empty {
+                scroll_view(key: "remote-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+                    col(w: .fill, pad: 4dp, gap: 2dp) {
+                        for entity in remote_rows key entity.id {
+                            row(key: "remote-row", skin: ListRowSkin(selected: entity.selected),
+                                w: .fill, h: 42dp, align_y: .center, pad_x: 6dp, gap: 5dp,
+                                hit: .opaque, a11y_role: .button, a11y_label: entity.label) {
+                                on click => emit hierarchy_select(entity.id)
+                                frame(w: 1dp * entity.indent_px, hit: .none)
+                                Icon(glyph: $Icons.keyframe, size: 12dp, color: $Studio.accent.text, a11y: .decorative)
+                                col(w: 1fr, gap: 2dp, hit: .none) {
+                                    text(entity.label, w: .fill, truncate: true, selectable: false)
+                                    if entity.summary != "" {
+                                        text(entity.summary, w: .fill, truncate: true, color: $Studio.text.secondary,
+                                            font_size: $Studio.font.size_sm, selectable: false)
+                                    }
                                 }
-                            }
-                        }
-                        // OutlinerRow owns its disclosure and consumes hits on its body.
-                        // Leave the disclosure exposed for independent fold operations.
-                        row(w: .fill, h: .fill, hit: .passthrough) {
-                            if row_item.has_children {
-                                frame(w: 1dp * row_item.indent_px + 2px + 2 * $Studio.space.sm + ($env.pointer_coarse ? 44dp : 20dp), hit: .none)
-                            }
-                            row(key: "entity-row", w: 1fr, h: .fill, hit: .opaque, a11y_label: row_item.label,
-                                draggable: hierarchy_lens_name == "spatial", drag_kind: hierarchy_drag_kind,
-                                drag_handle: row_item.id, drop_kinds: hierarchy_lens_name == "spatial" ? hierarchy_drag_kind : null) {
-                                on drop => emit hierarchy_drop(row_item.id)
-                                when .drop_target { bg: $Studio.accent.subtle }
-                                when .hover { bg: #FFFFFF0A }
-                                on click => emit hierarchy_select(row_item.id)
-                                on context_menu => {
-                                    if !row_item.selected { emit hierarchy_select(row_item.id) }
-                                    set context_open = true
+                                if entity.badge != "" {
+                                    text(entity.badge, pad_x: 5dp, radius: 3dp, bg: $Studio.accent.subtle,
+                                        font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
                                 }
                             }
                         }
                     }
                 }
             }
+        } else {
+            scroll_view(key: "hierarchy-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+                col(w: .fill, pad_y: 4dp, gap: 2dp) {
+                    for row_item in hierarchy_rows key row_item.id {
+                        stack(w: .fill, h: .fit) {
+                            studio::OutlinerRow(
+                                row_key: row_item.id, label: row_item.label, selected: row_item.selected,
+                                compact: false, h: 26dp, branch: row_item.has_children, expanded: !row_item.collapsed,
+                                indent: 1dp * row_item.indent_px,
+                                glyph: row_item.icon == "camera" ? $Icons.camera : (row_item.icon == "light" ? $Icons.light : (row_item.icon == "mesh" ? $Icons.mesh : (row_item.icon == "prefab" ? $Icons.layers : (row_item.icon == "sprite" ? $Icons.texture : $Icons.keyframe)))),
+                            ) {
+                                on expand(key) => emit hierarchy_toggle_fold(key)
+                                fill accessories {
+                                    if row_item.badge != "" {
+                                        text(row_item.badge, pad_x: 5dp, radius: 3dp, bg: $Studio.accent.subtle,
+                                            font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
+                                    }
+                                }
+                            }
+                            // OutlinerRow owns its disclosure and consumes hits on its body.
+                            // Leave the disclosure exposed for independent fold operations.
+                            row(w: .fill, h: .fill, hit: .passthrough) {
+                                if row_item.has_children {
+                                    frame(w: 1dp * row_item.indent_px + 2px + 2 * $Studio.space.sm + ($env.pointer_coarse ? 44dp : 20dp), hit: .none)
+                                }
+                                row(key: "entity-row", w: 1fr, h: .fill, hit: .opaque, a11y_label: row_item.label,
+                                    draggable: hierarchy_lens_name == "spatial", drag_kind: hierarchy_drag_kind,
+                                    drag_handle: row_item.id, drop_kinds: hierarchy_lens_name == "spatial" ? hierarchy_drag_kind : null) {
+                                    on drop => emit hierarchy_drop(row_item.id)
+                                    when .drop_target { bg: $Studio.accent.subtle }
+                                    when .hover { bg: #FFFFFF0A }
+                                    on click => emit hierarchy_select(row_item.id)
+                                    on context_menu => {
+                                        if !row_item.selected { emit hierarchy_select(row_item.id) }
+                                        set context_open = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            EntityContextMenu(open <=> context_open)
         }
-        EntityContextMenu(open <=> context_open)
     }
 }
 

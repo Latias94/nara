@@ -725,7 +725,8 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
         "nara.scene.tile_hint",
         "Select a Tilemap entity to paint",
     );
-    set_bool(store, "nara.scene.tile_erase", false);
+    set_bool(store, "nara.viewport.brushing", false);
+    set_str(store, "nara.scene.tile_mode", "Paint");
     set_str(store, "nara.scene.space", "World");
     set_str(store, "nara.scene.projection", "Persp");
     set_bool(store, "nara.scene.snap", false);

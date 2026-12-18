@@ -1,0 +1,227 @@
+use std::fs;
+
+use super::*;
+use crate::panels::get_bool;
+use nara_asset::image::ImageExtent;
+use nara_editor_core::{
+    AssetThumbnail,
+    viewport::{PanelSize, ViewportCamera2D, WorldPoint, selected_tilemap},
+};
+
+fn deck(ui: &Workbench) -> Vec<u16> {
+    selected_tilemap(ui.app.workspace.as_ref().unwrap().session())
+        .unwrap()
+        .1
+        .cells
+        .0
+}
+
+#[test]
+fn scene_toolbar_fill_and_auto_commit_one_edit_per_pointer_stroke() {
+    with_workbench_stack(|| {
+        let (root, _ws) = fixture();
+        let mut ui = Workbench::new(root.path());
+        ui.app.prepare_tile_capture("sector-2.scene.ron").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.workspace().preview_assets().tilesets.is_empty() {
+            ui.workspace().poll_background(false);
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        ui.app
+            .viewport
+            .sync_workspace(ui.app.workspace.as_ref().unwrap());
+        ui.command(TOOL_BRUSH);
+        assert_eq!(get_bool(&ui.scene.store, "nara.viewport.brushing"), Some(true));
+        let original = deck(&ui);
+        let document = ui.workspace().active_tab().id;
+        let depth = ui.workspace().documents.undo_status(document).depth;
+        for (button, mode) in [
+            ("tile-fill", TileBrushMode::FloodFill),
+            ("tile-auto", TileBrushMode::Autotile4Bit),
+        ] {
+            if mode == TileBrushMode::Autotile4Bit {
+                ui.click("tile-prev");
+            }
+            ui.click(button);
+            assert_eq!(ui.app.viewport.brush.mode, mode);
+            let bounds = ui.scene.tree.bounds(ui.app.viewport_node).unwrap();
+            let size = PanelSize::new(bounds.width, bounds.height).unwrap();
+            ui.app.viewport.camera_2d =
+                ViewportCamera2D::new(size, WorldPoint(Vec2::ZERO), 1.).unwrap();
+            ui.click("viewport");
+            let painted = deck(&ui);
+            assert_eq!(painted[115], 2);
+            if mode == TileBrushMode::FloodFill {
+                assert!(painted.iter().all(|&tile| tile == 2));
+            } else {
+                for i in [94, 114, 116, 136] {
+                    assert_eq!(painted[i], 2);
+                }
+                assert_eq!(painted[113], 1);
+            }
+            assert_eq!(ui.workspace().documents.undo_status(document).depth, depth + 1);
+            ui.command(CMD_UNDO);
+            assert_eq!(deck(&ui), original);
+            ui.command(CMD_REDO);
+            assert_eq!(deck(&ui), painted);
+            ui.command(CMD_UNDO);
+        }
+    })
+    .unwrap();
+}
+
+fn check_card(image: &AssetThumbnail) {
+    assert_eq!(image.extent, ImageExtent::new(64, 64));
+    assert_eq!(image.rgba.len(), 64 * 64 * 4);
+    assert!(image.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+}
+
+#[test]
+fn asset_cards_use_clip_data_and_invalidate_changed_materials_and_atlases() {
+    let (root, initial) = fixture();
+    drop(initial);
+    let assets = root.path().join("assets");
+    let material = assets.join("phase-nine.mat3d.ron");
+    fs::write(&material, "(base_color: (r: 1., g: 0., b: 0., a: 1.))").unwrap();
+    let mut ws = Workspace::open(root.path(), ProjectTrust::Untrusted, None).unwrap();
+    assert!(ws.open_asset(&VfsPath::new("sector-2.scene.ron").unwrap()));
+    let mut panel = AssetsPanel::default();
+    let mut store = DataStore::new();
+    AssetsPanel::seed(&mut store);
+    panel.sync(&mut store, &ws, true);
+    for (path, caption) in [
+        ("cell-breathe.anim.ron", "Anim · 1 track"),
+        ("courier.flipbook.ron", "Flipbook · 3f"),
+        ("gate.mat2d.ron", "Material"),
+        ("phase-nine.mat3d.ron", "Material"),
+    ] {
+        let image = panel.thumbnail(path).unwrap();
+        assert_eq!(image.caption, caption);
+        check_card(image);
+    }
+    let red = Arc::clone(panel.thumbnail("phase-nine.mat3d.ron").unwrap());
+    let clip = Arc::clone(panel.thumbnail("cell-breathe.anim.ron").unwrap());
+    assert!(clip.rgba.chunks_exact(4).any(|p| p == [94, 200, 191, 255]));
+    assert!(clip.rgba.chunks_exact(4).any(|p| p == [227, 179, 65, 255]));
+    fs::write(&material, "(base_color: (r: 0., g: 0., b: 1., a: 1.), roughness: 0.8)").unwrap();
+    let png = encode_rgba8_png(2, 1, &[15, 80, 10, 255, 5, 10, 220, 255]).unwrap();
+    fs::write(assets.join("courier.png"), png).unwrap();
+    panel.sync(&mut store, &ws, true);
+    assert!(Arc::ptr_eq(&clip, panel.thumbnail("cell-breathe.anim.ron").unwrap()));
+    assert_ne!(red.rgba, panel.thumbnail("phase-nine.mat3d.ron").unwrap().rgba);
+    let first = panel.thumbnail("courier.flipbook.ron").unwrap();
+    assert!(first.rgba.chunks_exact(4).all(|p| p == [15, 80, 10, 255]));
+}
+
+#[test]
+fn model_card_uses_real_mesh_and_falls_back_on_invalid_input() {
+    let root = copy_vault_project();
+    let ws = Workspace::open(root.path(), ProjectTrust::Untrusted, None).unwrap();
+    let mut panel = AssetsPanel::default();
+    let mut store = DataStore::new();
+    AssetsPanel::seed(&mut store);
+    panel.sync(&mut store, &ws, true);
+    let path = "relay-robot.glb";
+    let model = panel.thumbnail(path).unwrap();
+    check_card(model);
+    assert!(model.caption.starts_with("3D · "));
+    let fallback = AssetThumbnail::model(&[], 0);
+    assert_ne!(model.rgba, fallback.rgba);
+    fs::write(ws.project.asset_directory().join(path), b"bad model").unwrap();
+    panel.sync(&mut store, &ws, true);
+    assert_eq!(panel.thumbnail(path).unwrap().rgba, fallback.rgba);
+}
+
+fn sync_hierarchy(ui: &mut Workbench) {
+    ui.app.hierarchy_panel.sync(
+        &mut ui.hierarchy.store,
+        ui.app.workspace.as_ref().unwrap(),
+        false,
+    );
+}
+
+fn click_hierarchy(ui: &mut Workbench, key: &str) {
+    sync_hierarchy(ui);
+    click_pane(
+        &mut ui.app,
+        &mut ui.hierarchy,
+        &mut ui.text,
+        HIERARCHY,
+        key,
+        PointerButton::Primary,
+    );
+    sync_hierarchy(ui);
+}
+
+#[test]
+fn remote_tab_follows_the_play_document_and_selects_sampled_entities() {
+    with_workbench_stack(|| {
+        let (project, _ws) = fixture();
+        let mut ui = Workbench::new(project.path());
+        sync_hierarchy(&mut ui);
+        assert_eq!(get_str(&ui.hierarchy.store, "nara.hierarchy.tab"), Some("tree"));
+        click_hierarchy(&mut ui, "hierarchy-tab-remote");
+        assert_eq!(get_bool(&ui.hierarchy.store, "nara.hierarchy.remote_empty"), Some(true));
+        assert_eq!(
+            get_str(&ui.hierarchy.store, "nara.hierarchy.remote_status"),
+            Some("Start Play to inspect live runtime entities")
+        );
+        let entity = ui.workspace().create(Vec2::ZERO, None, None).unwrap();
+        stage_post_play_review(ui.workspace(), entity);
+        ui.workspace().select([]);
+        set_str(&mut ui.hierarchy.store, "nara.hierarchy.query", "New Entity");
+        for status in [JobStatus::Running, JobStatus::Idle] {
+            ui.workspace().status = status;
+            sync_hierarchy(&mut ui);
+            let store = &ui.hierarchy.store;
+            let rows = store
+                .get(store.find_path("nara.hierarchy.remote_rows").unwrap())
+                .unwrap()
+                .as_list()
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = rows[0].as_object().unwrap();
+            assert_eq!(row["label"].as_str(), Some("New Entity"));
+            assert_eq!(row["badge"].as_str(), Some("1 live"));
+            assert_eq!(row["summary"].as_str(), Some("rotation = 1.250"));
+        }
+        click_hierarchy(&mut ui, "remote-row");
+        assert_eq!(ui.workspace().session().selection().active(), Some(entity));
+        ui.inspector_frame();
+        assert_eq!(
+            get_str(&ui.inspector.store, "nara.inspector.entity_name"),
+            Some("New Entity")
+        );
+        click_hierarchy(&mut ui, "hierarchy-tab-tree");
+        assert_eq!(ui.workspace().outliner_lens, OutlinerLensKind::Spatial);
+        assert_eq!(get_bool(&ui.hierarchy.store, "nara.hierarchy.remote_active"), Some(false));
+        set_str(&mut ui.scene.store, "nara.palette.query", "View: Remote Scene Tree");
+        ui.frame();
+        let palette = ui
+            .scene
+            .store
+            .get(ui.scene.store.find_path("nara.palette.rows").unwrap())
+            .unwrap()
+            .as_list()
+            .unwrap();
+        assert_eq!(palette.len(), 1);
+        let id = palette[0].as_object().unwrap()["id"].as_u64().unwrap();
+        assert_eq!(id, CMD_TAB_REMOTE);
+        ui.command(id);
+        assert_eq!(ui.workspace().outliner_lens, OutlinerLensKind::Remote);
+        let owner = ui.workspace().active_tab().id;
+        let other = VfsPath::new("sector-2.scene.ron").unwrap();
+        assert!(ui.workspace().open_asset(&other));
+        sync_hierarchy(&mut ui);
+        assert_eq!(
+            get_str(&ui.hierarchy.store, "nara.hierarchy.remote_status"),
+            Some("Open the Play scene to inspect its entities")
+        );
+        assert!(ui.workspace().switch_tab(owner));
+        ui.workspace().dismiss_post_play();
+        sync_hierarchy(&mut ui);
+        assert_eq!(get_bool(&ui.hierarchy.store, "nara.hierarchy.remote_empty"), Some(true));
+    })
+    .unwrap();
+}

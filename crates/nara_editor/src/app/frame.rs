@@ -173,6 +173,11 @@ impl EditorApp {
     pub(super) fn sync_scene_pane(&mut self, store: &mut DataStore) {
         self.sync_shared_bindings(store);
         self.sync_menus(store);
+        set_bool(
+            store,
+            "nara.viewport.brushing",
+            self.workspace.is_some() && self.viewport.brushing(),
+        );
         set_bool(store, "nara.palette.open", self.palette_open);
         let rows = palette_items(
             &mut self.palette_index,
@@ -257,7 +262,7 @@ impl EditorApp {
                     "nara.scene.tile_hint",
                     self.viewport.brush_hint(ws.session()),
                 );
-                set_bool(store, "nara.scene.tile_erase", self.viewport.brush.erase);
+                set_str(store, "nara.scene.tile_mode", self.viewport.brush_label());
             }
             set_str(store, "nara.scene.space", self.viewport.space_label());
             set_str(

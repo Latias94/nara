@@ -209,6 +209,115 @@ impl ModelProducts for CollisionModels {
     }
 }
 
+fn global_poses(model: &ModelAsset, transforms: &[Transform3d]) -> Vec<Option<Affine3A>> {
+    let nodes = model.nodes();
+    // Validated forests permit parents after children. Resolve each chain once without
+    // recursing, then transform the actual vertices to avoid inflating rotated bounds.
+    let mut globals = vec![None; nodes.len()];
+    let mut chain = Vec::new();
+    for index in 0..nodes.len() {
+        let mut cursor = Some(index);
+        let mut transform = Affine3A::IDENTITY;
+        while let Some(i) = cursor {
+            if let Some(parent) = globals[i] {
+                transform = parent;
+                break;
+            }
+            chain.push(i);
+            cursor = nodes[i].parent.map(|p| p as usize);
+        }
+        while let Some(i) = chain.pop() {
+            transform *= transforms[i].affine();
+            globals[i] = Some(transform);
+        }
+    }
+    globals
+}
+
+/// Use the same scoped Baozi adapter as the viewport. Decode only mesh products,
+/// and sample at most 12,288 indexed positions across all instances.
+pub(crate) fn model_thumbnail(
+    project: &EditorProject,
+    id: AssetId,
+    bytes: &[u8],
+) -> Result<nara_editor_core::AssetThumbnail> {
+    use nara_asset::model::Indices;
+    const MAX_FACES: usize = 4096;
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= 4 * 1024 * 1024,
+        "model preview size"
+    );
+    let database = project.asset_database();
+    let meta = database
+        .record_for_stable_id(id)
+        .and_then(AssetRecord::meta)
+        .context("missing model metadata")?;
+    let directory = DirAssetSource::new(project.directory())?;
+    let source = ProjectAssetSource::new(&directory, database);
+    let root = AssetSourcePath::new(project.manifest().paths.assets.as_str())?;
+    let target = nara_asset::cook::host_import_target();
+    let context = ImportContext::new(meta, &target)
+        .with_project_source(&source, AssetPathScope::under(root));
+    let bundle = nara_import_baozi::import_with_report(bytes, &context)?.bundle;
+    ensure!(
+        bundle.primary().bytes.len() <= 2 * 1024 * 1024,
+        "model preview nodes"
+    );
+    let model = ModelAsset::from_cooked(&bundle.primary().bytes)?;
+    ensure!(model.nodes().len() <= 4096, "model preview node count");
+    let mut meshes = HashMap::new();
+    let mut budget = 16 * 1024 * 1024usize;
+    for product in bundle.subproducts() {
+        if product.kind != NpakEntryKind::Mesh {
+            continue;
+        }
+        budget = budget
+            .checked_sub(product.bytes.len())
+            .context("mesh preview size")?;
+        let mesh = MeshAsset::from_cooked(&product.bytes)?;
+        if mesh.topology() == MeshTopology::TriangleList {
+            meshes.insert(product.reference, mesh);
+        }
+    }
+    let transforms = model
+        .nodes()
+        .iter()
+        .map(|node| {
+            Transform3d::try_from_affine(node.local_transform).context("invalid model transform")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let globals = global_poses(&model, &transforms);
+    let mut parts = Vec::new();
+    let mut total = 0usize;
+    for (node, transform) in model.nodes().iter().zip(globals) {
+        let pose = transform.context("missing mesh pose")?;
+        for primitive in &node.primitives {
+            if let Some(mesh) = meshes.get(&primitive.mesh) {
+                parts.push((total, pose, mesh));
+                total = total
+                    .checked_add(mesh.indices().len() / 3)
+                    .context("triangle count")?;
+            }
+        }
+    }
+    let count = total.min(MAX_FACES);
+    let mut faces = Vec::with_capacity(count);
+    for i in 0..count {
+        let triangle = (i as u64 * total as u64 / count as u64) as usize;
+        let part = parts.partition_point(|(start, _, _)| *start <= triangle) - 1;
+        let (start, pose, mesh) = parts[part];
+        let first = (triangle - start) * 3;
+        faces.push([first, first + 1, first + 2].map(|i| {
+            let index = match mesh.indices() {
+                Indices::U16(values) => values[i] as usize,
+                Indices::U32(values) => values[i] as usize,
+            };
+            pose.transform_point3(mesh.positions()[index])
+        }));
+    }
+    Ok(nara_editor_core::AssetThumbnail::model(&faces, total))
+}
+
 impl PreparedModel {
     pub(super) fn load(
         reference: AssetProductRef,
@@ -296,26 +405,7 @@ impl PreparedModel {
                 Transform3d::try_from_affine(n.local_transform).context("invalid model transform")
             })
             .collect::<Result<_>>()?;
-        // Validated forests permit parents after children. Resolve each chain once without
-        // recursing, then transform the actual vertices to avoid inflating rotated bounds.
-        let mut globals = vec![None; nodes.len()];
-        let mut chain = Vec::new();
-        for index in 0..nodes.len() {
-            let mut cursor = Some(index);
-            let mut transform = Affine3A::IDENTITY;
-            while let Some(i) = cursor {
-                if let Some(parent) = globals[i] {
-                    transform = parent;
-                    break;
-                }
-                chain.push(i);
-                cursor = nodes[i].parent.map(|p| p as usize);
-            }
-            while let Some(i) = chain.pop() {
-                transform *= transforms[i].affine();
-                globals[i] = Some(transform);
-            }
-        }
+        let globals = global_poses(&model, &transforms);
         let mut bounds: Option<Aabb3d> = None;
         let mut skins = Vec::with_capacity(nodes.len());
         for (node, global) in nodes.iter().zip(&globals) {

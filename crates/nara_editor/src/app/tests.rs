@@ -6,7 +6,7 @@ use std::{
 
 use fret_core::{KeyStroke, PointerButton, PointerId, layout::ViewportMetrics};
 use nara_core::{EntityUuid, Vec2, vfs::VfsPath};
-use nara_editor_core::{EditorDocument, spatial_ai::ProposalStateWire};
+use nara_editor_core::{EditorDocument, spatial_ai::ProposalStateWire, viewport::TileBrushMode};
 use nara_project::workflow::mcp::{McpOptions, serve_io};
 use nara_scene::spatial::Transform2d;
 
@@ -20,6 +20,7 @@ mod authoring;
 mod phase_eight;
 mod phase_five;
 mod phase_four;
+mod phase_nine;
 mod phase_seven;
 mod phase_six;
 mod phase_three;
@@ -1567,14 +1568,18 @@ fn capture_tile_brush(
     }
     app.viewport.sync_workspace(ws);
     for (erase, name) in [(false, "tile_brush.png"), (true, "tile_erase.png")] {
-        app.viewport.brush.erase = erase;
+        app.viewport.brush.mode = if erase {
+            TileBrushMode::Erase
+        } else {
+            TileBrushMode::Paint
+        };
         app.viewport.mark_dirty();
         app.capture_workbench_composite_png(panes, gpu, text, ASSETS, &dir.join(name))
             .unwrap();
     }
     let ws = app.workspace.as_mut().unwrap();
     let document = ws.active_tab().id;
-    app.viewport.brush.erase = false;
+    app.viewport.brush.mode = TileBrushMode::Paint;
     let mut stroke = nara_editor_core::viewport::TileStroke::begin(
         &mut ws.documents,
         document,
@@ -1613,9 +1618,9 @@ fn tile_brush_strip_routes_index_and_mode_without_a_map() {
         ui.click("tile-prev");
         assert_eq!(ui.app.viewport.brush.active_tile, 0);
         ui.click("tile-erase");
-        assert!(ui.app.viewport.brush.erase);
+        assert_eq!(ui.app.viewport.brush.mode, TileBrushMode::Erase);
         ui.click("tile-paint");
-        assert!(!ui.app.viewport.brush.erase);
+        assert_eq!(ui.app.viewport.brush.mode, TileBrushMode::Paint);
         ui.command(CMD_TOGGLE_MODE);
         assert_eq!(ui.app.viewport.tool, ToolMode::Select);
         assert!(!ui.app.execute_command(TOOL_BRUSH, &mut Vec::new()));

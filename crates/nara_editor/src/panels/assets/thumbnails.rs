@@ -5,13 +5,17 @@ use fret_host::SharedGpuContext;
 use fret_render::{AlphaMode, ColorTransfer, TextureId};
 use fret_wgpu::{ExternalTextureDesc, TextureSamplerDesc};
 use nara_asset::image::{ImageAsset, ImageColorSpace};
-use nara_editor_core::{AssetThumbnail, AssetThumbnailCache};
+use nara_core::{AssetId, fs::SafeDir, vfs::VfsPath};
+use nara_editor_core::{AssetThumbnail, AssetThumbnailCache, DocumentStamp};
+use nara_scene::components::{SpriteAnimatorSource, SpriteSource};
 
 use super::{AssetsPanel, Workspace};
 
 #[derive(Default)]
 pub(super) struct Thumbnails {
     cache: AssetThumbnailCache,
+    atlas_stamp: Option<(DocumentStamp, u64)>,
+    atlases: HashMap<AssetId, VfsPath>,
     tiles: Vec<(String, Arc<AssetThumbnail>)>,
     uploaded: Vec<Arc<AssetThumbnail>>,
     ready: HashMap<String, (TextureId, [f32; 2])>,
@@ -19,30 +23,95 @@ pub(super) struct Thumbnails {
 }
 
 impl Thumbnails {
-    pub(super) fn begin(&mut self) {
+    pub(super) fn begin(&mut self, ws: &Workspace) {
         self.tiles.clear();
         self.changed = true;
+        let stamp = (ws.session().stamp(), ws.asset_scan_revision);
+        if self.atlas_stamp == Some(stamp) {
+            return;
+        }
+        self.atlas_stamp = Some(stamp);
+        self.atlases.clear();
+        // Flipbooks store UVs. The paired sprite on the same entity owns the atlas.
+        for row in &ws.session().preview_scene().entities {
+            if let Ok(Some(animator)) = row.typed::<SpriteAnimatorSource>()
+                && let Ok(Some(sprite)) = row.typed::<SpriteSource>()
+                && let Some(path) = sprite.image.and_then(|id| ws.project.asset_hint(id))
+                && crate::viewport::assets::supports_image(path.as_str())
+            {
+                self.atlases.entry(animator.set).or_insert(path);
+            }
+        }
     }
 
-    pub(super) fn preview(&mut self, ws: &Workspace, path: &str) -> String {
-        if self.tiles.len() >= 128
-            || !crate::viewport::assets::supports_image(path)
-            || ws.project.manifest().paths.assets != "assets"
-        {
+    pub(super) fn preview(
+        &mut self,
+        ws: &Workspace,
+        root: &SafeDir,
+        id: AssetId,
+        path: &str,
+    ) -> String {
+        use nara_asset::{
+            MATERIAL_3D_IMPORTER, MATERIAL_IMPORTER, MODEL_IMPORTER, PROPERTY_ANIMATION_IMPORTER,
+            SPRITE_ANIMATION_IMPORTER, SuffixClassification, classify_authoring_filename,
+        };
+        if self.tiles.len() >= 128 {
             return String::new();
         }
-        let decode = |bytes: &[u8]| {
-            ImageAsset::from_png(bytes, ImageColorSpace::Srgb).map_err(std::io::Error::other)
-        };
-        let Ok(image) = self
-            .cache
-            .get_or_decode(ws.project.directory(), path, decode)
+        let Some(SuffixClassification::Importer { importer, .. }) =
+            classify_authoring_filename(path)
         else {
             return String::new();
         };
-        let label = format!("{}×{}", image.source.width, image.source.height);
+        let decode = |bytes: &[u8]| {
+            ImageAsset::from_png(bytes, ImageColorSpace::Srgb).map_err(std::io::Error::other)
+        };
+        let image = match importer {
+            MATERIAL_IMPORTER | MATERIAL_3D_IMPORTER => self
+                .cache
+                .get_or_render(root, path, 0, None, |bytes, _| AssetThumbnail::material(bytes)),
+            PROPERTY_ANIMATION_IMPORTER => self
+                .cache
+                .get_or_render(root, path, 0, None, |bytes, _| AssetThumbnail::animation(bytes)),
+            SPRITE_ANIMATION_IMPORTER => {
+                let atlas = self.atlases.get(&id).map(VfsPath::as_str);
+                self.cache.get_or_render(root, path, 0, atlas, |bytes, png| {
+                    let image = png.and_then(|data| decode(data).ok());
+                    AssetThumbnail::flipbook(bytes, image.as_ref())
+                })
+            }
+            MODEL_IMPORTER => self.cache.get_or_render(
+                root,
+                path,
+                ws.thumbnail_revision,
+                None,
+                |bytes, _| {
+                    crate::viewport::assets::model_thumbnail(&ws.project, id, bytes)
+                        .unwrap_or_else(|_| AssetThumbnail::model(&[], 0))
+                },
+            ),
+            _ if crate::viewport::assets::supports_image(path) => {
+                self.cache.get_or_decode_in(root, path, decode)
+            }
+            _ => return String::new(),
+        };
+        let Ok(image) = image else {
+            return String::new();
+        };
+        let label = image.caption.clone();
         self.tiles.push((path.into(), image));
         label
+    }
+}
+
+#[cfg(test)]
+impl AssetsPanel {
+    pub(crate) fn thumbnail(&self, path: &str) -> Option<&Arc<AssetThumbnail>> {
+        self.thumbnails
+            .tiles
+            .iter()
+            .find(|(key, _)| key == path)
+            .map(|(_, image)| image)
     }
 }
 

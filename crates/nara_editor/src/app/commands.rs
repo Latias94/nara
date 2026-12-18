@@ -14,11 +14,11 @@ impl EditorApp {
     }
 
     pub(super) fn execute_command(&mut self, cmd_id: u64, commands: &mut Vec<HostCommand>) -> bool {
-        if (106..=109).contains(&cmd_id) {
+        if let Some(brush) = nara_editor_core::actions::TileBrushAction::from_command(cmd_id) {
             return self
                 .workspace
                 .as_ref()
-                .is_some_and(|ws| self.viewport.brush_command(ws, cmd_id));
+                .is_some_and(|ws| self.viewport.brush_command(ws, brush));
         }
         let Some(action) = action(cmd_id) else {
             let Some(ws) = self.workspace.as_mut() else {
@@ -331,6 +331,13 @@ impl EditorApp {
                     HostCommand::FloatPane(INSPECTOR)
                 });
                 changed = true;
+            }
+            Command::TabRemote => {
+                if let Some(ws) = &mut self.workspace {
+                    ws.outliner_lens = OutlinerLensKind::Remote;
+                    commands.push(HostCommand::Show(HIERARCHY));
+                    changed = true;
+                }
             }
             Command::TabConsole | Command::TabProfiler => {
                 self.console_panel.profiler_active = cmd_id == CMD_TAB_PROFILER;

@@ -16,6 +16,7 @@ type FieldKey = (EntityUuid, ComponentTypeId, ComponentFieldPath);
 pub(super) struct LiveInspector {
     pub(super) play: Option<std::sync::mpsc::Sender<jobs::PlayRequest>>,
     baseline: Option<PlayBaselineSnapshot>,
+    latest: BTreeMap<EntityUuid, String>,
     capabilities: Option<LiveCapabilities>,
     waiting: bool,
     pub(super) sample: Option<jobs::InspectorSample>,
@@ -70,6 +71,28 @@ impl Workspace {
             .baseline
             .as_ref()
             .map(PlayBaselineSnapshot::document_id)
+    }
+
+    pub(crate) fn tracks_runtime_entity(&self, entity: EntityUuid) -> bool {
+        self.live_document() == Some(self.active_tab().id)
+            && self
+                .live
+                .baseline
+                .as_ref()
+                .is_some_and(|baseline| baseline.provenance(entity).is_some())
+    }
+
+    pub(crate) fn remote_fields(&self) -> BTreeMap<EntityUuid, (usize, &str)> {
+        let mut rows = BTreeMap::new();
+        if self.live_document() == Some(self.active_tab().id) {
+            for (&entity, summary) in &self.live.latest {
+                rows.insert(entity, (0, summary.as_str()));
+            }
+            for delta in self.live_deltas.values() {
+                rows.entry(delta.entity).or_insert((0, "")).0 += 1;
+            }
+        }
+        rows
     }
 
     pub fn has_pending_live_review(&self) -> bool {
@@ -129,6 +152,8 @@ impl Workspace {
                 LiveReply::Capabilities(capabilities) => {
                     self.live.baseline = sample.baseline;
                     self.live.capabilities = Some(capabilities);
+                    self.request_field(play)?;
+                    return Ok(true);
                 }
                 LiveReply::Field(sample) => {
                     let changed = self.observe_field(sample)?;
@@ -148,15 +173,19 @@ impl Workspace {
         let baseline = self.live.baseline.as_ref().expect("bound baseline");
         let (initial, current) = baseline.compared_values(self.documents.session(id)?, &sample)?;
         let key = field_key(&sample);
+        let summary = field_summary(&sample);
+        let refreshed = self.live.latest.get(&key.0) != Some(&summary)
+            && self.outliner_lens == OutlinerLensKind::Remote;
+        self.live.latest.insert(key.0, summary);
         if sample.value == initial || sample.value == current {
-            return Ok(self.live_deltas.remove(&key).is_some());
+            return Ok(self.live_deltas.remove(&key).is_some() || refreshed);
         }
         if self
             .live_deltas
             .get(&key)
             .is_some_and(|delta| delta.live == sample.value)
         {
-            return Ok(false);
+            return Ok(refreshed);
         }
         self.live_deltas.insert(key, delta(initial, sample));
         Ok(true)
@@ -246,6 +275,17 @@ impl Workspace {
                         }
                     }
                 }
+                self.live.latest.clear();
+                let mut stamps = BTreeMap::new();
+                for delta in self.live_deltas.values() {
+                    let stamp = delta.sample.stamp;
+                    if stamps.get(&delta.entity).is_none_or(|old| stamp >= *old) {
+                        stamps.insert(delta.entity, stamp);
+                        self.live
+                            .latest
+                            .insert(delta.entity, field_summary(&delta.sample));
+                    }
+                }
                 self.live.baseline = Some(review.baseline);
             }
             Err(error) => self.warn(format!("Cannot review Play changes: {error}")),
@@ -302,6 +342,14 @@ impl Workspace {
             }
         }
     }
+}
+
+fn field_summary(sample: &LiveFieldSample) -> String {
+    let value = crate::inspector::format_compact(&sample.value);
+    format!("{} = {value}", sample.field.path)
+        .chars()
+        .take(120)
+        .collect()
 }
 
 fn field_key(sample: &LiveFieldSample) -> FieldKey {

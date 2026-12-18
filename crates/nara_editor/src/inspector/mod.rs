@@ -1014,7 +1014,7 @@ fn parse_field_text(shape: &ComponentValueShape, text: &str) -> Result<Component
     value_draft::parse_scalar(shape, text)
 }
 
-fn format_compact(value: &ComponentValue) -> String {
+pub(crate) fn format_compact(value: &ComponentValue) -> String {
     match value {
         ComponentValue::Bool(v) => v.to_string(),
         ComponentValue::I64(v) => v.to_string(),

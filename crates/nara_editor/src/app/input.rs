@@ -410,7 +410,16 @@ impl EditorApp {
                             ) && let Some(entity) = self.hierarchy_panel.entity_for_row(row_key)
                             {
                                 let mods = ui.tree.input_modifiers();
-                                if mods.shift {
+                                if ws.outliner_lens == OutlinerLensKind::Remote {
+                                    if ws.tracks_runtime_entity(entity)
+                                        && !ws.session().gesture_active()
+                                    {
+                                        ws.select([entity]);
+                                        self.inspector_panel.follow_selection();
+                                        commands.push(HostCommand::Show(INSPECTOR));
+                                        mutated = true;
+                                    }
+                                } else if mods.shift {
                                     if !ws.session().gesture_active()
                                         && let Ok(selection) =
                                             ws.documents.selection_mut(ws.active_tab().id)
@@ -471,6 +480,9 @@ impl EditorApp {
                         }
                         "nara.hierarchy.delete" => {
                             mutated |= self.execute_command(CMD_DELETE_SELECTION, &mut commands);
+                        }
+                        "nara.hierarchy.tab.remote" => {
+                            mutated |= self.execute_command(CMD_TAB_REMOTE, &mut commands);
                         }
                         "nara.hierarchy.lens" => {
                             if let (Some(lens), Some(ws)) = (

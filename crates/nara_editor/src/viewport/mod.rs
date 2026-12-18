@@ -3,7 +3,9 @@ mod brush;
 pub mod gpu;
 pub mod scene;
 mod spatial;
-use nara_editor_core::viewport::{TileBrushState, TileGrid, TileStroke, selected_tilemap};
+use nara_editor_core::viewport::{
+    TileBrushMode, TileBrushState, TileGrid, TileStroke, selected_tilemap,
+};
 use nara_editor_core::viewport3d::GizmoSelection3d;
 use spatial::{Layout, Snapshot, SpatialDrag, orientation_axis_at};
 use std::rc::Rc;
