@@ -728,7 +728,9 @@ impl ProceduralTree3d {
         static SHADER: OnceLock<Arc<Material3dShaderAsset>> = OnceLock::new();
         Ok(Arc::clone(SHADER.get_or_init(|| {
             let layout = TreePhenologyParameters::parameter_layout().expect("tree uniform layout");
-            Arc::new(Material3dShaderAsset::from_compiled(WIND.into_compiled(layout)))
+            Arc::new(Material3dShaderAsset::from_compiled(
+                WIND.into_compiled(layout),
+            ))
         })))
     }
 

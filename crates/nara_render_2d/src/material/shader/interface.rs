@@ -115,7 +115,10 @@ fn parameter_wgsl_type(inner: &TypeInner) -> Option<&'static str> {
         TypeInner::Scalar(Scalar::F32) => Some("f32"),
         TypeInner::Scalar(Scalar::I32) => Some("i32"),
         TypeInner::Scalar(Scalar::U32) => Some("u32"),
-        TypeInner::Vector { size, scalar: Scalar::F32 } => Some(match size {
+        TypeInner::Vector {
+            size,
+            scalar: Scalar::F32,
+        } => Some(match size {
             VectorSize::Bi => "vec2<f32>",
             VectorSize::Tri => "vec3<f32>",
             VectorSize::Quad => "vec4<f32>",

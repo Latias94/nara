@@ -482,7 +482,10 @@ fn future_flags_block_recovery_and_overwrite_even_with_a_valid_backup() {
     store.save("slot", &Progress { checkpoint: 2 }).unwrap();
     let mut bytes = fs::read(&path).unwrap();
     let start = primary_offset(&bytes);
-    let end = start + Store::encode_snapshot(&Progress { checkpoint: 2 }).unwrap().len();
+    let end = start
+        + Store::encode_snapshot(&Progress { checkpoint: 2 })
+            .unwrap()
+            .len();
     assert!(bytes[end..].starts_with(b"NSAV"));
     bytes[start + 8] = 1;
     let mut hash = blake3::Hasher::new();
@@ -522,12 +525,26 @@ fn same_version_migration_requires_the_exact_historical_hash() {
     let key = SaveSlotKey::new("slot").unwrap();
     store.save("slot", &Progress { checkpoint: 7 }).unwrap();
     let original = block_on(store.export_async(&key)).unwrap();
-    assert!(matches!(store.load::<Revised>("slot"), Err(SaveError::SchemaHashMismatch)));
-    let convert = |old: Progress| Ok(Revised { checkpoint: old.checkpoint, gems: 0 });
+    assert!(matches!(
+        store.load::<Revised>("slot"),
+        Err(SaveError::SchemaHashMismatch)
+    ));
+    let convert = |old: Progress| {
+        Ok(Revised {
+            checkpoint: old.checkpoint,
+            gems: 0,
+        })
+    };
     store.register_same_version_migration(convert).unwrap();
     assert!(store.register_same_version_migration(convert).is_err());
     let value = store.load::<Revised>("slot").unwrap();
-    assert_eq!(value, Revised { checkpoint: 7, gems: 0 });
+    assert_eq!(
+        value,
+        Revised {
+            checkpoint: 7,
+            gems: 0
+        }
+    );
     let loaded = block_on(store.load_async::<Revised>(&key)).unwrap();
     assert!(!loaded.recovered);
     assert_eq!(loaded.value, Some(value));
@@ -540,9 +557,20 @@ fn same_version_migration_requires_the_exact_historical_hash() {
     block_on(store.commit_migration_async(&key, SaveOperationId(10), convert))
         .unwrap()
         .unwrap();
-    assert_eq!(Store::in_dir(temp.path()).load::<Revised>("slot").unwrap().checkpoint, 7);
-    store.save("other", &OtherSnapshot { checkpoint: 1 }).unwrap();
-    assert!(matches!(store.load::<Revised>("other"), Err(SaveError::SchemaHashMismatch)));
+    assert_eq!(
+        Store::in_dir(temp.path())
+            .load::<Revised>("slot")
+            .unwrap()
+            .checkpoint,
+        7
+    );
+    store
+        .save("other", &OtherSnapshot { checkpoint: 1 })
+        .unwrap();
+    assert!(matches!(
+        store.load::<Revised>("other"),
+        Err(SaveError::SchemaHashMismatch)
+    ));
 }
 
 #[test]
@@ -561,19 +589,18 @@ fn typed_migration_chain_commits_each_generation() {
     block_on(store.commit_migration_async(&key, SaveOperationId(11), upgrade_progress))
         .unwrap()
         .unwrap();
-    let receipt = block_on(store.commit_migration_async(
-        &key,
-        SaveOperationId(12),
-        |v2: ProgressV2| {
-            Ok(ProgressV3 {
-                checkpoint: v2.checkpoint,
-                finished: v2.finished,
-                gems: 9,
-            })
-        },
-    ))
-    .unwrap()
-    .unwrap();
+    let receipt =
+        block_on(
+            store.commit_migration_async(&key, SaveOperationId(12), |v2: ProgressV2| {
+                Ok(ProgressV3 {
+                    checkpoint: v2.checkpoint,
+                    finished: v2.finished,
+                    gems: 9,
+                })
+            }),
+        )
+        .unwrap()
+        .unwrap();
     assert_eq!(receipt.revision.revision, 3);
     let latest = store.load::<ProgressV3>("slot").unwrap();
     assert_eq!((latest.checkpoint, latest.gems), (5, 9));

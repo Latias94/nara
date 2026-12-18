@@ -4,16 +4,19 @@
 
 use std::sync::LazyLock;
 
-use super::{AssembledMaterialShaders, MaterialShaderArtifact, ShaderCompileError, stock_material_bases};
 #[cfg(feature = "shader-reflect")]
 use super::compile_wgsl;
-#[cfg(feature = "shader-reflect")]
-use crate::material::{
-    SpriteMaterialAssetError, sprite_asset::sprite_material_declaration, sprite_shader_format::encode,
+use super::{
+    AssembledMaterialShaders, MaterialShaderArtifact, ShaderCompileError, stock_material_bases,
 };
 use crate::material::{
     Material2dDeclaration,
     sprite_shader_format::{HEADER_BYTES, MAGIC, VERSION, stock_base_fingerprint},
+};
+#[cfg(feature = "shader-reflect")]
+use crate::material::{
+    SpriteMaterialAssetError, sprite_asset::sprite_material_declaration,
+    sprite_shader_format::encode,
 };
 use nara_render_core::shader::MAX_SHADER_SOURCE_BYTES;
 
@@ -53,13 +56,16 @@ pub(in crate::material) fn decode_cooked_sprite_shader(
     if header[6..8] != [0; 2] {
         return Err(CookedSpriteShaderError::Reserved);
     }
-    let source_len = usize::try_from(u32::from_le_bytes([header[8], header[9], header[10], header[11]]))
-        .map_err(|_| CookedSpriteShaderError::SourceLength)?;
+    let source_len = usize::try_from(u32::from_le_bytes([
+        header[8], header[9], header[10], header[11],
+    ]))
+    .map_err(|_| CookedSpriteShaderError::SourceLength)?;
     if source.len() != source_len || !(1..=MAX_SHADER_SOURCE_BYTES).contains(&source_len) {
         return Err(CookedSpriteShaderError::SourceLength);
     }
     let source = std::str::from_utf8(source)?;
-    let ([stock_base, interface, flat, normal, forward], []) = header[12..].as_chunks::<32>() else {
+    let ([stock_base, interface, flat, normal, forward], []) = header[12..].as_chunks::<32>()
+    else {
         return Err(CookedSpriteShaderError::Header);
     };
     if stock_base != &*STOCK_BASE {

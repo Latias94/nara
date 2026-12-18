@@ -151,7 +151,12 @@ mod native {
             let config = config().with_migration(|old: Original| Ok(Progress::new(old.level, 0)));
             let store = SaveStore::with_backend(MemorySaveBackend::default());
             store
-                .commit_async(&config.slot, None, SaveOperationId(1), &Original { level: 3 })
+                .commit_async(
+                    &config.slot,
+                    None,
+                    SaveOperationId(1),
+                    &Original { level: 3 },
+                )
                 .await
                 .unwrap();
             let mut session = Session::new(&config, store);

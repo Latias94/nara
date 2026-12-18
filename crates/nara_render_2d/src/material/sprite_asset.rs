@@ -4,10 +4,10 @@ use nara_core::{AssetId, Vec4};
 use nara_render_data::{SpriteMaterialCodecError, SpriteMaterialData};
 
 use super::{
-    AlphaMode, CookedSpriteShaderError, Material2dBinding, Material2dDeclaration, Material2dGeneration,
-    MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
-    MaterialParameterValue, MaterialUniformField,
-    shader::decode_cooked_sprite_shader, sprite_shader_format::SPRITE_COLOR_FIELD,
+    AlphaMode, CookedSpriteShaderError, Material2dBinding, Material2dDeclaration,
+    Material2dGeneration, MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
+    MaterialParameterValue, MaterialUniformField, shader::decode_cooked_sprite_shader,
+    sprite_shader_format::SPRITE_COLOR_FIELD,
 };
 
 /// A stock sprite material descriptor that can be bound to a validated shader generation.
@@ -90,7 +90,8 @@ impl SpriteMaterialAsset {
     }
 }
 
-pub(super) fn sprite_material_declaration() -> Result<Material2dDeclaration, MaterialDeclarationError> {
+pub(super) fn sprite_material_declaration()
+-> Result<Material2dDeclaration, MaterialDeclarationError> {
     let layout = MaterialParameterLayout::new(
         vec![MaterialUniformField::new(
             SPRITE_COLOR_FIELD,

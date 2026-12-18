@@ -9,15 +9,15 @@ use naga::{
     diagnostic_filter::{FilterableTriggeringRule, Severity, StandardFilterableTriggeringRule},
 };
 
-use crate::builtin::{
-    PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_SCENE, PBR_MATERIAL_LEAN, PBR_MATERIAL_UNLIT,
-    PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
-};
 #[cfg(feature = "shader-reflect")]
 use crate::builtin::{
     PBR_FALLBACK_FULL, PBR_MATERIAL_FULL_DEFAULT_HOOKS, PBR_MATERIAL_FULL_RESERVED_NAMES,
     PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES, PBR_MATERIAL_LEAN_RESERVED_NAMES,
     PBR_MATERIAL_UNLIT_RESERVED_NAMES,
+};
+use crate::builtin::{
+    PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_SCENE, PBR_MATERIAL_LEAN, PBR_MATERIAL_UNLIT,
+    PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
 };
 #[cfg(feature = "shader-reflect")]
 use nara_render_frame::shader::wgsl;

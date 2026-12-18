@@ -1,14 +1,18 @@
+#[cfg(feature = "shader-reflect")]
 use std::fmt::Write as _;
 
+#[cfg(feature = "shader-reflect")]
 use nara_asset::image::SamplerDescriptor;
 use nara_ecs::Bundle;
+#[cfg(feature = "shader-reflect")]
 use nara_render_core::material::{validate_id, validate_name};
 
-use super::{
-    Material3d, Material3dOptions, MaterialBindingError, MaterialBindings, MaterialBuildError,
-};
+use super::Material3d;
+#[cfg(feature = "shader-reflect")]
+use super::{Material3dOptions, MaterialBindingError, MaterialBindings, MaterialBuildError};
 use crate::StandardMaterial;
 
+#[cfg(feature = "shader-reflect")]
 const FIRST_TEXTURE_BINDING: u32 = 4;
 
 /// A stock surface and its custom vertex, surface or lighting hooks.
@@ -18,6 +22,7 @@ pub struct MaterialExtension {
     pub extension: Material3d,
 }
 
+#[cfg(feature = "shader-reflect")]
 impl MaterialExtension {
     /// Composes a stock surface with WGSL hooks backed by derived material bindings.
     /// Each texture is available by its Rust field name with a matching `<name>_sampler`.
@@ -34,6 +39,7 @@ impl MaterialExtension {
     }
 }
 
+#[cfg(feature = "shader-reflect")]
 impl Material3d {
     /// Compiles WGSL and binds the derived uniform and sampled textures.
     /// Texture samplers use linear filtering and clamp at the image edges.

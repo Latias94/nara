@@ -15,7 +15,6 @@ mod tests {
 
     use super::builtin;
 
-    #[cfg(feature = "shader-reflect")]
     #[test]
     fn webgpu_core_world_binding_budget() {
         for (name, wgsl) in builtin::all_builtins() {

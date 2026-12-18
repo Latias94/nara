@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::{sync::Arc, time::Duration};
 
 use crate::Camera2d;
+use crate::material::{AlphaMode, SamplerDescriptor};
 #[cfg(feature = "shader-reflect")]
 use crate::material::{
     Material2dDeclaration, Material2dLibrary, MaterialParameters, MaterialTextureDeclaration,
 };
-use crate::material::{AlphaMode, SamplerDescriptor};
 use crate::sprite::{Sprite, SpriteMaterial};
 use crate::tilemap::{TileAtlasLayout, TileCell, TileCoord, TileIndex, TileSet, Tilemap};
 use nara_app::{App, CoreStage, RuntimeCandidateRetirementState, RuntimeInstance};

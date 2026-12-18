@@ -12,7 +12,7 @@ use nara_render_2d::material::{
 use nara_render_core::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
 
 #[cfg(feature = "sprite-render")]
-const SHADER: &str = include_str!("../fixtures/sprite_hook.wgsl");
+const SHADER: &str = include_str!("../fixtures/sprite_hook.txt");
 const COOKED_SHADER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/sprite_shader_fixture.ns2s"));
 
@@ -138,9 +138,11 @@ mod loader {
         };
         assert!(matches!(
             source.downcast_ref::<SpriteMaterialLoaderError>(),
-            Some(SpriteMaterialLoaderError::Material(SpriteMaterialAssetError::CookedShader(
-                CookedSpriteShaderError::ProgramDigest("flat")
-            )))
+            Some(SpriteMaterialLoaderError::Material(
+                SpriteMaterialAssetError::CookedShader(CookedSpriteShaderError::ProgramDigest(
+                    "flat"
+                ))
+            ))
         ));
     }
 
@@ -152,16 +154,17 @@ mod loader {
         #[cfg(not(feature = "shader-reflect"))]
         {
             let mut app = app;
-            let error = load_asset_sync::<SpriteMaterialBindingAsset>(app.world_mut().unwrap(), id(3))
-                .unwrap_err();
+            let error =
+                load_asset_sync::<SpriteMaterialBindingAsset>(app.world_mut().unwrap(), id(3))
+                    .unwrap_err();
             let AssetLoadError::Decode { source, .. } = error else {
                 panic!("expected a material load error, got {error}");
             };
             assert!(matches!(
                 source.downcast_ref::<SpriteMaterialLoaderError>(),
-                Some(SpriteMaterialLoaderError::Material(SpriteMaterialAssetError::CookedShader(
-                    CookedSpriteShaderError::Header
-                )))
+                Some(SpriteMaterialLoaderError::Material(
+                    SpriteMaterialAssetError::CookedShader(CookedSpriteShaderError::Header)
+                ))
             ));
         }
     }

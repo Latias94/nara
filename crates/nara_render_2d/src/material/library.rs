@@ -19,7 +19,8 @@ use crate::material::ShaderCompileError;
 mod updates;
 #[cfg(feature = "shader-reflect")]
 pub use updates::{
-    Material2dLibrary, MaterialShaderInputObservation, MaterialUpdateError, PreparedMaterial2dUpdate,
+    Material2dLibrary, MaterialShaderInputObservation, MaterialUpdateError,
+    PreparedMaterial2dUpdate,
 };
 
 /// One source actually returned by the caller's scoped reader before Shader assembly.
@@ -159,7 +160,10 @@ impl Material2dGeneration {
         Ok(Self::standalone(declaration, shader))
     }
 
-    pub(super) fn standalone(declaration: Material2dDeclaration, shader: MaterialShaderArtifact) -> Self {
+    pub(super) fn standalone(
+        declaration: Material2dDeclaration,
+        shader: MaterialShaderArtifact,
+    ) -> Self {
         Self {
             inner: Arc::new(Generation {
                 sequence: 0,

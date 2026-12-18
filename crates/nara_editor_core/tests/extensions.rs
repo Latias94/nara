@@ -20,7 +20,9 @@ fn menu(name: &str) -> EditorMenuExtension {
 
 #[test]
 fn ids_validate_on_construction_and_deserialization() {
-    for invalid in ["", " ", "single", ".a", "a.", "a..b", "a.b c", "a.é", "a.b/c"] {
+    for invalid in [
+        "", " ", "single", ".a", "a.", "a..b", "a.b c", "a.é", "a.b/c",
+    ] {
         assert!(matches!(
             EditorExtensionId::new(invalid),
             Err(EditorExtensionError::InvalidId(_))

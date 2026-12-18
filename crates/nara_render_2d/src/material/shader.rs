@@ -7,12 +7,15 @@ use std::sync::Arc;
 use naga::valid::ModuleInfo;
 #[cfg(feature = "shader-reflect")]
 use naga::{AddressSpace, ScalarKind, TypeInner};
+use nara_render_core::material::shader::{SourceByteCount, write_parameter_uniform};
 #[cfg(feature = "shader-reflect")]
 use nara_render_core::material::{
     MaterialParameterKind,
-    shader::{has_exact_entry_points, parameter_kind, parse_wgsl, validate_parameter_uniform, validate_wgsl},
+    shader::{
+        has_exact_entry_points, parameter_kind, parse_wgsl, validate_parameter_uniform,
+        validate_wgsl,
+    },
 };
-use nara_render_core::material::shader::{SourceByteCount, write_parameter_uniform};
 #[cfg(feature = "shader-wesl")]
 use nara_render_core::shader::LoweredWesl;
 use nara_render_core::shader::MAX_SHADER_SOURCE_BYTES;
@@ -677,11 +680,16 @@ fn interface_digest(
 ) -> Result<[u8; 32], ShaderCompileError> {
     interface::interface_digest(
         module,
-        declaration.parameters().fields().iter().map(|field| field.id()),
+        declaration
+            .parameters()
+            .fields()
+            .iter()
+            .map(|field| field.id()),
         |binding| {
-            declaration.textures().iter().find_map(|texture| {
-                (texture.binding() == binding).then_some(texture.id())
-            })
+            declaration
+                .textures()
+                .iter()
+                .find_map(|texture| (texture.binding() == binding).then_some(texture.id()))
         },
     )
     .map_err(|error| ShaderCompileError::Interface(error.to_owned()))

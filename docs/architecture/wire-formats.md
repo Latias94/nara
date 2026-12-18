@@ -78,6 +78,8 @@ for incompatible additions. Most products use a four-byte magic and u16 version.
 | `NTER` | nara_asset | Heightfield dimensions, scale, samples and optional splat map |
 | `NSAN` | nara_render_data | Sprite clips, UV frames, durations and markers |
 | `NSMT` | nara_render_data | 40-byte sprite material with shader UUID and linear RGBA |
+| `NS2S` | nara_render_2d | Pre-reflected 2D sprite shader envelope (hook WGSL, stock base fingerprint, variant digests) |
+| `NPPS` | nara_render_frame | Pre-reflected fullscreen post-process shader (WGSL, vertex/scene flags, uniform layout, digest) |
 | `NM3S` | nara_pbr_shader | u32 version, shader ABI, hooks, parameters, bindings, source and digest |
 | `NCVX` | nara_asset | Custom convex hull product with bounded vertex and index lists |
 | `NUID` | nara_asset | UI document with embedded Fret binary, files and typed product links |
@@ -91,7 +93,7 @@ for incompatible additions. Most products use a four-byte magic and u16 version.
 | `NLOC` | nara_content | Locale, fallbacks and text or plural entries |
 | `NTBL` | nara_content | Table ID, schema digest, columns, typed cells and indices |
 
-Standalone shaders use UTF-8 WGSL. Fonts retain their own format. Raw and custom products use
+Fret shaders use UTF-8 WGSL; cooked 2D sprite and post-process shaders use `NS2S` and `NPPS`. Fonts retain their own format. Raw and custom products use
 their owner's codecs. NPAK kind tags and payload magics are separate namespaces.
 
 ## Rebuildable caches and private journals

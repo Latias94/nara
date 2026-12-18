@@ -26,7 +26,10 @@ use nara_render_core::{
     },
     graph::PassId,
     material::{MaterialDeclarationError, MaterialParameterLayout, MaterialParameters},
-    shader::{PipelineValidation, PostProcessSceneInputs, PostProcessSceneTexture, PostProcessShaderAsset, ShaderAssetFailure, builtin},
+    shader::{
+        PipelineValidation, PostProcessSceneInputs, PostProcessSceneTexture,
+        PostProcessShaderAsset, ShaderAssetFailure, builtin,
+    },
 };
 
 use scene::SceneBindings;

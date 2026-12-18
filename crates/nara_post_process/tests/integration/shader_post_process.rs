@@ -230,7 +230,10 @@ fn render_plugin_loads_cooked_shaders_and_rejects_bad_wgsl() {
     let wgsl = format!("{BINDINGS}{FRAGMENT}");
     let mut files = MemoryAssetSource::new();
     files
-        .insert(&asset_id_path(good), &PostProcessShaderAsset::cook_wgsl(&wgsl).unwrap())
+        .insert(
+            &asset_id_path(good),
+            PostProcessShaderAsset::cook_wgsl(&wgsl).unwrap(),
+        )
         .unwrap();
     files
         .insert(

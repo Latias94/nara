@@ -53,13 +53,19 @@ const fn quad_features(base: &[(&'static str, bool); 3], stock: bool) -> [(&'sta
     [base[0], base[1], base[2], ("STOCK_TEXTURE_ALPHA", stock)]
 }
 
-const FLAT_MATERIAL: BuiltinShader = material_base("SPRITE_QUAD_MATERIAL", &quad_features(FLAT, false));
+const FLAT_MATERIAL: BuiltinShader =
+    material_base("SPRITE_QUAD_MATERIAL", &quad_features(FLAT, false));
 const NORMAL_MATERIAL: BuiltinShader =
     material_base("SPRITE_QUAD_NORMAL_MATERIAL", &quad_features(NORMAL, false));
-const FORWARD_MATERIAL: BuiltinShader =
-    material_base("SPRITE_QUAD_FORWARD_MATERIAL", &quad_features(FORWARD, false));
+const FORWARD_MATERIAL: BuiltinShader = material_base(
+    "SPRITE_QUAD_FORWARD_MATERIAL",
+    &quad_features(FORWARD, false),
+);
 
-const fn material_base(name: &'static str, features: &'static [(&'static str, bool)]) -> BuiltinShader {
+const fn material_base(
+    name: &'static str,
+    features: &'static [(&'static str, bool)],
+) -> BuiltinShader {
     BuiltinShader {
         name,
         entry: "render2d::quad",
@@ -157,12 +163,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn write_sprite_shader_metadata(resolver: &MultiRootResolver) -> Result<(), Box<dyn Error>> {
     use sprite_shader_format::{encode, program_digests, stock_base_fingerprint};
 
-    const HOOK: &str = include_str!("tests/fixtures/sprite_hook.wgsl");
-    println!("cargo:rerun-if-changed=tests/fixtures/sprite_hook.wgsl");
+    const HOOK: &str = include_str!("tests/fixtures/sprite_hook.txt");
+    println!("cargo:rerun-if-changed=tests/fixtures/sprite_hook.txt");
     let variants = [FLAT_MATERIAL, NORMAL_MATERIAL, FORWARD_MATERIAL];
     let out = write_builtins(resolver, &variants)?;
-    let bases = variants
-        .map(|shader| fs::read_to_string(out.join(format!("{}.wgsl", shader.name))));
+    let bases =
+        variants.map(|shader| fs::read_to_string(out.join(format!("{}.wgsl", shader.name))));
     let [flat, normal, forward] = bases;
     let (flat, normal, forward) = (flat?, normal?, forward?);
     let bases = [flat.as_str(), normal.as_str(), forward.as_str()];
@@ -180,10 +186,16 @@ fn write_sprite_shader_metadata(resolver: &MultiRootResolver) -> Result<(), Box<
     for source in [normal, forward] {
         validate_wgsl(&parse_wgsl(source)?, source)?;
     }
-    let interface = shader_interface::interface_digest(&module, [SPRITE_COLOR_FIELD].into_iter(), |_| None)?;
+    let interface =
+        shader_interface::interface_digest(&module, [SPRITE_COLOR_FIELD].into_iter(), |_| None)?;
     let stock_base = stock_base_fingerprint(bases);
-    let fixture = encode(HOOK, &stock_base, &interface, &program_digests([flat, normal, forward]))
-        .ok_or("sprite shader fixture exceeds the cooked format size limit")?;
+    let fixture = encode(
+        HOOK,
+        &stock_base,
+        &interface,
+        &program_digests([flat, normal, forward]),
+    )
+    .ok_or("sprite shader fixture exceeds the cooked format size limit")?;
     fs::write(out.join("sprite_interface.blake3"), interface)?;
     fs::write(out.join("sprite_shader_fixture.ns2s"), fixture)?;
     Ok(())

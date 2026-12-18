@@ -1,9 +1,8 @@
 use nara_asset::BlendMode;
 use nara_pbr_shader::{CompiledMaterial3d, PsoAlphaMode};
-use nara_render_core::gpu::{
-    WgpuRenderError,
-    mesh_asset::{AuxVertex, Vertex},
-};
+#[cfg(feature = "shader-reflect")]
+use nara_render_core::gpu::WgpuRenderError;
+use nara_render_core::gpu::mesh_asset::{AuxVertex, Vertex};
 use std::borrow::Cow;
 
 use super::{

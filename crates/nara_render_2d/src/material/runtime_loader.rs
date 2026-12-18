@@ -2,9 +2,9 @@ use nara_asset::{AssetLoadContext, AssetLoadError, AssetLoader, NpakEntryKind, R
 #[cfg(feature = "shader-reflect")]
 use nara_core::AssetId;
 
-use super::{Material2dBinding, SpriteMaterialAsset, SpriteMaterialAssetError};
 #[cfg(feature = "shader-reflect")]
 use super::sprite_shader_format::MAGIC;
+use super::{Material2dBinding, SpriteMaterialAsset, SpriteMaterialAssetError};
 
 /// A sprite material with its WGSL dependency validated and bound to the stock quad interface.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,7 +45,9 @@ impl AssetLoader for SpriteMaterialLoader {
                 .map_err(|source| SpriteMaterialLoaderError::ShaderUtf8 { id, source })?;
             return Ok(SpriteMaterialBindingAsset(material.bind(source)?));
         }
-        Ok(SpriteMaterialBindingAsset(material.bind_cooked_shader(&shader)?))
+        Ok(SpriteMaterialBindingAsset(
+            material.bind_cooked_shader(&shader)?,
+        ))
     }
 }
 

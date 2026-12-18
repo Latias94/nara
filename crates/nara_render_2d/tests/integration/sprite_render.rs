@@ -1,6 +1,6 @@
+use std::time::Duration;
 #[cfg(feature = "shader-reflect")]
 use std::{collections::BTreeMap, sync::Arc};
-use std::time::Duration;
 
 use nara_app::{App, CoreStage, RuntimeInstance};
 #[cfg(feature = "shader-reflect")]
@@ -15,27 +15,29 @@ use nara_render_2d::{
     sprite_render::{
         SpriteRenderPlugin, SpriteRenderStats,
         batching::{
-            ExtractedSpriteKind, ExtractedSprites, QueuedSpriteItems,
-            SpriteBatchKind, SpriteBatches, TextureUvRect,
+            ExtractedSpriteKind, ExtractedSprites, QueuedSpriteItems, SpriteBatchKind,
+            SpriteBatches, TextureUvRect,
         },
     },
     tilemap::{TileAtlasLayout, TileCell, TileCoord, TileIndex, TileSet, Tilemap},
 };
+#[cfg(feature = "shader-reflect")]
+use nara_render_2d::{
+    material::{
+        Material2dDeclaration, Material2dLibrary, MaterialParameters, MaterialTextureDeclaration,
+    },
+    sprite_render::batching::PreparedTexture2d,
+};
+#[cfg(feature = "shader-reflect")]
+use nara_render_core::image::PreparedImageSnapshot;
 use nara_render_core::image::{
-    ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin,
-    PreparedImages, image_resource_key,
+    ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePreparePlugin, PreparedImages,
+    image_resource_key,
 };
 use nara_render_core::{
     ExtractedView, ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, RenderViewId,
     ViewLoadOp, ViewMapping2d, ViewportRect, runtime_integration::RenderExtractSet,
 };
-#[cfg(feature = "shader-reflect")]
-use nara_render_2d::{
-    material::{Material2dDeclaration, Material2dLibrary, MaterialParameters, MaterialTextureDeclaration},
-    sprite_render::batching::PreparedTexture2d,
-};
-#[cfg(feature = "shader-reflect")]
-use nara_render_core::image::PreparedImageSnapshot;
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d, Visibility};
 

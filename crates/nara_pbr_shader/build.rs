@@ -1,6 +1,8 @@
 use std::{env, error::Error, path::PathBuf};
 
-use nara_shader_build::build::{MultiRootResolver, dependency_shaders_dir, write_builtins_dedup};
+use nara_shader_build::build::{
+    BuiltinShader, HookMetadata, MultiRootResolver, dependency_shaders_dir, write_builtins_dedup,
+};
 
 #[path = "build_shaders/material_3d.rs"]
 mod material_3d;
@@ -13,11 +15,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build_shaders");
     let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders.clone(), core]);
-    write_builtins_dedup(
-        &resolver,
-        material_3d::SHADERS
-            .iter()
-            .chain(material_3d::LIT_VIEW_VARIANTS.iter().flatten()),
-    )?;
+    let emit_hook_metadata = env::var_os("CARGO_FEATURE_SHADER_REFLECT").is_some();
+    let specs: Vec<BuiltinShader> = material_3d::SHADERS
+        .iter()
+        .chain(material_3d::LIT_VIEW_VARIANTS.iter().flatten())
+        .map(|spec| BuiltinShader {
+            name: spec.name,
+            entry: spec.entry,
+            hooks: spec.hooks,
+            hook_metadata: if emit_hook_metadata {
+                spec.hook_metadata
+            } else {
+                HookMetadata::None
+            },
+            features: spec.features,
+            capabilities: spec.capabilities,
+        })
+        .collect();
+    write_builtins_dedup(&resolver, specs.iter())?;
     Ok(())
 }

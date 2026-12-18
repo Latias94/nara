@@ -32,13 +32,13 @@ pub use self::import::{
 };
 #[cfg(all(feature = "material", feature = "runtime"))]
 pub use self::post_process::PostProcessShaderLoader;
+#[cfg(all(feature = "material", feature = "shader-reflect"))]
+pub use self::post_process::validate_post_process_wgsl;
 #[cfg(feature = "material")]
 pub use self::post_process::{
     POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture,
     PostProcessShaderAsset, PostProcessShaderError,
 };
-#[cfg(all(feature = "material", feature = "shader-reflect"))]
-pub use self::post_process::validate_post_process_wgsl;
 #[cfg(feature = "runtime")]
 pub use self::reload::ShaderAssetFailure;
 #[cfg(feature = "shader-wesl")]

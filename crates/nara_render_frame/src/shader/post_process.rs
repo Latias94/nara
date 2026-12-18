@@ -24,9 +24,18 @@ pub const POST_VIEW_SIZE: u32 = 128;
 const _: () = {
     assert!(POST_VIEW_BINDING == post_process::POST_VIEW_BINDING);
     assert!(POST_VIEW_SIZE == post_process::POST_VIEW_SIZE);
-    assert!(PostProcessSceneTexture::Depth.binding() == post_process::PostProcessSceneTexture::Depth.binding());
-    assert!(PostProcessSceneTexture::Normals.binding() == post_process::PostProcessSceneTexture::Normals.binding());
-    assert!(PostProcessSceneTexture::Velocity.binding() == post_process::PostProcessSceneTexture::Velocity.binding());
+    assert!(
+        PostProcessSceneTexture::Depth.binding()
+            == post_process::PostProcessSceneTexture::Depth.binding()
+    );
+    assert!(
+        PostProcessSceneTexture::Normals.binding()
+            == post_process::PostProcessSceneTexture::Normals.binding()
+    );
+    assert!(
+        PostProcessSceneTexture::Velocity.binding()
+            == post_process::PostProcessSceneTexture::Velocity.binding()
+    );
 };
 
 /// Scene texture available to a fullscreen post-process shader.
@@ -113,10 +122,20 @@ impl PostProcessShaderAsset {
         scene_inputs: PostProcessSceneInputs,
         parameters: Option<MaterialParameterLayout>,
     ) -> Result<Self, PostProcessShaderError> {
-        Self::from_interface(wgsl, ShaderInterface { custom_vertex, scene_inputs, parameters })
+        Self::from_interface(
+            wgsl,
+            ShaderInterface {
+                custom_vertex,
+                scene_inputs,
+                parameters,
+            },
+        )
     }
 
-    fn from_interface(wgsl: &str, interface: ShaderInterface) -> Result<Self, PostProcessShaderError> {
+    fn from_interface(
+        wgsl: &str,
+        interface: ShaderInterface,
+    ) -> Result<Self, PostProcessShaderError> {
         check_reflection_bounds(wgsl, &interface)?;
         Ok(Self::new(wgsl.to_owned(), interface))
     }
@@ -150,7 +169,9 @@ impl PostProcessShaderAsset {
         let asset = Self::from_interface(wgsl, interface)?;
         #[cfg(feature = "shader-reflect")]
         if inspect(wgsl)? != asset.0.interface {
-            return Err(PostProcessShaderError::Cooked("reflection differs from WGSL"));
+            return Err(PostProcessShaderError::Cooked(
+                "reflection differs from WGSL",
+            ));
         }
         Ok(asset)
     }
@@ -254,11 +275,20 @@ fn check_reflection_bounds(
     if let Some(layout) = &interface.parameters {
         let fields = layout.fields();
         if fields[0].offset() != 0
-            || fields.windows(2).any(|pair| pair[0].offset() >= pair[1].offset())
+            || fields
+                .windows(2)
+                .any(|pair| pair[0].offset() >= pair[1].offset())
             || fields.iter().map(|field| field.name().len()).sum::<usize>() > source.len()
-            || fields.iter().any(|field| field.name().chars().any(|c| c.is_whitespace() || c.is_control()))
+            || fields.iter().any(|field| {
+                field
+                    .name()
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            })
         {
-            return Err(PostProcessShaderError::Cooked("invalid uniform member names or offsets"));
+            return Err(PostProcessShaderError::Cooked(
+                "invalid uniform member names or offsets",
+            ));
         }
     }
     Ok(())

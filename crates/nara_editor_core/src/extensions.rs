@@ -33,7 +33,9 @@ impl TryFrom<String> for EditorExtensionId {
     fn try_from(id: String) -> Result<Self, Self::Error> {
         let valid = id.contains('.')
             && id.split('.').all(|part| {
-                part.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                part.as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
                     && part
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))

@@ -1,6 +1,6 @@
+use naga::TypeInner;
 #[cfg(feature = "shader-reflect")]
 use naga::{AddressSpace, Binding, BuiltIn, ImageClass, ShaderStage};
-use naga::TypeInner;
 #[cfg(feature = "shader-reflect")]
 use nara_render_core::material::shader::has_exact_entry_points;
 use nara_shader_build::wgsl::parse_wgsl;

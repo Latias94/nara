@@ -511,7 +511,9 @@ mod tests {
 
     #[test]
     fn extensions_share_a_command_key_across_menu_palette_and_dispatch() {
-        use crate::blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack};
+        use crate::blueprints::{
+            compile_editor_blueprint, editor_text_cache, with_workbench_stack,
+        };
         use nara_editor_core::{EditorExtensionBundle, EditorExtensionId};
 
         with_workbench_stack(|| {
@@ -545,7 +547,13 @@ mod tests {
             .unwrap();
             let ws = app.workspace.as_ref();
             let menus = menu_bar_items(ws, false, false, false);
-            let tools = menus.as_list().unwrap().last().unwrap().as_object().unwrap();
+            let tools = menus
+                .as_list()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_object()
+                .unwrap();
             assert_eq!(tools.get("label").unwrap().as_str(), Some("Tools"));
             assert_eq!(ids(tools.get("items").unwrap()), BTreeSet::from([key]));
             let rows = palette_items(&mut app.palette_index, "drops", ws, false, false, false);

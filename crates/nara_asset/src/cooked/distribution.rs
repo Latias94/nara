@@ -163,7 +163,12 @@ impl DistributionRootV1 {
             Ok(())
         };
         if let Some(policy) = self.patch_policy {
-            row(&mut bytes, Kind::PatchPolicy as u32, SECTION_FLAG_REQUIRED, 5)?;
+            row(
+                &mut bytes,
+                Kind::PatchPolicy as u32,
+                SECTION_FLAG_REQUIRED,
+                5,
+            )?;
             bytes.extend_from_slice(&policy.priority.to_le_bytes());
             bytes.push(policy.mode as u8);
         }
@@ -251,8 +256,7 @@ impl DistributionRootV1 {
                 });
                 data.finish()?;
             } else if kind == Kind::Tombstones as u32 {
-                if data.remaining() > MAX_NPAK_ENTRIES * 32
-                    || !data.remaining().is_multiple_of(32)
+                if data.remaining() > MAX_NPAK_ENTRIES * 32 || !data.remaining().is_multiple_of(32)
                 {
                     return Err(Invalid("tombstone length"));
                 }

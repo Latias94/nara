@@ -371,6 +371,8 @@ fn resolve_manifest_delivery(
         web_static_dir,
         web_boot_module,
         extra_files,
+        default_preset,
+        presets,
     } = delivery;
     let mut index = None;
     let mut resolve = |field, values: Vec<_>| {
@@ -398,6 +400,8 @@ fn resolve_manifest_delivery(
         web_static_dir,
         web_boot_module,
         extra_files,
+        default_preset,
+        presets,
     })
 }
 

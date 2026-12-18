@@ -13,12 +13,10 @@ use super::{
     Material3dHooks, Material3dOptions, MaterialLayoutTier, bindings::MAX_CUSTOM_BINDINGS,
     compile_material_3d,
 };
+#[cfg(feature = "shader-reflect")]
+use nara_render_frame::material::{MAX_MATERIAL_PARAMETERS, MaterialUniformField};
 use nara_render_frame::material::{
     MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
-};
-#[cfg(feature = "shader-reflect")]
-use nara_render_frame::material::{
-    MAX_MATERIAL_PARAMETERS, MaterialUniformField,
 };
 
 const MAGIC: [u8; 4] = *b"NM3S";

@@ -1,7 +1,7 @@
 use super::*;
 use crate::material::sprite_asset::sprite_material_declaration;
 
-const HOOK: &str = include_str!("../../../fixtures/sprite_hook.wgsl");
+const HOOK: &str = include_str!("../../../fixtures/sprite_hook.txt");
 const FIXTURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sprite_shader_fixture.ns2s"));
 
 fn decode(bytes: &[u8]) -> Result<MaterialShaderArtifact, CookedSpriteShaderError> {
@@ -13,7 +13,10 @@ fn decodes_the_cooked_sprite_hook_and_abi() {
     let artifact = decode(FIXTURE).unwrap();
     assert_eq!(artifact.user_source(), HOOK);
     assert_eq!(artifact.interface_digest(), *SPRITE_INTERFACE);
-    assert_eq!(artifact.digest(), *blake3::hash(artifact.source().as_bytes()).as_bytes());
+    assert_eq!(
+        artifact.digest(),
+        *blake3::hash(artifact.source().as_bytes()).as_bytes()
+    );
 }
 
 #[test]
@@ -34,11 +37,20 @@ fn rejects_bad_magic_version_and_reserved_bits() {
 
 #[test]
 fn rejects_truncated_trailing_and_out_of_bounds_sources() {
-    assert_eq!(decode(&FIXTURE[..HEADER_BYTES - 1]), Err(CookedSpriteShaderError::Header));
-    assert_eq!(decode(&FIXTURE[..FIXTURE.len() - 1]), Err(CookedSpriteShaderError::SourceLength));
+    assert_eq!(
+        decode(&FIXTURE[..HEADER_BYTES - 1]),
+        Err(CookedSpriteShaderError::Header)
+    );
+    assert_eq!(
+        decode(&FIXTURE[..FIXTURE.len() - 1]),
+        Err(CookedSpriteShaderError::SourceLength)
+    );
     let mut trailing = FIXTURE.to_vec();
     trailing.push(0);
-    assert_eq!(decode(&trailing), Err(CookedSpriteShaderError::SourceLength));
+    assert_eq!(
+        decode(&trailing),
+        Err(CookedSpriteShaderError::SourceLength)
+    );
 
     let mut bytes = FIXTURE[..HEADER_BYTES].to_vec();
     bytes[8..12].copy_from_slice(&0_u32.to_le_bytes());
@@ -54,7 +66,9 @@ fn rejects_truncated_trailing_and_out_of_bounds_sources() {
     bytes[HEADER_BYTES..HEADER_BYTES + HOOK.len()].copy_from_slice(HOOK.as_bytes());
     assert!(matches!(
         decode(&bytes),
-        Err(CookedSpriteShaderError::Shader(ShaderCompileError::SourceLimit(_)))
+        Err(CookedSpriteShaderError::Shader(
+            ShaderCompileError::SourceLimit(_)
+        ))
     ));
 }
 
@@ -62,7 +76,10 @@ fn rejects_truncated_trailing_and_out_of_bounds_sources() {
 fn rejects_non_utf8_before_assembly() {
     let mut bytes = FIXTURE.to_vec();
     bytes[HEADER_BYTES] = 0xff;
-    assert!(matches!(decode(&bytes), Err(CookedSpriteShaderError::Utf8(_))));
+    assert!(matches!(
+        decode(&bytes),
+        Err(CookedSpriteShaderError::Utf8(_))
+    ));
 }
 
 #[test]

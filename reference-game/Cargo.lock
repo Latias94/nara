@@ -2263,6 +2263,7 @@ dependencies = [
  "nara_ecs",
  "nara_input",
  "nara_net",
+ "nara_pbr_shader",
  "nara_physics2d",
  "nara_physics3d",
  "nara_picking",
@@ -2277,6 +2278,7 @@ dependencies = [
  "nara_scene",
  "nara_ui",
  "nara_window",
+ "nara_world_3d",
 ]
 
 [[package]]
@@ -2469,6 +2471,38 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "nara_gpu_driven_3d"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_render_core",
+ "nara_render_settings",
+ "nara_shader_build",
+ "wgpu",
+]
+
+[[package]]
+name = "nara_ibl_3d"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_pbr_shader",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_render_shaders",
+ "nara_shader_build",
+ "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]
@@ -2688,7 +2722,30 @@ dependencies = [
 name = "nara_render_3d"
 version = "0.1.0"
 dependencies = [
+ "bitflags 2.13.2",
+ "blake3",
+ "bytemuck",
+ "js-sys",
+ "naga",
+ "nara_animation",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_gpu_driven_3d",
+ "nara_ibl_3d",
  "nara_pbr_shader",
+ "nara_post_process",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_render_shaders",
+ "nara_scene",
+ "nara_shader_build",
+ "nara_window",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wesl",
+ "wgpu",
 ]
 
 [[package]]
@@ -2722,6 +2779,7 @@ name = "nara_render_data"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",
@@ -2910,6 +2968,21 @@ dependencies = [
  "web-sys",
  "windows-sys 0.101.0",
  "winit",
+]
+
+[[package]]
+name = "nara_world_3d"
+version = "0.1.0"
+dependencies = [
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_pbr_shader",
+ "nara_render_3d",
+ "nara_render_data",
+ "nara_scene",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

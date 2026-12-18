@@ -9,7 +9,9 @@ use nara_asset::{
 };
 
 fn id(index: u8) -> AssetId {
-    format!("0193f300-657f-7000-8000-{index:012}").parse().unwrap()
+    format!("0193f300-657f-7000-8000-{index:012}")
+        .parse()
+        .unwrap()
 }
 
 fn patch() -> DistributionRootV1 {
@@ -147,12 +149,8 @@ mod mounts {
     fn auxiliary_tombstones_leave_the_primary_visible_and_a_later_tie_can_restore() {
         let key = AssetProductRef::named(id(1), "thumbnail").unwrap();
         let product = |bytes: &[u8]| {
-            let entry = NpakInput::for_product(
-                key,
-                NpakEntryKind::Raw,
-                bytes,
-                NpakCompression::None,
-            );
+            let entry =
+                NpakInput::for_product(key, NpakEntryKind::Raw, bytes, NpakCompression::None);
             let bytes = encode_npak_with_paths(&[entry], &[]).unwrap();
             RuntimeAssetSource::from_npak_bytes(bytes).unwrap()
         };
@@ -161,11 +159,7 @@ mod mounts {
             priority: 1,
         };
         let mut mount = OverlayAssetBackend::new(product(b"old"), [1; 32]);
-        mount.mount_layer(
-            pack(&[(1, "player.png", b"primary")]),
-            policy,
-            [key].into(),
-        );
+        mount.mount_layer(pack(&[(1, "player.png", b"primary")]), policy, [key].into());
         let path = AssetPath::new("player.png").unwrap();
         assert_eq!(mount.resolve_path(&path), Some(id(1)));
         assert_eq!(mount.read_asset(id(1), None).unwrap(), b"primary");

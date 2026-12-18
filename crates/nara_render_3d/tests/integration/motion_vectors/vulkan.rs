@@ -13,10 +13,9 @@ use nara_core::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
     Camera3d, CameraLightingCut3d, Gpu3dPass, Mesh3d, MotionVectors3d, MsaaSamples, MultiMesh3d,
-    MultiMesh3dInstance, MultiMesh3dInstances,
-    Projection3d, Render3dCorePlugin, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
-    RenderLayers, SkinnedMesh, StandardMaterial, TemporalJitter3d, ViewJitter3d, ViewJitters3d,
-    geometry, halton_2_3,
+    MultiMesh3dInstance, MultiMesh3dInstances, Projection3d, Render3dCorePlugin, Render3dShared,
+    RenderFeature3d, RenderFeature3dPrepare, RenderLayers, SkinnedMesh, StandardMaterial,
+    TemporalJitter3d, ViewJitter3d, ViewJitters3d, geometry, halton_2_3,
 };
 #[cfg(feature = "shader-reflect")]
 use nara_render_3d::{Material3d, Material3dOptions, MaterialLayoutTier};

@@ -387,7 +387,9 @@ mod distribution {
             reference: AssetProductRef,
             expected: Option<NpakEntryKind>,
         ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-            self.lookup(reference, |backend| backend.read_product(reference, expected))
+            self.lookup(reference, |backend| {
+                backend.read_product(reference, expected)
+            })
         }
 
         fn read_resident(
@@ -395,7 +397,9 @@ mod distribution {
             reference: AssetProductRef,
             expected: Option<NpakEntryKind>,
         ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-            self.lookup(reference, |backend| backend.read_resident(reference, expected))
+            self.lookup(reference, |backend| {
+                backend.read_resident(reference, expected)
+            })
         }
 
         fn probe_resident(
@@ -404,7 +408,9 @@ mod distribution {
             expected: Option<NpakEntryKind>,
         ) -> Result<(), AssetLoadError> {
             self.lookup(reference, |backend| {
-                backend.residency(reference, expected).into_result(reference)
+                backend
+                    .residency(reference, expected)
+                    .into_result(reference)
             })
         }
 
@@ -428,9 +434,10 @@ mod distribution {
         }
 
         fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
-            let (index, id) = self.layers().enumerate().find_map(|(index, (source, _))| {
-                source.resolve_path(path).map(|id| (index, id))
-            })?;
+            let (index, id) = self
+                .layers()
+                .enumerate()
+                .find_map(|(index, (source, _))| source.resolve_path(path).map(|id| (index, id)))?;
             // A pathless higher layer can replace or delete the indexed primary.
             let key = AssetProductRef::primary(id);
             for (source, deleted) in self.layers().take(index + 1) {
@@ -448,7 +455,8 @@ mod distribution {
         }
 
         fn supports_path_lookup(&self) -> bool {
-            self.layers().any(|(source, _)| source.supports_path_lookup())
+            self.layers()
+                .any(|(source, _)| source.supports_path_lookup())
         }
 
         fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {

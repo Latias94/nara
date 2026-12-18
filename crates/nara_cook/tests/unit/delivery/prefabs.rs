@@ -167,9 +167,13 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
         .read_kind(PNG.parse().unwrap(), NpakEntryKind::Image)
         .unwrap();
     assert_eq!(&image[..4], b"NIMG");
-    let shader = pack.read_kind(SHADER.parse().unwrap(), NpakEntryKind::Shader).unwrap();
+    let shader = pack
+        .read_kind(SHADER.parse().unwrap(), NpakEntryKind::Shader)
+        .unwrap();
     assert!(shader.starts_with(b"NS2S"));
-    let material = pack.read_kind(MATERIAL.parse().unwrap(), NpakEntryKind::Material).unwrap();
+    let material = pack
+        .read_kind(MATERIAL.parse().unwrap(), NpakEntryKind::Material)
+        .unwrap();
     let binding = nara_render_2d::material::SpriteMaterialAsset::from_cooked(&material)
         .unwrap()
         .bind_cooked_shader(&shader)

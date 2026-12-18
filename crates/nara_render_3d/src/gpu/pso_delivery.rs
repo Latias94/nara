@@ -158,9 +158,9 @@ impl Gpu3dPass {
         for &row in manifest.entries() {
             #[cfg(not(feature = "shader-reflect"))]
             if let Some(reference) = row.custom_shader
-                && preloaded.get(&reference).is_none_or(|shader| {
-                    Some(shader.compiled().digest()) != row.shader_digest
-                })
+                && preloaded
+                    .get(&reference)
+                    .is_none_or(|shader| Some(shader.compiled().digest()) != row.shader_digest)
             {
                 continue;
             }

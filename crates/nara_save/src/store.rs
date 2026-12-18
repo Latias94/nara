@@ -1,9 +1,9 @@
+#[cfg(any(unix, windows))]
+use std::sync::{Arc, Mutex};
 use std::{
     any::{Any, TypeId},
     collections::BTreeMap,
 };
-#[cfg(any(unix, windows))]
-use std::sync::{Arc, Mutex};
 
 use nara_reflect::Schema;
 

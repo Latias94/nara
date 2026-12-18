@@ -15,7 +15,9 @@ use nara_pbr_shader::{
     stock_shader_digest,
 };
 use nara_render_2d::material::SpriteMaterialAsset;
-use nara_render_frame::shader::{PostProcessShaderAsset, PostProcessShaderLoader, wesl_library_fingerprint};
+use nara_render_frame::shader::{
+    PostProcessShaderAsset, PostProcessShaderLoader, wesl_library_fingerprint,
+};
 
 use super::{
     DeliveryError, ExportTarget, MATERIAL, ProjectTrust, SHADER, cook_project,
@@ -115,7 +117,9 @@ fn read_shaders(bytes: Vec<u8>) -> [String; 2] {
     let archive = NpakArchive::from_bytes(bytes).unwrap();
     assert_eq!(archive.entries().len(), 6);
     assert!(archive.entry(SHARED_MODULE.parse().unwrap()).is_none());
-    let shader = archive.read_kind(SHADER.parse().unwrap(), NpakEntryKind::Shader).unwrap();
+    let shader = archive
+        .read_kind(SHADER.parse().unwrap(), NpakEntryKind::Shader)
+        .unwrap();
     assert!(shader.starts_with(b"NS2S"));
     let material = archive
         .read_kind(MATERIAL.parse().unwrap(), NpakEntryKind::Material)
@@ -125,9 +129,17 @@ fn read_shaders(bytes: Vec<u8>) -> [String; 2] {
         .bind_cooked_shader(&shader)
         .unwrap();
     let sprite = binding.generation().shader().user_source().to_owned();
-    let cooked_post = archive.read_kind(POST_SHADER.parse().unwrap(), NpakEntryKind::PostProcessShader).unwrap();
+    let cooked_post = archive
+        .read_kind(
+            POST_SHADER.parse().unwrap(),
+            NpakEntryKind::PostProcessShader,
+        )
+        .unwrap();
     assert!(cooked_post.starts_with(b"NPPS"));
-    let post = PostProcessShaderAsset::from_cooked(&cooked_post).unwrap().wgsl().to_owned();
+    let post = PostProcessShaderAsset::from_cooked(&cooked_post)
+        .unwrap()
+        .wgsl()
+        .to_owned();
     for shader in [&sprite, &post] {
         assert!(!shader.contains("import "), "{shader}");
         assert!(!shader.contains("@if"), "{shader}");
@@ -219,7 +231,9 @@ fn cook_discovers_and_validates_post_process_wgsl_as_an_entry_shader() {
     let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
     let report = cook().unwrap();
     let archive = NpakArchive::from_bytes(fs::read(&report.archive).unwrap()).unwrap();
-    let bytes = archive.read_kind(id, NpakEntryKind::PostProcessShader).unwrap();
+    let bytes = archive
+        .read_kind(id, NpakEntryKind::PostProcessShader)
+        .unwrap();
     assert!(bytes.starts_with(b"NPPS"));
     let asset = PostProcessShaderAsset::from_cooked(&bytes).unwrap();
     assert_eq!(asset.wgsl(), shader);

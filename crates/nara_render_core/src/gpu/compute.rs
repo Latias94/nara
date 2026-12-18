@@ -15,11 +15,11 @@ use super::{
     GpuContext, GpuEpoch, GpuMap, GpuSubmission, GpuWorkStatus, WgpuImageOutput, WgpuRenderError,
     device::{capture_gpu_errors, scoped_gpu_error},
 };
+#[cfg(feature = "shader-reflect")]
+use crate::shader::wgsl::{parse_wgsl, validate_wgsl};
 use crate::{
     ComputeBindingKind, ComputeBindingReflection, ComputeEntryReflection, ComputeStorageAccess,
 };
-#[cfg(feature = "shader-reflect")]
-use crate::shader::wgsl::{parse_wgsl, validate_wgsl};
 
 /// A whole-buffer storage or uniform binding owned by one GPU epoch.
 #[derive(Debug, Clone)]

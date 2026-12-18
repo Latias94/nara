@@ -27,7 +27,8 @@ pub use declaration::{Material2dDeclaration, MaterialTextureDeclaration};
 pub use library::{Material2dBinding, Material2dGeneration, MaterialShaderInput};
 #[cfg(feature = "shader-reflect")]
 pub use library::{
-    Material2dLibrary, MaterialShaderInputObservation, MaterialUpdateError, PreparedMaterial2dUpdate,
+    Material2dLibrary, MaterialShaderInputObservation, MaterialUpdateError,
+    PreparedMaterial2dUpdate,
 };
 pub use nara_asset::image::{AddressMode, FilterMode, SamplerDescriptor};
 #[cfg(feature = "material")]
@@ -43,13 +44,13 @@ pub(crate) use runtime_loader::register_sprite_material_loader;
 pub use runtime_loader::{
     SpriteMaterialBindingAsset, SpriteMaterialLoader, SpriteMaterialLoaderError,
 };
-#[cfg(feature = "material")]
-pub use shader::{
-    __STOCK_QUAD_SHADER_SOURCE, __STOCK_VIEW_UNIFORM_BYTES, CookedSpriteShaderError, MaterialShaderArtifact,
-    ShaderCompileError,
-};
 #[cfg(feature = "shader-reflect")]
 pub use shader::encode_cooked_sprite_shader;
+#[cfg(feature = "material")]
+pub use shader::{
+    __STOCK_QUAD_SHADER_SOURCE, __STOCK_VIEW_UNIFORM_BYTES, CookedSpriteShaderError,
+    MaterialShaderArtifact, ShaderCompileError,
+};
 #[cfg(all(
     feature = "material-authoring",
     feature = "shader-wesl",
@@ -76,10 +77,10 @@ pub mod prelude {
     #[cfg(feature = "material")]
     pub use crate::material::{
         Material2dBinding, Material2dDeclaration, Material2dGeneration, MaterialBindingError,
-        MaterialBindings, MaterialDeclarationError, MaterialParameterKind,
-        MaterialParameterLayout, MaterialParameterValue, MaterialParameterValues,
-        MaterialParameters, MaterialShaderArtifact, MaterialTextureDeclaration,
-        MaterialUniformField, ShaderCompileError,
+        MaterialBindings, MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
+        MaterialParameterValue, MaterialParameterValues, MaterialParameters,
+        MaterialShaderArtifact, MaterialTextureDeclaration, MaterialUniformField,
+        ShaderCompileError,
     };
     #[cfg(feature = "shader-reflect")]
     pub use crate::material::{Material2dLibrary, MaterialUpdateError, PreparedMaterial2dUpdate};

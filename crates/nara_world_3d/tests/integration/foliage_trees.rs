@@ -693,10 +693,9 @@ fn tree_wind_material_reuses_the_shipping_vertex_hook() {
     assert!(source.compiled().hooks().vertex_displace);
     #[cfg(feature = "shader-reflect")]
     {
-        let cooked = nara_render_3d::Material3dShaderAsset::from_cooked(
-            &source.encode_cooked().unwrap(),
-        )
-        .unwrap();
+        let cooked =
+            nara_render_3d::Material3dShaderAsset::from_cooked(&source.encode_cooked().unwrap())
+                .unwrap();
         assert!(cooked.compiled().hooks().vertex_displace);
         assert_eq!(source.compiled().digest(), cooked.compiled().digest());
     }

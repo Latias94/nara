@@ -22,7 +22,10 @@ fn nm3s_archive(bytes: &[u8]) -> (RuntimeAssetSource, AssetId) {
         )],
     )
     .unwrap();
-    (RuntimeAssetSource::from_npak_bytes(archive.into_inner()).unwrap(), id)
+    (
+        RuntimeAssetSource::from_npak_bytes(archive.into_inner()).unwrap(),
+        id,
+    )
 }
 
 #[cfg(feature = "shader-reflect")]

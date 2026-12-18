@@ -5,12 +5,12 @@ use crate::material::{
     MAX_MATERIAL_PARAMETERS, MaterialParameterKind, MaterialParameterLayout, MaterialUniformField,
 };
 
+#[cfg(any(test, feature = "shader-reflect"))]
+use super::check_reflection_bounds;
 use super::{
     MAX_SHADER_SOURCE_BYTES, PostProcessSceneInputs, PostProcessShaderError, ShaderInterface,
     check_source_size,
 };
-#[cfg(any(test, feature = "shader-reflect"))]
-use super::check_reflection_bounds;
 
 pub(super) const MAGIC: &[u8; 4] = b"NPPS";
 const FORMAT_VERSION: u8 = 1;
@@ -41,11 +41,22 @@ pub(super) fn encode(
     interface: &ShaderInterface,
 ) -> Result<Vec<u8>, PostProcessShaderError> {
     check_reflection_bounds(wgsl, interface)?;
-    let fields = interface.parameters.as_ref().map_or(&[][..], |layout| layout.fields());
-    let size = interface.parameters.as_ref().map_or(0, |layout| layout.byte_size());
-    let mut flags = CUSTOM_VERTEX * u8::from(interface.custom_vertex)
-        | VIEW_UNIFORM * u8::from(interface.scene_inputs.view_uniform);
-    for (present, bit) in interface.scene_inputs.textures.into_iter().zip(SCENE_TEXTURES) {
+    let fields = interface
+        .parameters
+        .as_ref()
+        .map_or(&[][..], |layout| layout.fields());
+    let size = interface
+        .parameters
+        .as_ref()
+        .map_or(0, |layout| layout.byte_size());
+    let mut flags = (CUSTOM_VERTEX * u8::from(interface.custom_vertex))
+        | (VIEW_UNIFORM * u8::from(interface.scene_inputs.view_uniform));
+    for (present, bit) in interface
+        .scene_inputs
+        .textures
+        .into_iter()
+        .zip(SCENE_TEXTURES)
+    {
         flags |= bit * u8::from(present);
     }
     let mut bytes = Vec::with_capacity(HEADER_BYTES + wgsl.len() + blake3::OUT_LEN);
@@ -55,8 +66,9 @@ pub(super) fn encode(
     bytes.extend_from_slice(&size.to_le_bytes());
     bytes.extend_from_slice(wgsl.as_bytes());
     for field in fields {
-        let tag = KINDS.iter().position(|&kind| kind == field.kind())
-            .ok_or(PostProcessShaderError::Cooked("unsupported uniform member type"))?;
+        let tag = KINDS.iter().position(|&kind| kind == field.kind()).ok_or(
+            PostProcessShaderError::Cooked("unsupported uniform member type"),
+        )?;
         bytes.push(tag as u8);
         bytes.extend_from_slice(&field.offset().to_le_bytes());
         bytes.extend_from_slice(&(field.name().len() as u32).to_le_bytes());
@@ -73,9 +85,11 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(&str, ShaderInterface), PostProces
     if !bytes.starts_with(MAGIC) || bytes.len() > MAX_BYTES {
         return Err(Cooked("invalid envelope magic or size"));
     }
-    let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()
+    let (body, digest) = bytes
+        .split_last_chunk::<{ blake3::OUT_LEN }>()
         .ok_or(Cooked("missing content digest"))?;
-    let (header, contents) = body.split_first_chunk::<HEADER_BYTES>()
+    let (header, contents) = body
+        .split_first_chunk::<HEADER_BYTES>()
         .ok_or(Cooked("truncated envelope header"))?;
     if header[4] != FORMAT_VERSION || header[5] != ABI_VERSION {
         return Err(Cooked("unsupported envelope or ABI version"));
@@ -91,7 +105,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(&str, ShaderInterface), PostProces
     if count > MAX_MATERIAL_PARAMETERS || (count == 0) != (uniform_size == 0) {
         return Err(Cooked("invalid uniform size or member count"));
     }
-    let (wgsl, metadata) = contents.split_at_checked(source_len)
+    let (wgsl, metadata) = contents
+        .split_at_checked(source_len)
         .ok_or(Cooked("truncated WGSL source"))?;
     if metadata.len() > source_len + count * FIELD_HEADER_BYTES {
         return Err(Cooked("uniform members exceed envelope bounds"));
@@ -101,14 +116,17 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(&str, ShaderInterface), PostProces
     }
     let wgsl = std::str::from_utf8(wgsl)?;
     let parameters = decode_parameters(metadata, count, uniform_size)?;
-    Ok((wgsl, ShaderInterface {
-        custom_vertex: flags & CUSTOM_VERTEX != 0,
-        scene_inputs: PostProcessSceneInputs {
-            textures: SCENE_TEXTURES.map(|bit| flags & bit != 0),
-            view_uniform: flags & VIEW_UNIFORM != 0,
+    Ok((
+        wgsl,
+        ShaderInterface {
+            custom_vertex: flags & CUSTOM_VERTEX != 0,
+            scene_inputs: PostProcessSceneInputs {
+                textures: SCENE_TEXTURES.map(|bit| flags & bit != 0),
+                view_uniform: flags & VIEW_UNIFORM != 0,
+            },
+            parameters,
         },
-        parameters,
-    }))
+    ))
 }
 
 fn decode_parameters(
@@ -120,13 +138,23 @@ fn decode_parameters(
 
     let mut fields = Vec::with_capacity(count);
     for index in 0..count {
-        let (header, contents) = metadata.split_first_chunk::<FIELD_HEADER_BYTES>()
+        let (header, contents) = metadata
+            .split_first_chunk::<FIELD_HEADER_BYTES>()
             .ok_or(Cooked("truncated uniform member"))?;
-        let kind = *KINDS.get(usize::from(header[0])).ok_or(Cooked("unknown uniform member type"))?;
+        let kind = *KINDS
+            .get(usize::from(header[0]))
+            .ok_or(Cooked("unknown uniform member type"))?;
         let offset = u32::from_le_bytes(header[1..5].try_into().unwrap());
         let name_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
-        let (name, rest) = contents.split_at_checked(name_len).ok_or(Cooked("truncated uniform member name"))?;
-        fields.push(MaterialUniformField::new(format!("field.{index}"), std::str::from_utf8(name)?, kind, offset)?);
+        let (name, rest) = contents
+            .split_at_checked(name_len)
+            .ok_or(Cooked("truncated uniform member name"))?;
+        fields.push(MaterialUniformField::new(
+            format!("field.{index}"),
+            std::str::from_utf8(name)?,
+            kind,
+            offset,
+        )?);
         metadata = rest;
     }
     if !metadata.is_empty() {
@@ -162,7 +190,10 @@ struct Params { scale: vec3f, alpha: f32 };
         ];
         let interface = ShaderInterface {
             custom_vertex: false,
-            scene_inputs: PostProcessSceneInputs { textures: [true, false, false], view_uniform: false },
+            scene_inputs: PostProcessSceneInputs {
+                textures: [true, false, false],
+                view_uniform: false,
+            },
             parameters: Some(MaterialParameterLayout::new(fields, 16).unwrap()),
         };
         encode(WGSL, &interface).unwrap()
@@ -208,7 +239,10 @@ struct Params { scale: vec3f, alpha: f32 };
             let mut damaged = bytes.clone();
             damaged[index] = value;
             update_digest(&mut damaged);
-            assert!(PostProcessShaderAsset::from_cooked(&damaged).is_err(), "byte {index}");
+            assert!(
+                PostProcessShaderAsset::from_cooked(&damaged).is_err(),
+                "byte {index}"
+            );
         }
     }
 
@@ -218,6 +252,11 @@ struct Params { scale: vec3f, alpha: f32 };
         let mut bytes = product();
         bytes[6] ^= CUSTOM_VERTEX;
         update_digest(&mut bytes);
-        assert!(matches!(PostProcessShaderAsset::from_cooked(&bytes), Err(PostProcessShaderError::Cooked("reflection differs from WGSL"))));
+        assert!(matches!(
+            PostProcessShaderAsset::from_cooked(&bytes),
+            Err(PostProcessShaderError::Cooked(
+                "reflection differs from WGSL"
+            ))
+        ));
     }
 }
