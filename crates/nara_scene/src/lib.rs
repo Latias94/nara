@@ -7,8 +7,10 @@ extern crate self as nara_scene;
 pub mod cook;
 #[cfg(feature = "cooked")]
 pub mod cooked;
+mod pool;
 #[cfg(feature = "cooked")]
 use nara_scene_data::prefab_identity;
+pub use pool::{EntityPool, EntityPoolConfig, PoolKey, PoolStats};
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "authoring")]
@@ -94,6 +96,7 @@ pub mod prelude {
     pub use crate::authoring::{SceneDocument, SceneEntity};
     #[cfg(feature = "cooked")]
     pub use crate::cooked::{CookedRegistry, CookedScene};
+    pub use crate::pool::{EntityPool, EntityPoolConfig, PoolKey, PoolStats};
     pub use crate::spatial::{
         GlobalTransform2d, GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform2d,
         Transform3d,

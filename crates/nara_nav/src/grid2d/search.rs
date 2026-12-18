@@ -1,0 +1,209 @@
+use super::{
+    BinaryHeap, DEFAULT_COST, DIRECTIONS, GridCell, GridNav2d, IVec2, Layout, Reverse, diagonal,
+    step_cost,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridPathOptions {
+    pub diagonal: bool,
+    pub area_mask: u32,
+    /// Maximum number of non-goal nodes taken from the frontier for expansion.
+    pub max_expansions: usize,
+    /// Keep only endpoints and turns, preserving the traversed cells and cost.
+    pub smooth: bool,
+}
+
+impl Default for GridPathOptions {
+    fn default() -> Self {
+        Self {
+            diagonal: true,
+            area_mask: u32::MAX,
+            max_expansions: usize::MAX,
+            smooth: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridPath2d {
+    /// Includes both endpoints, or a single cell when start equals goal.
+    pub cells: Vec<GridCell>,
+    pub total_cost: u64,
+    pub expansions: usize,
+}
+
+impl GridNav2d {
+    pub fn find_path_astar(
+        &self,
+        start: GridCell,
+        goal: GridCell,
+        options: GridPathOptions,
+    ) -> Option<GridPath2d> {
+        self.search(start, goal, options, false)
+    }
+
+    /// Jump Point Search for uniform 8-way terrain. Mixed costs and cardinal
+    /// movement use the same A* frontier with single-cell neighbors.
+    pub fn find_path_jps(
+        &self,
+        start: GridCell,
+        goal: GridCell,
+        options: GridPathOptions,
+    ) -> Option<GridPath2d> {
+        self.search(start, goal, options, true)
+    }
+
+    fn search(
+        &self,
+        start: GridCell,
+        goal: GridCell,
+        options: GridPathOptions,
+        jumps: bool,
+    ) -> Option<GridPath2d> {
+        let mask = options.area_mask;
+        if !self.is_walkable(start, mask) || !self.is_walkable(goal, mask) {
+            return None;
+        }
+        let start_index = self.layout.index(start)?;
+        let mut minimum = DEFAULT_COST;
+        let mut jumps = jumps && options.diagonal;
+        if self.custom_costs != 0 {
+            let initial = self.cells[start_index].cost;
+            minimum = initial;
+            for cell in self.cells.iter().filter(|cell| cell.passable(mask)) {
+                minimum = minimum.min(cell.cost);
+                jumps &= cell.cost == initial;
+            }
+        }
+        let heuristic = |cell: GridCell| distance(cell, goal, minimum, options.diagonal);
+        let mut costs = vec![u64::MAX; self.cells.len()];
+        let mut parents = vec![start_index; self.cells.len()];
+        costs[start_index] = 0;
+        // The row-major index orders equal (f, h) pairs by y, then x.
+        let mut queue =
+            BinaryHeap::from([Reverse((heuristic(start), heuristic(start), start_index))]);
+        let mut expansions = 0;
+        while let Some(Reverse((estimate, remaining, index))) = queue.pop() {
+            let cost = estimate - remaining;
+            if costs[index] != cost {
+                continue;
+            }
+            let cell = self.layout.cell(index);
+            if cell == goal {
+                return Some(GridPath2d {
+                    cells: trace(self.layout, &parents, index, options.smooth),
+                    total_cost: cost,
+                    expansions,
+                });
+            }
+            if expansions == options.max_expansions {
+                return None;
+            }
+            expansions += 1;
+            let incoming = self.layout.cell(parents[index]).direction_to(cell);
+            for dir in DIRECTIONS {
+                if !options.diagonal && diagonal(dir) {
+                    continue;
+                }
+                let next = if jumps {
+                    if !self.successor(cell, incoming, dir, mask) {
+                        continue;
+                    }
+                    self.jump(cell, dir, goal, mask)
+                } else {
+                    self.step(cell, dir, mask)
+                };
+                let Some(next) = next else { continue };
+                let target = self.layout.index(next)?;
+                let candidate =
+                    cost + distance(cell, next, self.cells[target].cost, options.diagonal);
+                if candidate < costs[target] {
+                    costs[target] = candidate;
+                    parents[target] = index;
+                    let h = heuristic(next);
+                    queue.push(Reverse((candidate + h, h, target)));
+                }
+            }
+        }
+        None
+    }
+
+    // With corner cutting forbidden, a side turn is forced when the same
+    // side was blocked one cell earlier. Its forward diagonal is also a successor.
+    fn forced_side(&self, cell: GridCell, forward: IVec2, side: IVec2, mask: u32) -> bool {
+        self.is_walkable(cell.offset(side), mask)
+            && !self.is_walkable(cell.offset(side - forward), mask)
+    }
+
+    fn successor(&self, cell: GridCell, incoming: IVec2, dir: IVec2, mask: u32) -> bool {
+        if incoming == IVec2::ZERO || incoming == dir {
+            return true;
+        }
+        if diagonal(incoming) {
+            return dir == IVec2::new(incoming.x, 0) || dir == IVec2::new(0, incoming.y);
+        }
+        if incoming.dot(dir) < 0 {
+            return false;
+        }
+        let side = if diagonal(dir) { dir - incoming } else { dir };
+        self.forced_side(cell, incoming, side, mask)
+    }
+
+    fn jump(&self, mut cell: GridCell, dir: IVec2, goal: GridCell, mask: u32) -> Option<GridCell> {
+        while let Some(next) = self.step(cell, dir, mask) {
+            cell = next;
+            if cell == goal {
+                return Some(cell);
+            }
+            if diagonal(dir) {
+                // Only diagonal rays launch sub-rays, bounding recursion to one level.
+                if self.jump(cell, IVec2::new(dir.x, 0), goal, mask).is_some()
+                    || self.jump(cell, IVec2::new(0, dir.y), goal, mask).is_some()
+                {
+                    return Some(cell);
+                }
+            } else {
+                let side = IVec2::new(dir.y, dir.x);
+                if self.forced_side(cell, dir, side, mask)
+                    || self.forced_side(cell, dir, -side, mask)
+                {
+                    return Some(cell);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn distance(from: GridCell, to: GridCell, cost: u16, diagonal: bool) -> u64 {
+    let dx = u64::from(from.x.abs_diff(to.x));
+    let dy = u64::from(from.y.abs_diff(to.y));
+    let diagonals = if diagonal { dx.min(dy) } else { 0 };
+    (dx + dy - 2 * diagonals) * u64::from(cost) + diagonals * step_cost(cost, true)
+}
+
+fn trace(layout: Layout, parents: &[usize], mut index: usize, smooth: bool) -> Vec<GridCell> {
+    let mut cell = layout.cell(index);
+    let mut cells = vec![cell];
+    let mut previous = IVec2::ZERO;
+    while parents[index] != index {
+        index = parents[index];
+        let parent = layout.cell(index);
+        let dir = cell.direction_to(parent);
+        if smooth {
+            if previous == dir {
+                cells.pop();
+            }
+            cells.push(parent);
+            cell = parent;
+        } else {
+            while cell != parent {
+                cell = cell.offset(dir);
+                cells.push(cell);
+            }
+        }
+        previous = dir;
+    }
+    cells.reverse();
+    cells
+}

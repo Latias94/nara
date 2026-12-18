@@ -6,8 +6,8 @@ use std::{
 #[cfg(feature = "runtime")]
 use super::runtime::{CatalogMounts, LocaleChanged};
 use super::{
-    FormatError, LocArg, LocEntry, LocaleId, LocalizationCatalog, MAX_FORMATTED_OUTPUT_BYTES,
-    PluralCategory, locale::parent_tag, template,
+    FormatError, LocArg, LocEntry, LocaleId, LocalizationCatalog, LocalizationCatalogError,
+    MAX_FORMATTED_OUTPUT_BYTES, PluralCategory, locale::parent_tag, template,
 };
 
 /// Locale selection and lookup for headless games and ECS apps.
@@ -41,6 +41,34 @@ impl Localization {
         let previous = self.catalogs.insert(catalog.locale().clone(), catalog);
         self.bump_revision();
         previous
+    }
+
+    /// Adds a pack to the registered catalogs. Within its locale, incoming entries
+    /// override existing keys and incoming fallbacks take priority. Mounted assets
+    /// still win during lookup. A limit error leaves the original catalog intact.
+    pub fn merge_locale_catalog(
+        &mut self,
+        other: LocalizationCatalog,
+    ) -> Result<(), LocalizationCatalogError> {
+        if let Some(existing) = self.catalogs.get_mut(other.locale()) {
+            existing.overlay(other)?;
+            self.bump_revision();
+        } else {
+            self.register_catalog(other);
+        }
+        Ok(())
+    }
+
+    /// Drops the registered pack and all resolved mounts of this locale. The
+    /// active locale stays selected, so lookup immediately uses its fallbacks.
+    pub fn unload_locale(&mut self, locale: &LocaleId) -> bool {
+        let removed = self.catalogs.remove(locale).is_some();
+        #[cfg(feature = "runtime")]
+        let removed = self.mounts.unload_locale(locale) || removed;
+        if removed {
+            self.bump_revision();
+        }
+        removed
     }
 
     #[must_use]

@@ -26,6 +26,50 @@ fn catalog(tag: &str, fallbacks: &[&str], entries: &[(&str, LocEntry)]) -> Local
 }
 
 #[test]
+fn split_packs_overlay_by_key_and_unload_to_the_default() {
+    let mut loc = Localization::new(locale("fr-CA"), locale("en"));
+    loc.register_catalog(catalog("en", &[], &[("play", text("Play"))]));
+    let base = catalog(
+        "fr",
+        &["en"],
+        &[("play", text("Jouer")), ("exit", text("Quitter"))],
+    );
+    loc.merge_locale_catalog(base.clone()).unwrap();
+    loc.merge_locale_catalog(catalog("fr", &["fr-FR"], &[("play", text("Commencer"))]))
+        .unwrap();
+    assert_eq!(loc.tr("play"), "Commencer");
+    assert_eq!(loc.tr("exit"), "Quitter");
+    assert_eq!(base.get("play"), Some(&text("Jouer")));
+    assert_eq!(
+        loc.catalog("fr").unwrap().fallbacks(),
+        &[locale("fr-FR"), locale("en")]
+    );
+    let revision = loc.revision();
+    assert!(loc.unload_locale(&locale("fr")));
+    assert!(!loc.unload_locale(&locale("fr")));
+    assert_eq!(loc.revision(), revision + 1);
+    assert_eq!(loc.tr("play"), "Play");
+    assert!(loc.try_tr("exit").is_none());
+    loc.merge_locale_catalog(base).unwrap();
+    assert_eq!(loc.tr("play"), "Jouer");
+}
+
+#[test]
+fn rejected_overlay_preserves_the_original_pack_and_revision() {
+    use nara_content::loc::{LocalizationCatalogError, MAX_FALLBACKS};
+    let mut loc = Localization::default();
+    loc.register_catalog(catalog("en", &["de"], &[("play", text("Play"))]));
+    let revision = loc.revision();
+    let pack = catalog("en", &["fr"; MAX_FALLBACKS], &[("play", text("New"))]);
+    assert_eq!(
+        loc.merge_locale_catalog(pack),
+        Err(LocalizationCatalogError::TooManyFallbacks)
+    );
+    assert_eq!(loc.revision(), revision);
+    assert_eq!(loc.tr("play"), "Play");
+}
+
+#[test]
 fn locale_tags_validate_casing_and_parent_lookup() {
     let tag = locale("ZH-hANS-cn");
     assert_eq!(tag.as_str(), "zh-Hans-CN");
@@ -961,5 +1005,16 @@ fn mounted_locale_conflicts_prefer_priority_then_product_ref_deterministically()
         assert_eq!(loc.tr("hello"), "High");
         assert!(loc.set_mount_priority(anon, 20));
         assert_eq!(loc.tr("hello"), "Anon");
+        assert!(loc.unload_locale(&locale("fr")));
+        assert!(!loc.unmount(anon));
+        assert!(!loc.unmount(handle_low));
+        assert!(!loc.unmount(handle_high));
     }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(
+        app.world()
+            .resource::<Localization>()
+            .catalog("fr")
+            .is_none()
+    );
 }

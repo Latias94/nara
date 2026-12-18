@@ -80,6 +80,21 @@ struct Mount {
     catalog: Option<LocalizationCatalog>,
 }
 
+impl CatalogMounts {
+    pub(super) fn unload_locale(&mut self, locale: &LocaleId) -> bool {
+        if self.catalogs.remove(locale).is_none() {
+            return false;
+        }
+        self.handles.retain(|_, mount| {
+            mount
+                .catalog
+                .as_ref()
+                .is_none_or(|catalog| catalog.locale() != locale)
+        });
+        true
+    }
+}
+
 impl Localization {
     /// Follows a handle after asset publication, including handles that are still loading.
     /// Equivalent to [`Self::mount_with_priority`] with priority `0`.

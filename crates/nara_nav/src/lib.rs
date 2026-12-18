@@ -15,6 +15,8 @@ pub mod debug_draw;
 mod filter;
 #[cfg(feature = "3d")]
 mod gate;
+#[cfg(feature = "2d")]
+mod grid2d;
 mod metrics;
 pub use metrics::NavStepMetrics;
 #[cfg(feature = "3d")]
@@ -59,6 +61,8 @@ pub use filter::{
 };
 #[cfg(feature = "3d")]
 pub use gate::{OffMeshLinkController3d, OffMeshLinkGateTransition};
+#[cfg(feature = "2d")]
+pub use grid2d::{FlowField2d, GridCell, GridNav2d, GridNavError, GridPath2d, GridPathOptions};
 #[cfg(feature = "3d")]
 pub use query::{
     NavMesh3dQuery, NavPath3d, NavPath3dResult, NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
@@ -89,6 +93,10 @@ pub mod prelude {
     #[cfg(feature = "bake-2d")]
     pub use crate::bake::{
         NavAreaPolygon2d, NavBake2dError, NavBake2dInput, NavBake2dSettings, bake_nav_mesh_2d,
+    };
+    #[cfg(feature = "2d")]
+    pub use crate::grid2d::{
+        FlowField2d, GridCell, GridNav2d, GridNavError, GridPath2d, GridPathOptions,
     };
     #[cfg(feature = "2d")]
     pub use crate::{

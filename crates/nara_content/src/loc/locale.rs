@@ -11,7 +11,19 @@ const MAX_LOCALE_BYTES: usize = 63;
 ///
 /// Supports language, extlang, script, region, variant, extension and private-use subtags.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    any(feature = "authoring", feature = "cooked"),
+    derive(serde::Serialize),
+    serde(transparent)
+)]
 pub struct LocaleId(String);
+
+#[cfg(any(feature = "authoring", feature = "cooked"))]
+impl<'de> serde::Deserialize<'de> for LocaleId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("expected a well-formed ASCII language tag of at most {MAX_LOCALE_BYTES} bytes")]

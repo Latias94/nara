@@ -11,7 +11,8 @@ pub use csv::CsvError;
 /// Common content types with authoring and runtime APIs enabled by their respective features.
 pub mod prelude {
     pub use crate::loc::{
-        LocArg, LocEntry, LocaleId, Localization, LocalizationCatalog, PluralCategory,
+        LocArg, LocEntry, LocaleAssetMap, LocaleAssetOverrides, LocaleFontMap, LocaleId,
+        Localization, LocalizationCatalog, PluralCategory, is_rtl_locale,
     };
     #[cfg(feature = "runtime")]
     pub use crate::loc::{LocaleChanged, LocalizationPlugin};

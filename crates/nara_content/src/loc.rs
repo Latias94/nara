@@ -1,5 +1,6 @@
 //! Authored `.loc.ron` localization catalogs, cooked `NLOC v1` binaries, and runtime locale lookup.
 
+mod assets;
 mod catalog;
 #[cfg(feature = "cooked")]
 mod cooked;
@@ -17,6 +18,7 @@ mod template;
 #[cfg(all(test, feature = "authoring"))]
 mod tests;
 
+pub use assets::{LocaleAssetMap, LocaleAssetOverrides, LocaleFontMap, is_rtl_locale};
 pub use catalog::{
     LocEntry, LocValue, LocalizationCatalog, LocalizationCatalogError, MAX_FALLBACKS,
     MAX_LOC_ENTRIES,

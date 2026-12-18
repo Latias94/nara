@@ -69,7 +69,7 @@ impl PartialEq for LocalizationCatalog {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Catalog {
     locale: LocaleId,
     fallbacks: Vec<LocaleId>,
@@ -77,6 +77,34 @@ struct Catalog {
 }
 
 impl LocalizationCatalog {
+    // Both inputs are validated. Check the combined limits before changing shared state.
+    pub(super) fn overlay(&mut self, incoming: Self) -> Result<(), LocalizationCatalogError> {
+        let mut fallbacks = incoming.fallbacks().to_vec();
+        for locale in self.fallbacks() {
+            if !fallbacks.contains(locale) {
+                fallbacks.push(locale.clone());
+            }
+        }
+        if fallbacks.len() > MAX_FALLBACKS {
+            return Err(LocalizationCatalogError::TooManyFallbacks);
+        }
+        if self.len() + incoming.len() > MAX_LOC_ENTRIES {
+            let added = incoming
+                .keys()
+                .filter(|key| self.get(key).is_none())
+                .count();
+            if self.len() + added > MAX_LOC_ENTRIES {
+                return Err(LocalizationCatalogError::TooManyEntries);
+            }
+        }
+        let catalog = Arc::make_mut(&mut self.0);
+        catalog.fallbacks = fallbacks;
+        catalog
+            .entries
+            .append(&mut Arc::unwrap_or_clone(incoming.0).entries);
+        Ok(())
+    }
+
     pub fn new(
         locale: LocaleId,
         fallbacks: Vec<LocaleId>,

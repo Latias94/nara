@@ -28,6 +28,7 @@ use thiserror::Error;
 use states::StateCadence;
 use time::FrameDrive;
 
+mod clocks;
 mod configuration;
 #[cfg(feature = "diagnostics")]
 pub mod diagnostics;
@@ -51,6 +52,9 @@ pub mod tasks;
 mod tasks;
 mod time;
 
+pub use clocks::{
+    ClockGroupId, HitstopTimer, SimulationClock, SimulationClocks, advance_simulation_clocks,
+};
 pub use execution::{ExecutionProfile, ExecutionProfileError, IntoAppObserver};
 pub use fixed_checkpoint::{
     FixedCheckpointError, FixedCheckpointRequirement, FixedEventLog, FixedSimulation,
@@ -86,6 +90,9 @@ pub use time::{
 
 /// Common app, schedule, state, and time imports for game code.
 pub mod prelude {
+    pub use crate::clocks::{
+        ClockGroupId, HitstopTimer, SimulationClock, SimulationClocks, advance_simulation_clocks,
+    };
     pub use crate::{
         App, AppExit, AppExitRequests, CoreStage,
         CoreStage::{First, FixedUpdate, Last, PostUpdate, PreUpdate, Update},

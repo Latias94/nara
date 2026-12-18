@@ -214,17 +214,18 @@ pub mod prelude {
         graph::StateTransition as AnimStateTransition, prelude::*, timeline::TimelineUpdateSet,
     };
     pub use nara_app::{
-        AddPluginsError, App, AppExit, AppExitRequests, AppRunError, CoreStage,
+        AddPluginsError, App, AppExit, AppExitRequests, AppRunError, ClockGroupId, CoreStage,
         CoreStage::{
             Extract as RenderExtract, First, FixedUpdate, Last, PostUpdate, PreUpdate, TaskUpdate,
             Update,
         },
         FixedMessage, FixedPreStep, FixedSimSet, FixedTime, FixedUpdateSet, FrameCleanup,
-        FrameIntent, FrameIntentSet, NextState, OnEnter, OnExit, Plugin, PluginCategory,
-        PluginDeclaration, PluginError, PluginGroup, PluginId, RealTime, RenderTime,
-        RuntimeInstance, RuntimeState, RuntimeTimeSettings, SimClock, StartupStage,
+        FrameIntent, FrameIntentSet, HitstopTimer, NextState, OnEnter, OnExit, Plugin,
+        PluginCategory, PluginDeclaration, PluginError, PluginGroup, PluginId, RealTime,
+        RenderTime, RuntimeInstance, RuntimeState, RuntimeTimeSettings, SimClock, SimulationClock,
+        SimulationClocks, StartupStage,
         StartupStage::Scene as Startup,
-        State, StateTransition, States, VirtualTime, in_state,
+        State, StateTransition, States, VirtualTime, advance_simulation_clocks, in_state,
     };
     #[cfg(all(feature = "asset-image-import", not(target_arch = "wasm32")))]
     pub use nara_asset::image::load_image;

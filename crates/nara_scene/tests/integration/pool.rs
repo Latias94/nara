@@ -1,0 +1,118 @@
+use nara_ecs::{Component, Disabled, Entity, World};
+use nara_scene::prelude::{EntityPool, EntityPoolConfig, PoolStats};
+
+#[derive(Component)]
+struct Tag(u32);
+
+fn spawn(world: &mut World) -> Entity {
+    world.spawn(Tag(0)).id()
+}
+
+fn pool(max_idle: usize) -> EntityPool {
+    let mut pool = EntityPool::default();
+    pool.register_pool(
+        "bullet",
+        EntityPoolConfig {
+            initial_capacity: 2,
+            max_idle,
+        },
+    );
+    pool
+}
+
+#[test]
+fn warm_entities_are_hidden_and_reuse_is_lifo_with_hooks() {
+    let mut world = World::new();
+    let mut pool = pool(2);
+    let mut ids = Vec::new();
+    assert_eq!(
+        pool.prewarm(&mut world, "bullet", 4, |world| {
+            let entity = spawn(world);
+            ids.push(entity);
+            entity
+        }),
+        2
+    );
+    assert_eq!(world.query::<&Tag>().iter(&world).count(), 0);
+    let entity = pool.acquire(
+        &mut world,
+        "bullet",
+        |_| unreachable!(),
+        |world, entity| {
+            assert!(world.get::<Disabled>(entity).is_none());
+            world.get_mut::<Tag>(entity).unwrap().0 = 3;
+        },
+    );
+    assert_eq!(entity, ids[1]);
+    assert_eq!(world.query::<&Tag>().iter(&world).count(), 1);
+    assert!(pool.release(&mut world, entity, |world, entity| {
+        world.get_mut::<Tag>(entity).unwrap().0 += 1;
+    }));
+    assert!(world.get::<Disabled>(entity).is_some());
+    assert!(!pool.release(&mut world, entity, |_, _| unreachable!()));
+    let reused = pool.acquire(&mut world, "bullet", spawn, |world, entity| {
+        assert_eq!(world.get::<Tag>(entity).unwrap().0, 4);
+    });
+    assert_eq!(reused, entity);
+    pool.clear(&mut world, "bullet");
+    assert!(world.get_entity(ids[0]).is_err());
+    assert!(world.get_entity(reused).is_ok());
+    assert_eq!(
+        pool.stats("bullet"),
+        PoolStats {
+            active: 1,
+            idle: 0,
+            total_spawns: 2,
+            total_reuses: 2,
+            total_evictions: 1
+        }
+    );
+}
+
+#[test]
+fn excess_releases_evict_and_foreign_releases_are_rejected() {
+    let mut world = World::new();
+    let mut bullets = pool(1);
+    let a = bullets.acquire(&mut world, "bullet", spawn, |world, entity| {
+        world.get_mut::<Tag>(entity).unwrap().0 = 1
+    });
+    let b = bullets.acquire(&mut world, "bullet", spawn, |_, _| {});
+    assert!(!pool(1).release(&mut world, a, |_, _| unreachable!()));
+    assert!(bullets.release(&mut world, a, |world, entity| assert_eq!(
+        world.get::<Tag>(entity).unwrap().0,
+        1
+    )));
+    assert!(bullets.release(&mut world, b, |_, _| {}));
+    assert!(world.get_entity(a).is_ok());
+    assert!(world.get_entity(b).is_err());
+    assert_eq!(bullets.stats("bullet").total_evictions, 1);
+    assert_eq!(bullets.stats("bullet").active, 0);
+}
+
+#[test]
+fn zero_idle_limit_evicts_on_release_and_never_calls_the_prewarm_factory() {
+    let mut world = World::new();
+    let mut pool = pool(0);
+    assert_eq!(pool.prewarm(&mut world, "bullet", 1, |_| unreachable!()), 0);
+    let entity = pool.acquire(&mut world, "bullet", spawn, |_, _| {});
+    assert!(pool.release(&mut world, entity, |_, _| {}));
+    assert!(world.get_entity(entity).is_err());
+    assert_eq!(pool.stats("bullet").total_evictions, 1);
+}
+
+#[test]
+fn external_despawns_free_capacity_and_stale_ids_are_skipped() {
+    let mut world = World::new();
+    let mut pool = pool(1);
+    let first = pool.acquire(&mut world, "bullet", spawn, |_, _| {});
+    pool.release(&mut world, first, |_, _| {});
+    world.despawn(first);
+    assert_eq!(pool.stats("bullet").idle, 0);
+    let second = pool.acquire(&mut world, "bullet", spawn, |_, _| {});
+    assert_ne!(first, second);
+    assert_eq!(pool.stats("bullet").total_reuses, 0);
+    world.despawn(second);
+    assert_eq!(pool.stats("bullet").active, 0);
+    assert!(!pool.release(&mut world, second, |_, _| unreachable!()));
+    assert_eq!(pool.prewarm(&mut world, "bullet", 1, spawn), 1);
+}
