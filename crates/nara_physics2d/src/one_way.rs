@@ -218,7 +218,7 @@ impl OneWayState {
                 return None;
             }
             Some((
-                colliders.get(handle(body))?,
+                colliders.get(handle(body)).filter(|c| c.is_enabled())?,
                 colliders.get(handle(platform))?,
             ))
         };

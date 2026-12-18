@@ -8,16 +8,20 @@ use bevy_ecs::{
     lifecycle::{AddEvent, RemoveEvent},
     observer::{Observer, On},
     prelude::{Component, FromWorld, RemovedComponents, World},
+    query::ArchetypeFilter,
     system::{SystemChangeTick, SystemParam},
 };
+use nara_ecs::Disabled;
+
+type Edits<'w, 's, T> = FilteredEdits<'w, 's, T, BodyFilter>;
 
 #[derive(SystemParam)]
-struct Edits<'w, 's, T: Component> {
-    changed: Query<'w, 's, (Entity, Ref<'static, T>), BodyFilter>,
+struct FilteredEdits<'w, 's, T: Component, F: ArchetypeFilter + 'static> {
+    changed: Query<'w, 's, (Entity, Ref<'static, T>), F>,
     removed: RemovedComponents<'w, 's, T>,
 }
 
-impl<T: Component> Edits<'_, '_, T> {
+impl<T: Component, F: ArchetypeFilter + 'static> FilteredEdits<'_, '_, T, F> {
     fn collect(&mut self, dirty: &mut EntityHashSet, ticks: &SystemChangeTick) -> bool {
         if let Ok(tables) = self.changed.contiguous_iter() {
             for (entities, values) in tables {
@@ -90,6 +94,7 @@ impl FromWorld for Work {
 pub(crate) struct BodyEdits<'w, 's> {
     work: Local<'s, Work>,
     membership: ResMut<'w, Membership>,
+    policy: FilteredEdits<'w, 's, PhysicsDisablePolicy2d, With<Disabled>>,
     ticks: SystemChangeTick,
     point_forces: Query<'w, 's, Entity, (BodyFilter, With<ExternalForceAtPoint2d>)>,
     rigid_body: Edits<'w, 's, RigidBody2d>,
@@ -129,6 +134,7 @@ impl BodyEdits<'_, '_> {
     ) -> impl Iterator<Item = (bool, Entity)> + '_ {
         let Work { dirty, ordered } = &mut *self.work;
         let missed = [
+            self.policy.collect(dirty, &self.ticks),
             self.rigid_body.collect(dirty, &self.ticks),
             self.entity_identity.collect(dirty, &self.ticks),
             self.tilemap_collider_order.collect(dirty, &self.ticks),

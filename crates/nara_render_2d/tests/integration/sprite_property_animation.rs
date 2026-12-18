@@ -39,6 +39,96 @@ fn clip(world: &mut World, tracks: Vec<PropertyTrack>) -> AnimationNode {
 }
 
 #[test]
+fn sprite_clip_and_override_layer_apply_and_restore_every_runtime_field() {
+    use nara_animation::AnimationPlayer;
+    use nara_core::Vec4;
+    use nara_render_2d::sprite::{SpriteAnchor, TextureRegion};
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AnimationPlugin, SpritePropertyAnimationPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let region = TextureRegion::new(Vec2::new(0.25, 0.5), Vec2::splat(0.25));
+    let tracks = [
+        ("flip_x", KeyframeValue::Bool(true)),
+        ("flip_y", KeyframeValue::Bool(false)),
+        ("layer", KeyframeValue::I64(-5)),
+        ("sort_key", KeyframeValue::I64(19)),
+        ("anchor", KeyframeValue::Vec2(Vec2::splat(0.5))),
+        (
+            "texture_region",
+            KeyframeValue::Vec4(Vec4::new(0.25, 0.5, 0.25, 0.25)),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, value)| track(SPRITE_COMPONENT_ID, name, value.clone(), value))
+    .collect();
+    let animation =
+        PropertyAnimationClip::new(CLIP_DURATION, PropertyPlaybackMode::Once, tracks, vec![])
+            .unwrap();
+    let handle = add_asset(world, animation).unwrap();
+    let rest = Sprite {
+        flip_y: true,
+        layer: 4,
+        sort_key: -3,
+        anchor: SpriteAnchor::BOTTOM_LEFT,
+        ..Default::default()
+    };
+    let animated = Sprite {
+        flip_x: true,
+        flip_y: false,
+        layer: -5,
+        sort_key: 19,
+        anchor: SpriteAnchor::TOP_RIGHT,
+        texture_region: Some(region),
+        ..rest.clone()
+    };
+    let direct = world.spawn((rest.clone(), AnimationPlayer::new(handle))).id();
+    let base = clip(
+        world,
+        vec![track(
+            Transform2d::COMPONENT_ID,
+            "z",
+            KeyframeValue::F32(0.0),
+            KeyframeValue::F32(1.0),
+        )],
+    );
+    let graph = AnimationGraph::new(
+        AnimationNode::AddLayer(AddLayerNode {
+            base: Box::new(base),
+            layer: Box::new(ClipNode::new(handle).into()),
+            mask: None,
+            mode: LayerMode::Override,
+            weight: LayerWeight::Parameter("weight".into()),
+        }),
+        [AnimParameter::new("weight", AnimParam::Float(1.0))],
+    )
+    .unwrap();
+    let graph = add_asset(world, graph).unwrap();
+    let original = [rest.clone(), rest.with_texture_region(TextureRegion::FULL)];
+    let layered = original.each_ref().map(|sprite| {
+        world
+            .spawn((sprite.clone(), AnimationGraphPlayer::new(graph)))
+            .id()
+    });
+    app.step_fixed(CLIP_DURATION).unwrap();
+    assert_eq!(app.world().get::<Sprite>(direct), Some(&animated));
+    for entity in layered {
+        assert_eq!(app.world().get::<Sprite>(entity), Some(&animated));
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .set_parameter("weight", AnimParam::Float(0.0))
+            .unwrap();
+    }
+    app.step_fixed(CLIP_DURATION).unwrap();
+    for (entity, sprite) in layered.into_iter().zip(original) {
+        assert_eq!(app.world().get::<Sprite>(entity), Some(&sprite));
+    }
+}
+
+#[test]
 fn sprite_layers_blend_from_the_live_rest_pose_and_restore_it() {
     use KeyframeValue::{Color as Tint, F32, Vec2 as Size};
 

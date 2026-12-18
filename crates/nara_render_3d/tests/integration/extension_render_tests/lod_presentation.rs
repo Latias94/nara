@@ -179,6 +179,8 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
     world.get_mut::<Transform3d>(lod).unwrap().translation.z = -2.0;
     propagate_scene(&mut world);
     let second = submit_window(&mut renderer, &world, 2);
+    // Both submissions must retain their own eligibility until presentation.
+    world.entity_mut(ordinary).remove::<Pickable3d>();
     renderer
         .passes_mut()
         .on_presented(&mut world, &first)
@@ -253,6 +255,15 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
     let input = RenderInput::capture(&world, single_target(image, [image_view]));
     let (_lease, report) = renderer.render_to_image(&world, &input).unwrap();
     let rtt = report.presented_packet(input.packet().target()).unwrap();
+    world.entity_mut(ordinary).insert(Pickable3d::Triangles);
+    let unmarked = ray_at(rtt, Vec3::NEG_X);
+    assert!(
+        state
+            .get(&world)
+            .unwrap()
+            .cast_presented(unmarked, options, RenderLayers::DEFAULT)
+            .is_none()
+    );
     let rtt_ray = ray_at(rtt, Vec3::X);
     assert_eq!(
         state

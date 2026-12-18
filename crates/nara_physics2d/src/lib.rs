@@ -129,13 +129,13 @@ pub mod prelude {
         ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, Joint2d, JointKind2d,
         JumpBuffer, JumpTimers, LockedAxes2d, MassProperties2d, OneWayCollider2d,
         OneWayPassThrough2d, Physics2dConfig, Physics2dPlugin, Physics2dSet, PhysicsArea2d,
-        PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsError2d, PhysicsInterpolation,
-        PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d, PhysicsQueryFilter2d,
-        PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter, PlatformerConfig,
-        PlatformerMovement, PointGravity2d, PointProjection2d, PreparedShape2d, RayHit2d,
-        RigidBody2d, RigidBodyMode, Sensor2d, SensorEvent2d, ShapeHit2d, TILEMAP_ONE_WAY_GROUP,
-        TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d, TilemapColliderGrid2d,
-        TilemapColliders2d, TopDownCharacter, Velocity2d,
+        PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsDisablePolicy2d, PhysicsError2d,
+        PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d,
+        PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
+        PlatformerConfig, PlatformerMovement, PointGravity2d, PointProjection2d, PreparedShape2d,
+        RayHit2d, RigidBody2d, RigidBodyMode, Sensor2d, SensorEvent2d, ShapeHit2d,
+        TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d,
+        TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin};
@@ -176,6 +176,7 @@ impl Plugin for Physics2dPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         events::install_messages(app)?;
+        app.register_fixed_checkpoint::<PhysicsDisablePolicy2d>()?;
         nara_physics::install_physics_schedule(app)?;
         #[cfg(feature = "scene-runtime")]
         nara_scene::install_tilemap_resolution(app)?;
@@ -296,6 +297,19 @@ fn setup_error(error: impl std::fmt::Display) -> PluginError {
 
 fn propagate_physics_spatial(spatial: SpatialPropagation) {
     propagate_spatial(spatial);
+}
+
+/// Controls the fixed-step lifetime of a body when [`nara_ecs::Disabled`] is added.
+/// Despawning or removing a pooled physics component always releases its native handles.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[component(summary_tick)]
+pub enum PhysicsDisablePolicy2d {
+    /// Remove the body and recreate it when enabled. This is also the default when absent.
+    #[default]
+    Retire,
+    /// Keep the body and collider out of simulation and queries. Reuse both handles on
+    /// activation, starting at the current ECS pose with the current ECS dynamics inputs.
+    Sleep,
 }
 
 /// The motion authority of a planar body. Use the same component in scenes and ECS.

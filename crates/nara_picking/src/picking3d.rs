@@ -137,6 +137,8 @@ impl RayPickQuery3d<'_, '_> {
     }
 
     /// Finds the closest hit through this exact presented view, including submitted RTT images.
+    /// Submitted meshes retain their captured pick precision and layers until the next frame.
+    /// Despawned meshes are skipped. Collider queries still use the latest fixed step.
     /// Hit points use the current local world origin, even when the presented ray uses an older one.
     ///
     /// Submitted views require [`nara_render_frame::PresentedMeshes3d`] to be initialized before the
@@ -369,6 +371,17 @@ fn dispatch_scene_picks(
         |_, _, _| {},
         |_, index, (window, seat, source), logical_position| {
             let (ray, hit) = hits.get(index)?;
+            let hit = hit?;
+            // UI routing can despawn the cached winner between the query and dispatch sets.
+            let hit = if entities.contains_spawned(hit.entity) {
+                RayPickHit3d {
+                    instance_index: windows.instance_indices.get(index).copied().flatten(),
+                    ..hit.into()
+                }
+            } else {
+                let (options, layers) = scene.camera(ray.camera);
+                scene.query.cast_presented(ray, options?, layers)?
+            };
             Some(PointerPick3d {
                 window,
                 camera: ray.camera,
@@ -376,10 +389,7 @@ fn dispatch_scene_picks(
                 seat,
                 pointer: source,
                 logical_position,
-                hit: RayPickHit3d {
-                    instance_index: windows.instance_indices.get(index).copied().flatten(),
-                    ..hit?.into()
-                },
+                hit,
             })
         },
         |camera| {

@@ -878,6 +878,49 @@ fn live_timeline_cuts_use_named_cameras_bound_entities_and_blend_overrides() {
 }
 
 #[test]
+fn cuts_without_a_3d_brain_expire_before_the_next_tick() {
+    use nara_app::SimClock;
+
+    for (clock, fresh) in [
+        (SimClock::Fixed, false),
+        (SimClock::Fixed, true),
+        (SimClock::Virtual, false),
+        (SimClock::Virtual, true),
+    ] {
+        let mut app = app();
+        app.add_plugins((AnimationPlugin, TimelinePlugin)).unwrap();
+        let world = app.world_mut().unwrap();
+        let preferred = world
+            .spawn((
+                VirtualCamera3d {
+                    priority: 1,
+                    ..Default::default()
+                },
+                Transform3d::IDENTITY,
+            ))
+            .id();
+        let cut = world
+            .spawn((VirtualCamera3d::default(), Transform3d::IDENTITY))
+            .id();
+        super::schedule_cut(world, cut, clock);
+        advance(&mut app, 0);
+        advance(&mut app, 20);
+        super::assert_cut_buffered(&app, clock);
+        let output = app
+            .world_mut()
+            .unwrap()
+            .spawn((camera(), CameraBrain3d::default()))
+            .id();
+        if fresh {
+            super::schedule_cut(app.world_mut().unwrap(), cut, clock);
+        }
+        advance(&mut app, 20);
+        let active = app.world().get::<CameraBrain3d>(output).unwrap().active();
+        assert_eq!(active, Some(if fresh { cut } else { preferred }));
+    }
+}
+
+#[test]
 fn fixed_timeline_cut_survives_batches_without_3d_presentation() {
     let mut app = app();
     app.add_plugins((AnimationPlugin, TimelinePlugin)).unwrap();

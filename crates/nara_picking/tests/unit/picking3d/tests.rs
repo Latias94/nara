@@ -654,7 +654,8 @@ fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
         AlphaMode::Opaque,
         false,
         0.0,
-    );
+    )
+    .with_pickable(Some(nara_render_frame::PresentedMeshPick3d::Triangles));
     world.resource::<PresentedMeshes3d>().publish(
         target,
         TargetMeshes::new(
@@ -697,6 +698,102 @@ fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
 }
 
 #[test]
+fn submitted_mesh_eligibility_is_frozen_but_despawn_reveals_the_next_hit() {
+    use nara_asset::model::{AlphaMode, MeshAsset, MeshAttributes};
+    use nara_core::Affine3A;
+    use nara_ecs::bevy_ecs::system::SystemState;
+    use nara_render_frame::{PresentedMeshPick3d, PresentedMeshes3d, TargetMeshes};
+
+    let mut fixture = Fixture::new();
+    let world = fixture.app.world_mut().unwrap();
+    let front = fixture.mesh;
+    let back = world.spawn(Pickable3d::Bounds).id();
+    let wall = world.spawn_empty().id();
+    let target = RenderTarget::Window(WindowId::PRIMARY);
+    let presentation = RenderPresentationStamp {
+        submission_id: Some(1.try_into().unwrap()),
+        ..fixture.presentation
+    };
+    let draw = |entity, z: f32, precision| {
+        PresentedMeshDraw::new(
+            entity,
+            test_cuboid(Vec3::splat(0.25)),
+            Affine3A::from_translation(Vec3::Z * z),
+            RenderLayers::DEFAULT,
+            AlphaMode::Opaque,
+            false,
+            0.0,
+        )
+        .with_pickable(precision)
+    };
+    // The ray crosses this triangle's bounds but misses its surface.
+    let gap = world.spawn(Pickable3d::Triangles).id();
+    let triangle = MeshAsset::new(
+        vec![
+            Vec3::new(-0.25, 1.0, 0.0),
+            Vec3::X,
+            Vec3::new(1.0, -0.25, 0.0),
+        ],
+        vec![0, 1, 2],
+        MeshAttributes::default(),
+    )
+    .unwrap();
+    let draws = vec![
+        PresentedMeshDraw::new(
+            gap,
+            std::sync::Arc::new(triangle),
+            Affine3A::from_translation(Vec3::Z * 0.875),
+            RenderLayers::DEFAULT,
+            AlphaMode::Opaque,
+            false,
+            0.0,
+        )
+        .with_pickable(Some(PresentedMeshPick3d::Triangles)),
+        draw(wall, 0.75, None),
+        draw(front, 0.5, Some(PresentedMeshPick3d::Triangles)),
+        draw(back, 0.25, Some(PresentedMeshPick3d::Bounds)),
+    ];
+    world.resource::<PresentedMeshes3d>().publish(
+        target,
+        TargetMeshes::new(
+            presentation,
+            [0.0; 3],
+            HashMap::from([(fixture.view, draws)]),
+            || true,
+        ),
+    );
+    let ray = PresentedRay3d {
+        window: WindowId::PRIMARY,
+        frame_index: presentation.frame_index,
+        presentation,
+        target,
+        camera: fixture.camera,
+        view: fixture.view,
+        ray: Ray3d::new(Vec3::Z, Vec3::NEG_Z).unwrap(),
+        raster_position: CENTER,
+        far_distance: Some(1.0),
+    };
+    let mut state = SystemState::<RayPickQuery3d>::new(world);
+    let mut pick = |world: &nara_ecs::World| {
+        state
+            .get(world)
+            .unwrap()
+            .cast_presented(ray, RayPick3d::default(), RenderLayers::DEFAULT)
+            .map(|hit| hit.entity)
+    };
+    assert_eq!(pick(world), Some(front));
+    world.entity_mut(front).remove::<Pickable3d>();
+    world.entity_mut(front).insert(RenderLayers::layer(3));
+    world.entity_mut(wall).insert(Pickable3d::Bounds);
+    world.entity_mut(gap).insert(Pickable3d::Bounds);
+    assert_eq!(pick(world), Some(front));
+    world.despawn(front);
+    assert_eq!(pick(world), Some(back));
+    world.despawn(back);
+    assert_eq!(pick(world), None);
+}
+
+#[test]
 fn consumed_edges_and_retired_geometry_do_not_pick_the_scene() {
     use ButtonTransitionPhase::{Pressed, Released};
     let mut fixture = Fixture::new();
@@ -731,6 +828,7 @@ fn consumed_edges_and_retired_geometry_do_not_pick_the_scene() {
 fn unmarked_wall_occludes_button_edges_without_a_pick_camera_and_after_camera_despawn() {
     use ButtonTransitionPhase::{Pressed, Released};
     let mut fixture = Fixture::new();
+    assert!(fixture.presentation.submission_id.is_none());
     let world = fixture.app.world_mut().unwrap();
     world.entity_mut(fixture.mesh).remove::<Pickable3d>();
     world.entity_mut(fixture.camera).remove::<RayPick3d>();

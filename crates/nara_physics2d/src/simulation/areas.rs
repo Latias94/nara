@@ -124,7 +124,7 @@ impl PhysicsWorld2d {
         exited.sort_unstable_by_key(|entry| entry.order);
         for entry in exited {
             let body = &mut self.native.bodies[entry.handle];
-            if body.is_dynamic() && body.is_sleeping() {
+            if !entry.parked && body.is_dynamic() && body.is_sleeping() {
                 body.wake_up(true);
             }
         }

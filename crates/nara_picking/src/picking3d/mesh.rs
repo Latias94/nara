@@ -7,7 +7,7 @@ use nara_asset::{
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
 use nara_ecs::{Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
 use nara_render_data::{RenderLayers, SkinnedMesh};
-use nara_render_frame::{PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d};
+use nara_render_frame::{PresentedMeshDraw, PresentedMeshPick3d, PresentedMeshes3d, PresentedRay3d};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
 
 use super::RayPickHit3d;
@@ -44,7 +44,7 @@ pub(super) struct MeshPicker<'w, 's> {
     material_assets: Option<Res<'w, Assets<Material3dAsset>>>,
     asset_server: Option<Res<'w, AssetServer>>,
     asset_states: Option<Res<'w, AssetStates>>,
-    pickable: Query<'w, 's, (Entity, &'static Pickable3d)>,
+    pickable: Query<'w, 's, &'static Pickable3d>,
     entities: &'w Entities,
     presented: Option<Res<'w, PresentedMeshes3d>>,
 }
@@ -118,7 +118,7 @@ impl MeshPicker<'_, '_> {
         if let Some((ray_info, Some(draws))) = presented {
             closest.ray = ray_info.ray;
             let candidates = draws.iter().filter_map(|draw| {
-                if !self.entities.contains(draw.entity())
+                if !self.entities.contains_spawned(draw.entity())
                     || layers.is_some_and(|layers| !draw.layers().intersects(layers.into()))
                     || !draw.covers_pixel(ray_info.raster_position)
                 {
@@ -128,8 +128,11 @@ impl MeshPicker<'_, '_> {
                     entity: draw.entity(),
                     mesh: draw.mesh(),
                     transform: draw.transform(),
-                    surface: self.surface(
-                        draw.entity(),
+                    surface: Self::surface(
+                        draw.pickable().map(|mode| match mode {
+                            PresentedMeshPick3d::Bounds => Pickable3d::Bounds,
+                            PresentedMeshPick3d::Triangles => Pickable3d::Triangles,
+                        }),
                         depth,
                         draw.alpha(),
                         draw.double_sided(),
@@ -171,8 +174,8 @@ impl MeshPicker<'_, '_> {
                         material.map(|material| &material.0),
                     )
                     .map(Material3dAsset::descriptor);
-                let surface = self.surface(
-                    entity,
+                let surface = Self::surface(
+                    self.pickable.get(entity).ok().copied(),
                     depth,
                     material.map_or(AlphaMode::Opaque, |material| material.alpha_mode),
                     material.is_some_and(|material| material.double_sided),
@@ -221,8 +224,8 @@ impl MeshPicker<'_, '_> {
                     )
                 })
                 .map(Material3dAsset::descriptor);
-            let Some(surface) = self.surface(
-                entity,
+            let Some(surface) = Self::surface(
+                self.pickable.get(entity).ok().copied(),
                 depth,
                 material.map_or(AlphaMode::Opaque, |material| material.alpha_mode),
                 material.is_some_and(|material| material.double_sided),
@@ -259,8 +262,7 @@ impl MeshPicker<'_, '_> {
     }
 
     fn surface(
-        &self,
-        entity: Entity,
+        precision: Option<Pickable3d>,
         depth: bool,
         alpha: AlphaMode,
         double_sided: bool,
@@ -268,8 +270,7 @@ impl MeshPicker<'_, '_> {
         if depth {
             return (alpha == AlphaMode::Opaque).then_some(Surface::Triangles { double_sided });
         }
-        let (_, precision) = self.pickable.get(entity).ok()?;
-        Some(match precision {
+        Some(match precision? {
             Pickable3d::Bounds => Surface::Bounds,
             Pickable3d::Triangles => Surface::Triangles { double_sided: true },
         })

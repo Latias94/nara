@@ -140,9 +140,9 @@ impl Plugin for CameraRig3dPlugin {
                         .chain()
                         .run_if(exact_step)
                         .run_if(has_rigs_or_leases),
+                    sync_lens_projection.run_if(has_brains),
+                    queue_fixed_timeline_cuts.after(TimelineUpdateSet::Commit),
                     (
-                        sync_lens_projection,
-                        queue_fixed_timeline_cuts.after(TimelineUpdateSet::Commit),
                         resample_active_brains,
                         publish_brain_poses,
                         propagate_directed_poses,

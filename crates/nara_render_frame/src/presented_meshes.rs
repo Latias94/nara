@@ -9,9 +9,17 @@ use nara_ecs::{Entity, Resource};
 
 use crate::{PresentedRay3d, RenderPresentationStamp, RenderTarget, RenderViewId};
 
-/// Geometry and material state captured for one submitted view.
+/// Pick precision captured independently of the renderer's ECS component types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentedMeshPick3d {
+    Bounds,
+    Triangles,
+}
+
+/// Geometry, material and picking state captured for one submitted view.
 pub struct PresentedMeshDraw {
     entity: Entity,
+    pickable: Option<PresentedMeshPick3d>,
     mesh: Arc<MeshAsset>,
     transform: Affine3A,
     layers: RenderLayerMask,
@@ -32,6 +40,7 @@ impl PresentedMeshDraw {
     ) -> Self {
         Self {
             entity,
+            pickable: None,
             mesh,
             transform,
             layers: layers.into(),
@@ -39,6 +48,17 @@ impl PresentedMeshDraw {
             double_sided,
             fade,
         }
+    }
+
+    /// Unmarked draws still contribute to opaque depth queries.
+    #[must_use]
+    pub fn with_pickable(mut self, precision: Option<PresentedMeshPick3d>) -> Self {
+        self.pickable = precision;
+        self
+    }
+
+    pub fn pickable(&self) -> Option<PresentedMeshPick3d> {
+        self.pickable
     }
 
     pub fn entity(&self) -> Entity {

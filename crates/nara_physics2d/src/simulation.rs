@@ -31,8 +31,8 @@ use rapier2d::prelude::{
 use crate::{
     Ccd2d, Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, ExternalImpulse2d,
     ExternalImpulseAtPoint2d, Joint2d, MassProperties2d, OneWayCollider2d, OneWayPassThrough2d,
-    PhysicsError2d, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d, Teleport2d,
-    Velocity2d,
+    PhysicsDisablePolicy2d, PhysicsError2d, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d,
+    Sensor2d, Teleport2d, Velocity2d,
     dynamics::{ConsumedImpulses, DynamicsInput},
     native_groups, native_vector,
     one_way::{OneWayPhysicsHooks, OneWayState},
@@ -232,7 +232,15 @@ impl PhysicsWorld2d {
         let gravity = native_vector(gravity);
         if self.native.gravity != gravity {
             self.native.gravity = gravity;
-            self.native.wake_up_all(true);
+            let native = &mut self.native;
+            let active: Vec<_> = native
+                .bodies
+                .iter()
+                .filter_map(|(handle, body)| body.is_enabled().then_some(handle))
+                .collect();
+            for handle in active {
+                native.wake_up(handle, true);
+            }
         }
         Ok(())
     }
@@ -262,6 +270,9 @@ impl PhysicsWorld2d {
     /// for compound shapes.
     pub fn colliders(&self) -> impl Iterator<Item = ColliderGeometry2d<'_>> {
         self.bodies.iter().filter_map(|(&entity, entry)| {
+            if entry.parked {
+                return None;
+            }
             let entry = entry.collider.as_ref()?;
             let ColliderSpec::Primitive(shape) = &entry.spec else {
                 return None;
@@ -279,6 +290,9 @@ impl PhysicsWorld2d {
     /// Iterates committed compound geometry, including sensors.
     pub fn compound_colliders(&self) -> impl Iterator<Item = CompoundColliderGeometry2d<'_>> + '_ {
         self.bodies.iter().filter_map(|(&entity, entry)| {
+            if entry.parked {
+                return None;
+            }
             let entry = entry.collider.as_ref()?;
             let ColliderSpec::Compound(spec) = &entry.spec else {
                 return None;
@@ -303,7 +317,7 @@ impl PhysicsWorld2d {
         entity: Entity,
     ) -> Option<&rapier2d::prelude::Collider> {
         let handle = self.bodies.get(&entity)?.collider.as_ref()?.handle;
-        self.native.colliders.get(handle)
+        self.native.colliders.get(handle).filter(|c| c.is_enabled())
     }
 
     /// The committed ordering key. Generated tilemap colliders use the map identity and
@@ -316,7 +330,7 @@ impl PhysicsWorld2d {
         self.bodies.get(&entity).map(|entry| entry.handle)
     }
 
-    /// The last committed world pose, including collider-only entities.
+    /// The last committed world pose, including collider-only and parked entities.
     #[must_use]
     pub fn body_pose(&self, entity: Entity) -> Option<PhysicsPose2d> {
         let body = self.native.bodies.get(self.body_handle(entity)?)?;
@@ -406,7 +420,8 @@ impl PhysicsWorld2d {
         });
         let mode = input.interpolation.copied().unwrap_or(default_mode);
         let velocity_driven = motion == RigidBodyMode::KinematicVelocity;
-        let reposition = motion.should_reposition(edited, input.teleport, mode);
+        let resumed = prior.is_some_and(|entry| entry.parked);
+        let reposition = resumed || motion.should_reposition(edited, input.teleport, mode);
         let pose = match prior_body {
             Some(body)
                 if body.body_type() == body_type
@@ -450,10 +465,23 @@ impl PhysicsWorld2d {
                     .user_data(entity.to_bits().into()),
             ),
             collider: None,
+            parked: false,
+            explicit_body: input.kind.is_some(),
             pose: PreviousPhysicsPose2d::new(local_pose),
             order,
         });
         entry.order = order;
+        entry.explicit_body = input.kind.is_some();
+        if resumed {
+            entry.parked = false;
+            entry.pose = PreviousPhysicsPose2d::new(local_pose);
+            let body = &mut self.native.bodies[entry.handle];
+            body.set_enabled(true);
+            body.wake_up(true);
+            if let Some(collider) = &entry.collider {
+                self.native.colliders[collider.handle].set_enabled(true);
+            }
+        }
         if velocity_driven {
             self.velocity_kinematics.insert(entity);
         } else {
@@ -484,7 +512,8 @@ impl PhysicsWorld2d {
         }
 
         let shape_changed = replacement.is_some();
-        let mass_changed = type_changed
+        let mass_changed = resumed
+            || type_changed
             || shape_changed
             || entry
                 .collider
@@ -557,6 +586,8 @@ impl PhysicsWorld2d {
             let order = EntityOrderKey::new(owner, identity);
             if let Some(entry) = self.joints.get_mut(&owner)
                 && entry.spec == joint
+                && self.bodies.get(&joint.first).is_some_and(|body| !body.parked)
+                && self.bodies.get(&joint.second).is_some_and(|body| !body.parked)
                 && self.native.impulse_joints.contains(entry.handle)
             {
                 entry.order = order;
@@ -584,12 +615,15 @@ impl PhysicsWorld2d {
         if joint.first == joint.second {
             return Err(PhysicsError2d::JointSameBody);
         }
-        let first = self
-            .body_handle(joint.first)
-            .ok_or(PhysicsError2d::JointBodyUnavailable(joint.first))?;
-        let second = self
-            .body_handle(joint.second)
-            .ok_or(PhysicsError2d::JointBodyUnavailable(joint.second))?;
+        let endpoint = |entity| {
+            self.bodies
+                .get(&entity)
+                .filter(|body| !body.parked)
+                .map(|body| body.handle)
+                .ok_or(PhysicsError2d::JointBodyUnavailable(entity))
+        };
+        let first = endpoint(joint.first)?;
+        let second = endpoint(joint.second)?;
         let handle = self
             .native
             .insert_impulse_joint(first, second, joint.native()?);
@@ -601,6 +635,23 @@ impl PhysicsWorld2d {
             handle,
             order,
         })
+    }
+
+    fn park_body(&mut self, entity: Entity) {
+        self.retire_character_passages(entity);
+        self.velocity_kinematics.remove(&entity);
+        let entry = self.bodies.get_mut(&entity).unwrap();
+        entry.parked = true;
+        let body = &mut self.native.bodies[entry.handle];
+        body.reset_forces(false);
+        body.reset_torques(false);
+        // Rapier sleep clears both linear and angular velocity.
+        body.sleep();
+        body.set_enabled(false);
+        if let Some(collider) = &entry.collider {
+            self.one_way.set_surface(collider.handle, None);
+            self.native.colliders[collider.handle].set_enabled(false);
+        }
     }
 
     fn retire_body(&mut self, entity: Entity) {
@@ -665,6 +716,8 @@ fn refresh_contacts(collider: &mut rapier2d::prelude::Collider) {
 #[derive(Clone)]
 struct BodyEntry {
     handle: RigidBodyHandle,
+    parked: bool,
+    explicit_body: bool,
     collider: Option<BodyCollider>,
     pose: PreviousPhysicsPose2d,
     order: BodyOrder,

@@ -9,6 +9,69 @@ use nara_render_core::{PresentedSpritePicks2d, RenderTarget};
 use std::sync::Arc;
 
 #[test]
+fn submitted_quad_eligibility_is_frozen_but_despawn_reveals_the_next_hit() {
+    use nara_render_data::Pickable2d;
+
+    let mut world = World::new();
+    let back = world.spawn(Pickable2d).id();
+    let front = world.spawn(Pickable2d).id();
+    let camera = world.spawn_empty().id();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let target = RenderTarget::Image(image.image());
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        target,
+        viewport,
+        ViewMapping2d::orthographic(Mat3::IDENTITY, 8.0, viewport).unwrap(),
+        0,
+        Some(nara_core::Color::BLACK),
+    );
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let mut targets = RenderImageTargets::default();
+    targets.insert(image);
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut builder = RenderFrameBuilder::new(source, 1, &views);
+    builder.add_image_targets(&targets);
+    let frame = builder.build().unwrap();
+    let packet = &frame.packets()[0];
+    let mut capture = PresentedTarget2d::capture(packet);
+    let draws = capture.pick_list(view.id, RenderLayers::default()).unwrap();
+    for (index, entity) in [back, front].into_iter().enumerate() {
+        draws.geometry.push(PresentedPick2d::Quad(PickQuad2d {
+            position: DrawPosition(0, index),
+            entity,
+            center: Vec2::ZERO,
+            x: Vec2::X,
+            y: Vec2::Y,
+        }));
+    }
+    let picks = PresentedSpritePicks2d::default();
+    picks.publish(packet, Some(Box::new(capture)));
+    let pick = |world: &World| {
+        picks
+            .pick_target_pixel(
+                target,
+                packet.presentation_stamp(),
+                view.id,
+                Vec2::splat(4.0),
+                world.entities(),
+            )
+            .map(|hit| hit.entity)
+    };
+    assert_eq!(pick(&world), Some(front));
+    world.entity_mut(front).remove::<Pickable2d>();
+    assert_eq!(pick(&world), Some(front));
+    world.despawn(front);
+    assert_eq!(pick(&world), Some(back));
+    world.despawn(back);
+    assert_eq!(pick(&world), None);
+}
+
+#[test]
 fn registered_image_picks_are_revoked_with_their_producer_epoch() {
     let mut world = World::new();
     let entity = world.spawn_empty().id();

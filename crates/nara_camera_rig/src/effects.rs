@@ -17,6 +17,16 @@ pub struct CameraCutReader<'w, 's> {
 }
 
 impl CameraCutReader<'_, '_> {
+    pub fn discard<const FIXED: bool>(&mut self) {
+        if FIXED {
+            if let Some(messages) = &self.fixed_messages {
+                self.fixed_cursor.clear(messages);
+            }
+        } else if let Some(messages) = &self.messages {
+            self.cursor.clear(messages);
+        }
+    }
+
     pub fn for_each<const FIXED: bool>(&mut self, mut handle: impl FnMut(CameraCut<'_>)) {
         let members = &self.members;
         let mut accept = |event: &TimelineCameraCutEvent| {

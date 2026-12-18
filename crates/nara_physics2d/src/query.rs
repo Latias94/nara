@@ -64,7 +64,7 @@ impl From<PhysicsQueryFilter2d> for SweepFilter {
 impl SweepFilter {
     pub fn includes(&self, collider: &Collider) -> bool {
         let entity = Entity::from_bits(collider.user_data as u64);
-        self.owner != Some(entity) && self.query.includes(entity)
+        collider.is_enabled() && self.owner != Some(entity) && self.query.includes(entity)
     }
 }
 
@@ -606,7 +606,7 @@ impl PhysicsWorld2d {
     ) -> T {
         let predicate = |_, collider: &Collider| {
             let entity = Entity::from_bits(collider.user_data as u64);
-            filter.includes(entity) && include(entity)
+            collider.is_enabled() && filter.includes(entity) && include(entity)
         };
         let query = self.queries(filter);
         run(query.with_filter(query.filter.predicate(&predicate)))

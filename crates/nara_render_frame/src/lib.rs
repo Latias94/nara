@@ -46,6 +46,7 @@ pub mod prelude {
 #[cfg(feature = "runtime")]
 pub mod runtime_integration {
     pub use crate::frame::build_window_overlay_frame_packet;
+    pub use crate::presented_meshes::PresentedMeshPick3d;
     pub use crate::view::{RenderExtractSet, ViewEntityTransform2d};
     pub use crate::world_pointer::{
         PresentedDepthPanels, WorldPointerHits3d, clear_presented_window_frame,
@@ -73,7 +74,9 @@ pub use prepare::{
 };
 pub use presentation::{DisplayMapping2d, DisplayRect, DisplaySampling, DisplayScale};
 #[cfg(feature = "runtime")]
-pub use presented_meshes::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
+pub use presented_meshes::{
+    PresentedMeshDraw, PresentedMeshPick3d, PresentedMeshes3d, TargetMeshes, ViewDraws,
+};
 #[cfg(feature = "runtime")]
 pub use presented_sprites::{
     PresentedSpriteGeometry2d, PresentedSpriteHit2d, PresentedSpritePicks2d, SpritePickPosition2d,
