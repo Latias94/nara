@@ -345,9 +345,116 @@ pub enum EditorPlayMode {
     Snapshot,
 }
 
-/// Stable asset roots and additional Cargo features for standalone export.
+/// An open target identifier, independent of the set of installed exporters.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(try_from = "String")]
+pub struct TargetProfileId(String);
+
+fn valid_slug(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+impl TargetProfileId {
+    pub fn new(value: impl Into<String>) -> Result<Self, &'static str> {
+        let value: String = value.into();
+        Self::try_from(value)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for TargetProfileId {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !valid_slug(&value) {
+            return Err("target profile must be a nonempty ASCII slug");
+        }
+        Ok(Self(value))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPreset {
+    pub target: TargetProfileId,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default, deserialize_with = "feature_tags")]
+    pub feature_tags: Vec<String>,
+    pub texture_profile: Option<String>,
+    pub audio_profile: Option<String>,
+    #[serde(default, deserialize_with = "segment_limit")]
+    pub max_segment_mib: Option<u32>,
+}
+
+fn feature_tags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let tags = Vec::<String>::deserialize(d)?;
+    let mut seen = BTreeSet::new();
+    if tags
+        .iter()
+        .any(|tag| tag.trim().is_empty() || !seen.insert(tag))
+    {
+        return Err(D::Error::custom("feature_tags must be nonempty and unique"));
+    }
+    Ok(tags)
+}
+
+fn segment_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let limit = Option::<u32>::deserialize(d)?;
+    if limit == Some(0) {
+        return Err(D::Error::custom("max_segment_mib must be positive"));
+    }
+    Ok(limit)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeliveryPresets {
+    pub default_preset: Option<String>,
+    pub presets: BTreeMap<String, ExportPreset>,
+}
+
+/// Carries all target choices through asset resolution as a single field.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeliveryFeatures {
+    host: Vec<String>,
+    named: DeliveryPresets,
+}
+
+impl From<Vec<String>> for DeliveryFeatures {
+    fn from(host: Vec<String>) -> Self {
+        Self {
+            host,
+            named: DeliveryPresets::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for DeliveryFeatures {
+    type Target = Vec<String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.host
+    }
+}
+
+impl std::ops::DerefMut for DeliveryFeatures {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.host
+    }
+}
+
+/// Stable asset roots and additional Cargo features for standalone export.
+/// Access named profiles as `delivery.presets` and `delivery.default_preset` via
+/// [`DeliveryPresets`]. Resolving paths into UUIDs moves them with the feature selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectDelivery<A = DeliveryAsset> {
     /// Scenes to deliver. The first scene is the entry point.
     pub scenes: Vec<A>,
@@ -358,20 +465,117 @@ pub struct ProjectDelivery<A = DeliveryAsset> {
     /// Additional roots to pack into the boot segment with the first scene.
     pub boot_assets: Vec<A>,
     /// Features added to the game binary's required features with Cargo defaults disabled.
-    pub features: Vec<String>,
+    pub features: DeliveryFeatures,
     /// Replaces `features` when exporting for the web. The binary's required features still apply.
     pub web_features: Option<Vec<String>>,
     /// A project-relative directory whose contents are copied to the root of the web bundle.
-    #[serde(deserialize_with = "web_static_directory")]
     pub web_static_dir: Option<String>,
     /// An optional ES module from `web_static_dir` with `beforeInit` and `afterInit` hooks.
-    #[serde(deserialize_with = "web_module")]
     pub web_boot_module: Option<String>,
     /// Portable project-relative files and directories copied at the same paths in host exports.
     /// Use exact-case, whitespace-free paths with forward slashes and list each subtree once.
     /// Web exports use `web_static_dir` for static content.
-    #[serde(default, deserialize_with = "desktop_extra_files")]
     pub extra_files: Vec<String>,
+}
+
+impl<A> std::ops::Deref for ProjectDelivery<A> {
+    type Target = DeliveryPresets;
+
+    fn deref(&self) -> &Self::Target {
+        &self.features.named
+    }
+}
+
+impl<A> std::ops::DerefMut for ProjectDelivery<A> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.features.named
+    }
+}
+
+impl<'de, A: Deserialize<'de>> Deserialize<'de> for ProjectDelivery<A> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
+        struct Delivery<A> {
+            #[serde(default)]
+            scenes: Vec<A>,
+            #[serde(default)]
+            pinned_baked_scenes: Vec<AssetId>,
+            #[serde(default)]
+            assets: Vec<A>,
+            #[serde(default)]
+            boot_assets: Vec<A>,
+            #[serde(default)]
+            features: Vec<String>,
+            web_features: Option<Vec<String>>,
+            #[serde(default, deserialize_with = "web_static_directory")]
+            web_static_dir: Option<String>,
+            #[serde(default, deserialize_with = "web_module")]
+            web_boot_module: Option<String>,
+            #[serde(default, deserialize_with = "desktop_extra_files")]
+            extra_files: Vec<String>,
+            default_preset: Option<String>,
+            #[serde(default)]
+            presets: BTreeMap<String, ExportPreset>,
+        }
+        let value = Delivery::<A>::deserialize(d)?;
+        if value.presets.keys().any(|name| !valid_slug(name)) {
+            return Err(D::Error::custom("invalid delivery preset name"));
+        }
+        if let Some(name) = &value.default_preset
+            && !value.presets.contains_key(name)
+        {
+            return Err(D::Error::custom(format!(
+                "unknown default_preset {name:?}"
+            )));
+        }
+        Ok(Self {
+            scenes: value.scenes,
+            pinned_baked_scenes: value.pinned_baked_scenes,
+            assets: value.assets,
+            boot_assets: value.boot_assets,
+            features: DeliveryFeatures {
+                host: value.features,
+                named: DeliveryPresets {
+                    default_preset: value.default_preset,
+                    presets: value.presets,
+                },
+            },
+            web_features: value.web_features,
+            web_static_dir: value.web_static_dir,
+            web_boot_module: value.web_boot_module,
+            extra_files: value.extra_files,
+        })
+    }
+}
+
+impl<A: serde::Serialize> serde::Serialize for ProjectDelivery<A> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        // Postcard needs every positional field. Keep existing text profiles sparse.
+        let binary = !serializer.is_human_readable();
+        let default = binary || self.default_preset.is_some();
+        let presets = binary || !self.presets.is_empty();
+        let count = 9 + usize::from(default) + usize::from(presets);
+        let mut fields = serializer.serialize_struct("ProjectDelivery", count)?;
+        fields.serialize_field("scenes", &self.scenes)?;
+        fields.serialize_field("pinned_baked_scenes", &self.pinned_baked_scenes)?;
+        fields.serialize_field("assets", &self.assets)?;
+        fields.serialize_field("boot_assets", &self.boot_assets)?;
+        fields.serialize_field("features", &self.features.host)?;
+        fields.serialize_field("web_features", &self.web_features)?;
+        fields.serialize_field("web_static_dir", &self.web_static_dir)?;
+        fields.serialize_field("web_boot_module", &self.web_boot_module)?;
+        fields.serialize_field("extra_files", &self.extra_files)?;
+        if default {
+            fields.serialize_field("default_preset", &self.default_preset)?;
+        }
+        if presets {
+            fields.serialize_field("presets", &self.presets)?;
+        }
+        fields.end()
+    }
 }
 
 impl<A> ProjectDelivery<A> {
@@ -387,7 +591,7 @@ impl<A> Default for ProjectDelivery<A> {
             pinned_baked_scenes: Vec::new(),
             assets: Vec::new(),
             boot_assets: Vec::new(),
-            features: Vec::new(),
+            features: DeliveryFeatures::default(),
             web_features: None,
             web_static_dir: None,
             web_boot_module: None,

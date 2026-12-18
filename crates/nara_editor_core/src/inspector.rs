@@ -67,6 +67,7 @@ impl InspectorPatch {
 #[derive(Clone, Default)]
 pub struct EditorRegistry {
     catalog: ComponentSchemaCatalog,
+    pub(crate) extensions: crate::extensions::Extensions,
 }
 
 impl EditorRegistry {
@@ -108,6 +109,7 @@ impl EditorRegistry {
         }
         Ok(Self {
             catalog: ComponentSchemaCatalog::from_components(schemas.into_values())?,
+            extensions: Default::default(),
         })
     }
 

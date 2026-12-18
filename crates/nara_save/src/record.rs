@@ -261,8 +261,8 @@ impl PreparedSaveCommit {
         let location = || self.key().location();
         let file = match SaveFile::parse_with_limits(previous, self.0.limits, location) {
             Ok(file) => file,
-            Err(error @ SaveError::PayloadTooLarge(_)) => return Err(error),
-            Err(_) => return Ok(None),
+            Err(SaveError::Corrupt { .. }) => return Ok(None),
+            Err(error) => return Err(error),
         };
         let rotate = match &self.0.typed {
             Some(typed) => match (typed.validate)(&file, typed.schema, self.0.limits, self.key()) {

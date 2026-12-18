@@ -1,5 +1,5 @@
 use super::*;
-use nara_editor_core::EntityPreset;
+use nara_editor_core::{EditorExtensionCommand, EditorMenuExtension, EntityPreset};
 
 pub(super) struct ActionDescriptor {
     pub(super) command: Command,
@@ -286,29 +286,66 @@ pub(super) fn preset_items(spatial: bool) -> UiValue {
 }
 
 pub(super) const GROUPS: [&str; 4] = ["File", "Edit", "View", "Project"];
+
+fn extensions(ws: Option<&Workspace>) -> impl Iterator<Item = &EditorMenuExtension> {
+    ws.into_iter()
+        .flat_map(|ws| ws.session().registry().menu_items())
+}
+
+// Keep stable row keys outside the built-in, brush and history command ranges.
+fn extension_key(item: &EditorMenuExtension) -> u64 {
+    let digest = blake3::hash(item.id.as_str().as_bytes());
+    let prefix = u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("digest prefix"));
+    (prefix & ((1 << 52) - 1)) | (1 << 52)
+}
+
+pub(super) fn extension_command(ws: &Workspace, key: u64) -> Option<EditorExtensionCommand> {
+    let mut matching = extensions(Some(ws)).filter(|item| extension_key(item) == key);
+    let item = matching.next()?;
+    // Refuse ambiguous or stale commands instead of running an unrelated handler.
+    matching.next().is_none().then(|| EditorExtensionCommand {
+        extension_id: item.id.clone(),
+        command_id: item.command_id.clone(),
+    })
+}
+
 pub(super) fn menu_bar_items(
     ws: Option<&Workspace>,
     has_drafts: bool,
     shading_enabled: bool,
     spatial: bool,
 ) -> UiValue {
-    list(GROUPS.iter().enumerate().map(|(index, group)| {
-        menu_item(
-            index as u64 + 1,
-            group,
-            ACTIONS
-                .iter()
-                .filter(|a| a.group == *group && (ws.is_none() || a.visible(spatial)))
-                .map(|a| {
-                    menu_entry(
-                        a.id,
-                        &a.live_label(ws, spatial),
-                        a.shortcut().as_deref(),
-                        a.disabled(ws, has_drafts, shading_enabled, spatial),
-                    )
-                })
-                .collect(),
-        )
+    let mut groups = GROUPS.to_vec();
+    for item in extensions(ws) {
+        if !groups.contains(&item.menu_path.as_str()) {
+            groups.push(&item.menu_path);
+        }
+    }
+    list(groups.into_iter().enumerate().map(|(index, group)| {
+        let mut entries: Vec<_> = ACTIONS
+            .iter()
+            .filter(|a| a.group == group && (ws.is_none() || a.visible(spatial)))
+            .map(|a| {
+                menu_entry(
+                    a.id,
+                    &a.live_label(ws, spatial),
+                    a.shortcut().as_deref(),
+                    a.disabled(ws, has_drafts, shading_enabled, spatial),
+                )
+            })
+            .collect();
+        let builtins = entries.len();
+        for item in extensions(ws).filter(|item| item.menu_path == group) {
+            entries.push(menu_entry(
+                extension_key(item),
+                &item.label,
+                item.shortcut.as_deref(),
+                false,
+            ));
+        }
+        // Extended groups use the in-shell menu, outside the native four-group index.
+        let first = if entries.len() == builtins { 1 } else { 1_000 };
+        menu_item(first + index as u64, group, entries)
     }))
 }
 
@@ -348,7 +385,7 @@ pub(super) fn palette_items(
     shading_enabled: bool,
     spatial: bool,
 ) -> UiValue {
-    // ACTIONS is a static registry for the lifetime of the shell.
+    // Cache static labels only. Extensions follow the active document's current registry.
     let matches = index.search(
         0,
         || {
@@ -359,26 +396,41 @@ pub(super) fn palette_items(
         },
         query,
     );
-    list(
-        matches
-            .iter()
-            .filter(|&&i| ws.is_none() || ACTIONS[i].visible(spatial))
-            .map(|&i| {
-                let a = &ACTIONS[i];
-                obj([
-                    ("id", UiValue::U64(a.id)),
-                    (
-                        "label",
-                        format!("{} · {}", a.group, a.live_label(ws, spatial)).into(),
-                    ),
-                    (
-                        "disabled",
-                        UiValue::Bool(a.disabled(ws, has_drafts, shading_enabled, spatial)),
-                    ),
-                    ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
-                ])
-            }),
-    )
+    let builtins = matches
+        .iter()
+        .filter(|&&i| ws.is_none() || ACTIONS[i].visible(spatial))
+        .map(|&i| {
+            let a = &ACTIONS[i];
+            obj([
+                ("id", UiValue::U64(a.id)),
+                (
+                    "label",
+                    format!("{} · {}", a.group, a.live_label(ws, spatial)).into(),
+                ),
+                (
+                    "disabled",
+                    UiValue::Bool(a.disabled(ws, has_drafts, shading_enabled, spatial)),
+                ),
+                ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
+            ])
+        });
+    let query = query.trim().to_lowercase();
+    let extra = extensions(ws).filter_map(|item| {
+        let label = format!("{} · {}", item.menu_path, item.label);
+        if !label.to_lowercase().contains(&query) {
+            return None;
+        }
+        Some(obj([
+            ("id", UiValue::U64(extension_key(item))),
+            ("label", label.into()),
+            ("disabled", UiValue::Bool(false)),
+            (
+                "shortcut",
+                item.shortcut.as_deref().map_or(UiValue::Null, Into::into),
+            ),
+        ]))
+    });
+    list(builtins.chain(extra))
 }
 pub(super) fn tool_to_id(tool: ToolMode) -> u64 {
     match tool {
@@ -455,6 +507,59 @@ mod tests {
                     .unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn extensions_share_a_command_key_across_menu_palette_and_dispatch() {
+        use crate::blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack};
+        use nara_editor_core::{EditorExtensionBundle, EditorExtensionId};
+
+        with_workbench_stack(|| {
+            let (project, _) = crate::workspace::fixture();
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = wgpu::Backends::empty();
+            let (mut app, _) = EditorApp::build(
+                compile_editor_blueprint().unwrap(),
+                &mut editor_text_cache(false),
+                wgpu::Instance::new(descriptor),
+                Arc::default(),
+                Some(project.path()),
+                ProjectTrust::Untrusted,
+                None,
+            )
+            .unwrap();
+            let item = EditorMenuExtension {
+                id: EditorExtensionId::new("game.menu.validate").unwrap(),
+                menu_path: "Tools".into(),
+                label: "Validate Drops".into(),
+                shortcut: Some("Ctrl+D".into()),
+                command_id: EditorExtensionId::new("game.validate-drops").unwrap(),
+            };
+            let key = extension_key(&item);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            app.extension_commands = Some(sender);
+            app.register_extensions(EditorExtensionBundle {
+                menu_items: vec![item.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+            let ws = app.workspace.as_ref();
+            let menus = menu_bar_items(ws, false, false, false);
+            let tools = menus.as_list().unwrap().last().unwrap().as_object().unwrap();
+            assert_eq!(tools.get("label").unwrap().as_str(), Some("Tools"));
+            assert_eq!(ids(tools.get("items").unwrap()), BTreeSet::from([key]));
+            let rows = palette_items(&mut app.palette_index, "drops", ws, false, false, false);
+            assert_eq!(ids(&rows), BTreeSet::from([key]));
+            assert!(app.execute_command(key, &mut Vec::new()));
+            assert_eq!(
+                receiver.try_recv().unwrap(),
+                EditorExtensionCommand {
+                    extension_id: item.id,
+                    command_id: item.command_id,
+                }
+            );
+        })
+        .unwrap();
     }
 
     #[test]

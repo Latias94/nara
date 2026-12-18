@@ -6,6 +6,7 @@ pub use collider::{Collider2dShape, ColliderProduct};
 mod document;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod editor_ipc;
+pub mod extensions;
 pub mod field_draft;
 mod inspector;
 mod models;
@@ -26,6 +27,11 @@ pub use document::{
     DocumentRevision, DocumentStamp, DocumentWorkspace, EditorCommand, EditorDocument, EditorError,
     EditorGesture, EditorSession, EntityPreset, PairedHistoryBlockReason, PairedTransactionId,
     PrefabApplyPlan, PrefabFieldOverride, SceneChangeSet, UndoActionStatus,
+};
+pub use extensions::{
+    EditorAssetAction, EditorExtensionBundle, EditorExtensionCommand, EditorExtensionError,
+    EditorExtensionId, EditorMenuExtension, EditorPanelDescriptor, EditorPanelDock,
+    EditorValidationCommand,
 };
 pub use inspector::{
     AccessState, AggregateState, BaselineDiff, CookDiagnostic, EditorRegistry, EditorRegistryError,

@@ -140,6 +140,32 @@ async fn recover_newer_revision_and_skip_redundant_write() {
 #[cfg(any(unix, windows))]
 mod native {
     #[test]
+    fn managed_slot_migrates_a_matching_same_version_hash_once() {
+        #[derive(Schema)]
+        #[schema(crate = "nara_reflect", id = "test.ManagedProgress", version = 1)]
+        struct Original {
+            level: u16,
+        }
+
+        block_on(async {
+            let config = config().with_migration(|old: Original| Ok(Progress::new(old.level, 0)));
+            let store = SaveStore::with_backend(MemorySaveBackend::default());
+            store
+                .commit_async(&config.slot, None, SaveOperationId(1), &Original { level: 3 })
+                .await
+                .unwrap();
+            let mut session = Session::new(&config, store);
+            session
+                .advance(|_| Ok(SaveOperationId(2)), false)
+                .await
+                .unwrap();
+            assert_eq!(session.view.snapshot.as_deref(), Some(&Progress::new(3, 0)));
+            assert_eq!(session.view.receipt.unwrap().revision.revision, 2);
+            session.advance(|_| unreachable!(), true).await.unwrap();
+        });
+    }
+
+    #[test]
     fn a_fresh_id_collision_cannot_confirm_an_old_payload() {
         block_on(async {
             let config = config();

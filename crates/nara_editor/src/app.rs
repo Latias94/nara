@@ -141,6 +141,9 @@ pub struct EditorApp {
     console_floating: bool,
     palette_open: bool,
     palette_index: nara_editor_core::actions::CommandPaletteIndex,
+    /// Optional channel to the host for declarative commands.
+    pub extension_commands:
+        Option<std::sync::mpsc::Sender<nara_editor_core::EditorExtensionCommand>>,
     pending_close: Option<close::PendingClose>,
     file_dialog: Option<files::FileDialog>,
     proposal_review: Option<proposals::ProposalReview>,
@@ -303,6 +306,7 @@ impl EditorApp {
             console_floating: false,
             palette_open: false,
             palette_index: Default::default(),
+            extension_commands: None,
             pending_close: None,
             file_dialog: None,
             proposal_review: None,
@@ -326,6 +330,24 @@ impl EditorApp {
                 console,
             },
         ))
+    }
+
+    /// Installs a bundle across the current project's open documents.
+    pub fn register_extensions(
+        &mut self,
+        bundle: nara_editor_core::EditorExtensionBundle,
+    ) -> anyhow::Result<()> {
+        let ws = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Missing project"))?;
+        let mut registry = ws.session().registry().clone();
+        registry.register_extensions(bundle)?;
+        for diagnostic in ws.documents.set_registry_all(registry)? {
+            ws.warn(diagnostic.to_string());
+        }
+        self.dirty_panes = PANE_BITS_ALL;
+        Ok(())
     }
 
     /// Opens an authored map for an explicit brush screenshot without editing the scene.
