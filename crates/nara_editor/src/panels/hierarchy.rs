@@ -35,7 +35,6 @@ pub struct HierarchyPanel {
     pub(crate) rebuilds: usize,
     row_to_entity: HashMap<u64, EntityUuid>,
     ordered_entities: Vec<EntityUuid>,
-    rows: Vec<UiValue>,
     snapshot: Option<(DocumentStamp, OutlinerSnapshot)>,
     query: Option<OutlinerQuery>,
     folds: HierarchyModel,
@@ -57,7 +56,6 @@ impl Default for HierarchyPanel {
             rebuilds: 0,
             row_to_entity: HashMap::new(),
             ordered_entities: Vec::with_capacity(MAX_VISIBLE_ROWS),
-            rows: Vec::with_capacity(MAX_VISIBLE_ROWS),
             snapshot: None,
             query: None,
             folds: HierarchyModel::default(),
@@ -212,41 +210,32 @@ impl HierarchyPanel {
         true
     }
 
-    // The order, indentation and icons belong to the page, independently of selection.
-    // Fret shares the immutable objects, so only clone maps whose flags actually change.
+    // The page owns row order. Selection changes only touch existing flag fields.
     fn patch_flags(
-        &mut self,
+        &self,
         store: &mut DataStore,
         state: &nara_editor_core::SelectionState,
         remote: bool,
     ) {
-        let mut changed = false;
-        for (row, &id) in self.rows.iter_mut().zip(&self.ordered_entities) {
-            let UiValue::Object(fields) = row else {
-                continue;
-            };
-            for (key, value) in [
-                ("selected", state.entities().contains(&id)),
-                ("hidden", state.hidden().contains(&id)),
-                ("locked", state.is_locked(id)),
-            ] {
-                if fields
-                    .get(key)
-                    .and_then(UiValue::as_bool)
-                    .is_some_and(|old| old != value)
-                {
-                    std::sync::Arc::make_mut(fields).insert(key.into(), UiValue::Bool(value));
-                    changed = true;
+        use fret_data::store::ValueStep::{Field, Index};
+
+        let path = store.path(if remote {
+            "nara.hierarchy.remote_rows"
+        } else {
+            "nara.hierarchy.rows"
+        });
+        for (index, &id) in self.ordered_entities.iter().enumerate() {
+            let selected = UiValue::Bool(state.entities().contains(&id));
+            let _ = store.update_in_place(path, &[Index(index), Field("selected")], selected);
+            if !remote {
+                for (key, value) in [
+                    ("hidden", state.hidden().contains(&id)),
+                    ("locked", state.is_locked(id)),
+                ] {
+                    let steps = [Index(index), Field(key)];
+                    let _ = store.update_in_place(path, &steps, UiValue::Bool(value));
                 }
             }
-        }
-        if changed {
-            let path = if remote {
-                "nara.hierarchy.remote_rows"
-            } else {
-                "nara.hierarchy.rows"
-            };
-            set_value(store, path, list(self.rows.iter().cloned()));
         }
     }
 
@@ -361,7 +350,6 @@ impl HierarchyPanel {
 
         self.row_to_entity.clear();
         self.ordered_entities.clear();
-        self.rows.clear();
         if remote {
             let waiting = if !playing && workspace.live_deltas.is_empty() {
                 Some("Start Play to inspect live runtime entities")
@@ -396,7 +384,7 @@ impl HierarchyPanel {
         let mut scanned = start.map_or(0, |p| p.scanned);
         let mut matched = start.map_or(0, |p| p.matched);
         let scan_limit = scanned + 10_000;
-        let rows = &mut self.rows;
+        let mut rows = Vec::with_capacity(MAX_VISIBLE_ROWS);
         loop {
             let budget = OutlinerScanBudget {
                 max_scanned_entities: NonZeroUsize::new(
@@ -571,13 +559,9 @@ impl HierarchyPanel {
             };
             set_bool(store, "nara.hierarchy.remote_empty", rows.is_empty());
             set_str(store, "nara.hierarchy.remote_status", status);
-            set_value(
-                store,
-                "nara.hierarchy.remote_rows",
-                list(rows.iter().cloned()),
-            );
+            set_value(store, "nara.hierarchy.remote_rows", list(rows));
         } else {
-            set_value(store, "nara.hierarchy.rows", list(rows.iter().cloned()));
+            set_value(store, "nara.hierarchy.rows", list(rows));
         }
     }
 }

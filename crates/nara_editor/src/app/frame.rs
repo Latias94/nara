@@ -283,23 +283,17 @@ impl EditorApp {
             self.workspace.is_some() && self.viewport.brushing(),
         );
         if let Some(ws) = &self.workspace {
-            let tabs: Vec<_> = ws
-                .tabs
-                .iter()
-                .enumerate()
-                .map(|(idx, tab)| {
-                    obj([
-                        ("id", UiValue::U64(idx as u64 + 1)),
-                        ("title", tab.title.as_str().into()),
-                        ("active", UiValue::Bool(idx == ws.active_tab)),
-                        (
-                            "dirty",
-                            UiValue::Bool(ws.documents.session(tab.id).is_ok_and(|s| s.is_dirty())),
-                        ),
-                    ])
-                })
-                .collect();
-            set_value(store, "nara.scene.tabs", list(tabs));
+            crate::panels::sync_indexed_rows(store, "nara.scene.tabs", ws.tabs.len(), |index| {
+                let tab = &ws.tabs[index];
+                [
+                    ("title", tab.title.as_str().into()),
+                    ("active", UiValue::Bool(index == ws.active_tab)),
+                    (
+                        "dirty",
+                        UiValue::Bool(ws.documents.session(tab.id).is_ok_and(|s| s.is_dirty())),
+                    ),
+                ]
+            });
             let crumbs = ws.prefab_stage_breadcrumbs();
             let stage_active = crumbs.len() > 1;
             set_bool(store, "nara.stage.active", stage_active);

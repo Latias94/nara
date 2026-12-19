@@ -79,6 +79,22 @@ impl EditorApp {
             self.inspector_panel.timeline_focused = id == ANIMATION;
         }
 
+        if id == ANIMATION
+            && !response.suppressed
+            && let Some(wheel @ InputEvent::Wheel { point, modifiers, .. }) = event
+            && (modifiers.ctrl || modifiers.meta)
+            && let Some([_, dy]) = wheel.scroll_delta()
+            && dy != 0.
+            && let Ok(content) = crate::blueprints::find_key(ui, "timeline-content")
+            && let Some(bounds) = ui.tree.bounds(content)
+            && (bounds.y..=bounds.y + bounds.height).contains(&point[1])
+            && self.inspector_panel.zoom_timeline(point[0] - bounds.x, dy)
+        {
+            self.panels.mark(ANIMATION);
+            commands.push(HostCommand::Redraw(ANIMATION));
+            response.consumed = true;
+        }
+
         if self.open_menu.is_some()
             && (matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape)
                 || (id != HEADER
@@ -841,7 +857,12 @@ impl EditorApp {
                             ) {
                                 self.inspector_panel
                                     .timeline_command(action, &mut ui.store, ws);
-                                mutated = true;
+                                if InspectorPanel::timeline_view_command(action) {
+                                    self.panels.mark(ANIMATION);
+                                    commands.push(HostCommand::Redraw(ANIMATION));
+                                } else {
+                                    mutated = true;
+                                }
                             }
                         }
                         "nara.assets.select" => {

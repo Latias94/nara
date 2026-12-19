@@ -2,7 +2,7 @@
 use super::*;
 use nara_editor_core::{
     AnimationTimelineCommand as Cmd, FlipbookCommand,
-    animation_timeline::{Easing, tick},
+    animation_timeline::{Easing, FrameGrid, KeySelectionEdit, TimelineView, tick},
 };
 
 #[derive(Default)]
@@ -13,7 +13,11 @@ pub(super) struct Transport {
     returning: bool,
     cancelled: bool,
     binding: Option<EntityUuid>,
-    zoom: i8,
+    view: TimelineView,
+    grid: FrameGrid,
+    multi: bool,
+    solo: bool,
+    ruler: Option<(TimelineView, f64)>,
     cursor: f64,
     source: Option<nara_core::vfs::VfsPath>,
     duration: f64,
@@ -63,14 +67,14 @@ impl Transport {
         }
     }
     fn width(&self) -> f64 {
-        640. * 2f64.powi(self.zoom.into())
+        self.view.width()
     }
     fn x(&self, time: f64) -> f64 {
-        time / self.duration.max(f64::EPSILON) * self.width()
+        self.view.x(time / self.duration.max(f64::EPSILON))
     }
     fn frame(&self) -> usize {
         if self.frames.is_empty() {
-            (self.cursor * 60. / 1000.).round() as usize
+            (self.cursor * f64::from(self.grid.fps().unwrap_or(60)) / 1000.).round() as usize
         } else {
             self.frames
                 .partition_point(|t| *t <= self.cursor as u64)
@@ -84,7 +88,8 @@ impl Transport {
             self.frame().saturating_sub(1)
         };
         if self.frames.is_empty() {
-            ((frame as f64 * 1000. / 60.).round() as u64).min(self.duration.ceil() as u64)
+            let ms = frame as f64 * 1000. / f64::from(self.grid.fps().unwrap_or(60));
+            (ms.round() as u64).min(self.duration.ceil() as u64)
         } else {
             self.frames
                 .get(frame)
@@ -94,6 +99,11 @@ impl Transport {
     }
     fn publish_clock(&self, store: &mut DataStore) {
         set_bool(store, "nara.timeline.playing", self.playing);
+        set_bool(
+            store,
+            "nara.timeline.head_visible",
+            (0.0..=self.width()).contains(&self.x(self.cursor)),
+        );
         set_value(
             store,
             "nara.timeline.head",
@@ -128,6 +138,25 @@ fn easing_label(easing: Easing, explicit: bool) -> String {
 impl InspectorPanel {
     pub(crate) const KEY_DRAG_KIND: i64 = 0x4E41_524B;
 
+    pub(crate) fn timeline_view_command(action: &str) -> bool {
+        matches!(
+            action,
+            "in" | "out" | "pan_left" | "pan_right" | "fit" | "solo" | "multi" | "snap"
+        )
+    }
+
+    pub(crate) fn zoom_timeline(&mut self, content_x: f32, dy: f32) -> bool {
+        // The track header occupies 172 dp and the diamond centre is inset 8 dp.
+        let x = content_x - 180.;
+        let view = &mut self.transport.view;
+        if !(0.0..=view.width() as f32).contains(&x) {
+            return false;
+        }
+        let before = *view;
+        let factor = (-f64::from(dy) * 0.002).exp().clamp(0.5, 2.);
+        view.zoom_at(x, factor).is_ok() && *view != before
+    }
+
     pub(crate) fn move_timeline_key(&mut self, handle: u64, local_x: f32, ws: &mut Workspace) {
         let t = &mut self.transport;
         let Some(editor) = &mut self.animation.editor else {
@@ -142,17 +171,23 @@ impl InspectorPanel {
         let Some(key_index) = editor.selected_key_index(handle - 1) else {
             return;
         };
-        let fraction = ((f64::from(local_x) - 8.) / t.width()).clamp(0., 1.);
-        let time_ms = (fraction * t.duration).round() as u64;
+        if !local_x.is_finite() {
+            return;
+        }
+        let fraction = t.view.fraction(f64::from(local_x) - 8.);
+        let target = editor.clip().duration().mul_f64(fraction);
         t.playing = false;
         t.cancelled = false;
         self.animation.refresh = true;
         self.animation.error.clear();
-        if let Err(error) = editor.apply(Cmd::MoveKey {
-            track_index,
-            key_index,
-            time_ms,
-        }) {
+        let result = t.grid.snap(target).and_then(|time| {
+            editor.apply(Cmd::MoveTo {
+                track_index,
+                key_index,
+                time: time.min(editor.clip().duration()),
+            })
+        });
+        if let Err(error) = result {
             self.animation.error = error.to_string();
             ws.warn(&self.animation.error);
         }
@@ -162,11 +197,12 @@ impl InspectorPanel {
         crate::panels::set_i64(store, "nara.timeline.drag_kind", Self::KEY_DRAG_KIND);
         animation::AnimationInspector::seed(store);
         for field in [
-            "playing", "loop", "ready", "add", "remove", "cycle", "dirty",
+            "playing", "loop", "ready", "add", "remove", "cycle", "dirty", "multi", "solo",
+            "selection", "single", "head_visible",
         ] {
             set_bool(store, &format!("nara.timeline.{field}"), false);
         }
-        for field in ["clip", "clock", "summary", "error"] {
+        for field in ["clip", "clock", "summary", "error", "grid"] {
             set_str(store, &format!("nara.timeline.{field}"), "");
         }
         set_value(store, "nara.timeline.head", UiValue::F64(0.));
@@ -251,6 +287,8 @@ impl InspectorPanel {
             };
         }
         let mut lanes = Vec::new();
+        let mut selection = 0;
+        let mut patch_lanes = false;
         let mut summary = String::from("Select a keyframe");
         let mut add = false;
         let mut cycle = false;
@@ -270,33 +308,59 @@ impl InspectorPanel {
             if !t.playing {
                 t.cursor = editor.playhead().as_secs_f64() * 1000.;
             }
-            for (index, track) in editor.track_summaries().into_iter().enumerate() {
+            selection = editor.selected_key_count();
+            let tracks = editor.track_summaries();
+            let mut projection = Vec::new();
+            for (index, track) in tracks.iter().enumerate() {
                 let active = editor.selected_track_index() == Some(index);
                 if active {
                     add = track.editable_channels > 0;
                 }
+                if t.solo && !active {
+                    continue;
+                }
+                let keys = editor.clip().tracks()[index].keyframes();
                 let mut diamonds = Vec::new();
-                for (i, key) in editor.track_keys(index).into_iter().enumerate() {
-                    let selected = active && tick(key.time) == tick(editor.playhead());
-                    if selected {
+                for (i, key) in keys.iter().enumerate() {
+                    let selected = if selection == 0 && !t.multi {
+                        active && tick(key.time) == tick(editor.playhead())
+                    } else {
+                        editor.key_selected(index, i)
+                    };
+                    if selected && active && tick(key.time) == tick(editor.playhead()) {
                         t.selected = Some(i);
-                        cycle = track.editable_easing;
+                        cycle = track.editable_easing && selection <= 1;
                         summary = format!(
                             "{} · {:?} · {} ms",
-                            easing_label(key.easing, key.explicit_tangents),
+                            easing_label(key.easing, key.tangents.is_some()),
                             key.value,
                             key.time.as_secs_f64() * 1000.
                         );
                     }
-                    diamonds.push(diamond(
-                        index,
-                        tick(key.time).as_i64() as u64,
-                        t.x(key.time.as_secs_f64() * 1000.),
-                        selected,
-                        key.time.as_secs_f64() * 1000.,
-                    ));
+                    let time = key.time.as_secs_f64() * 1000.;
+                    let x = t.x(time);
+                    if (0.0..=t.width()).contains(&x) {
+                        diamonds.push(ProjectedKey {
+                            id: tick(key.time).as_i64() as u64,
+                            x,
+                            selected,
+                            time,
+                        });
+                    }
                 }
-                lanes.push(lane(index, track.label, active, diamonds));
+                projection.push(ProjectedLane {
+                    index,
+                    label: &track.label,
+                    active,
+                    diamonds,
+                });
+            }
+            if selection > 1 || (selection > 0 && t.selected.is_none()) {
+                summary = format!("{selection} selected across all tracks");
+            }
+            patch_lanes = sync_property_lanes(store, &projection);
+            if !patch_lanes {
+                lanes.extend(projection.into_iter().map(ProjectedLane::into_value));
             }
         } else if let Some(editor) = &self.flipbook.editor
             && let Some(clip) = editor.selected_clip_name()
@@ -318,7 +382,10 @@ impl InspectorPanel {
                     add = true;
                     summary = format!("Step · Frame {i} · {ms} ms");
                 }
-                diamonds.push(diamond(0, i as u64, t.x(ms as f64), selected, ms as f64));
+                let x = t.x(ms as f64);
+                if (0.0..=t.width()).contains(&x) {
+                    diamonds.push(diamond(0, i as u64, x, selected, ms as f64));
+                }
             }
             lanes.push(lane(0, "Sprite frames".into(), true, diamonds));
         } else {
@@ -335,7 +402,18 @@ impl InspectorPanel {
         set_bool(store, "nara.timeline.ready", !name.is_empty());
         set_bool(store, "nara.timeline.loop", t.looping);
         set_bool(store, "nara.timeline.add", add);
-        set_bool(store, "nara.timeline.remove", t.selected.is_some());
+        set_bool(store, "nara.timeline.multi", t.multi);
+        set_bool(store, "nara.timeline.solo", t.solo);
+        set_bool(store, "nara.timeline.selection", selection > 0);
+        set_bool(store, "nara.timeline.single", selection <= 1 && t.selected.is_some());
+        set_bool(store, "nara.timeline.remove", selection > 0 || t.selected.is_some());
+        set_str(
+            store,
+            "nara.timeline.grid",
+            t.grid
+                .fps()
+                .map_or_else(|| "Snap off".into(), |fps| format!("{fps} fps")),
+        );
         set_bool(store, "nara.timeline.cycle", cycle);
         set_bool(
             store,
@@ -350,20 +428,24 @@ impl InspectorPanel {
             format!("{}{}", self.animation.error, self.flipbook.error),
         );
         set_value(store, "nara.timeline.width", UiValue::F64(t.width()));
-        let divisions = (t.width() / 80.) as u64;
-        set_value(
-            store,
-            "nara.timeline.ticks",
-            list((0..=divisions).map(|i| {
-                let fraction = i as f64 / divisions as f64;
-                obj([
-                    ("id", UiValue::U64(i + 1)),
-                    ("x", UiValue::F64(fraction * t.width())),
-                    ("label", format!("{:.0}", fraction * t.duration).into()),
-                ])
-            })),
-        );
-        set_value(store, "nara.timeline.lanes", list(lanes));
+        if t.ruler != Some((t.view, t.duration))
+            || store
+                .find_path("nara.timeline.ticks")
+                .and_then(|path| store.get(path))
+                .and_then(UiValue::as_list)
+                .is_none_or(|rows| rows.is_empty())
+        {
+            let divisions = (t.width() / 80.) as usize;
+            crate::panels::sync_indexed_rows(store, "nara.timeline.ticks", divisions + 1, |i| {
+                let x = i as f64 * t.width() / divisions as f64;
+                let time = t.view.fraction(x) * t.duration;
+                [("x", UiValue::F64(x)), ("label", format!("{time:.0}").into())]
+            });
+            t.ruler = Some((t.view, t.duration));
+        }
+        if !patch_lanes {
+            set_value(store, "nara.timeline.lanes", list(lanes));
+        }
         t.publish_clock(store);
     }
 
@@ -394,7 +476,7 @@ impl InspectorPanel {
             if action == "cancel" {
                 return Ok(());
             }
-        } else if !matches!(action, "save" | "in" | "out" | "loop") {
+        } else if !Self::timeline_view_command(action) && !matches!(action, "save" | "loop") {
             t.cancelled = false;
         }
         match action {
@@ -410,7 +492,33 @@ impl InspectorPanel {
                 return Ok(());
             }
             "in" | "out" => {
-                t.zoom = (t.zoom + if action == "in" { 1 } else { -1 }).clamp(-1, 4);
+                let anchor = t.x(t.cursor) as f32;
+                t.view.zoom_at(anchor, if action == "in" { 1.25 } else { 0.8 })?;
+                return Ok(());
+            }
+            "pan_left" | "pan_right" => {
+                t.view.pan(if action == "pan_left" { -120. } else { 120. })?;
+                return Ok(());
+            }
+            "fit" => {
+                t.view = TimelineView::default();
+                return Ok(());
+            }
+            "snap" => {
+                t.grid = match t.grid {
+                    FrameGrid::Free => FrameGrid::Fps24,
+                    FrameGrid::Fps24 => FrameGrid::Fps30,
+                    FrameGrid::Fps30 => FrameGrid::Fps60,
+                    FrameGrid::Fps60 => FrameGrid::Free,
+                };
+                return Ok(());
+            }
+            "multi" => {
+                t.multi = !t.multi;
+                return Ok(());
+            }
+            "solo" => {
+                t.solo = !t.solo;
                 return Ok(());
             }
             _ => t.playing = false,
@@ -427,26 +535,41 @@ impl InspectorPanel {
             }
             self.animation.error.clear();
             let track_index = editor.selected_track_index().unwrap_or_default();
+            let batch = match action {
+                "nudge_left" | "nudge_right" => Some(KeySelectionEdit::Nudge {
+                    grid: t.grid,
+                    forward: action == "nudge_right",
+                }),
+                "duplicate_selected" => Some(KeySelectionEdit::Duplicate(t.grid)),
+                "remove" if editor.selected_key_count() > 0 => Some(KeySelectionEdit::Delete),
+                _ => None,
+            };
+            if let Some(edit) = batch {
+                editor.apply(Cmd::EditSelection(edit))?;
+                t.cursor = editor.playhead().as_secs_f64() * 1000.;
+                return Ok(());
+            }
             if matches!(action, "scrub" | "move" | "add" | "value") {
                 let time = crate::panels::get_str(store, "nara.anim.time_input")
                     .unwrap_or_default()
                     .trim();
-                let time_ms = if time.is_empty() {
-                    t.cursor.round() as u64
+                let time = if time.is_empty() || action == "value" {
+                    editor.playhead()
                 } else {
-                    time.parse()?
+                    std::time::Duration::from_millis(time.parse()?)
                 };
+                let time = t.grid.snap(time)?;
                 let selected = || {
                     editor
                         .selected_key_index(tick(editor.playhead()).as_i64() as u64)
                         .ok_or_else(|| anyhow::anyhow!("Select a keyframe"))
                 };
                 let command = match action {
-                    "scrub" => Cmd::SetPlayheadMs(time_ms),
-                    "move" => Cmd::MoveKey {
+                    "scrub" => Cmd::SetPlayhead(time),
+                    "move" => Cmd::MoveTo {
                         track_index,
                         key_index: selected()?,
-                        time_ms,
+                        time,
                     },
                     "value" => {
                         let key_index = selected()?;
@@ -463,12 +586,12 @@ impl InspectorPanel {
                             value: animation::parse_value(template, input)?,
                         }
                     }
-                    _ => Cmd::InsertSampledKey {
-                        track_index,
-                        time_ms,
-                    },
+                    _ => Cmd::InsertAt { track_index, time },
                 };
                 editor.apply(command)?;
+                if matches!(action, "scrub" | "add") && !t.multi {
+                    editor.clear_key_selection();
+                }
                 t.cursor = editor.playhead().as_secs_f64() * 1000.;
                 t.returning = false;
                 set_str(store, "nara.anim.time_input", "");
@@ -477,23 +600,22 @@ impl InspectorPanel {
             }
             if let Some((track, key)) = action.split_once(':') {
                 let index = track.parse()?;
-                editor.apply(Cmd::SelectTrack(index))?;
-                if !key.is_empty() {
-                    let keys = editor.selected_track_keys();
-                    let i = editor
-                        .selected_key_index(key.parse()?)
-                        .ok_or_else(|| anyhow::anyhow!("The selected keyframe no longer exists"))?;
-                    let key = keys
-                        .get(i)
-                        .ok_or_else(|| anyhow::anyhow!("Select a keyframe"))?;
-                    editor.apply(Cmd::SetPlayhead(key.time))?;
-                    t.selected = Some(i);
-                    t.cursor = key.time.as_secs_f64() * 1000.;
-                    return Ok(());
+                if key.is_empty() {
+                    editor.apply(Cmd::SelectTrack(index))?;
+                } else {
+                    let id = key.parse()?;
+                    editor.select_key(index, id, t.multi)?;
+                    t.selected = editor.selected_key_index(id);
+                    t.cursor = editor.playhead().as_secs_f64() * 1000.;
                 }
+                return Ok(());
             }
             if let Some(time) = seek {
-                editor.apply(Cmd::SetPlayheadMs(time))?;
+                let time = t.grid.snap(std::time::Duration::from_millis(time))?;
+                editor.apply(Cmd::SetPlayhead(time))?;
+                if !t.multi {
+                    editor.clear_key_selection();
+                }
                 return Ok(());
             }
             let payload = t
@@ -534,6 +656,76 @@ impl InspectorPanel {
         Ok(())
     }
 }
+
+struct ProjectedKey {
+    id: u64,
+    x: f64,
+    selected: bool,
+    time: f64,
+}
+
+struct ProjectedLane<'a> {
+    index: usize,
+    label: &'a str,
+    active: bool,
+    diamonds: Vec<ProjectedKey>,
+}
+
+impl ProjectedLane<'_> {
+    fn into_value(self) -> UiValue {
+        let diamonds = self
+            .diamonds
+            .into_iter()
+            .map(|key| diamond(self.index, key.id, key.x, key.selected, key.time))
+            .collect();
+        lane(self.index, self.label.to_owned(), self.active, diamonds)
+    }
+
+    fn matches(&self, value: &UiValue) -> bool {
+        let Some(row) = value.as_object() else {
+            return false;
+        };
+        let Some(keys) = row.get("diamonds").and_then(UiValue::as_list) else {
+            return false;
+        };
+        row.get("id").and_then(UiValue::as_str) == Some(format!("{}:", self.index).as_str())
+            && row.get("label").and_then(UiValue::as_str) == Some(self.label)
+            && keys.len() == self.diamonds.len()
+            && keys.iter().zip(&self.diamonds).all(|(item, key)| {
+                item.as_object().and_then(|obj| obj.get("handle"))
+                    == Some(&UiValue::U64(key.id + 1))
+            })
+    }
+}
+
+// Check all row identities before publishing any scalar changes. Filtering,
+// insertion and retiming can change both nested list keys and drag handles.
+fn sync_property_lanes(store: &mut DataStore, lanes: &[ProjectedLane<'_>]) -> bool {
+    use fret_data::store::ValueStep::{Field, Index};
+
+    let path = store.path("nara.timeline.lanes");
+    let Some(rows) = store.get(path).and_then(UiValue::as_list) else {
+        return false;
+    };
+    if rows.len() != lanes.len() || !lanes.iter().zip(rows).all(|(lane, row)| lane.matches(row)) {
+        return false;
+    }
+    for (i, lane) in lanes.iter().enumerate() {
+        let active = UiValue::Bool(lane.active);
+        let _ = store.update_in_place(path, &[Index(i), Field("active")], active);
+        for (j, key) in lane.diamonds.iter().enumerate() {
+            for (field, value) in [
+                ("x", UiValue::F64(key.x)),
+                ("active", UiValue::Bool(key.selected)),
+            ] {
+                let steps = [Index(i), Field("diamonds"), Index(j), Field(field)];
+                let _ = store.update_in_place(path, &steps, value);
+            }
+        }
+    }
+    true
+}
+
 fn diamond(track: usize, index: u64, x: f64, selected: bool, time: f64) -> UiValue {
     obj([
         ("id", format!("{track}:{index}").into()),
@@ -602,4 +794,81 @@ fn duplicate_uses_the_frame_reached_during_playback() {
     assert_eq!(frames.len(), 3);
     assert_eq!(frames[1], frames[2]);
     assert_ne!(frames[0], frames[1]);
+}
+
+#[test]
+fn timeline_selection_survives_solo_zoom_snap_and_history() {
+    use crate::panels::get_bool;
+    use nara_core::vfs::VfsPath;
+    use nara_editor_core::ns_to_tick;
+
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    let asset = VfsPath::new("selection.anim.ron").unwrap();
+    std::fs::write(
+        ws.project.asset_directory().join(asset.as_str()),
+        r#"(duration_ns: 1000000000, tracks: [
+            (component: "game.Test", path: "a", keyframes: [
+                (time_ns: 100000, value: F32(1.0)), (time_ns: 200000, value: F32(2.0)),
+            ]),
+            (component: "game.Test", path: "b", keyframes: [
+                (time_ns: 200000, value: F32(3.0)), (time_ns: 500000000, value: F32(4.0)),
+            ]),
+        ])"#,
+    )
+    .unwrap();
+    ws.selected_asset = Some(asset);
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed_timeline(&mut store);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    let lanes = store.path("nara.timeline.lanes");
+    let ticks = store.path("nara.timeline.ticks");
+    let id = ns_to_tick(200_000).as_i64();
+    let ruler = store.revision(ticks);
+    for action in [format!("0:{id}"), "multi".into(), format!("1:{id}")] {
+        panel
+            .run_timeline_command(&action, &mut store, &mut ws)
+            .unwrap();
+        panel.sync_timeline(&mut store, &ws, 0., true);
+    }
+    assert_eq!(store.revision(ticks), ruler);
+    let rows = store.get(lanes).unwrap().as_list().unwrap();
+    for (i, j) in [(0usize, 1usize), (1, 0)] {
+        let keys = rows[i].as_object().unwrap()["diamonds"].as_list().unwrap();
+        assert_eq!(keys[j].as_object().unwrap()["active"], UiValue::Bool(true));
+    }
+    let before = store.value_revision();
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    assert_eq!(store.value_revision(), before);
+    assert!(panel.zoom_timeline(340., -120.));
+    assert!((panel.transport.view.x(0.25) - 160.).abs() < 1e-5);
+    panel.timeline_command("fit", &mut store, &mut ws);
+    let anchor = panel.transport.x(panel.transport.cursor);
+    for action in ["solo", "in", "snap"] {
+        panel
+            .run_timeline_command(action, &mut store, &mut ws)
+            .unwrap();
+        panel.sync_timeline(&mut store, &ws, 0., true);
+    }
+    assert!((panel.transport.x(panel.transport.cursor) - anchor).abs() < 1e-5);
+    assert_eq!(store.get(lanes).unwrap().as_list().unwrap().len(), 1);
+    assert_eq!(get_bool(&store, "nara.timeline.selection"), Some(true));
+    let original = panel.animation.editor.as_ref().unwrap().clip().clone();
+    for action in ["pan_right", "fit", "solo", "nudge_right"] {
+        panel
+            .run_timeline_command(action, &mut store, &mut ws)
+            .unwrap();
+        panel.sync_timeline(&mut store, &ws, 0., true);
+    }
+    let editor = panel.animation.editor.as_ref().unwrap();
+    assert_eq!(editor.selected_key_count(), 2);
+    let moved = editor.clip().clone();
+    for (i, j) in [(0usize, 1usize), (1, 0)] {
+        let time = moved.tracks()[i].keyframes()[j].time;
+        assert_eq!(tick(time).as_i64(), id + ns_to_tick(1_000_000_000).as_i64() / 24);
+    }
+    panel.timeline_command("undo", &mut store, &mut ws);
+    assert_eq!(panel.animation.editor.as_ref().unwrap().clip(), &original);
+    panel.timeline_command("redo", &mut store, &mut ws);
+    assert_eq!(panel.animation.editor.as_ref().unwrap().clip(), &moved);
 }

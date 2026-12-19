@@ -23,6 +23,12 @@ export theme nara_dark for StudioTokens {
         disabled = #697381
         on_accent = #102522
     }
+    scrollbar {
+        track_hover = #20282E
+        thumb = #57666F
+        thumb_hover = #89ABA9
+        thumb_dragging = #45D6BD
+    }
     accent {
         primary = #5EC8BF
         hover = #75D7CF
@@ -116,6 +122,12 @@ export theme nara_play for StudioTokens {
         muted = #7D8796
         disabled = #697381
         on_accent = #102522
+    }
+    scrollbar {
+        track_hover = #20282E
+        thumb = #57666F
+        thumb_hover = #89ABA9
+        thumb_dragging = #56DF9D
     }
     accent {
         primary = #5EC8BF

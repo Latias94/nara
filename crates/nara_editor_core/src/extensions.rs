@@ -114,6 +114,30 @@ pub struct EditorPanelDescriptor {
     pub default_dock: EditorPanelDock,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolHealth {
+    Healthy,
+    Degraded,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CachedToolDescriptorSummary {
+    pub total: u32,
+    pub enabled: u32,
+    pub invalid: u32,
+    pub untrusted_cache: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectToolStatusSnapshot {
+    pub cached_tools: CachedToolDescriptorSummary,
+    pub active_tool: Option<EditorExtensionId>,
+    pub active_health: Option<ToolHealth>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EditorExtensionBundle {

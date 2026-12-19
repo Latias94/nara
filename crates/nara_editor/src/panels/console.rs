@@ -125,16 +125,17 @@ impl ConsolePanel {
                 "GPU: awaiting timestamps".to_owned()
             },
         );
-        set_value(
+        super::sync_indexed_rows(
             store,
             "nara.profiler.passes",
-            list(summary.gpu_passes.iter().enumerate().map(|(i, p)| {
-                obj([
-                    ("id", UiValue::U64(i as u64 + 1)),
-                    ("label", p.label.as_str().into()),
-                    ("time", ms(p.gpu_ms).into()),
-                ])
-            })),
+            summary.gpu_passes.len(),
+            |index| {
+                let pass = &summary.gpu_passes[index];
+                [
+                    ("label", pass.label.as_str().into()),
+                    ("time", ms(pass.gpu_ms).into()),
+                ]
+            },
         );
         set_str(store, "nara.profiler.cpu_p50", ms(summary.p50_cpu_ms));
         set_str(store, "nara.profiler.cpu_p95", ms(summary.p95_cpu_ms));
@@ -164,21 +165,14 @@ impl ConsolePanel {
             ),
         );
         let bars = self.profiler.bars(120, 1000.0 / 60.0);
-        let rows = bars.iter().enumerate().map(|(index, bar)| {
-            obj([
-                ("id", UiValue::U64(index as u64 + 1)),
+        super::sync_indexed_rows(store, "nara.profiler.bars", bars.len(), |index| {
+            let bar = &bars[index];
+            [
                 ("height_px", UiValue::F64(f64::from(bar.height_px))),
-                (
-                    "warning",
-                    UiValue::Bool(bar.severity == ProfilerSeverity::Warn),
-                ),
-                (
-                    "over",
-                    UiValue::Bool(bar.severity == ProfilerSeverity::Over),
-                ),
-            ])
+                ("warning", UiValue::Bool(bar.severity == ProfilerSeverity::Warn)),
+                ("over", UiValue::Bool(bar.severity == ProfilerSeverity::Over)),
+            ]
         });
-        set_value(store, "nara.profiler.bars", list(rows));
     }
 
     pub fn sync(

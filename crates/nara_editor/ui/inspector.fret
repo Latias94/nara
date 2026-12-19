@@ -110,280 +110,289 @@ export component InspectorPane() {
                 )
             }
         }
-        scroll_view(key: "inspector-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
-            col(w: .fill, pad: $Studio.space.xs, gap: $Studio.space.xs) {
-                if anim_visible {
-                    AnimationTimeline()
-                } else if flipbook_visible {
-                    FlipbookDopeSheet()
-                } else if import_visible {
-                    ImportSettings()
-                } else if inspector_empty && project_open {
-                    col(w: .fill, pad: 8dp) {
-                        col(skin: DetailCardSkin) {
-                            row(w: .fill, align_y: .center, gap: 8dp) {
-                                Icon(glyph: $Icons.scene, size: 16dp, color: $Studio.text.secondary, a11y: .decorative)
-                                text(scene_path, w: 1fr, truncate: true, font_weight: 600, selectable: true)
-                            }
-                            row(w: .fill, gap: 6dp, align_y: .center) {
-                                text(scene_mode, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle,
-                                    color: $Studio.accent.text, font_size: $Studio.font.size_sm, selectable: false)
-                                text(scene_counts, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.surface.frame,
-                                    color: $Studio.text.secondary, font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
-                            }
-                            button(key: "overview-create", skin: ActionButtonSkin(accent: true), w: .fill, h: 30dp, a11y_label: "Create Entity") {
-                                on click => emit hierarchy_create()
-                                text("+ Create Entity", font_weight: 600, selectable: false)
-                            }
-                            button(key: "overview-save", skin: ActionButtonSkin(), w: .fill, h: 28dp, disabled: !scene_can_save, a11y_label: "Save Scene") {
-                                on click => emit editor_save()
-                                text("Save Scene", selectable: false)
-                            }
-                        }
-                    }
-                }
-                for item, index in inspector_rows key item.mount_key {
-                    if item.role == "section" {
-                        row(
-                            w: .fill,
-                            h: 30dp,
-                            border: { width: 1px, color: #2a3342 },
-                            pad_x: 8dp,
-                            gap: $Studio.space.xs,
-                            align_y: .center,
-                            bg: #1b212a,
-                            radius: 6dp,
-                        ) {
-                            button(w: 1fr, h: .fill, align_x: .start, align_y: .center, gap: $Studio.space.xs, a11y_label: item.label) {
-                                on click => emit inspector_toggle_section(item.id)
-                                row(w: 1fr, align_y: .center, gap: 6dp, hit: .none) {
-                                    Icon(
-                                        glyph: item.expanded ? $Icons.chevron_down : $Icons.chevron_right,
-                                        size: 12dp,
-                                        color: $Studio.text.secondary,
-                                        a11y: .decorative,
-                                    )
-                                    Icon(glyph: $Icons.layers, size: 14dp, color: $Studio.text.muted, a11y: .decorative)
-                                    text(item.label, font_weight: 600, font_size: 13dp, truncate: true, selectable: false)
-                                }
-                            }
-                            if item.kind == "collider2d" {
-                                button(key: "collider-box", skin: TabChipSkin(active: item.choice == "box"), a11y_label: "Box collider") {
-                                    on click => emit inspector_collider_2d("box")
-                                    text("Box", selectable: false)
-                                }
-                                button(key: "collider-circle", skin: TabChipSkin(active: item.choice == "circle"), a11y_label: "Circle collider") {
-                                    on click => emit inspector_collider_2d("circle")
-                                    text("Circle", selectable: false)
-                                }
-                            } else if item.subtitle != "" {
-                                text(item.subtitle, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
-                            }
-                            if item.can_remove {
-                                button(skin: ToolSkin(), a11y_label: f"Remove {item.label}") {
-                                    on click => emit inspector_remove_component(item.id)
-                                    Icon(glyph: $Icons.trash, size: 14dp, color: null, a11y: .decorative)
-                                }
-                            }
-                        }
-                        if item.kind == "collider2d" && item.overridden {
-                            row(w: .fill, gap: $Studio.space.xs) {
-                                spacer(1fr)
-                                button(key: "collider-reset", skin: ActionButtonSkin(), a11y_label: "Reset collider shape") {
-                                    on click => emit inspector_revert_field(item.id)
-                                    text("Reset", selectable: false)
-                                }
-                                if item.can_apply_prefab {
-                                    button(key: "collider-apply", skin: ActionButtonSkin(), a11y_label: "Apply collider shape to Prefab") {
-                                        on click => emit inspector_apply_prefab(item.id)
-                                        text("Apply to Prefab", selectable: false)
+        studio::StudioScrollArea(label: "Inspector", w: .fill, h: 1fr) {
+            fill viewport {
+                scroll_view(key: "inspector-scroll", w: 100%, h: 100%, axis: .y, overscroll: .contain,
+                    focusable: false, a11y_label: "Inspector") {
+                    col(w: .fill, pad: $Studio.space.xs, gap: $Studio.space.xs) {
+                        if anim_visible {
+                            AnimationTimeline()
+                        } else if flipbook_visible {
+                            FlipbookDopeSheet()
+                        } else if import_visible {
+                            ImportSettings()
+                        } else if inspector_empty && project_open {
+                            col(w: .fill, pad: 8dp) {
+                                col(skin: DetailCardSkin) {
+                                    row(w: .fill, align_y: .center, gap: 8dp) {
+                                        Icon(glyph: $Icons.scene, size: 16dp, color: $Studio.text.secondary, a11y: .decorative)
+                                        text(scene_path, w: 1fr, truncate: true, font_weight: 600, selectable: true)
+                                    }
+                                    row(w: .fill, gap: 6dp, align_y: .center) {
+                                        text(scene_mode, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle,
+                                            color: $Studio.accent.text, font_size: $Studio.font.size_sm, selectable: false)
+                                        text(scene_counts, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.surface.frame,
+                                            color: $Studio.text.secondary, font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
+                                    }
+                                    button(key: "overview-create", skin: ActionButtonSkin(accent: true), w: .fill, h: 30dp, a11y_label: "Create Entity") {
+                                        on click => emit hierarchy_create()
+                                        text("+ Create Entity", font_weight: 600, selectable: false)
+                                    }
+                                    button(key: "overview-save", skin: ActionButtonSkin(), w: .fill, h: 28dp, disabled: !scene_can_save, a11y_label: "Save Scene") {
+                                        on click => emit editor_save()
+                                        text("Save Scene", selectable: false)
                                     }
                                 }
                             }
                         }
-                    } else {
-                        col(w: .fill, h: clamp(26dp, .fit, .unbounded), pad_x: 6dp, gap: 2px) {
-                            if item.kind == "display" {
-                                text(item.label, font_size: $Studio.font.size_sm, selectable: false)
-                            } else if item.kind == "vec2" {
-                                row(w: .fill, align_y: .center, gap: 3dp) {
-                                    studio::Vec2Row(w: 1fr,
-                                        label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y,
-                                        overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
-                                    ) {
-                                        on reset => emit inspector_revert_field(item.id)
-                                    }
-                                    if item.scale {
-                                        button(key: "scale-link", skin: ToolSkin(active: item.linked), w: 22dp, pad: 2dp, disabled: item.read_only, a11y_label: "Link scale axes") {
-                                            on click => emit inspector_link(item.id)
-                                            NamedIcon(name: item.linked ? "nara.link" : "nara.unlock", size: 14dp, color: null, a11y: .decorative)
-                                        }
-                                    }
-                                }
-                            } else if item.kind == "vec3" {
-                                row(w: .fill, align_y: .center, gap: 3dp) {
-                                    studio::Vec3Row(w: 1fr,
-                                        label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y, z <=> inspector_rows[index].z,
-                                        overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
-                                    ) {
-                                        on reset => emit inspector_revert_field(item.id)
-                                    }
-                                    if item.scale {
-                                        button(key: "scale-link", skin: ToolSkin(active: item.linked), w: 22dp, pad: 2dp, disabled: item.read_only, a11y_label: "Link scale axes") {
-                                            on click => emit inspector_link(item.id)
-                                            NamedIcon(name: item.linked ? "nara.link" : "nara.unlock", size: 14dp, color: null, a11y: .decorative)
-                                        }
-                                    }
-                                }
-                            } else if item.kind == "vec4" {
-                                studio::Vec4Row(
-                                    label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y, z <=> inspector_rows[index].z, w_axis <=> inspector_rows[index].w_axis,
-                                    overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
+                        for item, index in inspector_rows key item.mount_key {
+                            if item.role == "section" {
+                                row(
+                                    w: .fill,
+                                    h: 30dp,
+                                    border: { width: 1px, color: #2a3342 },
+                                    pad_x: 8dp,
+                                    gap: $Studio.space.xs,
+                                    align_y: .center,
+                                    bg: #1b212a,
+                                    radius: 6dp,
                                 ) {
-                                    on reset => emit inspector_revert_field(item.id)
+                                    button(w: 1fr, h: .fill, align_x: .start, align_y: .center, gap: $Studio.space.xs, a11y_label: item.label) {
+                                        on click => emit inspector_toggle_section(item.id)
+                                        row(w: 1fr, align_y: .center, gap: 6dp, hit: .none) {
+                                            Icon(
+                                                glyph: item.expanded ? $Icons.chevron_down : $Icons.chevron_right,
+                                                size: 12dp,
+                                                color: $Studio.text.secondary,
+                                                a11y: .decorative,
+                                            )
+                                            Icon(glyph: $Icons.layers, size: 14dp, color: $Studio.text.muted, a11y: .decorative)
+                                            text(item.label, font_weight: 600, font_size: 13dp, truncate: true, selectable: false)
+                                        }
+                                    }
+                                    if item.kind == "collider2d" {
+                                        button(key: "collider-box", skin: TabChipSkin(active: item.choice == "box"), a11y_label: "Box collider") {
+                                            on click => emit inspector_collider_2d("box")
+                                            text("Box", selectable: false)
+                                        }
+                                        button(key: "collider-circle", skin: TabChipSkin(active: item.choice == "circle"), a11y_label: "Circle collider") {
+                                            on click => emit inspector_collider_2d("circle")
+                                            text("Circle", selectable: false)
+                                        }
+                                    } else if item.subtitle != "" {
+                                        text(item.subtitle, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                                    }
+                                    if item.can_remove {
+                                        button(skin: ToolSkin(), a11y_label: f"Remove {item.label}") {
+                                            on click => emit inspector_remove_component(item.id)
+                                            Icon(glyph: $Icons.trash, size: 14dp, color: null, a11y: .decorative)
+                                        }
+                                    }
+                                }
+                                if item.kind == "collider2d" && item.overridden {
+                                    row(w: .fill, gap: $Studio.space.xs) {
+                                        spacer(1fr)
+                                        button(key: "collider-reset", skin: ActionButtonSkin(), a11y_label: "Reset collider shape") {
+                                            on click => emit inspector_revert_field(item.id)
+                                            text("Reset", selectable: false)
+                                        }
+                                        if item.can_apply_prefab {
+                                            button(key: "collider-apply", skin: ActionButtonSkin(), a11y_label: "Apply collider shape to Prefab") {
+                                                on click => emit inspector_apply_prefab(item.id)
+                                                text("Apply to Prefab", selectable: false)
+                                            }
+                                        }
+                                    }
                                 }
                             } else {
-                                studio::PropertyRow(
-                                    label: item.label,
-                                    overridden: item.overridden,
-                                    modified: item.overridden || item.has_live_diff,
-                                    read_only: item.read_only,
-                                    reason: item.reason,
-                                    mixed: item.mixed,
-                                    can_reset: item.overridden,
-                                ) {
-                                    on reset => emit inspector_revert_field(item.id)
-                                    fill control {
-                                        row(w: .fill, align_y: .center, gap: $Studio.space.xs) {
-                                            if item.kind == "bool" {
-                                                button(key: "inspector-check", skin: CheckSkin(checked: item.bool_value || item.mixed), disabled: item.read_only, a11y_label: item.label) {
-                                                    on click => emit inspector_toggle_bool(item.id)
-                                                    if item.mixed || item.bool_value {
-                                                        Icon(glyph: item.mixed ? $Icons.minus : $Icons.check, size: 14dp, color: $Studio.accent.text, a11y: .decorative)
-                                                    }
+                                col(w: .fill, h: clamp(26dp, .fit, .unbounded), pad_x: 6dp, gap: 2px) {
+                                    if item.kind == "display" {
+                                        text(item.label, font_size: $Studio.font.size_sm, selectable: false)
+                                    } else if item.kind == "vec2" {
+                                        row(w: .fill, align_y: .center, gap: 3dp) {
+                                            studio::Vec2Row(w: 1fr,
+                                                label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y,
+                                                overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
+                                            ) {
+                                                on reset => emit inspector_revert_field(item.id)
+                                            }
+                                            if item.scale {
+                                                button(key: "scale-link", skin: ToolSkin(active: item.linked), w: 22dp, pad: 2dp, disabled: item.read_only, a11y_label: "Link scale axes") {
+                                                    on click => emit inspector_link(item.id)
+                                                    NamedIcon(name: item.linked ? "nara.link" : "nara.unlock", size: 14dp, color: null, a11y: .decorative)
                                                 }
-                                            } else if item.kind == "slider" {
-                                                FieldSlider(label: item.label, number <=> inspector_rows[index].number, lower: item.slider_min, upper: item.slider_max, increment: item.slider_step, locked: item.read_only)
-                                                text(item.mixed ? "Mixed" : f"{item.value_text}{item.slider_unit}", font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
-                                            } else if item.kind == "number" {
-                                                studio::ScrubNumber(
-                                                    value <=> inspector_rows[index].number,
-                                                    accessible_name: item.label, placeholder: item.mixed ? "Mixed" : "—",
-                                                    precision: item.integer ? 0 : 3, drag_speed: item.integer ? 1.0 : 0.01,
-                                                    read_only: item.read_only, reason: item.reason,
-                                                )
-                                            } else if item.kind == "color" {
-                                                ColorEditor(
-                                                    label: item.label, locked: item.read_only, mixed: item.mixed,
-                                                    view: { linear: item.swatch_color, hex: item.value_text, hue: item.hue ?? 0.0, saturation: item.saturation ?? 0.0, tone: item.tone ?? 0.0, red: item.red ?? 0.0, green: item.green ?? 0.0, blue: item.blue ?? 0.0, alpha: item.alpha ?? 0.0 },
-                                                    hue <=> inspector_rows[index].hue, saturation <=> inspector_rows[index].saturation, tone <=> inspector_rows[index].tone,
-                                                    red <=> inspector_rows[index].red, green <=> inspector_rows[index].green, blue <=> inspector_rows[index].blue, alpha <=> inspector_rows[index].alpha,
-                                                    hex <=> inspector_rows[index].value_text,
-                                                ) {
-                                                    on submit => emit inspector_submit_field(item.id)
+                                            }
+                                        }
+                                    } else if item.kind == "vec3" {
+                                        row(w: .fill, align_y: .center, gap: 3dp) {
+                                            studio::Vec3Row(w: 1fr,
+                                                label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y, z <=> inspector_rows[index].z,
+                                                overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
+                                            ) {
+                                                on reset => emit inspector_revert_field(item.id)
+                                            }
+                                            if item.scale {
+                                                button(key: "scale-link", skin: ToolSkin(active: item.linked), w: 22dp, pad: 2dp, disabled: item.read_only, a11y_label: "Link scale axes") {
+                                                    on click => emit inspector_link(item.id)
+                                                    NamedIcon(name: item.linked ? "nara.link" : "nara.unlock", size: 14dp, color: null, a11y: .decorative)
                                                 }
-                                            } else if item.kind == "enum" {
-                                                EnumSelect(label: item.label, locked: item.read_only, options: item.options, choice <=> inspector_rows[index].choice)
-                                            } else if item.kind == "asset" || item.kind == "entity" {
-                                                row(key: "asset-slot", w: 1fr, h: 24dp, pad_x: 4dp, gap: 3dp, radius: 6dp, bg: $Studio.surface.input,
-                                                    border: { width: 1px, color: $Studio.border.subtle }, align_y: .center, hit: .opaque,
-                                                    drop_kinds: item.read_only ? null : (item.kind == "entity" ? hierarchy_drag_kind : assets_drag_kind), a11y_label: item.id) {
-                                                    on drop => emit inspector_asset_drop(item.id)
-                                                    when .drop_target { bg: $Studio.accent.subtle }
-                                                    Icon(glyph: item.kind == "entity" ? $Icons.layers : $Icons.file, size: 13dp, color: $Studio.text.secondary, a11y: .decorative)
-                                                    text(item.mixed ? "Mixed" : item.short_name, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
-                                                    text(item.kind == "asset" ? "Asset" : "Entity", pad_x: 3dp, radius: 3dp, bg: $Studio.surface.track, color: $Studio.text.muted, font_size: $Studio.font.size_2xs, selectable: false)
-                                                    if item.kind == "asset" {
-                                                        button(key: "asset-pick", skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: f"Pick {item.label}") {
-                                                            on click => emit inspector_pick_asset(item.id)
-                                                            text("Pick", selectable: false)
+                                            }
+                                        }
+                                    } else if item.kind == "vec4" {
+                                        studio::Vec4Row(
+                                            label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y, z <=> inspector_rows[index].z, w_axis <=> inspector_rows[index].w_axis,
+                                            overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
+                                        ) {
+                                            on reset => emit inspector_revert_field(item.id)
+                                        }
+                                    } else {
+                                        studio::PropertyRow(
+                                            label: item.label,
+                                            overridden: item.overridden,
+                                            modified: item.overridden || item.has_live_diff,
+                                            read_only: item.read_only,
+                                            reason: item.reason,
+                                            mixed: item.mixed,
+                                            can_reset: item.overridden,
+                                        ) {
+                                            on reset => emit inspector_revert_field(item.id)
+                                            fill control {
+                                                row(w: .fill, align_y: .center, gap: $Studio.space.xs) {
+                                                    if item.kind == "bool" {
+                                                        button(key: "inspector-check", skin: CheckSkin(checked: item.bool_value || item.mixed), disabled: item.read_only, a11y_label: item.label) {
+                                                            on click => emit inspector_toggle_bool(item.id)
+                                                            if item.mixed || item.bool_value {
+                                                                Icon(glyph: item.mixed ? $Icons.minus : $Icons.check, size: 14dp, color: $Studio.accent.text, a11y: .decorative)
+                                                            }
+                                                        }
+                                                    } else if item.kind == "slider" {
+                                                        FieldSlider(label: item.label, number <=> inspector_rows[index].number, lower: item.slider_min, upper: item.slider_max, increment: item.slider_step, locked: item.read_only)
+                                                        text(item.mixed ? "Mixed" : f"{item.value_text}{item.slider_unit}", font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
+                                                    } else if item.kind == "number" {
+                                                        studio::ScrubNumber(
+                                                            value <=> inspector_rows[index].number,
+                                                            accessible_name: item.label, placeholder: item.mixed ? "Mixed" : "—",
+                                                            precision: item.integer ? 0 : 3, drag_speed: item.integer ? 1.0 : 0.01,
+                                                            read_only: item.read_only, reason: item.reason,
+                                                        )
+                                                    } else if item.kind == "color" {
+                                                        ColorEditor(
+                                                            label: item.label, locked: item.read_only, mixed: item.mixed,
+                                                            view: { linear: item.swatch_color, hex: item.value_text, hue: item.hue ?? 0.0, saturation: item.saturation ?? 0.0, tone: item.tone ?? 0.0, red: item.red ?? 0.0, green: item.green ?? 0.0, blue: item.blue ?? 0.0, alpha: item.alpha ?? 0.0 },
+                                                            hue <=> inspector_rows[index].hue, saturation <=> inspector_rows[index].saturation, tone <=> inspector_rows[index].tone,
+                                                            red <=> inspector_rows[index].red, green <=> inspector_rows[index].green, blue <=> inspector_rows[index].blue, alpha <=> inspector_rows[index].alpha,
+                                                            hex <=> inspector_rows[index].value_text,
+                                                        ) {
+                                                            on submit => emit inspector_submit_field(item.id)
+                                                        }
+                                                    } else if item.kind == "enum" {
+                                                        EnumSelect(label: item.label, locked: item.read_only, options: item.options, choice <=> inspector_rows[index].choice)
+                                                    } else if item.kind == "asset" || item.kind == "entity" {
+                                                        row(key: "asset-slot", w: 1fr, h: 24dp, pad_x: 4dp, gap: 3dp, radius: 6dp, bg: $Studio.surface.input,
+                                                            border: { width: 1px, color: $Studio.border.subtle }, align_y: .center, hit: .opaque,
+                                                            drop_kinds: item.read_only ? null : (item.kind == "entity" ? hierarchy_drag_kind : assets_drag_kind), a11y_label: item.id) {
+                                                            on drop => emit inspector_asset_drop(item.id)
+                                                            when .drop_target { bg: $Studio.accent.subtle }
+                                                            Icon(glyph: item.kind == "entity" ? $Icons.layers : $Icons.file, size: 13dp, color: $Studio.text.secondary, a11y: .decorative)
+                                                            text(item.mixed ? "Mixed" : item.short_name, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
+                                                            text(item.kind == "asset" ? "Asset" : "Entity", pad_x: 3dp, radius: 3dp, bg: $Studio.surface.track, color: $Studio.text.muted, font_size: $Studio.font.size_2xs, selectable: false)
+                                                            if item.kind == "asset" {
+                                                                button(key: "asset-pick", skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: f"Pick {item.label}") {
+                                                                    on click => emit inspector_pick_asset(item.id)
+                                                                    text("Pick", selectable: false)
+                                                                }
+                                                            }
+                                                            button(skin: ToolSkin(), w: 18dp, pad: 1dp, disabled: item.mixed || item.short_name == "None", a11y_label: "Locate") {
+                                                                on click => emit inspector_locate(item.id)
+                                                                Icon(glyph: $Icons.search, size: 13dp, color: null, a11y: .decorative)
+                                                            }
+                                                            button(skin: ToolSkin(), w: 18dp, pad: 1dp, disabled: !item.optional || item.read_only, a11y_label: "Clear reference") {
+                                                                on click => emit inspector_clear_reference(item.id)
+                                                                text("×", selectable: false)
+                                                            }
+                                                        }
+                                                    } else {
+                                                        text_input(
+                                                            skin: SmallInputSkin,
+                                                            value <=> inspector_rows[index].value_text using .change,
+                                                            placeholder: item.mixed ? "Mixed" : "",
+                                                            readonly: item.read_only,
+                                                            a11y_label: item.label,
+                                                        ) {
+                                                            on submit => emit inspector_submit_field(item.id)
                                                         }
                                                     }
-                                                    button(skin: ToolSkin(), w: 18dp, pad: 1dp, disabled: item.mixed || item.short_name == "None", a11y_label: "Locate") {
-                                                        on click => emit inspector_locate(item.id)
-                                                        Icon(glyph: $Icons.search, size: 13dp, color: null, a11y: .decorative)
-                                                    }
-                                                    button(skin: ToolSkin(), w: 18dp, pad: 1dp, disabled: !item.optional || item.read_only, a11y_label: "Clear reference") {
-                                                        on click => emit inspector_clear_reference(item.id)
-                                                        text("×", selectable: false)
-                                                    }
                                                 }
-                                            } else {
-                                                text_input(
-                                                    skin: SmallInputSkin,
-                                                    value <=> inspector_rows[index].value_text using .change,
-                                                    placeholder: item.mixed ? "Mixed" : "",
-                                                    readonly: item.read_only,
-                                                    a11y_label: item.label,
-                                                ) {
-                                                    on submit => emit inspector_submit_field(item.id)
+                                            }
+                                        }
+                                    }
+                                    for detail in item.decorations key detail.id {
+                                        FieldDecoration(detail: detail)
+                                    }
+                                    if item.can_apply_prefab || item.has_live_diff {
+                                        row(w: 1fr, align_y: .center, gap: 4dp) {
+                                            spacer(1fr)
+                                            if item.can_apply_prefab {
+                                                button(skin: ActionButtonSkin(), a11y_label: "Apply to Prefab") {
+                                                    on click => emit inspector_apply_prefab(item.id)
+                                                    text("Apply to Prefab", selectable: false)
+                                                }
+                                            }
+                                            if item.has_live_diff {
+                                                button(skin: ActionButtonSkin(accent: true), a11y_label: "Keep Live Value") {
+                                                    on click => emit editor_keep_live_field(item.id)
+                                                    text("K", selectable: false)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if item.has_live_diff && item.live_diff_text != "" {
+                                        text(
+                                            item.live_diff_text,
+                                            pad_start: 12dp,
+                                            font_family: $Studio.font.mono,
+                                            font_size: $Studio.font.size_2xs,
+                                            color: $Studio.accent.text,
+                                            selectable: false,
+                                        )
+                                    }
+                                }
+                                if item.kind == "asset" && item.id == asset_picker_field {
+                                    col(w: .fill, h: 126dp, gap: 3dp, pad: 4dp, bg: $Studio.surface.section) {
+                                        row(w: .fill, gap: 4dp, align_y: .center) {
+                                            text_input(key: "asset-query", skin: SmallInputSkin, value <=> asset_picker_query using .change, placeholder: "Search assets…", a11y_label: "Search compatible assets")
+                                            if asset_picker_clear {
+                                                button(key: "asset-clear", skin: ActionButtonSkin(), a11y_label: "Clear asset") {
+                                                    on click => emit inspector_clear_asset()
+                                                    text("Clear", selectable: false)
+                                                }
+                                            }
+                                        }
+                                        studio::StudioScrollArea(w: .fill, h: 1fr, label: "Compatible assets") {
+                                            fill viewport {
+                                                scroll_view(w: 100%, h: 100%, axis: .y, overscroll: .contain, a11y_label: "Compatible assets") {
+                                                    col(w: .fill) {
+                                                        if len(asset_picker_options) == 0 {
+                                                            text("No compatible assets", color: $Studio.text.muted, font_size: $Studio.font.size_sm, selectable: false)
+                                                        }
+                                                        for path in asset_picker_options key path {
+                                                            button(key: "asset-option", skin: ToolSkin(), w: .fill, h: 23dp, a11y_label: path) {
+                                                                on click => emit inspector_choose_asset(path)
+                                                                text(path, w: 1fr, truncate: true, selectable: false)
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            for detail in item.decorations key detail.id {
-                                FieldDecoration(detail: detail)
-                            }
-                            if item.can_apply_prefab || item.has_live_diff {
-                                row(w: 1fr, align_y: .center, gap: 4dp) {
-                                    spacer(1fr)
-                                    if item.can_apply_prefab {
-                                        button(skin: ActionButtonSkin(), a11y_label: "Apply to Prefab") {
-                                            on click => emit inspector_apply_prefab(item.id)
-                                            text("Apply to Prefab", selectable: false)
-                                        }
-                                    }
-                                    if item.has_live_diff {
-                                        button(skin: ActionButtonSkin(accent: true), a11y_label: "Keep Live Value") {
-                                            on click => emit editor_keep_live_field(item.id)
-                                            text("K", selectable: false)
-                                        }
-                                    }
-                                }
-                            }
-                            if item.has_live_diff && item.live_diff_text != "" {
-                                text(
-                                    item.live_diff_text,
-                                    pad_start: 12dp,
-                                    font_family: $Studio.font.mono,
-                                    font_size: $Studio.font.size_2xs,
-                                    color: $Studio.accent.text,
-                                    selectable: false,
-                                )
                             }
                         }
-                        if item.kind == "asset" && item.id == asset_picker_field {
-                            col(w: .fill, h: 126dp, gap: 3dp, pad: 4dp, bg: $Studio.surface.section) {
-                                row(w: .fill, gap: 4dp, align_y: .center) {
-                                    text_input(key: "asset-query", skin: SmallInputSkin, value <=> asset_picker_query using .change, placeholder: "Search assets…", a11y_label: "Search compatible assets")
-                                    if asset_picker_clear {
-                                        button(key: "asset-clear", skin: ActionButtonSkin(), a11y_label: "Clear asset") {
-                                            on click => emit inspector_clear_asset()
-                                            text("Clear", selectable: false)
-                                        }
-                                    }
-                                }
-                                scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
-                                    col(w: .fill) {
-                                        if len(asset_picker_options) == 0 {
-                                            text("No compatible assets", color: $Studio.text.muted, font_size: $Studio.font.size_sm, selectable: false)
-                                        }
-                                        for path in asset_picker_options key path {
-                                            button(key: "asset-option", skin: ToolSkin(), w: .fill, h: 23dp, a11y_label: path) {
-                                                on click => emit inspector_choose_asset(path)
-                                                text(path, w: 1fr, truncate: true, selectable: false)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        if len(inspector_add_options) > 0 || inspector_search != "" {
+                            col(w: .fill, pad: 8dp) { AddComponentPopover() }
                         }
                     }
-                }
-                if len(inspector_add_options) > 0 || inspector_search != "" {
-                    col(w: .fill, pad: 8dp) { AddComponentPopover() }
                 }
             }
         }

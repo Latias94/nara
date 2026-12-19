@@ -106,6 +106,12 @@ struct TimelineLane {
     active: Bool
     diamonds: List<TimelineDiamond>
 }
+extern readonly timeline_multi: Bool = "nara.timeline.multi"
+extern readonly timeline_solo: Bool = "nara.timeline.solo"
+extern readonly timeline_selection: Bool = "nara.timeline.selection"
+extern readonly timeline_single: Bool = "nara.timeline.single"
+extern readonly timeline_head_visible: Bool = "nara.timeline.head_visible"
+extern readonly timeline_grid: String = "nara.timeline.grid"
 extern readonly timeline_ready: Bool = "nara.timeline.ready"
 extern readonly timeline_playing: Bool = "nara.timeline.playing"
 extern readonly timeline_loop: Bool = "nara.timeline.loop"

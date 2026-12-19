@@ -1,41 +1,45 @@
 
 component ProfilerCard() {
-    scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain, a11y_label: "Viewport profiler") {
-        col(w: .fill, pad: 6dp) {
-            col(skin: DetailCardSkin, pad: 8dp, gap: 6dp) {
-                row(w: .fill, gap: 12dp, align_y: .center) {
-                    text(profiler_source, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
-                    text(f"Present  {profiler_present}", font_numeric: .tabular, selectable: false)
-                    text(f"{profiler_fps} FPS", color: $Studio.accent.text, font_weight: 600, font_numeric: .tabular, selectable: false)
-                }
-                row(w: .fill, gap: 12dp, align_y: .center) {
-                    text("CPU Work", font_weight: 600, selectable: false)
-                    text(f"P50  {profiler_cpu_p50}", font_numeric: .tabular, selectable: false)
-                    text(f"P95  {profiler_cpu_p95}", font_numeric: .tabular, selectable: false)
-                    text(f"P99  {profiler_cpu_p99}", font_numeric: .tabular, selectable: false)
-                    text(profiler_vram_label, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: false)
-                }
-                row(key: "profiler-chart", w: .fill, h: 56dp, pad: 4dp, gap: 2dp, radius: 4dp, bg: $Studio.surface.track, a11y_label: "CPU frame times, 16.67 ms budget") {
-                    if len(profiler_bars) == 0 {
-                        text("Waiting for a viewport frame", pad: 8dp, color: $Studio.text.muted, selectable: false)
-                    }
-                    for bar in profiler_bars key bar.id {
-                        col(w: 1fr, h: .fill) {
-                            frame(w: .fill, h: 1fr)
-                            frame(w: .fill, h: bar.height_px * 1dp, radius: 1dp,
-                                bg: bar.over ? $Studio.status.danger : (bar.warning ? $Studio.status.warning : $Studio.accent.primary))
+    studio::StudioScrollArea(w: .fill, h: 1fr, label: "Viewport profiler") {
+        fill viewport {
+            scroll_view(w: 100%, h: 100%, axis: .y, overscroll: .contain, a11y_label: "Viewport profiler") {
+                col(w: .fill, pad: 6dp) {
+                    col(skin: DetailCardSkin, pad: 8dp, gap: 6dp) {
+                        row(w: .fill, gap: 12dp, align_y: .center) {
+                            text(profiler_source, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
+                            text(f"Present  {profiler_present}", font_numeric: .tabular, selectable: false)
+                            text(f"{profiler_fps} FPS", color: $Studio.accent.text, font_weight: 600, font_numeric: .tabular, selectable: false)
                         }
+                        row(w: .fill, gap: 12dp, align_y: .center) {
+                            text("CPU Work", font_weight: 600, selectable: false)
+                            text(f"P50  {profiler_cpu_p50}", font_numeric: .tabular, selectable: false)
+                            text(f"P95  {profiler_cpu_p95}", font_numeric: .tabular, selectable: false)
+                            text(f"P99  {profiler_cpu_p99}", font_numeric: .tabular, selectable: false)
+                            text(profiler_vram_label, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+                        }
+                        row(key: "profiler-chart", w: .fill, h: 56dp, pad: 4dp, gap: 2dp, radius: 4dp, bg: $Studio.surface.track, a11y_label: "CPU frame times, 16.67 ms budget") {
+                            if len(profiler_bars) == 0 {
+                                text("Waiting for a viewport frame", pad: 8dp, color: $Studio.text.muted, selectable: false)
+                            }
+                            for bar in profiler_bars key bar.id {
+                                col(w: 1fr, h: .fill) {
+                                    frame(w: .fill, h: 1fr)
+                                    frame(w: .fill, h: bar.height_px * 1dp, radius: 1dp,
+                                        bg: bar.over ? $Studio.status.danger : (bar.warning ? $Studio.status.warning : $Studio.accent.primary))
+                                }
+                            }
+                        }
+                        text(profiler_gpu, color: $Studio.text.secondary, selectable: false)
+                        for pass_item in profiler_passes key pass_item.id {
+                            row(w: .fill, gap: 8dp) {
+                                text(pass_item.label, w: 1fr, truncate: true, selectable: false)
+                                text(pass_item.time, font_numeric: .tabular, color: $Studio.accent.text, selectable: false)
+                            }
+                        }
+                        text(profiler_counts_label, w: .fill, truncate: true, color: $Studio.text.secondary,
+                            font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
                     }
                 }
-                text(profiler_gpu, color: $Studio.text.secondary, selectable: false)
-                for pass_item in profiler_passes key pass_item.id {
-                    row(w: .fill, gap: 8dp) {
-                        text(pass_item.label, w: 1fr, truncate: true, selectable: false)
-                        text(pass_item.time, font_numeric: .tabular, color: $Studio.accent.text, selectable: false)
-                    }
-                }
-                text(profiler_counts_label, w: .fill, truncate: true, color: $Studio.text.secondary,
-                    font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
             }
         }
     }
@@ -105,16 +109,20 @@ export component ConsolePane() {
         if console_profiler_active {
             ProfilerCard()
         } else {
-            scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain, a11y_label: "Console") {
-                col(w: .fill, gap: 2dp) {
-                    if len(console_rows) == 0 {
-                        text("No messages", pad: 10dp, color: $Studio.text.muted, selectable: false)
-                    }
-                    for entry in console_rows key entry.id {
-                        row(w: .fill, hit: .opaque, a11y_role: .button, a11y_label: entry.message) {
-                            on click => emit console_select(entry.id)
-                            when .hover { bg: $Studio.surface.section }
-                            col(w: .fill, hit: .none) { studio::LogRow(entry: entry, w: .fill) }
+            studio::StudioScrollArea(w: .fill, h: 1fr, label: "Console") {
+                fill viewport {
+                    scroll_view(w: 100%, h: 100%, axis: .y, overscroll: .contain, a11y_label: "Console") {
+                        col(w: .fill, gap: 2dp) {
+                            if len(console_rows) == 0 {
+                                text("No messages", pad: 10dp, color: $Studio.text.muted, selectable: false)
+                            }
+                            for entry in console_rows key entry.id {
+                                row(w: .fill, hit: .opaque, a11y_role: .button, a11y_label: entry.message) {
+                                    on click => emit console_select(entry.id)
+                                    when .hover { bg: $Studio.surface.section }
+                                    col(w: .fill, hit: .none) { studio::LogRow(entry: entry, w: .fill) }
+                                }
+                            }
                         }
                     }
                 }
@@ -134,9 +142,11 @@ export component ConsolePane() {
                             text("Clear Selection", selectable: false)
                         }
                     }
-                    scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
-                        scroll_view(w: .fill, h: .fit, axis: .x, overscroll: .contain) {
-                            text(console_message, w: .fit, font_family: $Studio.font.mono, selectable: true)
+                    studio::StudioScrollArea(w: .fill, h: 1fr, orientation: .Both, label: "Message details") {
+                        fill viewport {
+                            scroll_view(w: 100%, h: 100%, axis: .both, overscroll: .contain, a11y_label: "Message details") {
+                                text(console_message, w: .fit, font_family: $Studio.font.mono, selectable: true)
+                            }
                         }
                     }
                 }

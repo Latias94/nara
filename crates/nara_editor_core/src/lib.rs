@@ -63,9 +63,9 @@ pub use document::{
     PrefabVariantSummary, SceneChangeSet, UndoActionStatus,
 };
 pub use extensions::{
-    EditorAssetAction, EditorExtensionBundle, EditorExtensionError, EditorExtensionId,
-    EditorMenuExtension, EditorPanelDescriptor, EditorPanelDock, EditorValidationCommand,
-    ExtensionCatalog,
+    CachedToolDescriptorSummary, EditorAssetAction, EditorExtensionBundle, EditorExtensionError,
+    EditorExtensionId, EditorMenuExtension, EditorPanelDescriptor, EditorPanelDock,
+    EditorValidationCommand, ExtensionCatalog, ProjectToolStatusSnapshot, ToolHealth,
 };
 pub use flipbook::{
     FlipbookCommand, FlipbookEditorError, FlipbookEditorSession, FlipbookFrameTiming,
