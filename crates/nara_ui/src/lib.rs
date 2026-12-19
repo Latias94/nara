@@ -67,12 +67,12 @@ pub use font::{FontFace, FontFaceError, FontFaceId, MAX_FONT_CONTAINER_BYTES};
 pub use fret_a11y as a11y;
 #[cfg(any(feature = "runtime", feature = "fret-authoring"))]
 pub use fret_base as base;
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 pub use fret_data::parse_blueprint;
 /// Compiles a self-contained `@fret(1)` source document into a verified `.fretb` image.
 ///
 /// Enable `fret-source` on the build dependency to compile embedded UI from `build.rs`.
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 pub fn compile_fretb(source: &str) -> Result<Vec<u8>, fret_data::BlueprintError> {
     let source = if source.contains("\r\n") {
         std::borrow::Cow::Owned(source.replace("\r\n", "\n"))

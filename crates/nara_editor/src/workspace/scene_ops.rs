@@ -329,6 +329,4 @@ impl Workspace {
             }
         }
     }
-
-    /// Opens a scene or prefab in its own tab (preserving other open tabs' documents & Undo history).
 }

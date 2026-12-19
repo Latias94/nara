@@ -21,7 +21,7 @@ nara_material_derive = { workspace = true, optional = true }
 nara_render_frame.workspace = true
 nara_render_settings = { workspace = true, optional = true }
 nara_render_shaders.workspace = true
-nara_window.workspace = true
+nara_window = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 nara_shader_build = { workspace = true, optional = true }
@@ -49,8 +49,8 @@ nara_asset = { workspace = true, features = ["cooked", "mip-bake", "tasks"] }
 
 [features]
 default = []
-runtime = ["nara_render_frame/runtime", "dep:nara_app", "dep:nara_ecs", "nara_asset/runtime", "nara_window/runtime"]
-serde = ["nara_render_frame/serde", "dep:serde", "nara_asset/serde", "nara_core/serde", "nara_window/serde"]
+runtime = ["nara_render_frame/runtime", "dep:nara_app", "dep:nara_ecs", "dep:nara_window", "nara_asset/runtime", "nara_window/runtime"]
+serde = ["nara_render_frame/serde", "dep:serde", "nara_asset/serde", "nara_core/serde", "nara_window?/serde"]
 image = ["nara_render_frame/image"]
 image-runtime = ["image", "runtime", "nara_render_frame/image-runtime"]
 image-import = ["image-runtime", "nara_render_frame/image-import", "nara_asset/image-import"]

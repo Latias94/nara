@@ -512,14 +512,14 @@ fn rejects_compiler_observed_view_name_type_and_layout_mismatches() {
         ("real_elapsed: f32", "real_elapsed: i32"),
         ("fixed_delta: f32", "fixed_delta: u32"),
         ("clock_available: u32", "clock_available: f32"),
-        ("    frame: vec2<u32>", "    frame: vec2<f32>"),
+        ("\nframe: vec2<u32>", "\nframe: vec2<f32>"),
         ("_reserved1: vec2<u32>", "_reserved1: vec2<f32>"),
         ("fixed_steps: u32", "fixed_steps: f32"),
         ("_reserved2: u32", "@size(32) _reserved2: u32"),
-        ("    _reserved1: vec2<u32>,\n", ""),
+        ("\n_reserved1: vec2<u32>,", ""),
         (
-            "    real_elapsed: f32,\n    real_delta: f32,",
-            "    real_delta: f32,\n    real_elapsed: f32,",
+            "\nreal_elapsed: f32,\nreal_delta: f32,",
+            "\nreal_delta: f32,\nreal_elapsed: f32,",
         ),
     ] {
         let altered = source.replace(original, replacement);
@@ -539,15 +539,17 @@ fn rejects_compiler_observed_view_name_type_and_layout_mismatches() {
 fn view_types_and_layout_contribute_to_the_canonical_interface_digest() {
     let declaration = tint_declaration();
     let artifact = MaterialShaderArtifact::compile(&declaration, PASS_THROUGH).unwrap();
+    let source = artifact.source().replace("\r\n", "\n");
     for (original, replacement) in [
         ("world_to_clip: mat3x3<f32>", "world_to_clip: mat3x4<f32>"),
         ("clip_to_world: mat3x3<f32>", "clip_to_world: mat4x3<f32>"),
-        ("    frame: vec2<u32>", "    frame: vec2<f32>"),
+        ("\nframe: vec2<u32>", "\nframe: vec2<f32>"),
         ("viewport: vec4<f32>", "viewport: vec4<u32>"),
         ("_reserved2: u32", "@size(32) _reserved2: u32"),
         ("real_elapsed: f32", "renamed_elapsed: f32"),
     ] {
-        let altered = artifact.source().replace(original, replacement);
+        let altered = source.replace(original, replacement);
+        assert_ne!(altered, source, "{original}");
         let module = validated_module(&altered);
         assert_ne!(
             artifact.interface_digest(),

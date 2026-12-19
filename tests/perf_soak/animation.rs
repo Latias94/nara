@@ -1,7 +1,8 @@
 use super::*;
 use nara_animation::{
-    AnimationPlayer, AnimationPlugin, AnimationTargetEntities, Easing, KeyframeValue, PropertyAnimationClip,
-    PropertyKeyframe, PropertyPlaybackMode, PropertyTrack, Tween2d, TweenPlugin,
+    AnimationPlayer, AnimationPlugin, AnimationTargetEntities, Easing, KeyframeValue,
+    PropertyAnimationClip, PropertyKeyframe, PropertyPlaybackMode, PropertyTrack, Tween2d,
+    TweenPlugin,
 };
 use nara_asset::{AssetPlugin, add_asset};
 use nara_core::Vec2;
@@ -55,7 +56,7 @@ fn animation() {
             steady("animation", 120, 0, 0, || step(&mut app));
         }
         let world = app.world_mut().unwrap();
-        for (id,target) in ids {
+        for (id, target) in ids {
             let t = world.get::<Transform2d>(id).unwrap();
             assert!(t.scale.x > 1.);
             let translated = world.get::<Transform2d>(target).unwrap().translation.x;

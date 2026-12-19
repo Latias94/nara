@@ -73,7 +73,9 @@ fn udp() {
         exchange(&mut hub, &mut clients);
         if measure {
             // One sender and two receiving payloads per echoed packet.
-            steady("udp", 5, 5 * 32 * 3 * 3, 0, || exchange(&mut hub, &mut clients));
+            steady("udp", 5, 5 * 32 * 3 * 3, 0, || {
+                exchange(&mut hub, &mut clients)
+            });
             let peer = socket.local_addr().unwrap();
             let client = &mut clients[0];
             // Consume the first datagram before the transport can see it.

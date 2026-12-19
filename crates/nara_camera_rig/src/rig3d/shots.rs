@@ -10,6 +10,16 @@ use {
     nara_scene::spatial::Transform3d,
 };
 
+#[cfg(feature = "3d")]
+type TransitionField = CameraTransition;
+#[cfg(not(feature = "3d"))]
+type TransitionField = ();
+
+#[cfg(feature = "3d")]
+type BrainState = CameraBlendState<CameraShot3d>;
+#[cfg(not(feature = "3d"))]
+type BrainState = ();
+
 /// A shot described by its world transform and an optional projection override.
 #[derive(Debug, Clone, Copy, Component, Schema)]
 #[schema(
@@ -29,9 +39,8 @@ pub struct VirtualCamera3d {
     pub blend_duration: f32,
     pub blend_easing: Easing,
     /// Runtime transition override.
-    #[cfg(feature = "3d")]
     #[schema(skip)]
-    pub transition: CameraTransition,
+    pub transition: TransitionField,
 }
 
 impl Default for VirtualCamera3d {
@@ -45,6 +54,8 @@ impl Default for VirtualCamera3d {
             blend_easing: Easing::Linear,
             #[cfg(feature = "3d")]
             transition: CameraTransition::Inherit,
+            #[cfg(not(feature = "3d"))]
+            transition: (),
         }
     }
 }
@@ -72,9 +83,9 @@ pub struct CameraBrain3d {
     pub channel: u32,
     pub default_blend_duration: f32,
     pub default_blend_easing: Easing,
-    #[cfg(feature = "3d")]
     #[schema(skip)]
-    state: CameraBlendState<CameraShot3d>,
+    #[cfg_attr(not(feature = "3d"), allow(dead_code))]
+    state: BrainState,
 }
 
 impl Default for CameraBrain3d {
@@ -92,6 +103,8 @@ impl CameraBrain3d {
             default_blend_easing: Easing::Linear,
             #[cfg(feature = "3d")]
             state: CameraBlendState::default(),
+            #[cfg(not(feature = "3d"))]
+            state: (),
         }
     }
 

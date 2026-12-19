@@ -2930,6 +2930,7 @@ dependencies = [
  "nara_input",
  "nara_render_core",
  "nara_render_data",
+ "nara_render_frame",
  "nara_scene",
  "nara_ui_derive",
  "nara_window",

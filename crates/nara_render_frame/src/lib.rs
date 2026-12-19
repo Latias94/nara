@@ -3,9 +3,11 @@
 #[cfg(feature = "material")]
 pub use bytemuck::{NoUninit, Pod, Zeroable};
 
+#[cfg(feature = "runtime")]
 mod canvas;
 #[cfg(feature = "debug-draw")]
 pub mod debug_draw;
+#[cfg(feature = "runtime")]
 mod error;
 #[cfg(feature = "runtime")]
 pub mod frame;
@@ -26,6 +28,7 @@ mod presented_sprites;
 #[cfg(feature = "runtime")]
 mod runtime;
 pub mod shader;
+#[cfg(feature = "runtime")]
 mod target;
 #[cfg(feature = "runtime")]
 mod time;
@@ -37,9 +40,8 @@ pub mod world_pointer;
 
 /// Common render-frame targets and runtime controls.
 pub mod prelude {
-    pub use crate::RenderTarget;
     #[cfg(feature = "runtime")]
-    pub use crate::{ClearColor, RenderPlugin, WorldPointer};
+    pub use crate::{ClearColor, RenderPlugin, RenderTarget, WorldPointer};
 }
 
 /// Frame capture and presentation hooks for renderer hosts.
@@ -54,12 +56,14 @@ pub mod runtime_integration {
     };
 }
 
+#[cfg(feature = "runtime")]
 pub use canvas::{WorldCanvas, WorldCanvasFrame};
 #[cfg(feature = "debug-draw")]
 pub use debug_draw::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw2d, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers,
     DebugDrawPlugin, DeveloperDebugGeometry,
 };
+#[cfg(feature = "runtime")]
 pub use error::RenderFramePacketError;
 #[cfg(feature = "runtime")]
 pub use frame::{
@@ -68,7 +72,8 @@ pub use frame::{
     RenderPresentationStamp, RenderTargetDependency, build_image_render_frame_packet,
     build_render_frame_packet, build_render_frame_packet_with_world_canvas,
 };
-pub use nara_core::{Color, RenderLayerMask};
+pub use nara_asset::RenderImage2d;
+pub use nara_core::{Color, Extent2d, RenderLayerMask, ViewportRect};
 pub use prepare::{
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
 };
@@ -83,9 +88,9 @@ pub use presented_sprites::{
 };
 #[cfg(feature = "runtime")]
 pub use runtime::{ClearColor, RENDER_PLUGIN_DECLARATION, RENDER_PLUGIN_ID, RenderPlugin, plugin};
+#[cfg(feature = "runtime")]
 pub use target::{
-    Extent2d, PostProcessMode, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
-    RenderWindowPacket, ViewportRect,
+    PostProcessMode, RenderFrameTarget, RenderImagePacket, RenderTarget, RenderWindowPacket,
 };
 #[cfg(feature = "runtime")]
 pub use time::CapturedRenderTime;

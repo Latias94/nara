@@ -1,6 +1,7 @@
-use nara_asset::Handle;
-pub use nara_asset::RenderImage2d;
-pub use nara_core::{Extent2d, ViewportRect};
+use nara_asset::{Handle, RenderImage2d};
+use nara_core::Extent2d;
+#[cfg(test)]
+use nara_core::ViewportRect;
 use nara_window::{PresentMode, WindowId, WindowResolution};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]

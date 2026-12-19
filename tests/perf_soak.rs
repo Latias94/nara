@@ -129,8 +129,10 @@ fn steady(name: &str, ticks: usize, allocs: usize, reallocs: usize, mut tick: im
         elapsed = start.elapsed();
     });
     println!("{name} steady x{ticks} {elapsed:?} {m:?}");
-    assert!(m.alloc_count <= allocs && m.realloc_count <= reallocs,
-        "{name} exceeded {allocs} allocations / {reallocs} reallocations: {m:?}");
+    assert!(
+        m.alloc_count <= allocs && m.realloc_count <= reallocs,
+        "{name} exceeded {allocs} allocations / {reallocs} reallocations: {m:?}"
+    );
     assert_eq!(m.live_bytes_delta, 0, "{name} retained memory: {m:?}");
 }
 

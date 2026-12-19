@@ -31,6 +31,7 @@ nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true }
+nara_render_frame = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_ui_derive = { workspace = true, optional = true }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
@@ -59,16 +60,19 @@ font = ["dep:skrifa"]
 fret-assets = ["dep:fret-data", "dep:nara_asset"]
 fret-source = ["runtime", "fret-data/source"]
 fret-authoring = [
-    "fret-source",
+    "fret-assets",
+    "fret-data/source",
     "fret-data/atlas",
+    "dep:fret-base",
     "dep:fret-compiler",
+    "dep:fret-render",
     "dep:fret-syntax",
     "dep:naga",
-    "dep:nara_render_core",
+    "dep:nara_render_frame",
     "dep:serde",
     "nara_asset/authoring",
     "nara_asset/image-import",
-    "nara_render_core/shader-wesl",
+    "nara_render_frame/shader-wesl",
 ]
 runtime = [
     "font",

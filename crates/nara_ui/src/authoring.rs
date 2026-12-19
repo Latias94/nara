@@ -162,7 +162,7 @@ impl AssetImporter for DocumentImporter {
         let asset = FretDocumentAsset::new(Arc::from(fretb), bindings, embedded, resources)
             .and_then(|asset| asset.with_internal_row_entries(compiled.internal_row_entries))
             .map_err(ImportError::adapter)?;
-        crate::mounted_asset::validate_audio_cues(&asset).map_err(ImportError::adapter)?;
+        crate::bundle::validate_audio_cues(&asset).map_err(ImportError::adapter)?;
         let bytes = asset.encode_cooked().map_err(ImportError::adapter)?;
         Ok(ImportedBundle::primary_only(
             context.source_id(),

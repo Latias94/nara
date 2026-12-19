@@ -152,38 +152,16 @@ impl AssetLoader for BundleLoader {
     }
 }
 
-const KIT_ROOT: &str = "@fret_ui/app/";
-
-fn is_kit_cue(name: &str) -> bool {
-    name.starts_with("cues/")
-}
-
-// Match the Fret runtime's CueId normalization for both embedded and linked sounds.
-fn cue_name(path: &str) -> &str {
-    let path = path.strip_prefix("assets/").unwrap_or(path);
-    path.rsplit_once('.').map_or(path, |(stem, _)| stem)
-}
+use crate::bundle::{KIT_ROOT, validate_audio_cues as validate_audio_cue_collisions};
+#[cfg(feature = "audio")]
+use crate::bundle::{cue_name, is_kit_cue};
 
 pub(crate) fn validate_audio_cues(document: &FretDocumentAsset) -> Result<(), UiAssetError> {
-    let embedded = document.embedded().filter_map(|(path, _)| {
-        let name = path.as_str().strip_prefix(KIT_ROOT)?;
-        is_kit_cue(name).then_some((name, path.as_str()))
-    });
-    let linked = document.resources().filter_map(|(path, link)| {
-        (link.kind == NpakEntryKind::Audio).then_some((path.as_str(), path.as_str()))
-    });
-    let mut cues = BTreeMap::new();
-    for (name, path) in embedded.chain(linked) {
-        let name = cue_name(name);
-        if let Some(first) = cues.insert(name, path) {
-            return Err(UiAssetError::AudioCueCollision {
-                name: name.to_owned(),
-                first: first.to_owned(),
-                second: path.to_owned(),
-            });
-        }
-    }
-    Ok(())
+    validate_audio_cue_collisions(document).map_err(|collision| UiAssetError::AudioCueCollision {
+        name: collision.name,
+        first: collision.first,
+        second: collision.second,
+    })
 }
 
 #[derive(Debug, thiserror::Error)]

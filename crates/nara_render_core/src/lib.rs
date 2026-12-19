@@ -76,7 +76,6 @@ pub mod offscreen {
 
 /// Common render settings, fullscreen effects, and scene controls.
 pub mod prelude {
-    pub use crate::RenderTarget;
     #[cfg(feature = "wgpu")]
     pub use crate::frame::RenderFramePacketExt;
     #[cfg(feature = "gpu-timestamps")]
@@ -86,7 +85,7 @@ pub mod prelude {
     #[cfg(feature = "wgpu")]
     pub use crate::gpu::{GpuTelemetry, RenderMemoryBudget, RenderShaderErrors};
     #[cfg(feature = "runtime")]
-    pub use crate::{ClearColor, RenderPlugin, WorldPointer};
+    pub use crate::{ClearColor, RenderPlugin, RenderTarget, WorldPointer};
     #[cfg(feature = "wgpu")]
     pub use nara_render_settings::{
         BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, DynamicResolutionConfig,
@@ -114,18 +113,19 @@ pub use frame::{
 pub use nara_core::{Color, RenderLayerMask};
 #[cfg(feature = "runtime")]
 pub use nara_render_frame::{
-    CapturedRenderTime, ExtractedView, ExtractedViews, NormalizedViewport, PresentedMeshDraw,
-    PresentedMeshes3d, PresentedPoint2d, PresentedRay3d, PresentedSpriteGeometry2d,
-    PresentedSpriteHit2d, PresentedSpritePicks2d, SpritePickPosition2d, TargetMeshes,
-    ViewDimension, ViewDraws, ViewLoadOp, ViewMapping, ViewMapping2d, ViewMapping3d,
-    ViewPipelineId, WorldInputMapping2d, WorldPointer, WorldRayHit3d, viewport_clip_to_physical,
+    CapturedRenderTime, ExtractedView, ExtractedViews, NormalizedViewport, PostProcessMode,
+    PresentedMeshDraw, PresentedMeshes3d, PresentedPoint2d, PresentedRay3d,
+    PresentedSpriteGeometry2d, PresentedSpriteHit2d, PresentedSpritePicks2d,
+    RenderFramePacketError, RenderFrameTarget, RenderImagePacket, RenderTarget, RenderWindowPacket,
+    SpritePickPosition2d, TargetMeshes, ViewDimension, ViewDraws, ViewLoadOp, ViewMapping,
+    ViewMapping2d, ViewMapping3d, ViewPipelineId, WorldCanvas, WorldCanvasFrame,
+    WorldInputMapping2d, WorldPointer, WorldRayHit3d, viewport_clip_to_physical,
     viewport_physical_to_clip,
 };
 pub use nara_render_frame::{
-    DisplayMapping2d, DisplayRect, DisplaySampling, DisplayScale, Extent2d, PostProcessMode,
-    RenderFramePacketError, RenderFrameTarget, RenderImage2d, RenderImagePacket,
+    DisplayMapping2d, DisplayRect, DisplaySampling, DisplayScale, Extent2d, RenderImage2d,
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
-    RenderTarget, RenderViewId, RenderWindowPacket, ViewportRect, WorldCanvas, WorldCanvasFrame,
+    RenderViewId, ViewportRect,
 };
 #[cfg(feature = "runtime")]
 pub use runtime::{ClearColor, RENDER_PLUGIN_DECLARATION, RENDER_PLUGIN_ID, RenderPlugin, plugin};

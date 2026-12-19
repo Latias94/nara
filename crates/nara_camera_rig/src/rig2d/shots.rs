@@ -9,6 +9,16 @@ use {
     nara_scene::spatial::Transform2d,
 };
 
+#[cfg(feature = "2d")]
+type TransitionField = CameraTransition;
+#[cfg(not(feature = "2d"))]
+type TransitionField = ();
+
+#[cfg(feature = "2d")]
+type BrainState = CameraBlendState<CameraShot2d>;
+#[cfg(not(feature = "2d"))]
+type BrainState = ();
+
 /// A shot described by its world transform and optional orthographic lens overrides.
 #[derive(Debug, Clone, Copy, Component, Schema)]
 #[schema(
@@ -29,9 +39,8 @@ pub struct VirtualCamera2d {
     pub blend_duration: f32,
     pub blend_easing: Easing,
     /// Runtime transition override.
-    #[cfg(feature = "2d")]
     #[schema(skip)]
-    pub transition: CameraTransition,
+    pub transition: TransitionField,
 }
 
 impl Default for VirtualCamera2d {
@@ -46,6 +55,8 @@ impl Default for VirtualCamera2d {
             blend_easing: Easing::Linear,
             #[cfg(feature = "2d")]
             transition: CameraTransition::Inherit,
+            #[cfg(not(feature = "2d"))]
+            transition: (),
         }
     }
 }
@@ -74,9 +85,9 @@ pub struct CameraBrain2d {
     pub channel: u32,
     pub default_blend_duration: f32,
     pub default_blend_easing: Easing,
-    #[cfg(feature = "2d")]
     #[schema(skip)]
-    pub(super) state: CameraBlendState<CameraShot2d>,
+    #[cfg_attr(not(feature = "2d"), allow(dead_code))]
+    pub(super) state: BrainState,
 }
 
 impl Default for CameraBrain2d {
@@ -94,6 +105,8 @@ impl CameraBrain2d {
             default_blend_easing: Easing::Linear,
             #[cfg(feature = "2d")]
             state: CameraBlendState::default(),
+            #[cfg(not(feature = "2d"))]
+            state: (),
         }
     }
 

@@ -1,14 +1,19 @@
-use nara_core::InputSeatId;
+use nara_core::{InputSeatId, Quat, Vec3};
 use nara_ecs::Component;
 use nara_reflect::Schema;
 #[cfg(feature = "3d")]
 use {
     super::runtime::{clamp_pitch, damping_weight, view_rotation},
     crate::input::{CameraInput, CameraInputTarget, RoutedInput},
-    nara_core::{Quat, Vec2, Vec3},
+    nara_core::Vec2,
     nara_scene::spatial::Transform3d,
     std::f32::consts::{PI, TAU},
 };
+
+#[cfg(feature = "3d")]
+type InputState = RoutedInput;
+#[cfg(not(feature = "3d"))]
+type InputState = ();
 
 #[cfg(feature = "3d")]
 /// An explicit fly-camera sample independent of windowing, ECS schedules, and UI frameworks.
@@ -54,21 +59,21 @@ pub struct FlyCamera3d {
     pub look_damping: f32,
     /// Locks and hides the OS cursor while right-mouse looking for infinite raw mouse rotation.
     pub grab_cursor_on_look: bool,
-    #[cfg(feature = "3d")]
     #[schema(skip)]
+    #[cfg_attr(not(feature = "3d"), allow(dead_code))]
     velocity: Vec3,
-    #[cfg(feature = "3d")]
     #[schema(skip)]
+    #[cfg_attr(not(feature = "3d"), allow(dead_code))]
     target_angles: Option<(f32, f32)>,
-    #[cfg(feature = "3d")]
     #[schema(skip)]
+    #[cfg_attr(not(feature = "3d"), allow(dead_code))]
     current_angles: Option<(f32, f32)>,
-    #[cfg(feature = "3d")]
     #[schema(skip)]
+    #[cfg_attr(not(feature = "3d"), allow(dead_code))]
     last_rotation: Option<Quat>,
-    #[cfg(feature = "3d")]
     #[schema(skip)]
-    input: RoutedInput,
+    #[cfg_attr(not(feature = "3d"), allow(dead_code))]
+    input: InputState,
 }
 
 impl Default for FlyCamera3d {
@@ -85,16 +90,14 @@ impl Default for FlyCamera3d {
             move_damping: 16.0,
             look_damping: 0.0,
             grab_cursor_on_look: true,
-            #[cfg(feature = "3d")]
             velocity: Vec3::ZERO,
-            #[cfg(feature = "3d")]
             target_angles: None,
-            #[cfg(feature = "3d")]
             current_angles: None,
-            #[cfg(feature = "3d")]
             last_rotation: None,
             #[cfg(feature = "3d")]
             input: RoutedInput::default(),
+            #[cfg(not(feature = "3d"))]
+            input: (),
         }
     }
 }

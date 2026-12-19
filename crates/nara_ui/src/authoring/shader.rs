@@ -6,7 +6,7 @@ use nara_asset::{
     ImportedBundle, NpakEntryKind, SHADER_LIB_EXTENSIONS, SuffixClassification,
     classify_authoring_filename, fret::MAX_FRET_SHADER_BYTES,
 };
-use nara_render_core::shader::{
+use nara_render_frame::shader::{
     WeslSource, lower_wesl_modules, parse_wgsl, validate_wgsl, wesl_library_fingerprint,
 };
 
