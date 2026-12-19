@@ -340,6 +340,7 @@ class BoundaryCliTests(unittest.TestCase):
             self.assertIn("nara_vfx_3d", command)
             self.assertIn("nara_post_process_3d", command)
             self.assertIn("nara_vfx_3d/wgpu", command[command.index("--features") + 1].split(","))
+            checks["check_workspace_dag_health"].assert_called_once_with()
             self.assertTrue(checks["check_locked_versions"].called)
             self.assertTrue(checks["check_fret_adr"].called)
             self.assertTrue(checks["check_rust_sources"].called)
@@ -486,6 +487,64 @@ class NetworkBoundaryTests(unittest.TestCase):
                         check_boundaries.check_network_boundaries()
 
 
+class WorkspaceDagTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def crate(self, name, dependencies=""):
+        directory = self.root / "crates" / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "Cargo.toml").write_text(
+            f'[package]\nname = "{name}"\nversion = "1.0.0"\n{dependencies}\n', encoding="utf-8",
+        )
+
+    def test_real_workspace(self):
+        required, full = check_boundaries.check_workspace_dag_health(Path(__file__).resolve().parents[1])
+        self.assertLessEqual(required, 7)
+        self.assertGreaterEqual(full, required)
+
+    def test_cycle_through_optional_and_target_build_dependencies(self):
+        self.crate("a", '[dependencies]\nb = { version = "1", optional = true }')
+        self.crate("b", '[target."cfg(windows)".build-dependencies]\nalias = { package = "a", version = "1" }')
+        with self.assertRaisesRegex(SystemExit, "cycle: a -> b -> a"):
+            check_boundaries.check_workspace_dag_health(self.root)
+
+    def test_required_depth_counts_edges_and_excludes_optional_and_dev(self):
+        self.crate("p0", '[dev-dependencies]\np8 = "1"')
+        for i in range(1, 8):
+            self.crate(f"p{i}", f'[dependencies]\np{i-1} = "1"')
+        self.crate("p8", '[dependencies]\np7 = { version = "1", optional = true }')
+        self.assertEqual(check_boundaries.check_workspace_dag_health(self.root), (7, 8))
+        self.crate("p8", '[build-dependencies]\np7 = "1"')
+        with self.assertRaisesRegex(SystemExit, "depth 8 exceeds 7: p8 -> p7 .* -> p0"):
+            check_boundaries.check_workspace_dag_health(self.root)
+
+    def test_pure_data_rejects_renamed_inherited_optional_gpu(self):
+        (self.root / "Cargo.toml").write_text(
+            '[workspace.dependencies]\ngpu = { package = "wgpu", version = "30" }', encoding="utf-8",
+        )
+        self.crate("nara_asset", '[target."cfg(unix)".dependencies]\ngpu = { workspace = true, optional = true }')
+        with self.assertRaisesRegex(SystemExit, "pure-data dependency: nara_asset -> wgpu"):
+            check_boundaries.check_workspace_dag_health(self.root)
+
+    def test_pure_data_rejects_required_host_and_editor(self):
+        for dep in ("winit", "nara_render_host", "nara_editor_core"):
+            with self.subTest(dep=dep):
+                self.crate("nara_project", f'[dependencies]\n{dep} = "1"')
+                with self.assertRaisesRegex(SystemExit, f"nara_project -> {dep}"):
+                    check_boundaries.check_workspace_dag_health(self.root)
+
+    def test_dimension_edges_in_both_directions(self):
+        for owner, dep in (("nara_render_2d", "nara_ibl_3d"), ("nara_physics3d", "nara_physics2d")):
+            with self.subTest(owner=owner):
+                self.crate(owner, f'[dependencies]\n{dep} = {{ version = "1", optional = true }}')
+                with self.assertRaisesRegex(SystemExit, f"cross-dimension dependency: {owner} -> {dep}"):
+                    check_boundaries.check_workspace_dag_health(self.root)
+                self.crate(owner)
+
+
 class CoreDependencyTests(unittest.TestCase):
     nav_profiles = {
         "2d": {"nara_nav": {"2d"}},
@@ -493,6 +552,17 @@ class CoreDependencyTests(unittest.TestCase):
         "bake-2d": {"nara_nav": {"2d", "bake-2d"}, "spade": set()},
         "bake-3d": {"nara_nav": {"3d", "bake-3d"}, "rerecast": set()},
     }
+
+    def test_data_only_graphs_reject_app(self):
+        for owner in ("nara_reflect", "nara_asset", "nara_manifest", "nara_render_settings", "nara_dev_protocol"):
+            def graph(*args, edges):
+                if args == ("-p", owner, "--no-default-features", "--target", "all"):
+                    return {owner, "nara_app"}
+                return set()
+
+            with self.subTest(owner=owner), patch.object(check_boundaries, "packages", side_effect=graph):
+                with self.assertRaisesRegex(SystemExit, "includes forbidden packages: nara_app"):
+                    check_boundaries.check_core_dependency_boundaries()
 
     def test_rejects_3d_render_extensions_from_2d_profiles(self):
         for profile in ("2d", "full-2d"):
@@ -691,16 +761,22 @@ class CoreDependencyTests(unittest.TestCase):
              ("wgpu", "winit", "rapier2d", "rapier3d", "rerecast", "nara_audio")),
             ("nara_bake_lighting", ("--all-features", "--target", "all"), ("wgpu", "winit")),
             ("nara_cook", ("--all-features", "--target", "all"), ("wgpu", "winit")),
+            ("nara_cook", ("--no-default-features", "--features", "schema-2d", "--target", "all"),
+             ("nara_render_frame", "nara_render_2d", "nara_window", "nara_input")),
+            ("nara_cook", ("--no-default-features", "--features", "schema-3d", "--target", "all"),
+             ("nara_render_frame", "nara_render_3d", "nara_window", "nara_input")),
             ("nara_cook", ("--no-default-features", "--features", "2d", "--target", "all"),
              ("wgpu", "winit", "nara_physics3d", "rapier3d", "parry3d", "rerecast",
-              "nara_bake_lighting", "nara_pbr_shader")),
+              "nara_bake_lighting", "nara_pbr_shader", "nara_render_3d", "nara_window", "nara_input")),
+            ("nara_cook", ("--no-default-features", "--features", "3d", "--target", "all"),
+             ("nara_render_2d", "nara_render_3d", "nara_window", "nara_input")),
         )
         for owner, options, forbidden in cases:
             for dependency in forbidden:
                 with self.subTest(owner=owner, options=options, dependency=dependency):
                     def graph(*args, edges):
                         self.assertEqual(edges, "normal,build")
-                        allowed = {"nara_nav", "nara_physics2d", "nara_render_2d"}
+                        allowed = {"nara_nav", "nara_physics2d", "nara_render_2d"} if "2d" in args else set()
                         if args == ("-p", owner, *options):
                             return allowed | {dependency}
                         return allowed
@@ -1045,7 +1121,13 @@ class HeadlessPhysics2dGraphTests(unittest.TestCase):
 class PbrBoundaryTests(unittest.TestCase):
     def test_headless_interaction_checks_both_dimensions(self):
         runtime = {"nara", "nara_input", "nara_camera_rig", "nara_picking", "nara_render_2d", "nara_render_3d"}
-        with patch.object(check_boundaries, "packages", return_value=runtime) as graph:
+
+        def packages_for_profile(*args, edges):
+            if "schema-2d" in args or "schema-3d" in args:
+                return {"nara_camera_rig", "nara_reflect"}
+            return runtime
+
+        with patch.object(check_boundaries, "packages", side_effect=packages_for_profile) as graph:
             check_boundaries.check_camera_and_picking_boundaries()
         for dimension in ("2d", "3d"):
             graph.assert_any_call(
@@ -1057,12 +1139,31 @@ class PbrBoundaryTests(unittest.TestCase):
             graph.assert_any_call("-p", crate, "--all-features", "--target", "all", edges="normal,build,dev")
             for forbidden in ("wgpu", "winit", "nara_pbr_shader"):
                 def packages(*args, edges):
-                    return {forbidden} if args[1] == crate else runtime
+                    if args[1] == crate and "--all-features" in args:
+                        return {forbidden}
+                    return packages_for_profile(*args, edges=edges)
 
                 with self.subTest(crate=crate, forbidden=forbidden), patch.object(
                     check_boundaries, "packages", side_effect=packages,
                 ):
                     with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
+                        check_boundaries.check_camera_and_picking_boundaries()
+
+    def test_camera_schema_profiles_reject_runtime_dependencies(self):
+        for profile in ("schema-2d", "schema-3d"):
+            for dep in ("nara_render_2d", "nara_render_3d", "nara_render_frame", "nara_window",
+                        "nara_input", "nara_app", "wgpu", "winit"):
+                def graph(*args, edges):
+                    if args == ("-p", "nara_camera_rig", "--no-default-features", "--features", profile,
+                                "--target", "all"):
+                        self.assertEqual(edges, "normal,build")
+                        return {dep}
+                    if args[1] == "nara":
+                        return {"nara_camera_rig", "nara_picking", "nara_input", "nara_render_2d", "nara_render_3d"}
+                    return set()
+
+                with self.subTest(profile=profile, dep=dep), patch.object(check_boundaries, "packages", side_effect=graph):
+                    with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {dep}$"):
                         check_boundaries.check_camera_and_picking_boundaries()
 
     def test_core_rejects_retired_3d_features_and_pbr_sources(self):

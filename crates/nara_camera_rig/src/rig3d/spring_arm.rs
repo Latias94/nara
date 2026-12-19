@@ -15,7 +15,7 @@ use nara_scene::spatial::Transform3d;
 #[cfg(feature = "physics-3d")]
 use std::collections::HashMap;
 
-use super::{damping_weight, view_rotation};
+use super::runtime::{damping_weight, view_rotation};
 
 /// Smoothed pivot and extension of a [`SpringArm3d`].
 #[derive(Component, Debug, Default)]

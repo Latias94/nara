@@ -20,7 +20,7 @@ nara_render_core.workspace = true
 nara_render_shaders.workspace = true
 nara_render_data.workspace = true
 nara_scene = { workspace = true, optional = true }
-nara_window.workspace = true
+nara_window = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 wgpu = { workspace = true, optional = true }
@@ -55,6 +55,7 @@ runtime = [
     "nara_render_data/runtime",
     "dep:nara_scene",
     "nara_asset/runtime",
+    "dep:nara_window",
     "nara_window/runtime",
     "nara_render_core/runtime",
 ]
@@ -62,7 +63,7 @@ serde = [
     "dep:serde",
     "nara_asset/serde",
     "nara_core/serde",
-    "nara_window/serde",
+    "nara_window?/serde",
     "nara_render_core/serde",
     "nara_render_data/serde",
 ]

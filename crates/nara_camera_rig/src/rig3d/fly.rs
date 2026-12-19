@@ -1,15 +1,16 @@
-use std::f32::consts::{PI, TAU};
-
-use nara_core::{Quat, Vec2, Vec3};
+use nara_core::InputSeatId;
 use nara_ecs::Component;
-use nara_input::InputSeatId;
 use nara_reflect::Schema;
-use nara_scene::spatial::Transform3d;
+#[cfg(feature = "3d")]
+use {
+    super::runtime::{clamp_pitch, damping_weight, view_rotation},
+    crate::input::{CameraInput, CameraInputTarget, RoutedInput},
+    nara_core::{Quat, Vec2, Vec3},
+    nara_scene::spatial::Transform3d,
+    std::f32::consts::{PI, TAU},
+};
 
-use crate::input::{CameraInput, CameraInputTarget, RoutedInput};
-
-use super::{clamp_pitch, damping_weight, view_rotation};
-
+#[cfg(feature = "3d")]
 /// An explicit fly-camera sample independent of windowing, ECS schedules, and UI frameworks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FlyCameraCommand3d {
@@ -30,9 +31,9 @@ pub struct FlyCameraCommand3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[cfg_attr(feature = "3d", require(Transform3d))]
 pub struct FlyCamera3d {
-    /// `None` disables stock input, for example when an editor drives [`Self::apply`] directly.
+    /// `None` disables stock input, for example when an editor drives `Self::apply` directly.
     pub input_seat: Option<InputSeatId>,
     /// Unboosted scene units per second.
     pub speed: f32,
@@ -53,14 +54,19 @@ pub struct FlyCamera3d {
     pub look_damping: f32,
     /// Locks and hides the OS cursor while right-mouse looking for infinite raw mouse rotation.
     pub grab_cursor_on_look: bool,
+    #[cfg(feature = "3d")]
     #[schema(skip)]
     velocity: Vec3,
+    #[cfg(feature = "3d")]
     #[schema(skip)]
     target_angles: Option<(f32, f32)>,
+    #[cfg(feature = "3d")]
     #[schema(skip)]
     current_angles: Option<(f32, f32)>,
+    #[cfg(feature = "3d")]
     #[schema(skip)]
     last_rotation: Option<Quat>,
+    #[cfg(feature = "3d")]
     #[schema(skip)]
     input: RoutedInput,
 }
@@ -79,10 +85,15 @@ impl Default for FlyCamera3d {
             move_damping: 16.0,
             look_damping: 0.0,
             grab_cursor_on_look: true,
+            #[cfg(feature = "3d")]
             velocity: Vec3::ZERO,
+            #[cfg(feature = "3d")]
             target_angles: None,
+            #[cfg(feature = "3d")]
             current_angles: None,
+            #[cfg(feature = "3d")]
             last_rotation: None,
+            #[cfg(feature = "3d")]
             input: RoutedInput::default(),
         }
     }
@@ -149,7 +160,10 @@ impl FlyCamera3d {
         self.input_seat = seat;
         self
     }
+}
 
+#[cfg(feature = "3d")]
+impl FlyCamera3d {
     /// Clears smoothed velocity and look targets, for example after teleporting the camera.
     pub fn reset_motion(&mut self) {
         self.velocity = Vec3::ZERO;
@@ -329,6 +343,7 @@ impl FlyCamera3d {
     }
 }
 
+#[cfg(feature = "3d")]
 fn extract_yaw_pitch(rotation: Quat) -> (f32, f32) {
     let forward = rotation * Vec3::NEG_Z;
     let horizontal = forward.x.hypot(forward.z);

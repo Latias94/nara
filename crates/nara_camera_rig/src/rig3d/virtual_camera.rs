@@ -213,7 +213,7 @@ type BrainCameras<'w, 's> = Query<
 >;
 
 pub(super) fn advance_camera_frame(world: &mut World) -> SystemResult {
-    super::sync_lens_projection(world)?;
+    super::lens::sync_lens_projection(world)?;
     // The cached system gives PostUpdate and paused Extract a single cut cursor per world.
     world.run_system_cached(advance_brains)?;
     Ok(())

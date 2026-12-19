@@ -1,5 +1,8 @@
 //! Component Schema metadata, dynamic field access, and typed codecs.
 //!
+//! The default `runtime` feature adds app registration, live access and actions.
+//! Disable it to use the schema catalog and codecs without an app.
+//!
 //! Derive [`Schema`] for persisted values, and add `Component` for values stored in ECS. A
 //! schema supplies a stable `id` and a nonzero
 //! `version`. Fields use their Rust names unless given an explicit `id`. Exported fields retain
@@ -57,9 +60,12 @@ mod format;
 mod numeric_interval;
 mod packed;
 mod path;
+#[cfg(feature = "runtime")]
 mod plugin;
 mod registry;
+#[cfg(feature = "runtime")]
 pub mod runtime_access;
+#[cfg(feature = "runtime")]
 pub mod runtime_actions;
 #[cfg(any(feature = "serde", feature = "postcard"))]
 pub mod runtime_wire;
@@ -88,18 +94,21 @@ pub use path::{
     ComponentFieldPath, ComponentFieldPathError, ComponentFieldPathParseError,
     ComponentFieldPathSegment, ComponentVariantMismatch, MAX_COMPONENT_FIELD_PATH_SEGMENTS,
 };
+#[cfg(feature = "runtime")]
 pub use plugin::{
     COMPONENT_REGISTRY_PLUGIN_DECLARATION, COMPONENT_REGISTRY_PLUGIN_ID, ComponentRegistryPlugin,
     RegisterSchema, SchemaRegistrationError, component_registry,
 };
-#[cfg(feature = "serde")]
+#[cfg(all(feature = "runtime", feature = "serde"))]
 pub use plugin::{SchemaExportError, schema_json};
 pub use registry::{ComponentRegistryError, validate_component_value};
+#[cfg(feature = "runtime")]
 pub use runtime_access::{
     FieldScope, RegisterRuntimeAccess, RuntimeAccessError, RuntimeAccessOperation,
     RuntimeAccessRegistrationError, RuntimeCapabilities, RuntimeComponentCapability,
     RuntimeComponentPermissions,
 };
+#[cfg(feature = "runtime")]
 pub use runtime_actions::{
     ActionDescriptor, ActionParamSchema, RegisterRuntimeAction, RuntimeActionError,
     RuntimeActionId, RuntimeActionIdError, RuntimeActionQueue, RuntimeActionRegistrationError,
@@ -202,9 +211,11 @@ macro_rules! __schema_postcard_methods {
 pub mod prelude {
     #[cfg(feature = "postcard")]
     pub use crate::PostcardLimits;
+    #[cfg(feature = "runtime")]
+    pub use crate::RegisterSchema;
     pub use crate::{
         ComponentCapability, ComponentFieldEditorHint, ComponentFieldSchema, ComponentSchema,
         ComponentSchemaCatalog, ComponentValue, ComponentValueRef, ComponentValueShape, FieldPath,
-        RegisterSchema, Schema, SchemaValue, TypeSchema,
+        Schema, SchemaValue, TypeSchema,
     };
 }

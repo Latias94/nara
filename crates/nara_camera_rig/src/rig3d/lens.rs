@@ -6,42 +6,14 @@ use nara_ecs::{
     World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponents, query::Allow},
 };
-use nara_reflect::Schema;
 use nara_render_3d::Camera3d;
 use nara_render_data::{DepthOfFieldSettings, Projection3d};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
-use super::CameraBrain3d;
+use super::{CameraBrain3d, CameraLens3d};
 
 const MIN_FOCAL_LENGTH_MM: f32 = 1.0;
 const MAX_FOCAL_LENGTH_MM: f32 = 1000.0;
-
-/// Physical lens of a render camera or virtual shot. World units are meters.
-#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
-#[schema(
-    id = "nara.CameraLens3d",
-    version = 1,
-    group = "Camera",
-    default,
-    authoring_initial
-)]
-pub struct CameraLens3d {
-    pub focal_length_mm: f32,
-    pub sensor_height_mm: f32,
-    pub f_stop: f32,
-    pub focus_distance: f32,
-}
-
-impl Default for CameraLens3d {
-    fn default() -> Self {
-        Self {
-            focal_length_mm: 35.0,
-            sensor_height_mm: 24.0,
-            f_stop: 4.0,
-            focus_distance: 12.0,
-        }
-    }
-}
 
 impl CameraLens3d {
     /// Constructs a lens for a vertical field of view in radians and a sensor height in

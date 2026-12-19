@@ -1,130 +1,16 @@
 use std::f32::consts::{PI, TAU};
 
-use crate::{
-    CameraBlendState, CameraBlendTransition, CameraTransition, blend::ShotIndex,
-    effects::CameraCutReader,
-};
+use super::{CameraBrain2d, VirtualCamera2d};
+use crate::{blend::ShotIndex, effects::CameraCutReader};
 use nara_core::{Affine2, Vec2};
-use nara_ecs::{Component, Entity, Query, ResMut, With};
-use nara_reflect::Schema;
-use nara_scene::{
-    Easing, Name, SceneMember,
-    spatial::{GlobalTransform2d, InheritedVisibility, Transform2d},
-};
-
+use nara_ecs::{Entity, Query, ResMut, With};
 use nara_render_2d::camera::{Camera2d, CameraShot2d};
-
-/// A shot described by its world transform and optional orthographic lens overrides.
-#[derive(Debug, Clone, Copy, Component, Schema)]
-#[schema(
-    id = "nara.VirtualCamera2d",
-    version = 1,
-    group = "Camera",
-    default,
-    authoring_initial
-)]
-#[require(Transform2d)]
-pub struct VirtualCamera2d {
-    pub priority: i32,
-    pub enabled: bool,
-    pub channel: u32,
-    pub viewport_height: Option<f32>,
-    pub zoom: Option<f32>,
-    /// A positive duration uses this shot's easing. Zero uses the brain's default transition.
-    pub blend_duration: f32,
-    pub blend_easing: Easing,
-    /// Runtime transition override.
-    #[schema(skip)]
-    pub transition: CameraTransition,
-}
-
-impl Default for VirtualCamera2d {
-    fn default() -> Self {
-        Self {
-            priority: 0,
-            enabled: true,
-            channel: 0,
-            viewport_height: None,
-            zoom: None,
-            blend_duration: 0.0,
-            blend_easing: Easing::Linear,
-            transition: CameraTransition::Inherit,
-        }
-    }
-}
-
-impl VirtualCamera2d {
-    #[must_use]
-    pub fn with_transition(mut self, transition: CameraTransition) -> Self {
-        self.transition = transition;
-        self
-    }
-}
-
-/// Directs a physical camera using the highest-priority visible shot on its channel.
-/// Equal priorities select the smallest entity ID. The initial priority selection cuts in.
-#[derive(Debug, Component, Schema)]
-#[schema(
-    id = "nara.CameraBrain2d",
-    version = 1,
-    group = "Camera",
-    default,
-    authoring_initial
-)]
-#[require(Camera2d)]
-pub struct CameraBrain2d {
-    pub channel: u32,
-    pub default_blend_duration: f32,
-    pub default_blend_easing: Easing,
-    #[schema(skip)]
-    state: CameraBlendState<CameraShot2d>,
-}
-
-impl Default for CameraBrain2d {
-    fn default() -> Self {
-        Self::new(0)
-    }
-}
+use nara_scene::{
+    Name, SceneMember,
+    spatial::{GlobalTransform2d, InheritedVisibility},
+};
 
 impl CameraBrain2d {
-    #[must_use]
-    pub fn new(channel: u32) -> Self {
-        Self {
-            channel,
-            default_blend_duration: 0.25,
-            default_blend_easing: Easing::Linear,
-            state: CameraBlendState::default(),
-        }
-    }
-
-    #[must_use]
-    pub fn with_default_blend(mut self, seconds: f32, easing: Easing) -> Self {
-        self.default_blend_duration = seconds;
-        self.default_blend_easing = easing;
-        self
-    }
-
-    #[must_use]
-    pub const fn active(&self) -> Option<Entity> {
-        self.state.active()
-    }
-
-    #[must_use]
-    pub fn blend_progress(&self) -> f32 {
-        self.state.progress()
-    }
-
-    #[must_use]
-    pub const fn transition(&self) -> Option<CameraBlendTransition<CameraShot2d>> {
-        self.state.transition()
-    }
-
-    /// Restores priority selection after a timeline cut. Cuts hold their shot until released,
-    /// superseded, or the shot becomes ineligible on this channel.
-    pub fn clear_timeline_override(&mut self) {
-        self.state.clear_timeline_override();
-    }
-
     pub(super) fn advance(
         &mut self,
         shots: &VirtualCameras2d<'_, '_>,

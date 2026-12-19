@@ -73,3 +73,32 @@ fn schedule_cut(world: &mut nara_ecs::World, target: nara_ecs::Entity, clock: na
     player.clock = clock;
     world.entity_mut(target).insert(player);
 }
+
+#[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
+#[test]
+fn enabled_camera_schemas_form_a_valid_catalog() {
+    let schemas = nara_camera_rig::builtin_camera_rig_schemas().unwrap();
+    let ids: Vec<_> = schemas.iter().map(|schema| schema.id().as_str()).collect();
+    let mut expected: Vec<&str> = Vec::new();
+    #[cfg(feature = "schema-2d")]
+    expected.extend([
+        "nara.CameraBounds2d",
+        "nara.CameraFraming2d",
+        "nara.CameraRig2d",
+        "nara.CameraShake2d",
+        "nara.CameraBrain2d",
+        "nara.VirtualCamera2d",
+    ]);
+    #[cfg(feature = "schema-3d")]
+    expected.extend([
+        "nara.FlyCamera3d",
+        "nara.OrbitCamera3d",
+        "nara.SpringArm3d",
+        "nara.CameraShake3d",
+        "nara.CameraBrain3d",
+        "nara.VirtualCamera3d",
+        "nara.CameraLens3d",
+    ]);
+    assert_eq!(ids, expected);
+    nara_reflect::ComponentSchemaCatalog::from_components(schemas).unwrap();
+}

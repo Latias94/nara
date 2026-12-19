@@ -2,6 +2,7 @@
 
 from argparse import ArgumentParser
 from collections import defaultdict
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PureWindowsPath
 import ast
 import json
@@ -83,6 +84,15 @@ DEV_PROFILES = ("dev-2d", "dev-3d")
 
 
 def check_core_dependency_boundaries():
+    no_app = re.compile(r"^nara_app$")
+    for package in ("nara_reflect", "nara_asset", "nara_manifest", "nara_render_settings", "nara_dev_protocol"):
+        check_dependencies(package, no_app, "--no-default-features", "--target", "all")
+    check_dependencies(
+        "nara_reflect", no_app, "--no-default-features", "--features", "serde,postcard", "--target", "all",
+    )
+    check_dependencies(
+        "nara_asset", no_app, "--no-default-features", "--features", "reflect", "--target", "all",
+    )
     all_configurations = ("--all-features", "--target", "all")
     check_dependencies(
         "nara_reflect", re.compile(r"^nara_asset$"), *all_configurations,
@@ -252,11 +262,21 @@ def check_tooling_boundaries():
         re.compile(r"^(?:wgpu|winit|rapier.*|rerecast|nara_audio)$"),
         *all_configurations,
     )
+    for profile in ("schema-2d", "schema-3d"):
+        check_dependencies(
+            "nara_cook", re.compile(r"^(?:nara_render_(?:[23]d|frame)|nara_window|nara_input|wgpu|winit)$"),
+            "--no-default-features", "--features", profile, "--target", "all",
+        )
     check_dependencies(
         "nara_cook",
-        re.compile(rf"{PHYSICS_3D_PACKAGES}|^(?:wgpu|winit|nara_bake_lighting|nara_pbr_shader)$"),
+        re.compile(rf"{PHYSICS_3D_PACKAGES}|^(?:wgpu|winit|nara_bake_lighting|nara_pbr_shader|"
+                   r"nara_render_3d|nara_window|nara_input)$"),
         "--no-default-features", "--features", "2d", "--target", "all",
         required=("nara_nav", "nara_physics2d", "nara_render_2d"),
+    )
+    check_dependencies(
+        "nara_cook", re.compile(r"^(?:wgpu|winit|nara_render_[23]d|nara_window|nara_input)$"),
+        "--no-default-features", "--features", "3d", "--target", "all",
     )
 
 
@@ -409,6 +429,11 @@ def check_headless_3d_simulation():
 def check_camera_and_picking_boundaries():
     no_renderer_backend = re.compile(r"^(?:wgpu|winit|nara_pbr_shader)$")
     for dimension in ("2d", "3d"):
+        check_dependencies(
+            "nara_camera_rig",
+            re.compile(r"^(?:nara_render_(?:[23]d|frame)|nara_window|nara_input|nara_app|wgpu|winit)$"),
+            "--no-default-features", "--features", f"schema-{dimension}", "--target", "all",
+        )
         check_dependencies(
             "nara", no_renderer_backend,
             "--no-default-features", "--features", f"headless,camera-rig-{dimension},picking-{dimension}",
@@ -597,6 +622,80 @@ def check_workspace_manifests(root=Path(".")):
         check_ecs_dependencies(metadata["packages"])
         if workspace == root:
             check_tool_targets(root, metadata["packages"])
+
+
+DATA_CRATES = {
+    "nara_core", "nara_ecs", "nara_reflect", "nara_asset", "nara_scene_data", "nara_render_data",
+    "nara_render_settings", "nara_manifest", "nara_dev_protocol", "nara_import_baozi", "nara_project",
+}
+HEAVY_DEPENDENCIES = {
+    "wgpu", "winit", "nara_render_core", "nara_render_host", "nara_render_2d", "nara_render_3d",
+    "nara_window", "nara_editor", "nara_editor_core",
+}
+CRATES_2D = {"nara_render_2d", "nara_physics2d"}
+CRATES_3D = {
+    "nara_render_3d", "nara_physics3d", "nara_world_3d", "nara_vfx_3d", "nara_ibl_3d",
+    "nara_gi_3d", "nara_gpu_driven_3d", "nara_post_process_3d",
+}
+MAX_REQUIRED_DEPTH = 7
+
+
+def manifest_dependencies(manifest, inherited):
+    # Dev dependencies can legitimately point back to a consumer in its test harness.
+    for section in (manifest, *manifest.get("target", {}).values()):
+        for kind in ("dependencies", "build-dependencies"):
+            for alias, spec in section.get(kind, {}).items():
+                spec = spec if isinstance(spec, dict) else {}
+                source = inherited.get(alias, {}) if spec.get("workspace") else spec
+                name = source.get("package", alias) if isinstance(source, dict) else alias
+                yield name, spec.get("optional", False)
+
+
+def longest_dependency_path(graph, order):
+    paths = {}
+    for name in order:
+        tail = max((paths[dep] for dep in sorted(graph[name])), key=len, default=())
+        paths[name] = (name, *tail)
+    return max(paths.values(), key=len, default=())
+
+
+def check_workspace_dag_health(root=Path(".")):
+    """Check all declared production edges and return required and full depths in edges."""
+    workspace = root / "Cargo.toml"
+    config = tomllib.loads(workspace.read_text(encoding="utf-8")) if workspace.exists() else {}
+    inherited = config.get("workspace", {}).get("dependencies", {})
+    manifests = {}
+    for path in sorted((root / "crates").glob("*/Cargo.toml")):
+        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+        manifests[manifest["package"]["name"]] = manifest
+    if not manifests:
+        raise SystemExit(f"No crate manifests found under {root / 'crates'}")
+
+    full = {name: set() for name in manifests}
+    required = {name: set() for name in manifests}
+    for name, manifest in manifests.items():
+        for dep, optional in manifest_dependencies(manifest, inherited):
+            if name in DATA_CRATES and dep in HEAVY_DEPENDENCIES:
+                raise SystemExit(f"Forbidden pure-data dependency: {name} -> {dep}")
+            if (name in CRATES_2D and dep in CRATES_3D) or (name in CRATES_3D and dep in CRATES_2D):
+                raise SystemExit(f"Forbidden cross-dimension dependency: {name} -> {dep}")
+            if dep in manifests:
+                full[name].add(dep)
+                if not optional:
+                    required[name].add(dep)
+
+    try:
+        order = list(TopologicalSorter(full).static_order())
+    except CycleError as error:
+        raise SystemExit("Workspace dependency cycle: " + " -> ".join(reversed(error.args[1]))) from error
+    # A topological order of the full graph is also valid for its required subgraph.
+    path = longest_dependency_path(required, order)
+    depth = len(path) - 1
+    if depth > MAX_REQUIRED_DEPTH:
+        raise SystemExit(
+            f"Required DAG depth {depth} exceeds {MAX_REQUIRED_DEPTH}: {' -> '.join(path)}"
+        )
+    return depth, len(longest_dependency_path(full, order)) - 1
 
 
 def check_tool_targets(root, packages):
@@ -1240,6 +1339,7 @@ def main(argv=None):
                         help="Skip the WebGPU shader unit-test build and run")
     args = parser.parse_args(argv)
     check_workspace_manifests()
+    check_workspace_dag_health()
     check_packaging_escapes()
     check_nextest_gpu_coverage()
     check_core_dependency_boundaries()

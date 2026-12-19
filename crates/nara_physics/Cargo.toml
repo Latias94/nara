@@ -11,4 +11,4 @@ description = "Shared physics math, collision layers, and step configuration for
 nara_app.workspace = true
 nara_core.workspace = true
 nara_ecs.workspace = true
-nara_reflect.workspace = true
+nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false }

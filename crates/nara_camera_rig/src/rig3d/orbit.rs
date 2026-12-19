@@ -5,7 +5,7 @@ use crate::input::{CameraInput, CameraInputTarget, RigControls, RoutedInput};
 use nara_core::{Quat, Vec3};
 use nara_ecs::Component;
 
-use super::{clamp_pitch, damping_weight, view_rotation};
+use super::runtime::{clamp_pitch, damping_weight, view_rotation};
 
 /// Input and smoothed pose for an [`OrbitCamera3d`].
 #[derive(Component, Debug, Default)]
