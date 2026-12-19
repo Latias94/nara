@@ -131,9 +131,8 @@ fn configure(app: &mut App, target: RenderTarget) -> ExampleResult<()> {
     world.resource_mut::<UiSounds>().insert(CUE, sound);
     app.insert_resource(MenuDocument(id))?
         .init_resource::<Menu>()?
-        .bind_ui_resource::<Menu>(id, "menu")?
-        .add_systems(Update, apply_actions)?;
-
+        .bind_ui_resource::<Menu>(id, "menu")?;
+    install_systems(app)?;
     Ok(())
 }
 
@@ -146,5 +145,21 @@ fn apply_actions(
         if event.name.as_deref() == Some("menu.pulse") {
             menu.pulses = menu.pulses.saturating_add(1);
         }
+    }
+}
+
+fn install_systems(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(Update, apply_actions)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn game_ui_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
     }
 }

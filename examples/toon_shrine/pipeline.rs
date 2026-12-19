@@ -44,6 +44,10 @@ const STEP_CEL: ViewStepId = ViewStepId::new("cel");
 const STEP_OUTLINE: ViewStepId = ViewStepId::new("outline");
 
 pub(crate) const SHADOW_MAP_SIZE: u32 = 2048;
+const SHADOW_HALF_WIDTH: f32 = 15.5;
+const SHADOW_HALF_HEIGHT: f32 = 13.5;
+const SHADOW_NEAR: f32 = 1.0;
+const SHADOW_FAR: f32 = 52.0;
 const MAX_POINT_LIGHTS: usize = 8;
 const FOG_START: f32 = 14.0;
 
@@ -176,6 +180,7 @@ pub struct ToonSettings {
     pub time_of_day: TimeOfDay,
     pub outlines_enabled: bool,
     pub shadows_enabled: bool,
+    pub shadow_filter: ShadowFilterMode,
     pub bloom_enabled: bool,
     pub time_seconds: f32,
 }
@@ -187,6 +192,7 @@ impl ToonSettings {
             time_of_day,
             outlines_enabled: true,
             shadows_enabled: true,
+            shadow_filter: ShadowFilterMode::Pcf,
             bloom_enabled: true,
             time_seconds: 2.0,
         }
@@ -331,6 +337,7 @@ struct ToonSceneUniform {
     shadow_view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     sun_dir_shadow: [f32; 4],
+    penumbra_scale: [f32; 4],
     sun_color_style: [f32; 4],
     shadow_tint_time: [f32; 4],
     bounce_tint_fog: [f32; 4],
@@ -370,6 +377,7 @@ struct SceneUniform {
     shadow_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     sun_dir_shadow: vec4<f32>,    // xyz = sun dir (towards ground), w = shadows_enabled (0/1)
+    penumbra_scale: vec4<f32>,
     sun_color_style: vec4<f32>,   // xyz = sun color, w = style (0=cel, 1=halftone, 2=soft)
     shadow_tint_time: vec4<f32>,  // xyz = global shadow tint, w = time_seconds
     bounce_tint_fog: vec4<f32>,   // xyz = ground bounce, w = fog density
@@ -569,6 +577,35 @@ fn sample_cel_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>, ndotl: f32) 
     }
     let texel = vec2<f32>(1.0) / vec2<f32>(textureDimensions(shadow_tex));
     let z = clamp(ndc.z - 0.00045, 0.0, 1.0);
+    if scene.penumbra_scale.x > 0.0 {
+        let dims = vec2<i32>(textureDimensions(shadow_tex));
+        let center = vec2<i32>(uv * vec2<f32>(dims));
+        var blockers = 0.0;
+        var depth_sum = 0.0;
+        for (var y = -2; y <= 2; y++) {
+            for (var x = -2; x <= 2; x++) {
+                let pixel = clamp(center + vec2<i32>(x, y) * 4, vec2<i32>(0), dims - vec2<i32>(1));
+                let depth = textureLoad(shadow_tex, pixel, 0);
+                if depth < z {
+                    depth_sum += depth;
+                    blockers += 1.0;
+                }
+            }
+        }
+        if blockers == 0.0 {
+            return 1.0;
+        }
+        let gap = z - depth_sum / blockers;
+        let radius = clamp(gap * scene.penumbra_scale.xy, texel, 8.0 * texel);
+        var visibility = 0.0;
+        for (var y = -2; y <= 2; y++) {
+            for (var x = -2; x <= 2; x++) {
+                let offset = vec2<f32>(f32(x), f32(y)) * 0.5 * radius;
+                visibility += textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + offset, z);
+            }
+        }
+        return visibility / 25.0;
+    }
     var sum = 0.0;
     sum += textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + texel * vec2<f32>(-1.0, -1.0), z);
     sum += textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + texel * vec2<f32>( 1.0, -1.0), z);
@@ -1177,16 +1214,12 @@ impl ToonShrinePipeline {
             Vec4::new(-right.dot(eye), -up.dot(eye), forward.dot(eye), 1.0),
         );
         // Symmetric orthographic projection mapping [-near, -far] -> [0, 1] for wgpu depth.
-        let half_w = 15.5_f32;
-        let half_h = 13.5_f32;
-        let near = 1.0_f32;
-        let far = 52.0_f32;
-        let inv_depth = 1.0 / (far - near);
+        let inv_depth = 1.0 / (SHADOW_FAR - SHADOW_NEAR);
         let proj = Mat4::from_cols(
-            Vec4::new(1.0 / half_w, 0.0, 0.0, 0.0),
-            Vec4::new(0.0, 1.0 / half_h, 0.0, 0.0),
+            Vec4::new(1.0 / SHADOW_HALF_WIDTH, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 1.0 / SHADOW_HALF_HEIGHT, 0.0, 0.0),
             Vec4::new(0.0, 0.0, -inv_depth, 0.0),
-            Vec4::new(0.0, 0.0, -near * inv_depth, 1.0),
+            Vec4::new(0.0, 0.0, -SHADOW_NEAR * inv_depth, 1.0),
         );
         proj * view
     }
@@ -1262,6 +1295,23 @@ impl ToonShrinePipeline {
                 preset.sun_dir.z,
                 if settings.shadows_enabled { 1.0 } else { 0.0 },
             ],
+            penumbra_scale: match settings.shadow_filter {
+                ShadowFilterMode::Pcf => [0.0; 4],
+                ShadowFilterMode::Pcss {
+                    light_angular_radius,
+                    pcss_penumbra_scale,
+                } => {
+                    let radius = (SHADOW_FAR - SHADOW_NEAR)
+                        * light_angular_radius.tan()
+                        * pcss_penumbra_scale;
+                    [
+                        radius / (2.0 * SHADOW_HALF_WIDTH),
+                        radius / (2.0 * SHADOW_HALF_HEIGHT),
+                        0.0,
+                        0.0,
+                    ]
+                }
+            },
             sun_color_style: [
                 preset.sun_color.x,
                 preset.sun_color.y,

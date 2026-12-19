@@ -110,14 +110,8 @@ fn peer() -> DemoResult<RollbackSession> {
     let mut app = App::new();
     app.add_plugins((InputPlugin, Physics2dPlugin))?
         .init_resource::<Combat>()?
-        .init_resource::<Effects>()?
-        .add_systems(FixedUpdate, steer.in_set(FixedSimSet::GameplayIntent))?
-        .add_systems(
-            FixedUpdate,
-            battle
-                .in_set(FixedUpdateSet::Simulate)
-                .after(Physics2dSet::Step),
-        )?;
+        .init_resource::<Effects>()?;
+    install_peer_systems(&mut app)?;
     app.register_fixed_checkpoint::<Pilot>()?;
     let world = app.world_mut()?;
     let identity = |index: u8| {
@@ -337,5 +331,27 @@ impl Match {
         }
         self.confirmed = through;
         Ok(())
+    }
+}
+
+fn install_peer_systems(app: &mut App) -> DemoResult {
+    app.add_systems(FixedUpdate, steer.in_set(FixedSimSet::GameplayIntent))?
+        .add_systems(
+            FixedUpdate,
+            battle
+                .in_set(FixedUpdateSet::Simulate)
+                .after(Physics2dSet::Step),
+        )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn rollback_peer_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_peer_systems(&mut app).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
     }
 }

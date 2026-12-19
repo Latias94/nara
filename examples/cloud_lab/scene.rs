@@ -230,7 +230,7 @@ impl From<Studio> for Hud {
     }
 }
 fn controls(
-    mut s: ResMut<Studio>,
+    mut studio: ResMut<Studio>,
     mut hud: ResMut<Hud>,
     mut events: MessageReader<UiActionEvent>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -238,7 +238,7 @@ fn controls(
     time: Res<VirtualTime>,
 ) {
     use KeyCode::*;
-    let old = *s;
+    let mut s = *studio;
     for event in events.read() {
         if let Some(name) = event.name.as_deref() {
             s.action(name);
@@ -272,8 +272,8 @@ fn controls(
             s.action(action);
         }
     }
-    if *s != old {
-        *hud = (*s).into();
+    if s != *studio {
+        *hud = s.into();
     }
     s.pointer(&frame);
     let axis = |a, b| f32::from(keys.pressed(a)) - f32::from(keys.pressed(b));
@@ -288,9 +288,10 @@ fn controls(
     } else {
         s.zoom + (s.distance - s.zoom) * (-14. * dt).exp()
     };
+    studio.set_if_neq(s);
 }
 fn animate(mut s: ResMut<Studio>, time: Res<VirtualTime>) {
-    if !s.paused {
+    if !s.paused && !time.delta.is_zero() {
         s.seconds += time.delta_seconds().min(0.08);
     }
 }
@@ -301,7 +302,8 @@ pub fn setup(
     studio: Studio,
     interactive: bool,
 ) -> crate::Result {
-    app.insert_resource(studio)?.add_systems(Update, animate)?;
+    app.insert_resource(studio)?;
+    install_systems(app, interactive)?;
     let world = app.world_mut()?;
     {
         let mut registry = world.non_send_mut::<RenderPassRegistry>();
@@ -342,8 +344,7 @@ pub fn setup(
         let id = overlay.id();
         world.spawn(overlay);
         app.insert_resource(Hud::from(studio))?
-            .bind_ui_resource::<Hud>(id, "lab")?
-            .add_systems(Update, controls)?;
+            .bind_ui_resource::<Hud>(id, "lab")?;
     }
     Ok(())
 }
@@ -370,4 +371,23 @@ fn hud_actions_match_presets_and_comparison_order() {
     assert!(!studio.compare);
     studio.action("lab.reset");
     assert!(studio == Studio::default());
+}
+
+fn install_systems(app: &mut App, interactive: bool) -> Result<(), PluginError> {
+    app.add_systems(Update, animate)?;
+    if interactive {
+        app.add_systems(Update, controls.before(animate))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn cloud_lab_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app, true).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+    }
 }

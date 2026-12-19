@@ -77,19 +77,26 @@ impl Acoustics {
             live: status("[M] AUDIO: LIVE", Finish::MintLight)?,
         };
         world.insert_resource(hud);
-        // Set the player before the first mixer update. The ray probe stays active.
-        self.set_muted(world, true);
+        self.show_status(world, true);
         Ok(())
     }
 
     pub(crate) fn toggle_mute(self, world: &mut World) {
-        let live = world.get::<AudioPlayer>(self.emitter).unwrap().volume > 0.0;
-        self.set_muted(world, live);
+        const FADE: std::time::Duration = std::time::Duration::from_millis(15);
+        let mut player = world.get_mut::<AudioPlayer>(self.emitter).unwrap();
+        let muted = player.volume > 0.0;
+        player.volume = if muted { 0.0 } else { INTERACTIVE_VOLUME };
+        drop(player);
+        let mut playback = world.get_mut::<AudioPlayback>(self.emitter).unwrap();
+        if muted {
+            playback.stop_with_fade(FADE);
+        } else {
+            playback.play_with_fade(FADE);
+        }
+        self.show_status(world, muted);
     }
 
-    fn set_muted(self, world: &mut World, muted: bool) {
-        world.get_mut::<AudioPlayer>(self.emitter).unwrap().volume =
-            if muted { 0.0 } else { INTERACTIVE_VOLUME };
+    fn show_status(self, world: &mut World, muted: bool) {
         let hud = *world.resource::<AudioHud>();
         for (entity, visible) in [(hud.muted, muted), (hud.live, !muted)] {
             world.entity_mut(entity).insert(if visible {
@@ -252,6 +259,8 @@ pub(crate) fn spawn(world: &mut World, kit: &Kit) -> DemoResult<Acoustics> {
             Transform3d::from_translation(SOURCE),
             AudioPlayer {
                 looping: true,
+                autoplay: false,
+                volume: 0.0,
                 ..AudioPlayer::new(clip)
             },
             SpatialAudio3d {
@@ -424,7 +433,8 @@ fn interactive_audio_starts_silent_and_toggles_with_its_indicator() {
     let camera = world.spawn(Transform3d::IDENTITY).id();
     let audio = spawn(&mut world, &kit).unwrap();
     let volume = |world: &World| world.get::<AudioPlayer>(audio.emitter).unwrap().volume;
-    assert_eq!(volume(&world), 1.0);
+    assert_eq!(volume(&world), 0.0);
+    assert!(!world.get::<AudioPlayer>(audio.emitter).unwrap().autoplay);
     audio.install_controls(&mut world, &kit, camera).unwrap();
     let hud = *world.resource::<AudioHud>();
     for expected in [0.0, INTERACTIVE_VOLUME, 0.0] {
@@ -440,4 +450,33 @@ fn interactive_audio_starts_silent_and_toggles_with_its_indicator() {
         assert!(world.get::<AudioOcclusionProbe3d>(audio.emitter).is_some());
         audio.toggle_mute(&mut world);
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn idle_frames_never_start_a_voice() -> DemoResult {
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen())?;
+    let arena = crate::setup(&mut app, RenderTarget::PrimaryWindow, false)?;
+    for _ in 0..60 {
+        app.update_with_delta(crate::STEP)?;
+        let world = app.world();
+        let stats = world.resource::<AudioVoiceDiagnostics>();
+        assert_eq!((stats.physical_voices, stats.virtual_voices), (0, 0));
+        let voice = world.get::<AudioPlayback>(arena.audio.emitter).unwrap();
+        assert_eq!(voice.state(), nara::audio::PlaybackState::Idle);
+        assert_eq!(voice.effective_gain(), None);
+    }
+    arena.audio.toggle_mute(app.world_mut()?);
+    app.update_with_delta(crate::STEP)?;
+    let voice = app.world().get::<AudioPlayback>(arena.audio.emitter).unwrap();
+    assert!(voice.is_playing());
+    arena.audio.toggle_mute(app.world_mut()?);
+    for _ in 0..4 {
+        app.update_with_delta(crate::STEP)?;
+    }
+    let voice = app.world().get::<AudioPlayback>(arena.audio.emitter).unwrap();
+    assert!(!voice.is_playing());
+    assert_eq!(voice.effective_gain(), None);
+    Ok(())
 }

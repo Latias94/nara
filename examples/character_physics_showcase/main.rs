@@ -60,28 +60,7 @@ fn setup(app: &mut App, target: RenderTarget, verify: bool) -> DemoResult<Arena>
     if !verify {
         arena.audio.install_controls(world, &kit, camera)?;
     }
-    app.add_systems(
-        FixedUpdate,
-        characters::animate_dummy.in_set(FixedUpdateSet::Prepare),
-    )?;
-    app.add_systems(
-        FixedUpdate,
-        navigation::register_landing
-            .in_set(FixedUpdateSet::Finalize)
-            .after(Physics3dSet::Step),
-    )?;
-    app.add_systems(Update, characters::orbit_beacon)?;
-    app.add_systems(
-        PostUpdate,
-        draw_instruments.before(nara::scene::spatial::SpatialSet::PostUpdate),
-    )?;
-    if !verify {
-        app.add_systems(Update, interactive_controls)?;
-        app.add_systems(
-            FixedUpdate,
-            navigation::patrol.after(nara::nav::Nav3dUpdateSet),
-        )?;
-    }
+    install_systems(app, verify)?;
     Ok(arena)
 }
 
@@ -193,3 +172,42 @@ fn main() -> DemoResult {
 mod web_entry;
 #[cfg(target_arch = "wasm32")]
 web_entry::web_entry!(interactive());
+
+fn install_systems(app: &mut App, verify: bool) -> Result<(), PluginError> {
+    app.add_systems(
+        FixedUpdate,
+        characters::animate_dummy.in_set(FixedUpdateSet::Prepare),
+    )?;
+    app.add_systems(
+        FixedUpdate,
+        navigation::register_landing
+            .in_set(FixedUpdateSet::Finalize)
+            .after(Physics3dSet::Step),
+    )?;
+    app.add_systems(Update, characters::orbit_beacon)?;
+    app.add_systems(
+        PostUpdate,
+        draw_instruments.before(nara::scene::spatial::SpatialSet::PostUpdate),
+    )?;
+    if !verify {
+        app.add_systems(Update, interactive_controls.after(characters::orbit_beacon))?;
+        app.add_systems(
+            FixedUpdate,
+            navigation::patrol
+                .in_set(FixedSimSet::GameplayIntent)
+                .after(nara::nav::Nav3dUpdateSet),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn character_physics_showcase_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app, false).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+    }
+}

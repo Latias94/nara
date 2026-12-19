@@ -70,6 +70,15 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
     )?;
     let image = builder.primary_image();
     let arena = setup(builder.app_mut(), RenderTarget::Image(image.image()), true)?;
+    let world = builder.app_mut().world_mut()?;
+    world
+        .get_mut::<AudioPlayer>(arena.audio.emitter)
+        .unwrap()
+        .volume = 1.0;
+    world
+        .get_mut::<AudioPlayback>(arena.audio.emitter)
+        .unwrap()
+        .play();
     builder.app_mut().init_resource::<RagdollHandoff>()?;
     builder.app_mut().add_systems(
         FixedUpdate,

@@ -108,7 +108,8 @@ pub fn stage_interactive_luts(world: &mut World, _climate: &SeasonClimate) -> De
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn retire_lut_warmup(world: &mut World) {
-    if world.resource::<DesktopPresentation>().latest().is_some()
+    if world.contains_resource::<LutWarmup>()
+        && world.resource::<DesktopPresentation>().latest().is_some()
         && let Some(warmup) = world.remove_resource::<LutWarmup>()
     {
         world.despawn(warmup.camera);
@@ -311,10 +312,23 @@ pub fn sync_atmosphere_and_gi(
     weather_changed: bool,
     shot_changed: bool,
 ) {
+    let state = light_state(climate);
+    let target = Vec2::new(
+        u8::from(ctrl.painterly_enabled) as f32,
+        u8::from(ctrl.ink_enabled) as f32,
+    );
+    let rig = world.resource::<AtmosphereRig>();
+    if !weather_changed
+        && !shot_changed
+        && rig.dirty_seconds == 0.0
+        && rig.light_state == state
+        && rig.style == target
+    {
+        return;
+    }
     let quality = *world.resource::<ShowcaseQuality>();
     let camera = world.resource::<ShowcaseCameraRig>().camera_entity;
     world.resource_scope(|world, mut rig: Mut<AtmosphereRig>| {
-        let state = light_state(climate);
         if state.distance(rig.light_state) > 0.0002 {
             rig.dirty_seconds = 0.25;
         } else {
@@ -331,10 +345,6 @@ pub fn sync_atmosphere_and_gi(
             }
         }
 
-        let target = Vec2::new(
-            u8::from(ctrl.painterly_enabled) as f32,
-            u8::from(ctrl.ink_enabled) as f32,
-        );
         let previous_style = rig.style;
         rig.style = if snap || dt == 0.0 {
             target
@@ -355,10 +365,10 @@ pub fn sync_atmosphere_and_gi(
                     TimeOfDay::Moonlight => 0.6,
                 }
             };
-            world
-                .get_mut::<Camera3d>(camera)
-                .expect("showcase camera")
-                .exposure = ev;
+            let mut view = world.get_mut::<Camera3d>(camera).expect("showcase camera");
+            if view.exposure != ev {
+                view.exposure = ev;
+            }
         }
         if shot_changed || previous_style != rig.style {
             world.entity_mut(camera).insert((

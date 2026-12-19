@@ -79,22 +79,26 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult {
         },
     ));
     display::install(world)?;
+    install_systems(app, target)?;
+    Ok(())
+}
+
+fn install_systems(app: &mut App, _target: RenderTarget) -> DemoResult {
     #[cfg(feature = "audio")]
-    if target == RenderTarget::PrimaryWindow {
+    if _target == RenderTarget::PrimaryWindow {
         let clip = add_asset(
-            world,
+            app.world_mut()?,
             AudioClip::from_bytes(include_bytes!("../assets/pickup.wav"))?,
         )?;
-        app.add_systems(
-            Update,
+        let play_confirmed =
             move |duel: NonSend<Match>, mut played: Local<u64>, mut commands: Commands| {
                 let total = duel.delivered.iter().sum();
                 for _ in *played..total {
                     commands.spawn(AudioPlayer::one_shot(clip));
                 }
                 *played = total;
-            },
-        )?;
+            };
+        app.add_systems(Update, play_confirmed.after(controls))?;
     }
     app.init_resource::<Controls>()?
         .add_systems(Update, (controls, display::draw).chain())?
@@ -197,4 +201,17 @@ fn verify(dir: &std::path::Path) -> DemoResult {
     );
     runner.finish()?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn rollback_arena_2d_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    #[cfg(feature = "audio")]
+    app.add_plugin(nara::asset::AssetPlugin).unwrap();
+    install_systems(&mut app, RenderTarget::PrimaryWindow).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+    }
 }

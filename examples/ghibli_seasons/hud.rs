@@ -95,9 +95,10 @@ struct HudReadoutSnapshot {
     shot: CameraShotKind,
     // Only refresh when a displayed digit changes.
     resolution: Option<(u32, Option<u32>)>,
-    snow_bits: u32,
-    frost_bits: u32,
-    wind_bits: u32,
+    season_hundredths: u32,
+    snow_percent: u32,
+    frost_percent: u32,
+    wind_tenths: u32,
     auto_cycle: bool,
     painterly_enabled: bool,
     ink_enabled: bool,
@@ -277,6 +278,11 @@ pub(crate) fn apply_controls(
             Control::Shot(CameraShotKind::from_index(index)).apply(&mut ctrl);
         }
     }
+    if keys.just_pressed(KeyCode::KeyP)
+        && (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight))
+    {
+        Control::Painterly.apply(&mut ctrl);
+    }
     let shortcuts = [
         (KeyCode::F1, Control::Season(SeasonId::Spring)),
         (KeyCode::F2, Control::Season(SeasonId::Summer)),
@@ -284,7 +290,6 @@ pub(crate) fn apply_controls(
         (KeyCode::KeyQ, Control::Nudge(-0.1)),
         (KeyCode::KeyE, Control::Nudge(0.1)),
         (KeyCode::KeyT, Control::NextTime),
-        (KeyCode::KeyP, Control::Painterly),
         (KeyCode::KeyI, Control::Ink),
         (KeyCode::KeyC, Control::Auto),
         (KeyCode::Space, Control::Pause),
@@ -370,9 +375,10 @@ fn snapshot_readout(
                 c.ema_frame_time_ms().map(|ms| (ms * 100.0).round() as u32),
             )
         }),
-        snow_bits: ctrl.snow_state.to_bits(),
-        frost_bits: ctrl.frost_state.to_bits(),
-        wind_bits: wind_speed.to_bits(),
+        season_hundredths: (f64::from(next_season_t) * 100.0).round_ties_even() as u32,
+        snow_percent: (ctrl.snow_state * 100.0).round_ties_even() as u32,
+        frost_percent: (ctrl.frost_state * 100.0).round_ties_even() as u32,
+        wind_tenths: (f64::from(wind_speed) * 10.0).round_ties_even() as u32,
         auto_cycle: ctrl.auto_cycle,
         painterly_enabled: ctrl.painterly_enabled,
         ink_enabled: ctrl.ink_enabled,
@@ -398,7 +404,9 @@ fn apply_readout(
     if model.season_t.to_bits() != next.season_t_bits {
         model.season_t = next_season_t;
     }
-    if prev.is_none_or(|old| old.season != next.season || old.season_t_bits != next.season_t_bits) {
+    if prev.is_none_or(|old| {
+        old.season != next.season || old.season_hundredths != next.season_hundredths
+    }) {
         scratch.clear();
         let _ = write!(scratch, "{}  {:.2}", next.season.label(), next_season_t);
         replace_str(&mut model.season, scratch);
@@ -424,9 +432,9 @@ fn apply_readout(
         replace_str(&mut model.shot, scratch);
     }
     if prev.is_none_or(|old| {
-        old.snow_bits != next.snow_bits
-            || old.frost_bits != next.frost_bits
-            || old.wind_bits != next.wind_bits
+        old.snow_percent != next.snow_percent
+            || old.frost_percent != next.frost_percent
+            || old.wind_tenths != next.wind_tenths
     }) {
         scratch.clear();
         let _ = write!(
@@ -481,6 +489,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     #[ignore = "requires a native GPU and GHIBLI_HUD_CAPTURE"]
     fn capture_hud_for_visual_review() -> DemoResult<()> {
@@ -512,7 +521,11 @@ mod tests {
         if quality.dyn_res {
             builder
                 .app_mut()
-                .add_systems(Update, (crate::adapt_reflection, refresh_readout).chain())?;
+                .add_systems(
+                    Update,
+                    crate::adapt_reflection.before(crate::tick_showcase_world),
+                )?
+                .add_systems(Update, refresh_readout.after(crate::tick_showcase_world))?;
         }
         let world = builder.app_mut().world_mut()?;
         world.query::<&mut UiOverlay>().single_mut(world)?.target = target;
