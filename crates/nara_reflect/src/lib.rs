@@ -121,8 +121,9 @@ pub use schema::{
     ComponentMemberPathSegment, ComponentNumericDomain, ComponentPropertyKey,
     ComponentRecordSchema, ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion,
     ComponentShapeError, ComponentShapeErrorKind, ComponentShapeMember, ComponentTypeId,
-    ComponentTypeIdError, ComponentValueKind, ComponentValueShape, SchemaHash, SetPatch,
-    TypeSchema, same_set_members, sort_set_items, validate_bitmask_registry_name,
+    ComponentTypeIdError, ComponentValueKind, ComponentValueShape, SchemaChangeKind, SchemaDiff,
+    SchemaHash, SetPatch, TypeSchema, same_set_members, sort_set_items,
+    validate_bitmask_registry_name,
 };
 pub use schema_properties::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 #[cfg(any(feature = "serde", feature = "postcard"))]

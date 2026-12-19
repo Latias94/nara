@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use nara_app::{
     App, CoreStage, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    RollbackCompatibility,
 };
 use nara_asset::{
     AssetProductRef, AssetResidencyPolicy, AssetResidencyTracker, AssetServer, AssetSlotRevision,
@@ -38,6 +39,9 @@ impl Plugin for WorldPartitionPlugin {
             PluginId::new("nara.scene.world-partition"),
             PluginCategory::Runtime,
         )
+        .with_rollback_compatibility(RollbackCompatibility::Incompatible {
+            reason: "Partition streaming depends on asynchronous scene loads and asset residency",
+        })
         .requires_plugins(&[SCENE_PLUGIN_ID, SPATIAL_3D_PLUGIN_ID]);
         &DECLARATION
     }

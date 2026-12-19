@@ -15,6 +15,7 @@ mod runtime_access;
 #[cfg(any(feature = "serde", feature = "postcard"))]
 mod runtime_wire;
 mod schema;
+mod schema_diff;
 #[cfg(feature = "runtime")]
 mod schema_registration;
 mod shape_builders;

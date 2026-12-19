@@ -1,6 +1,6 @@
 use nara_app::{
     App, CoreStage, FixedSimSet, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId, StartupStage,
+    PluginError, PluginId, RollbackCompatibility, StartupStage,
 };
 use nara_ecs::{
     IntoScheduleConfigs, SystemSet,
@@ -11,7 +11,8 @@ use super::{propagate_spatial, propagate_spatial_3d, register_spatial, register_
 
 pub const SPATIAL_PLUGIN_ID: PluginId = PluginId::new("nara.scene.spatial");
 const SPATIAL_PLUGIN_DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(SPATIAL_PLUGIN_ID, PluginCategory::Core);
+    PluginDeclaration::new(SPATIAL_PLUGIN_ID, PluginCategory::Core)
+        .with_rollback_compatibility(RollbackCompatibility::Checkpointable);
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
 pub enum SpatialSet {
@@ -57,7 +58,8 @@ pub struct Spatial3dPlugin;
 impl Plugin for Spatial3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(SPATIAL_3D_PLUGIN_ID, PluginCategory::Core);
+            PluginDeclaration::new(SPATIAL_3D_PLUGIN_ID, PluginCategory::Core)
+                .with_rollback_compatibility(RollbackCompatibility::Checkpointable);
         &DECLARATION
     }
 

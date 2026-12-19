@@ -13,12 +13,14 @@ use crate::{
 };
 
 mod attributes;
+mod diff;
 mod field;
 mod fingerprint;
 mod patch;
 mod path;
 mod shape;
 mod validation;
+pub use diff::{SchemaChangeKind, SchemaDiff};
 pub use validation::ComponentRecordSchema;
 
 #[cfg(feature = "serde")]
