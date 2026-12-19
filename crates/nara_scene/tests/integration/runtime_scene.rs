@@ -2212,6 +2212,81 @@ mod hot_reload {
     }
 
     #[test]
+    fn product_only_refresh_keeps_the_live_graph_and_updates_the_pinned_image() {
+        use nara_scene::{HotReloadInstancePolicy, SceneHotReloadCoordinator};
+
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let main = assets.join("main.scene.ron");
+        let image = assets.join("source.png");
+        write_initial_scene(&main, FIRST, 1);
+        fs::write(
+            &main,
+            format!(
+                r#"Scene(version: 1, id: "{FIRST}",
+                assets: {{"image": (id: "{IMAGE}", hint: "source.png")}}, entities: [(
+                id: "0193f100-2222-7000-8000-000000000080", name: "Sector",
+                components: {{"fixture.Sector": (number: 1), "nara.SpriteSource": (image: "@image")}},
+            )])"#
+            ),
+        )
+        .unwrap();
+        fs::write(&image, b"first").unwrap();
+        fs::write(
+            assets.join("source.png.meta"),
+            format!(r#"(id: "{IMAGE}", importer: "nara.image", settings: ())"#),
+        )
+        .unwrap();
+        let mut app = app(RuntimeAssetSource::from_project_dir(dir.path(), "assets").unwrap());
+        app.add_plugins((ProjectImportWatchPlugin, SceneHotReloadPlugin::default()))
+            .unwrap();
+        let scene = FIRST.parse().unwrap();
+        let world = app.world_mut().unwrap();
+        let instance = switch_scene_sync(world, scene).unwrap();
+        let before = main_sector(world);
+        world
+            .resource_mut::<SceneHotReloadCoordinator>()
+            .set_policy(instance, HotReloadInstancePolicy::RefreshProductsOnly);
+        let reference = AssetProductRef::primary(IMAGE.parse().unwrap());
+        let handle = world
+            .resource::<AssetServer>()
+            .get_product_handle::<Vec<u8>>(reference)
+            .unwrap();
+        assert_eq!(
+            world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+            b"first"
+        );
+
+        // The candidate drops the image link. The running instance still needs that product.
+        write_scene(&main, FIRST, 2);
+        drive_until(&mut app, |world| {
+            world
+                .resource::<SceneHotReloadCoordinator>()
+                .last_plan(scene)
+                .is_some()
+        });
+        assert_eq!(main_sector(app.world()), before);
+        fs::write(&image, b"updated").unwrap();
+        drive_until(&mut app, |world| {
+            world
+                .resource::<Assets<Vec<u8>>>()
+                .get(handle)
+                .is_some_and(|value| value == b"updated")
+        });
+        let world = app.world();
+        assert_eq!(main_sector(world), before);
+        assert!(
+            world
+                .resource::<SceneManager>()
+                .asset_lease(instance)
+                .unwrap()
+                .products()
+                .contains(&reference)
+        );
+    }
+
+    #[test]
     fn outgoing_edits_follow_the_explicit_transition_outcome() {
         for commit in [false, true] {
             let dir = tempfile::tempdir().unwrap();

@@ -22,6 +22,7 @@ mod record;
     all(test, not(target_arch = "wasm32"))
 ))]
 mod resilient_web;
+mod settings;
 mod snapshot;
 mod store;
 mod wire;
@@ -37,6 +38,10 @@ pub use record::{PreparedSaveCommit, SaveSlotRecord, VerifiedSavePrimary};
 pub use resilient_web::{
     ResilientWebSaveBackend, WebSaveBackendKind, WebSaveInstallError, WebSaveStatus,
     install_web_save_backend,
+};
+pub use settings::{
+    EffectiveSetting, SettingClampReason, SettingConstraint, SettingDescriptor, SettingValue,
+    SettingsError, SettingsGroup, SettingsLayer, SettingsRegistry, SettingsSnapshot,
 };
 pub use snapshot::{
     SnapshotRecord, SnapshotRecords, decode_typed_snapshot, round_trip_typed_snapshot,
@@ -54,6 +59,7 @@ pub mod prelude {
         SaveManager, SaveManagerConfig, SaveMerge, SavePlugin, SaveRequestState, SaveSlotStatus,
         SaveStorageIdentity,
     };
+    pub use crate::settings::*;
     #[cfg(any(unix, windows))]
     pub use crate::{FileSaveBackend, manager::DesktopSaveSlot};
     #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]

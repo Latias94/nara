@@ -1,4 +1,6 @@
-use manager::ReloadScene;
+use std::collections::{BTreeMap, BTreeSet};
+
+use manager::{ReloadMode, ReloadScene};
 use nara_app::{
     App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
     RollbackCompatibility,
@@ -20,8 +22,173 @@ type PrepareCandidate = fn(&World, AssetId, SceneAsset) -> Result<SceneAsset, St
 type ValidateCandidate = fn(&PreparedScene<'_>) -> Result<(), String>;
 type ValidateDependencies = fn(&World, &PreparedScene<'_>) -> Result<(), String>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotReloadInstancePolicy {
+    /// Capture game state and restore it on the replacement.
+    PreserveSnapshot,
+    /// Keep the live entity graph and publish updated products through existing handles.
+    RefreshProductsOnly,
+    RebuildInstance,
+    /// Publish the candidate for future loads and leave this instance running.
+    DeferUntilNextLoad,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotReloadInstanceDecision {
+    Apply {
+        instance: SceneInstanceId,
+        policy: HotReloadInstancePolicy,
+    },
+    Deferred {
+        instance: SceneInstanceId,
+        pending_revision: u64,
+    },
+    Rejected {
+        instance: SceneInstanceId,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneHotReloadImpactPlan {
+    pub scene_id: AssetId,
+    pub candidate_revision: u64,
+    /// In ascending order of the original instance IDs.
+    pub decisions: Vec<HotReloadInstanceDecision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct HotReloadRejection(pub String);
+
+/// Owns the game snapshot until its replacement is ready. Receives the new instance ID.
+pub type HotReloadRestore = Box<dyn FnOnce(&mut World, SceneInstanceId)>;
+
+pub trait HotReloadStatePreserver: Send + Sync + 'static {
+    /// A veto affects only this instance. Planning can run more than once for a candidate.
+    fn validate(
+        &self,
+        _world: &World,
+        _instance: SceneInstanceId,
+        _candidate: &SceneAsset,
+        _candidate_revision: u64,
+    ) -> Result<(), HotReloadRejection> {
+        Ok(())
+    }
+
+    /// Capture before any sibling is retired. All fallible checks belong in `validate`.
+    fn capture(&self, world: &World, instance: SceneInstanceId) -> HotReloadRestore;
+}
+
+/// Per-instance overrides follow successful replacements. Unregistered additive instances
+/// retain their authored scene snapshot, and the main scene reloads on content changes.
+#[derive(Default, Resource)]
+pub struct SceneHotReloadCoordinator {
+    policies: BTreeMap<SceneInstanceId, HotReloadInstancePolicy>,
+    preservers: BTreeMap<SceneInstanceId, Box<dyn HotReloadStatePreserver>>,
+    deferred: BTreeMap<SceneInstanceId, u64>,
+    plans: BTreeMap<AssetId, SceneHotReloadImpactPlan>,
+}
+
+impl SceneHotReloadCoordinator {
+    pub fn set_policy(&mut self, instance: SceneInstanceId, policy: HotReloadInstancePolicy) {
+        self.policies.insert(instance, policy);
+    }
+
+    /// Enable snapshot preservation. A subsequent policy change retains the validation hook.
+    pub fn set_preserver(
+        &mut self,
+        instance: SceneInstanceId,
+        preserver: impl HotReloadStatePreserver,
+    ) {
+        self.set_policy(instance, HotReloadInstancePolicy::PreserveSnapshot);
+        self.preservers.insert(instance, Box::new(preserver));
+    }
+
+    pub fn clear_policy(&mut self, instance: SceneInstanceId) {
+        self.policies.remove(&instance);
+        self.preservers.remove(&instance);
+        self.deferred.remove(&instance);
+    }
+
+    pub fn pending_revision(&self, instance: SceneInstanceId) -> Option<u64> {
+        self.deferred.get(&instance).copied()
+    }
+
+    pub fn last_plan(&self, scene_id: AssetId) -> Option<&SceneHotReloadImpactPlan> {
+        self.plans.get(&scene_id)
+    }
+
+    fn policy(
+        &self,
+        manager: &SceneManager,
+        instance: SceneInstanceId,
+    ) -> Option<HotReloadInstancePolicy> {
+        self.policies.get(&instance).copied().or_else(|| {
+            manager
+                .reload_target()
+                .filter(|(main, _)| *main == instance)
+                .map(|_| HotReloadInstancePolicy::RebuildInstance)
+        })
+    }
+
+    /// Preview the same decisions used by the watcher and direct asset publications.
+    pub fn plan_hot_reload_impact(
+        &self,
+        world: &World,
+        scene_id: AssetId,
+        candidate_revision: u64,
+        candidate: &SceneAsset,
+    ) -> SceneHotReloadImpactPlan {
+        use HotReloadInstanceDecision::*;
+        use HotReloadInstancePolicy::*;
+        let manager = world.resource::<SceneManager>();
+        let decisions = manager
+            .ready_instances()
+            .filter(|&(instance, scene)| {
+                scene == scene_id && manager.reload_scene(instance).is_some()
+            })
+            .filter_map(|(instance, _)| {
+                let policy = self.policy(manager, instance)?;
+                if policy == DeferUntilNextLoad {
+                    return Some(Deferred {
+                        instance,
+                        pending_revision: candidate_revision,
+                    });
+                }
+                let validation = match self.preservers.get(&instance) {
+                    Some(hook) => hook.validate(world, instance, candidate, candidate_revision),
+                    None if policy == PreserveSnapshot => {
+                        Err(HotReloadRejection("missing state preserver".into()))
+                    }
+                    None => Ok(()),
+                };
+                Some(match validation {
+                    Ok(()) => Apply { instance, policy },
+                    Err(HotReloadRejection(reason)) => Rejected { instance, reason },
+                })
+            })
+            .collect();
+        SceneHotReloadImpactPlan {
+            scene_id,
+            candidate_revision,
+            decisions,
+        }
+    }
+
+    fn replaced(&mut self, previous: SceneInstanceId, instance: SceneInstanceId) {
+        if let Some(policy) = self.policies.remove(&previous) {
+            self.policies.insert(instance, policy);
+        }
+        if let Some(hook) = self.preservers.remove(&previous) {
+            self.preservers.insert(instance, hook);
+        }
+        self.deferred.remove(&previous);
+    }
+}
+
 /// Replaces the running main scene when its project asset is reloaded. Install alongside the
-/// project's asset watcher. Additive scenes and explicitly requested switches are independent.
+/// project's asset watcher. Register overrides through [`SceneHotReloadCoordinator`].
 #[derive(Clone, Copy, Debug, Default, Resource)]
 pub struct SceneHotReloadPlugin {
     prepare: Option<PrepareCandidate>,
@@ -52,7 +219,7 @@ impl SceneHotReloadPlugin {
     }
 }
 
-/// The outcome of applying a main scene revision. A failed reload keeps the previous instance.
+/// The outcome of applying a scene revision. A failed reload keeps the previous instance.
 #[derive(Debug, Clone, PartialEq, Eq, Message)]
 pub enum SceneHotReloadEvent {
     Applied {
@@ -69,13 +236,14 @@ pub enum SceneHotReloadEvent {
 
 #[derive(Default, Resource)]
 struct ReloadState {
-    pending: Option<PendingReload>,
-    committed: Option<AssetReloaded>,
+    scene_revision: u64,
+    pending: BTreeMap<AssetId, PendingReload>,
+    committed: BTreeMap<AssetId, AssetReloaded>,
     load_failure: Option<(SceneInstanceId, String)>,
 }
 
 struct PendingReload {
-    previous: SceneInstanceId,
+    previous: Option<SceneInstanceId>,
     event: AssetReloaded,
 }
 
@@ -99,11 +267,13 @@ impl Plugin for SceneHotReloadPlugin {
                 validate_reload,
             ))?
             .init_resource::<ReloadState>()?
+            .init_resource::<SceneHotReloadCoordinator>()?
             .add_message::<SceneHotReloadEvent>()?
             .add_observer(queue_reload)?
             .add_systems(
                 CoreStage::TaskUpdate,
-                apply_reload
+                (apply_reload, prune_registrations)
+                    .chain()
                     .in_set(SceneUpdateSet)
                     .after(AssetLoadSet::Publish)
                     .after(manager::update_scenes),
@@ -112,25 +282,50 @@ impl Plugin for SceneHotReloadPlugin {
     }
 }
 
+fn prune_registrations(
+    manager: Res<SceneManager>,
+    mut state: ResMut<ReloadState>,
+    mut coordinator: ResMut<SceneHotReloadCoordinator>,
+) {
+    if state.scene_revision == manager.revision() {
+        return;
+    }
+    state.scene_revision = manager.revision();
+    coordinator
+        .policies
+        .retain(|&id, _| manager.state(id).is_some());
+    coordinator
+        .preservers
+        .retain(|&id, _| manager.state(id).is_some());
+    coordinator
+        .deferred
+        .retain(|&id, _| manager.state(id).is_some());
+    if !coordinator.plans.is_empty() {
+        let live: BTreeSet<_> = manager.ready_instances().map(|(_, scene)| scene).collect();
+        coordinator.plans.retain(|scene, _| live.contains(scene));
+        state.committed.retain(|scene, _| live.contains(scene));
+    }
+}
+
 fn reload_consumers(world: &World) -> Vec<ProjectReloadConsumer> {
     let manager = world.resource::<SceneManager>();
-    let main = manager.reload_target().map(|(instance, _)| instance);
+    let coordinator = world.resource::<SceneHotReloadCoordinator>();
     let switching = manager.reload_waits_for_switch(world);
     manager
         .ready_instances()
         .filter_map(|(instance, scene)| {
-            let replace = main == Some(instance);
+            let watches_root = coordinator.policy(manager, instance).is_some();
             let sources = manager
                 .asset_lease(instance)?
                 .products()
                 .iter()
-                .filter(|reference| replace || **reference != AssetProductRef::primary(scene))
+                .filter(|reference| watches_root || **reference != AssetProductRef::primary(scene))
                 .map(|reference| reference.source_id())
                 .collect();
             Some(ProjectReloadConsumer {
                 id: instance.raw(),
                 sources,
-                defer: replace && switching,
+                defer: watches_root && manager.main_instance() == Some(instance) && switching,
             })
         })
         .collect()
@@ -141,60 +336,234 @@ fn validate_reload(
     batch: &mut ProjectReloadBatch,
 ) -> Result<Option<ProjectReloadCommit>, AssetLoadError> {
     let manager = world.resource::<SceneManager>();
-    let main = manager.reload_target().map(|(instance, _)| instance);
-    let consumers: Vec<_> = manager
-        .ready_instances()
-        .filter_map(|(instance, scene)| {
-            let root = AssetProductRef::primary(scene);
-            let replace = main == Some(instance);
-            let event = replace.then(|| batch.event(root)).flatten();
-            let reads_edit = manager
-                .asset_lease(instance)?
+    let coordinator = world.resource::<SceneHotReloadCoordinator>();
+    let mut roots = BTreeMap::new();
+    let mut dependencies = Vec::new();
+    for (instance, scene) in manager.ready_instances() {
+        let Some(reload) = manager.reload_scene(instance) else {
+            continue;
+        };
+        let root = AssetProductRef::primary(scene);
+        let watches_root = coordinator.policy(manager, instance).is_some();
+        if watches_root && let Some(event) = batch.event(root) {
+            roots.entry(scene).or_insert((instance, event));
+            continue;
+        }
+        if manager.asset_lease(instance).is_some_and(|lease| {
+            lease
                 .products()
                 .iter()
-                .any(|&reference| {
-                    // An additive instance keeps its authored snapshot when the root is edited.
-                    (reference != root || replace) && batch.contains(reference)
-                });
-            reads_edit.then_some((
-                instance,
-                manager.reload_scene(instance)?.clone(),
-                event,
-                replace,
-            ))
-        })
-        .collect();
-    let mut pending = None;
-    for (instance, mut reload, event, replace) in consumers {
-        let scene = reload.scene_id;
-        let result = (|| {
-            if let Some(event) = event {
-                let asset = batch.inspect(world, |world| loaded_candidate(world, event))?;
-                prepare_candidate(world, &mut reload, asset)?;
-            }
-            check_candidate(world, batch, instance, reload, replace)
-        })();
-        let activation =
-            result.map_err(|error| reload_rejection(world, batch, scene, instance, error))?;
-        if let Some(event) = event {
-            pending = Some((instance, event, activation));
+                .any(|&reference| (reference != root || watches_root) && batch.contains(reference))
+        }) {
+            let mut reload = reload.clone();
+            let mode = if coordinator.policies.contains_key(&instance) {
+                // The published root may have advanced past a retained instance's snapshot.
+                reload.include_published_root = false;
+                ReloadMode::ValidateProducts
+            } else if manager.main_instance() == Some(instance) && watches_root {
+                ReloadMode::IfChanged
+            } else {
+                ReloadMode::ValidateProducts
+            };
+            dependencies.push((instance, reload, mode));
         }
     }
-    Ok(pending.map(|(previous, event, activation)| {
-        Box::new(move |world: &mut World, batch: &mut ProjectReloadBatch| {
-            let scene = event.reference.source_id();
-            if let Some(activation) = activation {
-                let instance = activation
-                    .commit(world, batch)
-                    .map_err(|error| reload_rejection(world, batch, scene, previous, error))?;
-                report_applied(world, scene, previous, instance);
-            } else {
-                batch.commit(world)?;
+    for (instance, reload, mode) in dependencies {
+        let scene = reload.scene_id;
+        check_candidate(world, batch, instance, reload, mode)
+            .map_err(|error| reload_rejection(world, batch, scene, instance, error))?;
+    }
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let mut impacts = Vec::new();
+    for (scene, (instance, event)) in roots {
+        let impact = prepare_impact(world, batch, event)
+            .map_err(|error| reload_rejection(world, batch, scene, instance, error))?;
+        impacts.push((instance, impact));
+    }
+    Ok(Some(Box::new(move |world, batch| {
+        for (instance, impact) in impacts {
+            let scene = impact.plan.scene_id;
+            impact
+                .commit(world, batch)
+                .map_err(|error| reload_rejection(world, batch, scene, instance, error))?;
+        }
+        Ok(())
+    })))
+}
+
+struct Replacement {
+    decision_index: usize,
+    previous: SceneInstanceId,
+    mode: ReloadMode,
+    activation: manager::ReloadActivation,
+    restore: Option<HotReloadRestore>,
+}
+
+struct PreparedImpact {
+    event: AssetReloaded,
+    plan: SceneHotReloadImpactPlan,
+    replacements: Vec<Replacement>,
+}
+
+fn prepare_impact(
+    world: &mut World,
+    batch: &mut ProjectReloadBatch,
+    event: AssetReloaded,
+) -> Result<PreparedImpact, SceneError> {
+    use HotReloadInstanceDecision::*;
+    use HotReloadInstancePolicy::*;
+    let scene_id = event.reference.source_id();
+    let asset = batch.inspect(world, |world| loaded_candidate(world, event))?;
+    let mut plan = world
+        .resource::<SceneHotReloadCoordinator>()
+        .plan_hot_reload_impact(world, scene_id, event.version.raw(), &asset);
+    let mut replacements = Vec::new();
+    for (decision_index, decision) in plan.decisions.iter_mut().enumerate() {
+        let (instance, policy) = match *decision {
+            Apply { instance, policy } => (instance, policy),
+            Deferred { instance, .. } | Rejected { instance, .. } => {
+                // Shared products must still satisfy the running snapshot's dependencies.
+                let reads_edit = world
+                    .resource::<SceneManager>()
+                    .asset_lease(instance)
+                    .is_some_and(|lease| {
+                        lease.products().iter().any(|&reference| {
+                            reference != event.reference && batch.contains(reference)
+                        })
+                    });
+                if !reads_edit {
+                    continue;
+                }
+                (instance, RefreshProductsOnly)
             }
-            world.resource_mut::<ReloadState>().committed = Some(event);
-            Ok(())
-        }) as ProjectReloadCommit
-    }))
+        };
+        let mut reload = world
+            .resource::<SceneManager>()
+            .reload_scene(instance)
+            .ok_or(SceneError::ActivationCancelled { scene_id })?
+            .clone();
+        if policy == RefreshProductsOnly {
+            // Validate the links in the live entity graph, even when the new root changed them.
+            reload.include_published_root = false;
+            check_candidate(world, batch, instance, reload, ReloadMode::ValidateProducts)?;
+            continue;
+        }
+        let mode = if world
+            .resource::<SceneHotReloadCoordinator>()
+            .policies
+            .contains_key(&instance)
+        {
+            ReloadMode::Rebuild
+        } else {
+            ReloadMode::IfChanged
+        };
+        prepare_candidate(world, &mut reload, asset.clone())?;
+        let activation = match check_candidate(world, batch, instance, reload, mode) {
+            Ok(Some(activation)) => activation,
+            Ok(None) => continue,
+            Err(error @ (SceneError::MissingParent { .. } | SceneError::RetiringParent { .. }))
+                if mode == ReloadMode::Rebuild =>
+            {
+                *decision = Rejected {
+                    instance,
+                    reason: error.to_string(),
+                };
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let restore = (policy == PreserveSnapshot).then(|| {
+            world.resource::<SceneHotReloadCoordinator>().preservers[&instance]
+                .capture(world, instance)
+        });
+        replacements.push(Replacement {
+            decision_index,
+            previous: instance,
+            mode,
+            activation,
+            restore,
+        });
+    }
+    Ok(PreparedImpact {
+        event,
+        plan,
+        replacements,
+    })
+}
+
+impl PreparedImpact {
+    fn commit(
+        mut self,
+        world: &mut World,
+        batch: &mut ProjectReloadBatch,
+    ) -> Result<(), SceneError> {
+        let scene = self.plan.scene_id;
+        // The first successful activation publishes the shared batch at its commit boundary.
+        // Later activations see an empty batch and retain independent rollback boundaries.
+        for Replacement {
+            decision_index,
+            previous,
+            mode,
+            activation,
+            restore,
+        } in self.replacements
+        {
+            let instance = match activation.commit(world, batch) {
+                Ok(instance) => instance,
+                Err(error @ SceneError::Asset(_)) => return Err(error),
+                Err(error) if mode == ReloadMode::IfChanged => return Err(error),
+                Err(error) => {
+                    self.plan.decisions[decision_index] = HotReloadInstanceDecision::Rejected {
+                        instance: previous,
+                        reason: error.to_string(),
+                    };
+                    continue;
+                }
+            };
+            world
+                .resource_mut::<SceneHotReloadCoordinator>()
+                .replaced(previous, instance);
+            if let Some(restore) = restore {
+                restore(world, instance);
+            }
+            report_applied(world, scene, previous, instance);
+        }
+        // Also publish product-only and deferred candidates for future explicit loads.
+        batch.commit(world)?;
+        for decision in &self.plan.decisions {
+            match decision {
+                HotReloadInstanceDecision::Deferred {
+                    instance,
+                    pending_revision,
+                } => {
+                    world
+                        .resource_mut::<SceneHotReloadCoordinator>()
+                        .deferred
+                        .insert(*instance, *pending_revision);
+                }
+                HotReloadInstanceDecision::Rejected { instance, reason } => {
+                    report_failure(world, scene, *instance, reason.clone());
+                }
+                HotReloadInstanceDecision::Apply { instance, .. } => {
+                    world
+                        .resource_mut::<SceneHotReloadCoordinator>()
+                        .deferred
+                        .remove(instance);
+                }
+            }
+        }
+        world
+            .resource_mut::<SceneHotReloadCoordinator>()
+            .plans
+            .insert(scene, self.plan);
+        world
+            .resource_mut::<ReloadState>()
+            .committed
+            .insert(scene, self.event);
+        Ok(())
+    }
 }
 
 fn reload_rejection(
@@ -256,25 +625,20 @@ fn check_candidate(
     batch: &mut ProjectReloadBatch,
     previous: SceneInstanceId,
     reload: ReloadScene,
-    replace: bool,
+    mode: ReloadMode,
 ) -> Result<Option<manager::ReloadActivation>, SceneError> {
     let plugin = *world.resource::<SceneHotReloadPlugin>();
-    manager::prepare_reload_scene(
-        world,
-        batch,
-        previous,
-        reload,
-        replace,
-        |world, prepared| {
-            if let Some(validate) = plugin.validate_dependencies {
-                validate(world, prepared)?;
-            }
-            if replace && let Some(validate) = plugin.validate {
-                validate(prepared)?;
-            }
-            Ok(())
-        },
-    )
+    manager::prepare_reload_scene(world, batch, previous, reload, mode, |world, prepared| {
+        if let Some(validate) = plugin.validate_dependencies {
+            validate(world, prepared)?;
+        }
+        if mode != ReloadMode::ValidateProducts
+            && let Some(validate) = plugin.validate
+        {
+            validate(prepared)?;
+        }
+        Ok(())
+    })
 }
 
 fn queue_reload(
@@ -282,65 +646,81 @@ fn queue_reload(
     manager: Res<SceneManager>,
     server: Res<AssetServer>,
     states: Res<AssetStates>,
+    coordinator: Res<SceneHotReloadCoordinator>,
     mut state: ResMut<ReloadState>,
 ) {
-    if let Some((instance, scene)) = manager.reload_target()
-        && event.reference == AssetProductRef::primary(scene)
-        && let Some(handle) = server.get_product_handle::<SceneAsset>(event.reference)
-        && handle.id() == event.handle
-        && states.version(event.handle) == Some(event.version)
-        && state.committed != Some(*event)
-        && state
+    let scene = event.reference.source_id();
+    if event.reference != AssetProductRef::primary(scene)
+        || state.committed.get(&scene).copied() == Some(*event)
+        || state
             .pending
-            .as_ref()
-            .is_none_or(|pending| pending.event != *event)
+            .get(&scene)
+            .is_some_and(|pending| pending.event == *event)
+        || server
+            .get_product_handle::<SceneAsset>(event.reference)
+            .is_none_or(|handle| handle.id() != event.handle)
+        || states.version(event.handle) != Some(event.version)
     {
-        state.pending = Some(PendingReload {
-            previous: instance,
-            event: *event,
-        });
+        return;
+    }
+    let previous = manager
+        .reload_target()
+        .filter(|&(_, id)| id == scene)
+        .map(|(id, _)| id);
+    if previous.is_some()
+        || coordinator.policies.keys().any(|&instance| {
+            manager
+                .reload_scene(instance)
+                .is_some_and(|reload| reload.scene_id == scene)
+        })
+    {
+        state.pending.insert(
+            scene,
+            PendingReload {
+                previous,
+                event: *event,
+            },
+        );
     }
 }
 
 fn apply_reload(world: &mut World) {
     report_load_failure(world);
-    let Some(&PendingReload { previous, event }) = world.resource::<ReloadState>().pending.as_ref()
-    else {
+    if world.resource::<ReloadState>().pending.is_empty() {
         return;
-    };
-    let scene = event.reference.source_id();
+    }
     let manager = world.resource::<SceneManager>();
-    if manager.reload_target() != Some((previous, scene))
-        || world.resource::<AssetStates>().version(event.handle) != Some(event.version)
-    {
-        world.resource_mut::<ReloadState>().pending = None;
-        return;
-    }
-    if manager.reload_waits_for_switch(world) {
-        return;
-    }
-    world.resource_mut::<ReloadState>().pending = None;
-    let result = (|| {
-        let mut reload = world
-            .resource::<SceneManager>()
-            .reload_scene(previous)
-            .unwrap()
-            .clone();
-        let asset = loaded_candidate(world, event)?;
-        prepare_candidate(world, &mut reload, asset)?;
-        let mut batch = ProjectReloadBatch::default();
-        let activation = check_candidate(world, &mut batch, previous, reload, true)?;
-        if let Some(activation) = activation {
-            activation.commit(world, &mut batch).map(Some)
-        } else {
-            batch.commit(world)?;
-            Ok(None)
+    let switching = manager.reload_waits_for_switch(world);
+    let main = manager.reload_target();
+    let pending = std::mem::take(&mut world.resource_mut::<ReloadState>().pending);
+    for (scene, reload) in pending {
+        let PendingReload { previous, event } = reload;
+        if previous.is_some_and(|id| main != Some((id, scene)))
+            || world.resource::<AssetStates>().version(event.handle) != Some(event.version)
+        {
+            continue;
         }
-    })();
-    match result {
-        Ok(Some(instance)) => report_applied(world, scene, previous, instance),
-        Ok(None) => (),
-        Err(error) => report_failure(world, scene, previous, error.to_string()),
+        if previous.is_some() && switching {
+            world
+                .resource_mut::<ReloadState>()
+                .pending
+                .insert(scene, reload);
+            continue;
+        }
+        let mut batch = ProjectReloadBatch::default();
+        let result = prepare_impact(world, &mut batch, event)
+            .and_then(|impact| impact.commit(world, &mut batch));
+        if let Err(error) = result {
+            let manager = world.resource::<SceneManager>();
+            let coordinator = world.resource::<SceneHotReloadCoordinator>();
+            let targets = manager
+                .ready_instances()
+                .filter(|&(id, asset)| asset == scene && coordinator.policy(manager, id).is_some())
+                .collect::<Vec<_>>();
+            for (instance, _) in targets {
+                report_failure(world, scene, instance, error.to_string());
+            }
+        }
     }
 }
 

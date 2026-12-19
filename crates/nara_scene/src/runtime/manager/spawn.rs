@@ -203,7 +203,16 @@ pub fn switch_scene_asset_sync_with_options(
 }
 
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum ReloadMode {
+    ValidateProducts,
+    IfChanged,
+    Rebuild,
+}
+
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
 pub(in crate::runtime) struct ReloadActivation {
+    previous: SceneInstanceId,
     prepared: PreparedScene<'static>,
     dependencies: SceneDependencies,
     reload: ReloadScene,
@@ -218,6 +227,12 @@ impl ReloadActivation {
         batch: &mut ProjectReloadBatch,
     ) -> Result<SceneInstanceId, SceneError> {
         let scene_id = self.reload.scene_id;
+        let manager = world.resource::<SceneManager>();
+        if manager.reload_scene(self.previous).is_none()
+            || (self.kind.replaces_main() && manager.main_instance() != Some(self.previous))
+        {
+            return Err(SceneError::ActivationCancelled { scene_id });
+        }
         let instance = world
             .resource_mut::<SceneManager>()
             .reserve_instance(scene_id);
@@ -236,6 +251,9 @@ impl ReloadActivation {
             self.prepared,
             &mut self.dependencies,
         )?;
+        if self.kind == ActivationKind::Additive {
+            super::unload(world, self.previous);
+        }
         Ok(instance)
     }
 }
@@ -246,20 +264,26 @@ pub(in crate::runtime) fn prepare_reload_scene(
     batch: &mut ProjectReloadBatch,
     previous: SceneInstanceId,
     reload: ReloadScene,
-    replace: bool,
+    mode: ReloadMode,
     validate: impl FnOnce(&World, &PreparedScene<'_>) -> Result<(), String>,
 ) -> Result<Option<ReloadActivation>, SceneError> {
     let scene_id = reload.scene_id;
     let scene = CookedScene::parse(reload.asset.bytes())?;
     let mut prepared = prepare_scene(world, scene_id, &scene, reload.options, None)?;
     let manager = world.resource::<SceneManager>();
-    let kind = ActivationKind::Reload {
-        epoch: manager.switch_epoch.load(Ordering::Relaxed),
+    let kind = if manager.main_instance() == Some(previous) {
+        ActivationKind::Reload {
+            epoch: manager.switch_epoch.load(Ordering::Relaxed),
+        }
+    } else {
+        ActivationKind::Additive
     };
-    let changed = replace
-        && manager
-            .reload_scene(previous)
-            .is_some_and(|live| live.asset.bytes() != reload.asset.bytes());
+    let changed = mode == ReloadMode::Rebuild
+        || (mode == ReloadMode::IfChanged
+            && manager
+                .reload_scene(previous)
+                .is_some_and(|live| live.asset.bytes() != reload.asset.bytes()));
+    let replace = mode != ReloadMode::ValidateProducts && kind.replaces_main();
     if replace {
         kind.rebase_prepared(world, &mut prepared, false);
     }
@@ -282,6 +306,7 @@ pub(in crate::runtime) fn prepare_reload_scene(
     if changed {
         let prepared = prepared.into_owned();
         Ok(Some(ReloadActivation {
+            previous,
             prepared,
             dependencies,
             reload,

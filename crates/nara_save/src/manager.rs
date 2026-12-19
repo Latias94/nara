@@ -496,7 +496,8 @@ fn install_slots<T: Schema>(app: &mut App) -> Result<(), PluginError> {
 
 type InstallSlots = fn(&mut App) -> Result<(), PluginError>;
 
-/// Installs a named [`SaveManager`] and polls it with unscaled time for each configured schema.
+/// Installs [`crate::SettingsRegistry`] and polls a named [`SaveManager`] for each configured schema
+/// with unscaled time.
 #[derive(Default)]
 pub struct SavePlugin {
     schemas: BTreeMap<TypeId, InstallSlots>,
@@ -519,6 +520,7 @@ impl Plugin for SavePlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.init_resource::<crate::SettingsRegistry>()?;
         for install in self.schemas.values() {
             install(app)?;
         }
