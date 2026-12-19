@@ -6,7 +6,9 @@ mod thumbnails;
 pub use import::{
     AssetImportDraft, ContainerCompression, ImageCompression, ImageFilter, ImageSettings,
 };
-pub use thumbnails::{AssetThumbnail, AssetThumbnailCache};
+pub use thumbnails::{
+    AssetThumbnail, AssetThumbnailCache, AssetThumbnailEntry, AssetThumbnailRequest,
+};
 
 use std::{
     io::{self, Seek},

@@ -14,6 +14,8 @@ pub const ASSET_DRAG_KIND: i64 = 0x4E41_5241;
 
 #[derive(Default)]
 pub struct AssetsPanel {
+    #[cfg(test)]
+    pub(crate) rebuilds: usize,
     thumbnails: thumbnails::Thumbnails,
     pending: Option<(VfsPath, nara_core::AssetId)>,
     key_to_path: HashMap<u64, VfsPath>,
@@ -233,13 +235,17 @@ impl AssetsPanel {
             self.pending = None;
             set_str(store, "nara.assets.operation", "");
         }
+        let atlases_changed = self.thumbnails.sync_atlases(workspace);
+        let new_view = self.last_mode.is_none()
+            || self.last_scan_revision != scan_rev
+            || self.last_thumbnail_revision != workspace.thumbnail_revision
+            || self.last_query != query
+            || self.last_type_filter != type_filter
+            || self.last_folder != self.current_folder
+            || atlases_changed;
         if !force
+            && !new_view
             && self.last_mode == Some(mode)
-            && self.last_scan_revision == scan_rev
-            && self.last_thumbnail_revision == workspace.thumbnail_revision
-            && self.last_query == query
-            && self.last_type_filter == type_filter
-            && self.last_folder == self.current_folder
             && self.last_selected == workspace.selected_asset
         {
             return;
@@ -249,6 +255,10 @@ impl AssetsPanel {
             if !self.current_folder.is_empty() && !self.folders.contains_key(&self.current_folder) {
                 self.current_folder.clear();
             }
+        }
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
         }
         self.last_mode = Some(mode);
         self.last_scan_revision = scan_rev;
@@ -304,8 +314,13 @@ impl AssetsPanel {
         set_value(store, "nara.assets.folders", list(folder_rows));
 
         self.key_to_path.clear();
-        self.thumbnails.begin(workspace);
-        let mount = nara_core::fs::SafeDir::open_root(workspace.project.asset_directory()).ok();
+        if new_view {
+            self.thumbnails.cancel();
+        }
+        if let Some(wake) = workspace.wake_callback() {
+            self.set_thumbnail_wake(wake);
+        }
+        let folder_prefix = format!("{}/", self.current_folder);
         let mut tiles = Vec::new();
         let mut selected_key = 0u64;
         let mut selected_label = String::new();
@@ -314,9 +329,7 @@ impl AssetsPanel {
 
         for (index, entry) in workspace.assets.entries().iter().enumerate() {
             let path_str = entry.path.as_str();
-            if !self.current_folder.is_empty()
-                && !path_str.starts_with(&format!("{}/", self.current_folder))
-            {
+            if !self.current_folder.is_empty() && !path_str.starts_with(&folder_prefix) {
                 continue;
             }
             if !query.is_empty() && !path_str.to_lowercase().contains(&query) {
@@ -364,10 +377,13 @@ impl AssetsPanel {
                 can_open_selected = can_open;
                 can_place_selected = can_place;
             }
-            let dimensions = mount
-                .as_ref()
-                .map(|root| self.thumbnails.preview(workspace, root, entry.id, path_str))
-                .unwrap_or_default();
+            let dimensions = self.thumbnails.preview(
+                workspace,
+                entry.id,
+                path_str,
+                tiles.len(),
+                force || new_view,
+            );
             tiles.push(obj([
                 ("dimensions", dimensions.into()),
                 ("id", UiValue::U64(key)),
@@ -389,6 +405,7 @@ impl AssetsPanel {
             ]));
         }
 
+        self.thumbnails.submit();
         set_value(store, "nara.assets.tiles", list(tiles));
         set_str(store, "nara.assets.selected_label", selected_label);
         set_bool(store, "nara.assets.can_open_selected", can_open_selected);

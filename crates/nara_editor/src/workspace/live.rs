@@ -150,6 +150,7 @@ impl Workspace {
             self.live.waiting = false;
             match sample.reply.map_err(anyhow::Error::msg)? {
                 LiveReply::Capabilities(capabilities) => {
+                    self.live_revision = self.live_revision.wrapping_add(1);
                     self.live.baseline = sample.baseline;
                     self.live.capabilities = Some(capabilities);
                     self.request_field(play)?;
@@ -157,6 +158,9 @@ impl Workspace {
                 }
                 LiveReply::Field(sample) => {
                     let changed = self.observe_field(sample)?;
+                    if changed {
+                        self.live_revision = self.live_revision.wrapping_add(1);
+                    }
                     self.request_field(play)?;
                     return Ok(changed);
                 }
@@ -261,6 +265,7 @@ impl Workspace {
             .and_then(|session| Ok(review.pending_changes(session)?));
         match pending {
             Ok(changes) => {
+                self.live_revision = self.live_revision.wrapping_add(1);
                 self.live_deltas.clear();
                 for change in changes {
                     match change {
@@ -326,6 +331,7 @@ impl Workspace {
             BatchCapturePolicy::FailOnAnyConflict,
         ) {
             Ok(report) => {
+                self.live_revision = self.live_revision.wrapping_add(1);
                 for key in keys {
                     self.live_deltas.remove(key);
                 }

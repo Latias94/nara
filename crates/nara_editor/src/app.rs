@@ -571,6 +571,7 @@ impl HostApp for EditorApp {
         if let Some(wake) = self.make_wake()
             && let Some(ws) = &mut self.workspace
         {
+            self.assets_panel.set_thumbnail_wake(Arc::clone(&wake));
             ws.set_wake(wake);
         }
     }

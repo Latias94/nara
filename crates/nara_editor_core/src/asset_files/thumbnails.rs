@@ -21,32 +21,43 @@ pub struct AssetThumbnail {
     pub caption: String,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum CacheKey {
     Image([u8; 32]),
     Preview(u64, Option<(String, FileEntry)>),
 }
 
-struct Entry {
+/// A preview with the source and dependency stamps observed during the read.
+#[derive(Clone)]
+pub struct AssetThumbnailEntry {
     path: String,
     version: FileEntry,
     key: CacheKey,
     thumbnail: Arc<AssetThumbnail>,
 }
 
+/// An owned snapshot for validating or producing a preview off the UI thread.
+pub struct AssetThumbnailRequest {
+    path: String,
+    extent: u32,
+    previous: Option<AssetThumbnailEntry>,
+}
+
 pub struct AssetThumbnailCache {
-    entries: VecDeque<Entry>,
+    entries: VecDeque<AssetThumbnailEntry>,
     capacity: usize,
     extent: u32,
 }
 
 impl Default for AssetThumbnailCache {
     fn default() -> Self {
-        Self::new(128, 64)
+        Self::new(Self::DEFAULT_CAPACITY, 64)
     }
 }
 
 impl AssetThumbnailCache {
+    pub const DEFAULT_CAPACITY: usize = 128;
+
     pub fn new(max_entries: usize, thumb_extent: u32) -> Self {
         Self {
             entries: VecDeque::new(),
@@ -72,14 +83,84 @@ impl AssetThumbnailCache {
         path: &str,
         decode: impl FnOnce(&[u8]) -> io::Result<ImageAsset>,
     ) -> Result<Arc<AssetThumbnail>, AssetFileError> {
-        let (file, version) = open_source(assets, path)?;
+        let entry = self.request(path).decode_in(assets, decode)?;
+        Ok(self.store_computed(entry))
+    }
+
+    /// A revision includes external inputs such as the atlas or glTF companions.
+    /// Oversized sources take the same cached fallback path as malformed sources.
+    pub fn get_or_render(
+        &mut self,
+        assets: &SafeDir,
+        path: &str,
+        revision: u64,
+        atlas_path: Option<&str>,
+        render: impl FnOnce(&[u8], Option<&[u8]>) -> AssetThumbnail,
+    ) -> Result<Arc<AssetThumbnail>, AssetFileError> {
+        let entry = self
+            .request(path)
+            .render_in(assets, revision, atlas_path, render)?;
+        Ok(self.store_computed(entry))
+    }
+
+    /// Look up the last preview without touching the filesystem. The request can
+    /// subsequently validate that preview against the source on a worker thread.
+    pub fn request(&mut self, path: &str) -> AssetThumbnailRequest {
+        let previous = self
+            .entries
+            .iter()
+            .position(|entry| entry.path == path)
+            .and_then(|index| self.entries.remove(index));
+        if let Some(entry) = &previous {
+            self.entries.push_back(entry.clone());
+        }
+        AssetThumbnailRequest {
+            path: path.into(),
+            extent: self.extent,
+            previous,
+        }
+    }
+
+    /// Publish only after the caller has checked the project and view generation.
+    pub fn store_computed(&mut self, entry: AssetThumbnailEntry) -> Arc<AssetThumbnail> {
+        let image = Arc::clone(&entry.thumbnail);
+        if self.capacity > 0 {
+            self.invalidate(&entry.path);
+            if self.entries.len() == self.capacity {
+                self.entries.pop_front();
+            }
+            self.entries.push_back(entry);
+        }
+        image
+    }
+
+    pub fn invalidate(&mut self, path: &str) {
+        self.entries.retain(|entry| entry.path != path);
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl AssetThumbnailRequest {
+    pub fn cached(&self) -> Option<&Arc<AssetThumbnail>> {
+        self.previous.as_ref().map(|entry| &entry.thumbnail)
+    }
+
+    pub fn decode_in(
+        mut self,
+        assets: &SafeDir,
+        decode: impl FnOnce(&[u8]) -> io::Result<ImageAsset>,
+    ) -> Result<AssetThumbnailEntry, AssetFileError> {
+        let (file, version) = open_source(assets, &self.path)?;
         if version.bytes > MAX_PNG_BYTES as u64 {
             return Err(io::Error::from(io::ErrorKind::FileTooLarge).into());
         }
         let bytes = read_stream_bounded(file, MAX_PNG_BYTES)?;
         let digest = content_digest(&bytes);
         let key = CacheKey::Image(digest);
-        if let Some(hit) = self.lookup(path, &version, &key) {
+        if let Some(hit) = self.hit(&version, &key) {
             return Ok(hit);
         }
         let image = decode(&bytes)?;
@@ -114,29 +195,26 @@ impl AssetThumbnailCache {
             rgba,
             caption: format!("{}×{}", source.width, source.height),
         });
-        Ok(self.insert(path, version, key, thumbnail))
+        Ok(self.finish(version, key, thumbnail))
     }
 
-    /// A revision includes external inputs such as the atlas or glTF companions.
-    /// Oversized sources take the same cached fallback path as malformed sources.
-    pub fn get_or_render(
-        &mut self,
+    pub fn render_in(
+        mut self,
         assets: &SafeDir,
-        path: &str,
         revision: u64,
         atlas_path: Option<&str>,
         render: impl FnOnce(&[u8], Option<&[u8]>) -> AssetThumbnail,
-    ) -> Result<Arc<AssetThumbnail>, AssetFileError> {
-        let (file, version) = open_source(assets, path)?;
+    ) -> Result<AssetThumbnailEntry, AssetFileError> {
+        let (file, version) = open_source(assets, &self.path)?;
         let atlas = atlas_path.and_then(|path| {
             let (file, version) = open_source(assets, path).ok()?;
             (version.bytes <= MAX_PNG_BYTES as u64).then(|| (file, (path.to_owned(), version)))
         });
         let key = CacheKey::Preview(revision, atlas.as_ref().map(|(_, stamp)| stamp.clone()));
-        if let Some(hit) = self.lookup(path, &version, &key) {
+        if let Some(hit) = self.hit(&version, &key) {
             return Ok(hit);
         }
-        let limit = match classify_authoring_filename(path) {
+        let limit = match classify_authoring_filename(&self.path) {
             Some(nara_asset::SuffixClassification::Importer {
                 importer: nara_asset::MODEL_IMPORTER,
                 ..
@@ -150,44 +228,27 @@ impl AssetThumbnailCache {
         };
         let png = atlas.and_then(|(file, _)| read_stream_bounded(file, MAX_PNG_BYTES).ok());
         let thumbnail = Arc::new(render(&bytes, png.as_deref()));
-        Ok(self.insert(path, version, key, thumbnail))
+        Ok(self.finish(version, key, thumbnail))
     }
 
-    fn lookup(
-        &mut self,
-        path: &str,
-        version: &FileEntry,
-        key: &CacheKey,
-    ) -> Option<Arc<AssetThumbnail>> {
-        let index = self.entries.iter().position(|entry| entry.path == path)?;
-        let entry = self.entries.remove(index)?;
-        if &entry.version != version || &entry.key != key {
-            return None;
-        }
-        let thumbnail = Arc::clone(&entry.thumbnail);
-        self.entries.push_back(entry);
-        Some(thumbnail)
+    fn hit(&mut self, version: &FileEntry, key: &CacheKey) -> Option<AssetThumbnailEntry> {
+        self.previous
+            .take()
+            .filter(|entry| &entry.version == version && &entry.key == key)
     }
 
-    fn insert(
-        &mut self,
-        path: &str,
+    fn finish(
+        self,
         version: FileEntry,
         key: CacheKey,
         thumbnail: Arc<AssetThumbnail>,
-    ) -> Arc<AssetThumbnail> {
-        if self.capacity > 0 {
-            if self.entries.len() == self.capacity {
-                self.entries.pop_front();
-            }
-            self.entries.push_back(Entry {
-                path: path.into(),
-                version,
-                key,
-                thumbnail: Arc::clone(&thumbnail),
-            });
+    ) -> AssetThumbnailEntry {
+        AssetThumbnailEntry {
+            path: self.path,
+            version,
+            key,
+            thumbnail,
         }
-        thumbnail
     }
 }
 

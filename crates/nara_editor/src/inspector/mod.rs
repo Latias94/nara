@@ -81,6 +81,8 @@ impl BoundField {
 
 #[derive(Default)]
 pub struct InspectorPanel {
+    #[cfg(test)]
+    pub(crate) rebuilds: usize,
     animation: animation::AnimationInspector,
     import: import::ImportInspector,
     flipbook: flipbook::FlipbookInspector,
@@ -99,7 +101,7 @@ pub struct InspectorPanel {
     last_revision: Option<DocumentStamp>,
     last_selection: Vec<EntityUuid>,
     last_floating: bool,
-    last_live_count: usize,
+    last_live_revision: u64,
     last_property_query: String,
     target_generation: u64,
     selection_snapshot: Option<Rc<Selection>>,
@@ -216,7 +218,6 @@ impl InspectorPanel {
         } else {
             session.selection().entities()
         };
-        let live_count = workspace.live_deltas.len();
         self.animation
             .sync(store, workspace, active_selection.is_empty());
         self.import
@@ -236,7 +237,7 @@ impl InspectorPanel {
             && self.last_revision == Some(revision)
             && self.last_selection == active_selection
             && self.last_floating == floating
-            && self.last_live_count == live_count
+            && self.last_live_revision == workspace.live_revision
             && self.last_assets == Some(assets)
             && self.last_property_query == property_query
             && self.last_picker_query
@@ -248,10 +249,14 @@ impl InspectorPanel {
         {
             return;
         }
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
         self.last_revision = Some(revision);
         self.last_selection = active_selection.to_vec();
         self.last_floating = floating;
-        self.last_live_count = live_count;
+        self.last_live_revision = workspace.live_revision;
         self.last_assets = Some(assets);
         self.last_property_query = property_query.clone();
 
