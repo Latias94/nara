@@ -243,14 +243,17 @@ pub fn install_camera_effects(world: &mut World, camera: Entity) {
     world.entity_mut(camera).insert((
         HdrSettings::agx(),
         TaaSettings {
-            enabled: true,
+            enabled: !quality.skip_post,
             blend_factor: 0.9,
             sharpen_strength: 0.17,
             ..Default::default()
         },
-        TemporalJitter3d::default(),
+        TemporalJitter3d {
+            enabled: !quality.skip_post,
+            ..Default::default()
+        },
         BloomSettings {
-            enabled: true,
+            enabled: !quality.skip_post,
             threshold: 1.25,
             soft_knee: 0.6,
             intensity: 0.105,
@@ -360,7 +363,7 @@ pub fn sync_atmosphere_and_gi(
         if shot_changed || previous_style != rig.style {
             world.entity_mut(camera).insert((
                 PainterlySettings3d {
-                    enabled: rig.style.x > 0.002,
+                    enabled: !quality.skip_post && rig.style.x > 0.002,
                     strength: 0.61 * rig.style.x,
                     brush_radius: 4.0,
                     anisotropy: 0.74,
@@ -371,7 +374,7 @@ pub fn sync_atmosphere_and_gi(
                     distance_fade_end: 1_500.0,
                 },
                 InkCreaseSettings3d {
-                    enabled: rig.style.y > 0.002,
+                    enabled: !quality.skip_post && rig.style.y > 0.002,
                     ink_color: Color::rgb(0.095, 0.078, 0.092),
                     opacity: 0.26 * rig.style.y,
                     thickness: 1.0,
@@ -465,9 +468,17 @@ pub fn sync_atmosphere_and_gi(
             ground_albedo: rgb(
                 as_vec3(climate.fog_color) * if twilight || moonlight { 0.15 } else { 0.28 }
             ),
-            cirrus_coverage: 0.02 + 0.11 * autumn,
+            cirrus_coverage: if quality.skip_clouds {
+                0.0
+            } else {
+                0.02 + 0.11 * autumn
+            },
             ibl_update_interval_frames: 3,
-            cloud_ibl: ibl,
+            cloud_ibl: if quality.skip_clouds {
+                CloudIblSummary3d::CLEAR
+            } else {
+                ibl
+            },
             ..AtmosphericSky3d::CLEAR
         };
         world.entity_mut(camera).insert((
@@ -486,7 +497,7 @@ pub fn sync_atmosphere_and_gi(
                 sun_scattering: rgb(as_vec3(climate.sun_color) * (climate.sun_intensity * 0.023)),
             },
             ColorGradingSettings {
-                enabled: true,
+                enabled: !quality.skip_post,
                 saturation: 1.045,
                 lut: Some(rig.luts[climate.lut_primary].clone()),
                 secondary_lut: Some(rig.luts[climate.lut_secondary].clone()),
@@ -554,7 +565,7 @@ fn cloud_deck(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricCl
         ray_steps: (36.0 * step_scale).round().clamp(16.0, 56.0) as u32,
         light_steps: (4.0 * step_scale).round().clamp(2.0, 8.0) as u32,
         shadow_extent: 1_200.0,
-        shadow_strength: 0.34,
+        shadow_strength: if quality.skip_shadows { 0.0 } else { 0.34 },
         ambient_tint: rgb(twilight_lift.lerp(climate.sky_shadow_tint * 2.3, 0.22)),
         resolution_scale: res_scale,
         ..Default::default()

@@ -9,6 +9,8 @@ mod camera;
 #[cfg(any(unix, windows))]
 mod capture;
 #[cfg(any(unix, windows))]
+mod diff_cli;
+#[cfg(any(unix, windows))]
 mod evidence;
 #[cfg(any(unix, windows))]
 mod gi;
@@ -53,6 +55,10 @@ fn main() -> std::process::ExitCode {
                 print!("{}", args::HELP);
                 return ExitCode::SUCCESS;
             }
+            Ok(Ok(args::Command::Diff(options))) => match diff_cli::run(options, machine) {
+                Ok(code) => return code,
+                Err(error) => (failure("nara.shot.diff_failed", &error.to_string()), 1),
+            },
             Ok(Ok(args::Command::Budget(options, strict))) => match budget::run(&options, strict) {
                 Ok(capture) => {
                     let stdout = &mut io::stdout().lock();
