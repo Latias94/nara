@@ -98,6 +98,7 @@ fn autosave_deadline_recovery_commands_and_save_leave_the_source_under_user_cont
         ui.workspace().tick_autosave(now + Duration::from_secs(29));
         assert!(recovery().is_none());
         ui.workspace().tick_autosave(now + Duration::from_secs(30));
+        ui.workspace().drain_background_jobs_for_test();
         assert!(recovery().is_some());
         assert_eq!(fs::read(&path).unwrap(), original);
         drop(ui);

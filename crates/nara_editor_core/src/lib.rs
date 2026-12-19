@@ -1,6 +1,8 @@
 //! Headless authoring state for the Nara editor.
 
 pub mod actions;
+pub mod jobs;
+pub use jobs::{CancellationFlag, EditorJobScheduler, JobLane, JobProgressSnapshot, JobStatusItem};
 pub mod animation_timeline;
 #[cfg(any(unix, windows))]
 mod asset_baseline;
@@ -44,8 +46,8 @@ pub mod viewport_common;
 
 #[cfg(any(unix, windows))]
 pub use document::{
-    AutosaveRecovery, CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary,
-    detect_autosave_recovery,
+    AutosaveRecovery, AutosaveSnapshot, CloseRequirements, SavePlan, WorkspaceSaveError,
+    WorkspaceSaveSummary, detect_autosave_recovery,
 };
 pub use document::{
     DocumentRevision, DocumentStamp, DocumentWorkspace, EditorClipboard, EditorCommand,

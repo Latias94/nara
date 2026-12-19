@@ -312,6 +312,7 @@ pub struct EditorViewport {
     pub show_colliders: bool,
     pub dirty: bool,
     requested_frames: u32,
+    drop_preview: Option<nara_editor_core::viewport3d::PlacementPreview3D>,
     last_revision: Option<PreviewStamp>,
     last_extent: Option<Extent2d>,
     last_selection: Vec<EntityUuid>,
@@ -363,6 +364,7 @@ impl EditorViewport {
             show_colliders: true,
             dirty: true,
             requested_frames: 0,
+            drop_preview: None,
             last_revision: None,
             last_extent: None,
             last_selection: Vec::new(),
@@ -495,6 +497,24 @@ impl EditorViewport {
     #[cfg(test)]
     pub(crate) fn full_rebuilds(&self) -> u64 {
         self.scene.full_rebuilds
+    }
+
+    pub(crate) fn sync_animation(
+        &mut self,
+        ws: &Workspace,
+        inspector: &crate::inspector::InspectorPanel,
+    ) {
+        if self.last_revision != Some(ws.preview_revision()) {
+            return;
+        }
+        match self.scene.preview_animation(
+            ws.session(),
+            ws.preview_revision(),
+            inspector.animation_preview(ws),
+        ) {
+            Ok(changed) => self.dirty |= changed,
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
     }
 
     pub fn sync_workspace(&mut self, ws: &Workspace) {
@@ -686,6 +706,7 @@ impl EditorViewport {
             return false;
         };
         self.apply_layout(layout);
+        self.update_drop_preview(tree, viewport_node, layout);
         if self.capture_tile_hover
             && self.brushing()
             && let Some((entity, map)) = selected_tilemap(session)

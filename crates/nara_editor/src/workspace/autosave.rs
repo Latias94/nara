@@ -28,9 +28,39 @@ impl Workspace {
             };
             dirty |= session.can_autosave();
             let result = if due && session.can_autosave() {
-                session.write_autosave().map(|_| ())
+                session.autosave_snapshot().map(|snapshot| {
+                    if let Some(snapshot) = snapshot {
+                        let title = tab.title.clone();
+                        self.scheduler.submit_coalesced(
+                            JobLane::IoBounded,
+                            format!("autosave/{}", tab.id),
+                            format!("Autosave {title}"),
+                            move |job| {
+                                let result = snapshot.write(|| job.cancelled());
+                                Background::Autosave(
+                                    result.map_err(|error| format!("{title} · {error}")),
+                                )
+                            },
+                        );
+                    }
+                })
             } else {
-                session.clear_clean_autosave()
+                if let Some(cleanup) = session.autosave_cleanup() {
+                    let title = tab.title.clone();
+                    self.scheduler.submit_coalesced(
+                        JobLane::IoBounded,
+                        format!("autosave/{}", tab.id),
+                        format!("Clear autosave {title}"),
+                        move |_| {
+                            Background::Autosave(
+                                cleanup()
+                                    .map(|_| false)
+                                    .map_err(|error| format!("{title} · {error}")),
+                            )
+                        },
+                    );
+                }
+                Ok(())
             };
             if let Err(error) = result {
                 warnings.push(format!("{} · {error}", tab.title));

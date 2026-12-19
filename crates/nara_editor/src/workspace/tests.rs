@@ -736,3 +736,116 @@ fn reparent_preserves_state_on_singular_parent_rejection() {
         assert_eq!(ws.session().stamp(), before);
     }
 }
+
+#[test]
+fn external_import_returns_before_copy_and_publishes_index_only_on_poll() {
+    let (project, mut ws) = fixture();
+    let source = project.path().join("incoming.2d.wesl");
+    fs::write(&source, "// import").unwrap();
+    let path = VfsPath::new("incoming.2d.wesl").unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    ws.scheduler.submit(
+        JobLane::IoBounded,
+        Some("import".into()),
+        "block import",
+        move |_| {
+            wait.recv().unwrap();
+            Background::Process
+        },
+    );
+    ws.queue_external_files("", std::slice::from_ref(&source));
+    let before = project.path().join("assets/incoming.2d.wesl").exists();
+    release.send(()).unwrap();
+    assert!(!before);
+    ws.scheduler.wait_for_lane(JobLane::IoBounded);
+    assert!(ws.project.asset_reference(&path).is_none());
+    assert!(ws.poll_jobs());
+    assert!(ws.project.asset_reference(&path).is_some());
+    assert_eq!(ws.selected_asset.as_ref(), Some(&path));
+    assert_eq!(
+        fs::read_to_string(project.path().join("assets/incoming.2d.wesl")).unwrap(),
+        "// import"
+    );
+}
+
+#[test]
+fn rapid_autosaves_recover_the_latest_revision_and_cleaning_invalidates_old_snapshots() {
+    use std::time::{Duration, Instant};
+    let (project, mut ws) = fixture();
+    let key = format!("autosave/{}", ws.active_tab().id);
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, ready) = std::sync::mpsc::channel();
+    ws.scheduler
+        .submit_coalesced(JobLane::IoBounded, key, "in flight", move |_| {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            Background::Process
+        });
+    ready.recv().unwrap();
+    let now = Instant::now();
+    ws.create(Vec2::ZERO, None, None).unwrap();
+    ws.tick_autosave(now);
+    for i in 1..=10 {
+        ws.create(Vec2::splat(i as f32), None, None).unwrap();
+        ws.tick_autosave(now + Duration::from_secs(i * 30));
+    }
+    let status = ws.scheduler.progress_snapshot();
+    release.send(()).unwrap();
+    assert_eq!((status.active_count, status.queued_count), (1, 1));
+    ws.drain_background_jobs_for_test();
+    let expected = ws.session().document().scene().clone();
+    drop(ws);
+    let mut reopened = Workspace::open(project.path(), ProjectTrust::Untrusted, None).unwrap();
+    reopened.recover_autosave();
+    assert_eq!(reopened.session().document().scene(), &expected);
+    let old = reopened.session().autosave_snapshot().unwrap().unwrap();
+    reopened.clear_autosaves(true);
+    assert!(!old.write(|| false).unwrap());
+    assert!(reopened.session().write_autosave().unwrap());
+    assert!(reopened.undo());
+    reopened.tick_autosave(now);
+    reopened.drain_background_jobs_for_test();
+    let root = reopened.project.directory();
+    let path = reopened
+        .session()
+        .document()
+        .path()
+        .unwrap()
+        .strip_prefix(root)
+        .unwrap();
+    assert!(nara_editor_core::detect_autosave_recovery(root, path).is_none());
+}
+
+#[test]
+fn shutdown_drops_pending_import_and_autosave_without_touching_the_new_project() {
+    let (root, mut old) = fixture();
+    let (_other, mut new) = fixture();
+    let source = root.path().join("stale.2d.wesl");
+    fs::write(&source, "// stale").unwrap();
+    let (started, ready) = std::sync::mpsc::channel();
+    for i in 0..2 {
+        let tx = started.clone();
+        old.scheduler
+            .submit(JobLane::IoBounded, None, format!("hold {i}"), move |job| {
+                tx.send(()).unwrap();
+                while !job.cancelled() {
+                    std::thread::yield_now();
+                }
+                Background::Process
+            });
+    }
+    ready.recv().unwrap();
+    ready.recv().unwrap();
+    old.queue_external_files("", &[source]);
+    old.create(Vec2::ZERO, None, None).unwrap();
+    let now = std::time::Instant::now();
+    old.tick_autosave(now);
+    old.tick_autosave(now + std::time::Duration::from_secs(30));
+    old.shutdown();
+    assert!(old.drain_background_jobs_for_test().is_empty());
+    assert!(!root.path().join("assets/stale.2d.wesl").exists());
+    assert!(!new.poll_jobs());
+    assert!(!new.project.asset_directory().join("stale.2d.wesl").exists());
+    assert!(!new.session().is_dirty());
+    assert!(new.selected_asset.is_none());
+}

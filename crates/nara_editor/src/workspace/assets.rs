@@ -60,111 +60,71 @@ impl Workspace {
         Ok(())
     }
 
-    /// Safely imports externally dropped OS files into `folder` under the project's `assets/` root.
+    pub(crate) fn queue_external_files(&self, folder: &str, paths: &[PathBuf]) {
+        let project = self.project.clone();
+        let folder = folder.to_owned();
+        let paths = paths.to_vec();
+        let revision = self.asset_scan_revision;
+        self.scheduler.submit(
+            JobLane::IoBounded,
+            Some("import".into()),
+            format!("Import {} files", paths.len()),
+            move |job| {
+                Background::Import(Box::new(import(project, revision, &folder, &paths, job)))
+            },
+        );
+    }
+
+    #[cfg(test)]
     pub fn import_external_files(&mut self, folder: &str, paths: &[PathBuf]) -> Vec<VfsPath> {
-        use std::io::Write as _;
+        self.queue_external_files(folder, paths);
+        self.drain_background_jobs_for_test()
+    }
 
-        const MAX_DROP_BYTES: usize = 128 * 1024 * 1024;
+    #[cfg(test)]
+    pub(crate) fn drain_background_jobs_for_test(&mut self) -> Vec<VfsPath> {
+        self.scheduler.wait_for_lane(JobLane::IoBounded);
+        self.apply_jobs().1
+    }
 
-        let mut directory = match safe_asset_directory(&self.project, folder) {
-            Ok(dir) => dir,
-            Err(error) => {
-                self.warn(format!("Could not open target asset folder: {error:#}"));
-                return Vec::new();
-            }
-        };
+    pub(crate) fn poll_jobs(&mut self) -> bool {
+        self.apply_jobs().0
+    }
+
+    fn apply_jobs(&mut self) -> (bool, Vec<VfsPath>) {
         let mut imported = Vec::new();
-        for source in paths {
-            let Some(name_os) = source.file_name() else {
-                self.warn("Skipped dropped file with no filename");
-                continue;
-            };
-            let Some(filename) = name_os.to_str() else {
-                self.warn("Skipped dropped file with non-UTF-8 filename");
-                continue;
-            };
-            let relative = if folder.is_empty() {
-                filename.to_owned()
-            } else {
-                format!("{folder}/{filename}")
-            };
-            if filename.contains('/')
-                || filename.contains('\\')
-                || validate_asset_path(&relative).is_err()
-            {
-                self.warn(format!("Rejected unsafe dropped filename: {filename}"));
-                continue;
-            }
-            if nara_asset::classify_authoring_filename(filename).is_none() {
-                self.warn(format!("Skipped unsupported asset file type: {filename}"));
-                continue;
-            }
-            let existing = match directory.read_dir() {
-                Ok(entries) => entries,
-                Err(error) => {
-                    self.warn(format!("Could not inspect asset folder: {error:#}"));
-                    break;
-                }
-            };
-            let sidecar = format!("{filename}.meta");
-            if existing.iter().any(|entry| {
-                let existing_name = entry.name.to_string_lossy();
-                existing_name.eq_ignore_ascii_case(filename)
-                    || existing_name.eq_ignore_ascii_case(&sidecar)
-            }) {
-                self.warn(format!(
-                    "Skipped conflicting asset already in folder: {filename}"
-                ));
-                continue;
-            }
-            let mut reader = match nara_core::vfs::open_regular(source) {
-                Ok(file) => file,
-                Err(error) => {
-                    self.warn(format!(
-                        "Skipped unreadable dropped file {filename}: {error}"
-                    ));
-                    continue;
-                }
-            };
-            let bytes = match nara_core::vfs::read_bounded(&mut reader, MAX_DROP_BYTES) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    self.warn(format!("Failed to read dropped file {filename}: {error}"));
-                    continue;
-                }
-            };
-            let write_result = (|| -> Result<()> {
-                let mut staged = directory.stage_file(true)?;
-                staged.file().write_all(&bytes)?;
-                staged.file().sync_all()?;
-                staged.publish(filename, false)?;
-                Ok(())
-            })();
-            match write_result {
-                Ok(()) => {
-                    if let Ok(vfs_path) = VfsPath::new(&relative) {
-                        imported.push(vfs_path);
+        let completions = self.scheduler.poll_completions();
+        let changed = !completions.is_empty();
+        for completion in completions {
+            match completion.result {
+                Err(_) => self.warn("Editor worker panicked"),
+                Ok(Background::Process | Background::Autosave(Ok(_))) => {}
+                Ok(Background::Autosave(Err(error))) => self.warn(error),
+                Ok(Background::Import(result)) => {
+                    for warning in result.warnings {
+                        self.warn(warning);
                     }
-                    self.console.line(
-                        DiagnosticSeverity::Info,
-                        format!("Imported dropped asset: {relative}"),
-                    );
-                }
-                Err(error) => {
-                    self.warn(format!("Failed to import {filename}: {error:#}"));
+                    for path in &result.paths {
+                        self.console.line(
+                            DiagnosticSeverity::Info,
+                            format!("Imported dropped asset: {path}"),
+                        );
+                    }
+                    if !result.paths.is_empty() {
+                        if result.revision == self.asset_scan_revision
+                            && let Some(project) = result.project
+                        {
+                            self.project = project;
+                            self.selected_asset = result.paths.first().cloned();
+                            self.update_asset_browser(self.selected_asset_id());
+                        }
+                        self.refresh_assets();
+                        imported.extend(result.paths);
+                    }
                 }
             }
         }
-        if !imported.is_empty() {
-            let _ = directory.sync_entries();
-            let _ = self.project.refresh_assets();
-            self.selected_asset = imported.first().cloned();
-            let selected = self.selected_asset_id();
-            self.update_asset_browser(selected);
-            self.asset_scan_revision += 1;
-            self.refresh_assets();
-        }
-        imported
+        (changed, imported)
     }
 
     pub fn asset_files_changed(&mut self, selected: Option<VfsPath>) {
@@ -203,4 +163,113 @@ impl Workspace {
         self.selected_asset = selected.and_then(|id| self.project.asset_hint(id));
         self.asset_scan_revision = self.asset_scan_revision.wrapping_add(1);
     }
+}
+
+pub(super) struct ImportResult {
+    paths: Vec<VfsPath>,
+    warnings: Vec<String>,
+    revision: u64,
+    project: Option<EditorProject>,
+}
+
+fn import(
+    mut project: EditorProject,
+    revision: u64,
+    folder: &str,
+    paths: &[PathBuf],
+    job: nara_editor_core::jobs::JobContext,
+) -> ImportResult {
+    let mut result = ImportResult {
+        paths: Vec::new(),
+        warnings: Vec::new(),
+        revision,
+        project: None,
+    };
+    let mut directory = match safe_asset_directory(&project, folder) {
+        Ok(directory) => directory,
+        Err(error) => {
+            result
+                .warnings
+                .push(format!("Could not open target asset folder: {error:#}"));
+            return result;
+        }
+    };
+    let mut buffer = vec![0; 64 * 1024];
+    for (index, source) in paths.iter().enumerate() {
+        if job.cancelled() {
+            return result;
+        }
+        let mut copy = || -> Result<VfsPath> {
+            use std::io::{Read, Write};
+            const MAX_DROP_BYTES: usize = 128 * 1024 * 1024;
+            let filename = source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("Missing UTF-8 filename")?;
+            let relative = if folder.is_empty() {
+                filename.to_owned()
+            } else {
+                format!("{folder}/{filename}")
+            };
+            validate_asset_path(&relative)?;
+            anyhow::ensure!(!filename.contains(['/', '\\']), "Unsafe filename");
+            anyhow::ensure!(
+                nara_asset::classify_authoring_filename(filename).is_some(),
+                "Unsupported asset file type"
+            );
+            let sidecar = format!("{filename}.meta");
+            anyhow::ensure!(
+                !directory.read_dir()?.iter().any(|entry| {
+                    let existing = entry.name.to_string_lossy();
+                    existing.eq_ignore_ascii_case(filename)
+                        || existing.eq_ignore_ascii_case(&sidecar)
+                }),
+                "Asset already exists"
+            );
+            let mut reader = nara_core::vfs::open_regular(source)?;
+            let expected = reader.metadata()?.len();
+            anyhow::ensure!(expected <= MAX_DROP_BYTES as u64, "Asset exceeds 128 MiB");
+            let mut staged = directory.stage_file(true)?;
+            let mut bytes = 0;
+            while !job.cancelled() {
+                let count = reader.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                bytes += count;
+                anyhow::ensure!(bytes <= MAX_DROP_BYTES, "Asset exceeds 128 MiB");
+                staged.file().write_all(&buffer[..count])?;
+                job.set_progress(
+                    (index as f32 + (bytes as f32 / expected.max(1) as f32).min(1.))
+                        / paths.len() as f32,
+                );
+            }
+            anyhow::ensure!(!job.cancelled(), "Cancelled");
+            staged.file().sync_all()?;
+            anyhow::ensure!(!job.cancelled(), "Cancelled");
+            staged.publish(filename, false)?;
+            Ok(VfsPath::new(&relative)?)
+        };
+        match copy() {
+            Ok(path) => result.paths.push(path),
+            Err(error) => result
+                .warnings
+                .push(format!("Skipped {}: {error:#}", source.display())),
+        }
+        job.set_progress((index + 1) as f32 / paths.len() as f32);
+    }
+    if !result.paths.is_empty() && !job.cancelled() {
+        if let Err(error) = directory.sync_entries() {
+            result
+                .warnings
+                .push(format!("Could not sync asset folder: {error}"));
+        }
+        match project.refresh_assets() {
+            Ok(()) => result.project = Some(project),
+            Err(error) => result
+                .warnings
+                .push(format!("Could not index assets: {error}")),
+        }
+    }
+    result
 }

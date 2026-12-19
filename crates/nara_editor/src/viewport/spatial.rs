@@ -2,7 +2,7 @@ use super::*;
 use nara_core::{Aabb3d, Mat4, Quat};
 use nara_editor_core::viewport3d::{
     Gizmo3d, GizmoDrag3d, GizmoGeometry3d, GizmoMode3d, GizmoSpace, PickCandidate3D,
-    PlacementPreview3D, pick_box_3d,
+    PlacementPreview3D, PlacementSurface3D, pick_box_3d,
 };
 use nara_editor_gizmo::{
     DepthMode3d, GizmoVisual3d, OverlayFrame3d, OverlayGrid3d, OverlayPrimitive3d,
@@ -42,6 +42,17 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    fn placement(&self, cursor: PanelPoint, grid: Option<GridSnap>) -> Option<PlacementPreview3D> {
+        let surface = self
+            .camera
+            .pick(cursor, &self.candidates)
+            .map(|hit| PlacementSurface3D {
+                point: hit.position,
+                normal: hit.normal,
+            });
+        PlacementPreview3D::project(self.camera, cursor, surface, grid)
+    }
+
     pub fn select(&self, start: PanelPoint, end: PanelPoint, additive: bool) -> Vec<EntityUuid> {
         let hits = if start.0.distance_squared(end.0) < 9. {
             self.camera
@@ -93,7 +104,7 @@ impl EditorViewport {
             self.scene
                 .visible_3d()
                 .filter(|(id, _, _)| session.selection().selectable(*id))
-                .filter_map(|(id, marker, world)| PickCandidate3D::new(id, marker.bounds, world))
+                .filter_map(|(id, marker, world)| self.scene.pick_candidate(id, marker, world))
                 .collect()
         } else {
             Vec::new()
@@ -294,6 +305,34 @@ impl EditorViewport {
         }
     }
 
+    pub(super) fn update_drop_preview(&mut self, tree: &UiTree, node: NodeId, layout: Layout) {
+        let next = tree.active_transfer_drags().find_map(|drag| {
+            if self.mode != ViewportMode::ThreeD
+                || drag.over?.0 != node
+                || i64::from(drag.session.payload().kind.0)
+                    != crate::panels::assets::ASSET_DRAG_KIND
+            {
+                return None;
+            }
+            let frame = self.presented_snapshot.as_ref().filter(|s| {
+                s.mode == self.mode && s.layout == layout && Some(s.stamp) == self.last_revision
+            })?;
+            let point = tree.pointer_position_in_for_device(
+                drag.surface,
+                drag.key.device,
+                drag.key.pointer,
+            )?;
+            frame.placement(
+                layout.local(point),
+                self.gizmo_snap(tree.input_modifiers().shift).grid,
+            )
+        });
+        if self.drop_preview != next {
+            self.drop_preview = next;
+            self.dirty = true;
+        }
+    }
+
     pub fn place_asset(
         &mut self,
         ws: &mut Workspace,
@@ -321,7 +360,7 @@ impl EditorViewport {
             return false;
         };
         let cursor = point.unwrap_or(PanelPoint(frame.camera.panel_size().as_vec2() * 0.5));
-        let Some(preview) = PlacementPreview3D::project(frame.camera, cursor, None, grid) else {
+        let Some(preview) = frame.placement(cursor, grid) else {
             ws.warn("Point the camera at the ground to place a 3D asset.");
             return false;
         };
@@ -460,6 +499,30 @@ impl EditorViewport {
                 transform: Mat4::from(world),
                 stroke: selected_stroke,
                 depth: DepthMode3d::DepthTested,
+            });
+        }
+        if let Some(preview) = self.drop_preview {
+            let scale = snapshot
+                .camera
+                .world_units_per_pixel(preview.position())
+                .unwrap_or(0.01);
+            let stroke = OverlayStroke::new(Color::rgb(0.22, 0.84, 0.53), 2.);
+            let depth = DepthMode3d::DepthTested;
+            frame.primitives.push(OverlayPrimitive3d::BoxWire {
+                min: Vec3::new(-16., 0., -16.) * scale,
+                max: Vec3::new(16., 3., 16.) * scale,
+                transform: Mat4::from_rotation_translation(
+                    preview.transform().rotation,
+                    preview.position(),
+                ),
+                stroke,
+                depth,
+            });
+            frame.primitives.push(OverlayPrimitive3d::Line {
+                from: preview.position(),
+                to: preview.position() + preview.normal() * (32. * scale),
+                stroke,
+                depth,
             });
         }
         if let Some((_, geometry)) = &snapshot.gizmo {

@@ -3,8 +3,8 @@ use super::*;
 impl Workspace {
     pub fn refresh_schema(&mut self) {
         let wake = self.wake.clone();
-        self.start_job(JobKind::Schema, move |project, trust| {
-            Job::refresh(project.to_path_buf(), trust, wake)
+        self.start_job(JobKind::Schema, move |scheduler, project, trust| {
+            Job::refresh(scheduler, project.to_path_buf(), trust, wake)
         });
     }
 
@@ -28,15 +28,23 @@ impl Workspace {
         self.steps = 0;
         self.live_deltas.clear();
         self.post_play_review_open = false;
-        self.start_job(JobKind::Play, move |project, trust| {
-            Job::play(project.to_path_buf(), scene, prefabs, schemas, trust, wake)
+        self.start_job(JobKind::Play, move |scheduler, project, trust| {
+            Job::play(
+                scheduler,
+                project.to_path_buf(),
+                scene,
+                prefabs,
+                schemas,
+                trust,
+                wake,
+            )
         });
     }
 
     fn start_job(
         &mut self,
         kind: JobKind,
-        start: impl FnOnce(&Path, ProjectTrust) -> std::io::Result<Job>,
+        start: impl FnOnce(&Scheduler, &Path, ProjectTrust) -> std::io::Result<Job>,
     ) {
         if self.status != JobStatus::Idle {
             return;
@@ -46,7 +54,7 @@ impl Workspace {
             return;
         }
         let directory = self.project.directory();
-        match start(directory, self.trust) {
+        match start(&self.scheduler, directory, self.trust) {
             Ok(worker) => {
                 let origin = Rc::new(JobOrigin {
                     directory: directory.to_path_buf(),
@@ -103,7 +111,8 @@ impl Workspace {
 
     /// Drains background Schema/Play and AssetWatcher messages without blocking the UI loop.
     pub fn poll_background(&mut self, inspector_has_drafts: bool) -> bool {
-        let mut changed = self.poll_job();
+        let mut changed = self.poll_jobs();
+        changed |= self.poll_job();
         changed |= self.poll_control();
         changed |= self.poll_hot_reload(inspector_has_drafts);
         changed |= self.tick_autosave(std::time::Instant::now());

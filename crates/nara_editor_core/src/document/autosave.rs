@@ -30,7 +30,74 @@ pub struct AutosaveRecovery {
 pub(super) struct AutosaveManager {
     root: PathBuf,
     relative: VfsPath,
+    publication: Arc<Publication>,
+}
+
+struct Publication {
     state: AtomicU8,
+    epoch: std::sync::Mutex<u64>,
+    cleanup_pending: std::sync::atomic::AtomicBool,
+}
+
+impl Publication {
+    fn new(state: u8) -> Arc<Self> {
+        Arc::new(Self {
+            state: AtomicU8::new(state),
+            epoch: std::sync::Mutex::new(0),
+            cleanup_pending: Default::default(),
+        })
+    }
+}
+
+pub struct AutosaveSnapshot {
+    root: PathBuf,
+    relative: VfsPath,
+    publication: Arc<Publication>,
+    epoch: u64,
+    base_hash: [u8; 32],
+    scene: SceneDocument,
+    schemas: nara_reflect::ComponentSchemaCatalog,
+}
+
+impl AutosaveSnapshot {
+    pub fn write(self, cancelled: impl Fn() -> bool) -> Result<bool, EditorError> {
+        if cancelled() || *self.publication.epoch.lock().unwrap() != self.epoch {
+            return Ok(false);
+        }
+        let scene = self.scene;
+        let body = scene.to_ron_with(self.schemas.components())?;
+        if body.len() as u64 > disk::DOCUMENT_BYTE_LIMIT {
+            return Err(invalid("autosave exceeds the scene size limit").into());
+        }
+        let metadata = AutosaveRecovery {
+            scene_path: self.relative.to_string(),
+            base_hash: self.base_hash,
+            document: scene.id,
+            body_hash: document_digest(body.as_bytes()),
+        };
+        let header = ron::to_string(&metadata).map_err(io::Error::other)?;
+        if HEADER.len() + header.len() >= MAX_HEADER {
+            return Err(invalid("autosave header too large").into());
+        }
+        let dir = SafeDir::open_root(&self.root)?
+            .ensure_dir(".nara")?
+            .ensure_dir("autosave")?;
+        let mut stage = dir.stage_file(false)?;
+        writeln!(stage.file(), "{HEADER}{header}")?;
+        stage.file().write_all(body.as_bytes())?;
+        stage.file().sync_all()?;
+        // Serialize only the rename with invalidation. Never hold this lock for fsync.
+        let epoch = self.publication.epoch.lock().unwrap();
+        if *epoch != self.epoch || cancelled() {
+            return Ok(false);
+        }
+        let replace = self.publication.state.load(Ordering::Acquire) == OWNED;
+        stage.publish(&filename(&self.relative), replace)?;
+        self.publication.state.store(OWNED, Ordering::Release);
+        drop(epoch);
+        dir.sync_entries()?;
+        Ok(true)
+    }
 }
 
 // Staged workspace edits must not consume the live session's pending recovery on failure.
@@ -39,8 +106,57 @@ impl Clone for AutosaveManager {
         Self {
             root: self.root.clone(),
             relative: self.relative.clone(),
-            state: AtomicU8::new(self.state.load(Ordering::Acquire)),
+            publication: if self.publication.state.load(Ordering::Acquire) == PENDING {
+                Publication::new(PENDING)
+            } else {
+                self.publication.clone()
+            },
         }
+    }
+}
+
+struct Cleanup(AutosaveManager, u64);
+
+impl Cleanup {
+    fn run(self) -> Result<(), EditorError> {
+        let epoch = self.0.publication.epoch.lock().unwrap();
+        if *epoch == self.1 {
+            self.0.remove(epoch)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.0
+            .publication
+            .cleanup_pending
+            .store(false, Ordering::Release);
+    }
+}
+
+impl AutosaveManager {
+    fn remove(&self, epoch: std::sync::MutexGuard<'_, u64>) -> Result<(), EditorError> {
+        if self.publication.state.load(Ordering::Acquire) == EMPTY {
+            return Ok(());
+        }
+        let remove = || -> io::Result<SafeDir> {
+            let dir = directory(&self.root)?;
+            dir.open_publish_file(&filename(&self.relative))?.remove()?;
+            Ok(dir)
+        };
+        let directory = match remove() {
+            Ok(dir) => Some(dir),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        self.publication.state.store(EMPTY, Ordering::Release);
+        drop(epoch);
+        if let Some(dir) = directory {
+            dir.sync_entries()?;
+        }
+        Ok(())
     }
 }
 
@@ -107,7 +223,7 @@ impl EditorSession {
         self.autosave = Some(AutosaveManager {
             root: root.to_owned(),
             relative,
-            state: AtomicU8::new(state),
+            publication: Publication::new(state),
         });
         Ok(())
     }
@@ -124,7 +240,7 @@ impl EditorSession {
     pub fn has_autosave_recovery(&self) -> bool {
         self.autosave
             .as_ref()
-            .is_some_and(|manager| manager.state.load(Ordering::Acquire) == PENDING)
+            .is_some_and(|manager| manager.publication.state.load(Ordering::Acquire) == PENDING)
     }
 
     pub fn can_autosave(&self) -> bool {
@@ -132,59 +248,59 @@ impl EditorSession {
     }
 
     pub fn write_autosave(&self) -> Result<bool, EditorError> {
+        match self.autosave_snapshot()? {
+            Some(snapshot) => snapshot.write(|| false),
+            None => Ok(false),
+        }
+    }
+
+    pub fn autosave_snapshot(&self) -> Result<Option<AutosaveSnapshot>, EditorError> {
         if !self.can_autosave() || self.gesture_active() {
-            return Ok(false);
+            return Ok(None);
         }
         let manager = self.autosave.as_ref().ok_or(EditorError::NoPath)?;
-        let scene = self.document.scene();
-        let body = scene.to_ron_with(self.registry.catalog().components())?;
-        if body.len() as u64 > disk::DOCUMENT_BYTE_LIMIT {
-            return Err(invalid("autosave exceeds the scene size limit").into());
-        }
-        let metadata = AutosaveRecovery {
-            scene_path: manager.relative.to_string(),
+        let epoch = *manager.publication.epoch.lock().unwrap();
+        Ok(Some(AutosaveSnapshot {
+            root: manager.root.clone(),
+            relative: manager.relative.clone(),
+            publication: manager.publication.clone(),
+            epoch,
             base_hash: self.document.baseline_hash.ok_or(EditorError::NoPath)?,
-            document: scene.id,
-            body_hash: document_digest(body.as_bytes()),
-        };
-        let header = ron::to_string(&metadata).map_err(io::Error::other)?;
-        if HEADER.len() + header.len() >= MAX_HEADER {
-            return Err(invalid("autosave header too large").into());
+            scene: self.document.scene().clone(),
+            schemas: self.registry.catalog().clone(),
+        }))
+    }
+
+    /// Fence pending writes immediately on undo-to-clean and return disk work
+    /// for the same per-document lane. Repeated clean ticks enqueue nothing.
+    pub fn autosave_cleanup(
+        &self,
+    ) -> Option<impl FnOnce() -> Result<(), EditorError> + Send + use<>> {
+        let manager = self.autosave.as_ref()?;
+        if self.is_dirty() || self.has_autosave_recovery() {
+            return None;
         }
-        let dir = SafeDir::open_root(&manager.root)?
-            .ensure_dir(".nara")?
-            .ensure_dir("autosave")?;
-        let mut stage = dir.stage_file(false)?;
-        writeln!(stage.file(), "{HEADER}{header}")?;
-        stage.file().write_all(body.as_bytes())?;
-        stage.file().sync_all()?;
-        let replace = manager.state.load(Ordering::Acquire) == OWNED;
-        stage.publish(&filename(&manager.relative), replace)?;
-        manager.state.store(OWNED, Ordering::Release);
-        dir.sync_entries()?;
-        Ok(true)
+        let publication = &manager.publication;
+        let mut epoch = publication.epoch.lock().unwrap();
+        if publication.cleanup_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        *epoch += 1;
+        if publication.state.load(Ordering::Acquire) != OWNED {
+            return None;
+        }
+        publication.cleanup_pending.store(true, Ordering::Release);
+        let cleanup = Cleanup(manager.clone(), *epoch);
+        Some(move || cleanup.run())
     }
 
     pub fn clear_autosave(&self) -> Result<(), EditorError> {
         let Some(manager) = &self.autosave else {
             return Ok(());
         };
-        if manager.state.load(Ordering::Acquire) == EMPTY {
-            return Ok(());
-        }
-        let remove = || -> io::Result<()> {
-            let dir = directory(&manager.root)?;
-            dir.open_publish_file(&filename(&manager.relative))?
-                .remove()?;
-            dir.sync_entries()
-        };
-        if let Err(error) = remove()
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(error.into());
-        }
-        manager.state.store(EMPTY, Ordering::Release);
-        Ok(())
+        let mut epoch = manager.publication.epoch.lock().unwrap();
+        *epoch += 1;
+        manager.remove(epoch)
     }
 
     pub fn clear_clean_autosave(&self) -> Result<(), EditorError> {
@@ -251,7 +367,7 @@ impl EditorSession {
         self.document.scene = scene;
         self.prefabs.extend(additions);
         self.projection = SceneProjection::admitted(projection);
-        manager.state.store(OWNED, Ordering::Release);
+        manager.publication.state.store(OWNED, Ordering::Release);
         self.advance_revision();
         self.prune_selection();
         Ok(true)

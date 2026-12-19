@@ -20,8 +20,9 @@ use anyhow::{Context as _, Result};
 use nara_core::{AssetId, DiagnosticSeverity, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
 use nara_editor_core::{
     AssetBrowserModel, AssetKind, CloseRequirements, ConsoleModel, DocumentStamp,
-    DocumentWorkspace, EditorCommand, EditorProject, EditorRegistry, EditorSession, HierarchyModel,
-    PrefabFieldOverride, PrefabStageBreadcrumb, PrefabStageStack, PrefabVariantSummary,
+    DocumentWorkspace, EditorCommand, EditorJobScheduler, EditorProject, EditorRegistry,
+    EditorSession, HierarchyModel, JobLane, PrefabFieldOverride, PrefabStageBreadcrumb,
+    PrefabStageStack, PrefabVariantSummary,
     outliner::{OutlinerLens, OutlinerSnapshot},
     play::{PlayControl, PlayState},
 };
@@ -133,7 +134,16 @@ pub struct DocumentTab {
     pub opened_asset: Option<AssetId>,
 }
 
+enum Background {
+    Process,
+    Autosave(Result<bool, String>),
+    Import(Box<assets::ImportResult>),
+}
+
+type Scheduler = EditorJobScheduler<Background>;
+
 pub struct Workspace {
+    scheduler: Scheduler,
     pub project: EditorProject,
     pub tabs: Vec<DocumentTab>,
     pub active_tab: usize,
@@ -227,7 +237,10 @@ impl Workspace {
 
         let mut documents = DocumentWorkspace::new();
         let id = documents.open_scene(session)?;
+        let scheduler = Scheduler::new()?;
+        scheduler.set_wake(wake.clone());
         let mut workspace = Self {
+            scheduler,
             project,
             documents,
             tabs: vec![DocumentTab {
@@ -282,6 +295,7 @@ impl Workspace {
         if let Some(hr) = &self.hot_reload {
             hr.set_wake(std::sync::Arc::clone(&wake));
         }
+        self.scheduler.set_wake(Some(wake.clone()));
         self.wake = Some(wake);
         self.bind_control();
     }
@@ -389,7 +403,12 @@ impl Workspace {
         self.info("Rust builds and Play enabled for this session");
     }
 
+    pub fn job_progress(&self) -> nara_editor_core::JobProgressSnapshot {
+        self.scheduler.progress_snapshot()
+    }
+
     pub fn shutdown(&mut self) {
+        self.scheduler.advance_project_generation();
         self.clear_autosaves(false);
         self.stop();
         self.ipc = None;

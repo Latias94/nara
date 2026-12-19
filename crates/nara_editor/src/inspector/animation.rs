@@ -3,7 +3,7 @@ use nara_asset::{PROPERTY_ANIMATION_IMPORTER, SuffixClassification, classify_aut
 use nara_core::vfs::{VfsPath, join_native_path};
 use nara_editor_core::{
     AnimationTimelineCommand as Cmd, AnimationTimelineError, AnimationTimelineSession,
-    animation_timeline::{Easing, KeyframeValue, PropertyPlaybackMode},
+    animation_timeline::{Easing, KeyframeValue, PropertyPlaybackMode, key_from_channels},
 };
 
 use super::{InspectorPanel, UiValue, Workspace, list, obj, set_bool, set_str, set_value};
@@ -25,7 +25,7 @@ impl AnimationInspector {
         set_bool(store, "nara.anim.dirty", false);
         set_bool(store, "nara.anim.can_undo", false);
         set_bool(store, "nara.anim.can_redo", false);
-        set_bool(store, "nara.anim.scalar", false);
+        set_bool(store, "nara.anim.editable", false);
         set_bool(store, "nara.anim.can_cycle", false);
         set_str(store, "nara.anim.path", "");
         set_str(store, "nara.anim.mode", "");
@@ -117,7 +117,11 @@ impl AnimationInspector {
         let active = selected.and_then(|i| tracks.get(i));
         let keys = editor.selected_track_keys();
         let markers = editor.marker_summaries();
-        set_bool(store, "nara.anim.scalar", active.is_some_and(|t| t.scalar));
+        set_bool(
+            store,
+            "nara.anim.editable",
+            active.is_some_and(|t| t.editable_channels > 0),
+        );
         set_bool(
             store,
             "nara.anim.can_cycle",
@@ -202,6 +206,20 @@ impl InspectorPanel {
     }
 }
 
+pub(super) fn parse_value(template: &KeyframeValue, input: &str) -> anyhow::Result<KeyframeValue> {
+    let input = input.trim();
+    let input = input
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(input);
+    let values = input
+        .split(',')
+        .map(|v| v.trim().parse::<f32>())
+        .collect::<Result<Vec<_>, _>>()?;
+    anyhow::ensure!(values.iter().all(|v| v.is_finite()), "Enter finite values");
+    Ok(key_from_channels(template, &values)?)
+}
+
 fn edit(
     editor: &mut AnimationTimelineSession,
     action: &str,
@@ -243,27 +261,33 @@ fn edit(
             } else {
                 time_ms = time.parse()?;
             }
-            let previous = keys
-                .iter()
-                .rfind(|key| key.time_ms <= time_ms)
-                .or(keys.first());
-            let value = if value.is_empty() {
-                match previous.map(|key| &key.value) {
-                    Some(KeyframeValue::F32(v)) => *v,
-                    _ => return Err(AnimationTimelineError::NotScalar.into()),
-                }
+            let existing = keys.iter().position(|key| key.time_ms == time_ms);
+            let parsed = if value.is_empty() {
+                None
             } else {
-                value.parse()?
+                Some(parse_value(
+                    &keys
+                        .first()
+                        .ok_or(AnimationTimelineError::MissingKey(0))?
+                        .value,
+                    value,
+                )?)
             };
-            let easing = previous
-                .filter(|key| key.time_ms == time_ms)
-                .map_or(Easing::Linear, |key| key.easing);
-            editor.apply(Cmd::UpsertScalarKey {
-                track_index: selected,
-                time_ms,
-                value,
-                easing,
-            })?;
+            if existing.is_none() {
+                editor.apply(Cmd::InsertSampledKey {
+                    track_index: selected,
+                    time_ms,
+                })?;
+            }
+            if let Some(value) = parsed {
+                let key_index =
+                    existing.unwrap_or_else(|| keys.partition_point(|key| key.time_ms < time_ms));
+                editor.apply(Cmd::SetKeyValue {
+                    track_index: selected,
+                    key_index,
+                    value,
+                })?;
+            }
             set_str(store, "nara.anim.time_input", "");
             set_str(store, "nara.anim.value_input", "");
             return Ok(());

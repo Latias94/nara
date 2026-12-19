@@ -91,8 +91,10 @@ struct TimelineTickItem {
     x: Number
     label: String
 }
+extern readonly timeline_drag_kind: Int = "nara.timeline.drag_kind"
 struct TimelineDiamond {
     id: String
+    handle: RowKey
     x: Number
     active: Bool
     label: String
@@ -194,7 +196,7 @@ extern readonly anim_ready: Bool = "nara.anim.ready"
 extern readonly anim_dirty: Bool = "nara.anim.dirty"
 extern readonly anim_can_undo: Bool = "nara.anim.can_undo"
 extern readonly anim_can_redo: Bool = "nara.anim.can_redo"
-extern readonly anim_scalar: Bool = "nara.anim.scalar"
+extern readonly anim_editable: Bool = "nara.anim.editable"
 extern readonly anim_can_cycle: Bool = "nara.anim.can_cycle"
 extern readonly anim_path: String = "nara.anim.path"
 extern readonly anim_mode: String = "nara.anim.mode"
@@ -1646,14 +1648,14 @@ component AnimationTimeline() {
             text(anim_counts, color: $Studio.text.secondary, font_size: $Studio.font.size_sm, selectable: false)
             row(w: .fill, gap: 4dp) {
                 text_input(key: "anim-time", skin: SmallInputSkin, placeholder: "Time (ms) · auto", value <=> anim_time_input using .change, a11y_label: "Key or marker time in milliseconds")
-                text_input(key: "anim-value", skin: SmallInputSkin, disabled: !anim_scalar, placeholder: "Scalar value", value <=> anim_value_input using .change, a11y_label: "Scalar key value")
+                text_input(key: "anim-value", skin: SmallInputSkin, disabled: !anim_editable, placeholder: "Value or x, y, …", value <=> anim_value_input using .change, a11y_label: "Key value, comma separated")
             }
             row(w: .fill, gap: 4dp) {
                 button(key: "anim-mode", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, a11y_label: "Animation Mode") {
                     on click => emit anim_change_mode()
                     text("Mode", selectable: false)
                 }
-                button(key: "anim-key", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_scalar, a11y_label: "Animation + Key") {
+                button(key: "anim-key", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_editable, a11y_label: "Animation + Key") {
                     on click => emit anim_key()
                     text("+ Key", selectable: false)
                 }
@@ -2441,13 +2443,13 @@ export component AnimationPane() {
                                     on click => emit timeline_command(lane.id)
                                     text(lane.label, w: 1fr, truncate: true, selectable: false)
                                 }
-                                stack(w: 1fr, h: .fill) {
+                                stack(w: 1fr, h: .fill, hit: .opaque, drop_kinds: lane.active && anim_editable ? timeline_drag_kind : null) {
                                     for mark in timeline_ticks key mark.id {
                                         frame(w: 1px, h: .fill, anchor: .top_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.subtle, hit: .none)
                                     }
                                     frame(w: 1px, h: .fill, anchor: .top_start, offset_x: timeline_head * 1dp + 8dp, bg: $Studio.accent.primary, hit: .none)
                                     for diamond in lane.diamonds key diamond.id {
-                                        button(key: "timeline-key", anchor: .top_start, offset_x: diamond.x * 1dp, w: 16dp, h: 28dp, pad: 0dp,
+                                        button(key: "timeline-key", draggable: lane.active && anim_editable, drag_kind: timeline_drag_kind, drag_handle: diamond.handle, drag_preview: "self", anchor: .top_start, offset_x: diamond.x * 1dp, w: 16dp, h: 28dp, pad: 0dp,
                                             align_x: .center, align_y: .center, a11y_label: diamond.label) {
                                             on click => emit timeline_command(diamond.id)
                                             text("◆", color: diamond.active ? $Studio.accent.primary : $Studio.text.secondary, selectable: false)
@@ -2457,6 +2459,16 @@ export component AnimationPane() {
                             }
                         }
                     }
+                }
+            }
+            if anim_ready {
+                row(skin: SubBarSkin, gap: 4dp) {
+                    text_input(key: "timeline-time", skin: SmallInputSkin, w: 88dp, placeholder: "Time (ms)", value <=> anim_time_input using .change, a11y_label: "Playhead or key time in milliseconds")
+                    TransportButton(command: "scrub", caption: "Seek", label: "Scrub to time")
+                    TransportButton(command: "move", caption: "Move", label: "Move key to time", enabled: timeline_remove && anim_editable)
+                    text_input(key: "timeline-value", skin: SmallInputSkin, w: 1fr, disabled: !anim_editable, placeholder: "Value or x, y, …", value <=> anim_value_input using .change, a11y_label: "Key value, comma separated")
+                    TransportButton(command: "value", caption: "Apply", label: "Apply key value", enabled: timeline_remove && anim_editable)
+                    TransportButton(command: "cancel", caption: "Stop", label: "End scene preview")
                 }
             }
             row(skin: SubBarSkin, gap: 6dp) {

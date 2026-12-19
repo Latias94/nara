@@ -8,6 +8,10 @@ use nara_editor_core::{
 pub(super) struct Transport {
     pub(super) playing: bool,
     looping: bool,
+    ping_pong: bool,
+    returning: bool,
+    cancelled: bool,
+    binding: Option<EntityUuid>,
     zoom: i8,
     cursor: f64,
     source: Option<nara_core::vfs::VfsPath>,
@@ -21,7 +25,26 @@ impl Transport {
         if !self.playing {
             return;
         }
-        self.cursor += f64::from(seconds.max(0.)) * 1000.;
+        let elapsed = f64::from(seconds.max(0.)) * 1000.;
+        if self.ping_pong && self.duration > 0 {
+            let end = self.duration as f64;
+            let period = end * 2.;
+            let phase = if self.returning {
+                period - self.cursor
+            } else {
+                self.cursor
+            } + elapsed;
+            let phase = if self.looping {
+                phase % period
+            } else {
+                phase.min(period)
+            };
+            self.returning = phase >= end && phase < period;
+            self.cursor = phase.min(period - phase);
+            self.playing = phase < period;
+            return;
+        }
+        self.cursor += elapsed;
         if self.cursor >= self.duration as f64 {
             if self.looping && self.duration > 0 {
                 self.cursor %= self.duration as f64;
@@ -92,7 +115,38 @@ fn easing_label(easing: Easing, explicit: bool) -> String {
 }
 
 impl InspectorPanel {
+    pub(crate) const KEY_DRAG_KIND: i64 = 0x4E41_524B;
+
+    pub(crate) fn move_timeline_key(&mut self, handle: u64, local_x: f32, ws: &mut Workspace) {
+        let t = &mut self.transport;
+        let Some(editor) = &mut self.animation.editor else {
+            return;
+        };
+        let Some(track_index) = editor.selected_track_index() else {
+            return;
+        };
+        if self.animation.selection != ws.selected_asset || handle == 0 {
+            return;
+        }
+        let key_index = (handle - 1) as usize;
+        let fraction = ((f64::from(local_x) - 8.) / t.width()).clamp(0., 1.);
+        let time_ms = (fraction * t.duration as f64).round() as u64;
+        t.playing = false;
+        t.cancelled = false;
+        self.animation.refresh = true;
+        self.animation.error.clear();
+        if let Err(error) = editor.apply(Cmd::MoveKey {
+            track_index,
+            key_index,
+            time_ms,
+        }) {
+            self.animation.error = error.to_string();
+            ws.warn(&self.animation.error);
+        }
+    }
+
     pub(crate) fn seed_timeline(store: &mut DataStore) {
+        crate::panels::set_i64(store, "nara.timeline.drag_kind", Self::KEY_DRAG_KIND);
         animation::AnimationInspector::seed(store);
         for field in [
             "playing", "loop", "ready", "add", "remove", "cycle", "dirty",
@@ -107,6 +161,33 @@ impl InspectorPanel {
         set_value(store, "nara.timeline.ticks", list([]));
         set_value(store, "nara.timeline.lanes", list([]));
     }
+    pub(crate) fn animation_preview(
+        &self,
+        ws: &Workspace,
+    ) -> Option<(
+        EntityUuid,
+        &nara_editor_core::animation_timeline::PropertyAnimationClip,
+        std::time::Duration,
+    )> {
+        let editor = self.animation.editor.as_ref()?;
+        if self.transport.cancelled
+            || self.animation.selection != ws.selected_asset
+            || ws.session().gesture_active()
+        {
+            return None;
+        }
+        let target = ws
+            .session()
+            .selection()
+            .active()
+            .or(self.transport.binding)?;
+        Some((
+            target,
+            editor.clip(),
+            std::time::Duration::from_millis(editor.playhead_ms()),
+        ))
+    }
+
     pub(crate) fn timeline_playing(&self) -> bool {
         self.transport.playing
     }
@@ -119,16 +200,14 @@ impl InspectorPanel {
     ) {
         if self.transport.playing && self.transport.source == ws.selected_asset {
             self.transport.advance(delta);
+            if let Some(editor) = &mut self.animation.editor {
+                let _ = editor.apply(Cmd::SetPlayheadMs(self.transport.cursor.round() as u64));
+            }
             if !force && self.transport.playing {
                 self.transport.publish_clock(store);
                 return;
             }
-            if !self.transport.playing
-                && let Some(editor) = &mut self.animation.editor
-            {
-                if let Err(error) = editor.apply(Cmd::SetPlayheadMs(self.transport.duration)) {
-                    self.animation.error = error.to_string();
-                }
+            if !self.transport.playing {
                 self.animation.refresh = true;
             }
         }
@@ -138,6 +217,21 @@ impl InspectorPanel {
         if t.source != ws.selected_asset {
             *t = Transport {
                 source: ws.selected_asset.clone(),
+                binding: ws.session().selection().active().or_else(|| {
+                    let asset = ws.project.asset_reference(ws.selected_asset.as_ref()?)?;
+                    ws.session()
+                        .preview_scene()
+                        .entities
+                        .iter()
+                        .find(|entity| {
+                            entity
+                                .typed::<nara_scene::components::AnimationSource>()
+                                .ok()
+                                .flatten()
+                                .is_some_and(|source| source.clip == asset.id)
+                        })
+                        .map(|entity| entity.id)
+                }),
                 ..Default::default()
             };
         }
@@ -156,13 +250,15 @@ impl InspectorPanel {
                 .to_string_lossy()
                 .into_owned();
             t.duration = editor.duration_ms();
+            t.ping_pong = editor.mode()
+                == nara_editor_core::animation_timeline::PropertyPlaybackMode::PingPong;
             if !t.playing {
                 t.cursor = editor.playhead_ms() as f64;
             }
             for (index, track) in editor.track_summaries().into_iter().enumerate() {
                 let active = editor.selected_track_index() == Some(index);
                 if active {
-                    add = track.scalar;
+                    add = track.editable_channels > 0;
                 }
                 let mut diamonds = Vec::new();
                 for (i, key) in editor.track_keys(index).into_iter().enumerate() {
@@ -215,6 +311,12 @@ impl InspectorPanel {
             t.cursor = 0.;
             t.duration = 0;
         }
+        set_bool(
+            store,
+            "nara.anim.editable",
+            add && self.animation.editor.is_some(),
+        );
+        set_bool(store, "nara.anim.ready", self.animation.editor.is_some());
         set_bool(store, "nara.timeline.ready", !name.is_empty());
         set_bool(store, "nara.timeline.loop", t.looping);
         set_bool(store, "nara.timeline.add", add);
@@ -260,6 +362,7 @@ impl InspectorPanel {
         ws: &mut Workspace,
     ) {
         if let Err(error) = self.run_timeline_command(action, store, ws) {
+            self.animation.error = error.to_string();
             ws.warn(format!("Timeline: {error}"));
         }
     }
@@ -273,9 +376,18 @@ impl InspectorPanel {
         if t.source != ws.selected_asset {
             return Ok(());
         }
+        if matches!(action, "cancel" | "revert") {
+            t.cancelled = true;
+            t.playing = false;
+            if action == "cancel" {
+                return Ok(());
+            }
+        } else if !matches!(action, "save" | "in" | "out" | "loop") {
+            t.cancelled = false;
+        }
         match action {
             "play" if !t.playing => {
-                if t.cursor >= t.duration as f64 {
+                if t.cursor >= t.duration as f64 && !t.ping_pong {
                     t.cursor = 0.;
                 }
                 t.playing = t.duration > 0;
@@ -298,8 +410,54 @@ impl InspectorPanel {
         };
         if let Some(editor) = &mut self.animation.editor {
             self.animation.refresh = true;
-            if action == "add" && t.cursor.round() as u64 != editor.playhead_ms() {
-                set_str(store, "nara.anim.time_input", format!("{:.0}", t.cursor));
+            self.animation.error.clear();
+            let track_index = editor.selected_track_index().unwrap_or_default();
+            if matches!(action, "scrub" | "move" | "add" | "value") {
+                let time = crate::panels::get_str(store, "nara.anim.time_input")
+                    .unwrap_or_default()
+                    .trim();
+                let time_ms = if time.is_empty() {
+                    t.cursor.round() as u64
+                } else {
+                    time.parse()?
+                };
+                let selected = || {
+                    t.selected
+                        .ok_or_else(|| anyhow::anyhow!("Select a keyframe"))
+                };
+                let command = match action {
+                    "scrub" => Cmd::SetPlayheadMs(time_ms),
+                    "move" => Cmd::MoveKey {
+                        track_index,
+                        key_index: selected()?,
+                        time_ms,
+                    },
+                    "value" => {
+                        let key_index = selected()?;
+                        let keys = editor.selected_track_keys();
+                        let template = &keys
+                            .get(key_index)
+                            .ok_or_else(|| anyhow::anyhow!("Select a keyframe"))?
+                            .value;
+                        let input = crate::panels::get_str(store, "nara.anim.value_input")
+                            .unwrap_or_default();
+                        Cmd::SetKeyValue {
+                            track_index,
+                            key_index,
+                            value: animation::parse_value(template, input)?,
+                        }
+                    }
+                    _ => Cmd::InsertSampledKey {
+                        track_index,
+                        time_ms,
+                    },
+                };
+                editor.apply(command)?;
+                t.cursor = editor.playhead_ms() as f64;
+                t.returning = false;
+                set_str(store, "nara.anim.time_input", "");
+                set_str(store, "nara.anim.value_input", "");
+                return Ok(());
             }
             if let Some((track, key)) = action.split_once(':') {
                 let index = track.parse()?;
@@ -315,7 +473,6 @@ impl InspectorPanel {
             }
             let payload = t.selected.map(|i| i.to_string());
             let command = match action {
-                "add" => "key",
                 "remove" => "remove_key",
                 "cycle" => "cycle",
                 other => other,
@@ -352,6 +509,7 @@ impl InspectorPanel {
 fn diamond(track: usize, index: usize, x: f64, selected: bool, time: u64) -> UiValue {
     obj([
         ("id", format!("{track}:{index}").into()),
+        ("handle", UiValue::U64(index as u64 + 1)),
         ("x", UiValue::F64(x)),
         ("active", UiValue::Bool(selected)),
         ("label", format!("Key at {time} ms").into()),

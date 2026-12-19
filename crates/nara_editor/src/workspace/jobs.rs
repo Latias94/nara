@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
-    thread::{self, JoinHandle},
+    thread::{self, Thread},
     time::Duration,
 };
 
@@ -134,16 +134,18 @@ pub struct Job {
     output: Arc<Output>,
     controls: Sender<PlayControl>,
     cancel: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: Arc<std::sync::OnceLock<Thread>>,
+    done: Receiver<()>,
 }
 
 impl Job {
-    pub fn refresh(
+    pub(super) fn refresh(
+        scheduler: &super::Scheduler,
         project: PathBuf,
         trust: ProjectTrust,
         wake: Option<WakeCallback>,
     ) -> io::Result<Self> {
-        Self::spawn(wake, move |cancel, _, messages| {
+        Self::spawn(scheduler, "Schema", wake, move |cancel, _, messages| {
             if let Some(schema) = discover_schema(&project, trust, cancel, messages)? {
                 messages.send(Message::Schema(schema));
             }
@@ -151,7 +153,8 @@ impl Job {
         })
     }
 
-    pub fn play(
+    pub(super) fn play(
+        scheduler: &super::Scheduler,
         project: PathBuf,
         document: SceneDocument,
         prefabs: BTreeMap<AssetId, SceneDocument>,
@@ -159,45 +162,50 @@ impl Job {
         trust: ProjectTrust,
         wake: Option<WakeCallback>,
     ) -> io::Result<Self> {
-        Self::spawn(wake, move |cancel, controls, messages| {
-            let document = if read_project_manifest(&project)?.editor.play
-                == EditorPlayMode::Snapshot
-            {
-                match flatten_snapshot(&document, &prefabs, &schemas)? {
-                    Some(snapshot) => snapshot,
-                    None => {
-                        let Some(project_schemas) =
-                            discover_schema(&project, trust, cancel, messages)?
-                        else {
-                            return Ok(());
-                        };
-                        let registry = EditorRegistry::new(
-                            builtin_component_schemas()?,
-                            project_schemas.clone(),
-                        )?;
-                        schemas = registry.catalog().clone();
-                        let snapshot = flatten_snapshot(&document, &prefabs, &schemas)?
+        Self::spawn(
+            scheduler,
+            "Play",
+            wake,
+            move |cancel, controls, messages| {
+                let document = if read_project_manifest(&project)?.editor.play
+                    == EditorPlayMode::Snapshot
+                {
+                    match flatten_snapshot(&document, &prefabs, &schemas)? {
+                        Some(snapshot) => snapshot,
+                        None => {
+                            let Some(project_schemas) =
+                                discover_schema(&project, trust, cancel, messages)?
+                            else {
+                                return Ok(());
+                            };
+                            let registry = EditorRegistry::new(
+                                builtin_component_schemas()?,
+                                project_schemas.clone(),
+                            )?;
+                            schemas = registry.catalog().clone();
+                            let snapshot = flatten_snapshot(&document, &prefabs, &schemas)?
                             .ok_or_else(|| anyhow::anyhow!("The captured prefab instances contain components the project Schema cannot decode"))?;
-                        messages.send(Message::Schema(project_schemas));
-                        snapshot
+                            messages.send(Message::Schema(project_schemas));
+                            snapshot
+                        }
                     }
-                }
-            } else {
-                document
-            };
-            let play = match PlayModeSession::start(
-                &project,
-                &document,
-                schemas.components(),
-                trust,
-                || cancel.load(Ordering::Relaxed),
-                |event| build_message(messages, event),
-            ) {
-                Err(PlayError::Cancelled) => return Ok(()),
-                result => result?,
-            };
-            Self::supervise(play, cancel, controls, messages)
-        })
+                } else {
+                    document
+                };
+                let play = match PlayModeSession::start(
+                    &project,
+                    &document,
+                    schemas.components(),
+                    trust,
+                    || cancel.load(Ordering::Relaxed),
+                    |event| build_message(messages, event),
+                ) {
+                    Err(PlayError::Cancelled) => return Ok(()),
+                    result => result?,
+                };
+                Self::supervise(play, cancel, controls, messages)
+            },
+        )
     }
 
     fn supervise(
@@ -259,6 +267,8 @@ impl Job {
     }
 
     fn spawn(
+        scheduler: &super::Scheduler,
+        label: &str,
         wake: Option<WakeCallback>,
         work: impl FnOnce(&AtomicBool, Receiver<PlayControl>, &MessageSink) -> anyhow::Result<()>
         + Send
@@ -266,26 +276,35 @@ impl Job {
     ) -> io::Result<Self> {
         let (messages, output) = mpsc::channel();
         let (controls, input) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let token = cancel.clone();
+        let (finished, done) = mpsc::channel();
         let shared = Arc::new(Output::default());
         let sink = MessageSink {
             tx: messages,
             wake,
             output: shared.clone(),
         };
-        let worker = thread::Builder::new()
-            .name("nara-editor-project".into())
-            .spawn(move || {
-                let result = work(&token, input, &sink).map_err(|error| format!("{error:#}"));
+        let thread = Arc::new(std::sync::OnceLock::new());
+        let worker = thread.clone();
+        let task = scheduler.submit(
+            nara_editor_core::JobLane::ExclusiveProcess,
+            None,
+            label,
+            move |context| {
+                let _finished = finished;
+                let _ = worker.set(thread::current());
+                let result =
+                    work(&context.cancellation, input, &sink).map_err(|error| format!("{error:#}"));
                 sink.send(Message::Finished(result));
-            })?;
+                super::Background::Process
+            },
+        );
         Ok(Self {
             messages: output,
             output: shared,
             controls,
-            cancel,
-            thread: Some(worker),
+            cancel: task.cancellation,
+            thread,
+            done,
         })
     }
 
@@ -302,9 +321,12 @@ impl Job {
                 Ok(message) => status.push(message),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    status.push(Message::Finished(Err(
-                        "The project worker exited unexpectedly".into(),
-                    )));
+                    let result = if self.cancel.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err("The project worker exited unexpectedly".into())
+                    };
+                    status.push(Message::Finished(result));
                     break;
                 }
             }
@@ -314,8 +336,8 @@ impl Job {
     }
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
-        if let Some(worker) = &self.thread {
-            worker.thread().unpark();
+        if let Some(worker) = self.thread.get() {
+            worker.unpark();
         }
     }
 
@@ -323,8 +345,8 @@ impl Job {
         self.controls.send(control).map_err(|_| {
             io::Error::new(io::ErrorKind::BrokenPipe, "the Play worker has stopped")
         })?;
-        if let Some(worker) = &self.thread {
-            worker.thread().unpark();
+        if let Some(worker) = self.thread.get() {
+            worker.unpark();
         }
         Ok(())
     }
@@ -387,9 +409,7 @@ fn discover_schema(
 impl Drop for Job {
     fn drop(&mut self) {
         self.stop();
-        if let Some(worker) = self.thread.take() {
-            let _ = worker.join();
-        }
+        let _ = self.done.recv();
     }
 }
 
@@ -473,7 +493,10 @@ mod tests {
             let wakes = Arc::new(AtomicUsize::new(0));
             let count = wakes.clone();
             let lines = if kept == 0 { 3 } else { 10000 };
-            let mut job = Job::spawn(
+            let scheduler = super::super::Scheduler::new().unwrap();
+            let job = Job::spawn(
+                &scheduler,
+                "test",
                 Some(Arc::new(move || {
                     count.fetch_add(1, Ordering::Relaxed);
                 })),
@@ -495,7 +518,7 @@ mod tests {
                 },
             )
             .unwrap();
-            job.thread.take().unwrap().join().unwrap();
+            scheduler.wait_for_lane(nara_editor_core::JobLane::ExclusiveProcess);
             let (status, logs) = job.drain();
             assert!(matches!(
                 &status[..],
@@ -511,7 +534,10 @@ mod tests {
     fn stop_and_drop_unpark_active_worker_and_drain_rearms_wakes() {
         for stop in [true, false] {
             let (tx, rx) = mpsc::channel();
+            let scheduler = super::super::Scheduler::new().unwrap();
             let job = Job::spawn(
+                &scheduler,
+                "test",
                 Some(Arc::new(move || tx.send(()).unwrap())),
                 |cancel, controls, sink| {
                     process_line(
@@ -559,7 +585,8 @@ mod tests {
             std::fs::write(root.path().join(CHILD), []).unwrap();
             let project = root.path().to_owned();
             let (tx, rx) = mpsc::channel();
-            let job = Job::spawn(None, move |cancel, controls, sink| {
+            let scheduler = super::super::Scheduler::new().unwrap();
+            let job = Job::spawn(&scheduler, "test", None, move |cancel, controls, sink| {
                 let play = PlayModeSession::launch_external(
                     &project,
                     &std::env::current_exe()?,
