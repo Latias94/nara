@@ -14,7 +14,9 @@ same project in a lightweight native editor.
 - **Grow the engine from complete games.** Use `reference-game` (Night Relay) to prove the public
   2D runtime, headless simulation, and desktop/WebGPU presentation. Use `reference-game-3d`
   (Relay Vault) to prove skinned models, fixed-step 3D physics and navigation, PBR presentation,
-  spatial audio, snapshot Play, and standalone export.
+  spatial audio, snapshot Play, and standalone export. Use **Tideport — The Last Train** to
+  exercise a 12-minute evacuation with 512 residents, a shared rail and ferry crossing,
+  changing weather, adaptive music and save continuity.
 - **Deliver a lean visual workflow.** Build a standalone Fret and Dockspace editor with live 2D
   and 3D viewports, schema-driven authoring, look-dev overrides, and supervised Play with live
   runtime inspection for external Rust projects.
@@ -27,6 +29,28 @@ same project in a lightweight native editor.
   rather than an unstable native dynamic ABI.
 - **Qualify every target with evidence.** Develop for Windows, Linux, macOS, and WebGPU browsers,
   backing release claims with automated replay, visual capture, and platform verification records.
+
+## Delivery through Wave 72
+
+Nara aligns with Fret `a7ab216a`, Dockspace `0.8.0` and Baozi `0.2.2` on Rust `1.100.0`
+and one crates.io `wgpu = "=30.0.2"` identity per lockfile.
+
+- **Shipping and simulation.** `ExportPreset` resolves to `ResolvedExportProfile` through
+  cook and export. Cooked `NM3S` custom 3D shaders load without runtime reflection.
+  `InputContextLayer`, tiled `OffMeshLink3d` with selective invalidation and rollback parity,
+  the `RollbackCompatibility` audit and `AssetResidencyTracker` with automatic eviction
+  support predictable gameplay under load.
+- **Authoring.** `SubStates`, `ComputedStates`, `set_parent_in_place` and parameterized
+  `PrefabSpawnBuilder` support reusable scenes. The 2D pipeline cooks `.aseprite.json`,
+  `.tmj` and `.ldtk` projects and supports world-space `Text2d` and GPU `TileAnimation`.
+  `nara_window` and `nara_ui` exchange AccessKit updates and actions. Five large source files
+  were split into modules under the required dependency depth limit of seven edges.
+- **Presentation and verification.** `FeaturePipeline` accepts fullscreen, geometry and
+  compute passes. `RenderGraphInspection`, typed `Material2d` setters and `MultiMesh`
+  `edit_batch` telemetry expose rendering decisions and costs. `ShadowFilterMode::Pcss`,
+  `StandardMaterial3d` surface detail and `nara_audio::MusicDeck` support changing conditions
+  in a scene. Compare `ghibli_seasons` and `tideport` against their own fixed-hardware
+  baselines using frame times and `nara_shot` SSIM, PSNR and image heatmaps.
 
 ## Measures
 

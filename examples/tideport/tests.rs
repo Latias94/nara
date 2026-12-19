@@ -1,12 +1,251 @@
 use nara::prelude::*;
 
 use crate::{
+    music::{TideportScoreState, score_state_for},
     save_state,
     scene_visuals::TransitRoutes,
     sim_lod::{self, RESIDENT_COUNT, ResidentEntities},
     simulation::{self, TideportSimulation},
     world::install_navigation,
 };
+
+#[test]
+fn quality_switches_sun_filter_and_rain_preserves_stone_detail() {
+    let mut world = level();
+    let sunlight = ShadowFilterMode::Pcss {
+        light_angular_radius: 0.009,
+        pcss_penumbra_scale: 1.5,
+    };
+    assert_eq!(*world.resource::<ShadowFilterMode>(), sunlight);
+    for (tier, expected) in RenderQualityTier::ALL.into_iter().zip([
+        ShadowFilterMode::Pcf,
+        ShadowFilterMode::Pcf,
+        sunlight,
+        sunlight,
+    ]) {
+        crate::world::apply_quality(&mut world, tier);
+        assert_eq!(*world.resource::<RenderQualityTier>(), tier);
+        assert_eq!(world.resource::<TideportSimulation>().quality_tier, tier);
+        assert_eq!(*world.resource::<ShadowFilterMode>(), expected);
+    }
+    let mut stone = world.query::<(&MultiMesh3d, &StandardMaterial, &StandardMaterial3d)>();
+    for seconds in [0.0, 300.0] {
+        crate::world::update_weather(&mut world, seconds);
+        assert_eq!(stone.iter(&world).count(), 3);
+        for (_, _, surface) in stone.iter(&world) {
+            assert_eq!(surface.triplanar_scale, 0.35);
+            assert!(surface.detail_normal_strength > 0.0);
+        }
+    }
+}
+
+#[test]
+fn score_follows_simulation_time_in_both_directions() {
+    use TideportScoreState::*;
+
+    for (start, end, state, name, weights) in [
+        (0.0, 300.0, Calm, "Calm", [0.80, 0.12, 0.04, 0.00]),
+        (300.0, 500.0, Warning, "Warning", [0.65, 0.38, 0.20, 0.08]),
+        (500.0, 630.0, Storm, "Storm", [0.45, 0.58, 0.55, 0.40]),
+        (630.0, 720.0, Typhoon, "Typhoon", [0.32, 0.72, 0.85, 0.90]),
+    ] {
+        assert_eq!(score_state_for(start), state);
+        assert_eq!(score_state_for(end - 0.001), state);
+        assert_eq!(state.mix(), (name, weights));
+    }
+    assert_eq!(score_state_for(720.0), Typhoon);
+    assert_eq!(score_state_for(0.0), Calm);
+}
+
+#[cfg(feature = "audio")]
+#[test]
+fn music_starts_silent_and_changes_mix_at_the_next_bar() {
+    use std::time::Duration;
+
+    use crate::music::{Playback, install};
+
+    fn advance(app: &mut App, millis: u64) -> [f32; 4] {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<AudioMixer>()
+            .advance_mock(Duration::from_millis(millis));
+        let deck = app.world().resource::<MusicDeck>();
+        std::array::from_fn(|i| deck.stem_weight(i).unwrap())
+    }
+
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    install_navigation(app.world_mut().unwrap()).unwrap();
+    install(&mut app).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().resource::<Playback>().music_muted);
+    assert_eq!(advance(&mut app, 100), [0.0; 4]);
+    let deck = app.world().resource::<MusicDeck>();
+    assert_eq!(deck.clock().bpm(), 96.0);
+    assert_eq!(deck.clock().beats_per_bar(), 4);
+    assert_eq!(deck.stems().len(), 4);
+    for stem in deck.stems() {
+        let clips = app.world().resource::<Assets<AudioClip>>();
+        assert_eq!(
+            clips.get(stem.clip).unwrap().duration(),
+            Duration::from_secs(10)
+        );
+    }
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Playback>()
+        .music_muted = false;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let mut current = TideportScoreState::Calm.mix().1;
+    assert_eq!(advance(&mut app, 400), current);
+    for seconds in [300.0, 500.0, 630.0] {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<TideportSimulation>()
+            .sim_seconds = seconds;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        // Start each cue within a bar, then render across its 1.25 s fade.
+        assert_eq!(advance(&mut app, 500), current);
+        current = score_state_for(seconds).mix().1;
+        let remaining = app
+            .world()
+            .resource::<MusicDeck>()
+            .clock()
+            .seconds_until_next_bar();
+        assert_eq!(
+            advance(&mut app, (remaining * 1000.0).round() as u64 + 1300),
+            current
+        );
+    }
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<TideportSimulation>()
+        .sim_seconds = 0.0;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Playback>()
+        .music_muted = true;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(advance(&mut app, 3000), [0.0; 4]);
+}
+
+#[test]
+fn v1_snapshot_migrates_cleanly_to_v2() {
+    use nara::save::{MemorySaveBackend, SaveOperationId};
+    use save_state::{ResidentRecordV1, TideportSnapshotV1};
+
+    let mut expected = sim_lod::initial_residents();
+    for record in &mut expected {
+        record.route_progress = (record.id % 16) as f32 / 16.0;
+        record.position = record
+            .origin
+            .lerp(record.destination, record.route_progress);
+    }
+    let records = expected
+        .iter()
+        .map(|record| ResidentRecordV1 {
+            id: record.id,
+            position: record.position,
+            destination: record.destination,
+            home_bank: record.home_bank,
+            state: record.state,
+            tier: record.tier,
+            route_progress: record.route_progress,
+        })
+        .collect();
+    let old = TideportSnapshotV1 {
+        sim_seconds: 555.0,
+        tide_height: 555.0 / 720.0,
+        bridge_target: 1.0,
+        lift_progress: 0.625,
+        quality_tier: RenderQualityTier::Medium,
+        train_spline_distance: 48.0,
+        train_status: simulation::TRAIN_WAITING,
+        ferry_spline_distance: 62.75,
+        ferry_status: simulation::FERRY_SAILING,
+        evacuated: 123,
+        stranded: 7,
+        lod_focus_bank: 1,
+        promotions: 256,
+        demotions: 128,
+        residents: SnapshotRecords::from_sorted(records).unwrap(),
+    };
+    let store = SaveStore::with_backend(MemorySaveBackend::default());
+    let key = SaveSlotKey::new("level1").unwrap();
+    let bytes = SaveStore::<MemorySaveBackend>::encode_snapshot(&old).unwrap();
+    nara::tasks::block_on(store.import_async(&key, None, SaveOperationId(1), bytes.clone()))
+        .unwrap();
+    let migrated = save_state::load_level(&store).unwrap().unwrap();
+    assert_eq!(migrated.residents.len(), 512);
+    assert_eq!(
+        migrated,
+        save_state::TideportSnapshot {
+            sim_seconds: old.sim_seconds,
+            time_scale: 1.0,
+            camera_preset: 0,
+            tide_height: old.tide_height,
+            bridge_target: old.bridge_target,
+            lift_progress: old.lift_progress,
+            quality_tier: old.quality_tier,
+            train_spline_distance: old.train_spline_distance,
+            train_status: old.train_status,
+            ferry_spline_distance: old.ferry_spline_distance,
+            ferry_status: old.ferry_status,
+            evacuated: old.evacuated,
+            stranded: old.stranded,
+            lod_focus_bank: old.lod_focus_bank,
+            lod_accumulator: 0.0,
+            promotions: old.promotions,
+            demotions: old.demotions,
+            residents: SnapshotRecords::from_sorted(expected).unwrap(),
+        }
+    );
+    assert_eq!(
+        nara::tasks::block_on(store.export_async(&key)).unwrap(),
+        Some(bytes)
+    );
+}
+
+#[test]
+fn full_twelve_minute_replay_is_bit_deterministic() {
+    use nara::save::MemorySaveBackend;
+
+    fn replay() -> save_state::TideportSnapshot {
+        const HZ: u32 = 60;
+        let mut world = World::new();
+        world.insert_resource(ResidentEntities::default());
+        install_navigation(&mut world).unwrap();
+        crate::scene_visuals::install_routes(&mut world).unwrap();
+        // Keep both resident tiers in the roster, without spawning presentation
+        // entities or running a render pass for each gameplay tick.
+        let toggles = [300, 500, 540, 555].map(|seconds| seconds * HZ);
+        for tick in 0..720 * HZ {
+            if toggles.contains(&tick) {
+                let mut state = world.resource_mut::<TideportSimulation>();
+                state.bridge.target_closed = !state.bridge.target_closed;
+            }
+            simulation::step_gameplay(&mut world, 1.0 / HZ as f32, (tick + 1) as f32 / HZ as f32);
+        }
+        save_state::snapshot(world.resource::<TideportSimulation>()).unwrap()
+    }
+
+    let first = replay();
+    let second = replay();
+    assert_eq!(first.sim_seconds, 720.0);
+    assert_eq!(first.tide_height, 1.0);
+    assert_eq!(first.residents.len(), 512);
+    assert_eq!(first.evacuated, 512);
+    assert_eq!(first.stranded, 0);
+    assert_eq!(first.train_status, simulation::TRAIN_ARRIVED);
+    assert!(first.ferry_spline_distance > 0.0);
+    assert_eq!(first, second);
+    assert_eq!(
+        SaveStore::<MemorySaveBackend>::encode_snapshot(&first).unwrap(),
+        SaveStore::<MemorySaveBackend>::encode_snapshot(&second).unwrap()
+    );
+}
 
 #[test]
 fn mid_bridge_save_load_preserves_all_state() {

@@ -7,6 +7,7 @@ extern readonly train: String = "tideport.train"
 extern readonly ferry: String = "tideport.ferry"
 extern readonly residents: String = "tideport.residents"
 extern readonly lod: String = "tideport.lod"
+extern readonly music: String = "tideport.music"
 extern readonly controls: String = "tideport.controls"
 
 action bridge_toggle() = "tideport.bridge_toggle"
@@ -57,6 +58,7 @@ export component TideportHud() {
         Label(value: ferry)
         Label(value: residents)
         Label(value: lod)
+        Label(value: music)
         row(gap: 5px) {
             button(key: "bridge", skin: Button, w: 68px, h: 25px) {
                 on click => emit bridge_toggle()

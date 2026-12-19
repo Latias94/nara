@@ -17,6 +17,7 @@ pub struct TideportHud {
     pub ferry: String,
     pub residents: String,
     pub lod: String,
+    pub music: String,
     pub controls: String,
 }
 
@@ -65,7 +66,11 @@ pub fn install(app: &mut App, target: RenderTarget) -> DemoResult {
     Ok(())
 }
 
-fn refresh(simulation: Res<TideportSimulation>, mut hud: ResMut<TideportHud>) {
+fn refresh(
+    simulation: Res<TideportSimulation>,
+    mut hud: ResMut<TideportHud>,
+    #[cfg(feature = "audio")] playback: Option<Res<crate::music::Playback>>,
+) {
     hud.countdown = simulation.countdown_label();
     hud.tide = format!("Tide +{:.2} m", simulation.tide_height * 2.4);
     hud.bridge = format!(
@@ -89,7 +94,21 @@ fn refresh(simulation: Res<TideportSimulation>, mut hud: ResMut<TideportHud>) {
         simulation.demotions,
         simulation.local_bank_stalls
     );
-    hud.controls = "Space bridge  +/- time  V quality  H HUD  F5/F9 save".into();
+    let (phase, _) = crate::music::score_state_for(simulation.sim_seconds).mix();
+    #[cfg(feature = "audio")]
+    let status = match playback {
+        Some(player) if !player.music_muted => "[M] MUSIC: LIVE",
+        Some(_) => "[M] MUSIC: MUTED",
+        None => "MUSIC: MUTED",
+    };
+    #[cfg(not(feature = "audio"))]
+    let status = "MUSIC: MUTED";
+    hud.music = format!("{status}  /  {phase}");
+    #[cfg(not(target_arch = "wasm32"))]
+    let controls = "Space bridge  +/- time  V quality  H HUD  F5/F9 save";
+    #[cfg(target_arch = "wasm32")]
+    let controls = "Space bridge  +/- time  V quality  H HUD";
+    hud.controls = controls.into();
 }
 
 fn train_label(status: u8) -> &'static str {
@@ -129,6 +148,14 @@ fn apply_actions(
 }
 
 fn controls(world: &mut World) {
+    #[cfg(feature = "audio")]
+    if world
+        .resource::<ButtonInput<KeyCode>>()
+        .just_pressed(KeyCode::KeyM)
+        && let Some(mut playback) = world.get_resource_mut::<crate::music::Playback>()
+    {
+        playback.music_muted = !playback.music_muted;
+    }
     let (bridge, preset, faster, slower, quality, hud_toggle, save, load, left, right, up, down) = {
         let keys = world.resource::<ButtonInput<KeyCode>>();
         (
@@ -194,8 +221,7 @@ fn controls(world: &mut World) {
         let current = world.resource::<TideportSimulation>().quality_tier;
         let next_quality =
             RenderQualityTier::ALL[(current as usize + 1) % RenderQualityTier::ALL.len()];
-        world.resource_mut::<TideportSimulation>().quality_tier = next_quality;
-        world.insert_resource(next_quality);
+        crate::world::apply_quality(world, next_quality);
     }
     if hud_toggle {
         let visible = {

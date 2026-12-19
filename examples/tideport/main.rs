@@ -1,6 +1,7 @@
 //! Tideport — The Last Train, a 12-minute typhoon evacuation vertical slice.
 
 mod hud;
+mod music;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 mod save_state;
 mod scene_visuals;
@@ -43,13 +44,16 @@ enum CliMode {
 }
 
 pub fn install_app(app: &mut App, target: RenderTarget, with_hud: bool) -> DemoResult {
-    app.insert_resource(RenderQualityTier::High)?
-        .insert_resource(ResidentEntities::default())?
+    app.insert_resource(ResidentEntities::default())?
         .insert_resource(TideportHud::default())?;
     let handles = world::spawn_world(app.world_mut()?, target)?;
     scene_visuals::spawn(app.world_mut()?, &handles)?;
     sim_lod::spawn_initial_live_residents(app.world_mut()?)?;
     simulation::install(app)?;
+    #[cfg(feature = "audio")]
+    if target == RenderTarget::PrimaryWindow {
+        music::install(app)?;
+    }
     if with_hud {
         hud::install(app, target)?;
     }
@@ -106,6 +110,8 @@ fn parse_args(
         match flag.as_str() {
             "--help" | "-h" => {
                 println!("{HELP}");
+                #[cfg(feature = "audio")]
+                println!("  M toggle music (starts muted)");
                 return Ok(None);
             }
             "--verify" => verify = true,

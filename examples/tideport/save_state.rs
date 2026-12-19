@@ -1,8 +1,53 @@
 use nara::prelude::*;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{DemoResult, sim_lod};
-use crate::{sim_lod::ResidentRecord, simulation::TideportSimulation};
+use crate::DemoResult;
+use crate::{
+    sim_lod::{self, ResidentRecord},
+    simulation::TideportSimulation,
+};
+
+const SLOT: &str = "level1";
+
+// The v1 roster predates both route origins and committed bridge spans.
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub struct ResidentRecordV1 {
+    pub id: u32,
+    pub position: Vec3,
+    pub destination: Vec3,
+    pub home_bank: u8,
+    pub state: u8,
+    pub tier: u8,
+    pub route_progress: f32,
+}
+
+impl SnapshotRecord for ResidentRecordV1 {
+    type Id = u32;
+
+    fn snapshot_id(&self) -> Self::Id {
+        self.id
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Schema)]
+#[schema(crate = "nara_reflect", id = "tideport.Level1Snapshot", version = 1)]
+pub struct TideportSnapshotV1 {
+    pub sim_seconds: f32,
+    pub tide_height: f32,
+    pub bridge_target: f32,
+    pub lift_progress: f32,
+    pub quality_tier: RenderQualityTier,
+    pub train_spline_distance: f32,
+    pub train_status: u8,
+    pub ferry_spline_distance: f32,
+    pub ferry_status: u8,
+    pub evacuated: u32,
+    pub stranded: u32,
+    pub lod_focus_bank: u8,
+    pub promotions: u32,
+    pub demotions: u32,
+    pub residents: SnapshotRecords<ResidentRecordV1>,
+}
 
 #[derive(Clone, Debug, PartialEq, Schema)]
 #[schema(crate = "nara_reflect", id = "tideport.Level1Snapshot", version = 2)]
@@ -33,6 +78,66 @@ impl SnapshotRecord for ResidentRecord {
     fn snapshot_id(&self) -> Self::Id {
         self.id
     }
+}
+
+fn migrate_v1(old: TideportSnapshotV1) -> Result<TideportSnapshot, SaveError> {
+    let mut residents = sim_lod::initial_residents();
+    if old.residents.len() != residents.len() {
+        return Err(SaveError::Migration(
+            "invalid Tideport roster length".into(),
+        ));
+    }
+    for (record, saved) in residents.iter_mut().zip(old.residents.into_vec()) {
+        if record.id != saved.id {
+            return Err(SaveError::Migration("invalid Tideport resident ID".into()));
+        }
+        // Recover the fixed Level 1 spawn point by ID. A v1 route label alone
+        // cannot establish that navigation had committed a bridge crossing.
+        record.position = saved.position;
+        record.destination = saved.destination;
+        record.home_bank = saved.home_bank;
+        record.state = saved.state;
+        record.tier = saved.tier;
+        record.route_progress = saved.route_progress;
+    }
+    Ok(TideportSnapshot {
+        sim_seconds: old.sim_seconds,
+        time_scale: 1.0,
+        camera_preset: 0,
+        tide_height: old.tide_height,
+        bridge_target: old.bridge_target,
+        lift_progress: old.lift_progress,
+        quality_tier: old.quality_tier,
+        train_spline_distance: old.train_spline_distance,
+        train_status: old.train_status,
+        ferry_spline_distance: old.ferry_spline_distance,
+        ferry_status: old.ferry_status,
+        evacuated: old.evacuated,
+        stranded: old.stranded,
+        lod_focus_bank: old.lod_focus_bank,
+        lod_accumulator: 0.0,
+        promotions: old.promotions,
+        demotions: old.demotions,
+        residents: SnapshotRecords::from_sorted(residents)?,
+    })
+}
+
+// SaveStore takes cross-version converters at load time. Only same-version
+// hash changes use its persistent registration API.
+pub fn load_level<B: SaveBackend>(
+    store: &SaveStore<B>,
+) -> Result<Option<TideportSnapshot>, SaveError> {
+    // Preserve the blocking store's revision baseline for subsequent F5 writes.
+    #[cfg(any(unix, windows))]
+    match store.load::<TideportSnapshot>(SLOT) {
+        Ok(snapshot) => return Ok(Some(snapshot)),
+        Err(SaveError::NotFound(_)) => return Ok(None),
+        Err(SaveError::SchemaVersionMismatch { found: 1, .. }) => {}
+        Err(error) => return Err(error),
+    }
+    let key = SaveSlotKey::new(SLOT)?;
+    let loaded = nara::tasks::block_on(store.load_with_typed_migration_async(&key, migrate_v1))?;
+    Ok(loaded.value)
 }
 
 /// Capture a synchronized simulation, e.g. immediately after stepping the bridge.
@@ -107,7 +212,6 @@ pub fn restore_world(world: &mut World, snapshot: TideportSnapshot) -> DemoResul
     simulation.tide_height = snapshot.tide_height;
     simulation.bridge.target_closed = snapshot.bridge_target > 0.5;
     simulation.bridge.set_progress(snapshot.lift_progress);
-    simulation.quality_tier = snapshot.quality_tier;
     simulation.train.distance = snapshot.train_spline_distance;
     simulation.train_status = snapshot.train_status;
     simulation.ferry.distance = snapshot.ferry_spline_distance;
@@ -119,8 +223,8 @@ pub fn restore_world(world: &mut World, snapshot: TideportSnapshot) -> DemoResul
     simulation.promotions = snapshot.promotions;
     simulation.demotions = snapshot.demotions;
     simulation.residents = residents;
-    world.insert_resource(simulation.quality_tier);
     *world.resource_mut::<TideportSimulation>() = simulation;
+    crate::world::apply_quality(world, snapshot.quality_tier);
     let old = std::mem::take(&mut world.resource_mut::<sim_lod::ResidentEntities>().entities);
     for entity in old.into_iter().flatten() {
         let _ = world.despawn(entity);
@@ -151,20 +255,14 @@ pub fn save_file(world: &mut World) -> DemoResult {
     world
         .resource::<FileSaveRuntime>()
         .store
-        .overwrite("level1", &value)?;
+        .overwrite(SLOT, &value)?;
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_file(world: &mut World) -> DemoResult<bool> {
-    let value = match world
-        .resource::<FileSaveRuntime>()
-        .store
-        .load::<TideportSnapshot>("level1")
-    {
-        Ok(value) => value,
-        Err(nara::save::SaveError::NotFound(_)) => return Ok(false),
-        Err(error) => return Err(error.into()),
+    let Some(value) = load_level(&world.resource::<FileSaveRuntime>().store)? else {
+        return Ok(false);
     };
     restore_world(world, value)?;
     Ok(true)

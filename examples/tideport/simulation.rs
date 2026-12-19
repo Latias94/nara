@@ -111,28 +111,38 @@ pub(crate) fn step(world: &mut World, delta: f32) {
     if delta <= 0.0 {
         return;
     }
+    let seconds = world.resource::<TideportSimulation>().sim_seconds + delta;
+    step_gameplay(world, delta, seconds);
+    world::update_weather(world, world.resource::<TideportSimulation>().sim_seconds);
+    crate::scene_visuals::sync(world);
+}
+
+/// A fixed replay can supply its exact tick timestamp and skip presentation.
+pub(crate) fn step_gameplay(world: &mut World, delta: f32, seconds: f32) {
     {
         let mut simulation = world.resource_mut::<TideportSimulation>();
-        simulation.sim_seconds = (simulation.sim_seconds + delta).min(720.0);
+        simulation.sim_seconds = seconds.min(720.0);
         simulation.tide_height = (simulation.sim_seconds / 720.0).clamp(0.0, 1.0);
         simulation.lod_accumulator += delta;
     }
     step_bridge(world, delta);
     update_transit(world, delta);
     update_residents(world, delta);
-    world::update_weather(world, world.resource::<TideportSimulation>().sim_seconds);
-    crate::scene_visuals::sync(world);
 }
 
 pub fn step_bridge(world: &mut World, delta: f32) {
     sim_lod::sync_bridge_crossings(world);
     world.resource_scope(|world, mut simulation: Mut<TideportSimulation>| {
-        // The merged roster counts live and saved crossings once per resident.
-        let active = simulation
-            .residents
-            .iter()
-            .filter(|record| record.crossing.is_some())
-            .count();
+        // Only a closing bridge can be held by committed crossings.
+        let active = if simulation.bridge.target_closed {
+            simulation
+                .residents
+                .iter()
+                .filter(|record| record.crossing.is_some())
+                .count()
+        } else {
+            0
+        };
         simulation
             .bridge
             .step_and_sync(&mut world.resource_mut::<NavMesh3dQuery>(), delta, active);
@@ -197,6 +207,11 @@ pub(crate) fn update_residents(world: &mut World, delta: f32) {
         // Settle both tiers before tallying this tick's evacuation totals.
         let abstract_delta = (simulation.lod_accumulator / 2.0).floor() * 2.0;
         simulation.lod_accumulator -= abstract_delta;
+        // Evacuated is terminal. Keep the LOD clock and live poses synchronized.
+        if simulation.evacuated as usize == simulation.residents.len() {
+            sync_live_resident_poses(world, &simulation.residents);
+            return;
+        }
         for record in &mut simulation.residents {
             let elapsed = if record.tier == TIER_ABSTRACTED {
                 abstract_delta
@@ -241,7 +256,8 @@ fn advance_resident(record: &mut ResidentRecord, delta: f32) {
 }
 
 fn sync_live_resident_poses(world: &mut World, records: &[ResidentRecord]) {
-    for (index, record) in records.iter().enumerate() {
+    let slots = world.resource::<sim_lod::ResidentEntities>().entities.len();
+    for (index, record) in records.iter().take(slots).enumerate() {
         let entities = world.resource::<sim_lod::ResidentEntities>();
         let Some(&Some(entity)) = entities.entities.get(index) else {
             continue;
