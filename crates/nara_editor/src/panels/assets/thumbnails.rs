@@ -1,37 +1,72 @@
-use std::{collections::HashMap, sync::Arc};
+#![forbid(unsafe_code)]
 
-use fret_core::{NodeId, TextureResolution, TextureResource, UiTree};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use fret_core::{NodeId, TextureResolution, TextureResource, UiTree, UiValue};
+use fret_data::DataStore;
 use fret_host::SharedGpuContext;
 use fret_render::{AlphaMode, ColorTransfer, TextureId};
 use fret_wgpu::{ExternalTextureDesc, TextureSamplerDesc};
-use nara_asset::image::{ImageAsset, ImageColorSpace};
-use nara_core::{AssetId, fs::SafeDir, vfs::VfsPath};
-use nara_editor_core::{AssetThumbnail, AssetThumbnailCache, DocumentStamp};
+use nara_core::{AssetId, vfs::VfsPath};
+use nara_editor_core::{AssetThumbnail, AssetThumbnailCache, DocumentStamp, EditorProject};
 use nara_scene::components::{SpriteAnimatorSource, SpriteSource};
 
-use super::{AssetsPanel, Workspace};
+use super::{AssetsPanel, Workspace, set_value};
+use crate::workspace::jobs::WakeCallback;
+use worker::{Completion, Preview, ThumbJob, Worker};
+
+mod worker;
+
+// Bound both the number of GPU slots and the work retained for a single view.
+const MAX_TILES: usize = AssetThumbnailCache::DEFAULT_CAPACITY;
+
+struct Tile {
+    path: String,
+    row: usize,
+    image: Option<Arc<AssetThumbnail>>,
+    loading: bool,
+}
 
 #[derive(Default)]
 pub(super) struct Thumbnails {
     cache: AssetThumbnailCache,
+    worker: Option<Worker>,
+    generation: Arc<AtomicU64>,
+    wake: Arc<OnceLock<WakeCallback>>,
+    pending: VecDeque<ThumbJob>,
+    models: Option<Arc<EditorProject>>,
     atlas_stamp: Option<(DocumentStamp, u64)>,
     atlases: HashMap<AssetId, VfsPath>,
-    tiles: Vec<(String, Arc<AssetThumbnail>)>,
-    uploaded: Vec<Arc<AssetThumbnail>>,
+    tiles: Vec<Tile>,
+    uploaded: Vec<Option<Arc<AssetThumbnail>>>,
     ready: HashMap<String, (TextureId, [f32; 2])>,
     changed: bool,
 }
 
 impl Thumbnails {
-    pub(super) fn begin(&mut self, ws: &Workspace) {
+    pub(super) fn cancel(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.pending.clear();
         self.tiles.clear();
         self.changed = true;
+    }
+
+    pub(super) fn sync_atlases(&mut self, ws: &Workspace) -> bool {
         let stamp = (ws.session().stamp(), ws.asset_scan_revision);
         if self.atlas_stamp == Some(stamp) {
-            return;
+            return false;
+        }
+        if self.atlas_stamp.is_none_or(|(_, scan)| scan != stamp.1) {
+            self.models = None;
         }
         self.atlas_stamp = Some(stamp);
-        self.atlases.clear();
+        let mut atlases = HashMap::new();
         // Flipbooks store UVs. The paired sprite on the same entity owns the atlas.
         for row in &ws.session().preview_scene().entities {
             if let Ok(Some(animator)) = row.typed::<SpriteAnimatorSource>()
@@ -39,23 +74,29 @@ impl Thumbnails {
                 && let Some(path) = sprite.image.and_then(|id| ws.project.asset_hint(id))
                 && crate::viewport::assets::supports_image(path.as_str())
             {
-                self.atlases.entry(animator.set).or_insert(path);
+                atlases.entry(animator.set).or_insert(path);
             }
         }
+        let changed = self.atlases != atlases;
+        self.atlases = atlases;
+        changed
     }
 
     pub(super) fn preview(
         &mut self,
         ws: &Workspace,
-        root: &SafeDir,
         id: AssetId,
         path: &str,
+        row: usize,
+        refresh: bool,
     ) -> String {
         use nara_asset::{
             MATERIAL_3D_IMPORTER, MATERIAL_IMPORTER, MODEL_IMPORTER, PROPERTY_ANIMATION_IMPORTER,
             SPRITE_ANIMATION_IMPORTER, SuffixClassification, classify_authoring_filename,
         };
-        if self.tiles.len() >= 128 {
+        // Rows are appended in display order and remain stable until cancellation.
+        let existing = self.tiles.binary_search_by_key(&row, |tile| tile.row).ok();
+        if existing.is_none() && self.tiles.len() >= MAX_TILES {
             return String::new();
         }
         let Some(SuffixClassification::Importer { importer, .. }) =
@@ -63,46 +104,112 @@ impl Thumbnails {
         else {
             return String::new();
         };
-        let decode = |bytes: &[u8]| {
-            ImageAsset::from_png(bytes, ImageColorSpace::Srgb).map_err(std::io::Error::other)
-        };
-        let image = match importer {
-            MATERIAL_IMPORTER | MATERIAL_3D_IMPORTER => {
-                self.cache.get_or_render(root, path, 0, None, |bytes, _| {
-                    AssetThumbnail::material(bytes)
-                })
-            }
-            PROPERTY_ANIMATION_IMPORTER => {
-                self.cache.get_or_render(root, path, 0, None, |bytes, _| {
-                    AssetThumbnail::animation(bytes)
-                })
-            }
-            SPRITE_ANIMATION_IMPORTER => {
-                let atlas = self.atlases.get(&id).map(VfsPath::as_str);
-                self.cache
-                    .get_or_render(root, path, 0, atlas, |bytes, png| {
-                        let image = png.and_then(|data| decode(data).ok());
-                        AssetThumbnail::flipbook(bytes, image.as_ref())
-                    })
-            }
+        let preview = match importer {
+            MATERIAL_IMPORTER | MATERIAL_3D_IMPORTER => Preview::Material,
+            PROPERTY_ANIMATION_IMPORTER => Preview::Animation,
+            SPRITE_ANIMATION_IMPORTER => Preview::Flipbook(self.atlases.get(&id).cloned()),
             MODEL_IMPORTER => {
-                self.cache
-                    .get_or_render(root, path, ws.thumbnail_revision, None, |bytes, _| {
-                        crate::viewport::assets::model_thumbnail(&ws.project, id, bytes)
-                            .unwrap_or_else(|_| AssetThumbnail::model(&[], 0))
-                    })
+                let project = self
+                    .models
+                    .get_or_insert_with(|| Arc::new(ws.project.clone()));
+                Preview::Model(Arc::clone(project), id, ws.thumbnail_revision)
             }
-            _ if crate::viewport::assets::supports_image(path) => {
-                self.cache.get_or_decode_in(root, path, decode)
-            }
+            _ if crate::viewport::assets::supports_image(path) => Preview::Image,
             _ => return String::new(),
         };
-        let Ok(image) = image else {
-            return String::new();
-        };
-        let label = image.caption.clone();
-        self.tiles.push((path.into(), image));
-        label
+        let request = self.cache.request(path);
+        let index = existing.unwrap_or_else(|| {
+            self.tiles.push(Tile {
+                path: path.into(),
+                row,
+                image: request.cached().cloned(),
+                loading: false,
+            });
+            self.tiles.len() - 1
+        });
+        let tile = &mut self.tiles[index];
+        if !tile.loading && (refresh || tile.image.is_none()) {
+            tile.loading = true;
+            self.pending.push_back(ThumbJob {
+                root: ws.project.asset_directory().to_owned(),
+                request,
+                preview,
+                generation: self.generation.load(Ordering::Acquire),
+                slot: index,
+                wake: Arc::clone(&self.wake),
+            });
+        }
+        tile.image
+            .as_ref()
+            .map(|image| image.caption.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn submit(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if self.worker.is_none() {
+            match Worker::spawn(Arc::clone(&self.generation)) {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => {
+                    eprintln!("Cannot start asset previews: {error}");
+                    for job in self.pending.drain(..) {
+                        self.tiles[job.slot].loading = false;
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(worker) = &mut self.worker {
+            worker.submit(&mut self.pending);
+        }
+    }
+
+    fn publish(&mut self, store: &mut DataStore, completed: Vec<Completion>) -> bool {
+        let mut captions = Vec::new();
+        let mut changed = false;
+        for result in completed {
+            if result.generation != self.generation.load(Ordering::Acquire) {
+                continue;
+            }
+            let tile = &mut self.tiles[result.slot];
+            tile.loading = false;
+            let image = match result.entry {
+                Some(entry) => Some(self.cache.store_computed(entry)),
+                None => {
+                    self.cache.invalidate(&tile.path);
+                    None
+                }
+            };
+            match (&tile.image, &image) {
+                (Some(old), Some(new)) if Arc::ptr_eq(old, new) => continue,
+                (None, None) => continue,
+                _ => {}
+            }
+            let caption = image.as_ref().map_or("", |image| image.caption.as_str());
+            if tile.image.as_ref().map_or("", |old| old.caption.as_str()) != caption {
+                captions.push((tile.row, UiValue::from(caption)));
+            }
+            tile.image = image;
+            changed = true;
+        }
+        self.submit();
+        // Fret binds the whole list. Copy it at most once and share unaffected rows.
+        if !captions.is_empty() {
+            let path = store.path("nara.assets.tiles");
+            if let Some(UiValue::List(mut rows)) = store.get(path).cloned() {
+                let items = Arc::make_mut(&mut rows);
+                for (row, caption) in captions {
+                    if let Some(UiValue::Object(fields)) = items.get_mut(row) {
+                        Arc::make_mut(fields).insert("dimensions".into(), caption);
+                    }
+                }
+                set_value(store, "nara.assets.tiles", UiValue::List(rows));
+            }
+        }
+        self.changed |= changed;
+        changed
     }
 }
 
@@ -112,8 +219,33 @@ impl AssetsPanel {
         self.thumbnails
             .tiles
             .iter()
-            .find(|(key, _)| key == path)
-            .map(|(_, image)| image)
+            .find(|tile| tile.path == path)?
+            .image
+            .as_ref()
+    }
+
+    pub(crate) fn thumbnail_generation(&self) -> std::sync::Weak<AtomicU64> {
+        Arc::downgrade(&self.thumbnails.generation)
+    }
+
+    pub(crate) fn thumbnail_stats(&self) -> (u64, usize, usize) {
+        let state = &self.thumbnails;
+        (
+            state.generation.load(Ordering::Acquire),
+            state.tiles.iter().filter(|tile| tile.loading).count(),
+            state.cache.entry_count(),
+        )
+    }
+
+    pub(crate) fn flush_thumbnails(&mut self, store: &mut DataStore, ws: &Workspace) {
+        self.poll_thumbnails(store, ws);
+        while let Some(worker) = &mut self.thumbnails.worker {
+            let batch = worker.wait_for_batch();
+            if batch.is_empty() {
+                break;
+            }
+            self.thumbnails.publish(store, batch);
+        }
     }
 }
 
@@ -124,9 +256,48 @@ fn texture_id(index: usize) -> TextureId {
 
 impl AssetsPanel {
     pub fn reset_project(&mut self) {
-        let uploaded = std::mem::take(&mut self.thumbnails.uploaded);
-        *self = Self::default();
-        self.thumbnails.uploaded = uploaded;
+        let state = &mut self.thumbnails;
+        state.cancel();
+        let thumbnails = Thumbnails {
+            generation: Arc::clone(&state.generation),
+            worker: state.worker.take(),
+            uploaded: std::mem::take(&mut state.uploaded),
+            changed: true,
+            ..Default::default()
+        };
+        *self = Self {
+            thumbnails,
+            ..Default::default()
+        };
+    }
+
+    pub(crate) fn set_thumbnail_wake(&self, wake: WakeCallback) {
+        // The initial asset sync runs before the host supplies its event proxy.
+        if self.thumbnails.wake.set(Arc::clone(&wake)).is_ok() && self.thumbnails_ready() {
+            wake();
+        }
+    }
+
+    pub(crate) fn thumbnails_ready(&self) -> bool {
+        self.thumbnails
+            .worker
+            .as_ref()
+            .is_some_and(Worker::has_results)
+    }
+
+    pub(crate) fn poll_thumbnails(&mut self, store: &mut DataStore, ws: &Workspace) -> bool {
+        if self.last_mode.is_some()
+            && (self.last_scan_revision != ws.asset_scan_revision
+                || self.last_thumbnail_revision != ws.thumbnail_revision
+                || self.current_folder != self.last_folder)
+        {
+            return false;
+        }
+        let Some(worker) = &mut self.thumbnails.worker else {
+            return false;
+        };
+        let completed = worker.poll();
+        !completed.is_empty() && self.thumbnails.publish(store, completed)
     }
 
     pub fn reset_textures(&mut self) {
@@ -141,17 +312,23 @@ impl AssetsPanel {
             return;
         }
         state.ready.clear();
-        for index in state.tiles.len()..state.uploaded.len() {
-            let _ = gpu.renderer.unregister_external_texture(texture_id(index));
+        for (index, old) in state.uploaded.iter().enumerate().skip(state.tiles.len()) {
+            if old.is_some() {
+                let _ = gpu.renderer.unregister_external_texture(texture_id(index));
+            }
         }
-        state.uploaded.truncate(state.tiles.len());
-        for (index, (path, image)) in state.tiles.iter().enumerate() {
+        // Keep each tile's texture ID stable while earlier misses are still loading.
+        state.uploaded.resize(state.tiles.len(), None);
+        for (index, tile) in state.tiles.iter().enumerate() {
             let id = texture_id(index);
-            if !state
-                .uploaded
-                .get(index)
-                .is_some_and(|old| Arc::ptr_eq(old, image))
-            {
+            let uploaded = &mut state.uploaded[index];
+            let Some(image) = &tile.image else {
+                if uploaded.take().is_some() {
+                    let _ = gpu.renderer.unregister_external_texture(id);
+                }
+                continue;
+            };
+            if uploaded.as_ref().is_none_or(|old| !Arc::ptr_eq(old, image)) {
                 let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("Asset thumbnail"),
                     size: wgpu::Extent3d {
@@ -186,14 +363,10 @@ impl AssetsPanel {
                     state.changed = true;
                     break;
                 }
-                if index == state.uploaded.len() {
-                    state.uploaded.push(Arc::clone(image));
-                } else {
-                    state.uploaded[index] = Arc::clone(image);
-                }
+                *uploaded = Some(Arc::clone(image));
             }
             let size = [image.extent.width as f32, image.extent.height as f32];
-            state.ready.insert(path.clone(), (id, size));
+            state.ready.insert(tile.path.clone(), (id, size));
         }
     }
 

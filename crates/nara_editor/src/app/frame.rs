@@ -411,6 +411,9 @@ impl EditorApp {
                     siblings = Self::all_siblings();
                 }
             }
+            if siblings.is_empty() && self.assets_panel.thumbnails_ready() {
+                siblings.push(ASSETS);
+            }
             self.sync_scene_pane(&mut ui.store);
 
             // The native host lends only the active surface to before_frame.
@@ -484,6 +487,7 @@ impl EditorApp {
                 ASSETS => {
                     self.assets_panel
                         .sync_mode(&mut ui.store, ws, force, self.viewport.mode);
+                    self.assets_panel.poll_thumbnails(&mut ui.store, ws);
                     self.assets_panel.upload_thumbnails(gpu);
                 }
                 CONSOLE => self

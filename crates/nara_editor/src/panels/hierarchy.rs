@@ -22,6 +22,8 @@ struct PageStart {
 }
 
 pub struct HierarchyPanel {
+    #[cfg(test)]
+    pub(crate) rebuilds: usize,
     row_to_entity: HashMap<u64, EntityUuid>,
     ordered_entities: Vec<EntityUuid>,
     snapshot: Option<(DocumentStamp, OutlinerSnapshot)>,
@@ -30,6 +32,7 @@ pub struct HierarchyPanel {
     pages: Vec<PageStart>,
     next: Option<PageStart>,
     page_changed: bool,
+    last_remote: Option<(bool, u64)>,
     last_lens: OutlinerLensKind,
     last_query: String,
     last_selection: Vec<EntityUuid>,
@@ -38,6 +41,8 @@ pub struct HierarchyPanel {
 impl Default for HierarchyPanel {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            rebuilds: 0,
             row_to_entity: HashMap::new(),
             ordered_entities: Vec::new(),
             snapshot: None,
@@ -46,6 +51,7 @@ impl Default for HierarchyPanel {
             pages: Vec::new(),
             next: None,
             page_changed: false,
+            last_remote: None,
             last_lens: OutlinerLensKind::Spatial,
             last_query: String::new(),
             last_selection: Vec::new(),
@@ -140,6 +146,7 @@ impl HierarchyPanel {
             workspace.status,
             JobStatus::Starting | JobStatus::Running | JobStatus::Paused
         );
+        let remote_state = remote.then_some((playing, workspace.live_revision));
         let stamp = workspace.session().stamp();
         let selection = workspace.session().selection().entities();
         let rebuild = self.snapshot.as_ref().is_none_or(|(key, _)| *key != stamp);
@@ -154,9 +161,18 @@ impl HierarchyPanel {
             self.query = Some(OutlinerQuery::new(workspace.outliner_lens(&query)));
             self.pages.clear();
             self.folds = workspace.hierarchy.clone();
-        } else if !remote && !force && !self.page_changed && self.last_selection == selection {
+        } else if !force
+            && !self.page_changed
+            && self.last_remote == remote_state
+            && self.last_selection == selection
+        {
             return;
         }
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+        self.last_remote = remote_state;
         self.page_changed = false;
         self.last_lens = workspace.outliner_lens;
         self.last_query = query.clone();

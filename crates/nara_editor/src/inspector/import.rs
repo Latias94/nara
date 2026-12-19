@@ -29,8 +29,8 @@ impl ImportInspector {
     }
 
     pub(super) fn sync(&mut self, store: &mut DataStore, ws: &Workspace, empty: bool) {
-        if !self.dirty()
-            && (self.selection != ws.selected_asset || self.revision != ws.asset_scan_revision)
+        if (self.selection != ws.selected_asset || self.revision != ws.asset_scan_revision)
+            && !self.dirty()
         {
             self.selection.clone_from(&ws.selected_asset);
             self.revision = ws.asset_scan_revision;

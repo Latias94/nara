@@ -770,17 +770,31 @@ jobs:
   rustdoc:
     name: Rustdoc and doc tests (${{ matrix.profile }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
-          - profile: workspace
+          - profile: workspace-doctest
             args: --workspace --all-features
+            run_doctest: true
+            run_doc: false
+            cache_key: workspace-doctest
+          - profile: workspace-rustdoc
+            args: --workspace --all-features
+            run_doctest: false
+            run_doc: true
+            cache_key: workspace-rustdoc
           - profile: full-2d
             args: -p nara --no-default-features --features full-2d
+            run_doctest: true
+            run_doc: true
+            cache_key: full-2d
           - profile: full-3d
             args: -p nara --no-default-features --features full-3d
+            run_doctest: true
+            run_doc: true
+            cache_key: full-3d
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -789,7 +803,7 @@ jobs:
       - uses: *rust-cache
         if: ${{ !inputs.cold }}
         with:
-          key: ${{ matrix.profile }}
+          key: ${{ matrix.cache_key }}
           workspaces: . -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
@@ -799,8 +813,10 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev libxkbcommon-dev pkg-config
-      - run: cargo test --doc --locked ${{ matrix.args }}
-      - env:
+      - if: matrix.run_doctest
+        run: cargo test --doc --locked ${{ matrix.args }}
+      - if: matrix.run_doc
+        env:
           RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links
         run: cargo doc --locked --no-deps ${{ matrix.args }}
       - *prune-rust-cache

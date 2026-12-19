@@ -9,6 +9,7 @@ pub(super) struct FlipbookInspector {
     editor: Option<FlipbookEditorSession>,
     selection: Option<VfsPath>,
     revision: u64,
+    refresh: bool,
     error: String,
 }
 
@@ -35,11 +36,12 @@ impl FlipbookInspector {
             set_bool(store, "nara.flipbook.visible", false);
             return;
         }
-        if !self.dirty()
-            && (self.selection != ws.selected_asset || self.revision != ws.asset_scan_revision)
+        if (self.selection != ws.selected_asset || self.revision != ws.asset_scan_revision)
+            && !self.dirty()
         {
             self.selection = ws.selected_asset.clone();
             self.revision = ws.asset_scan_revision;
+            self.refresh = true;
             self.error.clear();
             self.editor = self.selection.as_ref().and_then(|path| {
                 if !path.as_str().ends_with(".flipbook.ron") {
@@ -57,7 +59,7 @@ impl FlipbookInspector {
         }
         let visible = self.editor.is_some();
         set_bool(store, "nara.flipbook.visible", visible);
-        if !visible {
+        if !visible || !std::mem::take(&mut self.refresh) {
             return;
         }
         let editor = self.editor.as_ref().expect("visible flipbook editor");
@@ -97,6 +99,7 @@ impl FlipbookInspector {
         let Some(editor) = &mut self.editor else {
             return;
         };
+        self.refresh = true;
         match action {
             "mode" => {
                 if let Some(clip) = editor.selected_clip_name().map(str::to_owned)

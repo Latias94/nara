@@ -144,6 +144,7 @@ pub struct Workspace {
     pub(crate) thumbnail_revision: u64,
     preview_assets_revision: AssetRevision,
     pub outliner_lens: OutlinerLensKind,
+    pub(crate) live_revision: u64,
     pub live_deltas: BTreeMap<(EntityUuid, ComponentTypeId, ComponentFieldPath), LiveFieldDelta>,
     pub post_play_review_open: bool,
     pub post_play_summary: String,
@@ -261,6 +262,7 @@ impl Workspace {
             thumbnail_revision: 1,
             preview_assets_revision: AssetRevision(1),
             outliner_lens: OutlinerLensKind::Spatial,
+            live_revision: 0,
             live_deltas: BTreeMap::new(),
             post_play_review_open: false,
             post_play_summary: String::new(),
@@ -285,6 +287,10 @@ impl Workspace {
             workspace.bind_autosave(id);
         }
         Ok(workspace)
+    }
+
+    pub(crate) fn wake_callback(&self) -> Option<WakeCallback> {
+        self.wake.clone()
     }
 
     pub fn set_wake(&mut self, wake: WakeCallback) {
@@ -1172,6 +1178,7 @@ impl Workspace {
             self.post_play_review_open = true;
             return;
         }
+        self.live_revision = self.live_revision.wrapping_add(1);
         self.live = live::LiveInspector::default();
         let scene = self.session().document().scene().clone();
         let prefabs = self.session().prefab_sources().clone();
@@ -1246,6 +1253,7 @@ impl Workspace {
     }
 
     pub fn dismiss_post_play(&mut self) {
+        self.live_revision = self.live_revision.wrapping_add(1);
         self.live = live::LiveInspector::default();
         self.live_deltas.clear();
         self.post_play_review_open = false;
