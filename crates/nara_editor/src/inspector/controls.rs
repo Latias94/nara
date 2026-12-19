@@ -273,7 +273,7 @@ impl InspectorPanel {
         let (list, key_field, key, _) = store.row_projection(path)?;
         let (key_field, key) = (key_field.to_owned(), key.clone());
         let target = store.project_row(list, &key_field, &key, index, "swatch_color")?;
-        store.set(target, UiValue::Color(color));
+        let _ = store.set(target, UiValue::Color(color));
         Some(())
     }
     pub(super) fn field_at(&self, store: &DataStore, index: usize) -> Option<&BoundField> {

@@ -193,7 +193,7 @@ impl InspectorPanel {
         &self,
         row: &str,
         ws: &mut Workspace,
-    ) -> Option<crate::docking::SurfaceId> {
+    ) -> Option<fret_host::SurfaceId> {
         let field = self.fields.get(row)?;
         self.current_selection(ws.session())?;
         let value = field.expected.first()?.as_ref()?;

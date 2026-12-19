@@ -928,12 +928,12 @@ export component EditorStatusBar() {
     row(skin: PaneRootSkin, h: 24dp, align_y: .center, pad_x: 10dp, gap: 8dp, bg: $Studio.surface.frame, border_top_width: 1px, border_top_color: $Studio.border.default)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         frame(w: 7dp, h: 7dp, radius: 4dp, bg: play_active ? $Studio.status.success : $Studio.accent.primary)
-        text(status_text, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+        text(status_text, w: 1fr, max_lines: 1, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
         Divider()
         if status_source != "" {
             text(status_source, pad_x: 5dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, font_size: $Studio.font.size_2xs, selectable: false)
         }
-        text(status_metric, w: clamp(0dp, .fit, 60%), truncate: true, font_family: $Studio.font.mono, font_size: $Studio.font.size_sm, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
+        text(status_metric, w: clamp(0dp, .fit, 68%), max_lines: 1, truncate: true, font_family: $Studio.font.mono, font_size: $Studio.font.size_sm, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
     }
 }
 

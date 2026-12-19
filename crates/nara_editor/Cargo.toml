@@ -34,7 +34,7 @@ nara_reflect.workspace = true
 nara_render_2d = { workspace = true, features = ["wgpu", "sprite-render", "material-authoring"] }
 nara_render_3d = { workspace = true, features = ["wgpu"] }
 nara_render_data = { workspace = true, features = ["runtime", "model-scene"] }
-nara_render_core = { workspace = true, features = ["wgpu", "runtime", "debug-draw"] }
+nara_render_core = { workspace = true, features = ["wgpu", "runtime", "debug-draw", "gpu-timestamps"] }
 nara_render_host = { workspace = true, features = ["png"] }
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }
 tempfile.workspace = true

@@ -174,30 +174,40 @@ impl EditorApp {
             let frames = self.viewport.stats().rendered_frames;
             let vram = format_vram_metric(self.viewport.residency_snapshot());
             let summary = self.console_panel.profiler.summary();
-            let fps = summary
-                .measured_fps
-                .map_or_else(|| "—".into(), |fps| format!("{fps:.0}"));
-            let present = summary
-                .avg_present_ms
-                .map_or_else(|| "—".into(), |ms| format!("{ms:.1}"));
             set_str(store, "nara.status.source", summary.source.label());
-            let cpu = if summary.sample_count == 0 {
-                "—".into()
+            let timestamps_supported = if summary.sample_count > 0 {
+                summary.gpu_timestamps_supported
             } else {
-                format!("{:.1}", summary.avg_cpu_ms)
+                self.viewport.gpu_timestamps_supported()
             };
-            let gpu = if !summary.gpu_timestamps_supported {
-                "GPU: N/A (unsupported)".to_owned()
-            } else if summary.gpu_passes.is_empty() {
-                "GPU: pending".to_owned()
+            let gpu = if !timestamps_supported {
+                "GPU N/A".to_owned()
+            } else if let Some(gpu_ms) = summary.avg_gpu_ms {
+                if summary.gpu_passes.is_empty() {
+                    format!("GPU {gpu_ms:.2} ms")
+                } else {
+                    format!("GPU {gpu_ms:.2} ms ({}p)", summary.gpu_passes.len())
+                }
+            } else if !summary.gpu_passes.is_empty() {
+                format!("GPU {}p", summary.gpu_passes.len())
             } else {
-                format!("GPU: {} passes", summary.gpu_passes.len())
+                "GPU pending".to_owned()
             };
-            let metric = format!(
-                "Present {present} ms · {fps} FPS · CPU Work {cpu} ms{} · {gpu} · {} · {entities} entities · Frame {frames}",
-                vram.map_or_else(String::new, |value| format!(" · {value}")),
-                self.viewport.camera_summary()
-            );
+            let vram_suffix = vram.map_or_else(String::new, |value| format!(" · {value}"));
+            let camera = self.viewport.camera_summary();
+            let metric = if let Some(fps) = summary.measured_fps {
+                format!(
+                    "{fps:.0} FPS · CPU {:.1} ms · {gpu}{vram_suffix} · {camera} · {entities} entities · F{frames}",
+                    summary.avg_cpu_ms
+                )
+            } else if summary.sample_count > 0 {
+                format!(
+                    "CPU {:.1} ms · {gpu}{vram_suffix} · {camera} · {entities} entities · F{frames}",
+                    summary.avg_cpu_ms
+                )
+            } else {
+                format!("{camera} · {entities} entities · Frame {frames}{vram_suffix} · {gpu}")
+            };
             set_str(store, "nara.status.metric", metric);
         }
     }

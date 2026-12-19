@@ -374,6 +374,12 @@ impl EditorViewport {
         })
     }
 
+    pub(crate) fn gpu_timestamps_supported(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(ViewportGpu::timestamps_supported)
+    }
+
     pub(crate) fn sample_gpu(&mut self, sample: &mut nara_editor_core::ProfilerFrameSample) {
         if let Some(gpu) = &mut self.gpu {
             gpu.sample_gpu(sample);

@@ -249,6 +249,10 @@ impl ViewportGpu {
         })
     }
 
+    pub(super) fn timestamps_supported(&self) -> bool {
+        self.timestamps
+    }
+
     pub(super) fn retain_report(&mut self, frame_index: u64, report: RenderReport) {
         if self.timestamps {
             // Limit retention even if a driver stops delivering readbacks.
