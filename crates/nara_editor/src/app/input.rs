@@ -195,6 +195,21 @@ impl EditorApp {
             match action {
                 UiAction::DragDrop {
                     target, payload, ..
+                } if id == ANIMATION
+                    && i64::from(payload.kind.0) == InspectorPanel::KEY_DRAG_KIND =>
+                {
+                    if let [handle] = payload.handles.as_slice()
+                        && let Some(bounds) = ui.tree.bounds(*target)
+                        && let Some(InputEvent::PointerUp { point, .. }) = event
+                        && let Some(ws) = &mut self.workspace
+                    {
+                        self.inspector_panel
+                            .move_timeline_key(*handle, point[0] - bounds.x, ws);
+                        mutated = true;
+                    }
+                }
+                UiAction::DragDrop {
+                    target, payload, ..
                 } if id == HIERARCHY
                     && i64::from(payload.kind.0)
                         == crate::panels::hierarchy::HIERARCHY_DRAG_KIND =>
@@ -275,8 +290,8 @@ impl EditorApp {
                 UiAction::ExternalFileDrop { paths, .. } if id == ASSETS => {
                     if let Some(ws) = &mut self.workspace {
                         let folder = self.assets_panel.current_folder().to_owned();
-                        let imported = ws.import_external_files(&folder, paths);
-                        if !imported.is_empty() || !paths.is_empty() {
+                        if !paths.is_empty() {
+                            ws.queue_external_files(&folder, paths);
                             self.dirty_panes |= PANE_BIT_ASSETS | PANE_BIT_CONSOLE;
                             mutated = true;
                         }
@@ -809,7 +824,12 @@ impl EditorApp {
                                     }
                                     ws.selected_asset = Some(path);
                                 }
-                                if !self.inspector_panel.pinned {
+                                if !self.inspector_panel.pinned
+                                    && !ws
+                                        .selected_asset
+                                        .as_ref()
+                                        .is_some_and(crate::panels::assets::is_animation)
+                                {
                                     ws.select([]);
                                 }
                                 mutated = true;

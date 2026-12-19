@@ -32,7 +32,7 @@ mod clipboard;
 #[cfg(any(unix, windows))]
 mod disk;
 #[cfg(any(unix, windows))]
-pub use autosave::{AutosaveRecovery, detect_autosave_recovery};
+pub use autosave::{AutosaveRecovery, AutosaveSnapshot, detect_autosave_recovery};
 pub use changes::SceneChangeSet;
 pub use clipboard::EditorClipboard;
 mod duplicate;

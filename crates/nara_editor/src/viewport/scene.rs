@@ -71,6 +71,12 @@ pub(crate) struct PreviewScene {
     target: Handle<RenderImage2d>,
     projection: Option<(ViewportCamera2D, Extent2d)>,
     document: Option<SceneDocument>,
+    animation: Option<(
+        super::PreviewStamp,
+        EntityUuid,
+        nara_editor_core::animation_timeline::PropertyAnimationClip,
+        Duration,
+    )>,
     hidden: std::collections::BTreeSet<EntityUuid>,
     asset_root: Option<PathBuf>,
     entities: HashMap<EntityUuid, Entity>,
@@ -122,6 +128,7 @@ impl PreviewScene {
             target,
             projection: None,
             document: None,
+            animation: None,
             hidden: Default::default(),
             asset_root: None,
             entities: HashMap::new(),
@@ -443,6 +450,85 @@ impl PreviewScene {
         Ok(())
     }
 
+    // Animate a handful of preview ECS components. Restore skipped or previously bound
+    // rows from the expanded authored scene on every binding or revision change.
+    pub(super) fn preview_animation(
+        &mut self,
+        session: &nara_editor_core::EditorSession,
+        stamp: super::PreviewStamp,
+        preview: Option<(
+            EntityUuid,
+            &nara_editor_core::animation_timeline::PropertyAnimationClip,
+            Duration,
+        )>,
+    ) -> Result<bool, ViewportError> {
+        use nara_editor_core::animation_timeline::KeyframeValue::*;
+        use nara_reflect::SchemaValue;
+        let next = preview.map(|(target, clip, time)| (stamp, target, clip.clone(), time));
+        if self.animation == next {
+            return Ok(false);
+        }
+        let document = session.preview_scene();
+        let mut rows = BTreeMap::new();
+        for (_, root, clip, _) in self.animation.iter().chain(next.iter()) {
+            for track in clip.tracks() {
+                let id = track.target_child.unwrap_or(*root);
+                if let Ok(index) = document.entities.binary_search_by_key(&id, |row| row.id) {
+                    rows.entry(id)
+                        .or_insert_with(|| document.entities[index].clone());
+                }
+            }
+        }
+        if let Some((root, clip, elapsed)) = preview {
+            let time = clip.sample_time(elapsed);
+            for track in clip.tracks() {
+                let Some(component) = rows
+                    .get_mut(&track.target_child.unwrap_or(root))
+                    .and_then(|row| row.components.get_mut(&track.component))
+                    .and_then(|component| component.value_mut())
+                else {
+                    continue;
+                };
+                let encoded = match track.sample(time).as_ref() {
+                    F32(value) => value.encode(),
+                    Vec2(value) => value.encode(),
+                    Vec3(value) => value.encode(),
+                    Vec4(value) => value.encode(),
+                    Quat(value) => value.encode(),
+                    Color(value) => value.encode(),
+                    _ => continue,
+                };
+                if let Ok(value) = encoded {
+                    let _ = component.set_path(&track.path, value);
+                }
+            }
+        }
+        let mut updates = Vec::new();
+        for (id, source) in rows {
+            if let Some(&entity) = self.entities.get(&id) {
+                let row = SceneRow::read(&source)?;
+                updates.push((
+                    entity,
+                    row.transform,
+                    row.spatial,
+                    row.renderer_sprite(&self.images),
+                ));
+            }
+        }
+        self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                for (entity, transform, spatial, sprite) in updates {
+                    let mut row = world.entity_mut(entity);
+                    row.insert((transform, spatial));
+                    set_optional(&mut row, sprite);
+                }
+            })
+        })?;
+        self.propagate_scene()?;
+        self.animation = next;
+        Ok(true)
+    }
+
     fn propagate_scene(&mut self) -> Result<(), ViewportError> {
         self.runtime.drive(Duration::ZERO)?;
         self.runtime.with_driver_scope(|scope| {
@@ -498,6 +584,23 @@ impl PreviewScene {
     }
     pub(super) fn marker(&self, id: EntityUuid) -> Option<SpatialMarker> {
         self.shaded.markers.get(&id).copied()
+    }
+
+    pub(super) fn pick_candidate(
+        &self,
+        id: EntityUuid,
+        marker: SpatialMarker,
+        world: Affine3A,
+    ) -> Option<nara_editor_core::viewport3d::PickCandidate3D> {
+        let bounds = nara_editor_core::viewport3d::PickCandidate3D::new(id, marker.bounds, world)?;
+        if let Some(instance) = self
+            .world()
+            .get::<shaded::Instance>(*self.entities.get(&id)?)
+            && !instance.model.triangles.is_empty()
+        {
+            return Some(bounds.with_triangles(instance.model.triangles.clone()));
+        }
+        Some(bounds)
     }
 
     pub(super) fn visible_pose(&self, id: EntityUuid) -> Option<Affine3A> {

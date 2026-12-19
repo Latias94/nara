@@ -1,14 +1,16 @@
 use crate::viewport_common::marquee::{pick_box, polygon_intersects_rect};
 use nara_core::{Aabb3d, Affine3A, EntityUuid, Ray3d, Vec3};
+use std::sync::Arc;
 
 use super::{PanelPoint, ViewportCamera3D, bounds_corners, intersect_view_depth};
 
 /// Selectable bounds in world space, or local bounds with an invertible affine world transform.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PickCandidate3D {
     entity: EntityUuid,
     bounds: Aabb3d,
     world_from_local: Affine3A,
+    triangles: Option<Arc<[[Vec3; 3]]>>,
 }
 
 impl PickCandidate3D {
@@ -18,6 +20,7 @@ impl PickCandidate3D {
             entity,
             bounds,
             world_from_local: Affine3A::IDENTITY,
+            triangles: None,
         }
     }
 
@@ -33,16 +36,24 @@ impl PickCandidate3D {
             entity,
             bounds,
             world_from_local,
+            triangles: None,
         })
     }
 
     #[must_use]
-    pub const fn entity(self) -> EntityUuid {
+    pub fn with_triangles(mut self, triangles: impl Into<Arc<[[Vec3; 3]]>>) -> Self {
+        self.triangles = Some(triangles.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn entity(&self) -> EntityUuid {
         self.entity
     }
 
-    fn ray_entry(self, origin: [f64; 3], direction: [f64; 3]) -> Option<f64> {
-        let mut entry = 0.0_f64;
+    fn ray_entry(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<(f64, Vec3)> {
+        let mut entry = f64::NEG_INFINITY;
+        let mut normal = Vec3::ZERO;
         let mut exit = f64::INFINITY;
         for axis in 0..3 {
             let min = f64::from(self.bounds.min()[axis]);
@@ -57,16 +68,20 @@ impl PickCandidate3D {
             }
             let t0 = (min - start) / speed;
             let t1 = (max - start) / speed;
-            entry = entry.max(t0.min(t1));
+            if t0.min(t1) > entry {
+                entry = t0.min(t1);
+                normal = Vec3::ZERO;
+                normal[axis] = -speed.signum() as f32;
+            }
             exit = exit.min(t0.max(t1));
             if entry > exit {
                 return None;
             }
         }
-        Some(entry.abs())
+        (exit >= 0.).then_some((entry.max(0.), normal))
     }
 
-    fn intersects_marquee(self, camera: ViewportCamera3D, marquee: [[f64; 2]; 2]) -> bool {
+    fn intersects_marquee(&self, camera: ViewportCamera3D, marquee: [[f64; 2]; 2]) -> bool {
         let transform = self.world_from_local.as_daffine3();
         let corners = bounds_corners(self.bounds).map(|point| {
             let world = transform.transform_point3(point.as_dvec3());
@@ -110,6 +125,8 @@ pub struct PickHit3D {
     /// World-space distance from the ray origin. A ray starting inside the bounds hits at zero.
     pub distance: f32,
     pub position: Vec3,
+    /// Unit face normal, transformed by the inverse transpose of the instance.
+    pub normal: Vec3,
 }
 
 /// Picks the nearest candidate intersecting the forward ray, breaking exact ties by entity UUID.
@@ -137,7 +154,7 @@ pub(super) fn pick_wide<'a>(
         [v.x, v.y, v.z] = xyz;
         v
     });
-    let (distance, entity) = candidates
+    let (distance, entity, normal) = candidates
         .into_iter()
         .filter_map(|candidate| {
             let world = candidate.world_from_local.as_daffine3();
@@ -145,11 +162,37 @@ pub(super) fn pick_wide<'a>(
             let local_origin = local * (origin - world.translation);
             // Retain the world ray's parameter through nonuniform scale.
             let local_direction = local * direction;
-            let distance =
-                candidate.ray_entry(local_origin.to_array(), local_direction.to_array())?;
-            Some((distance, candidate.entity))
+            let broad = candidate.ray_entry(local_origin.to_array(), local_direction.to_array())?;
+            let (distance, normal) = match &candidate.triangles {
+                None => (broad.0, broad.1.as_dvec3()),
+                Some(triangles) => triangles
+                    .iter()
+                    .filter_map(|triangle| {
+                        // Two-sided Möller–Trumbore. Winding, not the viewing side,
+                        // determines the support normal.
+                        let [a, b, c] = triangle.map(|point| point.as_dvec3());
+                        let (ab, ac) = (b - a, c - a);
+                        let p = local_direction.cross(ac);
+                        let det = ab.dot(p);
+                        if det.abs() <= f64::EPSILON * ab.length() * p.length() {
+                            return None;
+                        }
+                        let offset = local_origin - a;
+                        let u = offset.dot(p) / det;
+                        if !(0.0..=1.0).contains(&u) {
+                            return None;
+                        }
+                        let q = offset.cross(ab);
+                        let v = local_direction.dot(q) / det;
+                        let t = ac.dot(q) / det;
+                        (v >= 0. && u + v <= 1. && t >= 0.).then(|| (t.abs(), ab.cross(ac)))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))?,
+            };
+            let normal = (local.transpose() * normal).try_normalize()?.as_vec3();
+            Some((distance, candidate.entity, normal))
         })
-        .min_by(|(a, id_a), (b, id_b)| a.total_cmp(b).then_with(|| id_a.cmp(id_b)))?;
+        .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))?;
     if limit.is_some_and(|max| distance > max) {
         return None;
     }
@@ -159,6 +202,7 @@ pub(super) fn pick_wide<'a>(
         entity,
         distance,
         position,
+        normal,
     })
 }
 

@@ -44,7 +44,14 @@ fn ray_picks_nearest_then_lowest_uuid() {
     let ray = Ray3d::new(Vec3::ZERO, Vec3::NEG_Z).unwrap();
     let bounds = |id, z| aabb(id, Vec3::new(-1.0, -1.0, z - 1.0), Vec3::new(1.0, 1.0, z));
     let candidates = [bounds(4, -8.0), bounds(3, -2.0), bounds(2, -2.0)];
-    for order in [&candidates, &[candidates[2], candidates[0], candidates[1]]] {
+    for order in [
+        &candidates,
+        &[
+            candidates[2].clone(),
+            candidates[0].clone(),
+            candidates[1].clone(),
+        ],
+    ] {
         let hit = pick_ray_3d(ray, order).unwrap();
         assert_eq!(hit.entity, id(2));
         assert_eq!(hit.distance, 2.0);
@@ -68,7 +75,12 @@ fn ray_handles_inside_hits_parallel_slabs_and_boxes_behind_it() {
     let behind = aabb(2, Vec3::new(-3.0, -1.0, -1.0), Vec3::new(-1.0, 1.0, 1.0));
     assert_eq!(pick_ray_3d(ray, &[outside, behind]), None);
     let tangent = aabb(3, Vec3::new(1.0, -1.0, -1.0), Vec3::new(3.0, 1.0, 1.0));
-    assert_eq!(pick_ray_3d(ray, &[tangent]).unwrap().distance, 1.0);
+    assert_eq!(
+        pick_ray_3d(ray, std::slice::from_ref(&tangent))
+            .unwrap()
+            .distance,
+        1.0
+    );
     let inside = aabb(4, -Vec3::ONE, Vec3::ONE);
     let hit = pick_ray_3d(ray, &[tangent, inside]).unwrap();
     assert_eq!(hit.entity, id(4));
@@ -203,7 +215,7 @@ fn orthographic_marquee_clips_both_depth_planes_and_sorts_unique_hits() {
     });
     let spanning = aabb(4, Vec3::new(-0.2, -0.2, -5.0), Vec3::new(0.2, 0.2, 0.0));
     let candidates = [
-        spanning,
+        spanning.clone(),
         aabb(2, Vec3::NEG_Z * 2.0, Vec3::NEG_Z * 2.0),
         aabb(1, Vec3::new(-0.2, -0.2, -5.0), Vec3::new(0.2, 0.2, -3.1)),
         spanning,
@@ -222,4 +234,83 @@ fn orthographic_marquee_clips_both_depth_planes_and_sorts_unique_hits() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn hollow_frame_is_transparent_to_the_center_ray() {
+    let mut triangles = Vec::new();
+    for [x0, x1, y0, y1] in [
+        [-2., -1., -2., 2.],
+        [1., 2., -2., 2.],
+        [-1., 1., 1., 2.],
+        [-1., 1., -2., -1.],
+    ] {
+        let [a, b, c, d] =
+            [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| Vec3::new(x, y, -2.));
+        triangles.extend([[a, b, c], [a, c, d]]);
+    }
+    let frame = aabb(1, Vec3::new(-2., -2., -2.), Vec3::new(2., 2., -2.)).with_triangles(triangles);
+    let rear = aabb(2, Vec3::new(-2., -2., -6.), Vec3::new(2., 2., -5.));
+    let candidates = [frame, rear];
+    for (x, expected, distance) in [(0., 2, 5.), (1.5, 1, 2.)] {
+        let hit = pick_ray_3d(Ray3d::new(Vec3::X * x, Vec3::NEG_Z).unwrap(), &candidates).unwrap();
+        assert_eq!(hit.entity, id(expected));
+        assert_eq!(hit.distance, distance);
+        assert_eq!(hit.normal, Vec3::Z);
+    }
+}
+
+#[test]
+fn camera_rays_and_placement_share_the_elevated_ramp_surface() {
+    use nara_editor_core::viewport3d::{PlacementPreview3D, PlacementSurface3D};
+    let target = Vec3::Y * 3.;
+    let triangle = [
+        Vec3::new(-1., -1., -1.),
+        Vec3::new(0., 0., 1.),
+        Vec3::new(1., 1., -1.),
+    ];
+    let world =
+        Affine3A::from_scale_rotation_translation(Vec3::new(2., 1., 3.), Quat::IDENTITY, target);
+    let ramp = PickCandidate3D::new(id(1), Aabb3d::new(-Vec3::ONE, Vec3::ONE).unwrap(), world)
+        .unwrap()
+        .with_triangles(vec![triangle]);
+    let normal = Vec3::new(-1., 2., 0.).normalize();
+    let center = point(100., 100.);
+    for projection in [
+        ViewportProjection3D::Perspective {
+            fov_y_radians: 1.,
+            near: 0.5,
+        },
+        ViewportProjection3D::Orthographic {
+            vertical_size: 6.,
+            near: 0.5,
+            far: 30.,
+        },
+    ] {
+        let camera = ViewportCamera3D::new(
+            PanelSize::new(200., 200.).unwrap(),
+            target + Vec3::new(0., 6., 8.),
+            target,
+            projection,
+        )
+        .unwrap();
+        let hit = camera.pick(center, std::slice::from_ref(&ramp)).unwrap();
+        assert!((hit.distance - 9.5).abs() < 1e-5);
+        assert!(hit.position.abs_diff_eq(target, 1e-5));
+        assert!(hit.normal.abs_diff_eq(normal, 1e-5));
+        let surface = PlacementSurface3D {
+            point: hit.position,
+            normal: hit.normal,
+        };
+        let placement = PlacementPreview3D::project(camera, center, Some(surface), None).unwrap();
+        assert!(placement.position().abs_diff_eq(target, 1e-5));
+        assert!((placement.transform().rotation * Vec3::Y).abs_diff_eq(normal, 1e-5));
+        assert_eq!(
+            PlacementPreview3D::project(camera, center, None, None)
+                .unwrap()
+                .position()
+                .y,
+            0.
+        );
+    }
 }

@@ -54,6 +54,8 @@ pub enum AnimationTimelineError {
     MissingMarker(usize),
     #[error("select an F32 track to insert a scalar key")]
     NotScalar,
+    #[error("the key value must match the track type and channel count")]
+    InvalidChannels,
     #[error("per-key easing requires an interpolated track without explicit derivatives")]
     FixedInterpolation,
     #[error("time exceeds the Dopesheet tick range")]
@@ -89,6 +91,26 @@ pub enum AnimationTimelineCommand {
         value: f32,
         easing: Easing,
     },
+    InsertSampledKey {
+        track_index: usize,
+        time_ms: u64,
+    },
+    SetKeyValue {
+        track_index: usize,
+        key_index: usize,
+        value: KeyframeValue,
+    },
+    SetKeyChannel {
+        track_index: usize,
+        key_index: usize,
+        channel: usize,
+        value: f32,
+    },
+    MoveKey {
+        track_index: usize,
+        key_index: usize,
+        time_ms: u64,
+    },
     RemoveKey {
         track_index: usize,
         key_index: usize,
@@ -111,6 +133,7 @@ pub struct AnimationTrackSummary {
     pub label: String,
     pub key_count: usize,
     pub scalar: bool,
+    pub editable_channels: usize,
     pub editable_easing: bool,
 }
 
@@ -205,6 +228,30 @@ fn channels(value: &KeyframeValue) -> usize {
         KeyframeValue::Vec4(_) | KeyframeValue::Color(_) | KeyframeValue::Quat(_) => 4,
         KeyframeValue::Bool(_) | KeyframeValue::I64(_) | KeyframeValue::String(_) => 0,
     }
+}
+
+fn editable_channels(value: &KeyframeValue) -> usize {
+    if matches!(value, KeyframeValue::Quat(_)) {
+        0
+    } else {
+        channels(value)
+    }
+}
+
+pub fn key_from_channels(template: &KeyframeValue, values: &[f32]) -> Result<KeyframeValue> {
+    use KeyframeValue::*;
+    Ok(match (template, values) {
+        (F32(_), &[v]) => F32(v),
+        (Vec2(_), &[x, y]) => Vec2(nara_core::Vec2::new(x, y)),
+        (Vec3(_), &[x, y, z]) => Vec3(nara_core::Vec3::new(x, y, z)),
+        (Vec4(_), &[x, y, z, w]) => Vec4(nara_core::Vec4::new(x, y, z, w)),
+        (Color(_), &[r, g, b, a]) => Color(nara_core::Color::rgba(r, g, b, a)),
+        _ => return Err(Error::InvalidChannels),
+    })
+}
+
+fn zero(template: &KeyframeValue) -> Result<KeyframeValue> {
+    key_from_channels(template, &[0.; 4][..editable_channels(template)])
 }
 
 fn component(value: &KeyframeValue, channel: usize) -> f64 {
@@ -311,6 +358,7 @@ pub struct AnimationTimelineSession {
     settings: TrackId,
     selected: Option<usize>,
     playhead_ms: u64,
+    fresh_key: Option<(usize, usize)>,
 }
 
 impl AnimationTimelineSession {
@@ -346,6 +394,7 @@ impl AnimationTimelineSession {
             baseline: None,
             selected: (!bindings.is_empty()).then_some(0),
             playhead_ms: 0,
+            fresh_key: None,
             source: clip.clone(),
             saved: clip.clone(),
             current: clip,
@@ -392,6 +441,7 @@ impl AnimationTimelineSession {
             }
             _ => Error::Io(error),
         })?;
+        self.fresh_key = None;
         self.saved = clip;
         self.dirty = false;
         Ok(())
@@ -455,6 +505,7 @@ impl AnimationTimelineSession {
                 AnimationTrackSummary {
                     label: format!("{target}{}.{}", track.component, track.path),
                     key_count: track.keyframes().len(),
+                    editable_channels: editable_channels(&first.value),
                     scalar: matches!(first.value, KeyframeValue::F32(_)),
                     editable_easing: channels(&first.value) != 0 && first.tangents.is_none(),
                 }
@@ -539,6 +590,7 @@ impl AnimationTimelineSession {
     }
 
     fn refresh(&mut self) -> Result<bool> {
+        self.fresh_key = None;
         self.current = self.to_clip()?;
         self.dirty = self.current != self.saved;
         let settings = self.settings()?.payloads();
@@ -574,8 +626,19 @@ impl AnimationTimelineSession {
             .filter_map(|&id| self.workspace.doc().marker(id)))
     }
 
-    /// Project the history head into validated Nara data. Only scalar values can
-    /// be inserted. Other channels share their original value and derivatives.
+    /// The runtime sampler consumes elapsed time, including loop and return legs.
+    pub fn sample(&self, track_index: usize, elapsed: Duration) -> Result<KeyframeValue> {
+        Ok(self
+            .track(track_index)?
+            .sample(self.current.sample_time(elapsed))
+            .into_owned())
+    }
+
+    pub fn clip(&self) -> &PropertyAnimationClip {
+        &self.current
+    }
+
+    /// Recombine synchronized channel tracks and keep original sub-tick timestamps.
     pub fn to_clip(&self) -> Result<PropertyAnimationClip> {
         let settings = self.settings()?.payloads();
         let duration = Duration::from_nanos(settings[0].0);
@@ -597,27 +660,46 @@ impl AnimationTimelineSession {
                 }
                 TrackKind::Curve(curve) => {
                     for (i, &time) in curve.times().iter().enumerate() {
+                        let id = curve.dense_to_key()[i];
                         let source = original
                             .binary_search_by_key(&time, |key| tick(key.time))
                             .ok()
-                            .filter(|&j| binding.original_ids[j] == curve.dense_to_key()[i]);
-                        let scalar = KeyframeValue::F32(curve.values()[i] as f32);
-                        let mut key = if let Some(j) = source {
-                            original[j].clone()
-                        } else {
-                            let key = PropertyKeyframe::new(
-                                Duration::from_nanos(tick_to_ns(time)),
-                                scalar.clone(),
-                                Easing::Linear,
-                            );
-                            if original[0].tangents.is_some() {
-                                key.with_tangents(KeyframeValue::F32(0.0), KeyframeValue::F32(0.0))
-                            } else {
-                                key
+                            .filter(|&j| binding.original_ids[j] == id);
+                        let template = &original[0].value;
+                        if editable_channels(template) == 0 {
+                            let mut key = original[source.ok_or(Error::InvalidBinding)?].clone();
+                            if key.tangents.is_none() {
+                                key.easing = easing(curve.tangents()[i].interpolation)?;
                             }
-                        };
-                        if matches!(key.value, KeyframeValue::F32(_)) {
-                            key.value = scalar;
+                            keys.push(key);
+                            continue;
+                        }
+                        let mut values = [0.; 4];
+                        for (channel, &track) in binding.tracks.iter().enumerate() {
+                            let TrackKind::Curve(lane) = self.kind(track)? else {
+                                return Err(Error::InvalidBinding);
+                            };
+                            if lane.times().get(i) != Some(&time) {
+                                return Err(Error::InvalidBinding);
+                            }
+                            values[channel] = lane.values()[i] as f32;
+                        }
+                        let value = key_from_channels(template, &values[..binding.tracks.len()])?;
+                        let exact = source.map_or_else(
+                            || Duration::from_nanos(tick_to_ns(time)),
+                            |j| original[j].time,
+                        );
+                        let mut key = PropertyKeyframe::new(exact, value, Easing::Linear);
+                        if original[0].tangents.is_some() {
+                            // Moving an imported Hermite key keeps its derivatives by ID.
+                            if let Some(j) = source
+                                .or_else(|| binding.original_ids.iter().position(|&key| key == id))
+                            {
+                                key.tangents.clone_from(&original[j].tangents);
+                            } else {
+                                let zero = zero(template)?;
+                                key = key.with_tangents(zero.clone(), zero);
+                            }
                         }
                         if key.tangents.is_none() {
                             key.easing = easing(curve.tangents()[i].interpolation)?;
@@ -643,6 +725,15 @@ impl AnimationTimelineSession {
     pub fn apply(&mut self, command: AnimationTimelineCommand) -> Result<bool> {
         use AnimationTimelineCommand as Cmd;
         use std::borrow::Cow;
+        let editing = match &command {
+            Cmd::SetKeyValue {
+                track_index,
+                key_index,
+                ..
+            } => Some((*track_index, *key_index)),
+            _ => None,
+        };
+        let mut fresh_key = None;
         let mut selected = self.selected;
         let mut playhead = self.playhead_ms;
         let mut ops = Vec::new();
@@ -664,6 +755,107 @@ impl AnimationTimelineSession {
             Cmd::SetDurationMs(ms) => {
                 duration = Duration::from_millis(ms);
                 "Change clip duration"
+            }
+            Cmd::InsertSampledKey {
+                track_index,
+                time_ms,
+            } => {
+                let track = self.track(track_index)?;
+                let time = Duration::from_millis(time_ms);
+                check_time(time)?;
+                let mut keys = track.keyframes().to_vec();
+                if editable_channels(&keys[0].value) == 0 {
+                    return Err(Error::InvalidChannels);
+                }
+                let index = match keys.binary_search_by_key(&tick(time), |k| tick(k.time)) {
+                    Ok(_) => return Ok(self.seek(time_ms)),
+                    Err(index) => index,
+                };
+                let value = track.sample(time).into_owned();
+                let mut key =
+                    PropertyKeyframe::new(time, value, keys[index.saturating_sub(1)].easing);
+                if keys[0].tangents.is_some() {
+                    let zero = zero(&key.value)?;
+                    key = key.with_tangents(zero.clone(), zero);
+                }
+                keys.insert(index, key);
+                duration = duration.max(time);
+                playhead = time_ms;
+                fresh_key = Some((track_index, index));
+                tracks.to_mut()[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
+                "Insert key"
+            }
+            Cmd::SetKeyChannel {
+                track_index,
+                key_index,
+                channel,
+                value,
+            } => {
+                let key = self
+                    .track(track_index)?
+                    .keyframes()
+                    .get(key_index)
+                    .ok_or(Error::MissingKey(key_index))?;
+                let mut values: Vec<_> = (0..editable_channels(&key.value))
+                    .map(|i| component(&key.value, i) as f32)
+                    .collect();
+                *values.get_mut(channel).ok_or(Error::InvalidChannels)? = value;
+                return self.apply(Cmd::SetKeyValue {
+                    track_index,
+                    key_index,
+                    value: key_from_channels(&key.value, &values)?,
+                });
+            }
+            Cmd::SetKeyValue {
+                track_index,
+                key_index,
+                value,
+            } => {
+                let mut keys = self.track(track_index)?.keyframes().to_vec();
+                let key = keys
+                    .get_mut(key_index)
+                    .ok_or(Error::MissingKey(key_index))?;
+                if editable_channels(&value) == 0
+                    || std::mem::discriminant(&value) != std::mem::discriminant(&key.value)
+                {
+                    return Err(Error::InvalidChannels);
+                }
+                key.value = value;
+                playhead = millis(key.time);
+                tracks.to_mut()[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
+                "Update key"
+            }
+            Cmd::MoveKey {
+                track_index,
+                key_index,
+                time_ms,
+            } => {
+                let mut keys = self.track(track_index)?.keyframes().to_vec();
+                let key = keys
+                    .get_mut(key_index)
+                    .ok_or(Error::MissingKey(key_index))?;
+                if editable_channels(&key.value) == 0 {
+                    return Err(Error::InvalidChannels);
+                }
+                let old = tick(key.time);
+                let time = Duration::from_millis(time_ms);
+                check_time(time)?;
+                if old == tick(time) {
+                    return Ok(self.seek(time_ms));
+                }
+                key.time = time;
+                keys.sort_by_key(|k| k.time);
+                if keys
+                    .windows(2)
+                    .any(|pair| tick(pair[0].time) == tick(pair[1].time))
+                {
+                    return Err(Error::TickCollision);
+                }
+                duration = duration.max(time);
+                playhead = time_ms;
+                tracks.to_mut()[track_index] =
+                    self.plan_key_changes(track_index, keys, &mut ops, Some((old, tick(time))))?;
+                "Move key"
             }
             Cmd::UpsertScalarKey {
                 track_index,
@@ -781,8 +973,39 @@ impl AnimationTimelineSession {
                 });
             }
         }
-        let delta = EditDelta::new(self.workspace.doc(), ops);
-        self.workspace.apply_edit(&delta, label)?;
+        // Replace the provisional insertion with the validated edited insertion.
+        // Replanning against the previous head also rebuilds both neighbouring handles.
+        if let Some((track, _)) = self.fresh_key.filter(|key| Some(*key) == editing) {
+            self.workspace.undo()?;
+            let insert = (|| -> Result<()> {
+                let mut replacement = Vec::new();
+                self.plan_keys(
+                    track,
+                    next.tracks()[track].keyframes().to_vec(),
+                    &mut replacement,
+                )?;
+                let settings = self.settings()?;
+                if settings.payloads()[0].0 != values[0] {
+                    replacement.push(EditOp::UpdateDiscreteKey {
+                        track: self.settings,
+                        id: settings.dense_to_key()[0],
+                        tick: Tick::ZERO,
+                        payload: PayloadId(values[0]),
+                    });
+                }
+                let delta = EditDelta::new(self.workspace.doc(), replacement);
+                self.workspace.apply_edit(&delta, "Insert key")?;
+                Ok(())
+            })();
+            if let Err(error) = insert {
+                self.workspace.redo()?;
+                return Err(error);
+            }
+        } else {
+            let delta = EditDelta::new(self.workspace.doc(), ops);
+            self.workspace.apply_edit(&delta, label)?;
+        }
+        self.fresh_key = fresh_key;
         self.dirty = next != self.saved;
         self.current = next;
         self.selected = selected;
@@ -810,13 +1033,25 @@ impl AnimationTimelineSession {
         keys: Vec<PropertyKeyframe>,
         ops: &mut Vec<EditOp>,
     ) -> Result<PropertyTrack> {
+        self.plan_key_changes(index, keys, ops, None)
+    }
+
+    fn plan_key_changes(
+        &self,
+        index: usize,
+        keys: Vec<PropertyKeyframe>,
+        ops: &mut Vec<EditOp>,
+        moved: Option<(Tick, Tick)>,
+    ) -> Result<PropertyTrack> {
         let next = replace_keys(self.track(index)?, keys)?;
         let keys = next.keyframes();
         for (channel, &track) in self.bindings[index].tracks.iter().enumerate() {
             match self.kind(track)? {
                 TrackKind::Curve(curve) => {
                     for (i, &time) in curve.times().iter().enumerate() {
-                        if keys.binary_search_by_key(&time, |k| tick(k.time)).is_err() {
+                        if moved.is_none_or(|(old, _)| time != old)
+                            && keys.binary_search_by_key(&time, |k| tick(k.time)).is_err()
+                        {
                             ops.push(EditOp::RemoveCurveKey {
                                 track,
                                 id: curve.dense_to_key()[i],
@@ -825,7 +1060,10 @@ impl AnimationTimelineSession {
                     }
                     for i in 0..keys.len() {
                         let key = curve_key(keys, i, channel);
-                        if let Ok(j) = curve.times().binary_search(&key.tick) {
+                        let from = moved
+                            .filter(|&(_, new)| new == key.tick)
+                            .map_or(key.tick, |(old, _)| old);
+                        if let Ok(j) = curve.times().binary_search(&from) {
                             let id = curve.dense_to_key()[j];
                             if curve.key(id) != Some(key) {
                                 ops.push(EditOp::UpdateCurveKey { track, id, key });
@@ -1106,5 +1344,164 @@ mod tests {
         assert!(!editor.is_dirty());
         let reopened = AnimationTimelineSession::open(&path).unwrap();
         assert_eq!(editor.to_clip().unwrap(), reopened.to_clip().unwrap());
+    }
+
+    #[test]
+    fn relay_curve_insertion_is_one_undo_and_round_trips_with_disk_guard() {
+        use nara_core::Vec2;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cell-breathe.anim.ron");
+        let source = include_str!("../../../reference-game/assets/cell-breathe.anim.ron");
+        std::fs::write(&path, source).unwrap();
+        let mut editor = AnimationTimelineSession::open(&path).unwrap();
+        let original = editor.to_clip().unwrap();
+        for (ms, expected) in [(0, 1.), (800, 1.11), (1600, 1.22), (2400, 1.11)] {
+            let KeyframeValue::Vec2(value) = editor.sample(0, Duration::from_millis(ms)).unwrap()
+            else {
+                panic!()
+            };
+            assert!(value.abs_diff_eq(Vec2::splat(expected), 1e-5));
+        }
+        editor
+            .apply(InsertSampledKey {
+                track_index: 0,
+                time_ms: 800,
+            })
+            .unwrap();
+        let sampled = original.tracks()[0].sample(Duration::from_millis(800));
+        assert_eq!(&editor.selected_track_keys()[1].value, sampled.as_ref());
+        let value = KeyframeValue::Vec2(Vec2::new(1.30, 0.90));
+        editor
+            .apply(SetKeyValue {
+                track_index: 0,
+                key_index: 1,
+                value: value.clone(),
+            })
+            .unwrap();
+        let edited = editor.to_clip().unwrap();
+        assert_eq!(edited.tracks()[0].keyframes()[1].value, value);
+        assert_eq!(edited.tracks()[0].keyframes()[1].easing, Easing::SineInOut);
+        assert_eq!(edited.mode(), PropertyPlaybackMode::PingPong);
+        assert_eq!(edited.duration(), original.duration());
+        editor.undo().unwrap();
+        assert_eq!(editor.to_clip().unwrap(), original);
+        assert!(!editor.is_dirty());
+        editor.redo().unwrap();
+        editor.save().unwrap();
+        assert_eq!(
+            AnimationTimelineSession::open(&path)
+                .unwrap()
+                .to_clip()
+                .unwrap(),
+            edited
+        );
+        std::fs::write(&path, source).unwrap();
+        assert!(matches!(editor.save(), Err(Error::ExternalModification(_))));
+    }
+
+    #[test]
+    fn channel_edits_and_moves_preserve_exact_source_times_and_other_channels() {
+        let mut editor = session();
+        editor
+            .apply(SetKeyChannel {
+                track_index: 2,
+                key_index: 0,
+                channel: 1,
+                value: 9.,
+            })
+            .unwrap();
+        let edited = editor.to_clip().unwrap();
+        assert_eq!(
+            edited.tracks()[2].keyframes()[0].value,
+            KeyframeValue::Vec3(nara_core::Vec3::new(1., 9., 3.))
+        );
+        assert_eq!(edited.tracks()[0], editor.source.tracks()[0]);
+        assert_eq!(edited.markers(), editor.source.markers());
+        editor
+            .apply(MoveKey {
+                track_index: 2,
+                key_index: 0,
+                time_ms: 700,
+            })
+            .unwrap();
+        let moved = editor.to_clip().unwrap();
+        assert_eq!(
+            moved.tracks()[2].keyframes()[1].value,
+            edited.tracks()[2].keyframes()[0].value
+        );
+        assert_eq!(
+            moved.tracks()[2].keyframes()[1].time,
+            Duration::from_millis(700)
+        );
+        editor.undo().unwrap();
+        assert_eq!(editor.to_clip().unwrap(), edited);
+        editor.redo().unwrap();
+        assert_eq!(editor.to_clip().unwrap(), moved);
+    }
+
+    #[test]
+    fn four_channels_survive_hermite_moves_insert_delete_and_reopen() {
+        use nara_core::{Color, Vec4};
+        let template = session().source.tracks()[2].clone();
+        for value in [
+            KeyframeValue::Vec4(Vec4::new(1., 2., 3., 4.)),
+            KeyframeValue::Color(Color::rgba(0.1, 0.2, 0.3, 0.4)),
+        ] {
+            let keys = [111_111_111, 800_000_007].map(|ns| {
+                PropertyKeyframe::new(Duration::from_nanos(ns), value.clone(), Easing::Linear)
+                    .with_tangents(value.clone(), value.clone())
+            });
+            let track = replace_keys(&template, keys.to_vec()).unwrap();
+            let clip = PropertyAnimationClip::new(
+                Duration::from_secs(1),
+                PropertyPlaybackMode::Loop,
+                vec![track],
+                vec![],
+            )
+            .unwrap();
+            let mut editor =
+                AnimationTimelineSession::new("vector.anim.ron", clip.clone()).unwrap();
+            editor
+                .apply(InsertSampledKey {
+                    track_index: 0,
+                    time_ms: 400,
+                })
+                .unwrap();
+            editor
+                .apply(SetKeyChannel {
+                    track_index: 0,
+                    key_index: 1,
+                    channel: 3,
+                    value: 0.75,
+                })
+                .unwrap();
+            let edited = editor.to_clip().unwrap();
+            assert_eq!(edited, editor.current);
+            assert_eq!(&edited.tracks()[0].keyframes()[0], &keys[0]);
+            assert_eq!(&edited.tracks()[0].keyframes()[2], &keys[1]);
+            assert_eq!(component(&edited.tracks()[0].keyframes()[1].value, 3), 0.75);
+            editor
+                .apply(RemoveKey {
+                    track_index: 0,
+                    key_index: 1,
+                })
+                .unwrap();
+            assert_eq!(editor.to_clip().unwrap(), clip);
+            editor
+                .apply(MoveKey {
+                    track_index: 0,
+                    key_index: 0,
+                    time_ms: 900,
+                })
+                .unwrap();
+            let moved = editor.to_clip().unwrap();
+            assert_eq!(moved, editor.current);
+            assert_eq!(
+                PropertyAnimationClip::from_ron(&moved.to_ron().unwrap()).unwrap(),
+                moved
+            );
+            editor.undo().unwrap();
+            assert_eq!(editor.to_clip().unwrap(), clip);
+        }
     }
 }

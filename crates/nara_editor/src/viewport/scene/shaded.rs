@@ -29,8 +29,8 @@ pub(super) struct ShadedScene {
 }
 
 #[derive(Component)]
-struct Instance {
-    model: Arc<PreparedModel>,
+pub(super) struct Instance {
+    pub(super) model: Arc<PreparedModel>,
     material: Option<AssetProductRef>,
     roots: Vec<Entity>,
     meshes: Arc<[Entity]>,

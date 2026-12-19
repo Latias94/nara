@@ -175,6 +175,19 @@ impl EditorApp {
                 use std::fmt::Write as _;
                 let _ = write!(status, " · {proposals} AI proposal(s) to review");
             }
+            let progress = ws.job_progress();
+            if let Some(item) = progress
+                .items
+                .iter()
+                .find(|item| item.lane == nara_editor_core::JobLane::IoBounded)
+            {
+                status = format!(
+                    "{} · {:.0}% · {} queued",
+                    item.label,
+                    item.progress * 100.,
+                    progress.queued_count
+                );
+            }
             if ws.session().has_autosave_recovery() {
                 status = "Autosave available · Recover or discard in Command Palette".into();
             }
@@ -513,6 +526,7 @@ impl EditorApp {
                     self.viewport.sync_workspace(ws);
                     self.dirty_panes = PANE_BITS_ALL;
                 }
+                self.viewport.sync_animation(ws, &self.inspector_panel);
                 self.viewport.tick_fly(input.delta_seconds);
                 let before = self.viewport.stats().rendered_frames;
                 rendered = self.viewport.render_if_needed(
@@ -623,12 +637,18 @@ impl EditorApp {
                         self.assets_panel.poll_thumbnails(&mut ui.store, ws);
                         self.assets_panel.upload_thumbnails(gpu);
                     }
-                    ANIMATION => self.inspector_panel.sync_timeline(
-                        &mut ui.store,
-                        ws,
-                        input.delta_seconds,
-                        force,
-                    ),
+                    ANIMATION => {
+                        let playing = self.inspector_panel.timeline_playing();
+                        self.inspector_panel.sync_timeline(
+                            &mut ui.store,
+                            ws,
+                            input.delta_seconds,
+                            force,
+                        );
+                        if playing || force {
+                            siblings.push(SCENE);
+                        }
+                    }
                     CONSOLE => {
                         self.console_panel
                             .sync(&mut ui.store, ws, self.console_floating, force)
@@ -637,7 +657,15 @@ impl EditorApp {
                 }
             }
         }
-        let redraw = if (id == ANIMATION && self.inspector_panel.timeline_playing())
+        let io_progress = id == STATUS_BAR
+            && self.workspace.as_ref().is_some_and(|ws| {
+                ws.job_progress()
+                    .items
+                    .iter()
+                    .any(|item| item.lane == nara_editor_core::JobLane::IoBounded)
+            });
+        let redraw = if io_progress
+            || (id == ANIMATION && self.inspector_panel.timeline_playing())
             || id == SCENE
                 && (self.viewport.has_requested_frames()
                     || self.viewport.flying()

@@ -979,6 +979,22 @@ fn exercise_reference_viewports(submission: SubmissionMode) {
                 phase_four::capture_compact(&mut app, &mut panes, &mut gpu, &mut text, &dir);
                 if mode == ViewportMode::TwoD {
                     let ws = app.workspace.as_mut().unwrap();
+                    let cell = ws.session().preview_scene().entities.iter()
+                        .find(|r| r.name == "Power cell B").unwrap().id;
+                    ws.select([cell]);
+                    ws.selected_asset = Some(VfsPath::new("cell-breathe.anim.ron").unwrap());
+                    let dock = &mut panes.animation.store;
+                    app.inspector_panel.sync_timeline(dock,ws,0.,true);
+                    crate::panels::set_str(dock,"nara.anim.time_input","800");
+                    app.inspector_panel.timeline_command("scrub",dock,ws);
+                    app.inspector_panel.sync_timeline(dock,ws,0.,true);
+                    app.viewport.sync_animation(ws,&app.inspector_panel);
+                    app.capture_workbench_composite_png(
+                        &mut panes, &mut gpu, &mut text, ANIMATION, &dir.join("relay_timeline.png"),
+                    ).unwrap();
+                    let ws = app.workspace.as_mut().unwrap();
+                    ws.selected_asset = None;
+                    app.viewport.sync_animation(ws,&app.inspector_panel);
                     let id = ws.session().preview_scene().entities.iter()
                         .find(|r| r.name == "Power cell A").unwrap().id;
                     ws.select([id]);

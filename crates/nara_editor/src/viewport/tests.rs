@@ -943,7 +943,11 @@ fn spatial_placement_rejects_images_and_batches_model_and_prefab() {
         let depth = ws.documents.undo_status(doc).depth;
         let cursor = viewport
             .camera_3d
-            .world_to_panel(Vec3::new(1.2, 0., 0.))
+            .world_to_panel(Vec3::new(
+                if name == "Model.glb" { 1.2 } else { 1.45 },
+                0.,
+                0.,
+            ))
             .unwrap()
             .0;
         assert!(
@@ -959,10 +963,14 @@ fn spatial_placement_rejects_images_and_batches_model_and_prefab() {
             .iter()
             .find(|r| r.id == entity)
             .unwrap();
-        assert_eq!(
-            placed.typed::<Transform3d>().unwrap().unwrap().translation,
-            Vec3::X
-        );
+        let transform = placed.typed::<Transform3d>().unwrap().unwrap();
+        if name == "Model.glb" {
+            assert_eq!(transform.translation, Vec3::X);
+        } else {
+            // The second drop hits the +X face of the first model's unit proxy.
+            assert_eq!(transform.translation, Vec3::X * 1.5);
+            assert!((transform.orientation() * Vec3::Y).abs_diff_eq(Vec3::X, 1e-5));
+        }
         assert_eq!(
             placed.typed::<ModelScene3dSource>().unwrap().is_some(),
             name == "Model.glb"
@@ -1313,6 +1321,23 @@ fn initial_async_model_load_frames_real_bounds_once() {
     };
     let large = load(20.);
     let larger = load(40.);
+    assert_eq!(large.models[&model].triangles.len(), 12);
+    let cached = PreviewAssets::load(
+        &doc,
+        &source,
+        &ProjectAssetDatabase::scan(
+            root.path(),
+            &[AssetSourcePath::new("assets").unwrap()],
+            AssetScanMode::ReadOnly,
+        )
+        .unwrap(),
+        &larger,
+    )
+    .unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &larger.models[&model].triangles,
+        &cached.models[&model].triangles
+    ));
     let revision = || PreviewStamp {
         document: EditorSession::new_untitled(id, ws.session().registry().clone())
             .unwrap()
@@ -1593,4 +1618,82 @@ fn tile_brush_captures_primary_and_secondary_and_rolls_back_focus_loss() {
         assert!(!ws.session().gesture_active());
     })
     .unwrap();
+}
+
+#[test]
+fn timeline_previews_relay_scale_only_in_the_viewport() {
+    use crate::{inspector::InspectorPanel, panels::set_str};
+    use nara_core::vfs::VfsPath;
+    let (_project, mut ws) = crate::workspace::fixture();
+    let original = ws.session().preview_scene().clone();
+    let id = original
+        .entities
+        .iter()
+        .find(|row| row.name == "Power cell B")
+        .unwrap()
+        .id;
+    ws.select([id]);
+    ws.selected_asset = Some(VfsPath::new("cell-breathe.anim.ron").unwrap());
+    let mut viewport = EditorViewport::new().unwrap();
+    let assets = PreviewAssets::load(
+        &original,
+        &DirAssetSource::new(ws.project.directory()).unwrap(),
+        ws.project.asset_database(),
+        ws.preview_assets(),
+    )
+    .unwrap();
+    viewport.sync_scene(&original, &assets, ws.preview_revision(), &[id]);
+    let mut panel = InspectorPanel::default();
+    let mut store = fret_data::DataStore::new();
+    InspectorPanel::seed_timeline(&mut store);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    let check =
+        |viewport: &mut EditorViewport, panel: &InspectorPanel, ws: &Workspace, expected: Vec2| {
+            viewport.sync_animation(ws, panel);
+            assert!(viewport.last_error.is_none(), "{:?}", viewport.last_error);
+            let affine = viewport.scene.world_affine(id).unwrap();
+            let scale = Vec2::new(
+                affine.matrix2.x_axis.length(),
+                affine.matrix2.y_axis.length(),
+            );
+            assert!(
+                scale.abs_diff_eq(expected, 1e-5),
+                "{scale:?} != {expected:?}"
+            );
+            assert_eq!(ws.session().preview_scene(), &original);
+            assert!(!ws.session().is_dirty());
+        };
+    set_str(&mut store, "nara.anim.time_input", "800");
+    panel.timeline_command("scrub", &mut store, &mut ws);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    check(&mut viewport, &panel, &ws, Vec2::splat(1.11));
+    panel.timeline_command("add", &mut store, &mut ws);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    set_str(&mut store, "nara.anim.value_input", "(1.30, 0.90)");
+    panel.timeline_command("value", &mut store, &mut ws);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    check(&mut viewport, &panel, &ws, Vec2::new(1.30, 0.90));
+    panel.timeline_command("undo", &mut store, &mut ws);
+    assert!(!panel.animation_pending());
+    check(&mut viewport, &panel, &ws, Vec2::splat(1.11));
+    panel.timeline_command("redo", &mut store, &mut ws);
+    panel.timeline_command("save", &mut store, &mut ws);
+    check(&mut viewport, &panel, &ws, Vec2::new(1.30, 0.90));
+    panel.timeline_command("play", &mut store, &mut ws);
+    panel.sync_timeline(&mut store, &ws, 0.8, false);
+    panel.timeline_command("play", &mut store, &mut ws);
+    check(&mut viewport, &panel, &ws, Vec2::splat(1.22));
+    panel.move_timeline_key(2, 168., &mut ws);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    assert_eq!(
+        panel.animation_preview(&ws).unwrap().2,
+        std::time::Duration::from_millis(400)
+    );
+    check(&mut viewport, &panel, &ws, Vec2::new(1.30, 0.90));
+    panel.timeline_command("undo", &mut store, &mut ws);
+    panel.timeline_command("cancel", &mut store, &mut ws);
+    check(&mut viewport, &panel, &ws, Vec2::ONE);
+    ws.selected_asset = None;
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    check(&mut viewport, &panel, &ws, Vec2::ONE);
 }

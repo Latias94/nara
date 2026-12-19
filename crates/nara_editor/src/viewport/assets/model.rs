@@ -23,6 +23,7 @@ pub(in crate::viewport) struct PreparedModel {
     pub materials: HashMap<AssetProductRef, Material3dAsset>,
     pub images: HashMap<AssetProductRef, ImageAsset>,
     pub bounds: Aabb3d,
+    pub triangles: Arc<[[Vec3; 3]]>,
 }
 
 struct Companion {
@@ -407,6 +408,7 @@ impl PreparedModel {
             .collect::<Result<_>>()?;
         let globals = global_poses(&model, &transforms);
         let mut bounds: Option<Aabb3d> = None;
+        let mut pick_triangles = Vec::new();
         let mut skins = Vec::with_capacity(nodes.len());
         for (node, global) in nodes.iter().zip(&globals) {
             let transform = global.context("missing node pose")?;
@@ -458,6 +460,7 @@ impl PreparedModel {
                     transform,
                     weights,
                     skin.as_ref().map(|(_, pose)| pose),
+                    &mut pick_triangles,
                 )?;
                 bounds = Some(bounds.map_or(part, |b| b.union(part)));
             }
@@ -475,6 +478,7 @@ impl PreparedModel {
             convex_hulls,
             materials,
             images,
+            triangles: pick_triangles.into(),
             bounds: bounds.context("model has no mesh geometry")?,
         }))
     }
@@ -485,6 +489,7 @@ fn posed_bounds(
     transform: Affine3A,
     weights: &[f32],
     skin: Option<&SkinnedMesh>,
+    triangles: &mut Vec<[Vec3; 3]>,
 ) -> Result<Aabb3d> {
     let mut positions = std::borrow::Cow::Borrowed(mesh.positions());
     for (target, &weight) in mesh.morph_targets().iter().zip(weights) {
@@ -519,6 +524,14 @@ fn posed_bounds(
                     sum + skin.joint_matrices()[joint as usize].transform_point3(*p) * weight
                 },
             );
+        }
+    }
+    // Cache the same node, morph and skin pose used for the preview bounds.
+    if mesh.topology() == MeshTopology::TriangleList {
+        let mut indices = mesh.indices().iter();
+        while let (Some(a), Some(b), Some(c)) = (indices.next(), indices.next(), indices.next()) {
+            triangles
+                .push([a, b, c].map(|index| transform.transform_point3(positions[index as usize])));
         }
     }
     Aabb3d::from_points(positions.iter().map(|p| transform.transform_point3(*p)))
