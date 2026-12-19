@@ -370,6 +370,16 @@ path = "examples/neon_swarm_2d/main.rs"
 required-features = ["render-2d", "physics-2d", "nav-2d", "desktop-winit", "debug-hud"]
 
 [[example]]
+name = "rollback_arena_2d"
+path = "examples/rollback_arena_2d/main.rs"
+required-features = ["desktop-winit", "render-2d", "physics-2d", "net-rollback", "debug-hud"]
+
+[[example]]
+name = "lantern_citadel_3d"
+path = "examples/lantern_citadel_3d/main.rs"
+required-features = ["desktop-winit", "world-3d", "debug-hud"]
+
+[[example]]
 name = "windowed_clear"
 required-features = ["desktop-winit", "render-wgpu"]
 
