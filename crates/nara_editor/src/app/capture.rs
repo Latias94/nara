@@ -214,6 +214,7 @@ pub(super) fn compose(
             work.y + work.height,
             size[1] - work.y - work.height,
         ),
+        (OVERLAY, &mut panes.overlay, 0., size[1]),
     ] {
         let input =
             SurfaceFrameInput::new(ui.root, ViewportMetrics::new([size[0], height]), 1., 0.);
@@ -221,6 +222,9 @@ pub(super) fn compose(
         ui.step_with_app(id, input, text, app)?;
         let bounds = Rect::new(0., y, size[0], height);
         append_surface(&mut list, ui.draw_list(), bounds, bounds)?;
+        if id == HEADER {
+            app.align_menu(ui);
+        }
     }
     titles.clear(text);
     Ok(list)

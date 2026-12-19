@@ -42,11 +42,20 @@ impl Workspace {
     }
 
     pub fn save(&mut self, drafts: usize) -> WorkspaceSaveSummary {
+        self.save_selected(drafts, None)
+    }
+
+    pub(crate) fn save_selected(
+        &mut self,
+        drafts: usize,
+        active: Option<DocumentId>,
+    ) -> WorkspaceSaveSummary {
         let selected = self.selected_asset_id();
-        let summary = self.documents.save_path_backed(
+        let summary = self.documents.save_selected(
             &mut self.project,
             |id| self.tabs.iter().find(|tab| tab.id == id)?.opened_asset,
             drafts,
+            active,
         );
         if summary.asset_paths_changed {
             self.update_asset_browser(selected);
@@ -113,6 +122,8 @@ impl Workspace {
             self.documents
                 .save_scene_copy(&mut self.project, old, new_id, path)?;
         self.tabs[self.active_tab].id = new_id;
+        self.reconcile_stage();
+        self.bind_autosave(new_id);
         self.bind_saved_scene(self.active_tab, path, asset, summary);
         Ok(())
     }
@@ -179,6 +190,7 @@ impl Workspace {
         self.active_tab =
             (self.active_tab - usize::from(index < self.active_tab)).min(self.tabs.len() - 1);
         self.request_preview_assets();
+        self.reconcile_stage();
         self.info("Discarded Untitled");
         Ok(())
     }

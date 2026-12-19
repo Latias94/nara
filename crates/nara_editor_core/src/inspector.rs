@@ -121,6 +121,17 @@ impl EditorRegistry {
         self.catalog.components().iter()
     }
 
+    /// Rebuild the schema catalog while retaining tools registered for this project.
+    pub fn with_schemas(
+        &self,
+        engine: impl IntoIterator<Item = ComponentSchema>,
+        project: ComponentSchemaCatalog,
+    ) -> Result<Self, EditorRegistryError> {
+        let mut refreshed = Self::new(engine, project)?;
+        refreshed.extensions = self.extensions.clone();
+        Ok(refreshed)
+    }
+
     pub fn catalog(&self) -> &ComponentSchemaCatalog {
         &self.catalog
     }

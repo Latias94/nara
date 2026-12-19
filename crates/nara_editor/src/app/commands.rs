@@ -43,7 +43,7 @@ impl EditorApp {
         if spatial && cmd_id == TOOL_BRUSH {
             return false;
         }
-        if !action.enabled(self.workspace.as_ref(), self.inspector_panel.has_drafts())
+        if !action.enabled(self.workspace.as_ref(), &self.inspector_panel)
             || (self.viewport.dragging()
                 && matches!(
                     action.command,
@@ -84,9 +84,18 @@ impl EditorApp {
                 self.palette_open = true;
                 changed = true;
             }
-            Command::Save => {
+            Command::Save | Command::SaveAll => {
                 if let Some(ws) = &mut self.workspace {
-                    ws.save(self.inspector_panel.draft_count());
+                    let all = cmd_id == CMD_SAVE_ALL;
+                    let target = self.inspector_panel.undo_target(ws);
+                    if let Err(error) = self.inspector_panel.save_assets(ws, all) {
+                        ws.warn(format!("Save failed · {error}"));
+                    } else if all || target == crate::inspector::UndoTarget::Scene {
+                        ws.save_selected(
+                            self.inspector_panel.unapplied_count(),
+                            (!all).then_some(ws.active_tab().id),
+                        );
+                    }
                     changed = true;
                 }
             }
@@ -104,14 +113,9 @@ impl EditorApp {
                 self.show_file_dialog(file_action);
                 changed = true;
             }
-            Command::Undo => {
+            Command::Undo | Command::Redo => {
                 if let Some(ws) = &mut self.workspace {
-                    changed = ws.undo();
-                }
-            }
-            Command::Redo => {
-                if let Some(ws) = &mut self.workspace {
-                    changed = ws.redo();
+                    changed = self.inspector_panel.step_history(ws, cmd_id == CMD_REDO);
                 }
             }
             Command::CreateEntity

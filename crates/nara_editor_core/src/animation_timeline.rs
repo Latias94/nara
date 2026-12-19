@@ -64,6 +64,8 @@ pub enum AnimationTimelineError {
     InvalidBinding,
     #[error("the animation path has no filename")]
     MissingFilename,
+    #[error("asset changed on disk: {0}. Revert to reload it before saving")]
+    ExternalModification(PathBuf),
     #[cfg(any(unix, windows))]
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -297,6 +299,8 @@ impl Binding {
 
 pub struct AnimationTimelineSession {
     path: PathBuf,
+    #[cfg(any(unix, windows))]
+    baseline: Option<crate::asset_baseline::AssetBaseline>,
     source: PropertyAnimationClip,
     saved: PropertyAnimationClip,
     current: PropertyAnimationClip,
@@ -322,13 +326,12 @@ impl AnimationTimelineSession {
         for value in clip.markers() {
             doc.add_marker(markers, marker(value)?)?;
         }
-        // Hidden discrete payloads keep clip settings and navigation in the
-        // same history as the curves, without adding rows to the snapshot.
+        // Clip settings and track selection share the curve history. The
+        // playhead belongs to the view, even when an edit moves it.
         let mut settings = DiscreteTrack::default();
         settings.insert_key(Tick::ZERO, PayloadId(clip.duration().as_nanos() as u64))?;
         settings.insert_key(Tick::new(1), PayloadId(clip.mode() as u64))?;
         settings.insert_key(Tick::new(2), PayloadId(0))?;
-        settings.insert_key(Tick::new(3), PayloadId(0))?;
         let settings = doc.add_track(None, TrackKind::Discrete(settings))?;
         doc.set_track_properties(
             settings,
@@ -339,6 +342,8 @@ impl AnimationTimelineSession {
         )?;
         Ok(Self {
             path: path.into(),
+            #[cfg(any(unix, windows))]
+            baseline: None,
             selected: (!bindings.is_empty()).then_some(0),
             playhead_ms: 0,
             source: clip.clone(),
@@ -355,18 +360,19 @@ impl AnimationTimelineSession {
     #[cfg(any(unix, windows))]
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let bytes = nara_core::vfs::open_and_read_bounded(
+        let (baseline, bytes) = crate::asset_baseline::AssetBaseline::read(
             path,
             nara_animation::MAX_PROPERTY_ANIMATION_SOURCE_BYTES,
         )?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        Self::new(path, PropertyAnimationClip::from_ron(text)?)
+        let mut session = Self::new(path, PropertyAnimationClip::from_ron(text)?)?;
+        session.baseline = Some(baseline);
+        Ok(session)
     }
 
     #[cfg(any(unix, windows))]
     pub fn save(&mut self) -> Result<()> {
-        use std::io::Write as _;
         let clip = self.to_clip()?;
         let text = clip.to_ron()?;
         let name = self
@@ -374,17 +380,18 @@ impl AnimationTimelineSession {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(Error::MissingFilename)?;
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let directory = nara_core::fs::SafeDir::open_root(parent)?;
-        let mut staged = directory.stage_file(true)?;
-        staged.file().write_all(text.as_bytes())?;
-        staged.file().sync_all()?;
-        staged.publish(name, true)?;
-        directory.sync_entries()?;
+        crate::asset_baseline::AssetBaseline::publish(
+            &mut self.baseline,
+            &self.path,
+            name,
+            text.as_bytes(),
+        )
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound => {
+                Error::ExternalModification(self.path.clone())
+            }
+            _ => Error::Io(error),
+        })?;
         self.saved = clip;
         self.dirty = false;
         Ok(())
@@ -396,6 +403,11 @@ impl AnimationTimelineSession {
     }
 
     pub fn revert(&mut self) -> Result<()> {
+        #[cfg(any(unix, windows))]
+        if self.baseline.is_some() {
+            *self = Self::open(&self.path)?;
+            return Ok(());
+        }
         *self = Self::new(self.path.clone(), self.saved.clone())?;
         Ok(())
     }
@@ -531,7 +543,7 @@ impl AnimationTimelineSession {
         self.dirty = self.current != self.saved;
         let settings = self.settings()?.payloads();
         let selected = settings[2].0 as usize;
-        self.playhead_ms = settings[3].0;
+        self.playhead_ms = self.playhead_ms.min(self.duration_ms());
         self.selected = (!self.bindings.is_empty()).then_some(selected);
         Ok(true)
     }
@@ -627,26 +639,24 @@ impl AnimationTimelineSession {
         Ok(PropertyAnimationClip::new(duration, mode, tracks, markers)?)
     }
 
-    /// Commit one undoable operation. Navigation alone never dirties the clip.
+    /// Commit one edit or scrub the playhead without affecting content history.
     pub fn apply(&mut self, command: AnimationTimelineCommand) -> Result<bool> {
         use AnimationTimelineCommand as Cmd;
+        use std::borrow::Cow;
         let mut selected = self.selected;
         let mut playhead = self.playhead_ms;
         let mut ops = Vec::new();
         let mut duration = self.current.duration();
         let mut mode = self.mode();
-        let mut tracks = self.current.tracks().to_vec();
-        let mut markers = self.current.markers().to_vec();
+        let mut tracks = Cow::Borrowed(self.current.tracks());
+        let mut markers = Cow::Borrowed(self.current.markers());
         let label = match command {
             Cmd::SelectTrack(index) => {
                 self.track(index)?;
                 selected = Some(index);
                 "Select track"
             }
-            Cmd::SetPlayheadMs(ms) => {
-                playhead = ms;
-                "Move playhead"
-            }
+            Cmd::SetPlayheadMs(ms) => return Ok(self.seek(ms)),
             Cmd::SetPlaybackMode(value) => {
                 mode = value;
                 "Change playback mode"
@@ -687,7 +697,7 @@ impl AnimationTimelineSession {
                         "Insert key"
                     }
                 };
-                tracks[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
+                tracks.to_mut()[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
                 label
             }
             Cmd::RemoveKey {
@@ -699,7 +709,7 @@ impl AnimationTimelineSession {
                     return Err(Error::MissingKey(key_index));
                 }
                 keys.remove(key_index);
-                tracks[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
+                tracks.to_mut()[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
                 "Remove key"
             }
             Cmd::CycleKeyEasing {
@@ -719,7 +729,7 @@ impl AnimationTimelineSession {
                     Easing::CubicIn => Easing::Step,
                     _ => Easing::Linear,
                 };
-                tracks[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
+                tracks.to_mut()[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
                 "Cycle key easing"
             }
             Cmd::AddMarker { time_ms, name } => {
@@ -730,7 +740,7 @@ impl AnimationTimelineSession {
                     track: self.markers,
                     marker: marker(&value)?,
                 });
-                markers.push(value);
+                markers.to_mut().push(value);
                 duration = duration.max(time);
                 "Add marker"
             }
@@ -745,22 +755,21 @@ impl AnimationTimelineSession {
                     track: self.markers,
                     id: found.id,
                 });
-                markers.remove(index);
+                markers.to_mut().remove(index);
                 "Remove marker"
             }
         };
         check_time(duration)?;
-        let next = PropertyAnimationClip::new(duration, mode, tracks, markers)?;
-        playhead = playhead.min(millis(duration));
-        if next == self.current && selected == self.selected && playhead == self.playhead_ms {
-            return Ok(false);
+        let next =
+            PropertyAnimationClip::new(duration, mode, tracks.into_owned(), markers.into_owned())?;
+        if next == self.current && selected == self.selected {
+            return Ok(self.seek(playhead));
         }
         let settings = self.settings()?;
         let values = [
             duration.as_nanos() as u64,
             mode as u64,
             selected.unwrap_or_default() as u64,
-            playhead,
         ];
         for (index, payload) in values.into_iter().enumerate() {
             if settings.payloads()[index].0 != payload {
@@ -777,8 +786,13 @@ impl AnimationTimelineSession {
         self.dirty = next != self.saved;
         self.current = next;
         self.selected = selected;
-        self.playhead_ms = playhead;
+        self.seek(playhead);
         Ok(true)
+    }
+
+    fn seek(&mut self, ms: u64) -> bool {
+        let next = ms.min(self.duration_ms());
+        std::mem::replace(&mut self.playhead_ms, next) != next
     }
 
     fn track(&self, index: usize) -> Result<&PropertyTrack> {
@@ -918,7 +932,7 @@ mod tests {
         assert!(editor.undo().unwrap());
         assert_eq!(editor.duration_ms(), 1000);
         assert!(!editor.is_dirty());
-        assert_eq!(editor.playhead_ms(), 0);
+        assert_eq!(editor.playhead_ms(), editor.duration_ms());
         assert_eq!(editor.redo_label(), Some("Insert key"));
         assert!(editor.apply(upsert(f32::NAN)).is_err());
         assert!(editor.apply(SetDurationMs(100)).is_err());
@@ -949,16 +963,16 @@ mod tests {
     }
 
     #[test]
-    fn navigation_is_undoable_without_dirtying_the_clip() {
+    fn scrubbing_skips_history_and_preserves_redo() {
         let mut editor = session();
         editor.apply(SelectTrack(1)).unwrap();
         editor.apply(SetPlayheadMs(3000)).unwrap();
         assert_eq!(editor.playhead_ms(), 1000);
         assert_eq!(editor.selected_track_index(), Some(1));
         assert!(!editor.is_dirty());
-        editor.undo().unwrap();
-        assert_eq!(editor.playhead_ms(), 0);
-        editor.undo().unwrap();
+        assert!(editor.undo().unwrap());
+        assert!(!editor.can_undo());
+        editor.apply(SetPlayheadMs(300)).unwrap();
         assert_eq!(editor.selected_track_index(), Some(0));
         editor.redo().unwrap();
         assert_eq!(editor.selected_track_index(), Some(1));

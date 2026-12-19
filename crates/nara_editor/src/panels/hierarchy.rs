@@ -14,6 +14,15 @@ use crate::workspace::{JobStatus, OutlinerLensKind, Workspace};
 pub const HIERARCHY_DRAG_KIND: i64 = 0x4E41_5248;
 const MAX_VISIBLE_ROWS: usize = 200;
 
+fn matches_filter(row: &OutlinerRow<'_>, filter: &str) -> bool {
+    match row {
+        OutlinerRow::PrefabSource(item) if !filter.is_empty() => {
+            item.name.to_lowercase().contains(filter) || item.asset.to_string().contains(filter)
+        }
+        _ => true,
+    }
+}
+
 #[derive(Default)]
 struct PageStart {
     cursor: Option<OutlinerCursor>,
@@ -126,12 +135,68 @@ impl HierarchyPanel {
     ) -> Vec<EntityUuid> {
         let mut selection = nara_editor_core::SelectionState::default();
         selection.replace(anchor);
+        self.select_range(&mut selection, clicked);
+        selection.entities().to_vec()
+    }
+
+    pub(crate) fn select_range(
+        &self,
+        selection: &mut nara_editor_core::SelectionState,
+        clicked: EntityUuid,
+    ) {
+        if selection
+            .anchor()
+            .is_none_or(|anchor| self.visible_order().contains(&anchor))
+            && self.visible_order().contains(&clicked)
+        {
+            selection.select(
+                clicked,
+                nara_editor_core::SelectionMode::Range,
+                self.visible_order(),
+            );
+            return;
+        }
+        let mut order = Vec::new();
+        if let (Some((_, snapshot)), Some(query)) = (&self.snapshot, &self.query)
+            && self.last_lens != OutlinerLensKind::Remote
+        {
+            let filter = self.last_query.to_lowercase();
+            let mut cursor = None;
+            loop {
+                let page = snapshot
+                    .page(
+                        query,
+                        OutlinerScanBudget {
+                            max_scanned_entities: NonZeroUsize::new(1024).unwrap(),
+                        },
+                        cursor.as_ref(),
+                    )
+                    .expect("cached query and snapshot");
+                order.extend(
+                    page.rows
+                        .into_iter()
+                        .filter(|row| matches_filter(row, &filter))
+                        .filter_map(|row| match row {
+                            OutlinerRow::SpatialTree(item) => Some(item.entity),
+                            OutlinerRow::PrefabSource(item) => Some(item.instance),
+                            _ => None,
+                        }),
+                );
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
         selection.select(
             clicked,
             nara_editor_core::SelectionMode::Range,
-            self.visible_order(),
+            if order.is_empty() {
+                self.visible_order()
+            } else {
+                &order
+            },
         );
-        selection.entities().to_vec()
     }
 
     pub fn turn_page(&mut self, forward: bool) -> bool {
@@ -210,16 +275,55 @@ impl HierarchyPanel {
         let state = workspace.session().selection();
         let selection = state.entities();
         let rebuild = self.snapshot.as_ref().is_none_or(|(key, _)| *key != stamp);
+        // Cursors are bound to a specific snapshot. Replay the previous scan
+        // boundaries against the new snapshot when the query has not changed.
+        let same_query = self.last_lens == workspace.outliner_lens
+            && self.last_query == query
+            && self.folds == workspace.hierarchy
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|(key, _)| key.id == stamp.id);
         if rebuild {
             self.snapshot = Some((stamp, workspace.outliner_snapshot()));
         }
-        if rebuild
-            || self.last_lens != workspace.outliner_lens
-            || self.last_query != query
-            || self.folds != workspace.hierarchy
-        {
-            self.query = Some(OutlinerQuery::new(workspace.outliner_lens(query)));
-            self.pages.clear();
+        if rebuild || !same_query {
+            let prepared = OutlinerQuery::new(workspace.outliner_lens(query));
+            if same_query && !remote {
+                let snapshot = &self.snapshot.as_ref().unwrap().1;
+                let mut scanned = 0;
+                let mut cursor = None;
+                let mut matched = 0;
+                let filter = query.to_lowercase();
+                self.pages.retain_mut(|start| {
+                    if scanned > 0 && cursor.is_none() {
+                        return false;
+                    }
+                    let page = snapshot
+                        .page(
+                            &prepared,
+                            OutlinerScanBudget {
+                                max_scanned_entities: NonZeroUsize::new(start.scanned - scanned)
+                                    .unwrap(),
+                            },
+                            cursor.as_ref(),
+                        )
+                        .expect("fresh snapshot cursor");
+                    scanned = start.scanned;
+                    matched += page
+                        .rows
+                        .iter()
+                        .filter(|row| matches_filter(row, &filter))
+                        .count();
+                    start.matched = matched;
+                    cursor = page.next_cursor;
+                    start.cursor.clone_from(&cursor);
+                    cursor.is_some()
+                });
+            } else {
+                self.pages.clear();
+            }
+            self.query = Some(prepared);
             self.folds = workspace.hierarchy.clone();
         } else if !self.page_changed && self.last_remote == remote_state {
             if self.filter_revision != state.filter_revision() || self.last_selection != selection {
@@ -306,11 +410,7 @@ impl HierarchyPanel {
             scanned += page.scanned_entities;
             cursor = page.next_cursor;
             for row in page.rows {
-                if let OutlinerRow::PrefabSource(item) = row
-                    && !filter.is_empty()
-                    && !item.name.to_lowercase().contains(&filter)
-                    && !item.asset.to_string().contains(&filter)
-                {
+                if !matches_filter(&row, &filter) {
                     continue;
                 }
                 if let Some(fields) = &fields {

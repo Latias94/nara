@@ -12,7 +12,7 @@ use crate::panels::get_str;
 #[derive(Default)]
 pub(super) struct AnimationInspector {
     pub(super) editor: Option<AnimationTimelineSession>,
-    selection: Option<VfsPath>,
+    pub(super) selection: Option<VfsPath>,
     revision: u64,
     pub(super) error: String,
     pub(super) refresh: bool,

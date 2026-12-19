@@ -7,7 +7,7 @@ use super::{InspectorPanel, Workspace, list, obj, set_bool, set_str, set_value};
 #[derive(Default)]
 pub(super) struct FlipbookInspector {
     pub(super) editor: Option<FlipbookEditorSession>,
-    selection: Option<VfsPath>,
+    pub(super) selection: Option<VfsPath>,
     revision: u64,
     pub(super) refresh: bool,
     pub(super) error: String,
@@ -134,13 +134,18 @@ impl FlipbookInspector {
             "redo" => {
                 editor.redo();
             }
-            "save" => {
-                if let Err(error) = editor.save() {
+            "save" | "revert" => {
+                self.error.clear();
+                let result = if action == "save" {
+                    editor.save()
+                } else {
+                    editor.try_revert()
+                };
+                if let Err(error) = result {
                     self.error = error.to_string();
                     ws.warn(&self.error);
                 }
             }
-            "revert" => editor.revert(),
             _ => {}
         }
     }

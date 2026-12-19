@@ -29,6 +29,7 @@ pub(super) struct CommandHistory {
 pub(super) struct HistoryEntry {
     // Rebase each pending step from the command that originally created it.
     intent: Arc<ScenePatch>,
+    label: String,
     #[cfg(any(unix, windows))]
     rebased: Option<Arc<ScenePatch>>,
     pub(super) pair: Option<HistoryPair>,
@@ -44,11 +45,11 @@ impl HistoryEntry {
         &self.intent
     }
 
-    pub(super) fn label(&self) -> &'static str {
+    pub(super) fn label(&self) -> &str {
         if self.pair.is_some() {
             "Apply Prefab Override"
         } else {
-            self.patch().label()
+            &self.label
         }
     }
 
@@ -159,6 +160,7 @@ impl CommandHistory {
         self.entries.insert(
             self.cursor,
             HistoryEntry {
+                label: patch.label(),
                 intent: Arc::new(patch),
                 #[cfg(any(unix, windows))]
                 rebased: None,
@@ -287,35 +289,62 @@ impl ScenePatch {
             ..Default::default()
         }
     }
-    pub(super) fn label(&self) -> &'static str {
+    fn label(&self) -> String {
         if let Some(tiles) = &self.tiles {
             return if tiles.value == 0 {
                 "Erase Tiles"
             } else {
                 "Paint Tiles"
-            };
+            }
+            .into();
         }
-        match self.before.len().cmp(&self.after.len()) {
-            std::cmp::Ordering::Less => "Create Entities",
-            std::cmp::Ordering::Greater => "Delete Entities",
-            _ if self.before.is_empty() => "Edit Assets",
-            _ if self
-                .before
-                .iter()
-                .zip(&self.after)
-                .any(|(a, b)| a.parent != b.parent) =>
-            {
-                "Reparent Entities"
+        match (self.before.as_slice(), self.after.as_slice()) {
+            ([], []) => "Edit Assets".into(),
+            ([], [row]) => format!("Create {:?}", row.name),
+            ([row], []) => format!("Delete {:?}", row.name),
+            ([old], [new]) if old.parent != new.parent => format!("Reparent {:?}", new.name),
+            ([old], [new]) if old.name != new.name => {
+                format!("Rename {:?} -> {:?}", old.name, new.name)
             }
-            _ if self
-                .before
-                .iter()
-                .zip(&self.after)
-                .any(|(a, b)| a.name != b.name) =>
-            {
-                "Rename Entity"
+            ([old], [new]) => {
+                let component = new
+                    .components
+                    .iter()
+                    .find(|(id, record)| old.components.get(id) != Some(record))
+                    .map(|(id, _)| id)
+                    .or_else(|| {
+                        old.components
+                            .keys()
+                            .find(|id| !new.components.contains_key(id))
+                    });
+                if let Some(id) = component {
+                    let name = id.as_str().rsplit('.').next().unwrap_or(id.as_str());
+                    if matches!(name, "Transform2d" | "Transform3d")
+                        && let (Some(a), Some(b)) = (
+                            old.components.get(id).and_then(|v| v.value()),
+                            new.components.get(id).and_then(|v| v.value()),
+                        )
+                    {
+                        for (field, action) in [
+                            ("translation", "Move"),
+                            ("rotation", "Rotate"),
+                            ("scale", "Scale"),
+                        ] {
+                            if a.get(field) != b.get(field) {
+                                return format!("{action} {:?}", new.name);
+                            }
+                        }
+                    }
+                    return format!("Edit {name} on {:?}", new.name);
+                }
+                format!("Edit {:?}", new.name)
             }
-            _ => "Edit Components",
+            (before, after) if before.len() < after.len() => "Create Entities".into(),
+            (before, after) if before.len() > after.len() => "Delete Entities".into(),
+            (before, after) if before.iter().zip(after).any(|(a, b)| a.parent != b.parent) => {
+                "Reparent Entities".into()
+            }
+            _ => "Edit Components".into(),
         }
     }
 

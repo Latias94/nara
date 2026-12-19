@@ -2,6 +2,8 @@
 
 pub mod actions;
 pub mod animation_timeline;
+#[cfg(any(unix, windows))]
+mod asset_baseline;
 pub use animation_timeline::{
     AnimationKeySummary, AnimationMarkerSummary, AnimationTimelineCommand, AnimationTimelineError,
     AnimationTimelineSession, AnimationTrackSummary, ns_to_tick, tick_to_ns,

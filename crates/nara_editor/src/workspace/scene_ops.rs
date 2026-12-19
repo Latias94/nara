@@ -248,10 +248,11 @@ impl Workspace {
     }
 
     pub fn reparent_entity(&mut self, child: EntityUuid, parent: Option<EntityUuid>) -> bool {
-        if !self.apply(EditorCommand::Reparent {
-            entities: vec![child],
-            parent,
-        }) {
+        self.reparent(vec![child], parent)
+    }
+
+    fn reparent(&mut self, entities: Vec<EntityUuid>, parent: Option<EntityUuid>) -> bool {
+        if !self.apply(EditorCommand::Reparent { entities, parent }) {
             return false;
         }
         if let Some(id) = parent
@@ -264,11 +265,7 @@ impl Workspace {
 
     pub fn unparent_selection(&mut self) -> bool {
         let entities = self.session().selection().entities().to_vec();
-        !entities.is_empty()
-            && self.apply(EditorCommand::Reparent {
-                entities,
-                parent: None,
-            })
+        !entities.is_empty() && self.reparent(entities, None)
     }
 
     pub fn parent_to_previous_sibling(&mut self) -> bool {
@@ -303,10 +300,7 @@ impl Workspace {
         else {
             return false;
         };
-        self.apply(EditorCommand::Reparent {
-            entities: self.session().selection().entities().to_vec(),
-            parent: Some(parent),
-        })
+        self.reparent(self.session().selection().entities().to_vec(), Some(parent))
     }
 
     pub fn set_visibility(&mut self, visibility: Visibility) -> bool {

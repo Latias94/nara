@@ -33,6 +33,7 @@ struct Workbench {
     header: HostedSurface,
     assets: HostedSurface,
     scene: HostedSurface,
+    overlay: HostedSurface,
     status: HostedSurface,
     inspector: HostedSurface,
     hierarchy: HostedSurface,
@@ -60,6 +61,7 @@ impl Workbench {
             header: surfaces.header,
             assets: surfaces.assets,
             scene: surfaces.scene,
+            overlay: surfaces.overlay,
             status: surfaces.status_bar,
             inspector: surfaces.inspector,
             hierarchy: surfaces.hierarchy,
@@ -76,6 +78,16 @@ impl Workbench {
     fn frame(&mut self) {
         self.app.sync_chrome(STATUS_BAR, &mut self.status.store);
         self.app.sync_scene_pane(&mut self.scene.store);
+        self.app.sync_overlay(&mut self.overlay.store);
+        let input = SurfaceFrameInput::new(
+            self.overlay.root,
+            ViewportMetrics::new([800., 600.]),
+            1.,
+            0.,
+        );
+        self.overlay
+            .step_with_app(OVERLAY, input, &mut self.text, &mut self.app)
+            .unwrap();
         let input = self.frame_input();
         self.scene
             .step_with_app(SCENE, input, &mut self.text, &mut self.app)
@@ -92,6 +104,33 @@ impl Workbench {
     }
 
     fn dispatch(&mut self, event: InputEvent) -> InputResponse {
+        if self.app.open_menu.is_some()
+            || self.app.palette_open
+            || self.app.pending_close.is_some()
+            || self.app.file_dialog.is_some()
+            || self.app.proposal_review.is_some()
+            || self.app.inspector_panel.pending_prefab_apply.is_some()
+            || self
+                .app
+                .workspace
+                .as_ref()
+                .is_none_or(|ws| ws.post_play_review_open)
+        {
+            let input = SurfaceFrameInput::new(
+                self.overlay.root,
+                ViewportMetrics::new([800., 600.]),
+                1.,
+                0.,
+            );
+            return dispatch_pane(
+                &mut self.app,
+                &mut self.overlay,
+                &mut self.text,
+                OVERLAY,
+                input,
+                event,
+            );
+        }
         let input = self.frame_input();
         dispatch_pane(
             &mut self.app,
@@ -104,8 +143,13 @@ impl Workbench {
     }
 
     fn click(&mut self, key: &str) {
-        let node = find_key(&self.scene, key).unwrap();
-        let bounds = self.scene.tree.bounds(node).unwrap();
+        let surface = if find_key(&self.overlay, key).is_ok() {
+            &self.overlay
+        } else {
+            &self.scene
+        };
+        let node = find_key(surface, key).unwrap();
+        let bounds = surface.tree.bounds(node).unwrap();
         let point = [
             bounds.x + bounds.width * 0.5,
             bounds.y + bounds.height * 0.5,
@@ -141,7 +185,7 @@ impl Workbench {
         self.dispatch(InputEvent::KeyUp { stroke });
         self.dispatch(InputEvent::TextCommit(path.into()));
         self.frame();
-        assert_eq!(get_str(&self.scene.store, "nara.file.path"), Some(path));
+        assert_eq!(get_str(&self.overlay.store, "nara.file.path"), Some(path));
         self.click("file-confirm");
     }
 
@@ -228,7 +272,7 @@ fn click_pane(
 }
 
 #[test]
-fn header_routes_menus_and_palette_to_scene() {
+fn header_routes_menus_and_palette_to_overlay() {
     with_workbench_stack(|| {
         let project = copy_vault_project();
         let mut text = editor_text_cache(false);
@@ -254,15 +298,19 @@ fn header_routes_menus_and_palette_to_scene() {
             PointerButton::Primary,
         );
         assert!(app.open_menu.is_some());
-        app.sync_scene_pane(&mut panes.scene.store);
-        let input =
-            SurfaceFrameInput::new(panes.scene.root, ViewportMetrics::new([800., 600.]), 1., 0.);
+        app.sync_overlay(&mut panes.overlay.store);
+        let input = SurfaceFrameInput::new(
+            panes.overlay.root,
+            ViewportMetrics::new([800., 600.]),
+            1.,
+            0.,
+        );
         panes
-            .scene
-            .step_with_app(SCENE, input, &mut text, &mut app)
+            .overlay
+            .step_with_app(OVERLAY, input, &mut text, &mut app)
             .unwrap();
-        let panel = find_key(&panes.scene, "menu-panel").unwrap();
-        assert!(panes.scene.tree.bounds(panel).unwrap().height > 38.);
+        let panel = find_key(&panes.overlay, "menu-panel").unwrap();
+        assert!(panes.overlay.tree.bounds(panel).unwrap().height > 38.);
         click_pane(
             &mut app,
             &mut panes.header,
@@ -272,12 +320,12 @@ fn header_routes_menus_and_palette_to_scene() {
             PointerButton::Primary,
         );
         assert!(app.palette_open && app.open_menu.is_none());
-        app.sync_scene_pane(&mut panes.scene.store);
+        app.sync_overlay(&mut panes.overlay.store);
         panes
-            .scene
-            .step_with_app(SCENE, input, &mut text, &mut app)
+            .overlay
+            .step_with_app(OVERLAY, input, &mut text, &mut app)
             .unwrap();
-        assert!(find_key(&panes.scene, "studio_command_palette_panel").is_ok());
+        assert!(find_key(&panes.overlay, "studio_command_palette_panel").is_ok());
     })
     .unwrap();
 }
@@ -455,7 +503,7 @@ fn save_shortcut_and_project_switch_handle_clean_and_dirty_untitled_tabs() {
         editor.command(CMD_OPEN_PROJECT);
         editor.file_path(other.path().to_str().unwrap());
         assert!(editor.app.pending_close.is_some());
-        assert!(find_key(&editor.scene, "save-close").is_err());
+        assert!(find_key(&editor.overlay, "save-close").is_err());
         editor.click("close-cancel");
         assert!(editor.workspace().has_dirty_untitled());
 
@@ -518,7 +566,7 @@ fn project_switch_reviews_live_changes_then_saves_captured_authoring_edits() {
 
         assert!(editor.app.open_project_dir(destination.path()));
         editor.frame();
-        assert!(find_key(&editor.scene, "save-close").is_err());
+        assert!(find_key(&editor.overlay, "save-close").is_err());
         editor.click("close-cancel");
         assert_eq!(editor.workspace().live_deltas.len(), 1);
         assert!(editor.app.open_project_dir(destination.path()));
@@ -528,7 +576,7 @@ fn project_switch_reviews_live_changes_then_saves_captured_authoring_edits() {
         assert!(editor.workspace().session().is_dirty());
         assert!(editor.workspace().live_deltas.is_empty());
         assert_eq!(
-            get_str(&editor.scene.store, "nara.close.save_label"),
+            get_str(&editor.overlay.store, "nara.close.save_label"),
             Some("Save & Switch")
         );
         editor.click("save-close");
@@ -590,8 +638,8 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
         assert!(ws.open_asset(&VfsPath::new("sector-2.scene.ron").unwrap()));
 
         editor.command(CMD_REVIEW_PROPOSALS);
-        assert!(get_str(&editor.scene.store, "nara.proposal.details").unwrap().contains("1.25"));
-        assert_eq!(get_str(&editor.scene.store, "nara.proposal.id"), Some("proposal-00"));
+        assert!(get_str(&editor.overlay.store, "nara.proposal.details").unwrap().contains("1.25"));
+        assert_eq!(get_str(&editor.overlay.store, "nara.proposal.id"), Some("proposal-00"));
         editor.click("proposal-accept");
         let ws = editor.workspace();
         assert_eq!(ws.active_tab().id, tab);
@@ -602,7 +650,7 @@ fn ipc_proposals_require_local_review_and_release_queue_slots() {
         let accepted = ws.session().stamp();
 
         assert!(get_str(&editor.status.store, "nara.status.text").unwrap().contains("63 AI proposal"));
-        assert_eq!(get_str(&editor.scene.store, "nara.proposal.id"), Some("proposal-01"));
+        assert_eq!(get_str(&editor.overlay.store, "nara.proposal.id"), Some("proposal-01"));
         editor.click("proposal-reject");
         let ws = editor.workspace();
         assert_eq!(ws.session().stamp(), accepted);

@@ -32,6 +32,7 @@ action editor_step() = "nara.play.step"
 action editor_stop() = "nara.play.stop"
 action editor_trust() = "nara.project.trust"
 action editor_refresh_schema() = "nara.project.refresh_schema"
+action editor_save_all() = "nara.scene.save_all"
 action editor_save() = "nara.scene.save"
 action history_jump(Int) = "nara.scene.history_jump"
 action cycle_grid() = "nara.scene.cycle_grid"
@@ -365,6 +366,7 @@ extern readonly history_rows: List<HistoryItem> = "nara.scene.history"
 extern readonly snap_grid_step: String = "nara.scene.snap_grid_step"
 extern readonly snap_angle_deg: String = "nara.scene.snap_angle_deg"
 extern readonly scene_snap: Bool = "nara.scene.snap"
+extern readonly menu_x: Number = "nara.menu.x"
 extern readonly editor_menus: List<studio::MenuItem> = "nara.scene.menus"
 extern readonly editor_tools: List<studio::ToolItem> = "nara.scene.tools"
 extern readonly tile_index: String = "nara.scene.tile_index"
@@ -875,7 +877,7 @@ export component EditorHeader() {
             }
         }
         row(w: 1fr, align_y: .center, align_x: .end, gap: 4dp) {
-            button(key: "save-btn", skin: ToolSkin(), disabled: !scene_can_save, a11y_label: "Save All",
+            button(key: "save-btn", skin: ToolSkin(), disabled: !scene_can_save, a11y_label: "Save",
                 color: !scene_can_save ? $Studio.text.disabled : (scene_dirty ? $Studio.status.warning : $Studio.text.secondary)) {
                 on click => emit editor_save()
                 NamedIcon(name: "nara.save", size: 15dp, color: null, a11y: .decorative)
@@ -1020,6 +1022,12 @@ export component ScenePane() {
             }
         }
 
+    }
+}
+
+export component OverlayPane() {
+    stack(w: 100vw, h: 100vh, hit: active_menu != null || palette_open || !project_open || proposal_open || file_dialog_open || close_modal_open || prefab_modal_open || post_play_open ? .passthrough : .none)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         studio::CommandPalette(open: palette_open, query <=> palette_query, commands: palette_rows) {
             on open => emit editor_palette_open()
             on close => emit editor_palette_close()
@@ -1031,18 +1039,17 @@ export component ScenePane() {
         }
         for menu in editor_menus key menu.id {
             if active_menu == menu.id {
-                stack(w: .fill, h: .fill) {
-                    button(w: .fill, h: .fill, bg: #0000, a11y_label: "Dismiss menu") {
+                stack(w: .fill, h: .fill, hit: .passthrough) {
+                    button(anchor: .top_start, offset_y: 36dp, w: .fill, h: max(0dp, 100vh - 36dp), bg: #0000, a11y_label: "Dismiss menu") {
                         on click => emit editor_menu_toggle(0u64)
                     }
-                    scroll_view(key: "menu-panel", w: 266dp, h: clamp(0dp, .fit, 100vh), axis: .y, bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
+                    scroll_view(key: "menu-panel", anchor: .top_start, offset_x: clamp(0dp, menu_x * 1dp, max(0dp, 100vw - 266dp)), offset_y: 36dp, w: min(266dp, 100vw), h: clamp(0dp, .fit, max(0dp, 100vh - 36dp)), axis: .y, bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
                         col(w: .fill, pad: 4dp) {
                             for entry in menu.items key entry.id {
                                 button(key: "menu-item", skin: ToolSkin(), w: .fill, h: 25dp, disabled: entry.disabled, a11y_label: entry.label) {
                                     on click => emit editor_menu_command(entry.id)
                                     row(w: .fill, align_y: .center, hit: .none) {
-                                        text(entry.label, selectable: false)
-                                        spacer(1fr)
+                                        text(entry.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
                                         if let hint = entry.shortcut {
                                             text(hint, color: $Studio.text.muted, font_size: $Studio.font.size_sm, selectable: false)
                                         }
@@ -1056,11 +1063,11 @@ export component ScenePane() {
         }
 
         if active_menu == 100u64 {
-            stack(w: .fill, h: .fill) {
-                button(w: .fill, h: .fill, bg: #0000, a11y_label: "Dismiss history") {
+            stack(w: .fill, h: .fill, hit: .passthrough) {
+                button(anchor: .top_start, offset_y: 36dp, w: .fill, h: max(0dp, 100vh - 36dp), bg: #0000, a11y_label: "Dismiss history") {
                     on click => emit editor_menu_toggle(0u64)
                 }
-                col(key: "history-panel", anchor: .top_end, w: min(268dp, 100vw), h: clamp(0dp, .fit, 100vh), bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
+                col(key: "history-panel", anchor: .top_start, offset_x: clamp(0dp, menu_x * 1dp, max(0dp, 100vw - 380dp)), offset_y: 36dp, w: min(380dp, 100vw), h: clamp(0dp, .fit, max(0dp, 100vh - 36dp)), bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
                     text("Undo history", pad: 8dp, font_weight: 600, color: $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
                     scroll_view(w: .fill, h: clamp(0dp, .fit, min(340dp, 100vh - 36dp)), axis: .y, overscroll: .contain) {
                         col(w: .fill, pad: 4dp) {
@@ -1068,7 +1075,7 @@ export component ScenePane() {
                                 button(key: "history-entry", skin: ToolSkin(active: entry.steps == 0), w: .fill, h: 25dp, disabled: !entry.enabled, a11y_label: entry.label) {
                                     on click => emit history_jump(entry.steps)
                                     row(w: .fill, align_y: .center, hit: .none) {
-                                        text(entry.label, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: entry.steps == 0 ? $Studio.accent.text : $Studio.text.primary, selectable: false)
+                                        text(entry.label, w: 1fr, max_lines: 1, truncate: true, font_size: $Studio.font.size_sm, color: entry.steps == 0 ? $Studio.accent.text : $Studio.text.primary, selectable: false)
                                         text(entry.steps == 0 ? "Current" : (entry.steps > 0 ? f"Redo +{entry.steps}" : f"Undo {entry.steps}"), font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
                                     }
                                 }
@@ -1081,7 +1088,7 @@ export component ScenePane() {
 
         // Project Manager overlay when no project is open
         if !project_open {
-            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal) {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
                 col(anchor: .center, skin: ModalCardSkin) {
                     text("Nara Editor — Project Manager", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
                     text(
@@ -1227,7 +1234,7 @@ export component ScenePane() {
 
         // Prefab Apply confirmation modal
         if prefab_modal_open && !close_modal_open && !file_dialog_open && !proposal_open {
-            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal) {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
                 col(key: "prefab-modal", anchor: .center, skin: ModalCardSkin) {
                     text("Apply Override to Shared Prefab", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
                     text(prefab_modal_detail, color: $Studio.text.secondary, selectable: false)
@@ -1250,7 +1257,7 @@ export component ScenePane() {
 
         // PostPlayReview modal
         if post_play_open && !close_modal_open && !file_dialog_open && !proposal_open {
-            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal) {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
                 col(key: "post-play-modal", anchor: .center, skin: ModalCardSkin) {
                     text("Post-Play Live Changes Review", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
                     text(post_play_summary, color: $Studio.text.secondary, selectable: false)
@@ -1323,41 +1330,43 @@ export component HierarchyPane() {
                 placeholder: "Search hierarchy…",
                 a11y_label: "Search hierarchy",
             )
+            if !remote_active {
+                button(key: "hierarchy-create", pad_x: 3dp, skin: ToolSkin(), a11y_label: "Create Entity") {
+                    on click => set presets_open = !presets_open
+                    Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
+                }
+                button(key: "hierarchy-delete", pad_x: 3dp, skin: ToolSkin(), a11y_label: "Delete Selected") {
+                    on click => emit hierarchy_delete()
+                    Icon(glyph: $Icons.trash, size: 12dp, color: null, a11y: .decorative)
+                }
+            }
         }
-        row(skin: SubBarSkin, gap: 2dp, pad_x: 6dp) {
+        row(skin: SubBarSkin, gap: 1dp, pad_x: 3dp) {
             row(skin: CapsuleSkin, pad: 1dp) {
                 button(
-                    key: "hierarchy-tab-tree", skin: ToolSkin(active: hierarchy_tab == "tree"),
+                    key: "hierarchy-tab-tree", pad_x: 3dp, skin: ToolSkin(active: hierarchy_tab == "tree"),
                     a11y_label: "Spatial tree lens",
                 ) {
                     on click => emit hierarchy_lens("spatial")
                     text("Tree", font_size: $Studio.font.size_sm, selectable: false)
                 }
                 button(
-                    key: "hierarchy-tab-prefabs", skin: ToolSkin(active: hierarchy_tab == "prefabs"),
+                    key: "hierarchy-tab-prefabs", pad_x: 3dp, skin: ToolSkin(active: hierarchy_tab == "prefabs"),
                     a11y_label: "Prefab source lens",
                 ) {
                     on click => emit hierarchy_lens("prefab")
-                    text("Prefabs", font_size: $Studio.font.size_sm, selectable: false)
+                    text(100vw < 290dp ? "Prefab" : "Prefabs", font_size: $Studio.font.size_sm, selectable: false)
                 }
-                button(key: "hierarchy-tab-remote", skin: ToolSkin(active: remote_active), a11y_label: "Remote Scene Tree") {
+                button(key: "hierarchy-tab-remote", pad_x: 3dp, skin: ToolSkin(active: remote_active), a11y_label: "Remote Scene Tree") {
                     on click => { set presets_open = false; set context_open = false; emit hierarchy_remote() }
-                    text("Remote", font_size: $Studio.font.size_sm, selectable: false)
+                    text(100vw < 290dp ? "Live" : "Remote", font_size: $Studio.font.size_sm, selectable: false)
                 }
             }
             spacer(1fr)
             if !remote_active {
-                button(key: "hierarchy-create", skin: ToolSkin(), a11y_label: "Create Entity") {
-                    on click => set presets_open = !presets_open
-                    Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
-                }
-                button(key: "hierarchy-create-child", skin: ToolSkin(), a11y_label: "Create Child Entity") {
+                button(key: "hierarchy-create-child", skin: ToolSkin(), w: 56dp, pad_x: 3dp, a11y_label: "Create Child Entity") {
                     on click => emit hierarchy_create_child()
-                    text("Child", selectable: false)
-                }
-                button(key: "hierarchy-delete", skin: ToolSkin(), a11y_label: "Delete Selected") {
-                    on click => emit hierarchy_delete()
-                    Icon(glyph: $Icons.trash, size: 12dp, color: null, a11y: .decorative)
+                    text("+ Child", font_size: $Studio.font.size_sm, selectable: false)
                 }
             }
         }
@@ -1440,14 +1449,14 @@ export component HierarchyPane() {
                         stack(w: .fill, h: .fit) {
                             studio::OutlinerRow(
                                 row_key: row_item.id, label: row_item.label, selected: row_item.selected,
-                                compact: false, h: 24dp, branch: row_item.has_children, expanded: !row_item.collapsed,
+                                compact: 100vw < 290dp, h: 24dp, branch: row_item.has_children, expanded: !row_item.collapsed,
                                 indent: 1dp * row_item.indent_px,
                                 glyph: row_item.icon == "camera" ? $Icons.camera : (row_item.icon == "light" ? $Icons.light : (row_item.icon == "mesh" ? $Icons.mesh : (row_item.icon == "prefab" ? $Icons.layers : (row_item.icon == "sprite" ? $Icons.texture : $Icons.keyframe)))),
                             ) {
                                 on expand(key) => emit hierarchy_toggle_fold(key)
                                 fill accessories {
-                                    if row_item.badge != "" {
-                                        text(row_item.badge, pad_x: 5dp, radius: 4dp, bg: #193c3c,
+                                    if row_item.badge != "" && (100vw >= 250dp || row_item.badge != "Prefab") {
+                                        text(row_item.badge, pad_x: 3dp, radius: 4dp, bg: #193c3c,
                                             font_size: $Studio.font.size_2xs, color: #72d9cc, selectable: false)
                                     }
                                     frame(w: 44dp, hit: .none)

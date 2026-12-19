@@ -27,7 +27,7 @@ use nara_render_host::encode_rgba8_png;
 use crate::{
     blueprints::{find_key, mount_pane_surface},
     docking::{
-        self, ANIMATION, ASSETS, CONSOLE, HEADER, HIERARCHY, INSPECTOR, PaneItems, SCENE,
+        self, ANIMATION, ASSETS, CONSOLE, HEADER, HIERARCHY, INSPECTOR, OVERLAY, PaneItems, SCENE,
         STATUS_BAR,
     },
     inspector::InspectorPanel,
@@ -61,6 +61,7 @@ use menu::*;
 pub struct EditorSurfaces {
     pub scene: HostedSurface,
     pub header: HostedSurface,
+    pub overlay: HostedSurface,
     pub status_bar: HostedSurface,
     pub hierarchy: HostedSurface,
     pub inspector: HostedSurface,
@@ -82,6 +83,7 @@ impl EditorSurfaces {
             (CONSOLE, self.console),
             (ANIMATION, self.animation),
             (HEADER, self.header),
+            (OVERLAY, self.overlay),
             (STATUS_BAR, self.status_bar),
         ] {
             anyhow::ensure!(
@@ -93,7 +95,7 @@ impl EditorSurfaces {
     }
 }
 
-// Outside the native menu group's 1-based range. History is a Scene overlay.
+// Outside the native menu group's 1-based range.
 const HISTORY_MENU: u64 = 100;
 
 const PANE_BIT_SCENE: u8 = 1 << 0;
@@ -138,12 +140,17 @@ pub struct EditorApp {
     console_panel: ConsolePanel,
     scene_mount: MountedBlueprint,
     header_mount: MountedBlueprint,
+    overlay_mount: MountedBlueprint,
+    menu_x: f32,
     status_mount: MountedBlueprint,
     services: fret_host::services::PlatformServices,
     pending_dialog: Option<files::PendingDialog>,
     native_menu: platform::EditorMenu,
     open_menu: Option<u64>,
-    history_stamp: Option<nara_editor_core::DocumentStamp>,
+    history_stamp: Option<(
+        nara_editor_core::DocumentStamp,
+        crate::inspector::UndoTarget,
+    )>,
     hierarchy_mount: MountedBlueprint,
     inspector_mount: MountedBlueprint,
     assets_mount: MountedBlueprint,
@@ -171,7 +178,7 @@ pub struct EditorApp {
     dirty_panes: u8,
     force_panes: u8,
     header_menu: Option<MenuState>,
-    scene_menu: Option<MenuState>,
+    overlay_menu: Option<MenuState>,
     palette_query: String,
     preset_mode: Option<crate::viewport::ViewportMode>,
     #[cfg(test)]
@@ -220,6 +227,7 @@ impl EditorApp {
             seed_scene_store(&mut store);
             mount_pane_surface(blueprint.clone(), name, store, text)
         };
+        let (mut overlay, overlay_mount) = mount_chrome("OverlayPane")?;
         let (mut header, header_mount) = mount_chrome("EditorHeader")?;
         let (mut status_bar, status_mount) = mount_chrome("EditorStatusBar")?;
 
@@ -283,6 +291,7 @@ impl EditorApp {
         };
         for surface in [
             &mut header,
+            &mut overlay,
             &mut status_bar,
             &mut scene,
             &mut hierarchy,
@@ -317,6 +326,8 @@ impl EditorApp {
             assets_panel,
             console_panel,
             header_mount,
+            overlay_mount,
+            menu_x: 0.,
             status_mount,
             services: Default::default(),
             pending_dialog: None,
@@ -349,7 +360,7 @@ impl EditorApp {
             dirty_panes: PANE_BITS_ALL,
             force_panes: 0,
             header_menu: None,
-            scene_menu: None,
+            overlay_menu: None,
             palette_query: String::new(),
             preset_mode: None,
             #[cfg(test)]
@@ -361,6 +372,7 @@ impl EditorApp {
             app,
             EditorSurfaces {
                 header,
+                overlay,
                 status_bar,
                 scene,
                 hierarchy,
@@ -428,7 +440,7 @@ impl EditorApp {
 
     fn all_siblings() -> Vec<SurfaceId> {
         vec![
-            SCENE, HEADER, STATUS_BAR, HIERARCHY, INSPECTOR, ASSETS, CONSOLE, ANIMATION,
+            SCENE, OVERLAY, HEADER, STATUS_BAR, HIERARCHY, INSPECTOR, ASSETS, CONSOLE, ANIMATION,
         ]
     }
 
@@ -595,6 +607,7 @@ impl HostApp for EditorApp {
 
     fn frame_mounts(&mut self, id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
         let mount = match id {
+            OVERLAY => Some(&mut self.overlay_mount),
             HEADER => Some(&mut self.header_mount),
             STATUS_BAR => Some(&mut self.status_mount),
             SCENE => Some(&mut self.scene_mount),
@@ -827,6 +840,7 @@ fn seed_overview(store: &mut DataStore) {
 
 pub(crate) fn seed_scene_store(store: &mut DataStore) {
     seed_overview(store);
+    set_value(store, "nara.menu.x", UiValue::F64(0.));
     set_value(store, "nara.menu.active", UiValue::Null);
     set_bool(store, "nara.scene.can_undo", false);
     set_bool(store, "nara.scene.can_redo", false);
@@ -848,12 +862,12 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_value(
         store,
         "nara.scene.menus",
-        menu_bar_items(None, false, false, false),
+        menu_bar_items(None, &InspectorPanel::default(), false, false),
     );
     set_value(
         store,
         "nara.scene.tools",
-        toolbar_items(None, false, true, true, false),
+        toolbar_items(None, &InspectorPanel::default(), true, true, false),
     );
     set_value(store, "nara.scene.active_tool", UiValue::U64(TOOL_MOVE));
     set_value(store, "nara.scene.tabs", list([]));
@@ -871,7 +885,14 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_value(
         store,
         "nara.palette.rows",
-        palette_items(&mut Default::default(), "", None, false, false, false),
+        palette_items(
+            &mut Default::default(),
+            "",
+            None,
+            &InspectorPanel::default(),
+            false,
+            false,
+        ),
     );
     set_bool(store, "nara.close.open", false);
     set_str(store, "nara.close.title", "");

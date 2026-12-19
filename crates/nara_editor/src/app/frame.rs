@@ -86,7 +86,7 @@ impl EditorApp {
             set_bool(
                 store,
                 binding,
-                action(id).is_some_and(|a| a.enabled(Some(ws), self.inspector_panel.has_drafts())),
+                action(id).is_some_and(|a| a.enabled(Some(ws), &self.inspector_panel)),
             );
         }
         set_str(
@@ -138,7 +138,7 @@ impl EditorApp {
                         path,
                         action(command)
                             .unwrap()
-                            .enabled(Some(ws), self.inspector_panel.has_drafts()),
+                            .enabled(Some(ws), &self.inspector_panel),
                     );
                 }
                 set_bool(
@@ -237,14 +237,14 @@ impl EditorApp {
             self.open_menu.map_or(UiValue::Null, UiValue::U64),
         );
         let ws = self.workspace.as_ref();
-        let drafts = self.inspector_panel.has_drafts();
+        let drafts = &self.inspector_panel;
         let shading = self.viewport.can_cycle_shading_3d();
         let spatial = self.viewport.mode == crate::viewport::ViewportMode::ThreeD;
         let state = MenuState::read(ws, drafts, shading, spatial);
         let previous = if id == HEADER {
             &mut self.header_menu
         } else {
-            &mut self.scene_menu
+            &mut self.overlay_menu
         };
         if previous.as_ref() == Some(&state) {
             return false;
@@ -264,28 +264,11 @@ impl EditorApp {
 
     pub(super) fn sync_scene_pane(&mut self, store: &mut DataStore) {
         self.sync_shared_bindings(store);
-        let commands_changed = self.sync_menus(SCENE, store);
         set_bool(
             store,
             "nara.viewport.brushing",
             self.workspace.is_some() && self.viewport.brushing(),
         );
-        set_bool(store, "nara.palette.open", self.palette_open);
-        let query = get_str(store, "nara.palette.query").unwrap_or("");
-        if commands_changed || self.palette_query != query {
-            self.palette_query.clear();
-            self.palette_query.push_str(query);
-            let rows = palette_items(
-                &mut self.palette_index,
-                query,
-                self.workspace.as_ref(),
-                self.inspector_panel.has_drafts(),
-                self.viewport.can_cycle_shading_3d(),
-                self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
-            );
-            set_value(store, "nara.palette.rows", rows);
-        }
-
         if let Some(ws) = &self.workspace {
             let tabs: Vec<_> = ws
                 .tabs
@@ -330,7 +313,7 @@ impl EditorApp {
                 "nara.scene.tools",
                 toolbar_items(
                     Some(ws),
-                    self.inspector_panel.has_drafts(),
+                    &self.inspector_panel,
                     self.viewport.show_grid,
                     self.viewport.show_colliders,
                     self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
@@ -378,18 +361,53 @@ impl EditorApp {
                 "nara.scene.snap_angle_deg",
                 format!("{}°", self.viewport.snap_angle_deg),
             );
+        }
+    }
+
+    pub(super) fn sync_overlay(&mut self, store: &mut DataStore) {
+        self.sync_shared_bindings(store);
+        set_value(store, "nara.menu.x", UiValue::F64(self.menu_x.into()));
+        let commands_changed = self.sync_menus(OVERLAY, store);
+        set_bool(store, "nara.palette.open", self.palette_open);
+        let query = get_str(store, "nara.palette.query").unwrap_or("");
+        if commands_changed || self.palette_query != query {
+            self.palette_query.clear();
+            self.palette_query.push_str(query);
+            let rows = palette_items(
+                &mut self.palette_index,
+                query,
+                self.workspace.as_ref(),
+                &self.inspector_panel,
+                self.viewport.can_cycle_shading_3d(),
+                self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
+            );
+            set_value(store, "nara.palette.rows", rows);
+        }
+
+        if let Some(ws) = &self.workspace {
             self.history_stamp = None;
             if self.open_menu == Some(HISTORY_MENU) {
-                self.history_stamp = Some(ws.session().stamp());
-                let (labels, cursor) = ws.session().history_window(24);
-                let id = ws.active_tab().id;
-                let undo = ws.documents.undo_status(id);
-                let redo = ws.documents.redo_status(id);
+                let target = self.inspector_panel.undo_target(ws);
+                self.history_stamp = Some((ws.session().stamp(), target));
+                let undo = self.inspector_panel.can_step(ws, false);
+                let redo = self.inspector_panel.can_step(ws, true);
+                let (labels, cursor, earlier) = match target {
+                    crate::inspector::UndoTarget::Scene => {
+                        let (labels, cursor) = ws.session().history_window(24);
+                        let earlier = ws.documents.undo_status(ws.active_tab().id).depth > cursor;
+                        (labels, cursor, earlier)
+                    }
+                    crate::inspector::UndoTarget::Animation
+                    | crate::inspector::UndoTarget::Flipbook => {
+                        let labels = self.inspector_panel.asset_history(target);
+                        (labels, usize::from(undo), undo)
+                    }
+                };
                 // Each row represents the state immediately after the named edit.
                 let rows = (0..=labels.len()).rev().map(|index| {
                     let steps = index as i64 - cursor as i64;
                     let label = if index == 0 {
-                        if undo.depth > cursor {
+                        if earlier {
                             "Earlier state"
                         } else {
                             "Initial state"
@@ -397,14 +415,10 @@ impl EditorApp {
                     } else {
                         labels[index - 1]
                     };
-                    let enabled = if steps < 0 {
-                        undo.available
-                    } else {
-                        steps > 0 && redo.available
-                    };
+                    let enabled = if steps < 0 { undo } else { steps > 0 && redo };
                     obj([
                         ("id", UiValue::U64(index as u64 + 1)),
-                        ("label", label.into()),
+                        ("label", label.to_owned().into()),
                         ("steps", UiValue::I64(steps)),
                         ("enabled", UiValue::Bool(enabled)),
                     ])
@@ -559,8 +573,20 @@ impl EditorApp {
                 }
             }
             siblings = self.scene_siblings(rendered);
+        } else if id == OVERLAY {
+            self.sync_overlay(&mut ui.store);
         } else if matches!(id, HEADER | STATUS_BAR) {
             self.sync_chrome(id, &mut ui.store);
+            if id == HEADER && self.open_menu.is_some() {
+                if ui
+                    .tree
+                    .bounds(ui.root)
+                    .is_none_or(|b| (b.width, b.height) != input.render_surface().logical_size())
+                {
+                    let _ = ui.layout_with_app(HEADER, input, text, self);
+                }
+                self.align_menu(ui);
+            }
         } else {
             if id == INSPECTOR {
                 self.sync_chrome(id, &mut ui.store);

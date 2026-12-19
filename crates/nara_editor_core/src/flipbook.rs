@@ -9,11 +9,6 @@ use nara_render_data::animation::{
 };
 use thiserror::Error;
 
-#[cfg(any(unix, windows))]
-use nara_core::fs::SafeDir;
-#[cfg(any(unix, windows))]
-use std::io::Write as _;
-
 /// One frame's position in the forward traversal of the active clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlipbookFrameTiming {
@@ -36,6 +31,8 @@ pub enum FlipbookEditorError {
     InvalidFrameOrder { clip: String, target: usize },
     #[error("the flipbook path has no filename")]
     MissingFilename,
+    #[error("asset changed on disk: {0}. Revert to reload it before saving")]
+    ExternalModification(PathBuf),
     #[cfg(any(unix, windows))]
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -52,6 +49,8 @@ struct FlipbookSnapshot {
 /// Headless authoring state for a `.flipbook.ron` document.
 pub struct FlipbookEditorSession {
     path: PathBuf,
+    #[cfg(any(unix, windows))]
+    baseline: Option<crate::asset_baseline::AssetBaseline>,
     current: SpriteAnimationSet,
     saved: SpriteAnimationSet,
     selected_clip: Option<String>,
@@ -118,6 +117,8 @@ impl FlipbookEditorSession {
         let selected_clip = set.clips().next().map(|(name, _)| name.to_owned());
         Self {
             path: path.into(),
+            #[cfg(any(unix, windows))]
+            baseline: None,
             saved: set.clone(),
             current: set.clone(),
             selected_clip,
@@ -128,10 +129,16 @@ impl FlipbookEditorSession {
 
     #[cfg(any(unix, windows))]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, FlipbookEditorError> {
-        let path = path.as_ref().to_owned();
-        let source = std::fs::read_to_string(&path)?;
-        let set = SpriteAnimationSet::from_ron(&source)?;
-        Ok(Self::new(path, set))
+        let path = path.as_ref();
+        let (baseline, bytes) = crate::asset_baseline::AssetBaseline::read(
+            path,
+            nara_render_data::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES,
+        )?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut session = Self::new(path, SpriteAnimationSet::from_ron(text)?);
+        session.baseline = Some(baseline);
+        Ok(session)
     }
 
     #[must_use]
@@ -237,32 +244,45 @@ impl FlipbookEditorSession {
     }
 
     pub fn revert(&mut self) {
+        let _ = self.try_revert();
+    }
+
+    /// Keep local edits intact if the latest disk version cannot be loaded.
+    pub fn try_revert(&mut self) -> Result<(), FlipbookEditorError> {
+        #[cfg(any(unix, windows))]
+        if self.baseline.is_some() {
+            *self = Self::open(&self.path)?;
+            return Ok(());
+        }
         self.current = self.saved.clone();
         self.history = vec![FlipbookSnapshot {
             set: self.current.clone(),
         }];
         self.cursor = 0;
         self.retain_valid_selection();
+        Ok(())
     }
 
     #[cfg(any(unix, windows))]
     pub fn save(&mut self) -> Result<(), FlipbookEditorError> {
-        let source = self.current.to_ron()?;
-        let parent = self
-            .path
-            .parent()
-            .ok_or(FlipbookEditorError::MissingFilename)?;
+        let text = self.current.to_ron()?;
         let name = self
             .path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(FlipbookEditorError::MissingFilename)?;
-        let directory = SafeDir::open_root(parent)?;
-        let mut staged = directory.stage_file(true)?;
-        staged.file().write_all(source.as_bytes())?;
-        staged.file().sync_all()?;
-        staged.publish(name, true)?;
-        directory.sync_entries()?;
+        crate::asset_baseline::AssetBaseline::publish(
+            &mut self.baseline,
+            &self.path,
+            name,
+            text.as_bytes(),
+        )
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound => {
+                FlipbookEditorError::ExternalModification(self.path.clone())
+            }
+            _ => FlipbookEditorError::Io(error),
+        })?;
         self.saved = self.current.clone();
         Ok(())
     }

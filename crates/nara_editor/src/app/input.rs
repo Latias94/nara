@@ -28,6 +28,40 @@ fn readback(store: &DataStore, path: PathId, result: &ControlResult, index: usiz
 }
 
 impl EditorApp {
+    pub(super) fn align_menu(&mut self, header: &HostedSurface) {
+        let Some(id) = self.open_menu else {
+            return;
+        };
+        let mut triggers = Vec::new();
+        let mut pending = vec![header.root];
+        while let Some(node) = pending.pop() {
+            match header.tree.key(node) {
+                Some("history-toggle") if id == HISTORY_MENU => {
+                    if let Some(bounds) = header.tree.bounds(node) {
+                        self.menu_x = bounds.x;
+                    }
+                    return;
+                }
+                Some("menu-trigger") => {
+                    if let Some(bounds) = header.tree.bounds(node) {
+                        triggers.push(bounds.x);
+                    }
+                }
+                _ => pending.extend_from_slice(header.tree.children(node)),
+            }
+        }
+        triggers.sort_by(f32::total_cmp);
+        // Extension groups use a separate ID range but share header ordering.
+        let index = if id >= 1000 {
+            id - 1000
+        } else {
+            id.saturating_sub(1)
+        };
+        if let Some(x) = triggers.get(index as usize) {
+            self.menu_x = *x;
+        }
+    }
+
     pub(super) fn dispatch_input(
         &mut self,
         id: SurfaceId,
@@ -39,11 +73,16 @@ impl EditorApp {
         let mut commands = Vec::new();
         let mut mutated = false;
         let mut selection_changed = false;
+        if matches!(event, Some(InputEvent::PointerDown { .. }))
+            && !matches!(id, HEADER | STATUS_BAR | OVERLAY)
+        {
+            self.inspector_panel.timeline_focused = id == ANIMATION;
+        }
 
         if self.open_menu.is_some()
             && (matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape)
                 || (id != HEADER
-                    && id != SCENE
+                    && id != OVERLAY
                     && matches!(event, Some(InputEvent::PointerDown { .. }))))
         {
             self.open_menu = None;
@@ -278,8 +317,8 @@ impl EditorApp {
                             let key = payload.as_ref().and_then(UiValue::as_u64);
                             self.open_menu =
                                 key.filter(|key| *key != 0 && Some(*key) != self.open_menu);
-                            if self.open_menu.is_some() {
-                                commands.push(HostCommand::Show(SCENE));
+                            if id == HEADER {
+                                self.align_menu(ui);
                             }
                             mutated = true;
                         }
@@ -287,7 +326,10 @@ impl EditorApp {
                             if let Some(steps) = payload.as_ref().and_then(UiValue::as_i64)
                                 && steps.unsigned_abs() <= 24
                                 && self.workspace.as_ref().is_some_and(|ws| {
-                                    Some(ws.session().stamp()) == self.history_stamp
+                                    Some((
+                                        ws.session().stamp(),
+                                        self.inspector_panel.undo_target(ws),
+                                    )) == self.history_stamp
                                 })
                             {
                                 let command = if steps < 0 { CMD_UNDO } else { CMD_REDO };
@@ -349,6 +391,9 @@ impl EditorApp {
                         }
                         "nara.project.refresh_schema" => {
                             mutated |= self.execute_command(CMD_REFRESH_SCHEMA, &mut commands);
+                        }
+                        "nara.scene.save_all" => {
+                            mutated |= self.execute_command(CMD_SAVE_ALL, &mut commands)
                         }
                         "nara.scene.save" => {
                             mutated |= self.execute_command(CMD_SAVE, &mut commands)
@@ -501,11 +546,7 @@ impl EditorApp {
                                         && let Ok(selection) =
                                             ws.documents.selection_mut(ws.active_tab().id)
                                     {
-                                        selection.select(
-                                            entity,
-                                            nara_editor_core::SelectionMode::Range,
-                                            self.hierarchy_panel.visible_order(),
-                                        );
+                                        self.hierarchy_panel.select_range(selection, entity);
                                         selection_changed = true;
                                     }
                                 } else if mods.primary() {
@@ -659,7 +700,6 @@ impl EditorApp {
                             if let Some(row_id) = payload.as_ref().and_then(UiValue::as_str)
                                 && self.inspector_panel.request_apply_prefab(row_id).is_some()
                             {
-                                commands.push(HostCommand::Show(SCENE));
                                 mutated = true;
                             }
                         }
@@ -1066,13 +1106,6 @@ impl EditorApp {
             response.consumed = true;
         }
         if mutated {
-            if id != SCENE
-                && (self.palette_open
-                    || self.file_dialog.is_some()
-                    || self.proposal_review.is_some())
-            {
-                commands.push(HostCommand::Show(SCENE));
-            }
             self.dirty_panes = PANE_BITS_ALL;
             for pane in Self::all_siblings() {
                 commands.push(HostCommand::Redraw(pane));
@@ -1080,7 +1113,7 @@ impl EditorApp {
         } else if selection_changed {
             // The selection and filter revisions drive the panel fast paths directly.
             // Forcing every pane here would also restart unrelated thumbnail work.
-            for pane in [SCENE, HEADER, STATUS_BAR, HIERARCHY, INSPECTOR] {
+            for pane in [SCENE, HEADER, OVERLAY, STATUS_BAR, HIERARCHY, INSPECTOR] {
                 commands.push(HostCommand::Redraw(pane));
             }
         }
