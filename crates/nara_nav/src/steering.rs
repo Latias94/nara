@@ -160,8 +160,109 @@ crate::traversal::traversal!(
     as_dvec3,
     as_vec3,
     ActiveOffMeshLink3d,
-    NavMesh3dQuery
+    NavMesh3dQuery,
+    dyn CrossingSurface
 );
+
+// Keep concrete public query parameters for ECS resource type inference.
+trait CrossingSurface {
+    fn filter(&self) -> &crate::NavQueryFilter;
+    fn off_mesh_link_policy(&self, id: crate::OffMeshLinkId) -> Option<crate::OffMeshLinkPolicy>;
+    fn resolve_crossing(
+        &self,
+        link: &ActiveOffMeshLink3d,
+        bound: bool,
+        filter: &crate::NavQueryFilter,
+    ) -> Option<crate::traversal::Binding<DVec3>>;
+}
+
+macro_rules! crossing_surface {
+    ($query:ty) => {
+        impl CrossingSurface for $query {
+            fn filter(&self) -> &crate::NavQueryFilter {
+                self.filter()
+            }
+            fn off_mesh_link_policy(
+                &self,
+                id: crate::OffMeshLinkId,
+            ) -> Option<crate::OffMeshLinkPolicy> {
+                self.off_mesh_link_policy(id)
+            }
+            fn resolve_crossing(
+                &self,
+                link: &ActiveOffMeshLink3d,
+                bound: bool,
+                filter: &crate::NavQueryFilter,
+            ) -> Option<crate::traversal::Binding<DVec3>> {
+                self.resolve_crossing(link, bound, filter)
+            }
+        }
+    };
+}
+crossing_surface!(crate::NavMesh3dQuery);
+crossing_surface!(crate::TiledNavMesh3d);
+
+fn crossing_surface<'a>(
+    nav: &'a crate::NavMesh3dQuery,
+    tiled: Option<&'a crate::TiledNavMesh3d>,
+) -> &'a dyn CrossingSurface {
+    match tiled {
+        Some(grid) => grid,
+        None => nav,
+    }
+}
+
+impl NavAgent3d {
+    /// Bind a compact crossing to this grid before changing the agent's pose.
+    pub fn resume_off_mesh_link_on_tiled(
+        &mut self,
+        grid: &crate::TiledNavMesh3d,
+        link: ActiveOffMeshLink3d,
+    ) -> Result<Vec3, crate::NavQueryError> {
+        self.install_crossing(link, None, Some(grid))
+    }
+
+    /// Restore precise position, velocity and braking distance against a tiled surface.
+    pub fn resume_off_mesh_link_snapshot_on_tiled(
+        &mut self,
+        grid: &crate::TiledNavMesh3d,
+        snapshot: crate::OffMeshLinkSnapshot<Vec3, DVec3>,
+    ) -> Result<Vec3, crate::NavQueryError> {
+        self.install_crossing(snapshot.link, Some(snapshot), Some(grid))
+    }
+
+    /// Manual traversal with live tiled link policy checks.
+    #[must_use]
+    pub fn advance_with_tiled(
+        &mut self,
+        grid: &crate::TiledNavMesh3d,
+        position: Vec3,
+        distance: f32,
+    ) -> Vec3 {
+        self.follow(position, distance, None, Some(grid))
+    }
+
+    /// Ground-controlled traversal with live tiled link policy checks.
+    #[must_use]
+    pub fn advance_xz_with_tiled(
+        &mut self,
+        grid: &crate::TiledNavMesh3d,
+        position: Vec3,
+        distance: f32,
+        vertical_tolerance: f32,
+    ) -> Vec3 {
+        if !vertical_tolerance.is_finite() || vertical_tolerance < 0. {
+            return position;
+        }
+        self.follow(position, distance, Some(vertical_tolerance), Some(grid))
+    }
+
+    fn landing_cursor(&self) -> Option<CorridorCursor> {
+        let path = self.path.as_ref()?;
+        path.active_link(self.next)?;
+        path.tiled_corridor()?.landing(self.next)
+    }
+}
 
 impl Default for NavAgent3d {
     fn default() -> Self {
@@ -475,7 +576,7 @@ impl NavAgent3d {
         position: Vec3,
         distance: f32,
         vertical_tolerance: Option<f32>,
-        query: Option<&crate::NavMesh3dQuery>,
+        query: Option<&dyn CrossingSurface>,
     ) -> Vec3 {
         if !position.is_finite() || !distance.is_finite() || distance <= 0.0 {
             return position;
@@ -515,6 +616,9 @@ impl NavAgent3d {
             if self.resumed.is_some() {
                 self.reset_route();
                 break;
+            }
+            if let Some(cursor) = self.landing_cursor() {
+                self.corridor = cursor;
             }
             self.committed_progress = None;
             self.next += 1;

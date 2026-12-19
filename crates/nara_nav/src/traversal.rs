@@ -70,7 +70,7 @@ pub(crate) struct Binding<P> {
 }
 
 macro_rules! traversal {
-    ($agent:ident,$vec:ident,$precise:ident,$as_double:ident,$as_float:ident,$active:ident,$query:ident) => {
+    ($agent:ident,$vec:ident,$precise:ident,$as_double:ident,$as_float:ident,$active:ident,$query:ident,$backend:ty) => {
         pub type $active = $crate::ActiveOffMeshLink<$vec>;
         impl $agent {
             // A new destination supersedes the route after landing, not an already
@@ -190,7 +190,7 @@ macro_rules! traversal {
                 &mut self,
                 link: $active,
                 snapshot: Option<$crate::OffMeshLinkSnapshot<$vec, $precise>>,
-                query: Option<&$crate::$query>,
+                query: Option<&$backend>,
             ) -> Result<$vec, $crate::NavQueryError> {
                 $crate::traversal::validate(link.progress, link.area)?;
                 if !link.start.is_finite() || !link.end.is_finite() {
@@ -282,7 +282,7 @@ macro_rules! traversal {
             // supply the retreat anchor if policy changes before the next step.
             fn bind_crossing(
                 span: &mut $crate::traversal::Resumed<$vec, $precise>,
-                query: &$crate::$query,
+                query: &$backend,
                 filter: &$crate::NavQueryFilter,
             ) -> Result<bool, $crate::NavQueryError> {
                 let binding = query
@@ -299,7 +299,7 @@ macro_rules! traversal {
                         .is_some_and(|policy| policy.permits(span.link.progress > 0.)))
             }
 
-            fn permits_link_step(&mut self, query: &$crate::$query) -> bool {
+            fn permits_link_step(&mut self, query: &$backend) -> bool {
                 if let Some(span) = &mut self.resumed {
                     let mut filter = query.filter().clone();
                     filter.area_mask.0 &= self.area_mask.0;
@@ -323,7 +323,7 @@ macro_rules! traversal {
 
             // Transform steering owns the pose, including the first fixed tick after
             // loading into a world whose transform has not been propagated yet.
-            fn restored_position(&mut self, current: $vec, query: &$crate::$query) -> $vec {
+            fn restored_position(&mut self, current: $vec, query: &$backend) -> $vec {
                 if let Some(span) = &mut self.resumed
                     && span.pending_pose
                     && self.motion_mode != $crate::MotionMode::Manual

@@ -647,10 +647,10 @@ impl HeldAction {
         }
     }
 
-    fn matches_map(&self, key: &ActionKey, map: &ActionMap) -> bool {
+    fn matches_map(&self, key: &ActionKey, map: &ActionMap, maps: &ActionMaps) -> bool {
         matches_token(&self.map, &map.revision)
-            && map
-                .context_token(&key.context)
+            && maps
+                .effective_token(key.seat, &key.context)
                 .is_some_and(|context| matches_token(&self.context, context))
     }
 

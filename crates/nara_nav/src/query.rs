@@ -98,13 +98,14 @@ impl NavPath3d {
         identity: Arc<()>,
         corridor: Vec<NavTileRevision>,
         tiled: TiledCorridor,
+        links: Vec<NavPathLink3d>,
     ) -> Self {
         Self {
             points: local_waypoints(&source_points, source_to_local),
             suffix_lengths: suffix_lengths(&source_points),
             source_points: source_points.into(),
             source_to_local,
-            links: Vec::new(),
+            links,
             triangles: Vec::new(),
             surface_generation: identity,
             tile_corridor: corridor,

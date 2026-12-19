@@ -13,11 +13,16 @@ pub fn tiled_bakes_are_checkpointable(world: &World) -> bool {
 }
 
 impl TiledNavMesh3d {
+    pub(crate) fn link_ordinal(&self, id: crate::OffMeshLinkId) -> Option<usize> {
+        self.links.entries.keys().position(|&key| key == id)
+    }
+
     pub(crate) fn checkpoint_clone(&self) -> Self {
         Self {
             source_config: self.source_config,
             source_to_local: self.source_to_local,
             tiles: self.tiles.clone(),
+            links: self.links.clone(),
             slots: self.slots.clone(),
             coverage: self.coverage.clone(),
             dirty: self.dirty.clone(),
@@ -58,6 +63,20 @@ impl TiledNavMesh3d {
         digest.push_vec2(config.origin)?;
         dvec3(digest, self.source_to_local)?;
         self.filter.write_digest(digest)?;
+        // Process-local IDs sort in registration order but never enter the digest.
+        digest.push_u64(self.links.entries.len() as u64);
+        for link in self.links.entries.values() {
+            digest.push_u8(link.policy as u8);
+            digest.push_bool(link.spec.bidirectional);
+            digest.push_u32(link.spec.tag);
+            digest.push_u8(link.spec.area.0);
+            digest.push_f32(link.spec.cost_multiplier)?;
+            for anchor in link.anchors {
+                anchor.face.tile.write_digest(digest);
+                digest.push_u32(anchor.face.triangle);
+                dvec3(digest, anchor.position)?;
+            }
+        }
         digest.push_bool(self.baker.is_some());
         digest.push_u64(self.baker_generation);
         if let Some(baker) = &self.baker {

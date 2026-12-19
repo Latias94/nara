@@ -29,6 +29,7 @@ pub const MAX_SEAT_ACTION_MAPS: usize = 64;
 #[derive(Debug, Resource)]
 pub struct ActionMaps {
     maps: BTreeMap<InputSeatId, ActionMap>,
+    stack: InputContextStack,
 }
 
 impl Default for ActionMaps {
@@ -43,6 +44,7 @@ impl ActionMaps {
     pub fn new(primary: ActionMap) -> Self {
         Self {
             maps: BTreeMap::from([(InputSeatId::PRIMARY, primary)]),
+            stack: InputContextStack::default(),
         }
     }
 
@@ -332,4 +334,205 @@ fn enabled_contexts(bindings: &ActionMapBindings) -> Box<[Option<Arc<()>>]> {
         .iter()
         .map(|entry| entry.enabled.then(|| Arc::new(())))
         .collect()
+}
+
+/// Routing applied after UI capture, independently for each configured seat.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ModalPolicy {
+    #[default]
+    PassThrough,
+    /// Claim only the physical controls of a matching binding.
+    ConsumeMatched,
+    /// Hide all contexts ordered after this one, even on frames without input.
+    BlockLower,
+}
+
+/// A dynamic override of a declared context. Higher priorities run first,
+/// followed by ascending context name. Base contexts have priority zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputContextLayer {
+    pub context: ActionContext,
+    pub priority: i32,
+    pub policy: ModalPolicy,
+    pub seat: Option<InputSeatId>,
+}
+
+impl InputContextLayer {
+    #[must_use]
+    pub fn new(context: ActionContext, priority: i32, policy: ModalPolicy) -> Self {
+        Self {
+            context,
+            priority,
+            policy,
+            seat: None,
+        }
+    }
+
+    #[must_use]
+    pub fn for_seat(mut self, seat: InputSeatId) -> Self {
+        self.seat = Some(seat);
+        self
+    }
+}
+
+/// Opaque handle scoped to one action map collection and its timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InputContextToken(u64);
+
+#[derive(Debug, Clone)]
+struct Entry {
+    layer: InputContextLayer,
+    token: InputContextToken,
+    lifetime: Arc<()>,
+}
+
+/// Cloneable routing checkpoint. Bindings and live hardware stay with their seat maps.
+#[derive(Debug, Clone, Default)]
+pub struct InputContextStack {
+    entries: Vec<Entry>,
+    next: u64,
+}
+
+impl InputContextStack {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Active pushes in insertion order, including overrides shadowed by newer pushes.
+    pub fn layers(&self) -> impl Iterator<Item = (InputContextToken, &InputContextLayer)> {
+        self.entries.iter().map(|e| (e.token, &e.layer))
+    }
+}
+
+impl ActionMaps {
+    /// Temporarily enables a declared context without changing its base flag.
+    /// The newest applicable push for a name shadows earlier pushes of that name.
+    pub fn push_context(
+        &mut self,
+        layer: InputContextLayer,
+    ) -> Result<InputContextToken, ActionMapError> {
+        if !self.maps.iter().any(|(&seat, map)| {
+            layer.seat.is_none_or(|s| s == seat)
+                && map.definition().context_index(&layer.context).is_some()
+        }) {
+            return Err(ActionMapError::UnknownContext(layer.context));
+        }
+        check_limit(
+            ActionMapLimitKind::Contexts,
+            self.stack.entries.len() + 1,
+            MAX_ACTION_CONTEXTS,
+        )?;
+        self.stack.next = self
+            .stack
+            .next
+            .checked_add(1)
+            .ok_or(ActionMapError::CostOverflow)?;
+        let token = InputContextToken(self.stack.next);
+        self.stack.entries.push(Entry {
+            layer,
+            token,
+            lifetime: Arc::new(()),
+        });
+        Ok(token)
+    }
+
+    /// Removes exactly one layer, including when a newer menu is still open.
+    pub fn pop_context(&mut self, token: InputContextToken) -> bool {
+        let Some(index) = self.stack.entries.iter().position(|e| e.token == token) else {
+            return false;
+        };
+        self.stack.entries.remove(index);
+        true
+    }
+
+    pub fn remove_context(&mut self, token: InputContextToken) -> bool {
+        self.pop_context(token)
+    }
+
+    #[must_use]
+    pub fn context_stack(&self) -> &InputContextStack {
+        &self.stack
+    }
+
+    /// Restore routing while keeping abandoned handles retired. Token numbers
+    /// are local bookkeeping and never participate in priority or recorded input.
+    pub fn restore_context_stack(&mut self, mut stack: InputContextStack) {
+        stack.next = stack.next.max(self.stack.next);
+        self.stack = stack;
+    }
+
+    fn entry(&self, seat: InputSeatId, context: &ActionContext) -> Option<&Entry> {
+        self.stack
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.layer.context == *context && e.layer.seat.is_none_or(|s| s == seat))
+    }
+
+    pub(crate) fn layered(&self, seat: InputSeatId) -> bool {
+        self.stack
+            .entries
+            .iter()
+            .any(|e| e.layer.seat.is_none_or(|s| s == seat))
+    }
+
+    pub(crate) fn order<'a>(
+        &self,
+        seat: InputSeatId,
+        context: &'a ActionContext,
+    ) -> (std::cmp::Reverse<i32>, &'a ActionContext) {
+        (
+            std::cmp::Reverse(self.entry(seat, context).map_or(0, |e| e.layer.priority)),
+            context,
+        )
+    }
+
+    pub(crate) fn consumes(&self, seat: InputSeatId, context: &ActionContext) -> bool {
+        self.entry(seat, context)
+            .is_some_and(|e| e.layer.policy == ModalPolicy::ConsumeMatched)
+    }
+
+    pub(crate) fn blocked_gameplay_seats(&self) -> impl Iterator<Item = InputSeatId> + '_ {
+        let gameplay = ActionContext::gameplay();
+        self.maps
+            .keys()
+            .copied()
+            .filter(move |&seat| self.blocked(seat, &gameplay))
+    }
+
+    pub(crate) fn blocked(&self, seat: InputSeatId, context: &ActionContext) -> bool {
+        self.stack.entries.iter().any(|e| {
+            let layer = &e.layer;
+            layer.policy == ModalPolicy::BlockLower
+                && layer.seat.is_none_or(|s| s == seat)
+                && self
+                    .entry(seat, &layer.context)
+                    .is_some_and(|active| active.token == e.token)
+                && self
+                    .get(seat)
+                    .is_some_and(|map| map.definition().context_index(&layer.context).is_some())
+                && self.order(seat, &layer.context) < self.order(seat, context)
+        })
+    }
+
+    pub(crate) fn effective_token(
+        &self,
+        seat: InputSeatId,
+        context: &ActionContext,
+    ) -> Option<&Arc<()>> {
+        let map = self.get(seat)?;
+        if self.blocked(seat, context) {
+            return None;
+        }
+        map.context_token(context).or_else(|| {
+            // A priority change within the same context keeps its held inputs.
+            let entry =
+                self.stack.entries.iter().find(|e| {
+                    e.layer.context == *context && e.layer.seat.is_none_or(|s| s == seat)
+                })?;
+            map.definition().context_index(context)?;
+            Some(&entry.lifetime)
+        })
+    }
 }

@@ -261,7 +261,10 @@ pub(crate) fn update(
                 zero_velocity(&mut agent);
                 continue;
             };
-            let position = agent.restored_position(Vec3::from(world.affine.translation), &nav);
+            let position = agent.restored_position(
+                Vec3::from(world.affine.translation),
+                super::crossing_surface(&nav, tiled),
+            );
             current.insert(entity, position);
             let move_transform = agent.motion_mode == MotionMode::Transform;
             if agent.motion_mode != MotionMode::Manual

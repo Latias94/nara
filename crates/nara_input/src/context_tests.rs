@@ -1,0 +1,306 @@
+use crate::{RecordedActions, prelude::*};
+use ButtonTransitionPhase::{Pressed, Released};
+use ModalPolicy::{BlockLower, ConsumeMatched, PassThrough};
+use nara_app::{App, FixedTime};
+use nara_core::Vec2;
+
+const ONE: InputSeatId = InputSeatId::PRIMARY;
+const TWO: InputSeatId = InputSeatId::new(2);
+
+fn context(name: &str) -> ActionContext {
+    ActionContext::new(name).unwrap()
+}
+
+fn fixture() -> App {
+    let mut builder = ActionMapBuilder::gameplay();
+    builder
+        .bind_key("jump", KeyCode::Space)
+        .unwrap()
+        .bind_key("other", KeyCode::Enter)
+        .unwrap();
+    for name in ["menu", "dialog"] {
+        builder
+            .declare_context(context(name), false)
+            .unwrap()
+            .bind_key_in(context(name), "accept", KeyCode::Space)
+            .unwrap();
+    }
+    for ctx in [ActionContext::gameplay(), context("menu")] {
+        builder
+            .bind(
+                ActionBinding::gamepad_axis(
+                    ActionId::new("pan").unwrap(),
+                    GamepadAxis::LeftStickY,
+                    AxisDeadZone::NONE,
+                    false,
+                )
+                .with_context(ctx.clone()),
+            )
+            .unwrap();
+        builder
+            .bind(
+                ActionBinding::mouse_motion_axis(ActionId::new("look").unwrap(), MouseAxis::X)
+                    .with_context(ctx),
+            )
+            .unwrap();
+    }
+    let mut maps = ActionMaps::new(builder.build().unwrap());
+    maps.insert(TWO, builder.build().unwrap()).unwrap();
+    let mut app = App::new();
+    app.add_plugin(InputPlugin).unwrap();
+    app.insert_resource(maps).unwrap();
+    app
+}
+
+fn maps(app: &mut App) -> nara_ecs::Mut<'_, ActionMaps> {
+    app.world_mut().unwrap().resource_mut::<ActionMaps>()
+}
+
+fn push(app: &mut App, name: &str, priority: i32, policy: ModalPolicy) -> InputContextToken {
+    maps(app)
+        .push_context(InputContextLayer::new(context(name), priority, policy))
+        .unwrap()
+}
+
+fn key(app: &mut App, seat: InputSeatId, key: KeyCode, phase: ButtonTransitionPhase) {
+    let edge = InputEdge::new(
+        InputWindowId::PRIMARY,
+        seat,
+        InputEdgeKind::Key { key, phase },
+    );
+    app.world_mut().unwrap().write_message(edge).unwrap();
+}
+
+fn step(app: &mut App) -> &FixedActionState {
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    app.world().resource::<FixedActionState>()
+}
+
+#[test]
+fn equal_priorities_use_context_names_and_pass_through_preserves_order() {
+    let mut app = fixture();
+    push(&mut app, "menu", 10, ConsumeMatched);
+    push(&mut app, "dialog", 10, PassThrough);
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    key(&mut app, ONE, KeyCode::Enter, Pressed);
+    let fixed = step(&mut app);
+    assert!(
+        fixed
+            .edges()
+            .iter()
+            .map(|edge| edge.context.as_str())
+            .eq(["dialog", "menu", "gameplay"])
+    );
+    assert!(!fixed.pressed("jump"));
+    assert!(fixed.pressed("other"));
+    key(&mut app, ONE, KeyCode::Space, Released);
+    step(&mut app);
+    push(&mut app, "menu", 11, ConsumeMatched);
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    let fixed = step(&mut app);
+    assert!(fixed.pressed_in(&context("menu"), "accept"));
+    assert!(!fixed.pressed_in(&context("dialog"), "accept"));
+}
+
+#[test]
+fn modal_releases_once_without_an_input_event_and_isolates_seats() {
+    let mut app = fixture();
+    for seat in [ONE, TWO] {
+        key(&mut app, seat, KeyCode::Space, Pressed);
+    }
+    assert!(step(&mut app).pressed("jump"));
+    let token = maps(&mut app)
+        .push_context(InputContextLayer::new(context("dialog"), 20, BlockLower).for_seat(ONE))
+        .unwrap();
+    let fixed = step(&mut app);
+    assert!(fixed.just_released("jump"));
+    assert!(!fixed.pressed("jump"));
+    assert!(fixed.for_seat(TWO).pressed("jump"));
+    assert_eq!(fixed.snapshot().buffer_discards(), &[ONE]);
+    assert!(step(&mut app).edges().is_empty());
+    key(&mut app, ONE, KeyCode::Space, Released);
+    key(&mut app, ONE, KeyCode::Enter, Pressed);
+    assert!(!step(&mut app).pressed("other"));
+    assert!(maps(&mut app).pop_context(token));
+    assert!(step(&mut app).edges().is_empty());
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    assert!(step(&mut app).just_pressed("jump"));
+}
+
+#[test]
+fn removing_tokens_out_of_order_restores_the_underlying_stack() {
+    let mut app = fixture();
+    let base = push(&mut app, "menu", 5, PassThrough);
+    let middle = push(&mut app, "menu", 10, ConsumeMatched);
+    let top = push(&mut app, "dialog", 20, BlockLower);
+    assert!(maps(&mut app).remove_context(middle));
+    assert!(!maps(&mut app).pop_context(middle));
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    let fixed = step(&mut app);
+    assert!(fixed.pressed_in(&context("dialog"), "accept"));
+    assert!(!fixed.pressed_in(&context("menu"), "accept"));
+    assert!(maps(&mut app).pop_context(top));
+    key(&mut app, ONE, KeyCode::Space, Released);
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    let fixed = step(&mut app);
+    assert!(fixed.pressed_in(&context("menu"), "accept"));
+    assert!(fixed.pressed("jump"));
+    assert!(maps(&mut app).pop_context(base));
+    assert!(step(&mut app).just_released_in(&context("menu"), "accept"));
+    assert!(maps(&mut app).context_stack().is_empty());
+}
+
+#[test]
+fn recorded_fixed_actions_round_trip_with_a_restored_context_stack() {
+    fn run() -> Vec<RecordedActions> {
+        let mut app = fixture();
+        let menu = push(&mut app, "menu", 10, ConsumeMatched);
+        let saved = maps(&mut app).context_stack().clone();
+        push(&mut app, "dialog", 40, BlockLower);
+        maps(&mut app).restore_context_stack(saved);
+        key(&mut app, ONE, KeyCode::Space, Pressed);
+        let first = step(&mut app).snapshot();
+        assert!(maps(&mut app).pop_context(menu));
+        let second = step(&mut app).snapshot();
+        vec![first, second]
+    }
+    let samples = run();
+    assert_eq!(samples, run());
+    let mut replay = FixedActionState::default();
+    for sample in &samples {
+        replay.restore(sample);
+        assert_eq!(&replay.snapshot(), sample);
+    }
+    assert!(replay.just_released_in(&context("menu"), "accept"));
+}
+
+#[test]
+fn consuming_relative_motion_leaves_other_controls_available() {
+    let mut app = fixture();
+    push(&mut app, "menu", 1, ConsumeMatched);
+    app.world_mut()
+        .unwrap()
+        .write_message(InputEdge::primary(InputEdgeKind::MouseMotion {
+            pointer: InputPointerId::PRIMARY,
+            delta: Vec2::new(0.5, 0.),
+        }))
+        .unwrap();
+    key(&mut app, ONE, KeyCode::Enter, Pressed);
+    let fixed = step(&mut app);
+    assert!(fixed.axis_in(&context("menu"), "look") > 0.);
+    assert_eq!(fixed.axis("look"), 0.);
+    assert!(fixed.pressed("other"));
+}
+
+#[test]
+fn a_held_axis_is_cancelled_when_pass_through_becomes_consuming() {
+    let mut app = fixture();
+    push(&mut app, "menu", 5, PassThrough);
+    let axis = |app: &mut App, value| {
+        app.world_mut()
+            .unwrap()
+            .write_message(InputEdge::primary(InputEdgeKind::Gamepad {
+                gamepad: 1,
+                kind: GamepadInputKind::Axis {
+                    axis: GamepadAxis::LeftStickY,
+                    value: AxisValue::new(value).unwrap(),
+                },
+            }))
+            .unwrap();
+    };
+    axis(&mut app, 1.);
+    assert!(step(&mut app).axis("pan") > 0.);
+    let token = push(&mut app, "menu", 10, ConsumeMatched);
+    axis(&mut app, 0.8);
+    let fixed = step(&mut app);
+    assert_eq!(fixed.axis("pan"), 0.);
+    assert!(fixed.just_released("pan"));
+    assert!(fixed.axis_in(&context("menu"), "pan") > 0.);
+    assert!(maps(&mut app).pop_context(token));
+    axis(&mut app, 0.6);
+    assert!(step(&mut app).axis("pan") > 0.);
+}
+
+#[test]
+fn a_modal_cancels_a_press_queued_before_the_first_fixed_tick() {
+    let mut app = fixture();
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    push(&mut app, "dialog", 10, BlockLower);
+    let fixed = step(&mut app);
+    assert!(!fixed.pressed("jump"));
+    assert!(fixed.edges().is_empty());
+}
+
+#[test]
+fn discarded_timeline_tokens_cannot_remove_replayed_pushes() {
+    let mut app = fixture();
+    let saved = maps(&mut app).context_stack().clone();
+    let discarded = push(&mut app, "menu", 10, ConsumeMatched);
+    maps(&mut app).restore_context_stack(saved);
+    let fresh = push(&mut app, "menu", 10, ConsumeMatched);
+    assert!(!maps(&mut app).pop_context(discarded));
+    assert!(maps(&mut app).pop_context(fresh));
+}
+
+#[cfg(feature = "replay")]
+#[test]
+fn replay_uses_resolved_edges_even_when_live_contexts_differ() {
+    use crate::replay::{ReplayObservation, ReplaySampleError};
+    fn observe(world: &nara_ecs::World) -> Result<ReplayObservation, ReplaySampleError> {
+        let input = world.resource::<FixedActionState>();
+        let mut digest = [0; 32];
+        digest[0] = u8::from(input.pressed("jump"));
+        digest[1] = u8::from(input.pressed_in(&context("menu"), "accept"));
+        digest[2] = u8::from(input.just_released_in(&context("menu"), "accept"));
+        Ok(ReplayObservation::digest_only(digest))
+    }
+    let mut record = fixture();
+    record.add_plugin(FixedInputReplayPlugin).unwrap();
+    record
+        .world_mut()
+        .unwrap()
+        .resource_mut::<FixedInputReplay>()
+        .start_recording(observe);
+    push(&mut record, "menu", 10, ConsumeMatched);
+    key(&mut record, ONE, KeyCode::Space, Pressed);
+    let first = step(&mut record).snapshot();
+    push(&mut record, "dialog", 20, BlockLower);
+    let second = step(&mut record).snapshot();
+    let log = record
+        .world_mut()
+        .unwrap()
+        .resource_mut::<FixedInputReplay>()
+        .finish_recording()
+        .unwrap();
+    let mut replay = fixture();
+    replay.add_plugin(FixedInputReplayPlugin).unwrap();
+    replay
+        .world_mut()
+        .unwrap()
+        .resource_mut::<FixedInputReplay>()
+        .start_playback(log, observe)
+        .unwrap();
+    assert_eq!(step(&mut replay).snapshot(), first);
+    assert_eq!(step(&mut replay).snapshot(), second);
+    assert_eq!(
+        replay
+            .world()
+            .resource::<FixedInputReplay>()
+            .playback_progress(),
+        Some((2, 2))
+    );
+}
+
+#[test]
+fn opening_a_consuming_menu_cancels_only_the_matching_held_control() {
+    let mut app = fixture();
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    key(&mut app, ONE, KeyCode::Enter, Pressed);
+    assert!(step(&mut app).pressed("jump"));
+    push(&mut app, "menu", 1, ConsumeMatched);
+    let fixed = step(&mut app);
+    assert!(fixed.just_released("jump"));
+    assert!(fixed.pressed("other"));
+    assert!(!fixed.pressed_in(&context("menu"), "accept"));
+}

@@ -115,7 +115,8 @@ crate::traversal::traversal!(
     as_dvec2,
     as_vec2,
     ActiveOffMeshLink2d,
-    NavMesh2dQuery
+    NavMesh2dQuery,
+    crate::NavMesh2dQuery
 );
 
 impl Default for NavAgent2d {

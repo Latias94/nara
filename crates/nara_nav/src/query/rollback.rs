@@ -121,6 +121,7 @@ impl NavPath3d {
                     .contains_key(&link.id)
                     .then(|| entries.keys().filter(|&&id| id < link.id).count())
             });
+            let index = index.or_else(|| tiled.and_then(|grid| grid.link_ordinal(link.id)));
             digest.push_u64(index.map_or(u64::MAX, |index| index as u64));
         }
         digest.push_u64(self.tile_corridor.len() as u64);

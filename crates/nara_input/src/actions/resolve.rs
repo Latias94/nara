@@ -145,22 +145,190 @@ impl CalibratedSample {
     }
 }
 
+fn token<'a>(
+    maps: &'a ActionMaps,
+    seat: InputSeatId,
+    map: &'a ActionMap,
+    slot: usize,
+) -> Option<&'a Arc<()>> {
+    if maps.layered(seat) {
+        maps.effective_token(seat, &map.bindings()[slot].context)
+    } else {
+        map.binding_context_token(slot)
+    }
+}
+
+// Leave the compiled slot order and allocation-free iteration intact for base maps.
+fn ordered(
+    maps: &ActionMaps,
+    seat: InputSeatId,
+    map: &ActionMap,
+    mut slots: impl Iterator<Item = usize>,
+) -> impl Iterator<Item = usize> {
+    let mut sorted = Vec::<usize>::new();
+    if maps.layered(seat) {
+        sorted.extend(slots.by_ref());
+        sorted.sort_by_key(|&slot| maps.order(seat, &map.bindings()[slot].context));
+    }
+    sorted.into_iter().chain(slots)
+}
+
+fn secondary_axis(binding: &ActionBinding) -> Option<InputBinding> {
+    match *binding.base_transform() {
+        ActionTransform::Axis2d { y, .. } => Some(y),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Claims(BTreeMap<Control, ActionContext>);
+
+impl Claims {
+    fn claim(
+        &mut self,
+        maps: &ActionMaps,
+        seat: InputSeatId,
+        source: Control,
+        binding: &ActionBinding,
+        pressed: &PressedControls,
+    ) {
+        if !maps.consumes(seat, &binding.context) {
+            return;
+        }
+        let mut insert = |control| {
+            let owner = self
+                .0
+                .entry(control)
+                .or_insert_with(|| binding.context.clone());
+            if maps.order(seat, &binding.context) < maps.order(seat, owner) {
+                owner.clone_from(&binding.context);
+            }
+        };
+        insert(source);
+        if let Some(y) = secondary_axis(binding) {
+            insert(Control {
+                binding: y,
+                ..source
+            });
+        }
+        if binding.trigger().modifiers().is_empty() {
+            return;
+        }
+        for &(player, control) in pressed {
+            if player == seat
+                && control.window == source.window
+                && binding.trigger().modifiers().contains(&control.binding)
+            {
+                insert(control);
+            }
+        }
+    }
+
+    fn suppresses(
+        &self,
+        maps: &ActionMaps,
+        seat: InputSeatId,
+        source: Control,
+        binding: &ActionBinding,
+    ) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let higher =
+            |owner: &ActionContext| maps.order(seat, owner) < maps.order(seat, &binding.context);
+        self.0.get(&source).is_some_and(higher)
+            || secondary_axis(binding).is_some_and(|binding| {
+                self.0
+                    .get(&Control { binding, ..source })
+                    .is_some_and(higher)
+            })
+            || self.0.iter().any(|(c, owner)| {
+                c.window == source.window
+                    && binding.trigger().modifiers().contains(&c.binding)
+                    && higher(owner)
+            })
+    }
+}
+
 impl ActionState {
+    fn claims(&self, maps: &ActionMaps, seat: InputSeatId, updating: Option<Control>) -> Claims {
+        let mut claims = Claims::default();
+        if !maps.layered(seat) {
+            return claims;
+        }
+        let Some(map) = maps.get(seat) else {
+            return claims;
+        };
+        for (key, held) in &self.held {
+            if key.seat != seat
+                || !maps.consumes(seat, &key.context)
+                || !held.matches_map(key, map, maps)
+            {
+                continue;
+            }
+            for (&source, c) in &held.contributions {
+                let binding = &map.bindings()[c.slot];
+                // The incoming sample decides this binding's claim anew, including
+                // when it crosses back inside a dead zone or releases a chord.
+                if updating.is_some_and(|control| {
+                    source.window == control.window
+                        && source.device == control.device
+                        && (source.binding == control.binding
+                            || secondary_axis(binding) == Some(control.binding))
+                }) {
+                    continue;
+                }
+                if !source.binding.is_relative()
+                    && c.input.is_active()
+                    && chord_held(&self.pressed_controls, binding, seat, source)
+                {
+                    claims.claim(maps, seat, source, binding, &self.pressed_controls);
+                }
+            }
+        }
+        claims
+    }
+
+    fn cancel_claimed(&mut self, maps: &ActionMaps, seat: InputSeatId, claims: &Claims) {
+        if claims.0.is_empty() {
+            return;
+        }
+        let Some(map) = maps.get(seat) else {
+            return;
+        };
+        self.held.retain(|key, held| {
+            if key.seat != seat || !held.matches_map(key, map, maps) {
+                return true;
+            }
+            let count = held.contributions.len();
+            held.contributions.retain(|&source, c| {
+                !claims.suppresses(maps, seat, source, &map.bindings()[c.slot])
+            });
+            if count != held.contributions.len() {
+                held.publish(&mut self.edges, key, None);
+            }
+            !held.contributions.is_empty()
+        });
+    }
+
     fn publish_relative(
         &mut self,
-        map: &ActionMap,
+        maps: &ActionMaps,
         seat: InputSeatId,
         control: Control,
         slot: usize,
         delta: Vec2,
         frame: u64,
     ) {
+        let Some(map) = maps.get(seat) else {
+            return;
+        };
         let binding = &map.bindings()[slot];
         let value = relative_value(control, binding, delta);
         if !value.is_active() {
             return;
         }
-        let Some(context) = map.binding_context_token(slot) else {
+        let Some(context) = maps.effective_token(seat, &binding.context) else {
             return;
         };
         let key = ActionKey {
@@ -183,9 +351,52 @@ impl ActionState {
         held.publish(&mut self.edges, &key, Some(control.binding));
     }
 
+    fn reconcile_layers(&mut self, maps: &ActionMaps) {
+        if maps.context_stack().is_empty() {
+            return;
+        }
+        let seats: BTreeSet<_> = self
+            .held
+            .keys()
+            .map(|k| k.seat)
+            .filter(|&seat| maps.layered(seat))
+            .collect();
+        for seat in seats {
+            let mut claims = self.claims(maps, seat, None);
+            // Opening a consuming layer over a down button cancels the old hold
+            // without synthesizing a fresh UI press from the opening gesture.
+            if let Some(map) = maps.get(seat) {
+                for &(owner, source) in &self.pressed_controls {
+                    if owner != seat {
+                        continue;
+                    }
+                    for slot in ordered(
+                        maps,
+                        seat,
+                        map,
+                        map.binding_indices_for_input(source.binding),
+                    ) {
+                        let binding = &map.bindings()[slot];
+                        if maps.consumes(seat, &binding.context)
+                            && token(maps, seat, map, slot).is_some()
+                            && !claims.suppresses(maps, seat, source, binding)
+                            && chord_held(&self.pressed_controls, binding, seat, source)
+                        {
+                            claims.claim(maps, seat, source, binding, &self.pressed_controls);
+                        }
+                    }
+                }
+            }
+            self.cancel_claimed(maps, seat, &claims);
+        }
+    }
+
     fn advance(&mut self, maps: &ActionMaps, times: &TriggerTimes) {
+        self.reconcile_layers(maps);
         self.held.retain(|key, held| {
-            let map = maps.get(key.seat).filter(|map| held.matches_map(key, map));
+            let map = maps
+                .get(key.seat)
+                .filter(|map| held.matches_map(key, map, maps));
             let policy = map
                 .and_then(|map| map.pause_policy(&key.context))
                 .unwrap_or_default();
@@ -215,10 +426,21 @@ impl ActionState {
     }
 
     pub(crate) fn advance_fixed(&mut self, maps: &ActionMaps, now: Duration) {
+        self.reconcile_layers(maps);
         self.held.retain(|key, held| {
-            let Some(map) = maps.get(key.seat).filter(|map| held.matches_map(key, map)) else {
+            let Some(map) = maps.get(key.seat) else {
                 return true;
             };
+            if !held.matches_map(key, map, maps) {
+                // Scripted snapshots have no live contributions. Keep replay independent
+                // of the host's current context stack and mapping lifetime.
+                if held.contributions.is_empty() || !matches_token(&held.map, &map.revision) {
+                    return true;
+                }
+                held.contributions.clear();
+                held.publish(&mut self.edges, key, None);
+                return false;
+            }
             let mut sampled = false;
             held.contributions.retain(|_, contribution| {
                 if let Some(binding) = map.binding_at(contribution.slot)
@@ -235,6 +457,34 @@ impl ActionState {
             }
             !held.contributions.is_empty()
         });
+        // Multiple display frames may precede a fixed tick. A modal cancels
+        // queued taps and motion, retaining only a release of a prior tick's hold.
+        if !maps.context_stack().is_empty()
+            && let Some(pending) = &mut self.edges.pending
+        {
+            for seat in maps.blocked_gameplay_seats() {
+                if pending.buffer_discards.len() == MAX_SEAT_ACTION_MAPS
+                    && !pending.buffer_discards.contains(&seat)
+                {
+                    pending.overflowed = true;
+                    break;
+                }
+                pending.buffer_discards.insert(seat);
+            }
+            let mut seen = BTreeSet::new();
+            pending.events.retain_mut(|event| match event {
+                PendingEvent::Pulse { key, .. } | PendingEvent::Relative { key, .. } => {
+                    !maps.blocked(key.seat, &key.context)
+                }
+                PendingEvent::Continuous {
+                    key, before, after, ..
+                } if maps.blocked(key.seat, &key.context) => {
+                    *after = ActionTotals::default();
+                    seen.insert(key.clone()) && before.is_visible()
+                }
+                _ => true,
+            });
+        }
     }
 
     pub(crate) fn release(
@@ -245,7 +495,9 @@ impl ActionState {
         self.pressed_controls
             .retain(|&(seat, control)| !matches(seat, control));
         self.held.retain(|key, held| {
-            let map = maps.get(key.seat).filter(|map| held.matches_map(key, map));
+            let map = maps
+                .get(key.seat)
+                .filter(|map| held.matches_map(key, map, maps));
             held.contributions.retain(|&control, contribution| {
                 if matches(key.seat, control) {
                     return false;
@@ -287,8 +539,16 @@ impl ActionState {
             _ => {}
         }
         let Some(map) = maps.get(seat) else { return };
-        for slot in map.definition().affected_by_input(control.binding) {
-            let Some(context) = map.binding_context_token(slot) else {
+        let secondary =
+            matches!(sample,CalibratedSample::Axis(_,Some(companion)) if companion.secondary);
+        let mut claims = self.claims(maps, seat, (!consumed && !secondary).then_some(control));
+        for slot in ordered(
+            maps,
+            seat,
+            map,
+            map.definition().affected_by_input(control.binding),
+        ) {
+            let Some(context) = token(maps, seat, map, slot) else {
                 continue;
             };
             let policy = map.binding_pause_policy(slot);
@@ -301,19 +561,29 @@ impl ActionState {
                 context: binding.context.clone(),
                 action: binding.action.clone(),
             };
+            let source = Control {
+                binding: binding.input,
+                ..control
+            };
             if binding.trigger().modifiers().contains(&control.binding) {
                 if !binding.input.is_relative()
                     && let Some(held) = self.held.get_mut(&key)
                 {
                     // Modifiers can change after the primary input is held, including across devices.
                     for (&source, contribution) in &mut held.contributions {
-                        if contribution.slot == slot && source.window == control.window {
+                        if contribution.slot == slot
+                            && source.window == control.window
+                            && !claims.suppresses(maps, seat, source, binding)
+                        {
                             contribution.update_chord(chord_held(
                                 &self.pressed_controls,
                                 binding,
                                 seat,
                                 source,
                             ));
+                            if contribution.value.is_active() {
+                                claims.claim(maps, seat, source, binding, &self.pressed_controls);
+                            }
                         }
                     }
                     held.publish(&mut self.edges, &key, Some(control.binding));
@@ -321,10 +591,9 @@ impl ActionState {
                 continue;
             }
 
-            let source = Control {
-                binding: binding.input,
-                ..control
-            };
+            if claims.suppresses(maps, seat, source, binding) {
+                continue;
+            }
             let vector = self
                 .held
                 .get(&key)
@@ -367,13 +636,17 @@ impl ActionState {
                 // A routed release clears gameplay state without activating a tap.
                 contribution.timing = TriggerTiming::default();
             }
+            let matched = chord_held(&self.pressed_controls, binding, seat, source);
             contribution.set_input(
                 binding.trigger(),
                 times.now(binding.trigger(), policy),
                 times.frame,
                 value,
-                chord_held(&self.pressed_controls, binding, seat, source),
+                matched,
             );
+            if !consumed && value.is_active() && matched {
+                claims.claim(maps, seat, source, binding, &self.pressed_controls);
+            }
             if contribution.pulse
                 && contribution.value.is_active()
                 && let Some(pending) = &mut self.edges.pending
@@ -392,6 +665,7 @@ impl ActionState {
                 self.held.remove(&key);
             }
         }
+        self.cancel_claimed(maps, seat, &claims);
     }
 
     fn expire_relative(&mut self, frame: u64) {
@@ -405,6 +679,13 @@ impl ActionState {
             }
             !held.contributions.is_empty()
         });
+    }
+}
+
+fn other_axis(axis: crate::MouseAxis) -> crate::MouseAxis {
+    match axis {
+        crate::MouseAxis::X => crate::MouseAxis::Y,
+        crate::MouseAxis::Y => crate::MouseAxis::X,
     }
 }
 
@@ -454,16 +735,47 @@ pub(crate) fn resolve_actions(
                 let Some(map) = maps.get(seat) else {
                     continue;
                 };
-                for slot in map.binding_indices_for_input(control.binding) {
-                    if map.binding_context_token(slot).is_none()
+                let mut claims = state.claims(&maps, seat, None);
+                // Both relative axis events carry the full delta. Evaluate claims for
+                // the pair before publishing only this event's primary bindings.
+                let other = match control.binding {
+                    InputBinding::MouseMotionAxis(axis) => {
+                        InputBinding::MouseMotionAxis(other_axis(axis))
+                    }
+                    InputBinding::MouseWheelAxis(axis) => {
+                        InputBinding::MouseWheelAxis(other_axis(axis))
+                    }
+                    _ => continue,
+                };
+                let paired = maps
+                    .layered(seat)
+                    .then(|| map.binding_indices_for_input(other));
+                let slots = map
+                    .binding_indices_for_input(control.binding)
+                    .chain(paired.into_iter().flatten());
+                for slot in ordered(&maps, seat, map, slots) {
+                    if token(&maps, seat, map, slot).is_none()
                         || (times.paused && map.binding_pause_policy(slot) == PausePolicy::Discard)
                     {
                         continue;
                     }
                     let binding = &map.bindings()[slot];
-                    if delta == Vec2::ZERO
+                    let source = Control {
+                        binding: binding.input,
+                        ..control
+                    };
+                    if claims.suppresses(&maps, seat, source, binding)
+                        || delta == Vec2::ZERO
                         || !chord_held(&state.pressed_controls, binding, seat, control)
                     {
+                        continue;
+                    }
+                    if maps.consumes(seat, &binding.context)
+                        && relative_value(source, binding, delta).is_active()
+                    {
+                        claims.claim(&maps, seat, source, binding, &state.pressed_controls);
+                    }
+                    if binding.input != control.binding {
                         continue;
                     }
                     *relative.entry((seat, control, slot)).or_default() += delta;
@@ -483,10 +795,19 @@ pub(crate) fn resolve_actions(
             }
         }
     }
+    let mut relative: Vec<_> = relative.into_iter().collect();
+    relative.sort_by(|((seat, control, a), _), ((other, source, b), _)| {
+        (seat, control).cmp(&(other, source)).then_with(|| {
+            if !maps.layered(*seat) {
+                return a.cmp(b);
+            }
+            let map = maps.get(*seat).expect("relative bindings have a seat map");
+            maps.order(*seat, &map.bindings()[*a].context)
+                .cmp(&maps.order(*seat, &map.bindings()[*b].context))
+        })
+    });
     for ((seat, control, slot), delta) in relative {
-        if let Some(map) = maps.get(seat) {
-            state.publish_relative(map, seat, control, slot, delta, times.frame);
-        }
+        state.publish_relative(&maps, seat, control, slot, delta, times.frame);
     }
     state.expire_relative(times.frame);
 }

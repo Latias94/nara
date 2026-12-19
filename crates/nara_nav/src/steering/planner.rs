@@ -54,7 +54,8 @@ impl NavAgent3d {
             self.consume_waypoints(position.as_dvec3());
         }
         if let Some(active) = &mut self.resumed {
-            let allowed = tiled.is_none() && Self::bind_crossing(active, nav, filter) == Ok(true);
+            let allowed = Self::bind_crossing(active, super::crossing_surface(nav, tiled), filter)
+                == Ok(true);
             if !allowed {
                 if !active.bound || self.target.is_none() {
                     self.stop();
@@ -81,7 +82,13 @@ impl NavAgent3d {
         } else if self.resumed.is_none() {
             let path = self.path.as_ref()?;
             let open = if let Some(tiled) = tiled {
-                tiled.remaining_is_open(path, self.corridor, filter)
+                tiled.remaining_is_open(
+                    path,
+                    self.corridor,
+                    filter,
+                    self.next,
+                    self.committed_progress.is_some(),
+                )
             } else {
                 nav.route_is_open(
                     path,
@@ -104,7 +111,10 @@ impl NavAgent3d {
             retreat.last_position = position;
         }
         self.consume_waypoints(position);
-        if self.resumed.is_none() && self.link_entry().is_some() && !self.permits_link_step(nav) {
+        if self.resumed.is_none()
+            && self.link_entry().is_some()
+            && !self.permits_link_step(super::crossing_surface(nav, tiled))
+        {
             self.invalidated = true;
             return None;
         }
@@ -215,7 +225,9 @@ impl NavAgent3d {
                         .path
                         .as_ref()
                         .and_then(|path| path.tiled_corridor())
-                        .is_none_or(|corridor| corridor.at_goal(self.corridor)))
+                        .is_none_or(|corridor| {
+                            corridor.at_goal(self.landing_cursor().unwrap_or(self.corridor))
+                        }))
         }) {
             if self.next == 0 {
                 self.retreat = None;
@@ -223,6 +235,9 @@ impl NavAgent3d {
             if self.resumed.is_some() {
                 self.reset_route();
                 break;
+            }
+            if let Some(cursor) = self.landing_cursor() {
+                self.corridor = cursor;
             }
             self.committed_progress = None;
             self.next += 1;
@@ -411,10 +426,20 @@ impl NavAgent3d {
         let check_snap = policy.requires_snap_check(previous);
         let invalid = check_snap && self.outside_snap(position, goal)
             || changed
-                && self
-                    .path
-                    .as_ref()
-                    .is_some_and(|path| !nav.remaining_is_open(path, self.corridor, filter));
+                && self.path.as_ref().is_some_and(|path| {
+                    !nav.remaining_is_open(
+                        path,
+                        self.corridor,
+                        filter,
+                        self.next,
+                        self.committed_progress.is_some(),
+                    )
+                });
+        if !invalid && self.committed_progress.is_some() {
+            // Preserve pending surface and policy changes for the first grounded tick.
+            self.plan = Some(PlanStamp::Tiled(plan));
+            return;
+        }
         if invalid {
             if let Some(anchor) = self.committed_progress.and_then(|_| self.link_entry()) {
                 self.retreat = Some(Retreat {
@@ -753,5 +778,337 @@ mod tests {
         );
         assert!(agent.has_path());
         assert_eq!(budget.attempts, before + 1);
+    }
+
+    fn bridge(z: f32) -> crate::OffMeshLink3d {
+        crate::OffMeshLink3d {
+            start: Vec3::new(24., 0., z),
+            end: Vec3::new(52., 0., z),
+            bidirectional: false,
+            cost_multiplier: 1.,
+            tag: 7,
+            area: crate::NavAreaId(1),
+        }
+    }
+
+    fn islands() -> TiledNavMesh3d {
+        let mut grid = TiledNavMesh3d::default();
+        for x in [0, 1, 3, 5] {
+            insert_flat_tile(&mut grid, NavTileCoord::new(x, 0));
+        }
+        grid
+    }
+
+    #[test]
+    fn portal_and_directed_jump_share_a_corridor_and_respect_filters() {
+        let mut grid = islands();
+        let jump = bridge(4.);
+        let id = grid.add_off_mesh_link(jump, 0.).unwrap();
+        assert_eq!(
+            grid.add_off_mesh_link(jump, 0.),
+            Err(crate::NavQueryError::DuplicateLink)
+        );
+        let start = Vec3::new(2., 0., 4.);
+        let path = grid.find_path(start, jump.end, 0.).unwrap();
+        assert_eq!(
+            path.tile_corridor()
+                .iter()
+                .map(|t| t.coord.x)
+                .collect::<Vec<_>>(),
+            [0, 1, 3]
+        );
+        let marker = path.links()[0];
+        assert_eq!((marker.id, marker.tag), (id, 7));
+        assert_eq!(
+            path.points()[marker.start_index..=marker.start_index + 1],
+            [jump.start, jump.end]
+        );
+        assert!(grid.find_path(jump.end, start, 0.).is_none());
+        let mut filter = NavQueryFilter::default();
+        filter.area_mask.0 &= crate::NavAreaMask::from_area(crate::NavAreaId(0)).0;
+        assert!(
+            grid.find_path_with_filter(start, jump.end, 0., &filter)
+                .is_none()
+        );
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(path);
+        assert_eq!(agent.advance_with_tiled(&grid, start, 100.), jump.end);
+        assert!(agent.is_finished());
+    }
+
+    #[test]
+    fn unrelated_edits_do_not_spend_repath_budget_and_unload_retires_only_incident_links() {
+        use crate::OffMeshLinkPolicy::Closed;
+        let mut grid = islands();
+        let jump = bridge(4.);
+        let id = grid.add_off_mesh_link(jump, 0.).unwrap();
+        let other = crate::OffMeshLink3d {
+            start: Vec3::new(2., 0., 4.),
+            end: Vec3::new(85., 0., 4.),
+            ..jump
+        };
+        let unused = grid.add_off_mesh_link(other, 0.).unwrap();
+        let mut agent = NavAgent3d::autonomous(jump.end);
+        let mut budget = RepathBudget::default();
+        let query = NavMesh3dQuery::default();
+        for tick in 1..=3 {
+            if tick == 2 {
+                assert!(grid.set_off_mesh_link_policy(unused, Closed));
+            }
+            if tick == 3 {
+                assert!(grid.remove_off_mesh_link(unused));
+            }
+            budget.begin_tick(tick, Default::default());
+            let step = agent
+                .prepare(
+                    &query,
+                    Some(&grid),
+                    grid.filter(),
+                    jump.start,
+                    0.05,
+                    &mut budget.request(Entity::PLACEHOLDER),
+                )
+                .unwrap();
+            assert_eq!(step.travel, Travel::Link);
+            assert_eq!(budget.attempts, usize::from(tick == 1));
+        }
+        let unaffected = grid.add_off_mesh_link(other, 0.).unwrap();
+        let route = grid.find_path(other.start, other.end, 0.).unwrap();
+        grid.remove_tile(NavTileCoord::new(3, 0)).unwrap();
+        assert_eq!(grid.off_mesh_link_policy(id), None);
+        assert_eq!(grid.off_mesh_link_ids(), [unaffected]);
+        assert!(grid.is_path_current(&route));
+        assert!(!grid.is_path_current(agent.path.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn draining_steering_lands_while_new_queries_use_a_detour() {
+        use crate::OffMeshLinkPolicy::DrainOnly;
+        let mut grid = islands();
+        let jump = bridge(4.);
+        let id = grid.add_off_mesh_link(jump, 0.).unwrap();
+        let detour = grid.add_off_mesh_link(bridge(10.), 0.).unwrap();
+        let mut agent = NavAgent3d::autonomous(jump.end);
+        let mut budget = RepathBudget::default();
+        let query = NavMesh3dQuery::default();
+        budget.begin_tick(1, Default::default());
+        agent
+            .prepare(
+                &query,
+                Some(&grid),
+                grid.filter(),
+                jump.start,
+                0.05,
+                &mut budget.request(Entity::PLACEHOLDER),
+            )
+            .unwrap();
+        let mid = jump.start.lerp(jump.end, 0.5);
+        agent.commit_travel(mid.as_dvec3(), None);
+        let snapshot = agent.off_mesh_link_snapshot().unwrap();
+        assert!(grid.set_off_mesh_link_policy(id, DrainOnly));
+        assert_eq!(
+            grid.find_path(jump.start, jump.end, 0.).unwrap().links()[0].id,
+            detour
+        );
+        let mut resumed = NavAgent3d::autonomous(jump.end);
+        assert_eq!(
+            resumed
+                .resume_off_mesh_link_snapshot_on_tiled(&grid, snapshot)
+                .unwrap(),
+            mid
+        );
+        assert_eq!(resumed.advance_with_tiled(&grid, mid, 20.), jump.end);
+        budget.begin_tick(2, Default::default());
+        let step = agent
+            .prepare(
+                &query,
+                Some(&grid),
+                grid.filter(),
+                mid,
+                0.05,
+                &mut budget.request(Entity::PLACEHOLDER),
+            )
+            .unwrap();
+        assert_eq!(step.travel, Travel::Link);
+        assert_eq!(budget.attempts, 0);
+        agent.commit_travel(jump.end.as_dvec3(), None);
+        assert!(agent.active_off_mesh_link().is_none());
+        assert!(agent.is_finished());
+    }
+
+    #[cfg(feature = "rollback")]
+    #[test]
+    fn tiled_checkpoint_restores_draining_agent_and_canonical_digest() {
+        use crate::{OffMeshLinkPolicy::DrainOnly, rollback::NavCheckpoint3d};
+        use nara_ecs::World;
+        use nara_input::replay::CanonicalDigest;
+        let mut grid = islands();
+        let jump = bridge(4.);
+        let id = grid.add_off_mesh_link(jump, 0.).unwrap();
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(grid.find_path(jump.start, jump.end, 0.).unwrap());
+        let mid = agent.advance_with_tiled(&grid, jump.start, 14.);
+        assert!(grid.set_off_mesh_link_policy(id, DrainOnly));
+        let mut world = World::new();
+        world.insert_resource(grid);
+        let digest = |world: &World, agent: &NavAgent3d| {
+            let mut d = CanonicalDigest::new("tiled-crossing");
+            NavCheckpoint3d::write_digest(world, |_| None, &mut d).unwrap();
+            agent
+                .write_checkpoint_digest(None, world.get_resource(), &mut d)
+                .unwrap();
+            d.finish()
+        };
+        let before = digest(&world, &agent);
+        let checkpoint = NavCheckpoint3d::capture(&world, |_| true);
+        let mut restored = agent.clone();
+        let expected = agent.advance_with_tiled(world.resource(), mid, 5.);
+        assert!(
+            world
+                .resource_mut::<TiledNavMesh3d>()
+                .remove_off_mesh_link(id)
+        );
+        assert_ne!(before, digest(&world, &restored));
+        checkpoint.restore(&mut world);
+        assert_eq!(before, digest(&world, &restored));
+        assert_eq!(
+            world.resource::<TiledNavMesh3d>().off_mesh_link_policy(id),
+            Some(DrainOnly)
+        );
+        assert_eq!(
+            restored.advance_with_tiled(world.resource(), mid, 5.),
+            expected
+        );
+        assert_eq!(
+            agent.off_mesh_link_snapshot(),
+            restored.off_mesh_link_snapshot()
+        );
+        assert!(agent.checkpoint_eq(&restored));
+    }
+
+    #[cfg(feature = "rollback")]
+    #[test]
+    fn fixed_step_rewind_reproduces_portal_jump_and_landing() {
+        use crate::{OffMeshLinkPolicy, TiledNavMesh3dPlugin, rollback::NavCheckpoint3d};
+        use nara_app::App;
+        use nara_scene::spatial::Transform3d;
+        use std::time::Duration;
+
+        let mut grid = islands();
+        let jump = bridge(4.);
+        let id = grid.add_off_mesh_link(jump, 0.).unwrap();
+        let mut app = App::new();
+        app.insert_resource(grid).unwrap();
+        app.add_plugin(TiledNavMesh3dPlugin::default().with_deterministic_bakes(true))
+            .unwrap();
+        let goal = Vec3::new(60., 0., 4.);
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Transform3d::from_translation(Vec3::new(8., 0., 4.)),
+                NavAgent3d::autonomous(goal)
+                    .with_radius(0.)
+                    .with_speed(20.)
+                    .with_acceleration(0.),
+            ))
+            .id();
+        let step = Duration::from_millis(50);
+        let agent = |app: &App| app.world().get::<NavAgent3d>(entity).unwrap().clone();
+        let pose = |app: &App| *app.world().get::<Transform3d>(entity).unwrap();
+        for _ in 0..60 {
+            app.step_fixed(step).unwrap();
+            if agent(&app).active_off_mesh_link().is_some() {
+                break;
+            }
+        }
+        let saved = agent(&app);
+        assert_eq!(saved.active_off_mesh_link().unwrap().id, id);
+        let transform = pose(&app);
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<TiledNavMesh3d>()
+                .set_off_mesh_link_policy(id, OffMeshLinkPolicy::DrainOnly)
+        );
+        let clock = app.capture_fixed_timeline().unwrap();
+        let checkpoint = NavCheckpoint3d::capture(app.world(), |_| true);
+        app.step_fixed(step).unwrap();
+        let expected = agent(&app);
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<TiledNavMesh3d>()
+                .remove_off_mesh_link(id)
+        );
+        app.restore_fixed_timeline(&clock).unwrap();
+        let world = app.world_mut().unwrap();
+        checkpoint.restore(world);
+        *world.get_mut::<NavAgent3d>(entity).unwrap() = saved;
+        *world.get_mut::<Transform3d>(entity).unwrap() = transform;
+        app.step_fixed(step).unwrap();
+        assert!(expected.checkpoint_eq(&agent(&app)));
+        for _ in 0..60 {
+            if agent(&app).active_off_mesh_link().is_none() {
+                break;
+            }
+            app.step_fixed(step).unwrap();
+        }
+        assert!(agent(&app).active_off_mesh_link().is_none());
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<TiledNavMesh3d>()
+                .remove_off_mesh_link(id)
+        );
+        app.step_fixed(step).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<crate::NavStepMetrics3d>()
+                .searches_performed,
+            0
+        );
+        assert!(pose(&app).translation.x > jump.end.x);
+    }
+
+    #[test]
+    fn equal_cost_bidirectional_links_use_registration_order_and_gate_policy() {
+        use crate::{NavQueryError, OffMeshLink3d, OffMeshLinkController3d, OffMeshLinkPolicy};
+        let mut grid = islands();
+        let jump = OffMeshLink3d {
+            bidirectional: true,
+            ..bridge(4.)
+        };
+        let first = grid.add_off_mesh_link(jump, 0.).unwrap();
+        let second = grid
+            .add_off_mesh_link(OffMeshLink3d { tag: 8, ..jump }, 0.)
+            .unwrap();
+        let reverse = grid.find_path(jump.end, jump.start, 0.).unwrap();
+        assert_eq!(reverse.links()[0].id, first);
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(reverse);
+        let mid = agent.advance_with_tiled(&grid, jump.end, 14.);
+        let saved = agent.off_mesh_link_snapshot().unwrap();
+        let mut gate = OffMeshLinkController3d::new(first);
+        gate.set_progress(1.);
+        assert!(gate.sync_tiled(&mut grid));
+        assert!(!gate.sync_tiled(&mut grid));
+        assert_eq!(
+            grid.off_mesh_link_policy(first),
+            Some(OffMeshLinkPolicy::Closed)
+        );
+        assert_eq!(
+            grid.find_path(jump.end, jump.start, 0.).unwrap().links()[0].id,
+            second
+        );
+        assert_eq!(agent.advance_with_tiled(&grid, mid, 4.), mid);
+        assert_eq!(
+            agent.resume_off_mesh_link_snapshot_on_tiled(&grid, saved),
+            Err(NavQueryError::LinkUnavailable)
+        );
+        assert_eq!(agent.off_mesh_link_snapshot(), Some(saved));
+        gate.set_progress(0.);
+        assert!(gate.sync_tiled(&mut grid));
+        assert_eq!(agent.advance_with_tiled(&grid, mid, 20.), jump.start);
     }
 }
