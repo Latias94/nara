@@ -26,22 +26,25 @@ entry = "src/editor.fret"
 "#;
 
 const THEME_FRET: &str = include_str!("../ui/theme.fret");
-const EDITOR_FRET: &str = include_str!("../ui/editor.fret");
-
-// Compose the asset controls alongside the generated shortcut bindings. Fail explicitly if
-// the shell template changes so a missing insertion never silently disables an action.
-fn workbench_source() -> anyhow::Result<String> {
-    const ANCHOR: &str = "// Include asset_controls.fret";
-    anyhow::ensure!(
-        EDITOR_FRET.matches(ANCHOR).count() == 1,
-        "Missing or duplicate asset controls anchor"
-    );
-    Ok(crate::app::editor_source(EDITOR_FRET).replacen(
-        ANCHOR,
-        include_str!("asset_controls.fret"),
-        1,
-    ))
-}
+// Fragment order defines the single Fret package entry point. Only shortcut
+// declarations depend on the Rust command registry.
+const EDITOR_FRET: &str = concat!(
+    include_str!("../ui/editor.fret"),
+    include_str!("../ui/bindings.fret"),
+    include_str!("../ui/skins.fret"),
+    include_str!("../ui/viewport_tools.fret"),
+    include_str!("../ui/chrome.fret"),
+    include_str!("../ui/viewport.fret"),
+    include_str!("../ui/overlays.fret"),
+    include_str!("../ui/hierarchy.fret"),
+    include_str!("../ui/inspector_controls.fret"),
+    include_str!("../ui/asset_controls.fret"),
+    include_str!("../ui/timeline.fret"),
+    include_str!("../ui/inspector.fret"),
+    include_str!("../ui/assets.fret"),
+    include_str!("../ui/console.fret"),
+    include_str!("../ui/animation.fret"),
+);
 
 const INTER_FONT_URI: &str = "@fret_ui/app/fonts/InterVariable.ttf";
 const MONO_FONT_URI: &str = "@fret_ui/app/fonts/JetBrainsMonoVariable.ttf";
@@ -70,7 +73,7 @@ pub fn compile_editor_blueprint() -> anyhow::Result<UiBlueprint> {
         ),
         (
             "nara-editor/src/editor.fret".into(),
-            workbench_source()?.into_bytes(),
+            crate::app::editor_source(EDITOR_FRET).into_bytes(),
         ),
     ];
 

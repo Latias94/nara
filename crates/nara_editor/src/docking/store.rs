@@ -403,6 +403,7 @@ mod tests {
         let mut host = ExtensionHost::default();
         let lease = host
             .install(ExtensionContribution {
+                inspector_fields: vec![],
                 owner: "sample.loot".into(),
                 commands: vec![],
                 bundle: EditorExtensionBundle {

@@ -323,7 +323,9 @@ impl InspectorPanel {
             return ControlResult::Conflict;
         };
         let session = workspace.session();
-        if self.last_revision != Some(session.stamp())
+        if bound.read_only
+            || self.last_inspector_revision != workspace.extensions.catalog().inspector_revision()
+            || self.last_revision != Some(session.stamp())
             || (!self.pinned && bound.target.selection.targets != session.selection().entities())
         {
             return ControlResult::Conflict;

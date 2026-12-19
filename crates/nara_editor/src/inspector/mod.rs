@@ -4,6 +4,7 @@ mod binding;
 mod color;
 mod controls;
 mod drafts;
+mod extensions;
 mod flipbook;
 mod format;
 mod import;
@@ -115,6 +116,7 @@ pub struct InspectorPanel {
     locked_entity: Option<EntityUuid>,
     pinned_selection: Vec<EntityUuid>,
     last_revision: Option<DocumentStamp>,
+    last_inspector_revision: u64,
     last_selection: Vec<EntityUuid>,
     last_floating: bool,
     last_live_revision: u64,

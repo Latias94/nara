@@ -721,6 +721,7 @@ mod tests {
             let key = extension_key(&item);
             let (sender, receiver) = std::sync::mpsc::channel();
             app.register_extensions(nara_editor_core::ExtensionContribution {
+                inspector_fields: vec![],
                 owner: "game".into(),
                 bundle: EditorExtensionBundle {
                     menu_items: vec![item.clone()],

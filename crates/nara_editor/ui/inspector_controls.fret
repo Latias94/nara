@@ -1,0 +1,145 @@
+
+component FieldSlider(label: String, inout number: Number?, lower: Number, upper: Number, increment: Number, locked: Bool) wraps headless::Slider {
+    stack(key: "extension-slider", w: 1fr, h: 14dp, direction: .ltr, value <=>? number, min: lower, max: upper, step: increment, disabled: locked, a11y_label: label) {
+        frame(w: 1fr, h: 14dp, radius: 4dp, bg: $Studio.surface.track) as part track {}
+        frame(w: 10dp, h: 14dp, anchor: .top_start, radius: 3dp, bg: $Studio.accent.primary) as part thumb {
+            when .focus_visible { outline: { width: 2px, color: $Studio.border.focus } }
+        }
+    }
+}
+
+component FieldDecoration(detail: InspectorDecoration) {
+    row(key: "extension-decoration", w: .fill, h: 22dp, gap: 6dp, align_y: .center) {
+        text(detail.label, w: 1fr, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, truncate: true, selectable: false)
+        if detail.kind == "bar" {
+            stack(w: 76dp, h: 6dp, radius: 3dp, bg: $Studio.surface.track) {
+                frame(w: 76dp * detail.ratio, h: 6dp, radius: 3dp, bg: $Studio.accent.primary, anchor: .top_start)
+            }
+        }
+        if detail.kind == "badge" {
+            text(detail.text, pad_x: 5dp, radius: 4dp, bg: $Studio.surface.track, color: $Studio.accent.text, font_size: $Studio.font.size_sm, selectable: false)
+        } else {
+            text(detail.text, font_size: $Studio.font.size_sm, font_numeric: .tabular, truncate: true, selectable: false)
+        }
+    }
+}
+
+component EnumSelect(label: String, options: List<String>, inout choice: String?, locked: Bool) wraps headless::Select {
+    col(w: 1fr, value <=>? choice, disabled: locked, a11y_label: label, close_on_select: true) {
+        row(key: "inspector-enum", skin: SmallInputSkin, align_y: .center, placeholder: "Mixed", disabled: locked, a11y_label: label) as part trigger {
+            text("Mixed", w: 1fr, truncate: true, selectable: false) as part value_label
+            Icon(glyph: $Icons.chevron_down, size: 12dp, color: $Studio.text.secondary, a11y: .decorative)
+        }
+        col(w: min(220dp, 100vw), skin: ModalCardSkin, pad: 4dp, gap: 0dp) as part content {
+            scroll_view(w: .fill, h: clamp(0dp, .fit, 240dp), axis: .y, overscroll: .contain) {
+                col(w: .fill) {
+                    for option in options key option {
+                        row(key: "enum-option", skin: ListRowSkin(selected: is_provided(choice) && choice == option), item_key: option, a11y_label: option, hit: .opaque) as part option {
+                            text(option, w: 1fr, truncate: true, selectable: false) as part option_label
+                            if is_provided(choice) && choice == option { Icon(glyph: $Icons.check, size: 13dp, color: $Studio.accent.text, a11y: .decorative) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ChannelSlider(label: String, inout channel: Number?, tint: Color, locked: Bool) wraps headless::Slider {
+    stack(w: 1fr, h: 14dp, direction: .ltr, value <=>? channel, min: 0.0, max: 1.0, step: 0.0039215686, disabled: locked, a11y_label: label) {
+        frame(w: 1fr, h: 14dp, radius: 4dp, bg: linear_gradient(0deg, [(#171c24, 0.0), (tint, 1.0)])) as part track {}
+        frame(w: 10dp, h: 14dp, anchor: .top_start, radius: 3dp, border: { width: 2px, color: $Studio.picker.marker_light }, a11y_label: label) as part thumb {
+            when .focus_visible { outline: { width: 2px, color: $Studio.border.focus } }
+        }
+    }
+}
+
+component HueStrip(inout hue: Number?, locked: Bool) wraps headless::Slider {
+    stack(key: "picker-hue", w: 1fr, h: 14dp, direction: .ltr, value <=>? hue,
+        min: 0.0, max: 360.0, step: 1.0, disabled: locked, a11y_label: "Hue") {
+        frame(w: 1fr, h: 14dp, radius: 4dp, bg: linear_gradient(0deg, [
+            ($Studio.picker.hue_red, 0.0), ($Studio.picker.hue_yellow, 0.166667),
+            ($Studio.picker.hue_green, 0.333333), ($Studio.picker.hue_cyan, 0.5),
+            ($Studio.picker.hue_blue, 0.666667), ($Studio.picker.hue_magenta, 0.833333),
+            ($Studio.picker.hue_red, 1.0),
+        ])) as part track {}
+        frame(w: 14dp, h: 14dp, anchor: .top_start, radius: 7dp,
+            border: { width: 2px, color: $Studio.picker.marker_light },
+            outline: { width: 1px, color: $Studio.picker.marker_dark },
+            a11y_label: "Hue") as part thumb {
+            when .focus_visible { outline: { width: 2px, color: $Studio.border.focus } }
+        }
+    }
+}
+
+component ColorEditor(
+    label: String, locked: Bool, mixed: Bool, view: studio::ColorPickerView,
+    inout hue: Number?, inout saturation: Number?, inout tone: Number?,
+    inout red: Number?, inout green: Number?, inout blue: Number?, inout alpha: Number?,
+    inout hex: String,
+) wraps headless::Popover {
+    event submit()
+    col(w: 1fr) {
+        row(key: "inspector-swatch", w: 1fr, skin: TabChipSkin(), gap: 6dp, disabled: locked, a11y_label: label) as part trigger {
+            frame(w: 24dp, h: 14dp, radius: 2dp, bg: view.linear ?? #0000, border: { width: 1px, color: $Studio.border.strong })
+            text(mixed ? "Mixed" : view.hex, w: 1fr, font_family: $Studio.font.mono, font_numeric: .tabular, truncate: true, selectable: false)
+            Icon(glyph: $Icons.chevron_down, size: 12dp, color: $Studio.text.secondary, a11y: .decorative)
+        }
+        col(skin: ModalCardSkin, w: min(360dp, 100vw), radius: 6dp, pad: 12dp, gap: 8dp) as part content {
+            text(label, font_weight: 600, selectable: false)
+            frame(w: 1fr, h: 32dp, radius: 4dp, bg: view.linear ?? #0000,
+                border: { width: 1px, color: $Studio.border.control })
+            HueStrip(hue <=>? hue, locked: locked)
+            ChannelSlider(label: "Red", channel <=>? red, tint: #e05a5a, locked: locked)
+            ChannelSlider(label: "Green", channel <=>? green, tint: #48b878, locked: locked)
+            ChannelSlider(label: "Blue", channel <=>? blue, tint: #4c90e0, locked: locked)
+            ChannelSlider(label: "Alpha", channel <=>? alpha, tint: #ffffff, locked: locked)
+
+            row(w: 1fr, gap: 3dp) {
+                studio::ScrubNumber(label: "H", value <=>? hue, min: 0.0, max: 360.0, drag_speed: 1.0, precision: 0, read_only: locked)
+                studio::ScrubNumber(label: "S", value <=>? saturation, min: 0.0, max: 1.0, read_only: locked)
+                studio::ScrubNumber(label: "V", value <=>? tone, min: 0.0, max: 1.0, read_only: locked)
+            }
+            row(w: 1fr, gap: 3dp) {
+                studio::ScrubNumber(label: "R", axis: .X, value <=>? red, min: 0.0, max: 1.0, read_only: locked)
+                studio::ScrubNumber(label: "G", axis: .Y, value <=>? green, min: 0.0, max: 1.0, read_only: locked)
+                studio::ScrubNumber(label: "B", axis: .Z, value <=>? blue, min: 0.0, max: 1.0, read_only: locked)
+                studio::ScrubNumber(label: "A", axis: .W, value <=>? alpha, min: 0.0, max: 1.0, read_only: locked)
+            }
+            row(w: 1fr, align_y: .center, gap: 6dp) {
+                text("sRGB Hex", color: $Studio.text.secondary, selectable: false)
+                text_input(key: "picker-hex", skin: SmallInputSkin, placeholder: "#RRGGBB", value <=>? hex using .change, font_family: $Studio.font.mono, font_numeric: .tabular, readonly: locked, a11y_label: "Hex color") {
+                    on submit => emit self::submit()
+                }
+                button(skin: ActionButtonSkin(), disabled: locked, a11y_label: "Apply color") {
+                    on click => emit self::submit()
+                    Icon(glyph: $Icons.check, size: 12dp, color: null, a11y: .decorative)
+                }
+            }
+        }
+    }
+}
+
+component AddComponentPopover() wraps headless::Popover {
+    col(w: .fill, open <=> inspector_adding) {
+        row(key: "add-component", skin: ActionButtonSkin(), w: .fill, h: 30dp, gap: 6dp,
+            bg: #26444266, border: { width: 1px, color: $Studio.accent.primary }, color: $Studio.accent.text, a11y_label: "Add Component") as part trigger {
+            Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
+            text("Add Component", font_weight: 600, selectable: false)
+        }
+        col(w: min(320dp, 100vw), skin: ModalCardSkin, pad: 6dp, gap: 4dp) as part content {
+            text_input(key: "component-search", skin: SmallInputSkin, w: .fill, value <=> inspector_search using .change, placeholder: "Find a component…", a11y_label: "Search components")
+            scroll_view(w: .fill, h: clamp(0dp, .fit, 240dp), axis: .y, overscroll: .contain) {
+                col(w: .fill) {
+                    if len(inspector_add_options) == 0 { text("No matching components", color: $Studio.text.muted, selectable: false) }
+                    for option in inspector_add_options key option.id {
+                        row(key: "component-option", skin: ListRowSkin(), a11y_label: f"Add {option.label}") {
+                            on click => emit inspector_add_component(option.id)
+                            text(option.label, truncate: true, selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

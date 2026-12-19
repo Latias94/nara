@@ -1,0 +1,224 @@
+
+component EntityAction(id: RowKey, label: String, shortcut: String = "", destructive: Bool = false) wraps headless::MenuItem {
+    event select()
+    row(w: .fill, h: 28dp, skin: ListRowSkin(selected: false), item_key: id, a11y_label: label, close_on_select: true) {
+        on select => emit self::select()
+        text(label, w: 1fr, truncate: true, color: destructive ? $Studio.status.danger : $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
+        text(shortcut, color: $Studio.text.muted, font_size: $Studio.font.size_2xs, selectable: false)
+    }
+}
+
+component EntityContextMenu(inout open: Bool) wraps headless::ContextMenu {
+    col(open <=>? open, placement_point: (context_x, context_y)) {
+        scroll_view(key: "context_panel", w: min(224dp, 100vw), h: clamp(0dp, .fit, min(240dp, 100vh)), skin: ModalCardSkin, pad: 4dp, axis: .y, overscroll: .contain, focusable: false) as part content {
+            on dismiss => set open = false
+            col(w: .fill) {
+                for entry in [
+                    { id: 4u64, label: "Create Entity", shortcut: "" },
+                    { id: 33u64, label: "Create Child Entity", shortcut: "" },
+                    { id: 34u64, label: "Duplicate", shortcut: "Ctrl+D" },
+                    { id: 35u64, label: "Rename", shortcut: "F2" },
+                    { id: 36u64, label: "Unparent", shortcut: "" },
+                    { id: 37u64, label: "Parent to Previous Sibling", shortcut: "" },
+                    { id: 6u64, label: "Frame Selection", shortcut: "F" },
+                    { id: 5u64, label: "Delete", shortcut: "Delete" },
+                ] key entry.id {
+                    EntityAction(id: entry.id, label: entry.label, shortcut: entry.shortcut, destructive: entry.id == 5u64) {
+                        on select => { set open = false; emit editor_menu_command(entry.id) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 2. Hierarchy Outliner Pane ----
+export component HierarchyPane() {
+    state presets_open: Bool = false
+    state context_open: Bool = false
+    col(skin: PaneRootSkin)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        row(skin: BarSkin, h: 34dp) {
+            Icon(glyph: $Icons.search, size: 15dp, color: $Studio.text.muted, a11y: .decorative)
+            text_input(
+                key: "hierarchy-search",
+                skin: SmallInputSkin,
+                value <=> hierarchy_query using .change,
+                placeholder: "Search hierarchy…",
+                a11y_label: "Search hierarchy",
+            )
+            if !remote_active {
+                button(key: "hierarchy-create", pad_x: 3dp, skin: ToolSkin(), a11y_label: "Create Entity") {
+                    on click => set presets_open = !presets_open
+                    Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
+                }
+                button(key: "hierarchy-delete", pad_x: 3dp, skin: ToolSkin(), a11y_label: "Delete Selected") {
+                    on click => emit hierarchy_delete()
+                    Icon(glyph: $Icons.trash, size: 12dp, color: null, a11y: .decorative)
+                }
+            }
+        }
+        row(skin: SubBarSkin, gap: 1dp, pad_x: 3dp) {
+            row(skin: CapsuleSkin, pad: 1dp) {
+                button(
+                    key: "hierarchy-tab-tree", pad_x: 3dp, skin: ToolSkin(active: hierarchy_tab == "tree"),
+                    a11y_label: "Spatial tree lens",
+                ) {
+                    on click => emit hierarchy_lens("spatial")
+                    text("Tree", font_size: $Studio.font.size_sm, selectable: false)
+                }
+                button(
+                    key: "hierarchy-tab-prefabs", pad_x: 3dp, skin: ToolSkin(active: hierarchy_tab == "prefabs"),
+                    a11y_label: "Prefab source lens",
+                ) {
+                    on click => emit hierarchy_lens("prefab")
+                    text(100vw < 290dp ? "Prefab" : "Prefabs", font_size: $Studio.font.size_sm, selectable: false)
+                }
+                button(key: "hierarchy-tab-remote", pad_x: 3dp, skin: ToolSkin(active: remote_active), a11y_label: "Remote Scene Tree") {
+                    on click => { set presets_open = false; set context_open = false; emit hierarchy_remote() }
+                    text(100vw < 290dp ? "Live" : "Remote", font_size: $Studio.font.size_sm, selectable: false)
+                }
+            }
+            spacer(1fr)
+            if !remote_active {
+                button(key: "hierarchy-create-child", skin: ToolSkin(), w: 56dp, pad_x: 3dp, a11y_label: "Create Child Entity") {
+                    on click => emit hierarchy_create_child()
+                    text("+ Child", font_size: $Studio.font.size_sm, selectable: false)
+                }
+            }
+        }
+        if presets_open && !remote_active {
+            col(w: .fill, pad: 4dp, bg: $Studio.surface.panel) {
+                for preset in hierarchy_presets key preset.id {
+                    button(skin: ToolSkin(), w: .fill, h: 24dp, a11y_label: preset.label) {
+                        on click => { set presets_open = false; emit editor_menu_command(preset.id) }
+                        text(preset.label, selectable: false)
+                    }
+                }
+            }
+        }
+        if hierarchy_back || hierarchy_more {
+            row(skin: SubBarSkin) {
+                text(hierarchy_summary, key: "hierarchy-count", truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
+                spacer(1fr)
+                if hierarchy_back {
+                    button(key: "hierarchy-prev", skin: ActionButtonSkin(), a11y_label: "Previous page") {
+                        on click => emit hierarchy_page("back")
+                        text("Prev", selectable: false)
+                    }
+                }
+                if hierarchy_more {
+                    button(key: "hierarchy-next", skin: ActionButtonSkin(), a11y_label: "Next page") {
+                        on click => emit hierarchy_page("more")
+                        text("Next", selectable: false)
+                    }
+                }
+            }
+        }
+        if hierarchy_lens_name == "spatial" {
+            row &root_drop(key: "root-drop", w: .fill, h: 24dp, align_y: .center, pad_x: 10dp,
+                border_bottom_width: 1px, border_bottom_color: $Studio.border.hairline,
+                hit: .opaque, drop_kinds: hierarchy_drag_kind) {
+                when .hover { bg: $Studio.surface.hover }
+                when .drop_target { bg: $Studio.accent.subtle }
+                on drop => emit hierarchy_drop(0u64)
+                text("Scene Root", color: $Studio.text.muted, font_size: $Studio.font.size_sm, selectable: false)
+                spacer(1fr)
+                text("Drop to unparent", color: #0000, font_size: $Studio.font.size_2xs, selectable: false)
+                    @visual_from(&root_drop, .hover, .drop_target) {
+                    when .hover || .drop_target { color: $Studio.accent.text }
+                }
+            }
+        }
+        if remote_active {
+            text(remote_status, key: "remote-status", w: .fill, pad: 8dp, max_lines: 3,
+                color: $Studio.text.secondary, font_size: $Studio.font.size_sm, selectable: false)
+            if !remote_empty {
+                scroll_view(key: "remote-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+                    col(w: .fill, pad: 4dp, gap: 2dp) {
+                        for entity in remote_rows key entity.id {
+                            row(key: "remote-row", skin: ListRowSkin(selected: entity.selected),
+                                w: .fill, h: 42dp, align_y: .center, pad_x: 6dp, gap: 5dp,
+                                hit: .opaque, a11y_role: .button, a11y_label: entity.label) {
+                                on click => emit hierarchy_select(entity.id)
+                                frame(w: 1dp * entity.indent_px, hit: .none)
+                                Icon(glyph: $Icons.keyframe, size: 12dp, color: $Studio.accent.text, a11y: .decorative)
+                                col(w: 1fr, gap: 2dp, hit: .none) {
+                                    text(entity.label, w: .fill, truncate: true, selectable: false)
+                                    if entity.summary != "" {
+                                        text(entity.summary, w: .fill, truncate: true, color: $Studio.text.secondary,
+                                            font_size: $Studio.font.size_sm, selectable: false)
+                                    }
+                                }
+                                if entity.badge != "" {
+                                    text(entity.badge, pad_x: 5dp, radius: 3dp, bg: $Studio.accent.subtle,
+                                        font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            scroll_view(key: "hierarchy-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+                col(w: .fill, pad_y: 4dp, gap: 2dp) {
+                    for row_item in hierarchy_rows key row_item.id {
+                        stack(w: .fill, h: .fit) {
+                            studio::OutlinerRow(
+                                row_key: row_item.id, label: row_item.label, selected: row_item.selected,
+                                compact: 100vw < 290dp, h: 24dp, branch: row_item.has_children, expanded: !row_item.collapsed,
+                                indent: 1dp * row_item.indent_px,
+                                glyph: row_item.icon == "camera" ? $Icons.camera : (row_item.icon == "light" ? $Icons.light : (row_item.icon == "mesh" ? $Icons.mesh : (row_item.icon == "prefab" ? $Icons.layers : (row_item.icon == "sprite" ? $Icons.texture : $Icons.keyframe)))),
+                            ) {
+                                on expand(key) => emit hierarchy_toggle_fold(key)
+                                fill accessories {
+                                    if row_item.badge != "" && (100vw >= 250dp || row_item.badge != "Prefab") {
+                                        text(row_item.badge, pad_x: 3dp, radius: 4dp, bg: #193c3c,
+                                            font_size: $Studio.font.size_2xs, color: #72d9cc, selectable: false)
+                                    }
+                                    frame(w: 44dp, hit: .none)
+                                }
+                            }
+                            row(w: .fit, h: .fill, hit: .none, pad_x: 6dp) {
+                                for guide, depth_index in row_item.guides key guide {
+                                    row(w: 14dp, h: .fill, align_y: .center, hit: .none) {
+                                        frame(w: 1px, h: .fill, bg: #38414e)
+                                        if depth_index + 1 == len(row_item.guides) { frame(w: 9dp, h: 1px, bg: #38414e) }
+                                    }
+                                }
+                            }
+                            // OutlinerRow owns its disclosure and consumes hits on its body.
+                            // Leave the disclosure exposed for independent fold operations.
+                            row(w: .fill, h: .fill, hit: .passthrough) {
+                                if row_item.has_children {
+                                    frame(w: 1dp * row_item.indent_px + 2px + 2 * $Studio.space.sm + ($env.pointer_coarse ? 44dp : 20dp), hit: .none)
+                                }
+                                row(key: "entity-row", w: 1fr, h: .fill, hit: .opaque, a11y_label: row_item.label,
+                                    draggable: hierarchy_lens_name == "spatial" && !row_item.locked && !row_item.hidden, drag_kind: hierarchy_drag_kind,
+                                    drag_handle: row_item.id, drop_kinds: hierarchy_lens_name == "spatial" ? hierarchy_drag_kind : null) {
+                                    on drop => emit hierarchy_drop(row_item.id)
+                                    when .drop_target { bg: $Studio.accent.subtle }
+                                    when .hover { bg: #FFFFFF0A }
+                                    on click => emit hierarchy_select(row_item.id)
+                                    on context_menu => {
+                                        if !row_item.selected { emit hierarchy_select(row_item.id) }
+                                        if !row_item.locked && !row_item.hidden { set context_open = true }
+                                    }
+                                }
+                                button(key: "entity-visibility", skin: ToolSkin(active: row_item.hidden), w: 22dp, h: 22dp, pad: 2dp, a11y_label: row_item.hidden ? "Show entity" : "Hide entity") {
+                                    on click => emit hierarchy_visibility(row_item.id)
+                                    NamedIcon(name: row_item.hidden ? "nara.eye_off" : "nara.eye", size: 14dp, color: row_item.hidden ? $Studio.accent.text : $Studio.text.muted, a11y: .decorative)
+                                }
+                                button(key: "entity-lock", skin: ToolSkin(active: row_item.locked), w: 22dp, h: 22dp, pad: 2dp, a11y_label: row_item.locked ? "Unlock entity" : "Lock entity") {
+                                    on click => emit hierarchy_lock(row_item.id)
+                                    NamedIcon(name: row_item.locked ? "nara.lock" : "nara.unlock", size: 13dp, color: row_item.locked ? $Studio.accent.text : $Studio.text.muted, a11y: .decorative)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            EntityContextMenu(open <=> context_open)
+        }
+    }
+}

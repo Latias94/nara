@@ -1,0 +1,94 @@
+
+// ---- 1. Scene View & Workbench Shell Pane ----
+component ToolHint(item: studio::ToolItem) wraps headless::Tooltip {
+    col(w: .fit, h: .fit, delay: 450ms, warm_group: "nara-tools", trigger_wrapper: true, side: "bottom") {
+        row(w: .fit, h: .fit, hit: .passthrough) as part trigger { slot }
+        row(pad: 6dp, gap: 8dp, radius: 4dp, bg: $Studio.surface.overlay,
+            border: { width: 1px, color: $Studio.border.control }, hit: .none) as part content {
+            text(item.label, color: $Studio.text.primary, selectable: false)
+            if let shortcut = item.shortcut {
+                text(shortcut, color: $Studio.accent.text, selectable: false)
+            }
+        }
+    }
+}
+
+component ViewportTool(item: studio::ToolItem, active: Bool, ...root: Props<Layout, Paint, A11y>) wraps headless::Button {
+    row(key: "viewport-tool", skin: ToolSkin(active: active), w: 26dp, ...root, item_key: item.id, disabled: item.disabled,
+        a11y_label: item.label, a11y_keyshortcuts: item.shortcut) as part trigger {
+        on press => emit editor_toolbar_command(item.id)
+        NamedIcon(name: item.id == 101u64 ? "nara.select" : (item.id == 102u64 ? "nara.move" :
+            (item.id == 103u64 ? "nara.rotate" : (item.id == 104u64 ? "nara.scale" :
+            (item.id == 105u64 ? "nara.brush" : "nara.frame")))),
+            size: 16dp, color: null, hit: .none, a11y: .decorative)
+    }
+}
+
+component ViewportToolbar() wraps headless::Toolbar {
+    row(skin: BarSkin, pad_x: 6dp, gap: 2dp, orientation: .horizontal, a11y_label: "Viewport tools") {
+        for item in editor_tools key item.id {
+            if item.shortcut != null {
+                ToolHint(item: item) {
+                    ViewportTool(item: item, active: item.id == editor_active_tool) as part item
+                }
+            }
+        }
+        spacer(1fr)
+        for item in editor_tools key item.id {
+            if item.id == 28u64 {
+                button(skin: ToolSkin(active: true), disabled: item.disabled, a11y_label: "Toggle 2D / 3D") {
+                    on click => emit editor_toolbar_command(item.id)
+                    text(scene_mode, font_weight: 600, selectable: false)
+                }
+            }
+        }
+        if scene_mode == "3D" {
+            button(key: "projection-toggle", skin: ToolSkin(), a11y_label: "Perspective / Orthographic") {
+                on click => emit editor_toolbar_command(29u64)
+                text(scene_projection, selectable: false)
+            }
+            button(key: "space-toggle", skin: ToolSkin(), a11y_label: "World / Local") {
+                on click => emit editor_toolbar_command(30u64)
+                text(scene_space, selectable: false)
+            }
+            button(skin: ToolSkin(), disabled: !scene_can_shade, a11y_label: "Cycle shading mode") {
+                on click => emit editor_toolbar_command(31u64)
+                row(align_y: .center, gap: 3dp, hit: .none) {
+                    text(scene_shading, selectable: false)
+                    Icon(glyph: $Icons.chevron_down, size: 10dp, color: null, a11y: .decorative)
+                }
+            }
+        }
+        Divider()
+        button(key: "snap-toggle", skin: ToolSkin(active: scene_snap), a11y_label: "Snap") {
+            on click => emit editor_toolbar_command(32u64)
+            row(align_y: .center, gap: 5dp, hit: .none) {
+                frame(w: 12dp, h: 12dp, radius: 3dp, align_x: .center, align_y: .center,
+                    bg: scene_snap ? $Studio.accent.subtle : $Studio.surface.input,
+                    border: { width: 1px, color: scene_snap ? $Studio.accent.primary : $Studio.border.strong }) {
+                    if scene_snap { Icon(glyph: $Icons.check, size: 10dp, color: null, a11y: .decorative) }
+                }
+                text("Snap", selectable: false)
+            }
+        }
+        button(key: "snap-grid", skin: ToolSkin(), a11y_label: "Cycle grid step") {
+            on click => emit cycle_grid()
+            text(scene_mode == "3D" ? f"{snap_grid_step}m" : f"{snap_grid_step}px", selectable: false)
+        }
+        button(key: "snap-angle", skin: ToolSkin(), a11y_label: "Cycle rotation step") {
+            on click => emit cycle_angle()
+            text(snap_angle_deg, selectable: false)
+        }
+        Divider()
+        for item in editor_tools key item.id {
+            if item.checked != null {
+                ToolHint(item: item) {
+                    button(skin: ToolSkin(active: item.checked == true), w: 26dp, disabled: item.disabled, a11y_label: item.label) {
+                        on click => emit editor_toolbar_command(item.id)
+                        NamedIcon(name: item.id == 7u64 ? "nara.grid" : "nara.colliders", size: 15dp, color: null, a11y: .decorative)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,363 @@
+
+// ---- Data Structs ----
+struct AnimationTrackItem {
+    id: String
+    label: String
+    count: String
+    selected: Bool
+}
+struct AnimationKeyItem {
+    id: String
+    time: String
+    value: String
+    badge: String
+    active: Bool
+}
+struct AnimationMarkerItem {
+    id: String
+    time: String
+    name: String
+}
+struct ProfilerBarItem {
+    id: RowKey
+    height_px: Number
+    warning: Bool
+    over: Bool
+}
+
+extern readonly anim_visible: Bool = "nara.anim.visible"
+extern readonly anim_ready: Bool = "nara.anim.ready"
+extern readonly anim_dirty: Bool = "nara.anim.dirty"
+extern readonly anim_can_undo: Bool = "nara.anim.can_undo"
+extern readonly anim_can_redo: Bool = "nara.anim.can_redo"
+extern readonly anim_editable: Bool = "nara.anim.editable"
+extern readonly anim_can_cycle: Bool = "nara.anim.can_cycle"
+extern readonly anim_path: String = "nara.anim.path"
+extern readonly anim_mode: String = "nara.anim.mode"
+extern readonly anim_duration: String = "nara.anim.duration"
+extern readonly anim_playhead: String = "nara.anim.playhead"
+extern readonly anim_counts: String = "nara.anim.counts"
+extern readonly anim_error: String = "nara.anim.error"
+extern anim_time_input: String = "nara.anim.time_input"
+extern anim_value_input: String = "nara.anim.value_input"
+extern readonly anim_tracks: List<AnimationTrackItem> = "nara.anim.tracks"
+extern readonly anim_keys: List<AnimationKeyItem> = "nara.anim.keys"
+extern readonly anim_markers: List<AnimationMarkerItem> = "nara.anim.markers"
+
+extern readonly console_profiler_active: Bool = "nara.console.profiler_active"
+extern readonly profiler_paused: Bool = "nara.profiler.paused"
+struct PassTimingItem {
+    id: RowKey
+    label: String
+    time: String
+}
+extern readonly profiler_source: String = "nara.profiler.source"
+extern readonly profiler_present: String = "nara.profiler.present"
+extern readonly profiler_gpu: String = "nara.profiler.gpu"
+extern readonly profiler_passes: List<PassTimingItem> = "nara.profiler.passes"
+extern readonly profiler_fps: String = "nara.profiler.fps"
+extern readonly profiler_cpu_p50: String = "nara.profiler.cpu_p50"
+extern readonly profiler_cpu_p95: String = "nara.profiler.cpu_p95"
+extern readonly profiler_cpu_p99: String = "nara.profiler.cpu_p99"
+extern readonly profiler_vram_label: String = "nara.profiler.vram_label"
+extern readonly profiler_counts_label: String = "nara.profiler.counts_label"
+extern readonly profiler_bars: List<ProfilerBarItem> = "nara.profiler.bars"
+
+struct HistoryItem {
+    id: RowKey
+    label: String
+    steps: Int
+    enabled: Bool
+}
+
+struct DocumentTabItem {
+    id: RowKey
+    title: String
+    active: Bool
+    dirty: Bool
+}
+
+struct RemoteRowItem {
+    id: RowKey
+    label: String
+    indent_px: Number
+    badge: String
+    summary: String
+    selected: Bool
+}
+
+action hierarchy_visibility(RowKey) = "nara.hierarchy.visibility"
+action hierarchy_lock(RowKey) = "nara.hierarchy.lock"
+struct HierarchyRowItem {
+    hidden: Bool
+    locked: Bool
+    guides: List<RowKey>
+    id: RowKey
+    label: String
+    icon: String
+    badge: String
+    indent_px: Number
+    has_children: Bool
+    collapsed: Bool
+    selected: Bool
+    inherited: Bool
+}
+
+action inspector_link(String) = "nara.inspector.link"
+action inspector_locate(String) = "nara.inspector.locate"
+action inspector_clear_reference(String) = "nara.inspector.clear_reference"
+struct InspectorDecoration {
+    id: String
+    kind: String
+    label: String
+    text: String
+    ratio: Number
+}
+
+struct InspectorRowItem {
+    slider_min: Number
+    slider_max: Number
+    slider_step: Number
+    slider_unit: String
+    decorations: List<InspectorDecoration>
+    scale: Bool
+    linked: Bool
+    optional: Bool
+    short_name: String
+    mount_key: String
+    id: String
+    role: String
+    label: String
+    subtitle: String
+    kind: String
+    value_text: String
+    bool_value: Bool
+    mixed: Bool
+    overridden: Bool
+    read_only: Bool
+    reason: String
+    expanded: Bool
+    can_remove: Bool
+    can_apply_prefab: Bool
+    has_live_diff: Bool
+    live_diff_text: String
+    swatch_color: Color
+    number: Number?
+    integer: Bool
+    x: Number?
+    y: Number?
+    z: Number?
+    w_axis: Number?
+    choice: String?
+    options: List<String>
+    hue: Number?
+    saturation: Number?
+    tone: Number?
+    red: Number?
+    green: Number?
+    blue: Number?
+    alpha: Number?
+}
+
+struct AddComponentOption {
+    id: String
+    label: String
+}
+
+struct AssetTileItem {
+    name: String
+    dimensions: String
+    id: RowKey
+    label: String
+    kind: String
+    path: String
+    icon: String
+    selected: Bool
+    can_open: Bool
+    can_place: Bool
+}
+
+struct AssetFolderItem {
+    id: RowKey
+    label: String
+    count: Int
+    active: Bool
+    depth: Int
+}
+
+// ---- Shared Extern Bindings ----
+extern readonly play_active: Bool = "nara.play.active"
+extern readonly play_status_label: String = "nara.play.status_label"
+extern readonly play_can_start: Bool = "nara.play.can_start"
+extern readonly play_can_pause: Bool = "nara.play.can_pause"
+extern readonly play_can_step: Bool = "nara.play.can_step"
+extern readonly play_can_stop: Bool = "nara.play.can_stop"
+extern readonly play_steps_label: String = "nara.play.steps_label"
+extern readonly project_trusted: Bool = "nara.project.trusted"
+extern readonly project_name: String = "nara.project.name"
+extern readonly project_open: Bool = "nara.project.open"
+extern project_path_input: String = "nara.project.path_input"
+extern readonly live_changes_count: Int = "nara.live.count"
+extern readonly post_play_open: Bool = "nara.live.post_play_open"
+extern readonly post_play_summary: String = "nara.live.post_play_summary"
+
+// ---- Scene Pane Bindings ----
+extern readonly active_menu: RowKey? = "nara.menu.active"
+extern readonly scene_path: String = "nara.scene.path"
+extern readonly scene_counts: String = "nara.scene.counts"
+extern readonly scene_can_save: Bool = "nara.scene.can_save"
+extern readonly scene_can_undo: Bool = "nara.scene.can_undo"
+extern readonly scene_can_redo: Bool = "nara.scene.can_redo"
+extern readonly scene_dirty: Bool = "nara.scene.dirty"
+extern readonly scene_space: String = "nara.scene.space"
+extern readonly scene_projection: String = "nara.scene.projection"
+extern readonly history_rows: List<HistoryItem> = "nara.scene.history"
+extern readonly snap_grid_step: String = "nara.scene.snap_grid_step"
+extern readonly snap_angle_deg: String = "nara.scene.snap_angle_deg"
+extern readonly scene_snap: Bool = "nara.scene.snap"
+extern readonly menu_x: Number = "nara.menu.x"
+extern readonly panel_title: String = "nara.panel.title"
+extern readonly panel_commands: List<studio::MenuItem> = "nara.panel.commands"
+extern readonly asset_commands: List<studio::MenuItem> = "nara.assets.commands"
+extern readonly editor_menus: List<studio::MenuItem> = "nara.scene.menus"
+extern readonly editor_tools: List<studio::ToolItem> = "nara.scene.tools"
+extern readonly tile_index: String = "nara.scene.tile_index"
+extern readonly tile_hint: String = "nara.scene.tile_hint"
+extern readonly brushing: Bool = "nara.viewport.brushing"
+extern readonly tile_mode: String = "nara.scene.tile_mode"
+extern readonly editor_active_tool: RowKey? = "nara.scene.active_tool"
+extern readonly editor_tabs: List<DocumentTabItem> = "nara.scene.tabs"
+extern readonly prefab_stage_active: Bool = "nara.stage.active"
+extern readonly prefab_stage_label: String = "nara.stage.label"
+extern readonly prefab_stage_has_base: Bool = "nara.stage.has_base"
+extern readonly scene_mode: String = "nara.scene.mode"
+extern readonly scene_shading: String = "nara.scene.shading"
+extern readonly scene_can_shade: Bool = "nara.scene.can_shade"
+extern readonly status_text: String = "nara.status.text"
+extern readonly status_source: String = "nara.status.source"
+extern readonly status_metric: String = "nara.status.metric"
+extern readonly palette_open: Bool = "nara.palette.open"
+extern palette_query: String = "nara.palette.query"
+extern readonly palette_rows: List<studio::CommandItem> = "nara.palette.rows"
+extern readonly close_modal_open: Bool = "nara.close.open"
+extern readonly close_modal_title: String = "nara.close.title"
+extern readonly close_modal_detail: String = "nara.close.detail"
+extern readonly close_modal_has_drafts: Bool = "nara.close.has_drafts"
+extern readonly close_modal_has_dirty: Bool = "nara.close.has_dirty"
+extern readonly close_modal_has_untitled: Bool = "nara.close.has_untitled"
+extern readonly close_modal_has_live: Bool = "nara.close.has_live"
+extern readonly close_save_label: String = "nara.close.save_label"
+extern readonly file_dialog_open: Bool = "nara.file.open"
+extern readonly file_dialog_has_path: Bool = "nara.file.has_path"
+extern readonly file_dialog_title: String = "nara.file.title"
+extern readonly file_dialog_detail: String = "nara.file.detail"
+extern readonly file_dialog_error: String = "nara.file.error"
+extern readonly file_dialog_confirm: String = "nara.file.confirm"
+extern file_dialog_path: String = "nara.file.path"
+extern readonly proposal_open: Bool = "nara.proposal.open"
+extern readonly proposal_can_accept: Bool = "nara.proposal.can_accept"
+extern readonly proposal_multiple: Bool = "nara.proposal.multiple"
+extern readonly proposal_id: String = "nara.proposal.id"
+extern readonly proposal_title: String = "nara.proposal.title"
+extern readonly proposal_details: String = "nara.proposal.details"
+extern readonly prefab_modal_open: Bool = "nara.prefab.open"
+extern readonly prefab_modal_detail: String = "nara.prefab.detail"
+extern readonly prefab_modal_blocked: Bool = "nara.prefab.blocked"
+
+// ---- Hierarchy Bindings ----
+extern readonly hierarchy_drag_kind: Int = "nara.hierarchy.drag_kind"
+extern readonly hierarchy_presets: List<studio::MenuItem> = "nara.hierarchy.presets"
+extern readonly context_x: Number = "nara.hierarchy.context_x"
+extern readonly context_y: Number = "nara.hierarchy.context_y"
+extern readonly hierarchy_more: Bool = "nara.hierarchy.more"
+extern readonly hierarchy_back: Bool = "nara.hierarchy.back"
+extern hierarchy_query: String = "nara.hierarchy.query"
+extern readonly hierarchy_lens_name: String = "nara.hierarchy.lens"
+extern readonly hierarchy_summary: String = "nara.hierarchy.summary"
+extern readonly hierarchy_tab: String = "nara.hierarchy.tab"
+extern readonly remote_active: Bool = "nara.hierarchy.remote_active"
+extern readonly remote_empty: Bool = "nara.hierarchy.remote_empty"
+extern readonly remote_status: String = "nara.hierarchy.remote_status"
+extern readonly remote_rows: List<RemoteRowItem> = "nara.hierarchy.remote_rows"
+extern readonly hierarchy_rows: List<HierarchyRowItem> = "nara.hierarchy.rows"
+
+// ---- Inspector Bindings ----
+extern readonly inspector_title: String = "nara.inspector.title"
+extern readonly inspector_subtitle: String = "nara.inspector.subtitle"
+extern inspector_entity_name: String = "nara.inspector.entity_name"
+extern readonly inspector_empty: Bool = "nara.inspector.empty"
+extern readonly inspector_single_selected: Bool = "nara.inspector.single_selected"
+extern readonly inspector_pinned: Bool = "nara.inspector.pinned"
+extern readonly inspector_draft_count: Int = "nara.inspector.draft_count"
+extern readonly inspector_name_pending: Bool = "nara.inspector.name_pending"
+extern readonly inspector_cook_notice: String = "nara.inspector.cook_notice"
+extern readonly inspector_notice: String = "nara.inspector.notice"
+extern asset_picker_query: String = "nara.inspector.asset_picker_query"
+extern readonly asset_picker_field: String = "nara.inspector.asset_picker_field"
+extern readonly asset_picker_clear: Bool = "nara.inspector.asset_picker_clear"
+extern readonly asset_picker_options: List<String> = "nara.inspector.asset_picker_options"
+extern inspector_rows: List<InspectorRowItem> = "nara.inspector.rows"
+extern inspector_adding: Bool = "nara.inspector.adding"
+extern inspector_search: String = "nara.inspector.search"
+extern inspector_property_search: String = "nara.inspector.property_search"
+extern readonly inspector_add_options: List<AddComponentOption> = "nara.inspector.add_options"
+
+// ---- Assets Bindings ----
+struct FlipbookFrameItem {
+    id: String
+    time: String
+    event: String
+}
+extern readonly import_visible: Bool = "nara.import.visible"
+extern readonly import_dirty: Bool = "nara.import.dirty"
+extern readonly import_can_apply: Bool = "nara.import.can_apply"
+extern readonly import_image: Bool = "nara.import.image"
+extern readonly import_path: String = "nara.import.path"
+extern readonly import_identity: String = "nara.import.identity"
+extern readonly import_settings: String = "nara.import.settings"
+extern readonly import_filter: String = "nara.import.filter"
+extern readonly import_color: String = "nara.import.color"
+extern readonly import_mips: String = "nara.import.mips"
+extern readonly import_format: String = "nara.import.format"
+extern readonly import_error: String = "nara.import.error"
+extern readonly flipbook_visible: Bool = "nara.flipbook.visible"
+extern readonly flipbook_dirty: Bool = "nara.flipbook.dirty"
+extern readonly flipbook_can_undo: Bool = "nara.flipbook.can_undo"
+extern readonly flipbook_can_redo: Bool = "nara.flipbook.can_redo"
+extern readonly flipbook_clip: String = "nara.flipbook.clip"
+extern readonly flipbook_mode: String = "nara.flipbook.mode"
+extern readonly flipbook_duration: String = "nara.flipbook.duration"
+extern readonly flipbook_error: String = "nara.flipbook.error"
+extern readonly flipbook_rows: List<FlipbookFrameItem> = "nara.flipbook.rows"
+extern readonly asset_impact: String = "nara.assets.impact"
+extern readonly asset_operation: String = "nara.assets.operation"
+extern asset_filename: String = "nara.assets.filename"
+
+extern assets_query: String = "nara.assets.query"
+extern assets_type_filter: String = "nara.assets.type_filter"
+extern readonly assets_breadcrumbs: List<studio::BreadcrumbItem> = "nara.assets.breadcrumbs"
+extern readonly assets_more: Bool = "nara.assets.more"
+extern readonly assets_back: Bool = "nara.assets.back"
+extern readonly assets_delivery_summary: String = "nara.assets.delivery_summary"
+extern readonly assets_drag_kind: Int = "nara.assets.drag_kind"
+extern readonly assets_tiles: List<AssetTileItem> = "nara.assets.tiles"
+extern readonly assets_folders: List<AssetFolderItem> = "nara.assets.folders"
+extern readonly assets_selected_label: String = "nara.assets.selected_label"
+extern readonly assets_can_open_selected: Bool = "nara.assets.can_open_selected"
+extern readonly assets_can_place_selected: Bool = "nara.assets.can_place_selected"
+extern readonly assets_selected_key: RowKey = "nara.assets.selected_key"
+
+// ---- Console Bindings ----
+extern readonly console_count: String = "nara.console.count"
+extern readonly console_rows: List<studio::LogEntry> = "nara.console.rows"
+extern readonly console_severity_counts: studio::LogSeverityCounts = "nara.console.severity_counts"
+extern console_search: String = "nara.console.search"
+extern console_info: Bool = "nara.console.info"
+extern console_warning: Bool = "nara.console.warning"
+extern console_error: Bool = "nara.console.error"
+extern console_success: Bool = "nara.console.success"
+extern console_collapse: Bool = "nara.console.collapse"
+
+keymap {
+    // Editor command shortcuts
+}
