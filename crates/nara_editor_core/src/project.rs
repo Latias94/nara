@@ -144,6 +144,7 @@ pub enum ModelRequirement {
 /// An opened project's tooling manifest, asset root, and saved editor entry scene.
 #[derive(Clone)]
 pub struct EditorProject {
+    pub save_recovery: crate::SaveRecoveryReport,
     products: Option<std::sync::Arc<dyn ModelProducts>>,
     directory: PathBuf,
     assets: PathBuf,
@@ -181,6 +182,7 @@ impl EditorProject {
         let asset_prefix = AssetSourcePath::new(manifest.paths.assets.as_str())
             .map_err(|_| ProjectError::AssetDirectory(manifest.paths.assets.clone()))?;
         let assets = nara_core::vfs::join_native_path(&directory, &manifest.paths.assets);
+        let save_recovery = crate::recover_pending_save_journals(&directory, &assets)?;
         let settings = read_settings(&directory)?;
         let entry_asset: Option<AssetId> =
             settings.scene_id.as_deref().map(str::parse).transpose()?;
@@ -201,6 +203,7 @@ impl EditorProject {
             &(&manifest.paths).into(),
         )?;
         let mut project = Self {
+            save_recovery,
             products: None,
             directory,
             assets,

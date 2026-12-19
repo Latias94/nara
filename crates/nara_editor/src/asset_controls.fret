@@ -45,6 +45,10 @@ component ImportSettings() {
         } else {
             text(import_settings, w: .fill, overflow_wrap: .anywhere, selectable: true)
         }
+        button(key: "import-references", skin: ActionButtonSkin(), a11y_label: "Who uses this asset?") {
+            on click => emit editor_menu_command(92u64)
+            text("Who uses this asset?", selectable: false)
+        }
         if import_error != "" {
             text(import_error, w: .fill, color: $Studio.status.warning, selectable: true)
         }
@@ -105,15 +109,34 @@ component FlipbookDopeSheet() {
 
 component AssetActions() {
     if assets_selected_label != "" {
+        if asset_operation == "rename" {
+            row(skin: SubBarSkin) {
+                text(asset_impact, w: 1fr, truncate: true, selectable: false)
+                button(key: "asset-preview", skin: ActionButtonSkin(), a11y_label: "Preview move") {
+                    on click => emit assets_manage("preview")
+                    text("Preview", selectable: false)
+                }
+            }
+        }
         row(skin: SubBarSkin) {
             if asset_operation == "" {
+                button(key: "asset-uses", skin: ActionButtonSkin(), a11y_label: "Who uses this asset?") {
+                    on click => emit editor_menu_command(92u64)
+                    text("References", selectable: false)
+                }
+                for entry in asset_commands key entry.id {
+                    button(skin: ActionButtonSkin(), disabled: entry.disabled, a11y_label: entry.label) {
+                        on click => emit editor_menu_command(entry.id)
+                        text(entry.label, selectable: false)
+                    }
+                }
                 button(key: "asset-rename", skin: ActionButtonSkin(), a11y_label: "Rename asset") {
                     on click => emit assets_manage("rename")
                     text("Rename…", selectable: false)
                 }
                 button(key: "asset-delete", skin: ActionButtonSkin(), a11y_label: "Delete asset") {
                     on click => emit assets_manage("delete")
-                    text("Delete", selectable: false)
+                    text("Trash", selectable: false)
                 }
             } else {
                 if asset_operation == "rename" {
@@ -122,11 +145,11 @@ component AssetActions() {
                         on submit => emit assets_manage("confirm")
                     }
                 } else {
-                    text(f"Delete {asset_filename}?", w: 1fr, truncate: true, selectable: false)
+                    text(f"Move {asset_filename} to trash?", w: 1fr, truncate: true, selectable: false)
                 }
                 button(key: "asset-confirm", skin: ActionButtonSkin(), a11y_label: "Confirm") {
                     on click => emit assets_manage("confirm")
-                    text(asset_operation == "rename" ? "Rename" : "Delete", selectable: false)
+                    text(asset_operation == "rename" ? "Rename" : "Trash", selectable: false)
                 }
                 button(key: "asset-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel") {
                     on click => emit assets_manage("cancel")

@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::EditorRegistry;
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(try_from = "String")]
 pub struct EditorExtensionId(String);
@@ -121,12 +119,6 @@ pub struct EditorExtensionBundle {
     pub panels: Vec<EditorPanelDescriptor>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EditorExtensionCommand {
-    pub extension_id: EditorExtensionId,
-    pub command_id: EditorExtensionId,
-}
-
 #[derive(Clone)]
 enum Descriptor {
     Menu(EditorMenuExtension),
@@ -136,9 +128,12 @@ enum Descriptor {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Extensions(BTreeMap<EditorExtensionId, Descriptor>);
+pub struct ExtensionCatalog {
+    descriptors: BTreeMap<EditorExtensionId, Descriptor>,
+    pub(crate) commands: BTreeMap<EditorExtensionId, crate::ExtensionCommandBinding>,
+}
 
-impl Extensions {
+impl ExtensionCatalog {
     fn insert(&mut self, value: Descriptor) -> Result<(), EditorExtensionError> {
         let id = match &value {
             Descriptor::Menu(item) => {
@@ -151,7 +146,8 @@ impl Extensions {
             Descriptor::Asset(item) => &item.id,
             Descriptor::Panel(item) => &item.id,
         };
-        let std::collections::btree_map::Entry::Vacant(entry) = self.0.entry(id.clone()) else {
+        let std::collections::btree_map::Entry::Vacant(entry) = self.descriptors.entry(id.clone())
+        else {
             return Err(EditorExtensionError::DuplicateId(id.clone()));
         };
         entry.insert(value);
@@ -159,14 +155,12 @@ impl Extensions {
     }
 }
 
-impl EditorRegistry {
-    /// Registers the entire bundle atomically in a shared ID namespace.
-    pub fn register_extensions(
+impl ExtensionCatalog {
+    pub(crate) fn insert_bundle(
         &mut self,
         bundle: EditorExtensionBundle,
     ) -> Result<(), EditorExtensionError> {
-        let mut next = self.extensions.clone();
-        for value in bundle
+        for descriptor in bundle
             .menu_items
             .into_iter()
             .map(Descriptor::Menu)
@@ -179,56 +173,53 @@ impl EditorRegistry {
             .chain(bundle.asset_actions.into_iter().map(Descriptor::Asset))
             .chain(bundle.panels.into_iter().map(Descriptor::Panel))
         {
-            next.insert(value)?;
+            self.insert(descriptor)?;
         }
-        self.extensions = next;
         Ok(())
     }
 
-    pub fn register_menu_item(
-        &mut self,
-        item: EditorMenuExtension,
-    ) -> Result<(), EditorExtensionError> {
-        self.extensions.insert(Descriptor::Menu(item))
+    pub(crate) fn replace_owner(&mut self, prefix: &str, staged: Self) {
+        self.remove_owner(prefix);
+        self.descriptors.extend(staged.descriptors);
+        self.commands.extend(staged.commands);
     }
 
-    pub fn register_validation_command(
-        &mut self,
-        command: EditorValidationCommand,
-    ) -> Result<(), EditorExtensionError> {
-        self.extensions.insert(Descriptor::Validation(command))
+    pub(crate) fn remove_owner(&mut self, prefix: &str) {
+        self.descriptors
+            .retain(|id, _| !id.as_str().starts_with(prefix));
+        self.commands
+            .retain(|id, _| !id.as_str().starts_with(prefix));
     }
 
-    pub fn register_asset_action(
-        &mut self,
-        action: EditorAssetAction,
-    ) -> Result<(), EditorExtensionError> {
-        self.extensions.insert(Descriptor::Asset(action))
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &EditorExtensionId> {
+        self.descriptors.keys()
     }
 
-    pub fn register_panel(
-        &mut self,
-        panel: EditorPanelDescriptor,
-    ) -> Result<(), EditorExtensionError> {
-        self.extensions.insert(Descriptor::Panel(panel))
+    pub(crate) fn target(&self, id: &EditorExtensionId) -> Option<&EditorExtensionId> {
+        match self.descriptors.get(id)? {
+            Descriptor::Menu(item) => Some(&item.command_id),
+            Descriptor::Validation(item) => Some(&item.command_id),
+            Descriptor::Asset(item) => Some(&item.command_id),
+            Descriptor::Panel(_) => None,
+        }
     }
 
     pub fn menu_items(&self) -> impl Iterator<Item = &EditorMenuExtension> {
-        self.extensions.0.values().filter_map(|value| match value {
+        self.descriptors.values().filter_map(|value| match value {
             Descriptor::Menu(item) => Some(item),
             _ => None,
         })
     }
 
     pub fn validation_commands(&self) -> impl Iterator<Item = &EditorValidationCommand> {
-        self.extensions.0.values().filter_map(|value| match value {
+        self.descriptors.values().filter_map(|value| match value {
             Descriptor::Validation(item) => Some(item),
             _ => None,
         })
     }
 
     pub fn asset_actions(&self) -> impl Iterator<Item = &EditorAssetAction> {
-        self.extensions.0.values().filter_map(|value| match value {
+        self.descriptors.values().filter_map(|value| match value {
             Descriptor::Asset(item) => Some(item),
             _ => None,
         })
@@ -243,7 +234,7 @@ impl EditorRegistry {
     }
 
     pub fn panels(&self) -> impl Iterator<Item = &EditorPanelDescriptor> {
-        self.extensions.0.values().filter_map(|value| match value {
+        self.descriptors.values().filter_map(|value| match value {
             Descriptor::Panel(item) => Some(item),
             _ => None,
         })

@@ -3,7 +3,10 @@ use std::path::Path;
 use nara_scene::authoring::prefab::ExpandedScene;
 
 use super::*;
-use crate::document::{disk::same_target_path, prefabs, row_index};
+use crate::document::{
+    disk::{StagedDocument, same_target_path},
+    prefabs, row_index,
+};
 
 type Sessions<'a> = BTreeMap<DocumentId, &'a EditorSession>;
 type Obligations = BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), ApplyTarget>;
@@ -27,6 +30,8 @@ pub struct WorkspaceSaveSummary {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceSaveError {
+    #[error("Paired save recovery failed: {0}")]
+    Journal(#[from] std::io::Error),
     #[error("Could not plan document writes · {0}")]
     Plan(#[from] EditorError),
     #[error("Cannot resolve document {0} · {1}")]
@@ -98,10 +103,47 @@ impl DocumentWorkspace {
                 moved |= project.asset_hint(asset) != previous;
                 paths.push((id, path));
             }
+            let mut transaction = if paths.len() > 1 {
+                let journal = crate::document::journal::Journal::prepare(project, self, &paths)?;
+                let sessions = self
+                    .sessions
+                    .iter()
+                    .map(|(&id, session)| (id, session.stage_edit()))
+                    .collect();
+                Some((journal, sessions, self.obligations.clone()))
+            } else {
+                None
+            };
             for (id, path) in paths {
-                self.save_with_hints(id, &path, |asset| project.asset_hint(asset))
-                    .map_err(|e| WorkspaceSaveError::Write(id, Box::new(e)))?;
+                let staged = transaction
+                    .as_mut()
+                    .and_then(|(journal, ..)| journal.take_staged(id));
+                if let Err(error) = self.save_staged_with_hints(
+                    id,
+                    &path,
+                    |asset| project.asset_hint(asset),
+                    staged,
+                ) {
+                    if let Some((journal, sessions, obligations)) = transaction
+                        && matches!(
+                            journal.recover(project.asset_directory())?,
+                            crate::SaveRecoveryReport::RolledBack(_)
+                        )
+                    {
+                        self.sessions = sessions;
+                        self.obligations = obligations;
+                        saved.clear();
+                        self.note_history_conflict(&error);
+                    }
+                    return Err(WorkspaceSaveError::Write(id, Box::new(error)));
+                }
                 saved.push(id);
+            }
+            if let Some((journal, ..)) = transaction {
+                journal.finish(saved.len())?;
+                for &id in &saved {
+                    self.session_mut(id)?.finish_saved_autosave();
+                }
             }
             Ok(())
         })();
@@ -249,15 +291,25 @@ impl DocumentWorkspace {
         path: &Path,
         hint: impl Fn(AssetId) -> Option<nara_core::vfs::VfsPath>,
     ) -> Result<(), EditorError> {
+        self.save_staged_with_hints(id, path, hint, None)
+    }
+
+    fn save_staged_with_hints(
+        &mut self,
+        id: DocumentId,
+        path: &Path,
+        hint: impl Fn(AssetId) -> Option<nara_core::vfs::VfsPath>,
+        staged: Option<StagedDocument>,
+    ) -> Result<(), EditorError> {
         self.require_idle_for_edit()?;
         let mut next = self.session(id)?.stage_edit();
         next.refresh_asset_hints(hint);
         if next.revision() == self.session(id)?.revision() {
-            return self.save_as(id, path);
+            return self.save_staged(id, path, staged);
         }
         let projections = self.validate(&self.sources, &[(id, &next)], None, true)?;
         let original = self.sessions.insert(id, next).expect("open document");
-        if let Err(error) = self.save_as(id, path) {
+        if let Err(error) = self.save_staged(id, path, staged) {
             self.sessions.insert(id, original);
             self.note_history_conflict(&error);
             return Err(error);
@@ -475,8 +527,16 @@ impl DocumentWorkspace {
         document: DocumentId,
         path: impl AsRef<Path>,
     ) -> Result<(), EditorError> {
+        self.save_staged(document, path.as_ref(), None)
+    }
+
+    fn save_staged(
+        &mut self,
+        document: DocumentId,
+        path: &Path,
+        staged: Option<StagedDocument>,
+    ) -> Result<(), EditorError> {
         self.require_idle_for_edit()?;
-        let path = path.as_ref();
         let session = self.session(document)?;
         let checked = self.save_state().admit(document)?;
         let moved = session
@@ -502,7 +562,7 @@ impl DocumentWorkspace {
             }
         }
         self.session_mut(document)?
-            .save_as_admitted(path)
+            .save_as_admitted(path, staged)
             .inspect_err(|error| self.note_history_conflict(error))?;
         self.prune_obligations();
         Ok(())

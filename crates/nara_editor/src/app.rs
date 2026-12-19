@@ -27,8 +27,8 @@ use nara_render_host::encode_rgba8_png;
 use crate::{
     blueprints::{find_key, mount_pane_surface},
     docking::{
-        self, ANIMATION, ASSETS, CONSOLE, HEADER, HIERARCHY, INSPECTOR, OVERLAY, PaneItems, SCENE,
-        STATUS_BAR,
+        self, ANIMATION, ASSETS, CONSOLE, DockBindings, HEADER, HIERARCHY, INSPECTOR, OVERLAY,
+        SCENE, STATUS_BAR,
     },
     inspector::InspectorPanel,
     panels::{
@@ -46,6 +46,7 @@ mod capture;
 mod close;
 mod commands;
 mod desktop;
+mod dynamic;
 mod files;
 mod frame;
 mod input;
@@ -98,37 +99,6 @@ impl EditorSurfaces {
 // Outside the native menu group's 1-based range.
 const HISTORY_MENU: u64 = 100;
 
-const PANE_BIT_SCENE: u8 = 1 << 0;
-const PANE_BIT_HIERARCHY: u8 = 1 << 1;
-const PANE_BIT_INSPECTOR: u8 = 1 << 2;
-const PANE_BIT_ASSETS: u8 = 1 << 3;
-const PANE_BIT_CONSOLE: u8 = 1 << 4;
-const PANE_BIT_ANIMATION: u8 = 1 << 5;
-const PANE_BITS_ALL: u8 = PANE_BIT_SCENE
-    | PANE_BIT_HIERARCHY
-    | PANE_BIT_INSPECTOR
-    | PANE_BIT_ASSETS
-    | PANE_BIT_CONSOLE
-    | PANE_BIT_ANIMATION;
-
-fn pane_bit(id: SurfaceId) -> u8 {
-    if id == SCENE {
-        PANE_BIT_SCENE
-    } else if id == HIERARCHY {
-        PANE_BIT_HIERARCHY
-    } else if id == INSPECTOR {
-        PANE_BIT_INSPECTOR
-    } else if id == ASSETS {
-        PANE_BIT_ASSETS
-    } else if id == ANIMATION {
-        PANE_BIT_ANIMATION
-    } else if id == CONSOLE {
-        PANE_BIT_CONSOLE
-    } else {
-        0
-    }
-}
-
 pub struct EditorApp {
     instance: wgpu::Instance,
     gpu_errors: Option<Arc<DeviceErrorState>>,
@@ -138,7 +108,6 @@ pub struct EditorApp {
     inspector_panel: InspectorPanel,
     assets_panel: AssetsPanel,
     console_panel: ConsolePanel,
-    scene_mount: MountedBlueprint,
     header_mount: MountedBlueprint,
     overlay_mount: MountedBlueprint,
     menu_x: f32,
@@ -151,13 +120,8 @@ pub struct EditorApp {
         nara_editor_core::DocumentStamp,
         crate::inspector::UndoTarget,
     )>,
-    hierarchy_mount: MountedBlueprint,
-    inspector_mount: MountedBlueprint,
-    assets_mount: MountedBlueprint,
-    console_mount: MountedBlueprint,
-    animation_mount: MountedBlueprint,
     viewport_node: NodeId,
-    pub dock_items: Option<PaneItems>,
+    pub dock_items: Option<DockBindings>,
     last_dock_surface: Option<SolvedSurface>,
     window_maximized: bool,
     inspector_floating: bool,
@@ -165,9 +129,6 @@ pub struct EditorApp {
     console_floating: bool,
     palette_open: bool,
     palette_index: nara_editor_core::actions::CommandPaletteIndex,
-    /// Optional channel to the host for declarative commands.
-    pub extension_commands:
-        Option<std::sync::mpsc::Sender<nara_editor_core::EditorExtensionCommand>>,
     pending_close: Option<close::PendingClose>,
     file_dialog: Option<files::FileDialog>,
     proposal_review: Option<proposals::ProposalReview>,
@@ -175,8 +136,8 @@ pub struct EditorApp {
     proxy: Option<HostEventProxy>,
     trust_default: ProjectTrust,
     pub verify: Option<VerifyDriver>,
-    dirty_panes: u8,
-    force_panes: u8,
+    panels: docking::PanelStore,
+    blueprint: UiBlueprint,
     header_menu: Option<MenuState>,
     overlay_menu: Option<MenuState>,
     palette_query: String,
@@ -231,58 +192,46 @@ impl EditorApp {
         let (mut header, header_mount) = mount_chrome("EditorHeader")?;
         let (mut status_bar, status_mount) = mount_chrome("EditorStatusBar")?;
 
-        // 1. Scene pane
-        let mut scene_store = DataStore::new();
-        seed_shared(&mut scene_store, &proj_name, project_open, trusted);
-        seed_scene_store(&mut scene_store);
-        let (mut scene, scene_mount) =
-            mount_pane_surface(blueprint.clone(), "ScenePane", scene_store, text)?;
+        let mut panels = docking::PanelStore::default();
+        let mut mount_builtin = |surface| -> anyhow::Result<HostedSurface> {
+            let instance = panels.surface(surface).expect("built-in panel");
+            let factory = panels.factory(&instance.key).expect("built-in factory");
+            let mut store = DataStore::new();
+            seed_shared(&mut store, &proj_name, project_open, trusted);
+            match surface {
+                SCENE => seed_scene_store(&mut store),
+                HIERARCHY => HierarchyPanel::seed(&mut store),
+                INSPECTOR => {
+                    seed_overview(&mut store);
+                    InspectorPanel::seed(&mut store);
+                }
+                ASSETS => AssetsPanel::seed(&mut store),
+                CONSOLE => ConsolePanel::seed(&mut store),
+                ANIMATION => InspectorPanel::seed_timeline(&mut store),
+                _ => unreachable!(),
+            }
+            let (ui, mount) = mount_pane_surface(blueprint.clone(), factory.template, store, text)?;
+            panels.surface_mut(surface).unwrap().mount = Some(mount);
+            Ok(ui)
+        };
+        let mut scene = mount_builtin(SCENE)?;
+        let mut hierarchy = mount_builtin(HIERARCHY)?;
+        let mut inspector = mount_builtin(INSPECTOR)?;
+        let mut assets = mount_builtin(ASSETS)?;
+        let mut console = mount_builtin(CONSOLE)?;
+        let mut animation = mount_builtin(ANIMATION)?;
         let viewport_node = find_key(&scene, "viewport")?;
         let mut target = fret_core::input::DropTarget::default();
         target.accepts.push(fret_core::input::DragKindId(
             crate::panels::assets::ASSET_DRAG_KIND as u32,
         ));
         scene.tree.set_drop_target(viewport_node, Some(target));
-
-        // 2. Hierarchy pane
-        let mut hierarchy_store = DataStore::new();
-        seed_shared(&mut hierarchy_store, &proj_name, project_open, trusted);
-        HierarchyPanel::seed(&mut hierarchy_store);
-        let (mut hierarchy, hierarchy_mount) =
-            mount_pane_surface(blueprint.clone(), "HierarchyPane", hierarchy_store, text)?;
-
-        // 3. Inspector pane
-        let mut inspector_store = DataStore::new();
-        seed_shared(&mut inspector_store, &proj_name, project_open, trusted);
-        seed_overview(&mut inspector_store);
-        InspectorPanel::seed(&mut inspector_store);
-        let (mut inspector, inspector_mount) =
-            mount_pane_surface(blueprint.clone(), "InspectorPane", inspector_store, text)?;
-
-        // 4. Assets pane
-        let mut assets_store = DataStore::new();
-        seed_shared(&mut assets_store, &proj_name, project_open, trusted);
-        AssetsPanel::seed(&mut assets_store);
-        let (mut assets, assets_mount) =
-            mount_pane_surface(blueprint.clone(), "AssetsPane", assets_store, text)?;
         assets.tree.set_drop_target(
             assets.root,
             Some(fret_core::input::DropTarget::new(
                 fret_core::input::DragKindId::EXTERNAL_FILES,
             )),
         );
-
-        // 5. Console pane
-        let mut console_store = DataStore::new();
-        seed_shared(&mut console_store, &proj_name, project_open, trusted);
-        ConsolePanel::seed(&mut console_store);
-        let (mut console, console_mount) =
-            mount_pane_surface(blueprint.clone(), "ConsolePane", console_store, text)?;
-        let mut timeline_store = DataStore::new();
-        seed_shared(&mut timeline_store, &proj_name, project_open, trusted);
-        InspectorPanel::seed_timeline(&mut timeline_store);
-        let (mut animation, animation_mount) =
-            mount_pane_surface(blueprint, "AnimationPane", timeline_store, text)?;
 
         let screen = UiSurface::ScreenOverlay {
             width: DEFAULT_WINDOW_SIZE[0] as f32,
@@ -334,12 +283,6 @@ impl EditorApp {
             native_menu: Default::default(),
             open_menu: None,
             history_stamp: None,
-            scene_mount,
-            hierarchy_mount,
-            inspector_mount,
-            assets_mount,
-            console_mount,
-            animation_mount,
             viewport_node,
             dock_items: None,
             last_dock_surface: None,
@@ -349,7 +292,6 @@ impl EditorApp {
             console_floating: false,
             palette_open: false,
             palette_index: Default::default(),
-            extension_commands: None,
             pending_close: None,
             file_dialog: None,
             proposal_review: None,
@@ -357,8 +299,8 @@ impl EditorApp {
             proxy: None,
             trust_default: trust,
             verify: verify.map(|(cfg, outcome)| VerifyDriver::new(cfg, outcome)),
-            dirty_panes: PANE_BITS_ALL,
-            force_panes: 0,
+            panels,
+            blueprint,
             header_menu: None,
             overlay_menu: None,
             palette_query: String::new(),
@@ -384,22 +326,33 @@ impl EditorApp {
         ))
     }
 
-    /// Installs a bundle across the current project's open documents.
     pub fn register_extensions(
         &mut self,
-        bundle: nara_editor_core::EditorExtensionBundle,
-    ) -> anyhow::Result<()> {
+        contribution: nara_editor_core::ExtensionContribution,
+    ) -> anyhow::Result<nara_editor_core::ExtensionInstallationLease> {
         let ws = self
             .workspace
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Missing project"))?;
-        let mut registry = ws.session().registry().clone();
-        registry.register_extensions(bundle)?;
-        for diagnostic in ws.documents.set_registry_all(registry)? {
-            ws.warn(diagnostic.to_string());
+        let owner = contribution.owner.clone();
+        let lease = ws.extensions.install(contribution)?;
+        self.panels.sync_extensions(&ws.extensions, Some(&owner));
+        Ok(lease)
+    }
+
+    pub fn remove_extensions(
+        &mut self,
+        lease: &nara_editor_core::ExtensionInstallationLease,
+    ) -> anyhow::Result<bool> {
+        let ws = self
+            .workspace
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Missing project"))?;
+        let removed = ws.extensions.remove(lease)?;
+        if removed {
+            self.panels.sync_extensions(&ws.extensions, None);
         }
-        self.dirty_panes = PANE_BITS_ALL;
-        Ok(())
+        Ok(removed)
     }
 
     /// Opens an authored map for an explicit brush screenshot without editing the scene.
@@ -438,10 +391,16 @@ impl EditorApp {
         }
     }
 
-    fn all_siblings() -> Vec<SurfaceId> {
-        vec![
-            SCENE, OVERLAY, HEADER, STATUS_BAR, HIERARCHY, INSPECTOR, ASSETS, CONSOLE, ANIMATION,
-        ]
+    fn all_siblings(&self) -> Vec<SurfaceId> {
+        [SCENE, OVERLAY, HEADER, STATUS_BAR]
+            .into_iter()
+            .chain(
+                self.panels
+                    .instances()
+                    .map(|p| p.surface)
+                    .filter(|&id| id != SCENE),
+            )
+            .collect()
     }
 
     fn make_wake(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
@@ -587,12 +546,28 @@ impl HostApp for EditorApp {
         }
         runtime.flush_with_mount_deltas(self.frame_mounts(id), |_, _, _, _| {})?;
         if id == ASSETS {
-            self.assets_panel
-                .bind_thumbnails(runtime.frame.tree, self.assets_mount.root());
+            self.assets_panel.bind_thumbnails(
+                runtime.frame.tree,
+                self.panels
+                    .surface(ASSETS)
+                    .unwrap()
+                    .mount
+                    .as_ref()
+                    .unwrap()
+                    .root(),
+            );
         }
         if id == INSPECTOR && self.rename_requested {
             let tree = &mut *runtime.frame.tree;
-            let mut pending = vec![self.inspector_mount.root()];
+            let mut pending = vec![
+                self.panels
+                    .surface(INSPECTOR)
+                    .unwrap()
+                    .mount
+                    .as_ref()
+                    .unwrap()
+                    .root(),
+            ];
             while let Some(node) = pending.pop() {
                 if tree.key(node) == Some("inspector-entity-name") {
                     tree.set_focus(Some(node));
@@ -610,13 +585,7 @@ impl HostApp for EditorApp {
             OVERLAY => Some(&mut self.overlay_mount),
             HEADER => Some(&mut self.header_mount),
             STATUS_BAR => Some(&mut self.status_mount),
-            SCENE => Some(&mut self.scene_mount),
-            HIERARCHY => Some(&mut self.hierarchy_mount),
-            INSPECTOR => Some(&mut self.inspector_mount),
-            ASSETS => Some(&mut self.assets_mount),
-            CONSOLE => Some(&mut self.console_mount),
-            ANIMATION => Some(&mut self.animation_mount),
-            _ => None,
+            _ => self.panels.surface_mut(id).and_then(|p| p.mount.as_mut()),
         };
         mount.into_iter()
     }
@@ -656,7 +625,7 @@ impl HostApp for EditorApp {
 
     fn on_gpu_recovered(&mut self, _gpu: &mut SharedGpuContext) {
         self.viewport.on_gpu_recovered();
-        self.dirty_panes = PANE_BITS_ALL;
+        self.panels.mark_all();
     }
 
     fn before_frame(
@@ -680,7 +649,24 @@ impl HostApp for EditorApp {
         clipboard: &mut ClipboardService,
         _text: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
-        self.dispatch_input(id, ui, event, response, clipboard)
+        if let Some(panel) = self
+            .panels
+            .surface_mut(id)
+            .and_then(|p| p.inspector.as_mut())
+        {
+            std::mem::swap(&mut self.inspector_panel, panel);
+            let commands = self.dispatch_input(INSPECTOR, ui, event, response, clipboard);
+            if let Some(panel) = self
+                .panels
+                .surface_mut(id)
+                .and_then(|p| p.inspector.as_mut())
+            {
+                std::mem::swap(&mut self.inspector_panel, panel);
+            }
+            commands
+        } else {
+            self.dispatch_input(id, ui, event, response, clipboard)
+        }
     }
 
     fn presented(
@@ -700,26 +686,28 @@ impl HostApp for EditorApp {
             return;
         }
         self.last_dock_surface = Some(surface.clone());
-        let Some(items) = self.dock_items else {
+        let Some(items) = &self.dock_items else {
             return;
         };
+        let inspector = items[&INSPECTOR];
+        let console = items[&CONSOLE];
         // A dock frame can be presented while a different pane has keyboard focus.
         if surface
             .layout()
             .all_panes()
-            .any(|pane| pane.item == items.scene)
+            .any(|pane| pane.item == items[&SCENE])
         {
             self.presented_viewport();
         }
         let mut commands = Vec::new();
-        let next_inspector = docking::is_pane_floating(surface, items.inspector);
+        let next_inspector = docking::is_pane_floating(surface, inspector);
         if std::mem::replace(&mut self.inspector_floating, next_inspector) != next_inspector {
-            self.dirty_panes |= PANE_BIT_INSPECTOR;
+            self.panels.mark(INSPECTOR);
             commands.push(HostCommand::Redraw(INSPECTOR));
         }
-        let next_console = docking::is_pane_floating(surface, items.console);
+        let next_console = docking::is_pane_floating(surface, console);
         if std::mem::replace(&mut self.console_floating, next_console) != next_console {
-            self.dirty_panes |= PANE_BIT_CONSOLE;
+            self.panels.mark(CONSOLE);
             commands.push(HostCommand::Redraw(CONSOLE));
         }
         if !commands.is_empty()
@@ -735,9 +723,10 @@ impl HostApp for EditorApp {
         }
         if self.save_layout_on_snapshot {
             self.save_layout_on_snapshot = false;
+            let persisted = self.persisted_panels(&json);
             if let Some(ws) = &mut self.workspace {
                 let path = docking::layout_path(ws.project.directory());
-                match docking::save_layout_bytes(&path, &json) {
+                match persisted.and_then(|bytes| docking::save_layout_bytes(&path, &bytes)) {
                     Ok(()) => ws.info("Editor layout saved"),
                     Err(error) => ws.warn(format!("Could not save editor layout: {error:#}")),
                 }
@@ -758,9 +747,7 @@ impl HostApp for EditorApp {
                     .unwrap_or(&ws.active_tab().title),
             );
         }
-        docking::ALL_PANES
-            .iter()
-            .find_map(|&(pane, _, title)| (pane == id).then_some(title))
+        self.panels.surface(id).map(|panel| panel.title.as_str())
     }
 
     fn dock_chrome_theme(&self) -> Option<DockChromeTheme> {
@@ -772,7 +759,7 @@ impl HostApp for EditorApp {
     }
 
     fn on_dock_header_action(&mut self, group: dockspace::NodeId, action: HeaderActionId) {
-        let (Some(items), Some(surface)) = (self.dock_items, &self.last_dock_surface) else {
+        let (Some(items), Some(surface)) = (&self.dock_items, &self.last_dock_surface) else {
             return;
         };
         let Some(tabs) = surface.layout().all_tabs().find(|tabs| tabs.node == group) else {
@@ -781,29 +768,29 @@ impl HostApp for EditorApp {
         let contains = |item| tabs.members.iter().any(|m| m.item == Some(item));
         let mut commands = Vec::new();
         match action {
-            HeaderActionId::Pin if contains(items.inspector) => {
+            HeaderActionId::Pin if contains(items[&INSPECTOR]) => {
                 let Some(ws) = &self.workspace else { return };
                 if !self.inspector_panel.pinned && ws.session().selection().entities().is_empty() {
                     return;
                 }
                 self.inspector_panel.toggle_pin(ws.session());
-                self.dirty_panes |= PANE_BIT_INSPECTOR;
+                self.panels.mark(INSPECTOR);
                 commands.push(HostCommand::Redraw(INSPECTOR));
             }
             HeaderActionId::Float => {
                 let selected = tabs.selected.and_then(|key| key.item());
-                if selected == Some(items.animation) {
-                    commands.push(if docking::is_pane_floating(surface, items.animation) {
+                if selected == Some(items[&ANIMATION]) {
+                    commands.push(if docking::is_pane_floating(surface, items[&ANIMATION]) {
                         HostCommand::DockPane(ANIMATION)
                     } else {
                         HostCommand::FloatPane(ANIMATION)
                     });
                 } else {
-                    let command = if contains(items.console)
-                        && (selected == Some(items.console) || !contains(items.inspector))
+                    let command = if contains(items[&CONSOLE])
+                        && (selected == Some(items[&CONSOLE]) || !contains(items[&INSPECTOR]))
                     {
                         CMD_FLOAT_CONSOLE
-                    } else if contains(items.inspector) {
+                    } else if contains(items[&INSPECTOR]) {
                         CMD_FLOAT_INSPECTOR
                     } else {
                         return;

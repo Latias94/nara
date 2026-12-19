@@ -1,7 +1,9 @@
 use nara_editor_core::{
-    EditorAssetAction, EditorExtensionBundle, EditorExtensionError, EditorExtensionId,
-    EditorMenuExtension, EditorPanelDescriptor, EditorPanelDock, EditorRegistry,
-    EditorValidationCommand,
+    DocumentWorkspace, EditorAssetAction, EditorCommand, EditorDocument, EditorExtensionBundle,
+    EditorExtensionError, EditorExtensionId, EditorMenuExtension, EditorPanelDescriptor,
+    EditorPanelDock, EditorRegistry, EditorSession, EditorValidationCommand,
+    ExtensionCommandBinding, ExtensionContribution, ExtensionEditGrant, ExtensionHost,
+    ExtensionHostError, ExtensionInput,
 };
 
 fn id(name: &str) -> EditorExtensionId {
@@ -36,29 +38,33 @@ fn ids_validate_on_construction_and_deserialization() {
 
 #[test]
 fn descriptors_share_one_sorted_namespace_and_bundle_failure_is_atomic() {
-    let mut registry = EditorRegistry::default();
-    registry.register_menu_item(menu("z")).unwrap();
-    registry.register_menu_item(menu("a")).unwrap();
+    let mut host = ExtensionHost::default();
     let panel = EditorPanelDescriptor {
         id: id("panel"),
         title: "Loot".into(),
         blueprint_asset: Some("ui/loot.fretb".into()),
         default_dock: EditorPanelDock::Right,
     };
-    registry.register_panel(panel.clone()).unwrap();
-    registry
-        .register_validation_command(EditorValidationCommand {
+    let mut contribution = tools();
+    contribution.bundle.menu_items = vec![menu("z"), menu("a")];
+    contribution.bundle.panels.push(panel.clone());
+    contribution
+        .bundle
+        .validation_commands
+        .push(EditorValidationCommand {
             id: id("check"),
             label: "Check".into(),
             description: "Validate loot tables".into(),
             command_id: id("validate-drops"),
-        })
-        .unwrap();
-    let result = registry.register_extensions(EditorExtensionBundle {
-        menu_items: vec![menu("b"), menu("panel")],
-        ..Default::default()
-    });
-    assert_eq!(result, Err(EditorExtensionError::DuplicateId(id("panel"))));
+        });
+    host.install(contribution).unwrap();
+    let mut invalid = tools();
+    invalid.bundle.panels.push(panel.clone());
+    invalid.bundle.menu_items = vec![menu("b"), menu("panel")];
+    assert!(
+        matches!(host.install(invalid), Err(ExtensionHostError::Descriptor(EditorExtensionError::DuplicateId(key))) if key == id("panel"))
+    );
+    let registry = host.catalog();
     assert_eq!(registry.panels().next(), Some(&panel));
     assert_eq!(
         registry.validation_commands().next().unwrap().id,
@@ -72,17 +78,18 @@ fn descriptors_share_one_sorted_namespace_and_bundle_failure_is_atomic() {
 
 #[test]
 fn asset_actions_match_exact_extensions_and_wildcards_in_id_order() {
-    let mut registry = EditorRegistry::default();
+    let mut host = ExtensionHost::default();
+    let mut contribution = tools();
     for (name, extensions) in [("image", vec![".png".into()]), ("all", vec![])] {
-        registry
-            .register_asset_action(EditorAssetAction {
-                id: id(name),
-                label: name.into(),
-                extensions,
-                command_id: id("inspect"),
-            })
-            .unwrap();
+        contribution.bundle.asset_actions.push(EditorAssetAction {
+            id: id(name),
+            label: name.into(),
+            extensions,
+            command_id: id("validate-drops"),
+        });
     }
+    host.install(contribution).unwrap();
+    let registry = host.catalog();
     let labels = |extension: &str| {
         registry
             .asset_actions_for(extension)
@@ -92,4 +99,189 @@ fn asset_actions_match_exact_extensions_and_wildcards_in_id_order() {
     assert_eq!(labels("PNG"), ["all", "image"]);
     assert_eq!(labels(".png"), ["all", "image"]);
     assert_eq!(labels("apng"), ["all"]);
+}
+
+use nara_core::{DocumentId, EntityUuid};
+use nara_reflect::{ComponentFieldPath, ComponentTypeId, ComponentValue};
+use nara_scene::authoring::{SceneDocument, SceneEntity};
+use std::sync::Arc;
+
+fn entity(n: u32) -> EntityUuid {
+    format!("4b155926-2e80-4a44-934a-{n:012x}").parse().unwrap()
+}
+
+fn open(ws: &mut DocumentWorkspace, n: u32) -> DocumentId {
+    let mut scene = SceneDocument::new(DocumentId::try_from_uuid(entity(n).as_uuid()).unwrap());
+    scene.entities = vec![
+        SceneEntity::new(entity(1), "A"),
+        SceneEntity::new(entity(2), "B"),
+    ];
+    let mut session = EditorSession::new(
+        EditorDocument::new(scene).unwrap(),
+        EditorRegistry::default(),
+    );
+    session.selection_mut().replace([entity(1), entity(2)]);
+    ws.open_scene(session).unwrap()
+}
+
+fn tools() -> ExtensionContribution {
+    ExtensionContribution {
+        owner: "mygame.tools".into(),
+        bundle: EditorExtensionBundle {
+            menu_items: vec![menu("run")],
+            ..Default::default()
+        },
+        commands: vec![ExtensionCommandBinding {
+            id: id("validate-drops"),
+            available: None,
+            handler: Arc::new(|session, _| {
+                Ok(session
+                    .selection()
+                    .entities()
+                    .iter()
+                    .map(|&entity| EditorCommand::Rename {
+                        entity,
+                        name: "Edited".into(),
+                    })
+                    .collect())
+            }),
+            grant: ExtensionEditGrant::DocumentBatch,
+        }],
+    }
+}
+
+#[test]
+fn install_and_remove_leave_three_documents_and_drag_untouched() {
+    let mut ws = DocumentWorkspace::new();
+    let ids = [10, 11, 12].map(|n| open(&mut ws, n));
+    let drag = ws.begin_gesture(ids[1]).unwrap();
+    let stamps = || ids.map(|id| ws.session(id).unwrap().stamp());
+    let before = stamps();
+    let mut host = ExtensionHost::default();
+    let lease = host.install(tools()).unwrap();
+    assert_eq!(stamps(), before);
+    assert!(host.remove(&lease.clone()).unwrap());
+    assert_eq!(stamps(), before);
+    assert!(ws.session(ids[1]).unwrap().owns_gesture(&drag));
+}
+
+#[test]
+fn invalid_replacement_preserves_proposal_and_undo_outlives_owner() {
+    let mut ws = DocumentWorkspace::new();
+    let doc = open(&mut ws, 10);
+    let mut host = ExtensionHost::default();
+    let lease = host.install(tools()).unwrap();
+    let pending = host
+        .plan(
+            &id("run"),
+            ws.session(doc).unwrap(),
+            ExtensionInput::default(),
+        )
+        .unwrap();
+    for invalid in [
+        menu("run"),
+        EditorMenuExtension {
+            id: EditorExtensionId::new("foreign.menu").unwrap(),
+            ..menu("x")
+        },
+        EditorMenuExtension {
+            command_id: id("unbound"),
+            ..menu("y")
+        },
+    ] {
+        let mut replacement = tools();
+        replacement.bundle.menu_items.push(invalid);
+        assert!(host.install(replacement).is_err());
+    }
+    assert!(host.catalog().command(&id("run")).is_some());
+    assert!(host.commit(&mut ws, doc, pending).unwrap());
+    assert!(host.remove(&lease).unwrap());
+    assert!(
+        ws.session(doc)
+            .unwrap()
+            .document()
+            .scene()
+            .entities
+            .iter()
+            .all(|row| row.name == "Edited")
+    );
+    assert!(ws.undo(doc).unwrap());
+    assert!(!ws.session(doc).unwrap().can_undo());
+    assert_eq!(
+        ws.session(doc).unwrap().document().scene().entities[0].name,
+        "A"
+    );
+}
+
+#[test]
+fn stale_generation_selection_lock_and_undo_reject_proposals() {
+    let mut ws = DocumentWorkspace::new();
+    let doc = open(&mut ws, 10);
+    let mut host = ExtensionHost::default();
+    let old = host.install(tools()).unwrap();
+    let pending = host
+        .plan(
+            &id("run"),
+            ws.session(doc).unwrap(),
+            ExtensionInput::default(),
+        )
+        .unwrap();
+    host.install(tools()).unwrap();
+    assert!(!host.remove(&old).unwrap());
+    assert!(host.commit(&mut ws, doc, pending).is_err());
+    let plan = |ws: &DocumentWorkspace| {
+        host.plan(
+            &id("validate-drops"),
+            ws.session(doc).unwrap(),
+            ExtensionInput::default(),
+        )
+        .unwrap()
+    };
+    let pending = plan(&ws);
+    ws.selection_mut(doc).unwrap().replace([entity(1)]);
+    assert!(host.commit(&mut ws, doc, pending).is_err());
+    let pending = plan(&ws);
+    ws.selection_mut(doc).unwrap().toggle_lock(entity(1));
+    assert!(host.commit(&mut ws, doc, pending).is_err());
+    assert!(!ws.session(doc).unwrap().can_undo());
+    ws.selection_mut(doc).unwrap().replace([entity(2)]);
+    let pending = plan(&ws);
+    host.commit(&mut ws, doc, pending).unwrap();
+    let pending = plan(&ws);
+    ws.undo(doc).unwrap();
+    assert!(host.commit(&mut ws, doc, pending).is_err());
+    assert!(!ws.session(doc).unwrap().can_undo());
+}
+
+#[test]
+fn nested_field_edits_require_both_selection_and_grant() {
+    let mut ws = DocumentWorkspace::new();
+    let doc = open(&mut ws, 10);
+    ws.selection_mut(doc).unwrap().replace([entity(1)]);
+    for (target, field) in [(2, "health"), (1, "shield")] {
+        let mut contribution = tools();
+        contribution.commands[0].grant = ExtensionEditGrant::FieldWriteSelected {
+            component: ComponentTypeId::new("test.Vitals"),
+            path: ComponentFieldPath::from_fields(["health"]),
+        };
+        contribution.commands[0].handler = Arc::new(move |_, _| {
+            Ok(vec![EditorCommand::Batch(vec![EditorCommand::SetField {
+                component: ComponentTypeId::new("test.Vitals"),
+                path: ComponentFieldPath::from_fields([field]),
+                entities: vec![entity(target)],
+                value: ComponentValue::U64(9),
+            }])])
+        });
+        let mut host = ExtensionHost::default();
+        host.install(contribution).unwrap();
+        assert!(matches!(
+            host.plan(
+                &id("run"),
+                ws.session(doc).unwrap(),
+                ExtensionInput::default()
+            ),
+            Err(ExtensionHostError::Denied)
+        ));
+        assert!(!ws.session(doc).unwrap().can_undo());
+    }
 }

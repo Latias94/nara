@@ -1,6 +1,6 @@
 use super::*;
 use crate::inspector::UndoTarget;
-use nara_editor_core::{EditorExtensionCommand, EditorMenuExtension, EntityPreset};
+use nara_editor_core::{EditorMenuExtension, EntityPreset};
 
 pub(super) struct ActionDescriptor {
     pub(super) command: Command,
@@ -68,6 +68,9 @@ actions! {
     CMD_SNAP: ToggleSnap = 32, "View", "Toggle Snap", "", [], "";
     CMD_TOGGLE_GRID: ToggleGrid = 7, "View", "Toggle Grid", "Grid", [], "";
     CMD_TOGGLE_COLLIDERS: ToggleColliders = 8, "View", "Toggle Colliders", "Colliders", [], "";
+    CMD_LOCK_INSPECTOR: LockInspector = 91, "View", "Open Locked Inspector", "", [], "";
+    CMD_ASSET_REFS: AssetRefs = 92, "Project", "Who uses this asset?", "", [], "";
+    CMD_RESTORE_TRASH: RestoreTrash = 93, "Project", "Restore Last Trashed Asset", "", [], "";
     CMD_FLOAT_INSPECTOR: FloatInspector = 18, "View", "Float / Dock Inspector", "", [], "";
     CMD_FLOAT_CONSOLE: FloatConsole = 19, "View", "Float / Dock Console", "", [], "";
     CMD_TAB_REMOTE: TabRemote = 62, "View", "Remote Scene Tree", "", [], "";
@@ -220,6 +223,8 @@ impl ActionDescriptor {
         let idle = !session.gesture_active();
         let has_drafts = inspector.has_drafts();
         match self.id {
+            CMD_LOCK_INSPECTOR => idle && session.selection().active().is_some(),
+            CMD_ASSET_REFS => ws.selected_asset.is_some(),
             CMD_SAVE => idle && inspector.active_dirty(ws),
             CMD_SAVE_ALL => idle && (has_drafts || ws.has_dirty_documents()),
             CMD_SAVE_AS => idle && !has_drafts && !ws.active_tab().title.ends_with(".prefab.ron"),
@@ -349,26 +354,90 @@ pub(super) fn preset_items(spatial: bool) -> UiValue {
 
 pub(super) const GROUPS: [&str; 4] = ["File", "Edit", "View", "Project"];
 
-fn extensions(ws: Option<&Workspace>) -> impl Iterator<Item = &EditorMenuExtension> {
-    ws.into_iter()
-        .flat_map(|ws| ws.session().registry().menu_items())
+pub(super) fn extensions(ws: Option<&Workspace>) -> Vec<EditorMenuExtension> {
+    let Some(ws) = ws else { return Vec::new() };
+    let catalog = ws.extensions.catalog();
+    let mut items: Vec<_> = catalog.menu_items().cloned().collect();
+    let mut add = |group: &str,
+                   id: &nara_editor_core::EditorExtensionId,
+                   label: &str,
+                   command: &nara_editor_core::EditorExtensionId| {
+        items.push(EditorMenuExtension {
+            id: id.clone(),
+            label: label.into(),
+            menu_path: group.into(),
+            shortcut: None,
+            command_id: command.clone(),
+        });
+    };
+    for panel in catalog.panels() {
+        add("Panels", &panel.id, &panel.title, &panel.id);
+    }
+    for validation in catalog.validation_commands() {
+        add(
+            "Validate",
+            &validation.id,
+            &validation.label,
+            &validation.command_id,
+        );
+    }
+    if let Some(asset) = &ws.selected_asset {
+        let extension = asset.as_str().rsplit_once('.').map_or("", |(_, ext)| ext);
+        for action in catalog.asset_actions_for(extension) {
+            add("Assets", &action.id, &action.label, &action.command_id);
+        }
+    }
+    items
+}
+
+fn unavailable(ws: Option<&Workspace>, item: &EditorMenuExtension) -> bool {
+    ws.is_none_or(|ws| {
+        !ws.extensions
+            .catalog()
+            .panels()
+            .any(|panel| panel.id == item.id)
+            && !ws.extensions.available(
+                &item.id,
+                ws.session(),
+                &nara_editor_core::ExtensionInput {
+                    asset: ws.selected_asset.clone(),
+                },
+            )
+    })
+}
+
+pub(super) fn extension_rows(
+    ws: &Workspace,
+    filter: impl Fn(&EditorMenuExtension) -> bool,
+) -> UiValue {
+    list(
+        extensions(Some(ws))
+            .iter()
+            .filter(|item| filter(item))
+            .map(|item| {
+                menu_entry(
+                    extension_key(item),
+                    &item.label,
+                    None,
+                    unavailable(Some(ws), item),
+                )
+            }),
+    )
 }
 
 // Keep stable row keys outside the built-in, brush and history command ranges.
-fn extension_key(item: &EditorMenuExtension) -> u64 {
+pub(super) fn extension_key(item: &EditorMenuExtension) -> u64 {
     let digest = blake3::hash(item.id.as_str().as_bytes());
     let prefix = u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("digest prefix"));
     (prefix & ((1 << 52) - 1)) | (1 << 52)
 }
 
-pub(super) fn extension_command(ws: &Workspace, key: u64) -> Option<EditorExtensionCommand> {
-    let mut matching = extensions(Some(ws)).filter(|item| extension_key(item) == key);
+pub(super) fn extension_command(ws: &Workspace, key: u64) -> Option<EditorMenuExtension> {
+    let mut matching = extensions(Some(ws))
+        .into_iter()
+        .filter(|item| extension_key(item) == key);
     let item = matching.next()?;
-    // Refuse ambiguous or stale commands instead of running an unrelated handler.
-    matching.next().is_none().then(|| EditorExtensionCommand {
-        extension_id: item.id.clone(),
-        command_id: item.command_id.clone(),
-    })
+    matching.next().is_none().then_some(item)
 }
 
 // Track the actual command predicates so a change in clipboard, paired undo,
@@ -384,7 +453,7 @@ pub(super) struct MenuState {
     recovery: bool,
     undo: Option<String>,
     redo: Option<String>,
-    extensions: Vec<EditorMenuExtension>,
+    extensions: Vec<(EditorMenuExtension, bool)>,
 }
 
 impl MenuState {
@@ -406,7 +475,13 @@ impl MenuState {
             recovery: ws.is_some_and(|ws| ws.session().has_autosave_recovery()),
             undo: undo.and_then(|status| status.label),
             redo: redo.and_then(|status| status.label),
-            extensions: extensions(ws).cloned().collect(),
+            extensions: extensions(ws)
+                .into_iter()
+                .map(|item| {
+                    let disabled = unavailable(ws, &item);
+                    (item, disabled)
+                })
+                .collect(),
         }
     }
 }
@@ -418,7 +493,8 @@ pub(super) fn menu_bar_items(
     spatial: bool,
 ) -> UiValue {
     let mut groups = GROUPS.to_vec();
-    for item in extensions(ws) {
+    let contributions = extensions(ws);
+    for item in &contributions {
         if !groups.contains(&item.menu_path.as_str()) {
             groups.push(&item.menu_path);
         }
@@ -437,12 +513,12 @@ pub(super) fn menu_bar_items(
             })
             .collect();
         let builtins = entries.len();
-        for item in extensions(ws).filter(|item| item.menu_path == group) {
+        for item in contributions.iter().filter(|item| item.menu_path == group) {
             entries.push(menu_entry(
                 extension_key(item),
                 &item.label,
                 item.shortcut.as_deref(),
-                false,
+                unavailable(ws, item),
             ));
         }
         // Extended groups use the in-shell menu, outside the native four-group index.
@@ -519,7 +595,8 @@ pub(super) fn palette_items(
             ])
         });
     let query = query.trim().to_lowercase();
-    let extra = extensions(ws).filter_map(|item| {
+    let contributions = extensions(ws);
+    let extra = contributions.iter().filter_map(|item| {
         let label = format!("{} · {}", item.menu_path, item.label);
         if !label.to_lowercase().contains(&query) {
             return None;
@@ -527,7 +604,7 @@ pub(super) fn palette_items(
         Some(obj([
             ("id", UiValue::U64(extension_key(item))),
             ("label", label.into()),
-            ("disabled", UiValue::Bool(false)),
+            ("disabled", UiValue::Bool(unavailable(ws, item))),
             (
                 "shortcut",
                 item.shortcut.as_deref().map_or(UiValue::Null, Into::into),
@@ -643,10 +720,21 @@ mod tests {
             };
             let key = extension_key(&item);
             let (sender, receiver) = std::sync::mpsc::channel();
-            app.extension_commands = Some(sender);
-            app.register_extensions(EditorExtensionBundle {
-                menu_items: vec![item.clone()],
-                ..Default::default()
+            app.register_extensions(nara_editor_core::ExtensionContribution {
+                owner: "game".into(),
+                bundle: EditorExtensionBundle {
+                    menu_items: vec![item.clone()],
+                    ..Default::default()
+                },
+                commands: vec![nara_editor_core::ExtensionCommandBinding {
+                    id: item.command_id.clone(),
+                    grant: nara_editor_core::ExtensionEditGrant::ReadOnly,
+                    available: None,
+                    handler: Arc::new(move |_, _| {
+                        sender.send("validated").unwrap();
+                        Ok(vec![])
+                    }),
+                }],
             })
             .unwrap();
             let ws = app.workspace.as_ref();
@@ -670,13 +758,7 @@ mod tests {
             );
             assert_eq!(ids(&rows), BTreeSet::from([key]));
             assert!(app.execute_command(key, &mut Vec::new()));
-            assert_eq!(
-                receiver.try_recv().unwrap(),
-                EditorExtensionCommand {
-                    extension_id: item.id,
-                    command_id: item.command_id,
-                }
-            );
+            assert_eq!(receiver.try_recv().unwrap(), "validated");
         })
         .unwrap();
     }

@@ -20,6 +20,7 @@ action window_maximize() = "nara.window.maximize"
 action window_close() = "nara.window.close"
 extern readonly window_macos: Bool = "nara.window.macos"
 action editor_menu_toggle(RowKey) = "nara.menu.toggle"
+action panel_close() = "nara.panel.close"
 action editor_menu_command(RowKey) = "nara.menu.command"
 action editor_toolbar_command(RowKey) = "nara.toolbar.command"
 action editor_palette_open() = "nara.palette.open"
@@ -369,6 +370,9 @@ extern readonly snap_grid_step: String = "nara.scene.snap_grid_step"
 extern readonly snap_angle_deg: String = "nara.scene.snap_angle_deg"
 extern readonly scene_snap: Bool = "nara.scene.snap"
 extern readonly menu_x: Number = "nara.menu.x"
+extern readonly panel_title: String = "nara.panel.title"
+extern readonly panel_commands: List<studio::MenuItem> = "nara.panel.commands"
+extern readonly asset_commands: List<studio::MenuItem> = "nara.assets.commands"
 extern readonly editor_menus: List<studio::MenuItem> = "nara.scene.menus"
 extern readonly editor_tools: List<studio::ToolItem> = "nara.scene.tools"
 extern readonly tile_index: String = "nara.scene.tile_index"
@@ -479,6 +483,7 @@ extern readonly flipbook_mode: String = "nara.flipbook.mode"
 extern readonly flipbook_duration: String = "nara.flipbook.duration"
 extern readonly flipbook_error: String = "nara.flipbook.error"
 extern readonly flipbook_rows: List<FlipbookFrameItem> = "nara.flipbook.rows"
+extern readonly asset_impact: String = "nara.assets.impact"
 extern readonly asset_operation: String = "nara.assets.operation"
 extern asset_filename: String = "nara.assets.filename"
 
@@ -1728,6 +1733,24 @@ component AnimationTimeline() {
 }
 
 // ---- 3. Schema-Driven Inspector Pane ----
+export component ExtensionPane() {
+    col(skin: PaneRootSkin) @theme(apply: nara_dark) {
+        row(skin: SubBarSkin) {
+            text(panel_title, w: 1fr, font_weight: 600, truncate: true, selectable: false)
+            button(key: "close-extension", skin: ActionButtonSkin(), a11y_label: "Close panel") {
+                on click => emit panel_close()
+                text("Close", selectable: false)
+            }
+        }
+        for entry in panel_commands key entry.id {
+            button(skin: ActionButtonSkin(), disabled: entry.disabled, a11y_label: entry.label) {
+                on click => emit editor_menu_command(entry.id)
+                text(entry.label, selectable: false)
+            }
+        }
+    }
+}
+
 export component InspectorPane() {
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {

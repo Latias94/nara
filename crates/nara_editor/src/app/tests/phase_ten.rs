@@ -255,7 +255,7 @@ fn sixty_orbit_frames_only_wake_live_surfaces() {
             .unwrap();
         assert!(!ui.app.poll_platform(&mut ui.scene));
         ui.app.sync_chrome(HEADER, &mut ui.header.store);
-        assert_eq!(ui.app.scene_siblings(false), EditorApp::all_siblings());
+        assert_eq!(ui.app.scene_siblings(false), ui.app.all_siblings());
         let counts = |app: &EditorApp| {
             (
                 app.hierarchy_panel.rebuilds,
@@ -308,7 +308,8 @@ fn sixty_orbit_frames_only_wake_live_surfaces() {
         ui.app.sync_chrome(HEADER, &mut ui.header.store);
         assert_eq!(counts(&ui.app), before);
         ui.app.console_panel.profiler_active = true;
-        ui.app.dirty_panes |= PANE_BIT_INSPECTOR | PANE_BIT_CONSOLE;
+        ui.app.panels.mark(INSPECTOR);
+        ui.app.panels.mark(CONSOLE);
         assert_eq!(
             ui.app.scene_siblings(true),
             [STATUS_BAR, INSPECTOR, CONSOLE]

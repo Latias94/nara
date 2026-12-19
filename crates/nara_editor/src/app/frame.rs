@@ -467,21 +467,22 @@ impl EditorApp {
     pub(super) fn scene_siblings(&mut self, rendered: bool) -> Vec<SurfaceId> {
         // A background tab might not run before_frame until it becomes visible.
         // Request its wake once, retaining the force flag until it actually syncs.
-        let dirty = std::mem::take(&mut self.dirty_panes);
-        self.force_panes |= dirty & !PANE_BIT_SCENE;
-        if dirty == PANE_BITS_ALL {
-            return Self::all_siblings();
-        }
         let mut siblings = Vec::new();
         if rendered {
             siblings.push(STATUS_BAR);
         }
-        for pane in [HIERARCHY, INSPECTOR, ASSETS, CONSOLE, ANIMATION] {
-            if dirty & pane_bit(pane) != 0
-                || (!rendered && pane == ASSETS && self.assets_panel.thumbnails_ready())
-                || (rendered && pane == CONSOLE && self.console_panel.profiler_active())
-                || (rendered && pane == ANIMATION && self.inspector_panel.timeline_playing())
-            {
+        if self.panels.drain_wakes(&mut siblings) {
+            return self.all_siblings();
+        }
+        for (pane, wake) in [
+            (ASSETS, !rendered && self.assets_panel.thumbnails_ready()),
+            (CONSOLE, rendered && self.console_panel.profiler_active()),
+            (
+                ANIMATION,
+                rendered && self.inspector_panel.timeline_playing(),
+            ),
+        ] {
+            if wake && !siblings.contains(&pane) {
                 siblings.push(pane);
             }
         }
@@ -502,11 +503,11 @@ impl EditorApp {
             let started = Instant::now();
             let mut rendered = false;
             if self.poll_platform(ui) {
-                self.dirty_panes = PANE_BITS_ALL;
+                self.panels.mark_all();
             }
             if let Some(ws) = &mut self.workspace {
                 if ws.poll_background(has_drafts) {
-                    self.dirty_panes = PANE_BITS_ALL;
+                    self.panels.mark_all();
                 }
                 self.viewport.sync_workspace(ws);
             }
@@ -524,7 +525,7 @@ impl EditorApp {
                     .cancel_if_resized(&mut ui.tree, self.viewport_node, scale, ws)
                 {
                     self.viewport.sync_workspace(ws);
-                    self.dirty_panes = PANE_BITS_ALL;
+                    self.panels.mark_all();
                 }
                 self.viewport.sync_animation(ws, &self.inspector_panel);
                 self.viewport.tick_fly(input.delta_seconds);
@@ -572,13 +573,13 @@ impl EditorApp {
                 let mutated = verify.tick(
                     ws,
                     &mut self.viewport,
-                    self.dock_items,
+                    self.dock_items.as_ref(),
                     self.last_dock_surface.as_ref(),
                     self.gpu_errors.as_ref(),
                     &mut verify_cmds,
                 );
                 if mutated {
-                    self.dirty_panes = PANE_BITS_ALL;
+                    self.panels.mark_all();
                 }
                 if !verify_cmds.is_empty()
                     && let Some(proxy) = &self.proxy
@@ -602,17 +603,14 @@ impl EditorApp {
                 self.align_menu(ui);
             }
         } else {
+            self.refresh_panel_bundle(id, ui, text);
             if id == INSPECTOR {
                 self.sync_chrome(id, &mut ui.store);
             } else {
                 self.sync_shared_bindings(&mut ui.store);
             }
             if let Some(ws) = &self.workspace {
-                let bit = pane_bit(id);
-                let force = (self.dirty_panes | self.force_panes) & bit != 0;
-                self.dirty_panes &= !bit;
-                self.force_panes &= !bit;
-
+                let force = self.panels.take_dirty(id);
                 match id {
                     HIERARCHY => {
                         if self.preset_mode != Some(self.viewport.mode) {
@@ -632,6 +630,16 @@ impl EditorApp {
                             .sync(&mut ui.store, ws, self.inspector_floating, force)
                     }
                     ASSETS => {
+                        set_value(
+                            &mut ui.store,
+                            "nara.assets.commands",
+                            extension_rows(ws, |item| {
+                                ws.extensions
+                                    .catalog()
+                                    .asset_actions()
+                                    .any(|a| a.id == item.id)
+                            }),
+                        );
                         self.assets_panel
                             .sync_mode(&mut ui.store, ws, force, self.viewport.mode);
                         self.assets_panel.poll_thumbnails(&mut ui.store, ws);
@@ -653,7 +661,15 @@ impl EditorApp {
                         self.console_panel
                             .sync(&mut ui.store, ws, self.console_floating, force)
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(panel) = self.panels.surface_mut(id) {
+                            if let Some(inspector) = &mut panel.inspector {
+                                inspector.sync(&mut ui.store, ws, false, force);
+                            } else {
+                                dynamic::sync_extension_panel(panel, &mut ui.store, Some(ws));
+                            }
+                        }
+                    }
                 }
             }
         }

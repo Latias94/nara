@@ -150,6 +150,9 @@ impl EditorApp {
             }
             if edited || gesture_changed {
                 commands.push(HostCommand::Redraw(INSPECTOR));
+                for pane in self.panels.instances().filter(|p| p.inspector.is_some()) {
+                    commands.push(HostCommand::Redraw(pane.surface));
+                }
                 commands.push(HostCommand::Redraw(STATUS_BAR));
                 if gesture_changed {
                     commands.push(HostCommand::Redraw(HEADER));
@@ -292,7 +295,8 @@ impl EditorApp {
                         let folder = self.assets_panel.current_folder().to_owned();
                         if !paths.is_empty() {
                             ws.queue_external_files(&folder, paths);
-                            self.dirty_panes |= PANE_BIT_ASSETS | PANE_BIT_CONSOLE;
+                            self.panels.mark(ASSETS);
+                            self.panels.mark(CONSOLE);
                             mutated = true;
                         }
                     }
@@ -310,6 +314,35 @@ impl EditorApp {
                     else {
                         continue;
                     };
+                    if let Some(panel) = self.panels.surface(id)
+                        && panel.key.as_str().starts_with("ext/")
+                    {
+                        let owner = panel.key.as_str().split('/').nth(1);
+                        if name == "nara.panel.close" {
+                            commands.push(HostCommand::CloseTab(id));
+                        } else if let Some(ws) = &self.workspace {
+                            let key = match name.as_str() {
+                                "nara.menu.command" => payload.as_ref().and_then(UiValue::as_u64),
+                                "nara.extension.command" => payload
+                                    .as_ref()
+                                    .and_then(UiValue::as_str)
+                                    .and_then(|target| {
+                                        extensions(Some(ws))
+                                            .iter()
+                                            .find(|item| item.id.as_str() == target)
+                                            .map(extension_key)
+                                    }),
+                                _ => None,
+                            };
+                            if let Some(key) = key
+                                && let Some(item) = extension_command(ws, key)
+                                && ws.extensions.owner(&item.id) == owner
+                            {
+                                mutated |= self.execute_extension(key, &mut commands);
+                            }
+                        }
+                        continue;
+                    }
                     if name != "nara.menu.toggle" && self.open_menu.take().is_some() {
                         mutated = true;
                     }
@@ -1126,14 +1159,22 @@ impl EditorApp {
             response.consumed = true;
         }
         if mutated {
-            self.dirty_panes = PANE_BITS_ALL;
-            for pane in Self::all_siblings() {
+            self.panels.mark_all();
+            for pane in self.all_siblings() {
                 commands.push(HostCommand::Redraw(pane));
             }
         } else if selection_changed {
             // The selection and filter revisions drive the panel fast paths directly.
             // Forcing every pane here would also restart unrelated thumbnail work.
-            for pane in [SCENE, HEADER, OVERLAY, STATUS_BAR, HIERARCHY, INSPECTOR] {
+            for pane in [SCENE, HEADER, OVERLAY, STATUS_BAR, HIERARCHY, INSPECTOR]
+                .into_iter()
+                .chain(
+                    self.panels
+                        .instances()
+                        .filter(|p| p.surface.0 > OVERLAY.0)
+                        .map(|p| p.surface),
+                )
+            {
                 commands.push(HostCommand::Redraw(pane));
             }
         }

@@ -513,10 +513,14 @@ impl EditorSession {
 
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), EditorError> {
         self.require_unmanaged()?;
-        self.save_as_admitted(path.as_ref())
+        self.save_as_admitted(path.as_ref(), None)
     }
 
-    pub(super) fn save_as_admitted(&mut self, path: &Path) -> Result<(), EditorError> {
+    pub(super) fn save_as_admitted(
+        &mut self,
+        path: &Path,
+        staged: Option<StagedDocument>,
+    ) -> Result<(), EditorError> {
         self.require_idle_for_edit()?;
         let lock = DocumentLock::acquire(path)?;
         let existing = match self.document.baseline_hash {
@@ -542,7 +546,11 @@ impl EditorSession {
                 Err(error) => return Err(disk_io(path, error)),
             }
         }
-        let staging = self.stage_new_admitted(&lock.target)?;
+        let journaled = staged.is_some();
+        let staging = match staged {
+            Some(staging) => staging,
+            None => self.stage_new_admitted(&lock.target)?,
+        };
         if let Some((file, identity, digest)) = existing {
             // Keep the original file alive during staging so its identity cannot be recycled.
             lock.publish_existing(path, staging.file, file, identity, digest)?;
@@ -557,6 +565,9 @@ impl EditorSession {
             })?;
         }
         self.record_save(path, staging.digest, staging.identity);
+        if !journaled {
+            self.finish_saved_autosave();
+        }
         Ok(())
     }
 
@@ -599,17 +610,21 @@ impl EditorSession {
         let lock = DocumentLock::acquire(path)?;
         persist_new(path, &lock.target, staging.file)?;
         self.record_save(path, staging.digest, staging.identity);
+        self.finish_saved_autosave();
         Ok(())
     }
 
     fn record_save(&mut self, path: &Path, digest: [u8; 32], identity: FileIdentity) {
-        // Publication has committed. A cache cleanup failure must not roll back the baseline.
+        self.document.set_saved(path.to_owned(), digest, identity);
+        self.saved_revision = Some(self.history.revision());
+    }
+
+    // Preserve recovery data until every member of a journaled save has committed.
+    pub(super) fn finish_saved_autosave(&mut self) {
         if let Err(error) = self.clear_autosave() {
             eprintln!("Could not remove saved scene recovery: {error}");
         }
-        self.document.set_saved(path.to_owned(), digest, identity);
         self.refresh_autosave_path();
-        self.saved_revision = Some(self.history.revision());
     }
 }
 
@@ -723,8 +738,8 @@ pub(super) fn same_target_path(current: &Path, candidate: &Path) -> bool {
 }
 
 pub(crate) struct StagedDocument {
-    file: tempfile::NamedTempFile,
-    digest: [u8; 32],
+    pub(super) file: tempfile::NamedTempFile,
+    pub(super) digest: [u8; 32],
     identity: FileIdentity,
 }
 

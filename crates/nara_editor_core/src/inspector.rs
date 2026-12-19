@@ -67,7 +67,6 @@ impl InspectorPatch {
 #[derive(Clone, Default)]
 pub struct EditorRegistry {
     catalog: ComponentSchemaCatalog,
-    pub(crate) extensions: crate::extensions::Extensions,
 }
 
 impl EditorRegistry {
@@ -109,7 +108,6 @@ impl EditorRegistry {
         }
         Ok(Self {
             catalog: ComponentSchemaCatalog::from_components(schemas.into_values())?,
-            extensions: Default::default(),
         })
     }
 
@@ -119,17 +117,6 @@ impl EditorRegistry {
 
     pub fn schemas(&self) -> impl Iterator<Item = &ComponentSchema> {
         self.catalog.components().iter()
-    }
-
-    /// Rebuild the schema catalog while retaining tools registered for this project.
-    pub fn with_schemas(
-        &self,
-        engine: impl IntoIterator<Item = ComponentSchema>,
-        project: ComponentSchemaCatalog,
-    ) -> Result<Self, EditorRegistryError> {
-        let mut refreshed = Self::new(engine, project)?;
-        refreshed.extensions = self.extensions.clone();
-        Ok(refreshed)
     }
 
     pub fn catalog(&self) -> &ComponentSchemaCatalog {

@@ -164,8 +164,7 @@ fn run_editor(cli: CliOptions) -> Result<()> {
         None
     };
 
-    let (items, warning) = docking::install_workspace(&mut host, saved_layout.as_deref())?;
-    app.dock_items = Some(items);
+    let warning = docking::install_workspace(&mut host, saved_layout.as_deref(), &mut app)?;
     if let Some(warning) = warning {
         app.log_startup_warning(warning);
     }

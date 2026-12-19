@@ -95,6 +95,8 @@ impl AssetsPanel {
     }
 
     pub fn seed(store: &mut DataStore) {
+        set_str(store, "nara.assets.impact", "");
+        set_value(store, "nara.assets.commands", list([]));
         set_str(store, "nara.assets.sort", "label");
         set_bool(store, "nara.assets.descending", false);
         set_str(store, "nara.assets.operation", "");
@@ -224,6 +226,42 @@ impl AssetsPanel {
         let relative = path.as_str();
         let (folder, name) = relative.rsplit_once('/').unwrap_or(("", relative));
         let target = (path.clone(), asset.id);
+        if action == "preview" || action == "rename" {
+            let new = if action == "preview" {
+                VfsPath::new(join_folder(
+                    folder,
+                    get_str(store, "nara.assets.filename").unwrap_or(""),
+                ))?
+            } else {
+                path.clone()
+            };
+            let report = ws
+                .documents
+                .preview_asset_move(&ws.project, asset.id, &new)?;
+            let unsaved = report
+                .exact_refs
+                .iter()
+                .chain(&report.hint_refs)
+                .chain(&report.heuristic_refs)
+                .filter(|e| e.from_unsaved_overlay)
+                .count();
+            let conflict = if report.target_path_conflict.is_some() {
+                " · Destination occupied"
+            } else {
+                ""
+            };
+            let impact = format!(
+                "{} exact · {} hints · {} text · {unsaved} unsaved · {} opaque{conflict}",
+                report.exact_refs.len(),
+                report.hint_refs.len(),
+                report.heuristic_refs.len(),
+                report.unknown_opaque_docs.len()
+            );
+            set_str(store, "nara.assets.impact", impact);
+            if action == "preview" {
+                return Ok(());
+            }
+        }
         if matches!(action, "rename" | "delete") {
             self.pending = Some(target);
             set_str(store, "nara.assets.operation", action);
@@ -260,19 +298,26 @@ impl AssetsPanel {
                 ws.asset_files_changed(Some(new));
             }
             "delete" => {
-                for tab in &ws.tabs {
-                    let session = ws.documents.session(tab.id)?;
-                    if session.is_dirty() || session.gesture_active() {
-                        let source = session.preview_scene().to_ron()?;
-                        anyhow::ensure!(
-                            !source.contains(relative) && !source.contains(&asset.id.to_string()),
-                            "Delete blocked by unsaved references in {}",
-                            tab.title
-                        );
-                    }
+                let refs = ws.documents.asset_referrers(
+                    &ws.project,
+                    &nara_asset::AuthoringRefTarget::AssetId(asset.id),
+                )?;
+                if let Some(edge) = refs.iter().find(|e| {
+                    e.from_unsaved_overlay
+                        || e.kind == nara_asset::AuthoringRefKind::ExactStructured
+                }) {
+                    anyhow::bail!(
+                        "Delete blocked by {} · {}",
+                        edge.source_path
+                            .as_ref()
+                            .map_or("Untitled", VfsPath::as_str),
+                        edge.field_path
+                    );
                 }
                 delete_project_asset(root, relative, false)?;
-                ws.info(format!("Deleted {relative} and its import settings"));
+                ws.info(format!(
+                    "Moved {relative} and its import settings to project trash"
+                ));
                 ws.asset_files_changed(None);
             }
             _ => {}

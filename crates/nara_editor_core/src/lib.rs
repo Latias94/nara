@@ -16,13 +16,16 @@ mod asset_files;
 pub use asset_files::{
     AssetFileError, AssetImportDraft, AssetReferenceHit, AssetThumbnail, AssetThumbnailCache,
     AssetThumbnailEntry, AssetThumbnailRequest, ContainerCompression, ImageCompression,
-    ImageFilter, ImageSettings, delete_project_asset, rename_project_asset, scan_asset_references,
+    ImageFilter, ImageSettings, TrashedAsset, delete_project_asset, rename_project_asset,
+    restore_trashed_asset, scan_asset_references, trashed_assets,
 };
 mod collider;
 pub use collider::{Collider2dShape, ColliderProduct};
 mod document;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod editor_ipc;
+mod extension_host;
+pub use extension_host::*;
 pub mod extensions;
 pub mod field_draft;
 pub mod flipbook;
@@ -46,8 +49,9 @@ pub mod viewport_common;
 
 #[cfg(any(unix, windows))]
 pub use document::{
-    AutosaveRecovery, AutosaveSnapshot, CloseRequirements, SavePlan, WorkspaceSaveError,
-    WorkspaceSaveSummary, detect_autosave_recovery,
+    AutosaveRecovery, AutosaveSnapshot, CloseRequirements, SavePlan, SaveRecoveryReport,
+    WorkspaceSaveError, WorkspaceSaveSummary, detect_autosave_recovery,
+    recover_pending_save_journals,
 };
 pub use document::{
     DocumentRevision, DocumentStamp, DocumentWorkspace, EditorClipboard, EditorCommand,
@@ -57,9 +61,9 @@ pub use document::{
     PrefabVariantSummary, SceneChangeSet, UndoActionStatus,
 };
 pub use extensions::{
-    EditorAssetAction, EditorExtensionBundle, EditorExtensionCommand, EditorExtensionError,
-    EditorExtensionId, EditorMenuExtension, EditorPanelDescriptor, EditorPanelDock,
-    EditorValidationCommand,
+    EditorAssetAction, EditorExtensionBundle, EditorExtensionError, EditorExtensionId,
+    EditorMenuExtension, EditorPanelDescriptor, EditorPanelDock, EditorValidationCommand,
+    ExtensionCatalog,
 };
 pub use flipbook::{
     FlipbookCommand, FlipbookEditorError, FlipbookEditorSession, FlipbookFrameTiming,

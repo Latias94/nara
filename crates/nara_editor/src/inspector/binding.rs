@@ -14,8 +14,8 @@ impl InspectorPanel {
             .last_revision
             .is_some_and(|stamp| stamp.id != revision.id)
         {
-            self.pinned = false;
-            self.pinned_selection.clear();
+            self.pinned = self.locked_entity.is_some();
+            self.pinned_selection = self.locked_entity.into_iter().collect();
         }
         let active_selection = if self.pinned && !self.pinned_selection.is_empty() {
             self.pinned_selection.as_slice()

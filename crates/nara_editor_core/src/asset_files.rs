@@ -1,6 +1,8 @@
 //! Asset paths use the same slash-separated, assets-relative spelling as the browser.
 
 mod import;
+mod trash;
+pub use trash::{TrashedAsset, restore_trashed_asset, trashed_assets};
 mod thumbnails;
 
 pub use import::{
@@ -177,7 +179,7 @@ pub fn delete_project_asset(
     project_root: &Path,
     asset_rel_path: &str,
     force: bool,
-) -> Result<(), AssetFileError> {
+) -> Result<TrashedAsset, AssetFileError> {
     let root = root(project_root)?;
     let (folder, name) = split(asset_rel_path)?;
     let _lock = lock(&root)?;
@@ -191,12 +193,7 @@ pub fn delete_project_asset(
             return Err(AssetFileError::Referenced(hits));
         }
     }
-    asset.remove()?;
-    if let Some(meta) = meta {
-        meta.remove()?;
-    }
-    directory.sync_entries()?;
-    Ok(())
+    trash::store(project_root, asset_rel_path, directory, asset, meta)
 }
 
 /// Publish a staged copy without clobbering another asset, even across mount points.

@@ -14,6 +14,8 @@ use super::{
 use crate::{SelectionState, spatial_ai::ProposalStore};
 
 mod gestures;
+#[cfg(any(unix, windows))]
+mod references;
 mod replay;
 #[cfg(any(unix, windows))]
 mod save;
