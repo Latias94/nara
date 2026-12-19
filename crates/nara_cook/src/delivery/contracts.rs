@@ -10,6 +10,246 @@ use thiserror::Error;
 
 pub use super::ExportTarget as ProductContractTarget;
 
+/// Only runtime dependencies actually referenced by authored or cooked data.
+#[derive(Debug, Clone, Copy)]
+pub enum DeliveryRequirement<'a> {
+    Component {
+        asset: &'a str,
+        component_id: &'a str,
+        version: u32,
+        layout_fingerprint: [u8; 32],
+    },
+    Product {
+        asset: &'a str,
+        kind: &'a str,
+        writer_version: u32,
+    },
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum TargetDeliveryError {
+    #[error("{asset} -> {component_id}@{version} -> target '{target}' lacks reader")]
+    MissingComponent {
+        asset: String,
+        component_id: String,
+        version: u32,
+        target: String,
+    },
+    #[error("{asset} -> {component_id}@{version} -> target '{target}' has version {found}")]
+    ComponentVersion {
+        asset: String,
+        component_id: String,
+        version: u32,
+        target: String,
+        found: u32,
+    },
+    #[error("{asset} -> {component_id}@{version} -> target '{target}' layout fingerprint differs")]
+    Layout {
+        asset: String,
+        component_id: String,
+        version: u32,
+        target: String,
+    },
+    #[error(
+        "{asset} -> product '{kind}' writer v{writer_version} -> target '{target}' lacks reader"
+    )]
+    MissingProduct {
+        asset: String,
+        kind: String,
+        writer_version: u32,
+        target: String,
+    },
+    #[error(
+        "{asset} -> product '{kind}' writer v{writer_version} incompatible with target '{target}' reader v{reader_version}"
+    )]
+    ProductVersion {
+        asset: String,
+        kind: String,
+        writer_version: u32,
+        target: String,
+        reader_version: u32,
+    },
+}
+
+/// Check the selected target in consumption order. Payload validation remains
+/// the responsibility of the registered ProductContract.
+pub fn verify_target_delivery(
+    manifest: &nara_manifest::TargetCapabilityManifest,
+    requirements: &[DeliveryRequirement<'_>],
+) -> Result<(), TargetDeliveryError> {
+    let target = manifest.target.as_str();
+    for &requirement in requirements {
+        match requirement {
+            DeliveryRequirement::Component {
+                asset,
+                component_id,
+                version,
+                layout_fingerprint,
+            } => {
+                let mut candidates = manifest
+                    .runtime_components()
+                    .filter(|c| c.component_id == component_id);
+                let Some(first) = candidates.next() else {
+                    return Err(TargetDeliveryError::MissingComponent {
+                        asset: asset.into(),
+                        component_id: component_id.into(),
+                        version,
+                        target: target.into(),
+                    });
+                };
+                let Some(reader) = std::iter::once(first)
+                    .chain(candidates)
+                    .find(|c| c.version == version)
+                else {
+                    return Err(TargetDeliveryError::ComponentVersion {
+                        asset: asset.into(),
+                        component_id: component_id.into(),
+                        version,
+                        target: target.into(),
+                        found: first.version,
+                    });
+                };
+                if reader.layout_fingerprint != layout_fingerprint {
+                    return Err(TargetDeliveryError::Layout {
+                        asset: asset.into(),
+                        component_id: component_id.into(),
+                        version,
+                        target: target.into(),
+                    });
+                }
+            }
+            DeliveryRequirement::Product {
+                asset,
+                kind,
+                writer_version,
+            } => {
+                let Some(reader) = manifest.target_products().find(|p| p.kind == kind) else {
+                    return Err(TargetDeliveryError::MissingProduct {
+                        asset: asset.into(),
+                        kind: kind.into(),
+                        writer_version,
+                        target: target.into(),
+                    });
+                };
+                if reader.reader_version != writer_version {
+                    return Err(TargetDeliveryError::ProductVersion {
+                        asset: asset.into(),
+                        kind: kind.into(),
+                        writer_version,
+                        target: target.into(),
+                        reader_version: reader.reader_version,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    use nara_manifest::{
+        ComponentCapability, ProductCapability, SchemaProvider, TargetCapabilityManifest,
+        TargetProfileId, TargetRole,
+    };
+
+    const SCENE: DeliveryRequirement<'static> = DeliveryRequirement::Component {
+        asset: "vault.scene",
+        component_id: "sample.loot.Entry",
+        version: 1,
+        layout_fingerprint: [7; 32],
+    };
+    const TABLE: DeliveryRequirement<'static> = DeliveryRequirement::Product {
+        asset: "loot.bin",
+        kind: "sample.loot.table",
+        writer_version: 2,
+    };
+
+    fn web() -> TargetCapabilityManifest {
+        let target = TargetProfileId::new("web-wasm").unwrap();
+        TargetCapabilityManifest {
+            host: "desktop".into(),
+            source: "game".into(),
+            purpose: TargetRole::Runtime,
+            schema_providers: vec![SchemaProvider {
+                owner: "sample".into(),
+                components: vec![ComponentCapability {
+                    component_id: "sample.loot.Entry".into(),
+                    version: 1,
+                    layout_fingerprint: [7; 32],
+                    supported_roles: [TargetRole::Runtime].into(),
+                }],
+            }],
+            products: vec![ProductCapability {
+                kind: "sample.loot.table".into(),
+                writer_version: 2,
+                reader_version: 2,
+                supported_targets: vec![target.clone()],
+            }],
+            target,
+            tools: vec![],
+        }
+    }
+
+    #[test]
+    fn first_missing_web_reader() {
+        let mut manifest = web();
+        manifest.schema_providers[0].components[0].supported_roles = [
+            TargetRole::EditorUi,
+            TargetRole::AuthoringTool,
+            TargetRole::DevPlay,
+        ]
+        .into();
+        manifest.products[0].supported_targets = vec![TargetProfileId::new("desktop").unwrap()];
+        assert_eq!(
+            verify_target_delivery(&manifest, &[SCENE, TABLE])
+                .unwrap_err()
+                .to_string(),
+            "vault.scene -> sample.loot.Entry@1 -> target 'web-wasm' lacks reader"
+        );
+        assert!(matches!(
+            verify_target_delivery(&manifest, &[TABLE]),
+            Err(TargetDeliveryError::MissingProduct { .. })
+        ));
+    }
+
+    #[test]
+    fn checks_writer_version_and_schema_layout() {
+        let mut manifest = web();
+        manifest.products[0].reader_version = 1;
+        assert_eq!(
+            verify_target_delivery(&manifest, &[SCENE, TABLE])
+                .unwrap_err()
+                .to_string(),
+            "loot.bin -> product 'sample.loot.table' writer v2 incompatible with target 'web-wasm' reader v1"
+        );
+        manifest.schema_providers[0].components[0].layout_fingerprint = [1; 32];
+        assert!(matches!(
+            verify_target_delivery(&manifest, &[SCENE]),
+            Err(TargetDeliveryError::Layout { .. })
+        ));
+        manifest.schema_providers[0].components[0].version = 2;
+        assert!(matches!(
+            verify_target_delivery(&manifest, &[SCENE]),
+            Err(TargetDeliveryError::ComponentVersion { .. })
+        ));
+    }
+
+    #[test]
+    fn pure_asset_pack() {
+        let mut manifest = web();
+        manifest.schema_providers.clear();
+        manifest.products.clear();
+        verify_target_delivery(&manifest, &[]).unwrap();
+    }
+
+    #[test]
+    fn runtime_export_needs_no_editor_or_authoring_tools() {
+        verify_target_delivery(&web(), &[SCENE, TABLE]).unwrap();
+    }
+}
+
 pub type ProductPayloadValidator = dyn Fn(&[u8]) -> Result<(), String> + Send + Sync;
 
 #[derive(Clone)]

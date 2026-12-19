@@ -232,6 +232,19 @@ impl SupervisedProcess {
         Ok(self.finished())
     }
 
+    /// Poll a persistent protocol without lossy UTF-8 decoding or line truncation.
+    /// Both streams use the same per-poll read budget as ordinary output.
+    pub fn poll_raw(
+        &mut self,
+        stdout: impl FnMut(&[u8]) -> io::Result<()>,
+        stderr: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<ExitStatus>> {
+        self.advance(false)?;
+        self.stdout.drain_raw(self.exit, stdout)?;
+        self.stderr.drain_raw(self.exit, stderr)?;
+        Ok(self.finished())
+    }
+
     /// Reports whether the process leader has exited while output may still be draining.
     pub fn leader_exited(&mut self) -> io::Result<bool> {
         self.child

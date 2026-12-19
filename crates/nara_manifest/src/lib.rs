@@ -10,6 +10,8 @@ use nara_core::{AssetId, source::AssetSourcePath, vfs::VfsPath};
 use nara_reflect::{ComponentSchema, ComponentValueShape, validate_bitmask_registry_name};
 use serde::{Deserialize, Deserializer, de::Error as _};
 
+mod capabilities;
+pub use capabilities::*;
 mod export;
 pub use export::{DEFAULT_SEGMENT_MIB, ManifestError, ResolvedExportProfile};
 
