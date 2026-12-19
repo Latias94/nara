@@ -86,7 +86,6 @@ impl Acoustics {
         let mut player = world.get_mut::<AudioPlayer>(self.emitter).unwrap();
         let muted = player.volume > 0.0;
         player.volume = if muted { 0.0 } else { INTERACTIVE_VOLUME };
-        drop(player);
         let mut playback = world.get_mut::<AudioPlayback>(self.emitter).unwrap();
         if muted {
             playback.stop_with_fade(FADE);
