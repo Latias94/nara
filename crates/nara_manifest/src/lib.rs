@@ -10,6 +10,9 @@ use nara_core::{AssetId, source::AssetSourcePath, vfs::VfsPath};
 use nara_reflect::{ComponentSchema, ComponentValueShape, validate_bitmask_registry_name};
 use serde::{Deserialize, Deserializer, de::Error as _};
 
+mod export;
+pub use export::{DEFAULT_SEGMENT_MIB, ManifestError, ResolvedExportProfile};
+
 pub const MANIFEST_BYTE_LIMIT: u64 = 256 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -385,12 +388,15 @@ impl TryFrom<String> for TargetProfileId {
 #[serde(deny_unknown_fields)]
 pub struct ExportPreset {
     pub target: TargetProfileId,
+    /// Replaces the base features, even when empty. Binary requirements still apply.
     #[serde(default)]
     pub features: Vec<String>,
     #[serde(default, deserialize_with = "feature_tags")]
     pub feature_tags: Vec<String>,
+    /// Importer policy name. Built-in and project adapters choose their supported encodings.
     pub texture_profile: Option<String>,
     pub audio_profile: Option<String>,
+    /// Web pack cap in MiB for both uncompressed products and the encoded file.
     #[serde(default, deserialize_with = "segment_limit")]
     pub max_segment_mib: Option<u32>,
 }

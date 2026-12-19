@@ -1,26 +1,26 @@
 use std::str;
 
-#[cfg(feature = "shader-reflect")]
-use nara_core::wire::ByteReader;
-use nara_core::wire::{BoundedByteWriter, WireError};
+use nara_core::wire::{BoundedByteWriter, ByteReader, WireError};
 
 use super::{
-    CompiledMaterial3d, MATERIAL_3D_HOOK_ABI_VERSION, Material3dBinding, Material3dBindingKind,
-    ShaderCompileError,
+    CompiledMaterial3d, MATERIAL_3D_HOOK_ABI_VERSION, MAX_MATERIAL_3D_SOURCE_BYTES,
+    Material3dBinding, Material3dBindingKind, Material3dHooks, Material3dOptions,
+    Material3dResourceLayout, Material3dViewResources, MaterialLayoutTier, ShaderCompileError,
+    bindings::MAX_CUSTOM_BINDINGS, material_digest,
 };
-#[cfg(feature = "shader-reflect")]
-use super::{
-    Material3dHooks, Material3dOptions, MaterialLayoutTier, bindings::MAX_CUSTOM_BINDINGS,
-    compile_material_3d,
-};
-#[cfg(feature = "shader-reflect")]
-use nara_render_frame::material::{MAX_MATERIAL_PARAMETERS, MaterialUniformField};
 use nara_render_frame::material::{
-    MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
+    MAX_MATERIAL_PARAMETERS, MaterialDeclarationError, MaterialParameterKind,
+    MaterialParameterLayout, MaterialUniformField,
 };
+
+#[cfg(feature = "shader-reflect")]
+use super::compile_material_3d;
 
 const MAGIC: [u8; 4] = *b"NM3S";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const CLOUD: u8 = 1;
+const WIND: u8 = 2;
+const HISTORY: u8 = 4;
 const MAX_BYTES: usize = 1024 * 1024;
 const DIGEST_BYTES: usize = 32;
 const VERTEX: u8 = 1 << 0;
@@ -30,7 +30,6 @@ const SCENE_COLOR: u8 = 1 << 3;
 const GENERATED_PARAMETERS: u8 = 1 << 4;
 const DIRECT_LIGHT: u8 = 1 << 5;
 const INDIRECT_LIGHT: u8 = 1 << 6;
-#[cfg(feature = "shader-reflect")]
 const KNOWN_FLAGS: u8 = VERTEX
     | SURFACE
     | LIGHTING
@@ -54,7 +53,7 @@ impl Material3dShaderAsset {
         &self.0
     }
 
-    /// Encodes NM3S v1 with hook ABI v1, little-endian scalars, and a BLAKE3 digest.
+    /// Encodes NM3S v2 with hook ABI v1, little-endian scalars, and a BLAKE3 digest.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, Material3dShaderAssetError> {
         let shader = self.compiled();
         if shader.generated_parameters && shader.parameter_layout().is_none() {
@@ -86,10 +85,20 @@ impl Material3dShaderAsset {
         writer
             .put_f32(shader.options.vertex_bounds_padding)
             .map_err(map_wire_err)?;
-        let source = shader.source.as_bytes();
+        let base = shader.options.shader_base();
+        let source = shader
+            .source
+            .strip_prefix(base)
+            .ok_or(Material3dShaderAssetError::Metadata)?
+            .as_bytes();
         writer.put_len_u32(source.len()).map_err(map_wire_err)?;
         writer
-            .put_len_u32(shader.authored_offset)
+            .put_len_u32(
+                shader
+                    .authored_offset
+                    .checked_sub(base.len())
+                    .ok_or(Material3dShaderAssetError::Metadata)?,
+            )
             .map_err(map_wire_err)?;
         write_parameters(&mut writer, shader.parameter_layout())?;
         let bindings = shader.resource_layout().bindings();
@@ -97,17 +106,27 @@ impl Material3dShaderAsset {
         for binding in bindings {
             write_binding(&mut writer, *binding)?;
         }
+        let view = shader.view_resources;
+        let flags = (u8::from(view.cloud_shadow) * CLOUD)
+            | (u8::from(view.wind_field) * WIND)
+            | (u8::from(shader.previous_parameters_binding.is_some()) * HISTORY);
+        writer.put_u8(flags).map_err(map_wire_err)?;
         writer
-            .check_additional(source.len() + DIGEST_BYTES)
+            .put_bytes(blake3::hash(base.as_bytes()).as_bytes())
             .map_err(map_wire_err)?;
+        let interface = blake3::hash(writer.as_slice());
+        writer
+            .put_bytes(interface.as_bytes())
+            .map_err(map_wire_err)?;
+        writer.put_bytes(&shader.digest).map_err(map_wire_err)?;
         writer.put_bytes(source).map_err(map_wire_err)?;
         let digest = blake3::hash(writer.as_slice());
         writer.put_bytes(digest.as_bytes()).map_err(map_wire_err)?;
         Ok(writer.into_bytes())
     }
 
-    /// Decodes NM3S v1 and verifies the shader against hook ABI v1 and the WGSL validator.
-    #[cfg(feature = "shader-reflect")]
+    /// Checks the Cook interface, stock base and pipeline digest on all targets.
+    /// Authoring builds additionally validate the assembled module with Naga.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, Material3dShaderAssetError> {
         use Material3dShaderAssetError as Error;
 
@@ -165,28 +184,86 @@ impl Material3dShaderAsset {
         let count = usize::from(input.byte()?);
         let mut bindings = input
             .0
-            .reserve_vec::<Material3dBinding>(count, MAX_CUSTOM_BINDINGS, 5)
+            .reserve_vec::<Material3dBinding>(count, MAX_CUSTOM_BINDINGS, 13)
             .map_err(|_| Error::Format)?;
         for _ in 0..count {
             bindings.push(read_binding(&mut input)?);
         }
-        let source = str::from_utf8(input.take(source_len)?)?;
-        if !input.0.is_empty() {
-            return Err(Error::Format);
-        }
-        let authored = source.get(authored_offset..).ok_or(Error::Format)?;
-        if !source.starts_with(options.shader_base()) {
-            return Err(Error::Metadata);
-        }
-        let compiled = compile_material_3d(authored, generated, options)?;
-        if compiled.source() != source
-            || compiled.authored_offset != authored_offset
-            || compiled.hooks() != hooks
-            || compiled.resource_layout().bindings() != bindings.as_slice()
-            || compiled.parameter_layout() != parameters.as_ref()
+        let view = input.byte()?;
+        let base = options.shader_base();
+        if view & !(CLOUD | WIND | HISTORY) != 0
+            || hooks == Material3dHooks::default()
+            || (tier == MaterialLayoutTier::UnlitCustom
+                && (hooks.direct_light_custom || hooks.indirect_light_custom))
+            || input.read::<DIGEST_BYTES>()? != *blake3::hash(base.as_bytes()).as_bytes()
         {
             return Err(Error::Metadata);
         }
+        if !options.vertex_bounds_padding.is_finite() || options.vertex_bounds_padding < 0.0 {
+            return Err(ShaderCompileError::InvalidVertexBoundsPadding.into());
+        }
+        let metadata = &body[..body.len() - input.0.remaining()];
+        let interface = input.read::<DIGEST_BYTES>()?;
+        let digest = input.read::<DIGEST_BYTES>()?;
+        let suffix = str::from_utf8(input.take(source_len)?)?;
+        if !input.0.is_empty() {
+            return Err(Error::Format);
+        }
+        let authored = suffix.get(authored_offset..).ok_or(Error::Format)?;
+        if authored.is_empty()
+            || authored_offset > MAX_MATERIAL_3D_SOURCE_BYTES
+            || authored.len() > MAX_MATERIAL_3D_SOURCE_BYTES
+        {
+            return Err(Error::Limit);
+        }
+        let resource_layout = Material3dResourceLayout::from_cooked(bindings, options)?;
+        if parameters
+            .as_ref()
+            .is_some_and(|p| Some(u64::from(p.byte_size())) != resource_layout.uniform_size())
+            || (view & HISTORY != 0
+                && (!hooks.vertex_displace || resource_layout.uniform_size().is_none()))
+        {
+            return Err(Error::Metadata);
+        }
+        let view_resources = Material3dViewResources {
+            cloud_shadow: view & CLOUD != 0,
+            wind_field: view & WIND != 0,
+            cloud_slot_occupied: resource_layout.cloud_slot_occupied(tier, view & CLOUD != 0)?,
+        };
+        let previous_parameters_binding =
+            (view & HISTORY != 0).then(|| resource_layout.previous_slot());
+        let source = [base, suffix].concat();
+        #[cfg(feature = "shader-reflect")]
+        {
+            let checked = compile_material_3d(authored, generated, options)?;
+            if checked.source != source
+                || checked.authored_offset != base.len() + authored_offset
+                || checked.hooks != hooks
+                || checked.resource_layout != resource_layout
+                || checked.parameter_layout != parameters
+                || checked.view_resources != view_resources
+                || checked.previous_parameters_binding != previous_parameters_binding
+            {
+                return Err(Error::Metadata);
+            }
+        }
+        if interface != *blake3::hash(metadata).as_bytes()
+            || digest != material_digest(&source, options, hooks)
+        {
+            return Err(Error::Metadata);
+        }
+        let compiled = CompiledMaterial3d {
+            source,
+            authored_offset: base.len() + authored_offset,
+            digest,
+            resource_layout,
+            generated_parameters: generated.is_some(),
+            parameter_layout: parameters,
+            options,
+            hooks,
+            view_resources,
+            previous_parameters_binding,
+        };
         Ok(Self::from_compiled(compiled))
     }
 }
@@ -226,10 +303,8 @@ fn map_wire_err(error: WireError) -> Material3dShaderAssetError {
     }
 }
 
-#[cfg(feature = "shader-reflect")]
 struct Reader<'a>(ByteReader<'a>);
 
-#[cfg(feature = "shader-reflect")]
 impl<'a> Reader<'a> {
     fn take(&mut self, len: usize) -> Result<&'a [u8], Material3dShaderAssetError> {
         self.0
@@ -257,6 +332,8 @@ const PARAMETER_KINDS: [MaterialParameterKind; 6] = {
     [F32, I32, U32, Vec2, Vec3, Vec4]
 };
 
+// Each kind tag determines its WGSL alignment. MaterialParameterLayout checks
+// field offsets, overlap and the final struct alignment against encase.
 fn write_parameters(
     writer: &mut BoundedByteWriter,
     layout: Option<&MaterialParameterLayout>,
@@ -285,7 +362,6 @@ fn write_parameters(
     Ok(())
 }
 
-#[cfg(feature = "shader-reflect")]
 fn read_parameters(
     input: &mut Reader<'_>,
 ) -> Result<Option<MaterialParameterLayout>, Material3dShaderAssetError> {
@@ -333,7 +409,6 @@ fn write_binding(
     writer.put_u64(min_size).map_err(map_wire_err)
 }
 
-#[cfg(feature = "shader-reflect")]
 fn read_binding(input: &mut Reader<'_>) -> Result<Material3dBinding, Material3dShaderAssetError> {
     use Material3dBindingKind::*;
 
@@ -356,3 +431,7 @@ fn read_binding(input: &mut Reader<'_>) -> Result<Material3dBinding, Material3dS
 #[cfg(all(test, feature = "shader-reflect"))]
 #[path = "../../tests/unit/material3d/cooked.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/material3d/shipping.rs"]
+mod shipping;

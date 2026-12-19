@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 default = ["baozi-importer"]
 baozi-importer = ["delivery", "nara_project/baozi-importer"]
-delivery = ["dep:nara_bake_lighting", "nara_project/delivery", "nara_cook/web-export"]
+delivery = ["dep:nara_bake_lighting", "nara_project/delivery"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 ctrlc = { version = "3.5", features = ["termination"] }

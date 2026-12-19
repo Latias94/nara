@@ -4,7 +4,7 @@ use nara_asset::{
     convex_hull::{ConvexHullSetAsset, convex_collision_kind},
     cooked::{MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind},
     fret::FretAtlasAsset,
-    image::ImageAsset,
+    image::{ImageAsset, ImageColorSpace, ImageFlags, ImageFormat},
     model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset, TextureUvSet},
     tilemap::TileSetAsset,
 };
@@ -65,6 +65,27 @@ impl Cooker {
             NpakEntryKind::Image => {
                 let image = ImageAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 links.image_extents.insert(reference, image.extent());
+                if let Some(profile) = self
+                    .export_profile
+                    .as_ref()
+                    .and_then(|p| p.texture_profile.as_deref())
+                {
+                    let format =
+                        texture_format(profile, &image).map_err(|message| asset.error(message))?;
+                    if image.format() != format {
+                        if image.format() != ImageFormat::Rgba8 {
+                            return Err(asset.error(format!(
+                                "texture profile {profile} cannot re-encode {:?} without losing data. Supply RGBA8 or a matching texture",
+                                image.format()
+                            )));
+                        }
+                        bytes = image
+                            .compress(format)
+                            .map_err(|error| asset.error(error))?
+                            .encode_cooked()
+                            .map_err(|error| asset.error(error))?;
+                    }
+                }
             }
             #[cfg(feature = "2d")]
             NpakEntryKind::Shader => {
@@ -123,6 +144,24 @@ impl Cooker {
             }
             NpakEntryKind::Audio => {
                 let codec = validate_cooked_audio(&bytes).map_err(|error| asset.error(error))?;
+                // NAUD preserves the source codec. Reject incompatible products before
+                // publication, including cached and external importer products.
+                if let Some(profile) = self
+                    .export_profile
+                    .as_ref()
+                    .and_then(|p| p.audio_profile.as_deref())
+                    && !matches!(
+                        (profile, codec),
+                        ("default", _)
+                            | ("pcm", AudioCodec::PcmWav)
+                            | ("opus", AudioCodec::Opus)
+                            | ("vorbis", AudioCodec::OggVorbis)
+                    )
+                {
+                    return Err(asset.error(format!(
+                        "audio profile {profile} requires a matching clip, found {codec:?}"
+                    )));
+                }
                 let static_eligible =
                     cooked_audio_fits_static_limit(&bytes).map_err(|error| asset.error(error))?;
                 links
@@ -334,4 +373,30 @@ fn material_uv_sets(material: &Material3dAsset) -> [bool; 2] {
         }
     }
     sets
+}
+
+fn texture_format(profile: &str, image: &ImageAsset) -> Result<ImageFormat, &'static str> {
+    use ImageFormat::*;
+    let srgb = image.color_space() == ImageColorSpace::Srgb;
+    Ok(match profile {
+        "default" => image.format(),
+        "rgba8" => Rgba8,
+        "bc" if matches!(image.format(), Bc4 | Bc5 | Bc7) => image.format(),
+        "bc" if image.flags().contains(ImageFlags::NORMAL_MAP) => Bc5,
+        "bc" | "bc7" => Bc7,
+        "etc2" if matches!(image.format(), Etc2Rgb8Unorm | Etc2Rgb8UnormSrgb) => image.format(),
+        "etc2" if srgb => Etc2Rgba8UnormSrgb,
+        "etc2" => Etc2Rgba8Unorm,
+        "astc"
+            if matches!(
+                image.format(),
+                Astc6x6Unorm | Astc6x6UnormSrgb | Astc8x8Unorm | Astc8x8UnormSrgb
+            ) =>
+        {
+            image.format()
+        }
+        "astc" if srgb => Astc4x4UnormSrgb,
+        "astc" => Astc4x4Unorm,
+        _ => return Err("unsupported texture profile"),
+    })
 }

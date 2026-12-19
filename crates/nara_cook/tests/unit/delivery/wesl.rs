@@ -500,7 +500,7 @@ fn wesl_type_errors_keep_the_last_archive_and_abort_export_before_building() {
         project,
         &output,
         crate::delivery::ExportOptions {
-            target: ExportTarget::Host,
+            target: Some(ExportTarget::Host),
             ..Default::default()
         },
         ProjectTrust::Trusted,

@@ -7,25 +7,20 @@ use naga::{
     TypeInner,
 };
 
-#[cfg(feature = "shader-reflect")]
 use super::{Material3dOptions, MaterialLayoutTier, ShaderCompileError};
 #[cfg(feature = "shader-reflect")]
 use nara_render_frame::material::{
-    MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_UNIFORM_BYTES, MaterialParameterLayout,
-    MaterialUniformField,
+    MAX_MATERIAL_PARAMETERS, MaterialParameterLayout, MaterialUniformField,
     shader::{parameter_kind, validate_parameter_uniform},
 };
 
+use nara_render_frame::material::MAX_MATERIAL_UNIFORM_BYTES;
+
 // WebGPU default limits. Group 3 is shared by the mesh vertex and fragment stages.
-#[cfg(feature = "shader-reflect")]
 const MAX_SAMPLED_TEXTURES: usize = 16;
-#[cfg(feature = "shader-reflect")]
 const MAX_SAMPLERS: usize = 16;
-#[cfg(feature = "shader-reflect")]
 pub(super) const MAX_CUSTOM_BINDINGS: usize = 2 + MAX_SAMPLED_TEXTURES + MAX_SAMPLERS;
-#[cfg(feature = "shader-reflect")]
 const MAX_BINDINGS_PER_GROUP: u32 = 1000;
-#[cfg(feature = "shader-reflect")]
 const MAX_STORAGE_BINDING_SIZE: u64 = 128 << 20;
 
 /// The shader-side type of a group 3 binding.
@@ -54,6 +49,80 @@ pub struct Material3dResourceLayout {
 }
 
 impl Material3dResourceLayout {
+    pub(super) fn from_cooked(
+        bindings: Vec<Material3dBinding>,
+        options: Material3dOptions,
+    ) -> Result<Self, ShaderCompileError> {
+        use Material3dBindingKind::*;
+        let mut previous = None;
+        let mut scene = 0;
+        for &Material3dBinding { binding, kind } in &bindings {
+            if binding >= MAX_BINDINGS_PER_GROUP || previous.is_some_and(|last| last >= binding) {
+                return Err(invalid_binding(
+                    binding,
+                    "expected strictly increasing WebGPU binding indices",
+                ));
+            }
+            previous = Some(binding);
+            match (binding, kind) {
+                (0, Uniform { min_size })
+                    if min_size <= u64::from(MAX_MATERIAL_UNIFORM_BYTES)
+                        && min_size.is_multiple_of(4) => {}
+                (1, Storage { min_size }) if min_size <= MAX_STORAGE_BINDING_SIZE => (),
+                (2, SceneColorImage) | (3, SceneColorSampler) if options.uses_scene_color => {
+                    scene += 1
+                }
+                (4.., Texture2d | Texture2dArray | Sampler) => (),
+                _ => {
+                    return Err(invalid_binding(
+                        binding,
+                        "invalid cooked slot, type or buffer size",
+                    ));
+                }
+            }
+        }
+        if options.uses_scene_color && scene != 2 {
+            return Err(invalid_binding(2, "missing scene color pair"));
+        }
+        check_texture_sampler_budgets(options.tier, bindings.iter().map(|b| b.kind))?;
+        Ok(Self { bindings })
+    }
+
+    pub(super) fn previous_slot(&self) -> u32 {
+        let mut free = 4;
+        for entry in self.bindings.iter().filter(|entry| entry.binding >= 4) {
+            if entry.binding != free {
+                break;
+            }
+            free += 1;
+        }
+        free
+    }
+
+    pub(super) fn cloud_slot_occupied(
+        &self,
+        tier: MaterialLayoutTier,
+        cloud_shadow: bool,
+    ) -> Result<bool, ShaderCompileError> {
+        use Material3dBindingKind::*;
+        let occupied = tier == MaterialLayoutTier::LeanPbr
+            && self
+                .bindings
+                .iter()
+                .filter(|b| matches!(b.kind, Texture2d | Texture2dArray | SceneColorImage))
+                .count()
+                == 6;
+        if occupied && cloud_shadow {
+            return Err(ShaderCompileError::BindingBudget {
+                tier,
+                resource: "sampled textures",
+                max: 5,
+                count: 6,
+            });
+        }
+        Ok(occupied)
+    }
+
     pub(super) fn from_builtin(bindings: &[Material3dBinding]) -> Self {
         Self {
             bindings: bindings.to_vec(),
@@ -265,7 +334,6 @@ fn binding_kind(
     }
 }
 
-#[cfg(feature = "shader-reflect")]
 fn check_texture_sampler_budgets(
     tier: MaterialLayoutTier,
     bindings: impl Iterator<Item = Material3dBindingKind>,
@@ -313,7 +381,6 @@ fn check_texture_sampler_budgets(
     Ok(())
 }
 
-#[cfg(feature = "shader-reflect")]
 fn invalid_binding(binding: u32, reason: &'static str) -> ShaderCompileError {
     ShaderCompileError::InvalidBinding { binding, reason }
 }

@@ -48,6 +48,17 @@ mod multimesh_lod;
 #[path = "opaque_mrt.rs"]
 mod opaque_mrt;
 
+// One binary16 spacing at the expected magnitude, including the subnormal interval.
+#[track_caller]
+fn assert_half(actual: f32, expected: f32) {
+    let exponent = ((expected.abs().to_bits() >> 23) as i32 - 127).max(-14);
+    let ulp = 2.0_f32.powi(exponent - 10);
+    assert!(
+        (actual - expected).abs() <= ulp,
+        "{actual} vs {expected} (ULP {ulp})"
+    );
+}
+
 const EXTENT: Extent2d = Extent2d {
     width: 128,
     height: 96,
@@ -1052,8 +1063,8 @@ fn camera_translation_rotation_and_sky_match_unjittered_reprojection() {
             let expected = to_uv(mapping) - to_uv(previous);
             assert!(expected.length() > 0.03);
             if samples == MsaaSamples::Off {
-                opaque_mrt::assert_half(velocity.x, expected.x);
-                opaque_mrt::assert_half(velocity.y, expected.y);
+                assert_half(velocity.x, expected.x);
+                assert_half(velocity.y, expected.y);
             }
             assert_velocity(velocity, expected, current.view.viewport);
         }

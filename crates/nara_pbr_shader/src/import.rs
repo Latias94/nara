@@ -18,7 +18,7 @@ const UNIFORMITY_RULES_VERSION: u32 = 1;
 #[path = "../tests/unit/import.rs"]
 mod tests;
 
-/// Registers the `.3d.wesl` and `.3d.wgsl` importer for NM3S v1 products using hook ABI v1.
+/// Registers the `.3d.wesl` and `.3d.wgsl` importer for NM3S v2 products using hook ABI v1.
 pub fn register_material_3d_wesl_importer(
     importers: &mut ImporterRegistry,
 ) -> Result<(), ImportError> {
@@ -44,7 +44,7 @@ impl AssetImporter for Material3dShaderImporter {
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "nara.material3d.nm3s.v1.abi{MATERIAL_3D_HOOK_ABI_VERSION}.uniformity{UNIFORMITY_RULES_VERSION}.{}.{}",
+                "nara.material3d.nm3s.v2.abi{MATERIAL_3D_HOOK_ABI_VERSION}.uniformity{UNIFORMITY_RULES_VERSION}.{}.{}",
                 wesl_library_fingerprint_with(NARA_MODULES),
                 material_3d_bases_fingerprint(),
             )

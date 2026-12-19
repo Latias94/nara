@@ -302,6 +302,20 @@ pub fn read_manifest_config(project_dir: &Path) -> Result<ProjectManifest, Proje
     read_manifest(project_dir, "nara.toml")
 }
 
+/// Resolves the same inputs as Export without scanning assets or running project tools.
+#[cfg(feature = "delivery")]
+pub fn resolve_export_profile(
+    project: &Path,
+    preset: Option<&str>,
+    target: Option<crate::delivery::ExportTarget>,
+) -> Result<nara_manifest::ResolvedExportProfile, crate::delivery::DeliveryError> {
+    use crate::delivery::{DeliveryError, ExportPlan};
+    let delivery = read_manifest_config(project)?
+        .delivery
+        .ok_or(DeliveryError::MissingDeliveryProfile)?;
+    Ok(ExportPlan::resolve(&delivery, preset, target)?.profile)
+}
+
 /// Reads project paths without resolving delivery assets.
 pub fn read_project_paths(project_dir: &Path) -> Result<ProjectPaths, ProjectCheckError> {
     Ok(read_manifest_config(project_dir)?.paths)

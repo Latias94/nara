@@ -168,7 +168,14 @@ fn renamed_and_reordered_delivery_scenes_boot_on_desktop_and_web() {
         let manifest = read_manifest_config(project).unwrap();
         let mut cooker = prepare(
             &crate::project::AuthoringSession::from_manifest(project, manifest.clone()).unwrap(),
-            ExportTarget::Web,
+            Some(
+                &crate::delivery::ExportPlan::resolve(
+                    manifest.delivery.as_ref().unwrap(),
+                    None,
+                    Some(ExportTarget::Web),
+                )
+                .unwrap(),
+            ),
             CookPolicy::from(trust),
             &mut || false,
             &mut |_| {},

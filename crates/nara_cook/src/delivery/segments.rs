@@ -352,14 +352,14 @@ fn validate_web_input(
         SegmentBudgetConfig::inspect_staged_pack(&mut reader, encoded, count, |entry, scratch| {
             products.push((entry.stored_len, scratch as u64, entry.reference()));
         })?;
-    let limit = budget.input_decode_bytes as u64;
-    if peak <= limit {
-        return Ok(());
-    }
-    let (budget, bytes) = if encoded > limit {
-        (WebSegmentLimit::Encoded, encoded)
+    let decode_limit = budget.input_decode_bytes as u64;
+    let encoded_limit = decode_limit.min(pack.limits.max_pack_bytes as u64);
+    let (budget, bytes, limit) = if encoded > encoded_limit {
+        (WebSegmentLimit::Encoded, encoded, encoded_limit)
+    } else if peak > decode_limit {
+        (WebSegmentLimit::Decode, peak, decode_limit)
     } else {
-        (WebSegmentLimit::Decode, peak)
+        return Ok(());
     };
     let products = products
         .into_iter()

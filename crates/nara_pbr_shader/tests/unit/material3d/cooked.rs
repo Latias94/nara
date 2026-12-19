@@ -64,7 +64,7 @@ fn round_trips_declared_and_reflected_parameters_and_resources() {
             let compiled = compile_material_3d(&source, declared, options).unwrap();
             let shader = Material3dShaderAsset::from_compiled(compiled);
             let bytes = shader.encode_cooked().unwrap();
-            assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x01\0\0\0");
+            assert_eq!(&bytes[..12], b"NM3S\x02\0\0\0\x01\0\0\0");
             let cooked = Material3dShaderAsset::from_cooked(&bytes).unwrap();
             assert_eq!(cooked.encode_cooked().unwrap(), bytes);
             let (original, decoded) = (shader.compiled(), cooked.compiled());
@@ -174,7 +174,7 @@ fn rejects_invalid_envelopes_and_resigned_metadata() {
         ));
     }
     for (offset, replacement) in [
-        (4, &[2, 0, 0, 0][..]),
+        (4, &[1, 0, 0, 0][..]),
         (TIER_OFFSET, &[MaterialLayoutTier::LeanPbr as u8]),
         (FLAGS_OFFSET, &[VERTEX]),
         (FLAGS_OFFSET, &[super::LIGHTING | SCENE_COLOR]),
@@ -195,7 +195,7 @@ fn rejects_invalid_envelopes_and_resigned_metadata() {
     }
 
     let mut altered_base = body.to_vec();
-    let source_start = body.len() - shader.compiled().source().len();
+    let source_start = PARAMETER_COUNT_OFFSET + 3;
     altered_base[source_start] ^= 1;
     sign(&mut altered_base);
     assert!(matches!(
@@ -211,7 +211,8 @@ fn replace_authored(shader: &Material3dShaderAsset, authored: &str) -> Vec<u8> {
         bytes.len() - DIGEST_BYTES - (compiled.source().len() - compiled.authored_offset),
     );
     bytes.extend_from_slice(authored.as_bytes());
-    let source_len = (compiled.authored_offset + authored.len()) as u32;
+    let source_len =
+        (compiled.authored_offset - compiled.options.shader_base().len() + authored.len()) as u32;
     bytes[SOURCE_LENGTH_OFFSET..SOURCE_LENGTH_OFFSET + 4]
         .copy_from_slice(&source_len.to_le_bytes());
     sign(&mut bytes);
@@ -244,4 +245,45 @@ fn revalidates_uniformity_and_the_tier_budget_after_digest_verification() {
             ShaderCompileError::BindingBudget { .. }
         ))
     ));
+}
+
+#[cfg(feature = "shader-wesl")]
+#[test]
+fn material_shader_wesl_fixture_matches_cook() {
+    let shader = super::super::compile_material_3d_wesl(
+        super::super::WeslSource::new("tint.3d.wesl", include_str!("../../fixtures/tint.3d.wesl")),
+        None,
+        Material3dOptions::default(),
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+    let bytes = Material3dShaderAsset::from_compiled(shader)
+        .encode_cooked()
+        .unwrap();
+    assert_eq!(bytes, include_bytes!("../../fixtures/tint.nm3s"));
+}
+
+#[test]
+fn restores_view_and_motion_bindings_for_vertex_displacement() {
+    let shader = material(
+        r#"
+        struct Motion { amplitude: f32, }
+        @group(3) @binding(0) var<uniform> motion: Motion;
+        @group(3) @binding(4) var custom_sampler: sampler;
+        fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            let wind = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0).x;
+            return VertexDisplacement(vec3f(motion.amplitude * wind), input.world_normal, input.world_tangent);
+        }
+    "#,
+    );
+    let bytes = shader.encode_cooked().unwrap();
+    let decoded = Material3dShaderAsset::from_cooked(&bytes).unwrap();
+    let compiled = decoded.compiled();
+    assert!(compiled.view_resources().wind_field);
+    assert!(compiled.hooks().vertex_displace);
+    assert_eq!(compiled.previous_parameters_binding(), Some(5));
+    assert_eq!(
+        compiled.gpu_source(true),
+        shader.compiled().gpu_source(true)
+    );
 }

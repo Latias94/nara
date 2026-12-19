@@ -635,21 +635,6 @@ fn compile(
             });
         }
     }
-    let previous_parameters_binding = vertex_reads_parameters.then(|| {
-        let mut free = 4;
-        for entry in resource_layout
-            .bindings()
-            .iter()
-            .filter(|entry| entry.binding >= 4)
-        {
-            if entry.binding != free {
-                break;
-            }
-            free += 1;
-        }
-        free
-    });
-
     let mut view_resources = Material3dViewResources::default();
     for (handle, global) in module.global_variables.iter() {
         let needed = match global.binding.as_ref().map(|b| (b.group, b.binding)) {
@@ -661,31 +646,26 @@ fn compile(
         *needed |= authored_functions().any(|(function, _)| !info[function][handle].is_empty());
     }
 
-    // Keep the NM3S v1 six-texture Lean layout valid. Only the optional view
-    // cloud map can be omitted when an authored layout fills the core limit.
-    if options.tier == MaterialLayoutTier::LeanPbr {
-        let textures = resource_layout
-            .bindings()
-            .iter()
-            .filter(|binding| {
-                matches!(
-                    binding.kind,
-                    Material3dBindingKind::Texture2d
-                        | Material3dBindingKind::Texture2dArray
-                        | Material3dBindingKind::SceneColorImage
-                )
-            })
-            .count();
-        view_resources.cloud_slot_occupied = textures == 6;
-        if view_resources.cloud_slot_occupied && view_resources.cloud_shadow {
-            return Err(ShaderCompileError::BindingBudget {
-                tier: options.tier,
-                resource: "sampled textures",
-                max: 5,
-                count: textures,
-            });
-        }
-    }
+    let previous_parameters_binding =
+        vertex_reads_parameters.then(|| resource_layout.previous_slot());
+    view_resources.cloud_slot_occupied =
+        resource_layout.cloud_slot_occupied(options.tier, view_resources.cloud_shadow)?;
+    let digest = material_digest(&source, options, hooks);
+    Ok(CompiledMaterial3d {
+        source,
+        authored_offset: offset,
+        digest,
+        resource_layout,
+        parameter_layout,
+        generated_parameters: layout.is_some(),
+        options,
+        hooks,
+        view_resources,
+        previous_parameters_binding,
+    })
+}
+
+fn material_digest(source: &str, options: Material3dOptions, hooks: Material3dHooks) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"nara.material3d\0");
     hasher.update(&MATERIAL_3D_HOOK_ABI_VERSION.to_le_bytes());
@@ -700,18 +680,7 @@ fn compile(
     ]);
     hasher.update(&options.vertex_bounds_padding.to_le_bytes());
     hasher.update(source.as_bytes());
-    Ok(CompiledMaterial3d {
-        source,
-        authored_offset: offset,
-        digest: *hasher.finalize().as_bytes(),
-        resource_layout,
-        parameter_layout,
-        generated_parameters: layout.is_some(),
-        options,
-        hooks,
-        view_resources,
-        previous_parameters_binding,
-    })
+    *hasher.finalize().as_bytes()
 }
 
 #[cfg(feature = "shader-reflect")]

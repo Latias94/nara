@@ -5,11 +5,11 @@ use std::{
 
 #[cfg(feature = "delivery")]
 use nara_bake_lighting::BakeLightingOptions;
-#[cfg(feature = "delivery")]
-use nara_cook::delivery::{ExportOptions, ExportTarget};
 use nara_cook::{check::CheckOptions, process::ProjectTrust};
 #[cfg(feature = "delivery")]
 use nara_project::workflow::shot::ShotOptions;
+#[cfg(feature = "delivery")]
+use nara_project::workflow::{ExportOptions, ExportTarget};
 use nara_project::workflow::{
     StarterTemplate,
     mcp::McpOptions,
@@ -114,11 +114,16 @@ pub(super) enum Command {
 #[derive(Debug)]
 pub(super) enum InspectTarget {
     Project,
+    #[cfg(feature = "delivery")]
+    ExportProfile(ExportOptions),
     Scene(String),
     Asset(String),
     SchemaExample(String),
     SpatialDigest(Option<String>),
-    SpatialQuery { scene: Option<String>, spec: String },
+    SpatialQuery {
+        scene: Option<String>,
+        spec: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -377,6 +382,28 @@ fn parse_check(mut arguments: Arguments) -> Result<Command, String> {
 }
 
 fn parse_inspect(mut arguments: Arguments) -> Result<Command, String> {
+    #[cfg(feature = "delivery")]
+    if arguments
+        .tokens
+        .as_slice()
+        .first()
+        .is_some_and(|s| s == "export-profile")
+    {
+        arguments.next();
+        let mut options = ExportOptions::default();
+        let mut json = false;
+        while let Some(option) = arguments.next_project_option()? {
+            match option.to_str() {
+                Some("--json") if !json => json = true,
+                _ => parse_export_selection(&mut arguments, &option, &mut options)?,
+            }
+        }
+        return Ok(Command::Inspect {
+            project: arguments.project(),
+            target: InspectTarget::ExportProfile(options),
+            json,
+        });
+    }
     let mut scene = None;
     let mut asset = None;
     let mut schema = None;
@@ -442,31 +469,23 @@ fn parse_export(mut arguments: Arguments) -> Result<Command, String> {
 
     let mut trusted = false;
     let mut output = None;
-    let mut target = None;
-    let mut force = false;
-    let mut lockfile = LockfilePolicy::Locked;
+    let mut options = ExportOptions {
+        lockfile: LockfilePolicy::Locked,
+        ..Default::default()
+    };
     let mut json = false;
     while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
             Some("--trusted") if !trusted => trusted = true,
-            Some("--force") if !force => force = true,
-            Some("--unlocked") if lockfile == LockfilePolicy::Locked => {
-                lockfile = LockfilePolicy::Unlocked
+            Some("--force") if !options.force => options.force = true,
+            Some("--unlocked") if options.lockfile == LockfilePolicy::Locked => {
+                options.lockfile = LockfilePolicy::Unlocked
             }
             Some("--json") if !json => json = true,
             Some("--out") if output.is_none() => {
                 output = Some(value_path(&mut arguments, "--out")?);
             }
-            Some("--target") if target.is_none() => {
-                target = Some(match text_arg(&mut arguments, "--target")?.as_str() {
-                    "host" => ExportTarget::Host,
-                    "web" => ExportTarget::Web,
-                    other => {
-                        return Err(format!("unknown export target {other:?}. Use host or web"));
-                    }
-                });
-            }
-            _ => return Err(unknown_option(&option)),
+            _ => parse_export_selection(&mut arguments, &option, &mut options)?,
         }
     }
     if !trusted {
@@ -475,13 +494,31 @@ fn parse_export(mut arguments: Arguments) -> Result<Command, String> {
     Ok(Command::Export {
         project: arguments.project(),
         output: output.ok_or("export requires --out <directory>")?,
-        options: ExportOptions {
-            target: target.unwrap_or_default(),
-            force,
-            lockfile,
-        },
+        options,
         json,
     })
+}
+
+#[cfg(feature = "delivery")]
+fn parse_export_selection(
+    arguments: &mut Arguments,
+    option: &OsStr,
+    options: &mut ExportOptions,
+) -> Result<(), String> {
+    match option.to_str() {
+        Some("--preset") if options.preset.is_none() => {
+            options.preset = Some(text_arg(arguments, "--preset")?)
+        }
+        Some("--target") if options.target.is_none() => {
+            options.target = Some(match text_arg(arguments, "--target")?.as_str() {
+                "host" => ExportTarget::Host,
+                "web" => ExportTarget::Web,
+                other => return Err(format!("unknown export target {other:?}. Use host or web")),
+            });
+        }
+        _ => return Err(unknown_option(option)),
+    }
+    Ok(())
 }
 
 fn parse_new(mut arguments: Arguments) -> Result<Command, String> {

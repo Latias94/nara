@@ -13,7 +13,7 @@ const UNLIT: [bool; 2] = [false, false];
 const STOCK: [bool; 2] = [false, false];
 const HOOKS: [bool; 2] = [true, true];
 const FALLBACK: [bool; 2] = [true, false];
-// NM3S v1 and the PSO manifest hash the exact Cook base. Its wind declarations use group 1.
+// NM3S v2 and the PSO manifest hash the exact Cook base. Its wind declarations use group 1.
 const COOKED: [bool; 3] = [true, false, true];
 
 const fn sparse(cloud: bool, wind: bool) -> [bool; 3] {

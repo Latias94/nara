@@ -1095,3 +1095,39 @@ fn rollback_preflight_validates_all_five_entries_before_mutating_targets() {
         assert!(!state_path.join(backup).exists());
     }
 }
+
+#[cfg(feature = "web-export")]
+#[test]
+fn preset_caps_both_web_payload_and_encoded_pack_without_raising_tighter_limits() {
+    let delivery: nara_manifest::ProjectDelivery =
+        toml::from_str("[presets.site]\ntarget='web'\nmax_segment_mib=1").unwrap();
+    let plan = crate::delivery::ExportPlan::resolve(&delivery, Some("site"), None).unwrap();
+    let mut pack = two_scene_pack(b"boot");
+    pack.limits = plan.limits(pack.limits);
+    let cap = 1 << 20;
+    assert_eq!(pack.limits.max_pack_bytes, cap);
+    let bytes = nara_asset::cooked::encode_npak(&[NpakInput::for_product(
+        key(2),
+        NpakEntryKind::Raw,
+        &vec![0; cap],
+        NpakCompression::None,
+    )])
+    .unwrap();
+    let error = validate_web_input(
+        &pack,
+        SegmentId(1),
+        &mut io::Cursor::new(&bytes),
+        bytes.len() as u64,
+        1,
+        SegmentBudgetConfig::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.web_segment_budget().unwrap().budget,
+        WebSegmentLimit::Encoded
+    );
+    pack.products.get_mut(&key(2)).unwrap().bytes = vec![0; cap + 1];
+    assert!(pack.check_segment([key(2)].iter(), None).is_err());
+    pack.limits.max_pack_bytes = 42;
+    assert_eq!(plan.limits(pack.limits).max_pack_bytes, 42);
+}

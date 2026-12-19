@@ -148,8 +148,8 @@ fn dynamic_material_parameters_reuse_gpu_slots_and_replay_submitted_vertex_displ
             let expected = current_uv - previous_uv;
             assert!(expected.x.abs() > 0.05);
             assert_velocity(velocity, expected, view.viewport);
-            opaque_mrt::assert_half(velocity.x, expected.x);
-            opaque_mrt::assert_half(velocity.y, expected.y);
+            super::assert_half(velocity.x, expected.x);
+            super::assert_half(velocity.y, expected.y);
             assert_eq!(
                 pixels.normal.as_ref().unwrap()[(row * EXTENT.width + column) as usize],
                 [0.0, 0.0, 1.0, 1.0]
