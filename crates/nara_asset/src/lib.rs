@@ -3,6 +3,7 @@
 mod alpha;
 mod asset_slot;
 mod assets;
+pub mod authoring_refs;
 mod classification;
 pub mod convex_hull;
 #[cfg(any(feature = "cook", feature = "heightfield-import"))]
@@ -65,6 +66,12 @@ pub use asset_slot::{AssetResolution, AssetResolutionState, AssetSlot};
 #[cfg(feature = "runtime")]
 pub use asset_slot::{AssetResolver, AssetSnapshots};
 pub use assets::{Asset, AssetSlotRevision, Assets, Handle, allocate_anonymous_handle};
+#[cfg(feature = "authoring")]
+pub use authoring_refs::extract_structured_ron_refs;
+pub use authoring_refs::{
+    AuthoringDocKey, AuthoringDocRecord, AuthoringRefEdge, AuthoringRefKind, AuthoringRefTarget,
+    AuthoringReferenceGraph, MoveImpactReport,
+};
 pub use classification::*;
 pub use database::{
     AssetDatabaseError, AssetRecord, AssetReferenceResolver, AssetSourceKind, ProjectAssetDatabase,
