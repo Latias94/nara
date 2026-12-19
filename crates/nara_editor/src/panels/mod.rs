@@ -18,6 +18,33 @@ pub fn set_value(store: &mut DataStore, name: &str, value: UiValue) {
     }
 }
 
+/// Rows whose IDs are their one-based display positions (tabs and profiler samples).
+/// Only a resize changes the list shape. Stable rows can keep their backing allocations.
+pub(crate) fn sync_indexed_rows<const N: usize>(
+    store: &mut DataStore,
+    name: &str,
+    count: usize,
+    fields: impl Fn(usize) -> [(&'static str, UiValue); N],
+) {
+    use fret_data::store::ValueStep::{Field, Index};
+
+    let path = store.path(name);
+    let current = store.get(path).and_then(UiValue::as_list);
+    if current.is_none_or(|rows| rows.len() != count) {
+        let rows = (0..count).map(|index| {
+            let id = ("id", UiValue::U64(index as u64 + 1));
+            obj(std::iter::once(id).chain(fields(index)))
+        });
+        set_value(store, name, list(rows));
+        return;
+    }
+    for index in 0..count {
+        for (key, value) in fields(index) {
+            let _ = store.update_in_place(path, &[Index(index), Field(key)], value);
+        }
+    }
+}
+
 pub fn set_str(store: &mut DataStore, name: &str, text: impl AsRef<str>) {
     let text = text.as_ref();
     let path = store.path(name);
@@ -74,4 +101,31 @@ pub fn seed_shared(store: &mut DataStore, project_name: &str, project_open: bool
     set_i64(store, "nara.live.count", 0);
     set_bool(store, "nara.live.post_play_open", false);
     set_str(store, "nara.live.post_play_summary", "");
+}
+
+#[test]
+fn indexed_updates_reuse_rows_and_only_dirty_the_changed_path() {
+    let mut store = DataStore::new();
+    let tabs = store.path("nara.scene.tabs");
+    let other = store.path("nara.hierarchy.rows");
+    set_value(&mut store, "nara.hierarchy.rows", list([]));
+    let publish = |store: &mut DataStore, active| {
+        sync_indexed_rows(store, "nara.scene.tabs", 2, |i| {
+            [("active", UiValue::Bool(i == active))]
+        });
+    };
+    publish(&mut store, 0);
+    let before = store.value_revision();
+    let unrelated = store.revision(other);
+    publish(&mut store, 0);
+    assert_eq!(store.value_revision(), before);
+    publish(&mut store, 1);
+    assert_eq!(store.revision(other), unrelated);
+    assert_eq!(
+        store.get(tabs),
+        Some(&list([
+            obj([("id", UiValue::U64(1)), ("active", UiValue::Bool(false))]),
+            obj([("id", UiValue::U64(2)), ("active", UiValue::Bool(true))]),
+        ]))
+    );
 }

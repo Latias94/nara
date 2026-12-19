@@ -17,6 +17,9 @@ use dopesheet::{
 pub use nara_animation::{Easing, KeyframeValue, PropertyAnimationClip, PropertyPlaybackMode};
 use nara_animation::{PropertyAnimationClipError, PropertyKeyframe, PropertyMarker, PropertyTrack};
 
+mod interaction;
+pub use interaction::{FrameGrid, KeySelectionEdit, TimelineView};
+
 const NS_PER_SECOND: i128 = 1_000_000_000;
 
 #[must_use]
@@ -63,6 +66,8 @@ pub enum AnimationTimelineError {
     TimeOverflow,
     #[error("multiple keys on this track round to the same Dopesheet tick")]
     TickCollision,
+    #[error("select at least one keyframe")]
+    EmptySelection,
     #[error("the timeline no longer matches its property bindings")]
     InvalidBinding,
     #[error("the animation path has no filename")]
@@ -87,6 +92,16 @@ pub enum AnimationTimelineCommand {
     SelectTrack(usize),
     SetPlayheadMs(u64),
     SetPlayhead(Duration),
+    EditSelection(KeySelectionEdit),
+    InsertAt {
+        track_index: usize,
+        time: Duration,
+    },
+    MoveTo {
+        track_index: usize,
+        key_index: usize,
+        time: Duration,
+    },
     UpsertScalarKey {
         track_index: usize,
         time_ms: u64,
@@ -749,6 +764,7 @@ impl AnimationTimelineSession {
             } => Some((*track_index, *key_index)),
             _ => None,
         };
+        let mut copies = Vec::new();
         let mut fresh_key = None;
         let mut selected = self.selected;
         let mut playhead = self.playhead;
@@ -773,12 +789,24 @@ impl AnimationTimelineSession {
                 duration = Duration::from_millis(ms);
                 "Change clip duration"
             }
+            Cmd::EditSelection(edit) => {
+                let plan = self.plan_selection(edit, tracks.to_mut(), &mut ops)?;
+                duration = duration.max(plan.end);
+                playhead = plan.focus.unwrap_or(playhead);
+                copies = plan.copies;
+                plan.label
+            }
             Cmd::InsertSampledKey {
                 track_index,
                 time_ms,
             } => {
+                return self.apply(Cmd::InsertAt {
+                    track_index,
+                    time: Duration::from_millis(time_ms),
+                });
+            }
+            Cmd::InsertAt { track_index, time } => {
                 let track = self.track(track_index)?;
-                let time = Duration::from_millis(time_ms);
                 check_time(time)?;
                 let mut keys = track.keyframes().to_vec();
                 if editable_channels(&keys[0].value) == 0 {
@@ -847,6 +875,17 @@ impl AnimationTimelineSession {
                 key_index,
                 time_ms,
             } => {
+                return self.apply(Cmd::MoveTo {
+                    track_index,
+                    key_index,
+                    time: Duration::from_millis(time_ms),
+                });
+            }
+            Cmd::MoveTo {
+                track_index,
+                key_index,
+                time,
+            } => {
                 let mut keys = self.track(track_index)?.keyframes().to_vec();
                 let key = keys
                     .get_mut(key_index)
@@ -855,7 +894,6 @@ impl AnimationTimelineSession {
                     return Err(Error::InvalidChannels);
                 }
                 let old = tick(key.time);
-                let time = Duration::from_millis(time_ms);
                 check_time(time)?;
                 if old == tick(time) {
                     return Ok(self.seek(time));
@@ -871,7 +909,7 @@ impl AnimationTimelineSession {
                 duration = duration.max(time);
                 playhead = time;
                 tracks.to_mut()[track_index] =
-                    self.plan_key_changes(track_index, keys, &mut ops, Some((old, tick(time))))?;
+                    self.plan_key_changes(track_index, keys, &mut ops, &[(old, tick(time))])?;
                 "Move key"
             }
             Cmd::UpsertScalarKey {
@@ -1027,6 +1065,9 @@ impl AnimationTimelineSession {
         self.current = next;
         self.selected = selected;
         self.seek(playhead);
+        if !copies.is_empty() {
+            self.select_copies(copies);
+        }
         Ok(true)
     }
 
@@ -1050,7 +1091,7 @@ impl AnimationTimelineSession {
         keys: Vec<PropertyKeyframe>,
         ops: &mut Vec<EditOp>,
     ) -> Result<PropertyTrack> {
-        self.plan_key_changes(index, keys, ops, None)
+        self.plan_key_changes(index, keys, ops, &[])
     }
 
     fn plan_key_changes(
@@ -1058,7 +1099,7 @@ impl AnimationTimelineSession {
         index: usize,
         keys: Vec<PropertyKeyframe>,
         ops: &mut Vec<EditOp>,
-        moved: Option<(Tick, Tick)>,
+        moved: &[(Tick, Tick)],
     ) -> Result<PropertyTrack> {
         let next = replace_keys(self.track(index)?, keys)?;
         let keys = next.keyframes();
@@ -1066,7 +1107,7 @@ impl AnimationTimelineSession {
             match self.kind(track)? {
                 TrackKind::Curve(curve) => {
                     for (i, &time) in curve.times().iter().enumerate() {
-                        if moved.is_none_or(|(old, _)| time != old)
+                        if !moved.iter().any(|&(old, _)| time == old)
                             && keys.binary_search_by_key(&time, |k| tick(k.time)).is_err()
                         {
                             ops.push(EditOp::RemoveCurveKey {
@@ -1075,11 +1116,19 @@ impl AnimationTimelineSession {
                             });
                         }
                     }
-                    for i in 0..keys.len() {
+                    // Vacate occupied destinations first when nudging adjacent keys.
+                    let backward = moved.first().is_some_and(|(old, new)| old < new);
+                    for offset in 0..keys.len() {
+                        let i = if backward {
+                            keys.len() - 1 - offset
+                        } else {
+                            offset
+                        };
                         let key = curve_key(keys, i, channel);
                         let from = moved
-                            .filter(|&(_, new)| new == key.tick)
-                            .map_or(key.tick, |(old, _)| old);
+                            .iter()
+                            .find(|&&(_, new)| new == key.tick)
+                            .map_or(key.tick, |&(old, _)| old);
                         if let Ok(j) = curve.times().binary_search(&from) {
                             let id = curve.dense_to_key()[j];
                             if curve.key(id) != Some(key) {
@@ -1141,6 +1190,116 @@ mod tests {
     fn session() -> AnimationTimelineSession {
         let clip = PropertyAnimationClip::from_ron(SOURCE).unwrap();
         AnimationTimelineSession::new("test.anim.ron", clip).unwrap()
+    }
+
+    #[test]
+    fn multi_channel_selection_moves_and_duplicates_in_single_history_steps() {
+        let mut editor = session();
+        let before = editor.clip().clone();
+        let at = ns_to_tick(500_000_000).as_i64() as u64;
+        editor.select_key(0, at, false).unwrap();
+        editor.select_key(2, at, true).unwrap();
+        assert_eq!(editor.selected_key_count(), 2);
+        assert!(editor.select_key(1, 999, false).is_err());
+        assert_eq!(editor.selected_track_index(), Some(2));
+        editor
+            .apply(EditSelection(KeySelectionEdit::Nudge {
+                grid: FrameGrid::Fps24,
+                forward: true,
+            }))
+            .unwrap();
+        let nudged = editor.clip().clone();
+        for index in [0, 2] {
+            assert!(editor.key_selected(index, 1));
+            assert_eq!(
+                tick(nudged.tracks()[index].keyframes()[1].time).as_i64(),
+                at as i64 + FLICKS_PER_SECOND / 24
+            );
+        }
+        assert_eq!(editor.to_clip().unwrap(), nudged);
+        assert!(editor.undo().unwrap());
+        assert_eq!(editor.clip(), &before);
+        assert!(editor.redo().unwrap());
+        assert_eq!(editor.clip(), &nudged);
+        assert_eq!(editor.selected_key_count(), 2);
+        editor
+            .apply(EditSelection(KeySelectionEdit::Duplicate(FrameGrid::Fps30)))
+            .unwrap();
+        let duplicated = editor.clip().clone();
+        for index in [0, 2] {
+            let keys = duplicated.tracks()[index].keyframes();
+            assert_eq!(keys.len(), 3);
+            assert_eq!(keys[1].value, keys[2].value);
+            assert!(editor.key_selected(index, 2));
+        }
+        editor.apply(EditSelection(KeySelectionEdit::Delete)).unwrap();
+        assert_eq!(editor.clip(), &nudged);
+        assert!(editor.undo().unwrap());
+        assert_eq!(editor.clip(), &duplicated);
+        assert!(editor.undo().unwrap());
+        assert_eq!(editor.clip(), &nudged);
+        assert!(editor.redo().unwrap());
+        assert_eq!(editor.clip(), &duplicated);
+        assert!(editor.redo().unwrap());
+        assert_eq!(editor.clip(), &nudged);
+    }
+
+    #[test]
+    fn failed_batch_keeps_sub_millisecond_handles_and_redo() {
+        let mut editor = session();
+        editor.select_key(0, ns_to_tick(2).as_i64() as u64, false).unwrap();
+        editor.select_key(2, 0, true).unwrap();
+        editor.apply(upsert(4.)).unwrap();
+        editor.undo().unwrap();
+        let before = editor.clip().clone();
+        let edit = KeySelectionEdit::Nudge {
+            grid: FrameGrid::Free,
+            forward: false,
+        };
+        assert!(editor.apply(EditSelection(edit)).is_err());
+        assert!(editor.key_selected(0, 0));
+        assert!(editor.key_selected(2, 0));
+        assert_eq!(editor.clip(), &before);
+        assert!(editor.redo().unwrap());
+    }
+
+    #[test]
+    fn frame_grid_uses_exact_ticks_and_free_time_is_lossless() {
+        let original = Duration::from_nanos(123_456);
+        assert_eq!(FrameGrid::Free.snap(original).unwrap(), original);
+        for grid in [FrameGrid::Fps24, FrameGrid::Fps30, FrameGrid::Fps60] {
+            let fps = i64::from(grid.fps().unwrap());
+            let input = Duration::from_millis((1000 / fps) as u64);
+            let snapped = grid.snap(input).unwrap();
+            assert_eq!(tick(snapped).as_i64(), FLICKS_PER_SECOND / fps);
+            assert_eq!(grid.snap(snapped).unwrap(), snapped);
+            let mut editor = session();
+            editor
+                .apply(InsertAt {
+                    track_index: 0,
+                    time: snapped,
+                })
+                .unwrap();
+            assert_eq!(editor.to_clip().unwrap(), *editor.clip());
+            assert_eq!(editor.selected_track_keys()[1].time, snapped);
+        }
+    }
+
+    #[test]
+    fn viewport_keeps_cursor_time_and_clamps_at_clip_edges() {
+        let mut view = TimelineView::default();
+        let anchor = view.fraction(160.);
+        view.zoom_at(160., 2.).unwrap();
+        assert_eq!(view.x(anchor), 160.);
+        view.pan(-1000.).unwrap();
+        assert_eq!(view.fraction(0.), 0.);
+        view.pan(1000.).unwrap();
+        assert_eq!(view.fraction(view.width()), 1.);
+        let before = view;
+        assert!(view.zoom_at(0., f64::NAN).is_err());
+        assert_eq!(view, before);
+        view.zoom_at(320., 0.1).unwrap();
+        assert_eq!(view, TimelineView::default());
     }
 
     fn upsert(value: f32) -> AnimationTimelineCommand {
