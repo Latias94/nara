@@ -384,7 +384,7 @@ jobs:
         if: matrix.suite == 'core' && runner.os == 'Linux'
         run: >-
           cargo nextest run --locked -p nara
-          --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio-occlusion-3d,camera-rig-2d,camera-rig-3d,picking-3d
+          --features ui-source,scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio-occlusion-3d,camera-rig-2d,camera-rig-3d,picking-3d
           -E 'binary(=integration) & test(/^builtin_schema_round_trip::/)' --no-tests fail
       - name: Test offscreen capture helper without GPU
         if: matrix.suite == 'core'
@@ -420,7 +420,7 @@ jobs:
         run: >-
           cargo nextest run --locked -p nara -p nara_render_core -p nara_render_host -p nara_post_process -p nara_render_2d -p nara_render_3d -p nara_vfx_3d -p nara_camera_rig -p nara_picking -p nara_ui --lib --tests
           --features nara_render_host/winit,nara_render_host/offscreen,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_ui/wgpu
-          --features nara/debug-hud,nara/nav-3d,nara/render-3d,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara/camera-rig-3d,nara/camera-rig-2d,nara/picking-3d,nara/picking-2d,nara_render_3d/shader-wesl
+          --features nara/ui-source,nara/debug-hud,nara/nav-3d,nara/render-3d,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara/camera-rig-3d,nara/camera-rig-2d,nara/picking-3d,nara/picking-2d,nara_render_3d/shader-wesl
           -E 'package(nara_render_host) | package(nara_post_process) | package(nara_render_3d) | package(nara_vfx_3d) | package(nara_camera_rig) | package(nara_picking) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail
       - name: Test offscreen WGPU passes on software Vulkan
         if: matrix.suite == 'render'
@@ -429,7 +429,7 @@ jobs:
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: >-
           cargo nextest run --locked --profile ci-sw-gpu -p nara -p nara_render_core -p nara_render_host -p nara_post_process -p nara_render_2d -p nara_ibl_3d -p nara_render_3d -p nara_vfx_3d --lib --tests
-          --features nara/render-wgpu,nara/presentation-ui,nara/presentation-2d,nara/render-3d,nara/desktop-winit --run-ignored only
+          --features nara/ui-source,nara/render-wgpu,nara/presentation-ui,nara/presentation-2d,nara/render-3d,nara/desktop-winit --run-ignored only
           --features nara/asset-cooked,nara/physics-2d,nara/scene-cook
           --features nara/debug-hud,nara_post_process/shader-wesl,nara_render_2d/material-authoring,nara_render_2d/shader-wesl
           --no-tests fail
@@ -475,7 +475,7 @@ jobs:
           for test in cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view \
                       presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks; do
             cargo nextest run --locked --profile ci-sw-gpu -p nara \
-              --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio-occlusion-3d,camera-rig-2d,camera-rig-3d,picking-3d \
+              --features ui-source,scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio-occlusion-3d,camera-rig-2d,camera-rig-3d,picking-3d \
               --run-ignored only -E "binary(=integration) & test(=builtin_schema_round_trip::$test)" --no-tests fail
           done
       - name: Cook and verify mixed 2D and 3D rendering on software Vulkan
@@ -698,6 +698,46 @@ jobs:
             twiggy top -n 30 "$bundle/game_bg.wasm"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - *prune-rust-cache
+
+  runtime-regressions:
+    name: Runtime regressions (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [tideport, perf-soak]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - uses: *rust-cache
+        if: ${{ !inputs.cold }}
+        with:
+          key: runtime-regressions-${{ matrix.suite }}
+          workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Install Linux device libraries
+        run: >-
+          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
+          libasound2-dev libudev-dev pkg-config
+      - name: Test Tideport settlement and save contracts
+        if: matrix.suite == 'tideport'
+        run: >-
+          cargo test --locked -p nara --no-default-features
+          --features desktop-winit,world-3d,nav-3d,camera-rig-3d,presentation-ui,ui-source,save
+          --example tideport -- --test-threads=1
+      - name: Test synchronous allocation budgets and retained bytes
+        if: matrix.suite == 'perf-soak'
+        run: >-
+          cargo test --locked -p nara --no-default-features
+          --features physics-2d,audio-occlusion-3d,nav-3d,net,runtime-2d,camera-rig-3d,scene-cook
+          --test perf_soak -- --test-threads=1
       - *prune-rust-cache
 
   showcases-cli:

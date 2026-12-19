@@ -42,6 +42,7 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
             info.device_type,
             defaults.readback_timeout,
         ),
+        #[cfg(feature = "debug-hud")]
         diagnostics: true,
         ..defaults
     };
@@ -97,7 +98,7 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     let pixels = runner.readback_primary(&harbor)?;
     save_capture(out_dir, "harbor_closeup.png", &pixels)?;
     println!(
-        "Verified deterministic 512-resident round trip, Sim-LOD migration, three readbacks, and zero steady allocations"
+        "Verified deterministic 512-resident round trip, Sim-LOD migration, three readbacks, and steady-state zero new buffers/textures/pipelines"
     );
     println!("{}", runner.timing_summary());
     runner.finish()?;

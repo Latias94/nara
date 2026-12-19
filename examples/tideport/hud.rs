@@ -76,7 +76,7 @@ fn refresh(simulation: Res<TideportSimulation>, mut hud: ResMut<TideportHud>) {
     hud.train = format!("Last train {}", train_label(simulation.train_status));
     hud.ferry = format!("Ferry {}", ferry_label(simulation.ferry_status));
     hud.residents = format!(
-        "Residents {} active / {} evacuated / {} stranded",
+        "Residents {} remaining / {} evacuated / {} stranded",
         simulation.active_count(),
         simulation.evacuated,
         simulation.stranded
