@@ -30,6 +30,38 @@ pub use nara_asset::tilemap::{
     TileTerrain, TileTerrainId,
 };
 
+pub use nara_render_data::{TileAnimation, TileAnimationError, TileAnimationFrame};
+
+/// Shared virtual-time playback for all tilemaps. Sub-millisecond fractions survive pauses.
+#[derive(Debug, Clone, nara_ecs::Resource)]
+pub struct TileAnimationClock {
+    pub elapsed_ms: u64,
+    pub paused: bool,
+    pub speed: f32,
+    remainder_ns: f64,
+}
+impl Default for TileAnimationClock {
+    fn default() -> Self {
+        Self {
+            elapsed_ms: 0,
+            paused: false,
+            speed: 1.0,
+            remainder_ns: 0.0,
+        }
+    }
+}
+impl TileAnimationClock {
+    pub fn advance(&mut self, delta: std::time::Duration) {
+        if self.paused || !self.speed.is_finite() || self.speed <= 0.0 {
+            return;
+        }
+        // Accumulate in nanoseconds so integer sub-millisecond ticks land on exact boundaries.
+        let ns = self.remainder_ns + delta.as_nanos() as f64 * f64::from(self.speed);
+        self.elapsed_ms = self.elapsed_ms.saturating_add((ns / 1_000_000.0) as u64);
+        self.remainder_ns = ns % 1_000_000.0;
+    }
+}
+
 pub const DEFAULT_TILE_SIZE: Vec2 = Vec2::new(16.0, 16.0);
 pub const DEFAULT_CHUNK_SIZE: i32 = 32;
 
@@ -86,6 +118,19 @@ impl TileChunkCoord {
 #[cfg(test)]
 mod tests {
     use super::{TileChunkCoord, TileChunkSizeError, TileCoord};
+
+    #[test]
+    fn clock_preserves_submillisecond_ticks_and_ignores_invalid_speeds() {
+        let mut clock = super::TileAnimationClock::default();
+        for _ in 0..10 {
+            clock.advance(std::time::Duration::from_micros(100));
+        }
+        for speed in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
+            clock.speed = speed;
+            clock.advance(std::time::Duration::from_secs(1));
+        }
+        assert_eq!(clock.elapsed_ms, 1);
+    }
 
     #[test]
     fn chunk_size_conversion_rejects_zero_and_negative_sizes() {
@@ -193,6 +238,7 @@ pub struct TileSet {
     tile_size: Vec2,
     material: TileSetMaterial,
     atlas: Option<TileAtlasLayout>,
+    pub(crate) animations: Arc<BTreeMap<u32, TileAnimation>>,
 }
 
 impl TileSet {
@@ -202,6 +248,7 @@ impl TileSet {
             tile_size,
             material: TileSetMaterial::default(),
             atlas: None,
+            animations: Arc::default(),
         }
     }
 
@@ -211,6 +258,7 @@ impl TileSet {
             tile_size: atlas.tile_size,
             material: TileSetMaterial::from_image(image),
             atlas: Some(atlas),
+            animations: Arc::default(),
         }
     }
 
@@ -258,6 +306,31 @@ impl TileSet {
     #[must_use]
     pub const fn material(&self) -> &TileSetMaterial {
         &self.material
+    }
+
+    #[must_use]
+    pub fn resolve_animated_tile(&self, tile_id: u32, elapsed_ms: u64) -> u32 {
+        self.animations
+            .get(&tile_id)
+            .map_or(tile_id, |clip| clip.resolve_tile_id(elapsed_ms))
+    }
+
+    /// Frame IDs refer directly to atlas cells. Animations never recurse.
+    pub fn with_tile_animation(
+        mut self,
+        base_tile_id: u32,
+        frames: impl Into<Vec<TileAnimationFrame>>,
+    ) -> Result<Self, TileAnimationError> {
+        let clip = TileAnimation::new(frames)?;
+        if let Some(atlas) = self.atlas {
+            for id in std::iter::once(base_tile_id).chain(clip.frames().iter().map(|f| f.tile_id)) {
+                if atlas.normalized_region(TileIndex(id)).is_none() {
+                    return Err(TileAnimationError::OutsideAtlas(id));
+                }
+            }
+        }
+        Arc::make_mut(&mut self.animations).insert(base_tile_id, clip);
+        Ok(self)
     }
 
     #[must_use]

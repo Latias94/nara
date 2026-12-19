@@ -1,0 +1,176 @@
+use super::*;
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+};
+
+thread_local! {
+    static ALLOCATIONS: Cell<Option<usize>> = const {Cell::new(None)};
+}
+struct CountingAllocator;
+// SAFETY: The test observer only counts allocations on the calling thread. All operations
+// use the system allocator with their original layout and pointer.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|counter| {
+            if let Some(n) = counter.get() {
+                counter.set(Some(n.saturating_add(1)));
+            }
+        });
+        // SAFETY: The layout is the one passed to GlobalAlloc::alloc.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: All allocations above came from System with the same layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+use crate::tilemap::{TileAnimationClock, TileAnimationFrame};
+use nara_render_data::Text2d;
+
+fn camera() -> Camera2d {
+    Camera2d {
+        target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
+        viewport: ViewportRect::new(0, 0, 128, 128),
+        viewport_height: 128.,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn glyph_quads_follow_affine_tint_depth_and_inherited_visibility() {
+    use nara_scene::spatial::Visibility;
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera());
+    let tint = Color::rgba(0.2, 0.3, 0.4, 0.8);
+    let parent = world
+        .spawn(Transform2d {
+            translation: Vec2::new(10., 12.),
+            scale: Vec2::new(2., 3.),
+            rotation: std::f32::consts::FRAC_PI_2,
+            z: 3.,
+        })
+        .id();
+    let entity = world
+        .spawn((
+            Text2d {
+                color: tint,
+                font_size: 8.,
+                layer: 4,
+                sort_key: 2,
+                ..Text2d::new("A B")
+            },
+            ChildOf(parent),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let quads = world.resource::<ExtractedSprites>().as_slice();
+    assert_eq!(quads.len(), 2);
+    for (i, q) in quads.iter().enumerate() {
+        assert_eq!(q.entity, entity);
+        assert_eq!(q.color, tint);
+        assert_eq!((q.layer, q.sort_key, q.world_z), (4, 2, 3.));
+        assert!(
+            q.world_center
+                .abs_diff_eq(Vec2::new(-0.5, 17. + 24. * i as f32), 0.0001)
+        );
+        assert!(q.world_x_axis.abs_diff_eq(Vec2::new(0., 5.), 0.0001));
+        assert!(q.world_y_axis.abs_diff_eq(Vec2::new(-10.5, 0.), 0.0001));
+    }
+    assert_ne!(quads[0].texture_region, quads[1].texture_region);
+    assert_eq!(world.resource::<QueuedSpriteItems>().len(), 2);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(parent)
+        .insert(Visibility::Hidden);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().resource::<ExtractedSprites>().is_empty());
+}
+
+#[test]
+fn animated_cells_keep_chunk_and_queue_storage_while_uvs_advance() {
+    let mut app = sprite_app();
+    let image = nara_asset::allocate_anonymous_handle().unwrap();
+    insert_loaded_image(&mut app, image);
+    let set = nara_asset::allocate_anonymous_handle().unwrap();
+    let mut sets = Assets::<TileSet>::default();
+    let atlas = TileSet::from_image(image, TileAtlasLayout::grid(Vec2::ONE, 4, 1));
+    let frame = |tile_id, duration_ms| TileAnimationFrame {
+        tile_id,
+        duration_ms,
+    };
+    assert!(atlas.clone().with_tile_animation(0, [frame(4, 1)]).is_err());
+    let atlas = atlas
+        .with_tile_animation(0, [frame(1, 5), frame(2, 10)])
+        .unwrap();
+    assert_eq!(atlas.resolve_animated_tile(0, 5), 2);
+    assert_eq!(atlas.resolve_animated_tile(3, 5), 3);
+    sets.insert(set, atlas);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(sets);
+    world.spawn(camera());
+    let mut map = Tilemap::new(Vec2::ONE).with_tileset(set);
+    map.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex(0)));
+    map.set_cell(TileCoord::new(1, 0), TileCell::new(TileIndex(3)));
+    world.spawn(map);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let chunks = Arc::clone(&app.world().resource::<ExtractedSprites>().tilemaps()[0].chunks);
+    let mut storage = None;
+    for (dt, paused, speed, expected) in [
+        (9, false, 0.5, 0.25),
+        (20, true, 1., 0.25),
+        (1, false, 0.5, 0.5),
+        (4, false, 2., 0.5),
+        (1, false, 2., 0.25),
+    ] {
+        {
+            let mut clock = app
+                .world_mut()
+                .unwrap()
+                .resource_mut::<TileAnimationClock>();
+            clock.paused = paused;
+            clock.speed = speed;
+        }
+        app.update_with_delta(Duration::from_millis(dt)).unwrap();
+        let extracted = app.world().resource::<ExtractedSprites>();
+        let map = &extracted.tilemaps()[0];
+        assert!(Arc::ptr_eq(&chunks, &map.chunks));
+        let chunk = chunks.entries.values().next().unwrap();
+        assert_eq!(map.tile_view(chunk, 0).instance.uv.min.x, expected);
+        assert_eq!(map.tile_view(chunk, 1).instance.uv.min.x, 0.75);
+        let queue = app.world().resource::<QueuedSpriteItems>().as_slice();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(*storage.get_or_insert(queue.as_ptr()), queue.as_ptr());
+        assert!(queue[0].tile_chunk.is_none());
+        assert!(queue[1].tile_chunk.is_some());
+        assert_eq!(queue[0].instance.uv.min.x, expected);
+    }
+
+    // Isolate extraction from the scheduler, renderer and inspection-only flattening.
+    use nara_ecs::{IntoSystem, bevy_ecs::system::System as _};
+    let world = app.world_mut().unwrap();
+    let mut requests = IntoSystem::<(), (), _>::into_system(extract::request_textures);
+    let mut extract = IntoSystem::<(), (), _>::into_system(extract_sprites);
+    requests.initialize(world);
+    extract.initialize(world);
+    let mut step = |elapsed_ms| {
+        world.resource_mut::<TileAnimationClock>().elapsed_ms = elapsed_ms;
+        requests.run((), world).unwrap();
+        extract.run((), world).unwrap();
+        let snapshot = world.resource::<ExtractedSprites>();
+        let map = &snapshot.tilemaps()[0];
+        let chunk = map.chunks.entries.values().next().unwrap();
+        map.tile_view(chunk, 0).instance.uv.min.x
+    };
+    step(0);
+    step(5);
+    ALLOCATIONS.set(Some(0));
+    let uvs = [15, 20, 30, 35].map(step);
+    let allocations = ALLOCATIONS.replace(None);
+    assert_eq!(uvs, [0.25, 0.5, 0.25, 0.5]);
+    assert_eq!(allocations, Some(0));
+}

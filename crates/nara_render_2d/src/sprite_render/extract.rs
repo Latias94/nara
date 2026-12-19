@@ -19,7 +19,7 @@ use nara_ecs::{
     },
 };
 use nara_render_core::image::{ImageAsset, ImageExtent, PreparedImageSnapshot};
-use nara_render_data::{Pickable2d, RenderLayers};
+use nara_render_data::{FontAtlas2d, Pickable2d, RenderLayers, Text2d, TextLayout2d};
 use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
 
 use super::tile_chunks::{ExtractedTilemap, TileChunkCache};
@@ -28,6 +28,9 @@ use crate::sprite_render::{
     SpriteInstance, SpriteRenderStats, TextureUvRect,
 };
 
+#[derive(Resource)]
+struct BitmapFont(FontAtlas2d);
+
 #[derive(Debug, Default, Resource)]
 pub(crate) struct ExtractedSpriteScratch {
     sprites: super::types::SpriteSnapshot,
@@ -35,11 +38,13 @@ pub(crate) struct ExtractedSpriteScratch {
     branches: EntityHashSet,
     pending: Vec<Entity>,
     tile_chunks: TileChunkCache,
+    layout: TextLayout2d,
 }
 
 #[derive(QueryData)]
 pub(crate) struct SpriteSource {
     entity: Entity,
+    text: Option<&'static Text2d>,
     sprite: Option<&'static Sprite>,
     tilemap: Option<&'static Tilemap>,
     emitter: Option<(&'static ParticleEmitter2d, &'static ParticleEmitterState2d)>,
@@ -55,6 +60,7 @@ pub(crate) struct SpriteSource {
 
 type SpriteFilter = Or<(
     With<Sprite>,
+    With<Text2d>,
     With<Tilemap>,
     With<ParticleEmitter2d>,
     With<Trail2d>,
@@ -89,25 +95,35 @@ fn needs_sprites(views: Option<&nara_render_core::ExtractedViews>, headless: boo
 
 pub(super) fn request_textures(
     world: &mut nara_ecs::World,
-    mut pending: nara_ecs::Local<std::collections::BTreeSet<nara_asset::AssetProductRef>>,
-) {
+    mut pending: nara_ecs::Local<Vec<nara_asset::AssetProductRef>>,
+    texts: &mut nara_ecs::QueryState<&Text2d>,
+    sprites: &mut nara_ecs::QueryState<&Sprite>,
+    bindings: &mut nara_ecs::QueryState<&Material2dBinding>,
+    tilemaps: &mut nara_ecs::QueryState<&Tilemap>,
+) -> Result<(), BevyError> {
     if !needs_sprites(
         world.get_resource(),
         world.contains_resource::<ExtractSpritesWithoutViews>(),
     ) {
-        return;
+        return Ok(());
+    }
+    if !world.contains_resource::<BitmapFont>() && texts.iter(world).any(|t| t.font.is_none()) {
+        let (font, image) = FontAtlas2d::bitmap_ascii().map_err(BevyError::error)?;
+        world
+            .resource_mut::<Assets<ImageAsset>>()
+            .insert(font.image, image);
+        world.insert_resource(BitmapFont(font));
     }
     pending.clear();
     let mut note = |texture: &TextureRef| {
         pending.extend(texture.product_ref());
     };
-    for sprite in world.query::<&Sprite>().iter(world) {
+    for sprite in sprites.iter(world) {
         sprite.material.texture.iter().for_each(&mut note);
     }
-    for binding in world.query::<&Material2dBinding>().iter(world) {
+    for binding in bindings.iter(world) {
         binding.textures().values().for_each(&mut note);
     }
-    let mut tilemaps = world.query::<&Tilemap>();
     let tilesets = world.get_resource::<Assets<TileSet>>();
     for map in tilemaps.iter(world) {
         let tileset = map
@@ -119,12 +135,15 @@ pub(super) fn request_textures(
             .into_iter()
             .for_each(&mut note);
     }
+    pending.sort_unstable();
+    pending.dedup();
     for &product in pending.iter() {
         let _ = nara_asset::AssetResolver::<ImageAsset>::request(
             world,
             &nara_asset::AssetSlot::product(product),
         );
     }
+    Ok(())
 }
 
 #[derive(SystemParam)]
@@ -132,6 +151,9 @@ pub(crate) struct SpriteAssets<'w> {
     views: Option<Res<'w, nara_render_core::ExtractedViews>>,
     headless: Option<Res<'w, ExtractSpritesWithoutViews>>,
     server: Option<Res<'w, AssetServer>>,
+    fonts: Option<Res<'w, Assets<FontAtlas2d>>>,
+    bitmap: Option<Res<'w, BitmapFont>>,
+    clock: Option<Res<'w, crate::tilemap::TileAnimationClock>>,
     tilesets: Option<Res<'w, Assets<TileSet>>>,
     states: Option<Res<'w, AssetStates>>,
     images: Option<Res<'w, Assets<ImageAsset>>>,
@@ -225,6 +247,7 @@ pub(crate) fn extract_sprites(
         }
         let Ok(SpriteSourceItem {
             sprite,
+            text,
             tilemap,
             trail,
             ramps,
@@ -261,6 +284,37 @@ pub(crate) fn extract_sprites(
         if let Some((trail, state)) = trail {
             extract_trail(scratch, entity, trail, state, ramps, global, style);
         }
+        if let Some(text) = text {
+            let font = match text.font {
+                Some(handle) => assets.fonts.as_ref().and_then(|fonts| fonts.get(handle)),
+                None => assets.bitmap.as_ref().map(|f| &f.0),
+            };
+            if let Some(font) = font {
+                scratch.layout.layout(text, font);
+                scratch.sprites.pin_image(font.image, capture_image);
+                let mut sprite = Sprite::from_image(font.image, Vec2::ONE);
+                sprite.material.tint = text.color;
+                sprite.material.sampler = font.sampler;
+                sprite.layer = text.layer;
+                sprite.sort_key = text.sort_key;
+                for glyph in &scratch.layout.glyphs {
+                    sprite.size = glyph.size;
+                    sprite.texture_region = Some(glyph.region);
+                    let mut quad = extract_sprite(
+                        entity,
+                        &sprite,
+                        glyph.center,
+                        global,
+                        style,
+                        scratch.sprites.len() as u64,
+                    );
+                    quad.pickable = pickable;
+                    scratch.sprites.push(quad);
+                    scratch.stats.extracted_sprites =
+                        scratch.stats.extracted_sprites.saturating_add(1);
+                }
+            }
+        }
         let mut material = None;
         if let Some(binding) = binding.filter(|_| sprite.is_some() || tilemap.is_some()) {
             let Ok(captured) = capture_material(binding.clone(), |handle| {
@@ -276,7 +330,14 @@ pub(crate) fn extract_sprites(
         }
         if let Some(sprite) = sprite {
             let source_order = scratch.sprites.len() as u64;
-            let mut extracted = extract_sprite(entity, sprite, global, style, source_order);
+            let mut extracted = extract_sprite(
+                entity,
+                sprite,
+                sprite.local_center(),
+                global,
+                style,
+                source_order,
+            );
             extracted.pickable = pickable;
             extracted.material_extension = if tilemap.is_some() {
                 material.clone()
@@ -351,6 +412,15 @@ pub(crate) fn extract_sprites(
             layers: style.layers,
             unlit: style.unlit,
             first_sprite,
+            playback: tileset
+                .filter(|set| !set.animations.is_empty())
+                .and_then(|set| {
+                    Some(super::tile_chunks::TilePlayback {
+                        atlas: set.atlas()?,
+                        animations: Arc::clone(&set.animations),
+                        elapsed_ms: assets.clock.as_ref().map_or(0, |c| c.elapsed_ms),
+                    })
+                }),
             material: value,
             material_extension: material,
             layer: tilemap.layer.index,
@@ -503,12 +573,13 @@ fn extract_trail(
 fn extract_sprite(
     entity: Entity,
     sprite: &Sprite,
+    local_center: Vec2,
     global: &GlobalTransform2d,
     style: SourceStyle,
     source_order: u64,
 ) -> ExtractedSprite {
     let affine = global.affine();
-    let center_offset = affine.transform_vector2(sprite.local_center());
+    let center_offset = affine.transform_vector2(local_center);
     let local_x_axis = Vec2::new(sprite.size.x * 0.5, 0.0);
     let local_y_axis = Vec2::new(0.0, sprite.size.y * 0.5);
     let world_x_axis = affine.transform_vector2(local_x_axis);

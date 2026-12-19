@@ -44,6 +44,7 @@ pub(crate) struct CommitOrigins {
 impl CommitOrigins {
     #[cfg(any(
         feature = "wgpu",
+        feature = "a11y",
         all(test, any(feature = "fret-source", feature = "fret-authoring"))
     ))]
     pub(crate) fn record(&mut self, message: MessageId<UiActionEvent>, generation: u64) {

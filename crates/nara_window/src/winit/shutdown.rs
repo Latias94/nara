@@ -21,6 +21,14 @@ impl WinitApp {
         let Some(window_id) = self.nara_windows_by_winit.get(&winit_window_id).copied() else {
             return Ok(EventLoopDirective::None);
         };
+        if let Some(host) = self
+            .runtime
+            .world()
+            .get_non_send::<crate::accessibility::Host>()
+        {
+            // Controlled retirement may never enter another frame to deliver a Closed message.
+            host.0.closed(window_id);
+        }
         let registered = self.owned_window_ids.contains(&window_id);
         let externally_destroyed = if registered {
             self.backend_windows

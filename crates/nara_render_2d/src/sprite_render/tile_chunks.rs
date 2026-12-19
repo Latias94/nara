@@ -198,7 +198,15 @@ pub(super) struct TileChunk {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(super) struct TilePlayback {
+    pub(super) atlas: TileAtlasLayout,
+    pub(super) animations: Arc<BTreeMap<u32, nara_render_data::TileAnimation>>,
+    pub(super) elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct ExtractedTilemap {
+    pub(super) playback: Option<TilePlayback>,
     pub(super) entity: Entity,
     pub(super) layers: RenderLayers,
     pub(super) unlit: bool,
@@ -213,6 +221,7 @@ pub(super) struct ExtractedTilemap {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct TileCellView {
+    pub(super) animated: bool,
     pub(super) source_order: u64,
     pub(super) world_sort_y: f32,
     pub(super) sort_y_from_entity: Option<f32>,
@@ -224,9 +233,21 @@ impl ExtractedTilemap {
     #[inline]
     pub(super) fn tile_view(&self, chunk: &TileChunk, index: usize) -> TileCellView {
         let cell = &chunk.data.cells[index];
-        let instance = chunk.data.geometry[index];
+        let mut instance = chunk.data.geometry[index];
+        let mut animated = false;
+        if let Some(playback) = &self.playback
+            && let Some(clip) = playback.animations.get(&cell.tile.raw())
+        {
+            animated = true;
+            let frame = TileIndex(clip.resolve_tile_id(playback.elapsed_ms));
+            if let Some(uv) = playback.atlas.normalized_region(frame) {
+                instance.uv = TextureUvRect::new(uv.min, uv.size)
+                    .flipped(instance.uv.size.x < 0., instance.uv.size.y < 0.);
+            }
+        }
         let order = chunk.column_starts[column_index(cell.coord)] + usize::from(cell.column_offset);
         TileCellView {
+            animated,
             source_order: self.first_sprite + order as u64,
             world_sort_y: cell.world_sort_y,
             sort_y_from_entity: cell.sort_y_from_entity,

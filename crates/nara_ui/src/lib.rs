@@ -66,9 +66,15 @@ extern crate self as nara_ui;
 #[cfg(feature = "debug-hud")]
 pub use debug_hud::{DebugHudConfig, DebugHudModifiers, DebugHudShortcut, UiDebugHudPlugin};
 #[cfg(feature = "font")]
-pub use font::{FontFace, FontFaceError, FontFaceId, MAX_FONT_CONTAINER_BYTES};
+pub use font::{
+    FontFace, FontFaceError, FontFaceId, MAX_FONT_CONTAINER_BYTES, build_font_atlas_2d,
+};
 #[cfg(feature = "a11y")]
 pub use fret_a11y as a11y;
+#[cfg(feature = "a11y")]
+mod accessibility;
+#[cfg(feature = "a11y")]
+pub use accessibility::UiAccessibilityUpdates;
 #[cfg(any(feature = "runtime", feature = "fret-authoring"))]
 pub use fret_base as base;
 #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]

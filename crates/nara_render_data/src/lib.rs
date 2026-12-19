@@ -51,6 +51,7 @@ pub mod view_geometry;
 )]
 pub struct NotDecalReceiver;
 
+mod bitmap_ascii;
 mod heightfield_sources;
 mod hydrology3d;
 mod layers;
@@ -72,6 +73,10 @@ mod reflection_capture3d;
 mod skeleton2d;
 pub mod software_occluder;
 mod sprite;
+mod text2d;
+mod tile_animation;
+pub use text2d::*;
+pub use tile_animation::*;
 mod surface_accumulation;
 pub mod visibility;
 pub mod visibility_scene;

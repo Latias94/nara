@@ -511,6 +511,278 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
     any(feature = "fret-source", feature = "fret-authoring")
 ))]
 #[test]
+fn window_accessibility_round_trip_and_inactive_fast_path() -> Result<(), BlueprintError> {
+    use nara_app::App;
+    use nara_ecs::{Messages, World};
+    use nara_ui::{Ui, UiAccessibilityUpdates, UiActionEvent, UiPlugin, a11y::accesskit::Role};
+    use nara_window::{
+        WindowAccessibilityAction as Action, WindowAccessibilityEvent, WindowAccessibilityHost,
+        WindowAccessibilityState, WindowId, WindowPlugin, register_accessibility_host,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        time::Duration,
+    };
+    const WINDOW: WindowId = WindowId::PRIMARY;
+    #[derive(Default)]
+    struct Adapter {
+        active: Cell<bool>,
+        focused: Cell<bool>,
+        requests: RefCell<Vec<WindowAccessibilityEvent>>,
+        nodes: RefCell<Vec<(Role, u64)>>,
+    }
+    struct Host(Rc<Adapter>);
+    impl WindowAccessibilityHost for Host {
+        fn focused(&self, window: WindowId, focused: bool) {
+            assert_eq!(window, WINDOW);
+            self.0.focused.set(focused);
+        }
+        fn poll(&self, state: &mut WindowAccessibilityState) {
+            state.set_active(WINDOW, self.0.active.get());
+            for event in self.0.requests.borrow_mut().drain(..) {
+                assert!(state.push(event));
+            }
+        }
+        fn flush(&self, world: &World) {
+            for (window, update) in &world.resource::<UiAccessibilityUpdates>().updates {
+                assert_eq!(*window, WINDOW);
+                for (node_id, node) in &update.nodes {
+                    self.0.nodes.borrow_mut().push((node.role(), node_id.0));
+                }
+            }
+        }
+    }
+    let mut app = App::new();
+    app.add_plugins((
+        nara_asset::AssetPlugin,
+        nara_input::InputPlugin,
+        WindowPlugin::default(),
+        UiPlugin,
+    ))
+    .unwrap();
+    let mut doc = UiDocument::new(blueprint(SOURCE)?, "Hud")?;
+    let path = doc.data_mut().path("callsign");
+    assert!(doc.data_mut().set(path, UiValue::Str("Beacon".into())));
+    doc.prepare(metrics(), 1., 0.)?;
+    let input = doc.tree().find_by_key(doc.root(), "callsign").unwrap();
+    let adapter = Rc::new(Adapter::default());
+    let world = app.world_mut().unwrap();
+    register_accessibility_host(world, Host(adapter.clone()));
+    let ui = world.non_send_mut::<Ui>().mount_overlay(doc);
+    nara_window::push_window_event(
+        world,
+        nara_window::WindowEvent::Focused {
+            window_id: WINDOW,
+            focused: true,
+        },
+    );
+    let tick = |app: &mut App| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    };
+    tick(&mut app);
+    assert!(adapter.focused.get());
+    assert_eq!(
+        app.world()
+            .resource::<UiAccessibilityUpdates>()
+            .projected_documents,
+        0
+    );
+    assert!(adapter.nodes.borrow().is_empty());
+    adapter.active.set(true);
+    tick(&mut app);
+    assert_eq!(
+        app.world()
+            .resource::<UiAccessibilityUpdates>()
+            .projected_documents,
+        1
+    );
+    let lookup = |role| {
+        adapter
+            .nodes
+            .borrow()
+            .iter()
+            .find(|(r, _)| *r == role)
+            .unwrap()
+            .1
+    };
+    let button = lookup(Role::Button);
+    let field = lookup(Role::TextInput);
+    let request = |node_id, action| {
+        adapter
+            .requests
+            .borrow_mut()
+            .push(WindowAccessibilityEvent {
+                window: WINDOW,
+                node_id,
+                action,
+            })
+    };
+    request(button, Action::Click);
+    request(field, Action::Focus);
+    request(field, Action::SetValue("Nova".into()));
+    tick(&mut app);
+    let events: Vec<_> = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Messages<UiActionEvent>>()
+        .drain()
+        .collect();
+    assert!(
+        events.iter().any(|e| e.ui == ui
+            && e.name.as_deref() == Some("hud.pulse")
+            && matches!(e.action, UiAction::Trigger { .. })),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.ui == ui
+                && event.name.as_deref() == Some("callsign")
+                && matches!(
+                    &event.action, UiAction::SetPath {
+                        mode: EditMode::Absolute(UiValue::Str(value)), ..
+                    } if value.as_ref() == "Nova"
+                )
+        }),
+        "{events:?}"
+    );
+    {
+        let document = app.world().non_send::<Ui>().document(ui).unwrap();
+        assert_eq!(document.tree().focused(), Some(input));
+        assert_eq!(document.tree().text_edit(input).unwrap().draft(), "Nova");
+    }
+    adapter.active.set(false);
+    adapter.nodes.borrow_mut().clear();
+    tick(&mut app);
+    assert_eq!(
+        app.world()
+            .resource::<UiAccessibilityUpdates>()
+            .projected_documents,
+        0
+    );
+    assert!(adapter.nodes.borrow().is_empty());
+    adapter.active.set(true);
+    request(button, Action::Click);
+    tick(&mut app);
+    assert_ne!(lookup(Role::Button), button);
+    assert!(app.world().resource::<Messages<UiActionEvent>>().is_empty());
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "a11y",
+    any(feature = "fret-source", feature = "fret-authoring")
+))]
+#[test]
+fn accessibility_routes_only_live_grafts_in_the_target_window() -> Result<(), BlueprintError> {
+    use nara_app::App;
+    use nara_ecs::Messages;
+    use nara_render_core::RenderTarget;
+    use nara_ui::{
+        Ui, UiAccessibilityUpdates, UiActionEvent, UiPlugin, UiSurfaceMode,
+        a11y::accesskit::{Role, TreeId},
+    };
+    use nara_window::{
+        WindowAccessibilityAction, WindowAccessibilityEvent, WindowAccessibilityState, WindowId,
+    };
+    let mut app = App::new();
+    app.add_plugins((nara_asset::AssetPlugin, nara_input::InputPlugin, UiPlugin))
+        .unwrap();
+    let first = WindowId::PRIMARY;
+    let second = WindowId::new(2);
+    let make = || -> Result<UiDocument, BlueprintError> {
+        let mut doc = UiDocument::new(blueprint(SOURCE)?, "Hud")?;
+        doc.prepare(metrics(), 1.5, 0.)?;
+        Ok(doc)
+    };
+    let world = app.world_mut().unwrap();
+    let upper = {
+        let mut ui = world.non_send_mut::<Ui>();
+        ui.mount_overlay(make()?);
+        ui.mount(
+            make()?,
+            UiSurfaceMode::ScreenOverlay {
+                target: RenderTarget::Window(second),
+            },
+        );
+        ui.mount_overlay(make()?)
+    };
+    for window in [first, second] {
+        world
+            .resource_mut::<WindowAccessibilityState>()
+            .set_active(window, true);
+    }
+    let tick = |app: &mut App| {
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    };
+    tick(&mut app);
+    let out = app.world().resource::<UiAccessibilityUpdates>();
+    assert_eq!(out.projected_documents, 3);
+    let root = out
+        .updates
+        .iter()
+        .find(|(window, u)| *window == first && u.tree_id == TreeId::ROOT && u.tree.is_some())
+        .unwrap();
+    assert_eq!(root.1.nodes[0].1.children().len(), 2);
+    let buttons: Vec<_> = out
+        .updates
+        .iter()
+        .filter(|(w, _)| *w == first)
+        .flat_map(|(_, update)| {
+            update
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::Button)
+                .map(|(id, _)| id.0)
+        })
+        .collect();
+    assert_eq!(buttons.len(), 2);
+    let click = |app: &mut App, window| {
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<WindowAccessibilityState>()
+                .push(WindowAccessibilityEvent {
+                    window,
+                    node_id: buttons[1],
+                    action: WindowAccessibilityAction::Click
+                })
+        );
+    };
+    click(&mut app, second);
+    click(&mut app, first);
+    tick(&mut app);
+    let world = app.world_mut().unwrap();
+    assert_eq!(
+        world
+            .resource_mut::<Messages<UiActionEvent>>()
+            .drain()
+            .map(|e| e.ui)
+            .collect::<Vec<_>>(),
+        [upper]
+    );
+    world.non_send_mut::<Ui>().unmount(upper).unwrap();
+    click(&mut app, first);
+    tick(&mut app);
+    assert!(app.world().resource::<Messages<UiActionEvent>>().is_empty());
+    let out = app.world().resource::<UiAccessibilityUpdates>();
+    assert_eq!(out.projected_documents, 2);
+    assert!(out.updates.iter().any(|(w, update)| {
+        *w == first
+            && update.tree_id == TreeId::ROOT
+            && update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::Window && node.children().len() == 1)
+    }));
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "a11y",
+    any(feature = "fret-source", feature = "fret-authoring")
+))]
+#[test]
 fn accesskit_projects_and_activates_a_base_button() -> Result<(), BlueprintError> {
     use fret_a11y::{
         Accessibility, GraftTarget,

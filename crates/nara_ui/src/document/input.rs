@@ -222,6 +222,13 @@ impl UiDocument {
             .unwrap_or_default()
     }
 
+    #[cfg(feature = "a11y")]
+    pub(crate) fn accessibility_scale(&self) -> Option<f64> {
+        self.inner
+            .prepared
+            .map(|input| f64::from(input.scale_factor()))
+    }
+
     /// Projects the prepared document for an active AccessKit adapter.
     #[cfg(feature = "a11y")]
     pub fn accessibility_updates(

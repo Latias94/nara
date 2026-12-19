@@ -32,6 +32,7 @@ mod gameplay;
 #[cfg(feature = "shader-reflect")]
 mod material;
 mod parallax;
+mod text_and_animation;
 mod tile_chunks;
 mod visibility;
 
