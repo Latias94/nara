@@ -195,6 +195,11 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         None
     }
 
+    #[cfg(feature = "cooked-portable")]
+    fn segment_id(&self, _reference: AssetProductRef) -> Option<crate::cooked::SegmentId> {
+        None
+    }
+
     /// Associates a mount's pins with an evictable cache. Keep a weak reference so replacing
     /// the mounted source expires the registration even if the byte cache is retained.
     fn attach_lease_registry(&self, _leases: &Arc<AssetLeaseRegistry>) {}

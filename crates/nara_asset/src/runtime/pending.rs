@@ -51,6 +51,10 @@ impl AssetServer {
         self.runtime.source_generation
     }
 
+    pub(crate) fn runtime_source(&self) -> Option<&crate::RuntimeAssetSource> {
+        self.runtime.source.as_ref()
+    }
+
     /// Requests a persistent UUID and returns its typed handle immediately. Decode errors are
     /// available through [`AssetStates`] after `TaskUpdate` publishes the result.
     pub fn load_id<T: Asset>(&mut self, id: AssetId) -> Result<Handle<T>, AssetError> {

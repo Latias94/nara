@@ -1,6 +1,8 @@
 //! Typed asset handles and stores, code-first loading, and authored asset references.
 
 mod alpha;
+#[cfg(feature = "runtime")]
+mod asset_set;
 mod asset_slot;
 mod assets;
 pub mod authoring_refs;
@@ -62,6 +64,11 @@ pub mod web {
 pub mod watch;
 
 pub use alpha::{AlphaMode, BlendMode};
+#[cfg(feature = "runtime")]
+pub use asset_set::{
+    AssetDependencyImportance, AssetSetAttempt, AssetSetBlockingPath, AssetSetBlockingReason,
+    AssetSetDependencyFilter, AssetSetLease, AssetSetRequest, AssetSetStatus, AssetSetTracker,
+};
 pub use asset_slot::{AssetResolution, AssetResolutionState, AssetSlot};
 #[cfg(feature = "runtime")]
 pub use asset_slot::{AssetResolver, AssetSnapshots};

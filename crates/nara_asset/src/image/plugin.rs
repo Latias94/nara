@@ -1,4 +1,6 @@
-use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{
+    App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
+};
 
 use crate::{ASSET_PLUGIN_ID, AssetAppExt};
 
@@ -11,6 +13,7 @@ pub struct ImagePlugin;
 pub const IMAGE_PLUGIN_ID: PluginId = PluginId::new("nara.image");
 pub const IMAGE_PLUGIN_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(IMAGE_PLUGIN_ID, PluginCategory::Asset)
+        .with_rollback_compatibility(RollbackCompatibility::Deterministic)
         .requires_plugins(&[ASSET_PLUGIN_ID]);
 
 impl Plugin for ImagePlugin {

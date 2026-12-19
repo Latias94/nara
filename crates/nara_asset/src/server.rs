@@ -496,9 +496,11 @@ impl AssetServer {
     /// proves catalogue association only; the original asset storage owns its resident value.
     #[must_use]
     pub fn get_product_handle<T: 'static>(&self, reference: AssetProductRef) -> Option<Handle<T>> {
-        self.products
-            .get(&reference)
-            .and_then(|id| self.get_handle(*id))
+        self.get_handle(self.product_handle_id(reference)?)
+    }
+
+    pub(crate) fn product_handle_id(&self, reference: AssetProductRef) -> Option<AssetHandleId> {
+        self.products.get(&reference).copied()
     }
 
     #[must_use]

@@ -9,7 +9,7 @@ use std::{
 use nara_app::tasks::{Task, block_on, io_pool};
 use nara_app::{
     App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
-    PluginShutdownContext,
+    PluginShutdownContext, RollbackCompatibility,
 };
 use nara_core::AssetId;
 use nara_ecs::{
@@ -45,6 +45,9 @@ impl Plugin for ProjectImportWatchPlugin {
     fn declaration() -> &'static PluginDeclaration {
         static DECLARATION: PluginDeclaration =
             PluginDeclaration::new(PROJECT_IMPORT_WATCH_PLUGIN_ID, PluginCategory::Asset)
+                .with_rollback_compatibility(RollbackCompatibility::Incompatible {
+                    reason: "Project reimports depend on live files and worker completion",
+                })
                 .requires_plugins(&[ASSET_PLUGIN_ID]);
         &DECLARATION
     }

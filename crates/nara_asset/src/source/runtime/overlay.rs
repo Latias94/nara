@@ -107,6 +107,14 @@ impl RuntimeAssetBackend for ProductOverlay {
         self.primary.backend().mode()
     }
 
+    #[cfg(feature = "cooked-portable")]
+    fn segment_id(&self, reference: AssetProductRef) -> Option<crate::cooked::SegmentId> {
+        if self.overrides.contains_key(&reference) {
+            return None;
+        }
+        self.source_for_kind(reference).ok()?.segment_id(reference)
+    }
+
     fn residency_generation(&self) -> Option<u64> {
         let primary = self.primary.backend().residency_generation()?;
         match &self.fallback {
@@ -371,6 +379,17 @@ mod distribution {
     impl RuntimeAssetBackend for OverlayAssetBackend {
         fn mode(&self) -> RuntimeAssetMode {
             self.base.backend().mode()
+        }
+
+        fn segment_id(&self, reference: AssetProductRef) -> Option<crate::cooked::SegmentId> {
+            self.lookup(reference, |backend| {
+                if let AssetResidency::Missing(key) = backend.residency(reference, None) {
+                    return Err(AssetLoadError::NotFound { reference: key });
+                }
+                Ok(backend.segment_id(reference))
+            })
+            .ok()
+            .flatten()
         }
 
         fn read_asset(

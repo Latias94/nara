@@ -11,7 +11,7 @@ use std::{
 
 use nara_app::{
     App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
-    PluginShutdownContext,
+    PluginShutdownContext, RollbackCompatibility,
 };
 use nara_ecs::{Res, ResMut, Resource, bevy_ecs::error::Result};
 use notify::{
@@ -411,6 +411,9 @@ pub struct AssetWatchPlugin;
 pub const ASSET_WATCH_PLUGIN_ID: PluginId = PluginId::new("nara.asset-watch");
 pub const ASSET_WATCH_PLUGIN_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(ASSET_WATCH_PLUGIN_ID, PluginCategory::Asset)
+        .with_rollback_compatibility(RollbackCompatibility::Incompatible {
+            reason: "Image reloads depend on live filesystem events",
+        })
         .requires_plugins(&[IMAGE_PLUGIN_ID]);
 
 impl Plugin for AssetWatchPlugin {
