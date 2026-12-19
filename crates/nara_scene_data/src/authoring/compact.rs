@@ -53,7 +53,7 @@ impl<'a> Schemas<'a> {
     }
 }
 
-pub(super) fn decode_component(
+pub(crate) fn decode_component(
     raw: &RawRon,
     schema: &ComponentSchema,
     assets: &Assets,

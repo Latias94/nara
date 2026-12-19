@@ -1,5 +1,8 @@
 use manager::ReloadScene;
-use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{
+    App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    RollbackCompatibility,
+};
 use nara_asset::{
     AssetLoadError, AssetLoadSet, AssetProductRef, AssetReloaded, AssetServer, AssetStates, Assets,
     LoadState, ProjectReloadBatch, ProjectReloadCommit, ProjectReloadConsumer,
@@ -82,6 +85,9 @@ impl Plugin for SceneHotReloadPlugin {
             PluginId::new("nara.scene-hot-reload"),
             PluginCategory::Runtime,
         )
+        .with_rollback_compatibility(RollbackCompatibility::Incompatible {
+            reason: "External asset edits can replace live scenes between ticks",
+        })
         .requires_plugins(&[SCENE_PLUGIN_ID]);
         &DECLARATION
     }

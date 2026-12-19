@@ -6,7 +6,19 @@ pub const MAX_SOURCE_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 mod animation_targets;
 #[cfg(feature = "authoring")]
-pub mod authoring;
+#[path = "."]
+mod documents {
+    pub mod authoring;
+}
+
+/// Compact source documents and schema migration transactions.
+#[cfg(feature = "authoring")]
+pub mod authoring {
+    pub mod migration;
+
+    pub use crate::documents::authoring::*;
+    pub use migration::*;
+}
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod components;
 mod easing;

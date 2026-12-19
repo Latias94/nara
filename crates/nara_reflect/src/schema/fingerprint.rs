@@ -24,7 +24,6 @@ impl ComponentSchema {
     }
 
     /// Hashes the Postcard schema for column compatibility.
-    #[cfg(feature = "postcard")]
     #[must_use]
     pub fn postcard_schema_hash(&self) -> SchemaHash {
         let mut hasher = blake3::Hasher::new();

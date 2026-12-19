@@ -1,4 +1,6 @@
-use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{
+    App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
+};
 use nara_ecs::{Component, Resource, World};
 
 use crate::{
@@ -7,7 +9,8 @@ use crate::{
 
 pub const COMPONENT_REGISTRY_PLUGIN_ID: PluginId = PluginId::new("nara.reflect.registry");
 pub const COMPONENT_REGISTRY_PLUGIN_DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(COMPONENT_REGISTRY_PLUGIN_ID, PluginCategory::Core);
+    PluginDeclaration::new(COMPONENT_REGISTRY_PLUGIN_ID, PluginCategory::Core)
+        .with_rollback_compatibility(RollbackCompatibility::Deterministic);
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ComponentRegistryPlugin;

@@ -8,6 +8,8 @@ mod compact_float_defaults;
 mod cooked;
 #[cfg(feature = "authoring")]
 mod dynamic_map;
+#[cfg(feature = "cook")]
+mod migration;
 mod pool;
 #[cfg(feature = "authoring")]
 mod prefab;

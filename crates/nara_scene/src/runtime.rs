@@ -11,7 +11,10 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
 };
 
-use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{
+    App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    RollbackCompatibility,
+};
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetError,
     AssetLoadContext, AssetLoadSet, AssetLoader, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
@@ -534,9 +537,14 @@ pub const SCENE_PLUGIN_ID: PluginId = PluginId::new("nara.scene");
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub struct SceneUpdateSet;
 
-const DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(SCENE_PLUGIN_ID, PluginCategory::Runtime)
-        .requires_plugins(&[ASSET_PLUGIN_ID, COMPONENT_REGISTRY_PLUGIN_ID]);
+const DECLARATION: PluginDeclaration = PluginDeclaration::new(
+    SCENE_PLUGIN_ID,
+    PluginCategory::Runtime,
+)
+.with_rollback_compatibility(RollbackCompatibility::Incompatible {
+    reason: "Scene activation depends on asynchronous asset readiness and changes world topology",
+})
+.requires_plugins(&[ASSET_PLUGIN_ID, COMPONENT_REGISTRY_PLUGIN_ID]);
 
 impl Plugin for ScenePlugin {
     fn declaration() -> &'static PluginDeclaration {
