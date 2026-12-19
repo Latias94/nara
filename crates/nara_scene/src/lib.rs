@@ -8,9 +8,11 @@ pub mod cook;
 #[cfg(feature = "cooked")]
 pub mod cooked;
 mod pool;
+mod reparent;
 #[cfg(feature = "cooked")]
 use nara_scene_data::prefab_identity;
 pub use pool::{EntityPool, EntityPoolConfig, PoolKey, PoolStats};
+pub use reparent::{ReparentError, detach_parent_in_place, set_parent_in_place};
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "authoring")]
@@ -22,6 +24,7 @@ pub use nara_scene_data::render_assets;
 pub use nara_scene_data::spline;
 pub use spline::{Spline2d, Spline3d};
 pub mod spatial {
+    pub use crate::reparent::*;
     pub use nara_scene_data::spatial::*;
 
     use nara_ecs::{Entity, World};
@@ -58,7 +61,10 @@ pub use spatial::{
 #[cfg(feature = "runtime")]
 mod partition;
 #[cfg(feature = "runtime")]
-pub use partition::{WorldPartitionBudget, WorldPartitionPlugin, WorldPartitionState};
+pub use partition::{
+    PartitionResidencyBudget, PartitionResidencyStats, WorldPartitionBudget, WorldPartitionPlugin,
+    WorldPartitionState,
+};
 pub use spatial::{
     StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldPartitionBounds3d,
     WorldPartitionCell, WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
@@ -73,11 +79,11 @@ pub use runtime::tilemap::{ResolveTilemapAssets, TilemapAsset, install_tilemap_r
 #[cfg(feature = "runtime")]
 pub use runtime::{
     LiveEntityAddress, PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions,
-    PrefabMember, PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome,
-    RegisterSceneComponent, SCENE_PLUGIN_ID, SceneAsset, SceneAssetError, SceneAssetLoader,
-    SceneDependencyKinds, SceneEntityRef, SceneError, SceneEvent, SceneInstanceId,
-    SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager, SceneMember,
-    ScenePlugin, ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome,
+    PrefabMember, PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder,
+    PrefabSpawnOutcome, RegisterSceneComponent, SCENE_PLUGIN_ID, SceneAsset, SceneAssetError,
+    SceneAssetLoader, SceneDependencyKinds, SceneEntityRef, SceneError, SceneEvent,
+    SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager,
+    SceneMember, ScenePlugin, ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome,
     SceneTransition, SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind,
     SceneTransitionPhase, SceneTransitionRequest, SceneUpdateSet, bridge,
     instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
@@ -97,6 +103,7 @@ pub mod prelude {
     #[cfg(feature = "cooked")]
     pub use crate::cooked::{CookedRegistry, CookedScene};
     pub use crate::pool::{EntityPool, EntityPoolConfig, PoolKey, PoolStats};
+    pub use crate::reparent::*;
     pub use crate::spatial::{
         GlobalTransform2d, GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform2d,
         Transform3d,
@@ -104,7 +111,8 @@ pub mod prelude {
     pub use crate::{DespawnAfter, EntityIdentity, Name, SpatialDiscontinuity, Tags, Visibility};
     #[cfg(feature = "runtime")]
     pub use crate::{
-        PrefabAsset, RegisterSceneComponent, SceneAsset, SceneEntityRef, SceneError, SceneEvent,
+        PartitionResidencyBudget, PartitionResidencyStats, PrefabAsset, PrefabSpawnBuilder,
+        RegisterSceneComponent, SceneAsset, SceneEntityRef, SceneError, SceneEvent,
         SceneInstanceId, SceneManager, SceneMember, ScenePlugin, WorldPartitionBudget,
         load_scene_path, switch_scene_path, switch_scene_path_sync, switch_scene_sync,
     };

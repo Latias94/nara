@@ -38,14 +38,15 @@ pub use hot_reload::{SceneHotReloadEvent, SceneHotReloadPlugin};
 pub(crate) use manager::SceneRetryStamp;
 pub use manager::{
     LiveEntityAddress, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
-    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, SceneEntityRef, SceneError,
-    SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState,
-    SceneManager, SceneMember, ScenePreloadId, SceneSpawnOptions, SceneSpawnOutcome,
-    SceneTransition, SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind,
-    SceneTransitionPhase, SceneTransitionRequest, instantiate_prefab_asset_sync,
-    instantiate_prefab_sync, instantiate_scene_asset_sync, instantiate_scene_sync, load_scene_path,
-    switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_path,
-    switch_scene_path_sync, switch_scene_sync,
+    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder, PrefabSpawnOutcome, SceneEntityRef,
+    SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress,
+    SceneLoadState, SceneManager, SceneMember, ScenePreloadId, SceneSpawnOptions,
+    SceneSpawnOutcome, SceneTransition, SceneTransitionClock, SceneTransitionEvent,
+    SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
+    instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
+    instantiate_scene_sync, load_scene_path, switch_scene_asset_sync,
+    switch_scene_asset_sync_with_options, switch_scene_path, switch_scene_path_sync,
+    switch_scene_sync,
 };
 pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
 

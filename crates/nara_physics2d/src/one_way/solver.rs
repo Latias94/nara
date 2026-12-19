@@ -51,7 +51,7 @@ pub(super) fn intersects_parts(
 
 pub(crate) struct OneWayPhysicsHooks<'a> {
     pub(crate) state: &'a OneWayState,
-    pub(crate) passes: &'a BTreeMap<Entity, &'a OneWayPassThrough2d>,
+    pub(crate) passes: &'a (dyn Fn(Entity) -> Option<&'a OneWayPassThrough2d> + Send + Sync),
     pub(crate) dt: f32,
 }
 
@@ -256,10 +256,7 @@ impl OneWayPhysicsHooks<'_> {
 
     fn requested(&self, pair: &OneWayPair<'_>) -> Option<&OneWayPassThrough2d> {
         let (body, platform) = pair.entities();
-        self.passes
-            .get(&body)
-            .copied()
-            .filter(|pass| pass.ignores(platform))
+        (self.passes)(body).filter(|pass| pass.ignores(platform))
     }
 }
 

@@ -362,6 +362,27 @@ fn tiny_segments_charge_exact_catalog_sizes() {
         backend.budget_used(SegmentMemory::ResidentOutput),
         limit - output_bytes(b"!")
     );
+    let policy = crate::AssetResidencyPolicy {
+        count: Some((4, 2)),
+        ..Default::default()
+    };
+    assert_eq!(backend.maintain_residency(policy).resident_count, 5);
+    let mut touch = std::pin::pin!(backend.request_segment(SegmentId(2), &cancel));
+    assert_eq!(poll(touch.as_mut()), Poll::Ready(Ok(())));
+    let stats = backend.maintain_residency(policy);
+    assert_eq!(
+        (
+            stats.resident_count,
+            stats.evicted_count,
+            stats.pinned_count
+        ),
+        (2, 3, 1)
+    );
+    assert_eq!(
+        backend.budget_used(SegmentMemory::ResidentOutput),
+        output_bytes(b"") + output_bytes(b"!")
+    );
+    assert!(backend.evict_segment(SegmentId(2)));
 }
 
 #[test]

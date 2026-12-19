@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{Arc, Weak},
 };
 
@@ -350,10 +350,10 @@ impl PhysicsWorld2d {
         }
     }
 
-    fn step_native(
-        &mut self,
+    fn step_native<'a>(
+        &'a mut self,
         dt: f32,
-        passes: &BTreeMap<Entity, &OneWayPassThrough2d>,
+        passes: &'a (dyn Fn(Entity) -> Option<&'a OneWayPassThrough2d> + Send + Sync),
         events: &impl rapier2d::pipeline::EventHandler,
     ) {
         let hooks = OneWayPhysicsHooks {

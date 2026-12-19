@@ -29,7 +29,11 @@ pub use model::{export_mesh_to_glb, export_scene_to_glb};
 #[cfg(feature = "runtime")]
 mod plugin;
 mod reference;
+mod residency;
 mod revision;
+pub use residency::{
+    AssetResidencyEntry, AssetResidencyPolicy, AssetResidencyStats, AssetResidencyTracker,
+};
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
@@ -158,7 +162,8 @@ pub mod prelude {
     };
     pub use crate::{
         Asset, AssetError, AssetEvent, AssetEventKind, AssetEvents, AssetId, AssetPath,
-        AssetPathScope, AssetProductRef, AssetRef, AssetRefExt, AssetReferenceDemand, AssetServer,
+        AssetPathScope, AssetProductRef, AssetRef, AssetRefExt, AssetReferenceDemand,
+        AssetResidencyPolicy, AssetResidencyStats, AssetResidencyTracker, AssetServer,
         AssetSourcePath, AssetStates, Assets, Handle, ImportedProductId, LoadState, NpakEntryKind,
     };
     #[cfg(feature = "authoring")]

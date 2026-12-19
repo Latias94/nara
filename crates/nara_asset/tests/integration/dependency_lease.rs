@@ -492,6 +492,44 @@ mod runtime {
     }
 
     #[test]
+    fn budget_rechecks_lease_before_removing_typed_product_and_graph_edges() {
+        let [owner, other] = [1, 2].map(product);
+        let mut app = App::new();
+        app.add_plugin(AssetPlugin).unwrap();
+        app.register_asset_loader(Loader(hard(other))).unwrap();
+        app.set_asset_source(RuntimeAssetSource::new(PayloadBackend {
+            owner,
+            imported: other,
+            reject: false,
+        }))
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        let handle = load_asset_product_sync::<u8>(world, owner).unwrap();
+        let mut tracker = nara_asset::AssetResidencyTracker::default();
+        let policy = nara_asset::AssetResidencyPolicy {
+            count: Some((0, 0)),
+            ..Default::default()
+        };
+        tracker.touch(owner, 0, 1, false);
+        let lease = world.resource::<AssetServer>().acquire_lease(owner);
+        tracker.evict_assets::<u8>(world, 1, policy).unwrap();
+        assert!(world.resource::<Assets<u8>>().contains(handle));
+        assert_eq!(tracker.stats().evicted_count, 0);
+        drop(lease);
+        tracker.evict_assets::<u8>(world, 2, policy).unwrap();
+        assert!(!world.resource::<Assets<u8>>().contains(handle));
+        assert_eq!(tracker.stats().evicted_bytes, 1);
+        assert!(
+            world
+                .resource::<AssetServer>()
+                .dependency_graph()
+                .dependencies_of(owner)
+                .is_empty()
+        );
+        assert_eq!(load_asset_product_sync::<u8>(world, owner).unwrap(), handle);
+    }
+
+    #[test]
     fn eviction_flushes_lease_acquisition_before_checking_the_registry() {
         #[derive(Resource)]
         struct HeldLease(AssetLease);
@@ -899,6 +937,13 @@ mod cooked {
         assert!(!source.is_resident(later, Some(NpakEntryKind::Image)));
         assert_eq!(backend.budget_used(SegmentMemory::ResidentOutput), output);
         assert!(!backend.evict_segment(segment));
+        let policy = nara_asset::AssetResidencyPolicy {
+            bytes: Some((0, 0)),
+            ..Default::default()
+        };
+        backend.maintain_residency(policy);
+        let stats = backend.maintain_residency(policy);
+        assert_eq!((stats.pinned_count, stats.resident_bytes), (1, output));
         drop(lease);
         assert!(backend.evict_segment(segment));
         assert_eq!(backend.budget_used(SegmentMemory::ResidentOutput), 0);

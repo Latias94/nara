@@ -38,8 +38,8 @@ mod transition;
 use dependencies::{Prefetches, SceneDependencies, SceneLease};
 pub use prefab::{
     PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
-    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, instantiate_prefab_asset_sync,
-    instantiate_prefab_sync,
+    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder, PrefabSpawnOutcome,
+    instantiate_prefab_asset_sync, instantiate_prefab_sync,
 };
 pub(crate) use preload::SceneRetryStamp;
 use preload::{Preload, PreloadStamp, Progress};
@@ -273,6 +273,8 @@ pub enum SceneEvent {
 
 #[derive(Debug, Error)]
 pub enum SceneError {
+    #[error("invalid prefab root override: {0}")]
+    InvalidPrefabOverride(&'static str),
     #[error("install ScenePlugin before loading scenes")]
     MissingPlugin,
     #[error("mount a runtime asset source before loading a scene by path")]

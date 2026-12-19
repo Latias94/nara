@@ -272,6 +272,11 @@ pub enum PluginError {
     MessageCadenceConflict { message: &'static str },
     #[error("state {state} is already registered on a different update cadence")]
     StateCadenceConflict { state: &'static str },
+    #[error("invalid state registration for {state}: {reason}")]
+    InvalidStateRegistration {
+        state: &'static str,
+        reason: &'static str,
+    },
     #[error("plugin {plugin} failed to initialize: {message}")]
     SetupFailed { plugin: PluginId, message: String },
     #[error("plugin {plugin} failed to register component {component}: {message}")]
