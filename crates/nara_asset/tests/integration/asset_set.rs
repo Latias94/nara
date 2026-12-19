@@ -160,7 +160,7 @@ fn dress_up_set_keeps_last_usable_revision_through_failed_refresh() {
         load(world, 1);
         load(world, 2);
         assert!(load_asset_product_sync::<u8>(world, product(3)).is_err());
-        graph(world.resource_mut::<AssetServer>());
+        graph(&mut world.resource_mut::<AssetServer>());
     }
 
     let request = AssetSetRequest::new([id(1)]).with_optional_asset(id(4));
@@ -226,7 +226,9 @@ fn dress_up_set_keeps_last_usable_revision_through_failed_refresh() {
     assert_eq!(recovered.usable_revision, Some(revision + 1));
     assert!(!recovered.stale);
 
-    let second = tracker.subscribe(AssetSetRequest::new([id(1)]));
+    let second = tracker.subscribe(
+        AssetSetRequest::new([id(1)]).with_optional_dependency_kind(AssetDependencyKind::Weak),
+    );
     tracker.poll_all(
         app.world().resource::<AssetServer>(),
         app.world().resource::<AssetStates>(),
