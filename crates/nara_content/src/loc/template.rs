@@ -95,12 +95,15 @@ fn walk<'a>(
             .split_once('}')
             .ok_or_else(|| invalid("unclosed '{'"))?;
         let mut bytes = name.bytes();
-        if !bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            return Err(invalid("expected a placeholder identifier"));
+        let valid = match bytes.next() {
+            Some(b'0'..=b'9') => bytes.all(|b| b.is_ascii_digit()),
+            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_') => {
+                bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid("expected a placeholder identifier or index"));
         }
         visit(Token::Placeholder(name))?;
         rest = remaining;

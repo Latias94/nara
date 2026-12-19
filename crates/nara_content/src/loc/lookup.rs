@@ -269,11 +269,11 @@ pub struct LocalizationAuditReport {
 pub struct LocaleAudit {
     pub missing_keys: Vec<String>,
     pub extra_keys: Vec<String>,
-    pub placeholder_mismatches: Vec<PlaceholderMismatch>,
+    pub placeholder_mismatches: Vec<FormPlaceholderMismatch>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlaceholderMismatch {
+pub struct FormPlaceholderMismatch {
     pub key: String,
     /// The target form used after falling back to `Other`, or `None` for plain text.
     pub category: Option<PluralCategory>,
@@ -285,7 +285,7 @@ pub struct PlaceholderMismatch {
     pub actual: BTreeSet<String>,
 }
 
-fn audit_catalog(
+pub(super) fn audit_catalog(
     catalog: &LocalizationCatalog,
     reference: Option<&LocalizationCatalog>,
 ) -> LocaleAudit {
@@ -321,7 +321,7 @@ fn audit_catalog(
             let expected = template::placeholders(reference_text);
             let actual = template::placeholders(text);
             if expected != actual {
-                audit.placeholder_mismatches.push(PlaceholderMismatch {
+                audit.placeholder_mismatches.push(FormPlaceholderMismatch {
                     key: key.clone(),
                     category,
                     reference_category,

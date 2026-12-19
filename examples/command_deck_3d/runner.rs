@@ -8,7 +8,8 @@ use std::{path::Path, time::Duration};
 
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 const FRAMES: u64 = 60;
-const APPEARANCE_UPLOAD_BYTES: usize = 640_000;
+// One vec4 for custom data and one for color in the GPU appearance stream.
+const APPEARANCE_UPLOAD_BYTES: usize = PODS_PER_BATCH * size_of::<[f32; 8]>();
 struct Session {
     runner: OffscreenRunner,
     primary: RenderImagePacket,
@@ -92,6 +93,14 @@ impl Session {
         }
         Ok(())
     }
+    fn pods(&self) -> DemoResult<&MultiMesh3d> {
+        let world = self.runner.runtime().world();
+        Ok(world
+            .try_query::<&MultiMesh3d>()
+            .ok_or("missing telemetry pods")?
+            .single(world)?)
+    }
+
     fn metrics(&mut self) -> DemoResult<MultiMesh3dUpdateMetrics> {
         let m = self
             .runner
@@ -102,7 +111,7 @@ impl Session {
             .multi_mesh_update_metrics();
         if m != (MultiMesh3dUpdateMetrics {
             appearance_upload_bytes: APPEARANCE_UPLOAD_BYTES,
-            appearance_only_slots: PODS,
+            appearance_only_slots: PODS_PER_BATCH,
             ..Default::default()
         }) {
             return Err(format!("unexpected telemetry work {m:?}").into());
@@ -127,8 +136,34 @@ pub fn verify(dir: Option<&Path>) -> DemoResult {
                 world.resource_mut::<Deck>().solo = solo;
             })
         })?;
-        let frame = s.runner.step_frames(8, STEP)?;
-        println!("capture={name} {:?}", s.metrics()?);
+        // Keep the eight-frame capture cadence and check the final sweep as
+        // well as the last individual upload.
+        s.runner.step_frames(8 - POD_BATCHES as u64, STEP)?;
+        let sweep_revision = s.pods()?.instances.revision();
+        s.runner.step_frames(POD_BATCHES as u64 - 1, STEP)?;
+        let previous_revision = s.pods()?.instances.revision();
+        let frame = s.runner.step(STEP)?;
+        let metrics = s.metrics()?;
+        let pods = s.pods()?;
+        let revision = pods.instances.revision();
+        let dirty_range = pods.instances.dirty_range_since(previous_revision);
+        let dirty_count: usize = pods
+            .instances
+            .dirty_spans_since(previous_revision)
+            .iter()
+            .map(|span| span.len())
+            .sum();
+        println!(
+            "capture={name} revision={revision} dirty_range={dirty_range:?} dirty_count={dirty_count} {:?} {metrics:?}",
+            pods.dirty_stats()
+        );
+        if dirty_range.len() != PODS_PER_BATCH || dirty_count != metrics.appearance_only_slots {
+            return Err("telemetry revision and GPU uploads disagree".into());
+        }
+        let sweep = pods.instances.dirty_spans_since(sweep_revision);
+        if sweep.len() != 1 || sweep[0] != (0..PODS) {
+            return Err(format!("incomplete telemetry sweep {sweep:?}").into());
+        }
         s.check(&frame, if solo.is_none() { 4 } else { 1 })?;
         let feed = s.runner.readback_target(&frame, s.feed.image())?;
         if previous.as_ref() == Some(&feed) {

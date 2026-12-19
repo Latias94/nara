@@ -4,6 +4,7 @@ use nara_content::loc::{
     FormatError, LocArg, LocEntry, LocaleId, Localization, LocalizationCatalog,
     MAX_FORMATTED_OUTPUT_BYTES, PluralCategory,
 };
+use nara_content::{PlaceholderMismatch, validate_localization_coverage};
 
 fn locale(tag: &str) -> LocaleId {
     tag.parse().unwrap()
@@ -423,6 +424,128 @@ fn interpolation_bounds_expanded_output_at_utf8_boundaries() {
         loc.tr_args_lossy(&missing, &[]),
         marker[..marker.floor_char_boundary(limit)]
     );
+}
+
+#[test]
+fn coverage_accepts_reordered_arguments_and_literal_braces() {
+    let en = catalog(
+        "en",
+        &[],
+        &[("hi", text("{{escaped}} {player} {0} {player}"))],
+    );
+    let fr = catalog("fr", &[], &[("hi", text("{0} {{{player}}} {{texte}}"))]);
+    let report = validate_localization_coverage(&locale("en"), &[locale("fr")], &[fr.clone(), en]);
+    assert!(report.is_complete());
+    assert_eq!(report.locales[0].locale, locale("en"));
+    let summary = &report.locales[1];
+    assert_eq!(summary.locale, locale("fr"));
+    assert_eq!(summary.translated_keys, 1);
+    assert_eq!(summary.coverage_ratio, 1.0);
+    let mut loc = Localization::new(locale("fr"), locale("en"));
+    loc.register_catalog(fr);
+    assert_eq!(
+        loc.tr_args("hi", &[("0", "7"), ("player", "Ada")]).unwrap(),
+        "7 {Ada} {texte}"
+    );
+}
+
+#[test]
+fn coverage_counts_direct_nonblank_reference_keys_and_reports_missing_locales_once() {
+    let en = catalog(
+        "en",
+        &[],
+        &[
+            ("play", text("Play")),
+            ("exit", text("Exit")),
+            ("save", text("Save")),
+            ("load", text("Load")),
+        ],
+    );
+    let fr = catalog(
+        "fr",
+        &["en"],
+        &[
+            ("stale", text("Ancien")),
+            ("play", text("Jouer")),
+            ("save", text(" \t")),
+            (
+                "load",
+                LocEntry::Plural([(PluralCategory::Other, String::new())].into()),
+            ),
+        ],
+    );
+    let report = validate_localization_coverage(
+        &locale("en"),
+        &[locale("ja"), locale("fr"), locale("de"), locale("ja")],
+        &[en, fr],
+    );
+    assert_eq!(report.missing_locales, [locale("de"), locale("ja")]);
+    let summary = &report.locales[1];
+    assert_eq!(summary.total_reference_keys, 4);
+    assert_eq!(summary.translated_keys, 1);
+    assert_eq!(summary.coverage_ratio, 0.25);
+    assert_eq!(summary.missing_keys, ["exit"]);
+    assert_eq!(summary.empty_values, ["load", "save"]);
+    assert_eq!(summary.extra_keys, ["stale"]);
+    assert!(!summary.is_complete());
+    assert!(!report.is_complete());
+    assert!(report.to_string().contains("fr 1/4 (25.0%)"));
+}
+
+#[test]
+fn coverage_rejects_missing_extra_and_misspelled_placeholders() {
+    let en = catalog(
+        "en",
+        &[],
+        &[
+            ("a", text("{player} {0}")),
+            ("b", text("{{escaped}}")),
+            ("c", text("{player}")),
+        ],
+    );
+    let fr = catalog(
+        "fr",
+        &[],
+        &[
+            ("c", text("{playre}")),
+            ("b", text("{extra}")),
+            ("a", text("{0}")),
+        ],
+    );
+    let report = validate_localization_coverage(&locale("en"), &[locale("fr")], &[en, fr]);
+    let summary = &report.locales[1];
+    assert_eq!(summary.coverage_ratio, 1.0);
+    assert!(!report.is_complete());
+    assert_eq!(
+        summary.placeholder_mismatches,
+        [
+            PlaceholderMismatch {
+                key: "a".into(),
+                expected: vec!["0".into(), "player".into()],
+                actual: vec!["0".into()]
+            },
+            PlaceholderMismatch {
+                key: "b".into(),
+                expected: vec![],
+                actual: vec!["extra".into()]
+            },
+            PlaceholderMismatch {
+                key: "c".into(),
+                expected: vec!["player".into()],
+                actual: vec!["playre".into()]
+            },
+        ]
+    );
+}
+
+#[test]
+fn coverage_distinguishes_absent_and_empty_reference_catalogs() {
+    let missing = validate_localization_coverage(&locale("en"), &[locale("fr")], &[]);
+    assert_eq!(missing.missing_locales, [locale("en"), locale("fr")]);
+    assert!(!missing.is_complete());
+    let empty = validate_localization_coverage(&locale("en"), &[], &[catalog("en", &[], &[])]);
+    assert_eq!(empty.locales[0].coverage_ratio, 1.0);
+    assert!(empty.is_complete());
 }
 
 #[test]

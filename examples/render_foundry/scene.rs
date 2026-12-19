@@ -30,6 +30,9 @@ const BLOOM_INTENSITY: f32 = 0.23;
 pub struct SecurityCamera;
 
 #[derive(Component)]
+struct SafetyGlass;
+
+#[derive(Component)]
 pub struct ReactorCradle;
 
 #[derive(Component)]
@@ -95,6 +98,18 @@ pub struct FoundryHandles {
 }
 
 impl FoundryHudState {
+    fn update_modes(&mut self, shadows: ShadowFilterMode, transparency: TransparencyMode) {
+        let filter = match shadows {
+            ShadowFilterMode::Pcf => "PCF",
+            ShadowFilterMode::Pcss { .. } => "PCSS",
+        };
+        let glass = match transparency {
+            TransparencyMode::Sorted => "Sorted",
+            TransparencyMode::WeightedBlendedOit => "Weighted OIT",
+        };
+        self.mode = format!("PRODUCTION PBR  /  [P] Shadows {filter}  /  [O] Glass {glass}");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn report_prewarm(&mut self, counts: PsoCounts) {
         self.stats = format!(
@@ -195,7 +210,8 @@ pub fn setup_foundry(
         .then(FoundryMaterials::new)
         .transpose()?
         .unzip();
-    app.insert_resource(config)?;
+    app.insert_resource(config)?
+        .init_resource::<TransparencyMode>()?;
 
     // Wire L2 / L3 / L4 render pipeline extensions on `NonSend<RenderPassRegistry>`.
     {
@@ -522,6 +538,9 @@ pub fn setup_foundry(
     if let Some(materials) = materials {
         spawn_material_exhibits(world, materials, &bezel_mat)?;
         spawn_lod_beacons(world, &pillar_mat)?;
+        if interactive {
+            spawn_safety_glass(world)?;
+        }
         world.spawn((
             Name::new("TranslucentContainmentField"),
             Mesh3d::from_mesh(translucent_shield),
@@ -970,6 +989,12 @@ pub fn setup_foundry(
         area_lights,
     };
     initial_hud.update_stats(world.resource::<FoundryConfig>());
+    if interactive && !custom_pipeline {
+        initial_hud.update_modes(
+            *world.resource::<ShadowFilterMode>(),
+            *world.resource::<TransparencyMode>(),
+        );
+    }
 
     app.insert_resource(initial_hud)?
         .bind_ui_resource::<FoundryHudState>(hud_id, "")?
@@ -984,6 +1009,29 @@ pub fn setup_foundry(
         prewarm,
         gallery,
     })
+}
+
+fn spawn_safety_glass(world: &mut World) -> Result<(), Box<dyn Error>> {
+    // The two panes cross in front of the left gallery. Their front-to-back
+    // order reverses within the overlap, which object sorting cannot express.
+    let pane = geometry::quad(Vec2::new(2.45, 1.45))?;
+    for (x, angle, tint) in [
+        (-2.25, -0.48, Color::rgba(0.04, 0.78, 1.0, 0.46)),
+        (-1.70, 0.48, Color::rgba(1.0, 0.32, 0.06, 0.46)),
+    ] {
+        world.spawn((
+            Name::new("Gallery safety glass"),
+            SafetyGlass,
+            Visibility::Hidden,
+            NotShadowCaster,
+            Mesh3d::from_mesh(pane.clone()),
+            StandardMaterial::unlit(tint)
+                .alpha_mode(AlphaMode::Blend(nara::asset::BlendMode::Straight))
+                .double_sided(true),
+            Transform3d::from_xyz(x, 1.10, 4.05).with_rotation(Quat::from_rotation_y(angle)),
+        ));
+    }
+    Ok(())
 }
 
 type CradleQuery<'w, 's> = Query<
@@ -1093,8 +1141,37 @@ fn handle_toggles(
     mut config: ResMut<FoundryConfig>,
     mut hud: ResMut<FoundryHudState>,
     mut cameras: Query<(&mut Camera3d, &mut GtaoSettings, &mut BloomSettings), With<MainCamera>>,
+    mut shadows: ResMut<ShadowFilterMode>,
+    mut transparency: ResMut<TransparencyMode>,
+    mut glass: Query<&mut Visibility, With<SafetyGlass>>,
 ) {
     let mut dirty = false;
+    if !config.custom_pipeline {
+        if keys.just_pressed(KeyCode::KeyP) {
+            *shadows = match *shadows {
+                ShadowFilterMode::Pcf => ShadowFilterMode::Pcss {
+                    light_angular_radius: 0.035,
+                    pcss_penumbra_scale: 1.5,
+                },
+                ShadowFilterMode::Pcss { .. } => ShadowFilterMode::Pcf,
+            };
+            dirty = true;
+        }
+        if keys.just_pressed(KeyCode::KeyO) {
+            // Deploy once, then compare both modes on exactly the same geometry.
+            for mut visibility in &mut glass {
+                *visibility = Visibility::Inherited;
+            }
+            *transparency = match *transparency {
+                TransparencyMode::Sorted => TransparencyMode::WeightedBlendedOit,
+                TransparencyMode::WeightedBlendedOit => TransparencyMode::Sorted,
+            };
+            dirty = true;
+        }
+        if dirty {
+            hud.update_modes(*shadows, *transparency);
+        }
+    }
     if let Ok((mut camera, mut gtao, mut bloom)) = cameras.single_mut() {
         for (key, mode) in [
             (KeyCode::Digit1, CameraShading3d::Lit),

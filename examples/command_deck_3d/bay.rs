@@ -368,6 +368,7 @@ fn pods(world: &mut World) -> DemoResult {
                     Quat::from_rotation_y(-FRAC_PI_2 * side),
                     Vec3::new(side * 16.91, y, z),
                 ),
+                color: pod_color(i, 0., false),
                 ..Default::default()
             }
         })
@@ -383,35 +384,47 @@ fn pods(world: &mut World) -> DemoResult {
     Ok(())
 }
 
+fn pod_color(i: usize, t: f32, heatmap: bool) -> Vec4 {
+    let phase = (i % POD_COLUMNS) as f32 * 0.061 + (i / POD_COLUMNS) as f32 * 0.072 - t * 2.;
+    // Quadrature keeps hue moving even at the crest of the intensity wave.
+    let (hue, intensity) = phase.sin_cos();
+    let wave = 0.5 + 0.5 * intensity;
+    let signal = 0.18 + 1.9 * wave.powi(6);
+    let tint = if heatmap {
+        Vec3::new(1.7, 0.42 + 0.35 * hue, 0.035)
+    } else {
+        Vec3::new(0.02, 0.62 + 0.31 * hue, 1.4)
+    };
+    let gain = 0.26 + (i * 137 % 109) as f32 / 145.;
+    (tint * signal * gain).extend(1.)
+}
+
 pub fn stream(
     time: Res<VirtualTime>,
     deck: Res<Deck>,
     mut pods: Single<&mut MultiMesh3d>,
-    mut colors: Local<Vec<Vec4>>,
-    mut applied: Local<Option<(f32, bool)>>,
+    mut next: Local<usize>,
+    mut applied: Local<(f32, bool)>,
 ) -> SystemResult {
     let t = time.elapsed_seconds() as f32;
-    let state = (t, deck.heatmap);
-    if *applied == Some(state) {
+    let (previous_time, previous_heatmap) = *applied;
+    if previous_time == t && previous_heatmap == deck.heatmap {
         return Ok(());
     }
-    colors.clear();
-    for i in 0..PODS {
-        let phase = (i % POD_COLUMNS) as f32 * 0.061 + (i / POD_COLUMNS) as f32 * 0.072 - t * 2.;
-        // Quadrature keeps hue moving even at the crest of the intensity wave.
-        let (hue, intensity) = phase.sin_cos();
-        let wave = 0.5 + 0.5 * intensity;
-        let signal = 0.18 + 1.9 * wave.powi(6);
-        let tint = if deck.heatmap {
-            Vec3::new(1.7, 0.42 + 0.35 * hue, 0.035)
-        } else {
-            Vec3::new(0.02, 0.62 + 0.31 * hue, 1.4)
-        };
-        let gain = 0.26 + (i * 137 % 109) as f32 / 145.;
-        colors.push((tint * signal * gain).extend(1.));
-    }
-    pods.instances.set_colors(0, &colors)?;
-    *applied = Some(state);
+    // Sweep one contiguous bank per tick. Palette changes reach both walls
+    // immediately, even when the operator has paused virtual time.
+    let range = if previous_heatmap != deck.heatmap {
+        0..PODS
+    } else {
+        *next..*next + PODS_PER_BATCH
+    };
+    pods.edit_batch(|batch| {
+        for i in range.clone() {
+            batch.set_color(i, pod_color(i, t, deck.heatmap));
+        }
+    })?;
+    *next = range.end % PODS;
+    *applied = (t, deck.heatmap);
     Ok(())
 }
 

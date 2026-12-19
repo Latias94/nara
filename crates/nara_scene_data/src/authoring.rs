@@ -10,6 +10,10 @@ pub use crate::components::{
 };
 use crate::{AnimationTargetBindings, MAX_SOURCE_DOCUMENT_BYTES};
 pub use compact::CompactValueError;
+pub use prefab::{
+    PrefabConflictReason, PrefabOverride, PrefabOverrideOutcome, PrefabReconcileReport,
+    PrefabThreeWayConflict, reconcile_prefab_overrides,
+};
 pub use spatial_snapshot::{
     AUTHORING_SPATIAL_SNAPSHOT_VERSION, AuthoringSpatialSnapshot, SpatialSnapshotEntity,
     SpatialUnresolvedPrefab,
