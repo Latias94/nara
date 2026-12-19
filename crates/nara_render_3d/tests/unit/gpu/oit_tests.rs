@@ -245,3 +245,90 @@ fn weighted_oit_is_order_independent_with_single_sample_and_msaa_depth() {
     }
     renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn weighted_oit_preserves_finite_hdr_radiance_in_deep_stacks() {
+    use nara_core::LinearRgb;
+    use nara_render_core::gpu::post_process::ColorGradingSettings;
+
+    let gpu = request_gpu();
+    let mut renderer = Renderer::new(gpu.clone());
+    Gpu3dPass::default().register(renderer.passes_mut()).unwrap();
+    // Scale *after* OIT so clipping to display white cannot hide an overflow.
+    renderer
+        .passes_mut()
+        .register_post_process(
+            PassId("test.oit_hdr"),
+            PostProcessStage::BeforeToneMapping,
+            nara_post_process::ColorGrading::default(),
+        )
+        .unwrap();
+    for (layers, emission) in [(1, 256.0), (256, 256.0), (256, 1024.0)] {
+        let mut world = scene_world();
+        world.insert_resource(TransparencyMode::WeightedBlendedOit);
+        let material = Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgba(0.0, 0.0, 0.0, 0.5),
+            alpha_mode: AlphaMode::Blend(BlendMode::Straight),
+            emissive: LinearRgb::new(emission, 0.0, emission * 0.5),
+            ..Default::default()
+        })
+        .unwrap();
+        let material = StandardMaterial::from_asset(Arc::new(material));
+        for _ in 0..layers {
+            spawn_quad(&mut world, Vec2::ONE, Vec3::NEG_Z * 2.0, material.clone());
+        }
+        let packet = frame(&mut world, MsaaSamples::Off);
+        let exposure = -emission.log2() - 1.0;
+        world
+            .entity_mut(packet.views()[0].camera_entity)
+            .insert(ColorGradingSettings {
+                exposure,
+                ..Default::default()
+            });
+        let input = RenderInput::capture(&world, packet);
+        let (output, _) = renderer.render_to_image(&world, &input).unwrap();
+        let pixel = common::read_image(&gpu, &output)[16 * 32 + 16];
+        let coverage = 1.0 - 0.5_f32.powi(layers);
+        let expected = Vec3::new(
+            0.5 * coverage,
+            (1.0 - coverage) * exposure.exp2(),
+            0.25 * coverage,
+        );
+        assert_srgb(pixel, expected, 3);
+    }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn weighted_oit_revealage_survives_thin_layers_in_both_orders() {
+    let gpu = request_gpu();
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let mut render = |reverse: bool| {
+        let mut world = scene_world();
+        world.insert_resource(TransparencyMode::WeightedBlendedOit);
+        for index in 0..=96 {
+            let layer = if reverse { 96 - index } else { index };
+            let alpha = if layer == 0 { 0.65 } else { 0.005 };
+            spawn_quad(
+                &mut world,
+                Vec2::ONE,
+                Vec3::NEG_Z * (1.0 + layer as f32 * 0.05),
+                unlit(
+                    Color::rgba(0.0, 0.0, 0.0, alpha),
+                    AlphaMode::Blend(BlendMode::Straight),
+                ),
+            );
+        }
+        let packet = frame(&mut world, MsaaSamples::Off);
+        let input = RenderInput::capture(&world, packet);
+        let (output, _) = renderer.render_to_image(&world, &input).unwrap();
+        let pixel = common::read_image(&gpu, &output)[16 * 32 + 16];
+        // Black layers isolate transmittance of the green background.
+        assert_srgb(pixel, Vec3::Y * (0.35 * 0.995_f32.powi(96)), 2);
+        pixel[1]
+    };
+    assert!(render(false).abs_diff(render(true)) <= 1);
+    renderer.check_errors().unwrap();
+}

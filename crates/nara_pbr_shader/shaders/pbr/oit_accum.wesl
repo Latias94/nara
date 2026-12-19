@@ -12,7 +12,12 @@ fn nara_surface_weighted(input: Varyings, front: bool, g: MaterialGradients) -> 
     let rgb = color.rgb * fog.a + fog.rgb * (a * view.fog.near_center.w);
     let view_z = (nara_surface_view.world_to_view_normal * input.relative).z;
     let z = max(abs(view_z), 0.001);
-    let w = clamp(a * max(1e-2, 3e3 * pow(1.0 / (1.0 + z * 0.1), 3.0)), 1e-2, 3e3);
+    // Scale the entire depth curve (including its floor) so relative weights
+    // are unchanged. Limit all four channels together to preserve HDR hue
+    // and normalization, with room for 2048 layers at half the FP16 range.
+    let depth_weight = 3e3 * pow(1.0 / (1.0 + z * 0.1), 3.0);
+    let peak = max(1.0, max(abs(rgb.r), max(abs(rgb.g), abs(rgb.b))));
+    let w = min(max(1e-2, a * depth_weight) / 1024.0, 16.0 / peak);
     return nara_surface_Oit(vec4f(rgb * w, a * w), a);
 }
 

@@ -5,18 +5,20 @@ use crate::{
 };
 use nara_animation::MeshSkin3d;
 use nara_asset::{
-    AssetSnapshots, Handle,
-    model::{MeshAsset, MeshTopology},
+    AssetSnapshots, Handle, TextureRef,
+    image::{ImageAsset, SamplerDescriptor},
+    model::{AlphaMode, MeshAsset, MeshTopology, TextureUvSet},
 };
 use nara_ecs::{Entity, World};
 use nara_render_core::{
-    Extent2d, FrozenFeatureFrame, RenderFramePacket, RenderImage2d, RenderTarget, ViewMapping3d,
-    ViewportRect,
+    Extent2d, ExtractedViews, FrozenFeatureFrame, RenderFramePacket, RenderImage2d, RenderTarget,
+    ViewDimension, ViewMapping3d, ViewportRect,
     gpu::{
         GpuEpoch, PooledTextureDescriptor, RasterPipeline, RenderPass, RenderPassContext,
         WgpuRenderError, begin_raster_pass, bind_group, binding, color_attachment,
-        depth_attachment, mesh_asset, post_process::BindingCache,
+        depth_attachment, mesh_asset, post_process::BindingCache, sampler_binding, texture_binding,
     },
+    view::AdditionalViews,
 };
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 use std::sync::Arc;
@@ -24,11 +26,114 @@ use std::sync::Arc;
 const LABEL: &str = "3d.selection_mask";
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+fn selection_camera(
+    world: &World,
+    frame: &RenderFramePacket,
+    entity: Entity,
+) -> Option<(ViewMapping3d, ViewportRect)> {
+    let target = ViewportRect::from_extent(frame.target().extent())?;
+    // A separate mask image normally has no camera of its own. The extracted
+    // scene still carries the final shot after CameraShotOverrides3d is drained.
+    let scene = world.get_resource::<ExtractedViews>();
+    let additional = world.get_resource::<AdditionalViews>();
+    let view = frame
+        .views()
+        .iter()
+        .chain(scene.into_iter().flat_map(ExtractedViews::as_slice))
+        .chain(
+            additional
+                .and_then(|views| views.views(ViewDimension::ThreeD))
+                .unwrap_or_default(),
+        )
+        .find(|view| view.camera_entity == entity && view.mapping_3d().is_some());
+    let camera = world.get::<Camera3d>(entity);
+    let Some(view) = view else {
+        // Manually constructed overlay-only frames may have no view extraction.
+        let pose = world.get::<GlobalTransform3d>(entity)?.matrix();
+        return Some((camera?.view_mapping(pose, target)?, target));
+    };
+    let mapping = view.mapping_3d()?;
+    if view.target == frame.logical_target() {
+        return Some((mapping, view.viewport));
+    }
+    let source_aspect = view.viewport.extent().aspect_ratio()?;
+    let target_aspect = target.extent().aspect_ratio()?;
+    if camera.and_then(|c| c.aspect_ratio).is_none()
+        && source_aspect != target_aspect
+        && let Some(mut projection) = mapping.view_to_clip_matrix()
+        && let Some(normal) = mapping.world_to_view_normal_matrix()
+        && let Some(origin) = mapping.camera_world_position()
+    {
+        // Both projection types preserve vertical framing. The normal matrix
+        // is the transpose of the captured camera's world-space linear part.
+        projection.x_axis.x *= source_aspect / target_aspect;
+        let mut pose = nara_core::Mat4::from_mat3(normal.transpose());
+        pose.w_axis = origin.extend(1.0);
+        return Some((ViewMapping3d::from_camera(pose, projection)?, target));
+    }
+    Some((mapping, target))
+}
+
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct Draw {
     clip: [[f32; 4]; 4],
     skin: [u32; 4],
+}
+
+// Only masked draws consume a slot. Draw.skin.w is one-based so the opaque
+// path keeps its original stride and needs no extra storage or texture binds.
+struct Cutout {
+    image: Option<Arc<ImageAsset>>,
+    target: Option<Handle<RenderImage2d>>,
+    sampler: SamplerDescriptor,
+    parameters: [[f32; 4]; 3],
+}
+
+impl Cutout {
+    fn capture(
+        world: &World,
+        images: &mut AssetSnapshots<ImageAsset>,
+        material: &Material3dAsset,
+    ) -> Option<Self> {
+        let desc = material.descriptor();
+        let AlphaMode::Mask { cutoff } = desc.alpha_mode else {
+            return None;
+        };
+        let map = desc.base_color_texture.as_ref();
+        let image = map.and_then(|map| match &map.texture {
+            TextureRef::Image(slot) => images.resolve(world, slot),
+            TextureRef::RenderTarget(_) => None,
+        });
+        let uv = map.map(|map| map.uv_transform).unwrap_or_default();
+        let (sin, cos) = uv.rotation.sin_cos();
+        let uv1 = map.is_some_and(|map| map.uv_set == TextureUvSet::Uv1);
+        Some(Self {
+            image,
+            target: map.and_then(|map| map.texture.target()),
+            sampler: map.map(|map| map.sampler).unwrap_or_default(),
+            parameters: [
+                [cos * uv.scale.x, sin * uv.scale.y, uv.offset.x, 0.0],
+                [-sin * uv.scale.x, cos * uv.scale.y, uv.offset.y, 0.0],
+                [
+                    desc.base_color.a,
+                    cutoff,
+                    f32::from(uv1),
+                    f32::from(desc.use_vertex_colors),
+                ],
+            ],
+        })
+    }
+
+    fn view(&self, ctx: &mut RenderPassContext<'_>) -> Result<wgpu::TextureView, WgpuRenderError> {
+        if let Some(image) = &self.image {
+            ctx.sampled_image(image)
+        } else if let Some(view) = self.target.and_then(|target| ctx.frame_image(target)) {
+            Ok(view.clone())
+        } else {
+            ctx.white_image()
+        }
+    }
 }
 
 /// Resolved mesh and stock surface inputs for selection and occlusion.
@@ -41,6 +146,7 @@ pub struct SelectionMesh3d {
     selected: bool,
     joint_offset: u32,
     joint_count: u32,
+    cutout: u32,
 }
 
 /// All data required to prepare a selection mask, including the extracted skin palettes.
@@ -48,8 +154,10 @@ pub struct SelectionSnapshot3d {
     pub frame: RenderFramePacket,
     pub camera_entity: Entity,
     pub camera: Option<ViewMapping3d>,
+    viewport: Option<ViewportRect>,
     classify_material: Option<fn(&SelectionMesh3d) -> bool>,
     meshes: Vec<SelectionMesh3d>,
+    cutouts: Vec<Cutout>,
     joints: Vec<[[f32; 4]; 4]>,
 }
 
@@ -69,7 +177,12 @@ impl SelectionSnapshot3d {
         let Some(camera) = self.camera else { return };
         draws.extend(self.plan().map(|(mesh, selected)| Draw {
             clip: (camera.world_to_clip_matrix() * mesh.transform).to_cols_array_2d(),
-            skin: [mesh.joint_offset, mesh.joint_count, selected.into(), 0],
+            skin: [
+                mesh.joint_offset,
+                mesh.joint_count,
+                selected.into(),
+                mesh.cutout,
+            ],
         }));
     }
 }
@@ -77,6 +190,110 @@ impl SelectionSnapshot3d {
 enum Classifier {
     Entity(fn(&World, Entity) -> Option<bool>),
     Material(fn(&SelectionMesh3d) -> bool),
+}
+
+struct Pipeline {
+    raw: wgpu::RenderPipeline,
+    groups: BindingCache<(wgpu::Buffer, wgpu::Buffer), wgpu::BindGroup>,
+}
+
+impl Pipeline {
+    fn new(ctx: &RenderPassContext<'_>, vertex: &str, fragment: &str) -> Self {
+        let shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(LABEL),
+                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SELECTION().into()),
+            });
+        let targets = [Some(ctx.target.format.into())];
+        let raw = RasterPipeline {
+            vertex: (&shader, vertex),
+            buffers: &[Some(mesh_asset::Vertex::LAYOUT)],
+            depth: Some(nara_render_core::gpu::depth_state(
+                DEPTH,
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+            )),
+            ..RasterPipeline::fullscreen(LABEL, &shader, fragment, &targets)
+        }
+        .create(ctx.device);
+        Self {
+            raw,
+            groups: Default::default(),
+        }
+    }
+
+    fn bind(
+        &mut self,
+        device: &wgpu::Device,
+        draws: &wgpu::Buffer,
+        joints: &wgpu::Buffer,
+        frame: u64,
+    ) -> (&wgpu::RenderPipeline, &wgpu::BindGroup) {
+        let group = self
+            .groups
+            .get_or_create(&(draws.clone(), joints.clone()), frame, || {
+                bind_group(
+                    device,
+                    LABEL,
+                    &self.raw.get_bind_group_layout(0),
+                    &[
+                        binding(0, draws.as_entire_binding()),
+                        binding(1, joints.as_entire_binding()),
+                    ],
+                )
+            });
+        (&self.raw, group)
+    }
+}
+
+#[derive(Default)]
+struct CutoutBindings {
+    pipeline: Option<Pipeline>,
+    groups: BindingCache<(wgpu::Buffer, wgpu::TextureView, wgpu::Sampler), wgpu::BindGroup>,
+}
+
+impl CutoutBindings {
+    fn prepare(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        cutouts: &[Cutout],
+        frame: u64,
+    ) -> Result<Vec<wgpu::BindGroup>, WgpuRenderError> {
+        if cutouts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pipeline = self
+            .pipeline
+            .get_or_insert_with(|| Pipeline::new(ctx, "vs_mask", "fs_mask"));
+        let layout = pipeline.raw.get_bind_group_layout(1);
+        let data: Vec<_> = cutouts.iter().map(|mask| mask.parameters).collect();
+        let buffer = ctx.upload_buffer(
+            LABEL,
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(&data),
+        )?;
+        let mut bindings = Vec::with_capacity(cutouts.len());
+        for mask in cutouts {
+            let view = mask.view(ctx)?;
+            let sampler = ctx.image_sampler(mask.sampler);
+            let key = (buffer.clone(), view, sampler);
+            let group = self.groups.get_or_create(&key, frame, || {
+                bind_group(
+                    ctx.device,
+                    LABEL,
+                    &layout,
+                    &[
+                        binding(0, buffer.as_entire_binding()),
+                        texture_binding(1, &key.1),
+                        sampler_binding(2, &key.2),
+                    ],
+                )
+            });
+            bindings.push(group.clone());
+        }
+        Ok(bindings)
+    }
 }
 
 /// Register as an overlay on a mask image, then composite with `SelectionOutline::from_frame_image`.
@@ -88,10 +305,11 @@ pub struct SelectionMask3dPass {
     classify: Classifier,
     snapshots: AssetSnapshots<MeshAsset>,
     materials: AssetSnapshots<Material3dAsset>,
+    images: AssetSnapshots<ImageAsset>,
     prepared: Option<FrozenFeatureFrame<SelectionSnapshot3d>>,
     draws: Vec<Draw>,
-    pipeline: Option<(GpuEpoch, wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    groups: BindingCache<(wgpu::Buffer, wgpu::Buffer), wgpu::BindGroup>,
+    pipeline: Option<(GpuEpoch, wgpu::TextureFormat, Pipeline)>,
+    masked: CutoutBindings,
 }
 
 impl SelectionMask3dPass {
@@ -121,10 +339,11 @@ impl SelectionMask3dPass {
             classify,
             snapshots: Default::default(),
             materials: Default::default(),
+            images: Default::default(),
             prepared: None,
             draws: vec![],
             pipeline: None,
-            groups: Default::default(),
+            masked: Default::default(),
             clock: Default::default(),
         }
     }
@@ -138,24 +357,19 @@ impl SelectionMask3dPass {
     ) -> FrozenFeatureFrame<SelectionSnapshot3d> {
         self.snapshots.prune();
         self.materials.prune();
-        let camera = world
-            .get::<Camera3d>(self.camera)
-            .zip(world.get::<GlobalTransform3d>(self.camera))
-            .and_then(|(camera, pose)| {
-                camera.view_mapping(
-                    pose.matrix(),
-                    ViewportRect::from_extent(frame.target().extent())?,
-                )
-            });
+        self.images.prune();
+        let (camera, viewport) = selection_camera(world, frame, self.camera).unzip();
         let mut snapshot = SelectionSnapshot3d {
             frame: frame.clone(),
             camera_entity: self.camera,
             camera,
+            viewport,
             classify_material: match self.classify {
                 Classifier::Entity(_) => None,
                 Classifier::Material(classify) => Some(classify),
             },
             meshes: Vec::new(),
+            cutouts: Vec::new(),
             joints: Vec::new(),
         };
         if camera.is_some() && frame.logical_target() == RenderTarget::Image(self.image) {
@@ -220,13 +434,24 @@ impl SelectionMask3dPass {
                     .joints
                     .extend(matrices.iter().map(|m| m.to_cols_array_2d()));
             }
+            let material = world
+                .get::<StandardMaterial>(entity)
+                .and_then(|base| self.materials.resolve(world, &base.0));
+            let cutout = if let Some(mask) = material
+                .as_deref()
+                .and_then(|base| Cutout::capture(world, &mut self.images, base))
+            {
+                snapshot.cutouts.push(mask);
+                snapshot.cutouts.len() as u32
+            } else {
+                0
+            };
             snapshot.meshes.push(SelectionMesh3d {
                 entity,
                 mesh,
                 transform: pose.matrix(),
-                material: world
-                    .get::<StandardMaterial>(entity)
-                    .and_then(|base| self.materials.resolve(world, &base.0)),
+                material,
+                cutout,
                 surface: world
                     .get::<StandardMaterial3d>(entity)
                     .copied()
@@ -246,7 +471,14 @@ impl SelectionMask3dPass {
 
 impl RenderPass for SelectionMask3dPass {
     fn begin_frame(&mut self) {
-        self.groups.prune(self.clock.advance());
+        let frame = self.clock.advance();
+        if let Some((_, _, pipeline)) = &mut self.pipeline {
+            pipeline.groups.prune(frame);
+        }
+        if let Some(pipeline) = &mut self.masked.pipeline {
+            pipeline.groups.prune(frame);
+            self.masked.groups.prune(frame);
+        }
     }
     fn scratch_textures(
         &self,
@@ -310,44 +542,19 @@ impl RenderPass for SelectionMask3dPass {
             .as_ref()
             .is_none_or(|(epoch, f, _)| *epoch != ctx.epoch || *f != format)
         {
-            self.groups.clear();
-            let shader = ctx
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(LABEL),
-                    source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SELECTION().into()),
-                });
-            self.pipeline = Some((
-                ctx.epoch,
-                format,
-                RasterPipeline {
-                    vertex: (&shader, "vs"),
-                    buffers: &[Some(mesh_asset::Vertex::LAYOUT)],
-                    depth: Some(nara_render_core::gpu::depth_state(
-                        DEPTH,
-                        true,
-                        wgpu::CompareFunction::GreaterEqual,
-                    )),
-                    ..RasterPipeline::fullscreen(LABEL, &shader, "fs", &[Some(format.into())])
-                }
-                .create(ctx.device),
-            ));
+            self.masked = CutoutBindings::default();
+            self.pipeline = Some((ctx.epoch, format, Pipeline::new(ctx, "vs", "fs")));
         }
-        let pipeline = &self.pipeline.as_ref().unwrap().2;
         let frame = self.clock.current();
-        let group = self
-            .groups
-            .get_or_create(&(draws.clone(), joints.clone()), frame, || {
-                bind_group(
-                    ctx.device,
-                    LABEL,
-                    &pipeline.get_bind_group_layout(0),
-                    &[
-                        binding(0, draws.as_entire_binding()),
-                        binding(1, joints.as_entire_binding()),
-                    ],
-                )
-            });
+        let pipeline = &mut self.pipeline.as_mut().unwrap().2;
+        let (opaque, group) = pipeline.bind(ctx.device, &draws, &joints, frame);
+        let textures = self.masked.prepare(ctx, &snapshot.cutouts, frame)?;
+        let masked = self
+            .masked
+            .pipeline
+            .as_mut()
+            .filter(|_| !textures.is_empty())
+            .map(|pipeline| pipeline.bind(ctx.device, &draws, &joints, frame));
         let depth = ctx.scratch_texture(0)?.target.view;
         let mut pass = begin_raster_pass(
             ctx.encoder,
@@ -359,8 +566,12 @@ impl RenderPass for SelectionMask3dPass {
                 wgpu::StoreOp::Discard,
             )),
         );
-        pass.set_pipeline(pipeline);
+        if let Some(viewport) = snapshot.viewport {
+            super::set_viewport(&mut pass, viewport);
+        }
+        pass.set_pipeline(opaque);
         pass.set_bind_group(0, group, &[]);
+        let mut using_mask = false;
         let mut calls = 0;
         for band in [0, 1] {
             for (i, mesh) in buffers
@@ -371,6 +582,20 @@ impl RenderPass for SelectionMask3dPass {
                 let Some(indices) = &mesh.indices else {
                     continue;
                 };
+                let slot = self.draws[i].skin[3];
+                if slot != 0 {
+                    if !using_mask {
+                        let (raw, group) = masked.unwrap();
+                        pass.set_pipeline(raw);
+                        pass.set_bind_group(0, group, &[]);
+                        using_mask = true;
+                    }
+                    pass.set_bind_group(1, &textures[slot as usize - 1], &[]);
+                } else if using_mask {
+                    pass.set_pipeline(opaque);
+                    pass.set_bind_group(0, group, &[]);
+                    using_mask = false;
+                }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(indices.buffer.slice(..), indices.format);
                 for range in mesh_asset::index_ranges(&snapshot.meshes[i].mesh) {
@@ -384,7 +609,7 @@ impl RenderPass for SelectionMask3dPass {
         Ok(())
     }
     fn clear_caches(&mut self) {
-        self.groups.clear();
+        self.masked = CutoutBindings::default();
         self.pipeline = None;
     }
 }

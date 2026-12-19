@@ -91,14 +91,31 @@ fn migrate_v1(old: TideportSnapshotV1) -> Result<TideportSnapshot, SaveError> {
         if record.id != saved.id {
             return Err(SaveError::Migration("invalid Tideport resident ID".into()));
         }
-        // Recover the fixed Level 1 spawn point by ID. A v1 route label alone
-        // cannot establish that navigation had committed a bridge crossing.
-        record.position = saved.position;
+        if !saved.position.is_finite() || !saved.destination.is_finite() {
+            return Err(SaveError::Migration("invalid Tideport route".into()));
+        }
+        // Keep the fixed spawn by ID. A v1 label cannot prove a committed crossing.
+        // v1 interpolated from the previous position each step. Its elapsed
+        // fraction overstated distance travelled, even on the last step.
+        if sim_lod::ResidentState::from_u8(saved.state) == sim_lod::ResidentState::Evacuated {
+            record.position = saved.destination;
+            record.route_progress = 1.0;
+        } else {
+            let origin = record.origin.as_dvec3();
+            let route = saved.destination.as_dvec3() - origin;
+            let length_squared = route.length_squared();
+            record.position = saved.position;
+            record.route_progress = if length_squared > 0.0 {
+                let distance = (saved.position.as_dvec3() - origin).dot(route);
+                (distance / length_squared).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+        }
         record.destination = saved.destination;
         record.home_bank = saved.home_bank;
         record.state = saved.state;
         record.tier = saved.tier;
-        record.route_progress = saved.route_progress;
     }
     Ok(TideportSnapshot {
         sim_seconds: old.sim_seconds,
@@ -122,22 +139,26 @@ fn migrate_v1(old: TideportSnapshotV1) -> Result<TideportSnapshot, SaveError> {
     })
 }
 
-// SaveStore takes cross-version converters at load time. Only same-version
-// hash changes use its persistent registration API.
 pub fn load_level<B: SaveBackend>(
     store: &SaveStore<B>,
 ) -> Result<Option<TideportSnapshot>, SaveError> {
-    // Preserve the blocking store's revision baseline for subsequent F5 writes.
     #[cfg(any(unix, windows))]
     match store.load::<TideportSnapshot>(SLOT) {
-        Ok(snapshot) => return Ok(Some(snapshot)),
-        Err(SaveError::NotFound(_)) => return Ok(None),
-        Err(SaveError::SchemaVersionMismatch { found: 1, .. }) => {}
-        Err(error) => return Err(error),
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(SaveError::NotFound(_)) => Ok(None),
+        // Only a successful blocking load records the revision used by F5.
+        Err(SaveError::SchemaVersionMismatch { found: 1, .. }) => {
+            migrate_v1(store.load::<TideportSnapshotV1>(SLOT)?).map(Some)
+        }
+        Err(error) => Err(error),
     }
-    let key = SaveSlotKey::new(SLOT)?;
-    let loaded = nara::tasks::block_on(store.load_with_typed_migration_async(&key, migrate_v1))?;
-    Ok(loaded.value)
+    #[cfg(not(any(unix, windows)))]
+    {
+        let key = SaveSlotKey::new(SLOT)?;
+        let loaded =
+            nara::tasks::block_on(store.load_with_typed_migration_async(&key, migrate_v1))?;
+        Ok(loaded.value)
+    }
 }
 
 /// Capture a synchronized simulation, e.g. immediately after stepping the bridge.

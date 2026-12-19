@@ -6,7 +6,7 @@ use nara_render_core::gpu::{
 use super::{DeviceData, ExtractedView, MsaaSamples, schedule::texture, set_viewport};
 
 pub(super) const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-pub(super) const REVEAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+pub(super) const REVEAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 const LABEL: &str = "3d.oit_composite";
 
 pub(super) struct Composite {

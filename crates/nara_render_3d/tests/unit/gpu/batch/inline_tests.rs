@@ -456,11 +456,8 @@ fn frozen_selection_keeps_material_mesh_and_camera_after_world_edits() {
         |position| GlobalTransform3d::from_transform(Transform3d::from_translation(position));
     let camera_pose = pose(Vec3::new(1.0, 2.0, 5.0));
     world.entity_mut(view.camera_entity).insert(camera_pose);
-    let mapping = world
-        .get::<Camera3d>(view.camera_entity)
-        .unwrap()
-        .view_mapping(camera_pose.matrix(), view.viewport)
-        .unwrap();
+    // A later ECS pose edit must not replace the packet's extracted camera.
+    let mapping = view.mapping_3d().unwrap();
     let material = |base_color, roughness| {
         StandardMaterial::from_asset(Arc::new(
             Material3dAsset::new(Material3dDescriptor {
