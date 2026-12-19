@@ -325,8 +325,9 @@ pub(super) fn audit_catalog(
                     key: key.clone(),
                     category,
                     reference_category,
-                    representative_count: (reference_category.is_some() || category.is_some())
-                        .then_some(count),
+                    representative_count: count.filter(|_| {
+                        reference_category.is_some() || category.is_some()
+                    }),
                     expected: expected.into_iter().map(str::to_owned).collect(),
                     actual: actual.into_iter().map(str::to_owned).collect(),
                 });
@@ -339,7 +340,7 @@ pub(super) fn audit_catalog(
 fn reachable_plural_pairs(
     reference: &LocaleId,
     target: &LocaleId,
-) -> Vec<(i64, PluralCategory, PluralCategory)> {
+) -> Vec<(Option<i64>, PluralCategory, PluralCategory)> {
     let mut seen = BTreeSet::new();
     // The integer families distinguish small counts, residues modulo 100, and nonzero
     // multiples of one million. Negative counts use the same categories as positive counts.
@@ -349,7 +350,13 @@ fn reachable_plural_pairs(
             let expected = PluralCategory::select(reference, count);
             let actual = PluralCategory::select(target, count);
             seen.insert((expected, actual))
-                .then_some((count, expected, actual))
+                .then_some((Some(count), expected, actual))
         })
+        // Uncounted lookups use Other even in locales where integers never select it.
+        .chain(std::iter::once((
+            None,
+            PluralCategory::Other,
+            PluralCategory::Other,
+        )))
         .collect()
 }

@@ -1141,3 +1141,30 @@ fn mounted_locale_conflicts_prefer_priority_then_product_ref_deterministically()
             .is_none()
     );
 }
+
+#[test]
+fn uncounted_other_templates_are_checked_even_without_a_representative_integer() {
+    use PluralCategory::{Few, Many, One, Other};
+
+    let forms = |other: &str| {
+        LocEntry::Plural(
+            [
+                (One, "{count}".into()),
+                (Few, "{count}".into()),
+                (Many, "{count}".into()),
+                (Other, other.into()),
+            ]
+            .into(),
+        )
+    };
+    let ru = catalog("ru", &[], &[("items", forms("{name}"))]);
+    let pl = catalog("pl", &[], &[("items", forms("{wrong}"))]);
+    let report = validate_localization_coverage(&locale("ru"), &[locale("pl")], &[ru, pl]);
+    let target = report
+        .locales
+        .iter()
+        .find(|s| s.locale == locale("pl"))
+        .unwrap();
+    assert_eq!(target.placeholder_mismatches.len(), 1);
+    assert_eq!(target.placeholder_mismatches[0].key, "items");
+}

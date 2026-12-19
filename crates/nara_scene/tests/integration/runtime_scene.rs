@@ -2092,6 +2092,96 @@ mod hot_reload {
     }
 
     #[test]
+    fn published_additive_reload_survives_cancelled_main_activation() {
+        use nara_scene::{
+            HotReloadInstanceDecision::{Apply, Rejected},
+            HotReloadInstancePolicy::RebuildInstance,
+            SceneHotReloadCoordinator,
+        };
+
+        #[derive(Default, Resource)]
+        struct Reloads {
+            activations: usize,
+            published: Vec<AssetReloaded>,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let path = assets.join("shared.scene.ron");
+        write_initial_scene(&path, FIRST, 1);
+        let mut app = app(RuntimeAssetSource::from_project_dir(dir.path(), "assets").unwrap());
+        app.add_plugins((ProjectImportWatchPlugin, SceneHotReloadPlugin::default()))
+            .unwrap();
+        let scene = FIRST.parse().unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .register_component_hooks::<Sector>()
+            .on_add(|mut world, context| {
+                if world.get::<Sector>(context.entity).unwrap().number != 2 {
+                    return;
+                }
+                let instance = world.get::<SceneMember>(context.entity).unwrap().0;
+                let mut reloads = world.resource_mut::<Reloads>();
+                reloads.activations += 1;
+                if reloads.activations == 2 {
+                    world.commands().queue(move |world: &mut World| {
+                        world.resource_mut::<SceneManager>().despawn_scene(instance);
+                    });
+                }
+            });
+        let additive = instantiate_scene_sync(world, scene, Default::default())
+            .unwrap()
+            .instance;
+        let main = switch_scene_sync(world, scene).unwrap();
+        world
+            .resource_mut::<SceneHotReloadCoordinator>()
+            .set_policy(additive, RebuildInstance);
+        world.init_resource::<Reloads>();
+        world.add_observer(
+            |event: nara_ecs::On<AssetReloaded>, mut reloads: ResMut<Reloads>| {
+                reloads.published.push(*event);
+            },
+        );
+        write_scene(&path, FIRST, 2);
+        drive_until(&mut app, |world| {
+            world.resource::<Reloads>().activations >= 2
+        });
+        let world = app.world();
+        let reloads = world.resource::<Reloads>();
+        assert_eq!(reloads.published.len(), 1);
+        let event = reloads.published[0];
+        assert_eq!(event.reference, AssetProductRef::primary(scene));
+        let state = world.resource::<AssetStates>().state(event.handle).unwrap();
+        assert_eq!(state.load_state(), &nara_asset::LoadState::Loaded);
+        let plan = world
+            .resource::<SceneHotReloadCoordinator>()
+            .last_plan(scene)
+            .unwrap();
+        assert_eq!(plan.candidate_revision, event.version.raw());
+        assert!(matches!(
+            plan.decisions.as_slice(),
+            [Apply { instance: a, .. }, Rejected { instance: b, .. }]
+                if *a == additive && *b == main
+        ));
+        assert_eq!(main_sector(world).0, main);
+        assert_eq!(main_sector(world).2, 1);
+        let manager = world.resource::<SceneManager>();
+        assert!(manager.state(additive).is_none());
+        let (replacement, _) = manager
+            .ready_instances()
+            .find(|&(id, _)| id != main)
+            .unwrap();
+        let root = *manager
+            .entities(replacement)
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(world.get::<Sector>(root).unwrap().number, 2);
+    }
+
+    #[test]
     fn the_watcher_rejects_invalid_main_scenes_then_applies_a_repair() {
         let dir = tempfile::tempdir().unwrap();
         let assets = dir.path().join("assets");

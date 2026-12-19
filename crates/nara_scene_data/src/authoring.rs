@@ -590,13 +590,26 @@ impl PrefabInstance {
 }
 
 /// One versioned component payload, decoded only when its schema is available.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum SceneComponent {
     Known {
         version: ComponentSchemaVersion,
         value: ComponentValue,
     },
     Unknown(UnknownComponent),
+}
+
+// Source snapshots must detect edits that change only the sign bit of a float.
+impl PartialEq for SceneComponent {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Known { value: a, .. }, Self::Known { value: b, .. }) => {
+                self.version() == other.version() && nara_reflect::same_representation(a, b)
+            }
+            (Self::Unknown(a), Self::Unknown(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl SceneComponent {

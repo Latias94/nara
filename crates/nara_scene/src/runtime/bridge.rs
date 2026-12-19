@@ -666,11 +666,19 @@ fn execute_operation(
             value,
         } => {
             capabilities.insert_component(world, resolve(world, target)?, &component, value)?;
+            #[cfg(feature = "serde")]
+            live::record_field_write(world, target, component, ComponentFieldPath::empty());
             RuntimeOpResult::Inserted
         }
-        RuntimeOp::RemoveComponent { target, component } => RuntimeOpResult::Removed(
-            capabilities.remove_component(world, resolve(world, target)?, &component)?,
-        ),
+        RuntimeOp::RemoveComponent { target, component } => {
+            let entity = resolve(world, target)?;
+            let removed = capabilities.remove_component(world, entity, &component)?;
+            #[cfg(feature = "serde")]
+            if removed {
+                live::record_field_write(world, target, component, ComponentFieldPath::empty());
+            }
+            RuntimeOpResult::Removed(removed)
+        }
         RuntimeOp::InvokeAction {
             action,
             args,

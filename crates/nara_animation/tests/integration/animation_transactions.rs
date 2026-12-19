@@ -1957,3 +1957,30 @@ fn restoring_removed_mixed_tweens_only_recreates_fixed_slots() {
     assert!(!restored.remove_named("frame"));
     assert!(!restored.remove_named("host"));
 }
+
+#[test]
+fn restoring_an_identical_pending_nan_seek_preserves_the_player_tick() {
+    use nara_animation::timeline::{TimelineAsset, TimelinePlayer, TimelinePlugin};
+    use nara_ecs::bevy_ecs::change_detection::DetectChanges;
+
+    let mut app = app();
+    app.add_plugin(TimelinePlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let timeline = add_asset(world, TimelineAsset::new(1.0, Vec::new()).unwrap()).unwrap();
+    let mut player = TimelinePlayer::new(timeline);
+    player.clock = SimClock::Fixed;
+    player.seek(f64::NAN, true);
+    let owner = world.spawn(player).id();
+    let tick = |app: &App| {
+        app.world()
+            .entity(owner)
+            .get_ref::<TimelinePlayer>()
+            .unwrap()
+            .last_changed()
+    };
+    let saved = app.capture_fixed_timeline().unwrap();
+    let before = tick(&app);
+    app.world_mut().unwrap().increment_change_tick();
+    app.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(tick(&app), before);
+}

@@ -459,7 +459,8 @@ pub fn set_runtime_asset_source(
     world.insert_resource(source);
     if world.contains_resource::<AssetStates>() {
         let deferred = world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
-            states.reset_source_outcomes(|id| runtime_storage_contains(world, id))
+            let generation = world.resource::<AssetServer>().runtime_source_generation();
+            states.reset_source_outcomes(generation, |id| runtime_storage_contains(world, id))
         });
         let mut server = world.resource_mut::<AssetServer>();
         for handle in deferred {

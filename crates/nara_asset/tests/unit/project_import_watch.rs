@@ -318,3 +318,22 @@ fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
     }
     assert!(pending.try_recv().is_err());
 }
+
+#[test]
+fn outgoing_edits_survive_until_the_last_original_consumer_retires() {
+    let queued = QueuedReload {
+        retry: Retry {
+            due: Instant::now(),
+            attempt: 0,
+        },
+        outgoing: Some(1),
+        consumers: BTreeSet::from([1, 2]),
+    };
+    let consumer = |id| ProjectReloadConsumer {
+        id,
+        sources: BTreeSet::new(),
+        defer: false,
+    };
+    assert!(!consumer_retired(&queued, &[consumer(2), consumer(3)]));
+    assert!(consumer_retired(&queued, &[consumer(3)]));
+}

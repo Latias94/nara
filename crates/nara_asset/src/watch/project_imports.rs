@@ -106,6 +106,7 @@ type ReloadBatch = Vec<(AssetId, QueuedReload, PreparedProjectReload)>;
 struct QueuedReload {
     retry: Retry,
     outgoing: Option<u64>,
+    consumers: BTreeSet<u64>,
 }
 
 struct CatalogueRefresh {
@@ -239,6 +240,11 @@ impl ProjectImportWatch {
                         attempt: 0,
                     },
                     outgoing: outgoing.map(|consumer| consumer.id),
+                    consumers: consumers
+                        .iter()
+                        .filter(|consumer| consumer.sources.contains(&id))
+                        .map(|consumer| consumer.id)
+                        .collect(),
                 },
             )
         }));
@@ -558,9 +564,11 @@ fn reload_consumers(world: &World) -> Vec<ProjectReloadConsumer> {
 }
 
 fn consumer_retired(queued: &QueuedReload, consumers: &[ProjectReloadConsumer]) -> bool {
-    queued
-        .outgoing
-        .is_some_and(|id| !consumers.iter().any(|consumer| consumer.id == id))
+    queued.outgoing.is_some()
+        && !queued.consumers.is_empty()
+        && !consumers
+            .iter()
+            .any(|consumer| queued.consumers.contains(&consumer.id))
 }
 
 fn join_groups(groups: &mut Vec<BTreeSet<AssetId>>, mut joined: BTreeSet<AssetId>) {
@@ -596,10 +604,7 @@ fn retry_reload(
             .resource_mut::<ProjectImportWatch>()
             .pending
             .entry(id)
-            .or_insert(QueuedReload {
-                retry,
-                outgoing: queued.outgoing,
-            });
+            .or_insert(QueuedReload { retry, ..queued });
     }
 }
 

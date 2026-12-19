@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fmt};
 use nara_core::EntityUuid;
 use nara_reflect::{
     ComponentFieldPath, ComponentFieldPathError, ComponentSchemaCatalog, ComponentTypeId,
-    ComponentValue,
+    ComponentValue, ComponentValueShape, same_representation,
 };
 
 use super::{
@@ -20,6 +20,8 @@ pub struct PrefabOverride {
     pub component: ComponentTypeId,
     pub path: Option<ComponentFieldPath>,
     pub value: ComponentValue,
+    /// The declared target shape, absent for dynamic entries.
+    pub shape: Option<ComponentValueShape>,
 }
 
 impl PrefabOverride {
@@ -50,9 +52,17 @@ impl PrefabOverride {
                 component: path.component().clone(),
                 path: (!path.field().is_empty()).then(|| path.field().clone()),
                 value: path.decode_replacement(raw, schemas, assets)?,
+                shape: path.value_shape(schemas)?.map(|shape| shape.into_owned()),
             });
         }
         Ok(decoded)
+    }
+
+    fn compatible(&self, value: &ComponentValue) -> bool {
+        match &self.shape {
+            Some(shape) => shape.accepts_value(value),
+            None => value.kind() == self.value.kind(),
+        }
     }
 
     fn read(&self, row: Option<&SceneEntity>) -> Result<ComponentValue, PrefabConflictReason> {
@@ -205,15 +215,18 @@ pub fn reconcile_prefab_overrides(
             let current = edit.read(after);
             let reason = match (&previous, &current) {
                 (_, Err(reason)) => *reason,
-                (_, Ok(value)) if value == &edit.value => {
+                (_, Ok(value)) if !edit.compatible(value) || !edit.compatible(&edit.value) => {
+                    PrefabConflictReason::IncompatibleValueShape
+                }
+                (_, Ok(value)) if same_representation(value, &edit.value) => {
                     return PrefabOverrideOutcome::RedundantWithNewBase {
                         entity,
                         component,
                         path,
                     };
                 }
-                (Ok(a), Ok(b)) if a.kind() == b.kind() && b.kind() == edit.value.kind() => {
-                    if a == b {
+                (Ok(a), Ok(b)) if edit.compatible(a) => {
+                    if same_representation(a, b) {
                         let from = before.and_then(|row| row.parent);
                         let to = after.and_then(|row| row.parent);
                         return PrefabOverrideOutcome::Preserved {

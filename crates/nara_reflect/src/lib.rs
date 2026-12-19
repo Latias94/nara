@@ -75,7 +75,7 @@ mod value;
 mod value_ref;
 
 pub use asset_reference::{decode_asset_reference_value, encode_asset_reference_value};
-pub use authoring::{Schema, SchemaValue};
+pub use authoring::{Schema, SchemaValue, same_representation};
 #[cfg(feature = "postcard")]
 pub use binary::{
     DEFAULT_MAX_POSTCARD_ELEMENTS, PostcardElementBudget, PostcardField, PostcardLimits,

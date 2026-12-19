@@ -1286,6 +1286,8 @@ fn unload(world: &mut World, instance: SceneInstanceId) {
         } else {
             continue;
         };
+        #[cfg(feature = "serde")]
+        super::bridge::live::retire_instance(world, instance);
         let (dependents, complete) = despawn_members(world, instance, &entry, &mut newly_retiring);
         pending.extend(dependents.into_iter().rev());
         let mut manager = world.resource_mut::<SceneManager>();

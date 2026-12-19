@@ -294,9 +294,6 @@ impl Comparison<'_> {
 
     fn shape(&mut self, path: &str, old: &ComponentValueShape, new: &ComponentValueShape) {
         use ComponentValueShape as Shape;
-        if old == new {
-            return;
-        }
         match (old, new) {
             (Shape::Enum { variants: before }, Shape::Enum { variants: after }) => {
                 self.variants(path, before, after)
@@ -329,6 +326,8 @@ impl Comparison<'_> {
             (Shape::Map { value: before }, Shape::Map { value: after }) => {
                 self.shape(&format!("{path}{{}}"), before, after)
             }
+            // Composite shapes can compare equal while containing bit-distinct defaults.
+            _ if old == new => {}
             (Shape::Scalar { kind: before, .. }, Shape::Scalar { kind: after, .. })
                 if before == after && old.numeric_domain() == new.numeric_domain() =>
             {
@@ -406,10 +405,11 @@ impl Comparison<'_> {
                             new_index: usize::from(after.discriminant),
                         });
                     }
-                    if before.payload != after.payload {
-                        if let (Some(before), Some(after)) = (&before.payload, &after.payload) {
-                            self.shape(&format!("{path}#{variant}"), before, after);
-                        }
+                    let start = self.changes.len();
+                    if let (Some(before), Some(after)) = (&before.payload, &after.payload) {
+                        self.shape(&format!("{path}#{variant}"), before, after);
+                    }
+                    if before.payload != after.payload || self.changes.len() != start {
                         self.changes.push(Change::EnumVariantShapeChanged {
                             type_id,
                             path,
@@ -440,7 +440,12 @@ impl Comparison<'_> {
     }
 
     fn defaults(&mut self, path: &str, old: Option<&ComponentValue>, new: Option<&ComponentValue>) {
-        if self.same_version && old != new {
+        let equal = match (old, new) {
+            (Some(a), Some(b)) => crate::same_representation(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if self.same_version && !equal {
             self.drift(path, old, new);
         }
     }
