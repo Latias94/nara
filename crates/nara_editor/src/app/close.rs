@@ -6,6 +6,14 @@ pub(super) enum PendingClose {
 }
 
 impl EditorApp {
+    fn additional_drafts(&self) -> usize {
+        self.panels
+            .instances()
+            .filter_map(|p| p.inspector.as_ref())
+            .map(|p| p.draft_count())
+            .sum()
+    }
+
     pub(super) fn request_close(&mut self, plan: &ClosePlan, reason: CloseReason) -> CloseDecision {
         // Automated verification exits cleanly without interactive confirmation prompts.
         if self.verify.is_some()
@@ -13,6 +21,17 @@ impl EditorApp {
                 .workspace
                 .as_ref()
                 .is_some_and(Workspace::has_pending_live_review)
+        {
+            return CloseDecision::Allow;
+        }
+        if reason != CloseReason::SessionExit
+            && !plan.surfaces().is_empty()
+            && plan.surfaces().iter().all(|&id| {
+                self.panels.surface(id).is_some_and(|p| {
+                    p.surface.0 > OVERLAY.0
+                        && p.inspector.as_ref().is_none_or(|panel| !panel.has_drafts())
+                })
+            })
         {
             return CloseDecision::Allow;
         }
@@ -29,10 +48,13 @@ impl EditorApp {
                 PendingClose::Project(_) => CloseDecision::Cancel,
             };
         }
-        let decision = check_close(self.workspace.as_ref(), self.inspector_panel.draft_count());
+        let decision = check_close(
+            self.workspace.as_ref(),
+            self.inspector_panel.draft_count() + self.additional_drafts(),
+        );
         if decision == CloseDecision::Defer {
             self.pending_close = Some(PendingClose::Window(plan.clone()));
-            self.dirty_panes |= PANE_BIT_SCENE;
+            self.panels.mark(SCENE);
             if let Some(proxy) = &self.proxy {
                 let _ = proxy.send_event(HostEvent::Commands(vec![
                     HostCommand::Redraw(OVERLAY),
@@ -47,8 +69,10 @@ impl EditorApp {
         if self.pending_close.is_some() {
             return false;
         }
-        if check_close(self.workspace.as_ref(), self.inspector_panel.draft_count())
-            == CloseDecision::Defer
+        if check_close(
+            self.workspace.as_ref(),
+            self.inspector_panel.draft_count() + self.additional_drafts(),
+        ) == CloseDecision::Defer
         {
             self.pending_close = Some(PendingClose::Project(dir.to_owned()));
             return true;
@@ -60,23 +84,35 @@ impl EditorApp {
         let Some(target) = self.pending_close.take() else {
             return false;
         };
-        let drafts = self.inspector_panel.draft_count();
+        let drafts = self.inspector_panel.draft_count() + self.additional_drafts();
+        let other_drafts = self.additional_drafts();
         let reviewing_live = self
             .workspace
             .as_ref()
             .is_some_and(Workspace::has_pending_live_review);
         let decision = if choice == "review_drafts" && !reviewing_live {
+            let review = self
+                .panels
+                .instances()
+                .find(|p| p.inspector.as_ref().is_some_and(|panel| panel.has_drafts()))
+                .map(|p| p.surface);
+            let panel = review
+                .and_then(|id| self.panels.surface_mut(id)?.inspector.as_deref_mut())
+                .unwrap_or(&mut self.inspector_panel);
             if let Some(ws) = &mut self.workspace {
-                self.inspector_panel.review_drafts(ws);
+                panel.review_drafts(ws);
             }
-            commands.push(HostCommand::Show(INSPECTOR));
+            commands.push(HostCommand::Show(review.unwrap_or(INSPECTOR)));
             CloseDecision::Cancel
         } else if choice == "save"
             && !reviewing_live
             && let Some(ws) = &mut self.workspace
         {
             match self.inspector_panel.save_assets(ws, true) {
-                Ok(()) => save_and_close(Some(ws), self.inspector_panel.unapplied_count()),
+                Ok(()) => save_and_close(
+                    Some(ws),
+                    self.inspector_panel.unapplied_count() + other_drafts,
+                ),
                 Err(error) => {
                     ws.warn(format!("Close cancelled: {error}"));
                     CloseDecision::Defer
@@ -106,7 +142,7 @@ impl EditorApp {
     pub(super) fn sync_close(&self, store: &mut DataStore) {
         set_bool(store, "nara.close.open", self.pending_close.is_some());
         if let (Some(target), Some(ws)) = (&self.pending_close, &self.workspace) {
-            let has_drafts = self.inspector_panel.unapplied_count() != 0;
+            let has_drafts = self.inspector_panel.unapplied_count() + self.additional_drafts() != 0;
             let has_untitled = ws.has_dirty_untitled();
             let has_live = ws.has_pending_live_review();
             let switching = matches!(target, PendingClose::Project(_));
@@ -121,7 +157,10 @@ impl EditorApp {
                     ws.live_deltas.len()
                 )
             } else if has_drafts {
-                draft_close_detail(ws, self.inspector_panel.unapplied_count())
+                draft_close_detail(
+                    ws,
+                    self.inspector_panel.unapplied_count() + self.additional_drafts(),
+                )
             } else if has_untitled {
                 "Untitled has unsaved edits. Cancel to use Save Scene As, or discard all changes."
                     .to_owned()

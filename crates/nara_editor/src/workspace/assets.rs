@@ -127,6 +127,43 @@ impl Workspace {
         (changed, imported)
     }
 
+    pub(crate) fn show_asset_referrers(&mut self) -> Result<()> {
+        let path = self.selected_asset.clone().context("Select an asset")?;
+        let refs = self.documents.asset_referrers(
+            &self.project,
+            &nara_asset::AuthoringRefTarget::Path(path.clone()),
+        )?;
+        self.info(format!("{} references to {path}", refs.len()));
+        for edge in refs {
+            let source = edge
+                .source_path
+                .as_ref()
+                .map_or("Untitled", VfsPath::as_str);
+            let dirty = if edge.from_unsaved_overlay {
+                " · unsaved"
+            } else {
+                ""
+            };
+            self.info(format!(
+                "{source}{dirty} · {} · {} · {:?}",
+                edge.owner, edge.field_path, edge.kind
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_latest_asset(&mut self) -> Result<()> {
+        let root = self.project.directory();
+        let last = nara_editor_core::trashed_assets(root)?
+            .into_iter()
+            .next()
+            .context("The project trash is empty")?;
+        let path = nara_editor_core::restore_trashed_asset(root, &last.key)?;
+        self.info(format!("Restored {path}"));
+        self.asset_files_changed(Some(path));
+        Ok(())
+    }
+
     pub fn asset_files_changed(&mut self, selected: Option<VfsPath>) {
         match self.project.rescan_assets() {
             Ok(()) => {

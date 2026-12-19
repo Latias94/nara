@@ -210,10 +210,10 @@ impl Workspace {
             return;
         }
         let result = (|| -> Result<Vec<_>> {
-            let registry = self
-                .session()
-                .registry()
-                .with_schemas(builtin_component_schemas()?, schema.catalog)?;
+            let registry = EditorRegistry::new(builtin_component_schemas()?, schema.catalog)?;
+            if registry.catalog() == self.session().registry().catalog() {
+                return Ok(Vec::new());
+            }
             Ok(self.documents.set_registry_all(registry)?)
         })();
         match result {
@@ -277,18 +277,31 @@ impl Workspace {
 fn review_gate_schema_preserves_tools() {
     use nara_editor_core::{EditorExtensionId, EditorMenuExtension};
     let (_tmp, mut ws) = crate::workspace::fixture();
-    let mut registry = ws.session().registry().clone();
-    registry
-        .register_menu_item(EditorMenuExtension {
-            id: EditorExtensionId::new("tools.review.marker").unwrap(),
-            label: "Marker".into(),
-            menu_path: "Tools".into(),
-            command_id: EditorExtensionId::new("tools.review.run").unwrap(),
-            shortcut: None,
+    let stamp = ws.session().stamp();
+    let command_id = EditorExtensionId::new("tools.review.run").unwrap();
+    ws.extensions
+        .install(nara_editor_core::ExtensionContribution {
+            owner: "tools.review".into(),
+            bundle: nara_editor_core::EditorExtensionBundle {
+                menu_items: vec![EditorMenuExtension {
+                    id: EditorExtensionId::new("tools.review.marker").unwrap(),
+                    label: "Marker".into(),
+                    menu_path: "Tools".into(),
+                    command_id: command_id.clone(),
+                    shortcut: None,
+                }],
+                ..Default::default()
+            },
+            commands: vec![nara_editor_core::ExtensionCommandBinding {
+                id: command_id,
+                grant: nara_editor_core::ExtensionEditGrant::ReadOnly,
+                available: None,
+                handler: std::sync::Arc::new(|_, _| Ok(Vec::new())),
+            }],
         })
         .unwrap();
-    ws.documents.set_registry_all(registry).unwrap();
-    assert_eq!(ws.session().registry().menu_items().count(), 1);
+    assert_eq!(stamp, ws.session().stamp());
+    assert_eq!(ws.extensions.catalog().menu_items().count(), 1);
     let origin = Rc::new(JobOrigin {
         directory: ws.project.directory().to_path_buf(),
         kind: JobKind::Schema,
@@ -304,6 +317,16 @@ fn review_gate_schema_preserves_tools() {
             .iter()
             .any(|e| e.message.contains("Schema refreshed"))
     );
-    let after = ws.session().registry().menu_items().count();
+    let refreshed = ws.session().stamp();
+    ws.deferred_schema = Some(DeferredSchema {
+        origin: Rc::new(JobOrigin {
+            directory: ws.project.directory().to_path_buf(),
+            kind: JobKind::Schema,
+        }),
+        catalog: ComponentSchemaCatalog::default(),
+    });
+    ws.publish_deferred_schema();
+    assert_eq!(ws.session().stamp(), refreshed);
+    let after = ws.extensions.catalog().menu_items().count();
     assert_eq!(after, 1);
 }

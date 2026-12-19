@@ -65,9 +65,9 @@ pub(super) fn compose(
     let (layout, _, items) = docking::default_layout()?;
     let mut dock = Dockspace::from_layout(layout, docking::workspace_policy())?;
     docking::configure_layout(dock.config_mut());
-    dock.activate_item(items.item_for(bottom).unwrap())?;
+    dock.activate_item(items[&bottom])?;
     let mut chrome = DockChromeState::new();
-    for item in [items.console, items.inspector] {
+    for item in [items[&CONSOLE], items[&INSPECTOR]] {
         let group = dock
             .item_location(item)
             .context("Missing capture group")?
@@ -75,7 +75,7 @@ pub(super) fn compose(
         chrome.set_header_actions(
             group,
             &[],
-            &docking::header_actions(item == items.inspector),
+            &docking::header_actions(item == items[&INSPECTOR]),
         );
     }
     let theme = app
@@ -83,8 +83,11 @@ pub(super) fn compose(
         .unwrap_or_else(docking::chrome_theme);
     let mut titles = TabTextNodes::new();
     let mut decorations = HashMap::new();
-    for (id, key, title) in docking::ALL_PANES {
-        let item = items.item_for(id).unwrap();
+    for factory in docking::builtin_factories() {
+        let id = factory.reserved.unwrap();
+        let key = factory.key();
+        let title = factory.title.as_str();
+        let item = items[&id];
         titles.set_title(item, app.pane_title(id).unwrap_or(title));
         let decoration = docking::tab_decoration(key, id == SCENE && app.scene_dirty());
         let (leading, trailing) = tab_insets(&decoration, theme);
@@ -121,7 +124,7 @@ pub(super) fn compose(
         if id != bottom && matches!(id, ASSETS | CONSOLE | ANIMATION) {
             continue;
         }
-        let item = items.item_for(id).unwrap();
+        let item = items[&id];
         let bounds = solved
             .panes()
             .iter()
@@ -135,7 +138,7 @@ pub(super) fn compose(
             0.,
         );
         // Settle dynamic rows before sizing the external texture against the final viewport.
-        app.dirty_panes |= pane_bit(id);
+        app.panels.mark(id);
         app.prepare_frame(id, ui, gpu, input, text);
         // The first sync queues the visible generation. Drain every bounded batch
         // before mounting tile captions and binding the uploaded external textures.

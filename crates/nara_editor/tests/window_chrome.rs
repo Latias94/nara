@@ -12,7 +12,7 @@ fn registered_window_chrome_survives_six_pane_workspace_restore() {
         let mut text = editor_text_cache(false);
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::empty();
-        let (app, surfaces) = EditorApp::build(
+        let (mut app, surfaces) = EditorApp::build(
             compile_editor_blueprint().unwrap(),
             &mut text,
             wgpu::Instance::new(descriptor),
@@ -26,7 +26,7 @@ fn registered_window_chrome_survives_six_pane_workspace_restore() {
             .into_host(|scene| Ok(HostSession::new(Default::default(), scene)))
             .unwrap();
         *host.text_cache_mut() = text;
-        docking::install_workspace(&mut host, None).unwrap();
+        docking::install_workspace(&mut host, None, &mut app).unwrap();
         host.present_dock_layout(&app, SurfaceCoordinates::new([1440, 900], 1., 1.))
             .unwrap();
         let config = host.dock_layout_config().unwrap();
@@ -39,7 +39,8 @@ fn registered_window_chrome_survives_six_pane_workspace_restore() {
             ),
             (6., 1., 8.)
         );
-        for (id, _, _) in docking::ALL_PANES {
+        for factory in docking::builtin_factories() {
+            let id = factory.reserved.unwrap();
             assert!(host.dock_tab_decoration(id).unwrap().icon().is_some());
             assert!(host.surface(id).unwrap().store.icon("nara.brand").is_some());
         }
@@ -49,7 +50,7 @@ fn registered_window_chrome_survives_six_pane_workspace_restore() {
         );
         let bytes = host.snapshot_workspace().unwrap();
         let (dock, _, _) = docking::validate_document_json(&bytes).unwrap();
-        assert_eq!(dock.all_items().len(), docking::ALL_PANES.len());
+        assert_eq!(dock.all_items().len(), docking::builtin_factories().len());
         assert_eq!(
             host.dock_tabs_node(docking::ANIMATION),
             host.dock_tabs_node(docking::ASSETS)

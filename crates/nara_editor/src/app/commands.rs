@@ -21,23 +21,7 @@ impl EditorApp {
                 .is_some_and(|ws| self.viewport.brush_command(ws, brush));
         }
         let Some(action) = action(cmd_id) else {
-            let Some(ws) = self.workspace.as_mut() else {
-                return false;
-            };
-            let Some(command) = extension_command(ws, cmd_id) else {
-                return false;
-            };
-            if let Some(sender) = &self.extension_commands {
-                if sender.send(command).is_err() {
-                    ws.warn("Editor extension command receiver disconnected");
-                }
-            } else {
-                ws.info(format!(
-                    "Editor extension command requested: {}",
-                    command.command_id.as_str()
-                ));
-            }
-            return true;
+            return self.execute_extension(cmd_id, commands);
         };
         let spatial = self.viewport.mode == crate::viewport::ViewportMode::ThreeD;
         if spatial && cmd_id == TOOL_BRUSH {
@@ -343,6 +327,22 @@ impl EditorApp {
                     changed = true;
                 }
             }
+            Command::LockInspector => return self.open_locked_inspector(commands),
+            Command::AssetRefs | Command::RestoreTrash => {
+                if let Some(ws) = &mut self.workspace {
+                    let result = if cmd_id == CMD_ASSET_REFS {
+                        ws.show_asset_referrers()
+                    } else {
+                        ws.restore_latest_asset()
+                    };
+                    if let Err(error) = result {
+                        ws.warn(error.to_string());
+                    }
+                    self.console_panel.profiler_active = false;
+                    commands.push(HostCommand::Show(CONSOLE));
+                    changed = true;
+                }
+            }
             Command::TabAnimation => {
                 commands.push(HostCommand::Show(ANIMATION));
                 changed = true;
@@ -373,11 +373,23 @@ impl EditorApp {
                 changed = true;
             }
             Command::DockAll => {
-                commands.push(HostCommand::DockPane(INSPECTOR));
-                commands.push(HostCommand::DockPane(CONSOLE));
-                commands.push(HostCommand::DockPane(HIERARCHY));
-                commands.push(HostCommand::DockPane(ANIMATION));
-                commands.push(HostCommand::DockPane(ASSETS));
+                for panel in self.panels.instances() {
+                    let id = panel.surface;
+                    if id != SCENE
+                        && (id.0 <= OVERLAY.0
+                            || self
+                                .dock_items
+                                .as_ref()
+                                .and_then(|items| items.get(&id))
+                                .is_some_and(|&item| {
+                                    self.last_dock_surface.as_ref().is_some_and(|surface| {
+                                        docking::is_pane_floating(surface, item)
+                                    })
+                                }))
+                    {
+                        commands.push(HostCommand::DockPane(id));
+                    }
+                }
                 changed = true;
             }
             Command::SaveLayout => {

@@ -170,3 +170,32 @@ fn oversized_thumbnails_never_reach_the_decoder() {
         Err(AssetFileError::Io(error)) if error.kind() == io::ErrorKind::FileTooLarge
     ));
 }
+
+#[test]
+fn recycle_bin_preserves_bytes_identity_and_refuses_overwrites() {
+    let temp = project();
+    let root = temp.path();
+    let path = "sprites/a.png";
+    let mut draft = AssetImportDraft::load(root, path).unwrap();
+    draft.apply().unwrap();
+    let meta = fs::read(root.join("assets/sprites/a.png.meta")).unwrap();
+    let entry = delete_project_asset(root, path, false).unwrap();
+    assert_eq!(trashed_assets(root).unwrap(), std::slice::from_ref(&entry));
+    let file = root.join("assets/sprites/a.png");
+    fs::write(&file, [42]).unwrap();
+    assert!(matches!(
+        restore_trashed_asset(root, &entry.key),
+        Err(AssetFileError::Exists(_))
+    ));
+    fs::remove_file(&file).unwrap();
+    assert_eq!(
+        restore_trashed_asset(root, &entry.key).unwrap().as_str(),
+        path
+    );
+    assert_eq!(fs::read(file).unwrap(), [21]);
+    assert_eq!(
+        fs::read(root.join("assets/sprites/a.png.meta")).unwrap(),
+        meta
+    );
+    assert!(trashed_assets(root).unwrap().is_empty());
+}

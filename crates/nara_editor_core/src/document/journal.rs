@@ -1,0 +1,392 @@
+//! One durable decision per project. A surviving manifest means the entire
+//! write set must be checked before the project can be indexed again.
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use nara_core::{
+    fs::SafeDir,
+    vfs::{VfsPath, lock_file_exclusive_with_timeout, read_stream_bounded},
+};
+use nara_scene::authoring::document_digest;
+use serde::{Deserialize, Serialize};
+
+use super::{DocumentLock, DocumentWorkspace, EditorError, disk::DOCUMENT_BYTE_LIMIT};
+use crate::{AssetKind, EditorProject};
+
+const MANIFEST: &str = "pending.ron";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveRecoveryReport {
+    Clean,
+    RolledBack(Vec<PathBuf>),
+    Committed(Vec<PathBuf>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    target: String,
+    staged_backup: String,
+    staging: String,
+    before: [u8; 32],
+    after: [u8; 32],
+}
+
+pub(super) struct Journal {
+    dir: SafeDir,
+    _lock: File,
+    staged: BTreeMap<nara_core::DocumentId, super::disk::StagedDocument>,
+}
+
+fn publish(dir: &SafeDir, name: &str, bytes: &[u8], replace: bool) -> io::Result<()> {
+    let mut staged = dir.stage_file(false)?;
+    staged.file().write_all(bytes)?;
+    staged.file().sync_all()?;
+    staged.publish(name, replace)?;
+    dir.sync_entries()
+}
+
+fn destination(assets: &Path, target: &str) -> io::Result<(SafeDir, String)> {
+    let path = VfsPath::new(target)?;
+    if !matches!(AssetKind::of(&path), AssetKind::Scene | AssetKind::Prefab)
+        || target.split('/').any(|part| part.starts_with('.'))
+    {
+        return Err(io::Error::other("Invalid save journal target"));
+    }
+    let root = SafeDir::open_root(assets)?;
+    let mut parts = target.split('/');
+    let name = parts
+        .next_back()
+        .ok_or_else(|| io::Error::other("Missing target"))?;
+    let dir = parts.try_fold(root, |parent, part| parent.open_dir(part))?;
+    Ok((dir, name.to_owned()))
+}
+
+impl Journal {
+    fn lock(dir: SafeDir) -> io::Result<Self> {
+        let file = dir.lock_file("transaction.lock")?;
+        lock_file_exclusive_with_timeout(&file, Duration::from_secs(10), || false)?;
+        Ok(Self {
+            dir,
+            _lock: file,
+            staged: Default::default(),
+        })
+    }
+
+    pub(super) fn prepare(
+        project: &EditorProject,
+        workspace: &DocumentWorkspace,
+        paths: &[(nara_core::DocumentId, PathBuf)],
+    ) -> Result<Self, EditorError> {
+        let dir = SafeDir::open_root(project.directory())?
+            .ensure_dir(".nara")?
+            .ensure_dir("save-journal")?;
+        let mut journal = Self::lock(dir)?;
+        let mut entries = Vec::new();
+        for (id, path) in paths {
+            let mut session = workspace.session(*id)?.snapshot_for_background()?;
+            session.refresh_asset_hints(|asset| project.asset_hint(asset));
+            let target = project.relative_document_path(path)?;
+            let before = session.document.baseline_hash.ok_or(EditorError::NoPath)?;
+            let staged = session.stage_new_admitted(path)?;
+            let staging = staged
+                .file
+                .path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+                .to_owned();
+            entries.push(Entry {
+                target: target.as_str().to_owned(),
+                before,
+                after: staged.digest,
+                staging,
+                staged_backup: format!("backup-{}.tmp", entries.len()),
+            });
+            journal.staged.insert(*id, staged);
+        }
+        journal.stage(project.asset_directory(), entries)?;
+        Ok(journal)
+    }
+
+    pub(super) fn take_staged(
+        &mut self,
+        id: nara_core::DocumentId,
+    ) -> Option<super::disk::StagedDocument> {
+        self.staged.remove(&id)
+    }
+
+    fn stage(&self, assets: &Path, entries: Vec<Entry>) -> io::Result<()> {
+        match self.dir.open_file(MANIFEST) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::Error::other("Pending save needs recovery")),
+        }
+        for entry in &entries {
+            let (dir, name) = destination(assets, &entry.target)?;
+            let bytes = read_stream_bounded(dir.open_file(&name)?, DOCUMENT_BYTE_LIMIT as usize)?;
+            if document_digest(&bytes) != entry.before {
+                return Err(io::Error::other(format!(
+                    "Document changed before save: {}",
+                    entry.target
+                )));
+            }
+            publish(&self.dir, &entry.staged_backup, &bytes, true)?;
+        }
+        let bytes = ron::to_string(&entries).map_err(io::Error::other)?;
+        if bytes.len() > MANIFEST_LIMIT {
+            return Err(io::Error::other("Save journal exceeds size limit"));
+        }
+        publish(&self.dir, MANIFEST, bytes.as_bytes(), false)
+    }
+
+    pub(super) fn finish(&self, count: usize) -> io::Result<()> {
+        self.dir.open_publish_file(MANIFEST)?.remove()?;
+        self.dir.sync_entries()?;
+        for index in 0..count {
+            if let Ok(file) = self.dir.open_publish_file(&format!("backup-{index}.tmp")) {
+                let _ = file.remove();
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn recover(&self, assets: &Path) -> io::Result<SaveRecoveryReport> {
+        let manifest = match self.dir.open_file(MANIFEST) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(SaveRecoveryReport::Clean);
+            }
+            file => file?,
+        };
+        let entries: Vec<Entry> =
+            ron::de::from_bytes(&read_stream_bounded(manifest, MANIFEST_LIMIT)?)
+                .map_err(io::Error::other)?;
+        let mut locks = Vec::new();
+        let mut targets = Vec::new();
+        let mut rollback = Vec::new();
+        let mut complete = true;
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.staged_backup != format!("backup-{index}.tmp") {
+                return Err(io::Error::other("Invalid save backup name"));
+            }
+            let (dir, name) = destination(assets, &entry.target)?;
+            let path = nara_core::vfs::join_native_path(assets, &entry.target);
+            locks.push(DocumentLock::acquire(&path).map_err(io::Error::other)?);
+            targets.push(path);
+            let current = document_digest(&read_stream_bounded(
+                dir.open_file(&name)?,
+                DOCUMENT_BYTE_LIMIT as usize,
+            )?);
+            if current != entry.after {
+                if current != entry.before {
+                    return Err(io::Error::other(format!(
+                        "External edit during save recovery: {}",
+                        entry.target
+                    )));
+                }
+                complete = false;
+            } else if current != entry.before {
+                let old = read_stream_bounded(
+                    self.dir.open_file(&entry.staged_backup)?,
+                    DOCUMENT_BYTE_LIMIT as usize,
+                )?;
+                if document_digest(&old) != entry.before {
+                    return Err(io::Error::other("Damaged save backup"));
+                }
+                rollback.push((dir, name, old));
+            }
+        }
+        if !complete {
+            for (dir, name, old) in rollback.into_iter().rev() {
+                publish(&dir, &name, &old, true)?;
+            }
+        }
+        for entry in &entries {
+            // A crash can leave an unpublished tempfile in the target directory.
+            let (dir, _) = destination(assets, &entry.target)?;
+            if entry.staging.starts_with(".tmp")
+                && let Ok(mut file) = dir.open_publish_file(&entry.staging)
+                && document_digest(&read_stream_bounded(
+                    file.file(),
+                    DOCUMENT_BYTE_LIMIT as usize,
+                )?) == entry.after
+            {
+                file.remove()?;
+            }
+        }
+        self.finish(entries.len())?;
+        Ok(if complete {
+            SaveRecoveryReport::Committed(targets)
+        } else {
+            SaveRecoveryReport::RolledBack(targets)
+        })
+    }
+}
+
+const MANIFEST_LIMIT: usize = 4 * 1024 * 1024;
+
+pub fn recover_pending_save_journals(
+    project: &Path,
+    assets: &Path,
+) -> io::Result<SaveRecoveryReport> {
+    let root = SafeDir::open_root(project)?;
+    let dir = match root
+        .open_dir(".nara")
+        .and_then(|dir| dir.open_dir("save-journal"))
+    {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(SaveRecoveryReport::Clean);
+        }
+        result => result?,
+    };
+    Journal::lock(dir)?.recover(assets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn project_open_recovers_real_staging_and_a_retry_commits_both_documents() {
+        use crate::{EditorCommand, EditorRegistry, EditorSession};
+        use nara_scene::authoring::{SceneDocument, SceneEntity};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let assets = root.join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(
+            root.join("nara.toml"),
+            "[project]\nname='Recovery'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        let paths = ["first.scene.ron", "second.scene.ron"];
+        let entity = "f2ccaa32-1010-7000-8000-000000000003".parse().unwrap();
+        for (index, name) in paths.iter().enumerate() {
+            let id = format!("f2ccaa32-1010-7000-8000-{index:012x}")
+                .parse()
+                .unwrap();
+            let mut scene = SceneDocument::new(id);
+            scene.entities.push(SceneEntity::new(entity, "Before"));
+            scene.write(assets.join(name)).unwrap();
+        }
+        let project = EditorProject::open(root).unwrap();
+        let mut ws = DocumentWorkspace::new();
+        let mut ids = BTreeMap::new();
+        let targets = paths.map(|name| {
+            let relative = VfsPath::new(name).unwrap();
+            let doc = project.open_document(&relative).unwrap();
+            let path = doc.path().unwrap().to_owned();
+            let id = ws
+                .open_scene(EditorSession::new(doc, EditorRegistry::default()))
+                .unwrap();
+            ws.apply(
+                id,
+                EditorCommand::Rename {
+                    entity,
+                    name: "After".into(),
+                },
+            )
+            .unwrap();
+            ids.insert(id, project.asset_reference(&relative).unwrap().id);
+            (id, path)
+        });
+        let mut journal = Journal::prepare(&project, &ws, &targets).unwrap();
+        let first = journal.take_staged(targets[0].0).unwrap();
+        first.file.persist(&targets[0].1).unwrap();
+        drop(journal);
+        let mut project = EditorProject::open(root).unwrap();
+        assert!(
+            matches!(&project.save_recovery,SaveRecoveryReport::RolledBack(files) if files.len()==2)
+        );
+        for (_, path) in &targets {
+            assert_eq!(
+                SceneDocument::read(path).unwrap().entities[0].name,
+                "Before"
+            );
+        }
+        let saved = ws.save_path_backed(&mut project, |id| ids.get(&id).copied(), 0);
+        assert!(saved.failures.is_empty(), "{saved:?}");
+        assert_eq!(saved.saved_documents.len(), 2);
+        for (_, path) in &targets {
+            assert_eq!(SceneDocument::read(path).unwrap().entities[0].name, "After");
+        }
+        assert_eq!(
+            EditorProject::open(root).unwrap().save_recovery,
+            SaveRecoveryReport::Clean
+        );
+    }
+
+    #[test]
+    fn interrupted_pair_recovers_idempotently_without_clobbering_an_external_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let assets = root.join("assets");
+        fs::create_dir(&assets).unwrap();
+        let files = ["one.prefab.ron", "two.scene.ron"];
+        let dir = SafeDir::open_root(root)
+            .unwrap()
+            .ensure_dir(".nara")
+            .unwrap()
+            .ensure_dir("save-journal")
+            .unwrap();
+        let journal = Journal::lock(dir).unwrap();
+        for name in files {
+            fs::write(assets.join(name), "before").unwrap();
+        }
+        let entries = || {
+            files
+                .iter()
+                .enumerate()
+                .map(|(i, name)| Entry {
+                    target: name.to_string(),
+                    before: document_digest(b"before"),
+                    after: document_digest(b"after"),
+                    staged_backup: format!("backup-{i}.tmp"),
+                    staging: format!(".tmp{i}"),
+                })
+                .collect()
+        };
+        journal.stage(&assets, entries()).unwrap();
+        fs::write(assets.join(".tmp1"), "after").unwrap();
+        fs::write(assets.join(files[0]), "after").unwrap();
+        drop(journal);
+        fs::write(assets.join(files[1]), "external").unwrap();
+        assert!(recover_pending_save_journals(root, &assets).is_err());
+        assert_eq!(fs::read(assets.join(files[0])).unwrap(), b"after");
+        fs::write(assets.join(files[1]), "before").unwrap();
+        assert!(
+            matches!(recover_pending_save_journals(root,&assets).unwrap(),SaveRecoveryReport::RolledBack(paths) if paths.len()==2)
+        );
+        assert!(!assets.join(".tmp1").exists());
+        for name in files {
+            assert_eq!(fs::read(assets.join(name)).unwrap(), b"before");
+        }
+        assert_eq!(
+            recover_pending_save_journals(root, &assets).unwrap(),
+            SaveRecoveryReport::Clean
+        );
+
+        // Crash after the final publish but before removing the manifest.
+        let dir = SafeDir::open_root(&root.join(".nara/save-journal")).unwrap();
+        let journal = Journal::lock(dir).unwrap();
+        journal.stage(&assets, entries()).unwrap();
+        for name in files {
+            fs::write(assets.join(name), "after").unwrap();
+        }
+        drop(journal);
+        assert!(matches!(
+            recover_pending_save_journals(root, &assets).unwrap(),
+            SaveRecoveryReport::Committed(paths) if paths.len() == 2
+        ));
+        for name in files {
+            assert_eq!(fs::read(assets.join(name)).unwrap(), b"after");
+        }
+        assert!(!root.join(".nara/save-journal/pending.ron").exists());
+    }
+}

@@ -148,6 +148,7 @@ pub struct Workspace {
     pub tabs: Vec<DocumentTab>,
     pub active_tab: usize,
     pub documents: DocumentWorkspace,
+    pub extensions: nara_editor_core::ExtensionHost,
     pub hierarchy: HierarchyModel,
     pub assets: AssetBrowserModel,
     pub console: ConsoleModel,
@@ -193,6 +194,17 @@ impl Workspace {
             .with_context(|| format!("Could not open project at {}", project_dir.display()))?;
         project.set_model_products(crate::viewport::assets::CollisionModels::default());
         let mut console = ConsoleModel::default();
+        match &project.save_recovery {
+            nara_editor_core::SaveRecoveryReport::Clean => {}
+            nara_editor_core::SaveRecoveryReport::RolledBack(paths) => console.line(
+                DiagnosticSeverity::Warning,
+                format!("Recovered interrupted save of {} documents", paths.len()),
+            ),
+            nara_editor_core::SaveRecoveryReport::Committed(paths) => console.line(
+                DiagnosticSeverity::Info,
+                format!("Confirmed completed save of {} documents", paths.len()),
+            ),
+        };
         let cached = match nara_project::workflow::read_schema_cache(project.directory()) {
             Ok(Some(catalog)) => catalog,
             Ok(None) => ComponentSchemaCatalog::default(),
@@ -243,6 +255,7 @@ impl Workspace {
             scheduler,
             project,
             documents,
+            extensions: Default::default(),
             tabs: vec![DocumentTab {
                 id,
                 title,

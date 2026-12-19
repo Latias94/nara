@@ -112,6 +112,7 @@ pub struct InspectorPanel {
     pending_drafts: HashMap<DraftKey, Draft>,
     pub pending_prefab_apply: Option<(DocumentStamp, PrefabFieldOverride)>,
     pub pinned: bool,
+    locked_entity: Option<EntityUuid>,
     pinned_selection: Vec<EntityUuid>,
     last_revision: Option<DocumentStamp>,
     last_selection: Vec<EntityUuid>,
@@ -194,6 +195,17 @@ impl InspectorPanel {
         set_str(store, "nara.inspector.notice", "");
         self.sync_draft_status(store);
         true
+    }
+
+    pub(crate) fn locked_entity(&self) -> Option<EntityUuid> {
+        self.locked_entity
+    }
+
+    pub(crate) fn lock_to(&mut self, entity: EntityUuid) {
+        self.pinned = true;
+        self.locked_entity = Some(entity);
+        self.pinned_selection = vec![entity];
+        self.last_revision = None;
     }
 
     pub fn toggle_pin(&mut self, session: &EditorSession) {

@@ -17,7 +17,7 @@ use nara_reflect::{ComponentFieldId, ComponentTypeId, ComponentValue};
 use tempfile::TempDir;
 
 use crate::{
-    docking::{self, INSPECTOR, PaneItems, SCENE},
+    docking::{self, DockBindings, INSPECTOR, SCENE},
     viewport::{EditorViewport, ViewportStats},
     workspace::{JobStatus, Workspace},
 };
@@ -178,7 +178,7 @@ impl VerifyDriver {
         &mut self,
         workspace: &mut Workspace,
         viewport: &mut EditorViewport,
-        dock_items: Option<PaneItems>,
+        dock_items: Option<&DockBindings>,
         last_dock_surface: Option<&SolvedSurface>,
         gpu_errors: Option<&Arc<DeviceErrorState>>,
         commands: &mut Vec<HostCommand>,
@@ -420,7 +420,7 @@ impl VerifyDriver {
             }
             Stage::WaitInspectorFloated => {
                 if let (Some(items), Some(surface)) = (dock_items, last_dock_surface)
-                    && docking::is_pane_floating(surface, items.inspector)
+                    && docking::is_pane_floating(surface, items[&INSPECTOR])
                 {
                     self.pending_snapshot_json = None;
                     commands.push(HostCommand::SnapshotWorkspace);
@@ -445,7 +445,7 @@ impl VerifyDriver {
             }
             Stage::WaitInspectorDocked => {
                 if let (Some(items), Some(surface)) = (dock_items, last_dock_surface)
-                    && !docking::is_pane_floating(surface, items.inspector)
+                    && !docking::is_pane_floating(surface, items[&INSPECTOR])
                 {
                     let Some(errors) = gpu_errors else {
                         self.fail(
@@ -855,11 +855,11 @@ impl VerifyDriver {
             .context("Saved editor-layout.json was not readable")?;
         let (dock, _, items) = docking::validate_document_json(&reloaded)?;
         ensure!(
-            dock.all_items().len() == docking::ALL_PANES.len(),
+            dock.all_items().len() == docking::builtin_factories().len(),
             "Window chrome leaked into the dock layout"
         );
         let loc = dock
-            .item_location(items.inspector)
+            .item_location(items[&INSPECTOR])
             .context("Restored layout is missing Inspector pane")?;
         let layout = dock.to_layout();
         let in_floating = layout

@@ -255,8 +255,10 @@ impl EditorApp {
                     ws.preview_revision(),
                     ws.session().selection().entities(),
                 );
+                self.panels.reset_project();
+                self.panels.sync_extensions(&ws.extensions, None);
                 self.workspace = Some(ws);
-                self.dirty_panes = PANE_BITS_ALL;
+                self.panels.mark_all();
                 true
             }
             Err(error) => {

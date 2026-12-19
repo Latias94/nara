@@ -1,4 +1,7 @@
 mod layout_file;
+mod store;
+use std::collections::HashMap;
+pub use store::*;
 
 use std::path::{Path, PathBuf};
 
@@ -67,58 +70,20 @@ pub(crate) fn chrome_metrics() -> DockMetrics {
     metrics
 }
 
-pub const ALL_PANES: [(SurfaceId, &str, &str); 6] = [
-    (SCENE, "scene", "Scene View"),
-    (HIERARCHY, "hierarchy", "Hierarchy"),
-    (INSPECTOR, "inspector", "Inspector"),
-    (ASSETS, "assets", "Assets"),
-    (CONSOLE, "console", "Console"),
-    (ANIMATION, "animation", "Animation"),
-];
+pub type DockBindings = HashMap<SurfaceId, ItemId>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PaneItems {
-    pub scene: ItemId,
-    pub hierarchy: ItemId,
-    pub inspector: ItemId,
-    pub assets: ItemId,
-    pub console: ItemId,
-    pub animation: ItemId,
-}
-
-impl PaneItems {
-    fn from_keys<E>(
-        mut lookup: impl FnMut(&str) -> std::result::Result<ItemId, E>,
-    ) -> std::result::Result<Self, E> {
-        let [scene, hierarchy, inspector, assets, console, animation] =
-            ALL_PANES.map(|(_, key, _)| lookup(key));
-        Ok(Self {
-            scene: scene?,
-            hierarchy: hierarchy?,
-            inspector: inspector?,
-            assets: assets?,
-            console: console?,
-            animation: animation?,
-        })
-    }
-
-    pub fn item_for(self, pane: SurfaceId) -> Option<ItemId> {
-        match pane {
-            SCENE => Some(self.scene),
-            HIERARCHY => Some(self.hierarchy),
-            INSPECTOR => Some(self.inspector),
-            ASSETS => Some(self.assets),
-            CONSOLE => Some(self.console),
-            ANIMATION => Some(self.animation),
-            _ => None,
-        }
-    }
+fn builtin_items<E>(
+    mut lookup: impl FnMut(&str) -> std::result::Result<ItemId, E>,
+) -> std::result::Result<DockBindings, E> {
+    builtin_factories()
+        .map(|factory| Ok((factory.reserved.expect("builtin"), lookup(factory.key())?)))
+        .collect()
 }
 
 pub fn pane_id_for_key(key: &str) -> Option<SurfaceId> {
-    ALL_PANES
-        .iter()
-        .find_map(|&(id, name, _)| (name == key).then_some(id))
+    builtin_factories()
+        .find(|factory| factory.key() == key)?
+        .reserved
 }
 
 pub(crate) fn configure_layout(config: &mut dockspace::LayoutConfig) {
@@ -169,8 +134,8 @@ pub fn save_layout_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     layout_file::write(path, bytes)
 }
 
-/// Validates a persisted `DockDocument` JSON snapshot against Nara's six editor panes.
-pub fn validate_document_json(json: &[u8]) -> Result<(Dockspace, ItemKeyMap, PaneItems)> {
+/// Check required built-ins and retain well-formed missing extension instances.
+pub fn validate_document_json(json: &[u8]) -> Result<(Dockspace, ItemKeyMap, DockBindings)> {
     let text = std::str::from_utf8(json).context("Editor layout is not valid UTF-8")?;
     use dockspace::persistence::{SavedNode, SavedTab};
     let mut document = DockDocument::from_json(text).context("Invalid editor layout JSON")?;
@@ -203,17 +168,14 @@ pub fn validate_document_json(json: &[u8]) -> Result<(Dockspace, ItemKeyMap, Pan
         }
     }
     let mut keys = ItemKeyMap::new();
-    let (layout, report) =
+    let (layout, _) =
         document.into_layout_with_policy(&mut keys, UnknownKeyPolicy::KeepVisible, |key| {
             pane_id_for_key(key.as_str()).is_some()
         })?;
-    if !report.unknown_keys.is_empty() {
-        anyhow::bail!(
-            "Editor layout contains unknown pane keys: {:?}",
-            report.unknown_keys
-        );
+    for (_, key) in keys.iter() {
+        PanelInstanceKey::parse(key.as_str())?;
     }
-    let items = PaneItems::from_keys(|key| {
+    let items = builtin_items(|key| {
         keys.id_of(&ExternalKey::from(key))
             .ok_or_else(|| anyhow::anyhow!("Editor layout is missing required pane '{key}'"))
     })?;
@@ -235,8 +197,29 @@ pub(crate) fn workspace_policy() -> DockPolicy {
 pub fn install_workspace(
     host: &mut HostSession,
     saved_layout: Option<&[u8]>,
-) -> Result<(PaneItems, Option<String>)> {
-    let workspace = load_workspace(host, saved_layout)?;
+    app: &mut crate::app::EditorApp,
+) -> Result<Option<String>> {
+    let mut warning = None;
+    let restored = saved_layout.and_then(|bytes| match validate_document_json(bytes) {
+        Ok((dock, keys, items)) => Some((dock.to_layout(), keys, items)),
+        Err(error) => {
+            warning = Some(format!(
+                "Reset editor layout to defaults because saved layout was rejected: {error:#}"
+            ));
+            None
+        }
+    });
+    let (layout, mut keys, mut items) = match restored {
+        Some(restored) => restored,
+        None => default_layout()?,
+    };
+    app.mount_dynamic(host, &mut keys, &mut items)?;
+    host.set_dockspace_document(
+        layout,
+        keys,
+        items.iter().map(|(&surface, &item)| (item, surface)),
+    )?;
+    app.dock_items = Some(items);
     host.set_window_chrome_slots(chrome_slots())?;
     host.set_dock_chrome(Some(chrome_theme()), chrome_metrics())?;
     let mut config = host
@@ -245,7 +228,9 @@ pub fn install_workspace(
         .clone();
     configure_layout(&mut config);
     host.set_dock_layout_config(config)?;
-    for (pane, key, _) in ALL_PANES {
+    for factory in builtin_factories() {
+        let pane = factory.reserved.expect("builtin");
+        let key = factory.key();
         // The session owns decorations once run starts. Reserve a stable scene slot
         // and sample its ink from HostApp::dock_chrome_theme on each frame.
         host.set_dock_tab_decoration(pane, tab_decoration(key, pane == SCENE))?;
@@ -258,60 +243,17 @@ pub fn install_workspace(
             host.set_dock_header_actions(node, &[], &header_actions(pane == INSPECTOR))?;
         }
     }
-    Ok(workspace)
+    Ok(warning)
 }
 
-fn load_workspace(
-    host: &mut HostSession,
-    saved_layout: Option<&[u8]>,
-) -> Result<(PaneItems, Option<String>)> {
-    if let Some(bytes) = saved_layout {
-        match validate_document_json(bytes).and_then(|(dock, keys, items)| {
-            let restored = dock.save_document(&keys, None)?.to_json_bytes()?;
-            host.restore_dockspace_document(&restored, pane_id_for_key)
-                .map_err(|error| anyhow::anyhow!("Could not restore dockspace layout: {error}"))?;
-            Ok(items)
-        }) {
-            Ok(items) => return Ok((items, None)),
-            Err(error) => {
-                let items = install_default_layout(host)?;
-                return Ok((
-                    items,
-                    Some(format!(
-                        "Reset editor layout to defaults because saved layout was rejected: {error:#}"
-                    )),
-                ));
-            }
-        }
-    }
-    Ok((install_default_layout(host)?, None))
-}
-
-pub fn install_default_layout(host: &mut HostSession) -> Result<PaneItems> {
-    let (layout, keys, items) = default_layout()?;
-    host.set_dockspace_document(
-        layout,
-        keys,
-        [
-            (items.scene, SCENE),
-            (items.hierarchy, HIERARCHY),
-            (items.inspector, INSPECTOR),
-            (items.assets, ASSETS),
-            (items.console, CONSOLE),
-            (items.animation, ANIMATION),
-        ],
-    )?;
-    Ok(items)
-}
-
-pub(crate) fn default_layout() -> Result<(DockLayout, ItemKeyMap, PaneItems)> {
+pub(crate) fn default_layout() -> Result<(DockLayout, ItemKeyMap, DockBindings)> {
     let mut keys = ItemKeyMap::new();
-    let items = PaneItems::from_keys(|key| Ok::<_, anyhow::Error>(keys.ensure_item(key)))?;
+    let items = builtin_items(|key| Ok::<_, anyhow::Error>(keys.ensure_item(key)))?;
     let upper = DockNode::split(
         Axis::Horizontal,
         [
-            (DockNode::tabs([items.hierarchy]), 0.22),
-            (DockNode::central_tabs([items.scene]), 0.78),
+            (DockNode::tabs([items[&HIERARCHY]]), 0.22),
+            (DockNode::central_tabs([items[&SCENE]]), 0.78),
         ],
     )?;
     let workspace = DockNode::split(
@@ -319,14 +261,17 @@ pub(crate) fn default_layout() -> Result<(DockLayout, ItemKeyMap, PaneItems)> {
         [
             (upper, 0.72),
             (
-                DockNode::tabs([items.assets, items.console, items.animation]),
+                DockNode::tabs([items[&ASSETS], items[&CONSOLE], items[&ANIMATION]]),
                 0.28,
             ),
         ],
     )?;
     let root_node = DockNode::split(
         Axis::Horizontal,
-        [(workspace, 0.76), (DockNode::tabs([items.inspector]), 0.24)],
+        [
+            (workspace, 0.76),
+            (DockNode::tabs([items[&INSPECTOR]]), 0.24),
+        ],
     )?;
     let layout = DockLayout::new([DockSurface::new(
         DOCK_SURFACE,
@@ -382,13 +327,13 @@ mod tests {
                 .bounds
         };
         let (left, center, bottom, right) = (
-            bounds(items.hierarchy),
-            bounds(items.scene),
-            bounds(items.assets),
-            bounds(items.inspector),
+            bounds(items[&HIERARCHY]),
+            bounds(items[&SCENE]),
+            bounds(items[&ASSETS]),
+            bounds(items[&INSPECTOR]),
         );
-        assert_eq!(bottom, bounds(items.console));
-        assert_eq!(bottom, bounds(items.animation));
+        assert_eq!(bottom, bounds(items[&CONSOLE]));
+        assert_eq!(bottom, bounds(items[&ANIMATION]));
         let near = |a: f64, b: f64| assert!((a - b).abs() < 0.01, "{a} vs {b}");
         near(left.x(), 6.);
         near(left.x(), bottom.x());
@@ -402,22 +347,22 @@ mod tests {
     #[test]
     fn previous_three_column_layout_round_trips_through_dock_document_json() {
         let mut keys = ItemKeyMap::new();
-        let items = PaneItems::from_keys(|key| Ok::<_, anyhow::Error>(keys.ensure_item(key)))
-            .expect("pane items");
+        let items =
+            builtin_items(|key| Ok::<_, anyhow::Error>(keys.ensure_item(key))).expect("pane items");
         let center = DockNode::split(
             Axis::Vertical,
             [
-                (DockNode::central_tabs([items.scene]), 0.72),
-                (DockNode::tabs([items.assets, items.console]), 0.28),
+                (DockNode::central_tabs([items[&SCENE]]), 0.72),
+                (DockNode::tabs([items[&ASSETS], items[&CONSOLE]]), 0.28),
             ],
         )
         .unwrap();
         let root_node = DockNode::split(
             Axis::Horizontal,
             [
-                (DockNode::tabs([items.hierarchy]), 0.20),
+                (DockNode::tabs([items[&HIERARCHY]]), 0.20),
                 (center, 0.54),
-                (DockNode::tabs([items.inspector]), 0.26),
+                (DockNode::tabs([items[&INSPECTOR]]), 0.26),
             ],
         )
         .unwrap();
@@ -439,14 +384,17 @@ mod tests {
             .to_json_pretty()
             .unwrap();
         let (restored, _, restored_items) = validate_document_json(json.as_bytes()).unwrap();
-        assert_eq!(restored.all_items().len(), ALL_PANES.len());
-        assert!(restored.item_location(restored_items.inspector).is_some());
+        assert_eq!(restored.all_items().len(), builtin_factories().len());
+        assert!(restored.item_location(restored_items[&INSPECTOR]).is_some());
         assert_eq!(
             restored
-                .item_location(restored_items.animation)
+                .item_location(restored_items[&ANIMATION])
                 .unwrap()
                 .node,
-            restored.item_location(restored_items.assets).unwrap().node
+            restored
+                .item_location(restored_items[&ASSETS])
+                .unwrap()
+                .node
         );
     }
 

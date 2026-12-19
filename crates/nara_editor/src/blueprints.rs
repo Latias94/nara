@@ -123,14 +123,39 @@ pub fn editor_text_cache(interactive: bool) -> TextLayoutCache {
 pub fn mount_pane_surface(
     blueprint: UiBlueprint,
     template: &str,
+    store: DataStore,
+    text: &mut TextLayoutCache,
+) -> anyhow::Result<(HostedSurface, MountedBlueprint)> {
+    let module = blueprint
+        .compile(CONTROL_TAGS)
+        .map_err(|error| anyhow::anyhow!("Failed to compile template '{template}': {error}"))?;
+    mount_module(&module, template, store, text)
+}
+
+/// Extension bundles export one entry, or a named ExtensionPane among several entries.
+pub(crate) fn mount_panel_bundle(
+    bytes: &[u8],
+    store: DataStore,
+    text: &mut TextLayoutCache,
+) -> anyhow::Result<(HostedSurface, MountedBlueprint)> {
+    let bundle = fret_data::runtime::FretBundle::from_fretb(bytes, &Default::default())?;
+    let module = fret_data::patch::CompiledModule::from_verified_bundle(bundle, CONTROL_TAGS)?;
+    let names = module.entry_template_names();
+    let template = match names.as_slice() {
+        [only] => *only,
+        _ => "ExtensionPane",
+    };
+    mount_module(&module, template, store, text)
+}
+
+fn mount_module(
+    module: &Arc<fret_data::patch::CompiledModule>,
+    template: &str,
     mut store: DataStore,
     text: &mut TextLayoutCache,
 ) -> anyhow::Result<(HostedSurface, MountedBlueprint)> {
     crate::icons::publish(&mut store)?;
     let mut tree = UiTree::new();
-    let module = blueprint
-        .compile(CONTROL_TAGS)
-        .map_err(|error| anyhow::anyhow!("Failed to compile template '{template}': {error}"))?;
     let mut mount = module
         .mount(
             &mut tree,
