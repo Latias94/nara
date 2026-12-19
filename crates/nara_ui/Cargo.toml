@@ -56,7 +56,7 @@ audio = ["dep:nara_audio"]
 # Opt in to ICU dictionary segmentation for word boundaries.
 complex-scripts = ["fret-core/complex-scripts"]
 debug-hud = ["wgpu", "dep:fret-devtools", "nara_render_core/debug-draw", "nara_render_core/render-diagnostics"]
-font = ["dep:skrifa"]
+font = ["dep:skrifa", "dep:nara_asset", "dep:nara_core", "dep:nara_render_data"]
 fret-assets = ["dep:fret-data", "dep:nara_asset"]
 fret-source = ["runtime", "fret-data/source"]
 fret-authoring = [

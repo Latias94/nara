@@ -243,6 +243,71 @@ fn translucent_render_target_preserves_coverage_for_all_stock_2d_geometry() {
     assert_eq!(at(&pixels, 0.0, 3.0), [0; 4]);
 }
 
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn text_and_animated_tiles_reuse_steady_gpu_resources() {
+    use nara_render_2d::prelude::{
+        Text2d, Text2dAnchor, TileAnimationFrame, TileAtlasLayout, TileCell, TileCoord, TileIndex,
+        TileSet, Tilemap,
+    };
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(packet, Color::BLACK).with_viewport_height(HEIGHT as f32));
+    world.spawn((
+        Text2d {
+            anchor: Text2dAnchor::Center,
+            font_size: 32.,
+            color: Color::rgb(0.4, 0.9, 1.),
+            ..Text2d::new("Hello!")
+        },
+        Transform2d::from_xy(0., 32.),
+    ));
+    let image = texture(
+        world,
+        &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
+    );
+    let set = TileSet::from_image(image, TileAtlasLayout::grid(Vec2::ONE, 3, 1))
+        .with_sampler(nara_asset::image::SamplerDescriptor::NEAREST_CLAMP)
+        .with_tile_animation(
+            0,
+            [
+                TileAnimationFrame {
+                    tile_id: 0,
+                    duration_ms: 16,
+                },
+                TileAnimationFrame {
+                    tile_id: 1,
+                    duration_ms: 16,
+                },
+            ],
+        )
+        .unwrap();
+    let mut map = Tilemap::new(Vec2::splat(32.)).with_tileset(add_asset(world, set).unwrap());
+    map.set_cell(TileCoord::new(0, 0), TileCell::new(TileIndex(0)));
+    map.set_cell(TileCoord::new(1, 0), TileCell::new(TileIndex(2)));
+    world.spawn((map, Transform2d::from_xy(-32., -48.)));
+    let mut runner = start(app, packet);
+    let frame = runner.step_frames(5, STEP).unwrap();
+    capture(&runner, &frame, "text-animated-tiles.png");
+    let a = runner.readback_primary(&frame).unwrap();
+    drop(frame);
+    let frame = runner.step_frames(1, STEP).unwrap();
+    let b = runner.readback_primary(&frame).unwrap();
+    assert_ne!(pixel(&a, 112, 128), pixel(&b, 112, 128));
+    for pixels in [&a, &b] {
+        rgba_eq(pixel(pixels, 144, 128), [0, 0, 255, 255], 2);
+        assert!(
+            pixels[..(WIDTH * 90 * 4) as usize]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[1] > 180 && p[2] > 180)
+                .count()
+                > 200
+        );
+    }
+}
+
 fn child_sprite(
     world: &mut World,
     parent: Entity,

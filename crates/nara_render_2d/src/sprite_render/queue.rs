@@ -341,7 +341,8 @@ fn queue_tile_item(
         material_extension: material.extension.cloned(),
         source_order: tile.source_order,
         instance,
-        tile_chunk: retain.then(|| SpriteTileChunk {
+        // Only animated cells stream through the reusable dynamic instance buffer.
+        tile_chunk: (retain && !tile.animated).then(|| SpriteTileChunk {
             view: view.view.id,
             entity: map.entity,
             change: chunk.data.change,

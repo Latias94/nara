@@ -1,12 +1,10 @@
 use std::collections::BTreeMap;
 
-use fret_core::{ChangeSource, InputEvent, PointerId, SeatId, UiAction, input::UiCue};
-use nara_app::{
-    App, CoreStage::First, FrameIntent, PluginError, diagnostics::emit_diagnostic_to_tracing,
-};
+use fret_core::{ChangeSource, InputEvent, PointerId, SeatId, input::UiCue};
+use nara_app::{App, CoreStage::First, FrameIntent, PluginError};
 #[cfg(feature = "audio")]
 use nara_audio::{AudioBusId, AudioClip, AudioMixer};
-use nara_core::{Diagnostic, DiagnosticSeverity};
+
 use nara_ecs::{
     IntoScheduleConfigs, NonSend, Query, Res, ResMut, Resource, SystemParam,
     bevy_ecs::{
@@ -387,7 +385,7 @@ impl UiDocument {
 }
 
 #[derive(SystemParam)]
-struct Output<'w> {
+pub(crate) struct Output<'w> {
     actions: MessageWriter<'w, UiActionEvent>,
     commit_origins: Option<ResMut<'w, crate::binding::CommitOrigins>>,
     cues: MessageWriter<'w, UiCueEvent>,
@@ -412,54 +410,21 @@ impl Output<'_> {
         response
     }
 
-    fn drain(
+    pub(crate) fn drain(
         &mut self,
         id: UiId,
         document: &mut UiDocument,
         binding_generation: u64,
         gamepad: Option<u64>,
     ) {
-        if !document.tree().has_input_output() {
+        if !crate::fret_plugin::publish_actions(
+            id,
+            document,
+            binding_generation,
+            &mut self.actions,
+            self.commit_origins.as_deref_mut(),
+        ) {
             return;
-        }
-        let batch = match document.publish_actions() {
-            Ok(batch) => batch,
-            Err(error) => {
-                emit_diagnostic_to_tracing(&Diagnostic {
-                    severity: DiagnosticSeverity::Warning,
-                    code: Some("ui.input_publication".into()),
-                    message: error.to_string(),
-                    location: None,
-                });
-                return;
-            }
-        };
-        for action in batch.into_actions() {
-            let records_generation = matches!(
-                action,
-                UiAction::SetPath {
-                    phase: fret_core::EditPhase::Begin | fret_core::EditPhase::Commit,
-                    ..
-                }
-            );
-            let name = match &action {
-                UiAction::Trigger { action, .. } => {
-                    document.data().action_interner().resolve(*action)
-                }
-                UiAction::SetPath { path, .. } => document
-                    .data()
-                    .resolve_path(document.data().row_source_path(*path)),
-                _ => None,
-            }
-            .map(str::to_owned);
-            let message = self.actions.write(UiActionEvent {
-                ui: id,
-                action,
-                name,
-            });
-            if records_generation && let Some(origins) = self.commit_origins.as_deref_mut() {
-                origins.record(message, binding_generation);
-            }
         }
         for cue in document.drain_cues() {
             #[cfg(feature = "audio")]

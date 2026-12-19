@@ -82,6 +82,17 @@ impl Plugin for SpriteRenderPlugin {
             SPRITE_RENDER_PLUGIN_ID,
         )?;
         register_sprite_material_loader(app)?;
+        app.init_resource::<nara_asset::Assets<nara_render_data::FontAtlas2d>>()?;
+        app.world_mut()?
+            .register_component::<nara_render_data::Text2d>();
+        app.init_resource::<crate::tilemap::TileAnimationClock>()?;
+        app.add_systems(
+            CoreStage::Update,
+            |time: nara_ecs::Res<nara_app::VirtualTime>,
+             mut clock: nara_ecs::ResMut<crate::tilemap::TileAnimationClock>| {
+                clock.advance(time.delta)
+            },
+        )?;
         app.init_resource::<ExtractedSprites>()?;
         app.init_resource::<extract::ExtractedSpriteScratch>()?;
         app.init_resource::<QueuedSpriteItems>()?;

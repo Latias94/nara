@@ -39,6 +39,8 @@ impl Plugin for UiPlugin {
         crate::world_ui::install(app)?;
         crate::ui_overlay::install(app)?;
         crate::binding::install_diagnostics(app)?;
+        #[cfg(feature = "a11y")]
+        crate::accessibility::install(app)?;
         let ui = Ui::default();
         #[cfg(feature = "wgpu")]
         crate::native_ui::install(app, &ui)?;
@@ -74,4 +76,63 @@ pub(crate) fn setup_error(error: impl std::fmt::Display) -> PluginError {
         plugin: UI_PLUGIN_ID,
         message: error.to_string(),
     }
+}
+
+#[cfg(any(feature = "wgpu", feature = "a11y"))]
+pub(crate) fn publish_actions(
+    id: crate::UiId,
+    document: &mut crate::UiDocument,
+    binding_generation: u64,
+    actions: &mut nara_ecs::bevy_ecs::message::MessageWriter<UiActionEvent>,
+    mut origins: Option<&mut crate::binding::CommitOrigins>,
+) -> bool {
+    use fret_core::UiAction;
+    #[cfg(feature = "wgpu")]
+    use nara_app::diagnostics::emit_diagnostic_to_tracing;
+    #[cfg(feature = "wgpu")]
+    use nara_core::{Diagnostic, DiagnosticSeverity};
+    if !document.tree().has_input_output() {
+        return false;
+    }
+    let batch = match document.publish_actions() {
+        Ok(batch) => batch,
+        Err(error) => {
+            #[cfg(not(feature = "wgpu"))]
+            tracing::warn!(%error,"UI action publication failed");
+            #[cfg(feature = "wgpu")]
+            emit_diagnostic_to_tracing(&Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: Some("ui.input_publication".into()),
+                message: error.to_string(),
+                location: None,
+            });
+            return false;
+        }
+    };
+    for action in batch.into_actions() {
+        let records_generation = matches!(
+            action,
+            UiAction::SetPath {
+                phase: fret_core::EditPhase::Begin | fret_core::EditPhase::Commit,
+                ..
+            }
+        );
+        let name = match &action {
+            UiAction::Trigger { action, .. } => document.data().action_interner().resolve(*action),
+            UiAction::SetPath { path, .. } => document
+                .data()
+                .resolve_path(document.data().row_source_path(*path)),
+            _ => None,
+        }
+        .map(str::to_owned);
+        let message = actions.write(UiActionEvent {
+            ui: id,
+            action,
+            name,
+        });
+        if records_generation && let Some(origins) = origins.as_deref_mut() {
+            origins.record(message, binding_generation);
+        }
+    }
+    true
 }

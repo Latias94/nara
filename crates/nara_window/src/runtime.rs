@@ -18,6 +18,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SystemSet)]
 pub enum WindowSet {
     ApplyEvents,
+    FlushAccessibility,
 }
 
 pub(crate) const MAX_PENDING_WINDOW_EVENTS: usize = 4_096;
@@ -403,6 +404,17 @@ impl Plugin for WindowPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         crate::platform_services::install(app)?;
+        app.init_resource::<crate::WindowAccessibilityState>()?
+            .add_systems(
+                CoreStage::First,
+                crate::accessibility::poll
+                    .after(WindowSet::ApplyEvents)
+                    .in_set(nara_app::FrameIngress),
+            )?
+            .add_systems(
+                CoreStage::Last,
+                crate::accessibility::flush.in_set(WindowSet::FlushAccessibility),
+            )?;
         app.init_resource::<WindowEvents>()?;
         app.init_resource::<PendingWindowEvents>()?;
         app.init_resource::<PendingSoftKeyboardInsetEvents>()?;

@@ -1,5 +1,9 @@
 use std::sync::Arc;
 
+#[path = "font_atlas.rs"]
+mod atlas;
+pub use atlas::build_font_atlas_2d;
+
 use skrifa::raw::{
     CollectionRef, FontRef, ReadError, TableProvider,
     tables::cmap::PlatformId,
@@ -153,6 +157,10 @@ fn validate_face(bytes: &[u8], face_index: u32) -> Result<String, FontFaceError>
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum FontFaceError {
+    #[error("invalid font size or atlas exceeds 4096 pixels per side")]
+    InvalidAtlasSize,
+    #[error("could not allocate a font atlas image handle")]
+    AtlasHandle,
     #[error("font data is empty")]
     Empty,
     #[error("font container is malformed")]

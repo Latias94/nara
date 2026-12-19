@@ -60,6 +60,13 @@ impl WinitApp {
         self.native_resumed = resumed;
         for &id in &self.owned_window_ids {
             self.backend_windows.set_surface_available(id, resumed);
+            if let Some(host) = self
+                .runtime
+                .world()
+                .get_non_send::<crate::accessibility::Host>()
+            {
+                host.0.resumed(id, resumed);
+            }
         }
         self.paused_frame_complete = false;
         self.frame_requested = resumed && !self.shutdown.is_started();
@@ -155,6 +162,23 @@ impl WinitApp {
         self.attach_web_input(window_id, &platform_window)?;
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Some(host) = self
+                .runtime
+                .world()
+                .get_non_send::<crate::accessibility::Host>()
+            {
+                let weak = Arc::downgrade(&platform_window);
+                host.0.created(
+                    window_id,
+                    platform_window.as_ref(),
+                    Box::new(move || {
+                        if let Some(window) = weak.upgrade() {
+                            window.request_redraw();
+                        }
+                    }),
+                );
+                host.0.resumed(window_id, self.native_resumed);
+            }
             self.apply_focus_driver_event(window_id, platform_window.has_focus())?;
             self.handle_mapped_window_event(
                 window_id,

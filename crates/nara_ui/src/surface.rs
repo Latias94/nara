@@ -29,7 +29,7 @@ use crate::{
 
 /// Identity of a mounted UI document in an app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UiId(u64);
+pub struct UiId(pub(crate) u64);
 
 impl UiId {
     pub(crate) fn allocate() -> Self {
@@ -213,7 +213,7 @@ impl Ui {
                 #[cfg(feature = "wgpu")]
                 gpu_contract_changed: self.gpu_contract_changed.clone(),
                 overlay_z_order: 0,
-                #[cfg(feature = "wgpu")]
+                #[cfg(any(feature = "wgpu", feature = "a11y"))]
                 mount_order: self.mount_order,
                 safe_area_mode: UiSafeAreaMode::default(),
                 bound_entity: None,
@@ -472,7 +472,7 @@ pub(crate) struct Surface {
     #[cfg(feature = "wgpu")]
     pub(crate) gpu_contract_changed: Rc<std::cell::Cell<bool>>,
     pub(crate) overlay_z_order: i32,
-    #[cfg(feature = "wgpu")]
+    #[cfg(any(feature = "wgpu", feature = "a11y"))]
     mount_order: u64,
     pub(crate) safe_area_mode: UiSafeAreaMode,
     bound_entity: Option<Option<Entity>>,
@@ -536,16 +536,19 @@ impl WorldTargetPresentation {
     }
 }
 
+#[cfg(any(feature = "wgpu", feature = "a11y"))]
+impl Surface {
+    pub(crate) fn overlay_order(&self) -> (i32, u64) {
+        (self.overlay_z_order, self.mount_order)
+    }
+}
+
 #[cfg(feature = "wgpu")]
 impl Surface {
     pub(crate) fn notify_gpu_contract(&self, previous: u64) {
         if self.document.contract_revision() != previous {
             self.gpu_contract_changed.set(true);
         }
-    }
-
-    pub(crate) fn overlay_order(&self) -> (i32, u64) {
-        (self.overlay_z_order, self.mount_order)
     }
 
     pub(crate) fn has_interactive_modal(&self) -> bool {

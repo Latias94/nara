@@ -15,7 +15,11 @@ use nara_ecs::{
 };
 
 #[cfg(feature = "runtime")]
+mod accessibility;
+#[cfg(feature = "runtime")]
 pub mod backend;
+#[cfg(feature = "runtime")]
+pub use accessibility::*;
 mod input_lifecycle;
 mod platform_services;
 pub use input_lifecycle::{

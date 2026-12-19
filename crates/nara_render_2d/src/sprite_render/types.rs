@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     sync::{Arc, OnceLock},
 };
 
@@ -180,8 +180,8 @@ pub(super) struct SpriteSnapshot {
     needs_texture_checks: bool,
     tilemaps: Vec<ExtractedTilemap>,
     tile_cells: usize,
-    images: BTreeMap<AssetHandleId, Option<PreparedImageSnapshot>>,
-    products: BTreeMap<AssetProductRef, Option<Handle<ImageAsset>>>,
+    images: HashMap<AssetHandleId, Option<PreparedImageSnapshot>>,
+    products: HashMap<AssetProductRef, Option<Handle<ImageAsset>>>,
     flattened: OnceLock<Arc<[ExtractedSprite]>>,
 }
 
