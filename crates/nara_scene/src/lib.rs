@@ -76,6 +76,12 @@ pub use nara_scene_data::{
 };
 #[cfg(feature = "runtime")]
 pub use runtime::tilemap::{ResolveTilemapAssets, TilemapAsset, install_tilemap_resolution};
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+pub use runtime::{
+    HotReloadInstanceDecision, HotReloadInstancePolicy, HotReloadRejection, HotReloadRestore,
+    HotReloadStatePreserver, SceneHotReloadCoordinator, SceneHotReloadEvent,
+    SceneHotReloadImpactPlan, SceneHotReloadPlugin,
+};
 #[cfg(feature = "runtime")]
 pub use runtime::{
     LiveEntityAddress, PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions,
@@ -92,8 +98,6 @@ pub use runtime::{
     switch_scene_asset_sync_with_options, switch_scene_path, switch_scene_path_sync,
     switch_scene_sync,
 };
-#[cfg(all(feature = "hot-reload", any(unix, windows)))]
-pub use runtime::{SceneHotReloadEvent, SceneHotReloadPlugin};
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};
 
 /// Common scene, hierarchy, and spatial APIs for the enabled scene features.
@@ -109,6 +113,12 @@ pub mod prelude {
         Transform3d,
     };
     pub use crate::{DespawnAfter, EntityIdentity, Name, SpatialDiscontinuity, Tags, Visibility};
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    pub use crate::{
+        HotReloadInstanceDecision, HotReloadInstancePolicy, HotReloadRejection, HotReloadRestore,
+        HotReloadStatePreserver, SceneHotReloadCoordinator, SceneHotReloadEvent,
+        SceneHotReloadImpactPlan, SceneHotReloadPlugin,
+    };
     #[cfg(feature = "runtime")]
     pub use crate::{
         PartitionResidencyBudget, PartitionResidencyStats, PrefabAsset, PrefabSpawnBuilder,
@@ -116,8 +126,6 @@ pub mod prelude {
         SceneInstanceId, SceneManager, SceneMember, ScenePlugin, WorldPartitionBudget,
         load_scene_path, switch_scene_path, switch_scene_path_sync, switch_scene_sync,
     };
-    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-    pub use crate::{SceneHotReloadEvent, SceneHotReloadPlugin};
 }
 
 /// Registers a built-in with the reflection catalog and any installed native scene registry.

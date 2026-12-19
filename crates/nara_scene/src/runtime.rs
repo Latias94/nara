@@ -37,7 +37,11 @@ pub use dependency_validation::{
     register_scene_dependency_validator,
 };
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-pub use hot_reload::{SceneHotReloadEvent, SceneHotReloadPlugin};
+pub use hot_reload::{
+    HotReloadInstanceDecision, HotReloadInstancePolicy, HotReloadRejection, HotReloadRestore,
+    HotReloadStatePreserver, SceneHotReloadCoordinator, SceneHotReloadEvent,
+    SceneHotReloadImpactPlan, SceneHotReloadPlugin,
+};
 pub(crate) use manager::SceneRetryStamp;
 pub use manager::{
     LiveEntityAddress, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,

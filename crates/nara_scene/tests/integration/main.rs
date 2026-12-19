@@ -8,6 +8,8 @@ mod compact_float_defaults;
 mod cooked;
 #[cfg(feature = "authoring")]
 mod dynamic_map;
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+mod hot_reload_impact;
 #[cfg(feature = "cook")]
 mod migration;
 mod pool;

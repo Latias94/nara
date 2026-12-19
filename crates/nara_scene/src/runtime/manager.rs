@@ -32,7 +32,7 @@ mod prefab;
 mod preload;
 mod spawn;
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-pub(super) use spawn::{ReloadActivation, prepare_reload_scene};
+pub(super) use spawn::{ReloadActivation, ReloadMode, prepare_reload_scene};
 mod transition;
 
 use dependencies::{Prefetches, SceneDependencies, SceneLease};
@@ -697,6 +697,9 @@ impl SceneManager {
 
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     pub(super) fn reload_scene(&self, instance: SceneInstanceId) -> Option<&ReloadScene> {
+        if self.unload.contains(&instance) {
+            return None;
+        }
         self.instances.get(&instance)?.reload.as_ref()
     }
 
