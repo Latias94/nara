@@ -1,0 +1,312 @@
+use std::time::Duration;
+
+use kira::{
+    Frame,
+    info::MockInfoBuilder,
+    sound::{Sound, static_sound::StaticSoundData},
+};
+use nara_app::App;
+use nara_asset::allocate_anonymous_handle;
+
+use super::*;
+use crate::AudioPlugin;
+
+fn test_deck() -> MusicDeck {
+    MusicDeck::new(
+        MusicClock::new(120.0, 4).unwrap(),
+        vec![
+            MusicStemSpec {
+                name: "waves".into(),
+                clip: allocate_anonymous_handle().unwrap(),
+                initial_weight: 1.0,
+            },
+            MusicStemSpec {
+                name: "wind".into(),
+                clip: allocate_anonymous_handle().unwrap(),
+                initial_weight: 0.0,
+            },
+        ],
+        vec![
+            MusicStateMix::new("calm", [1.0, 0.0]),
+            MusicStateMix::new("warning", [0.75, 0.25]),
+            MusicStateMix::new("storm", [0.25, 0.75]),
+            MusicStateMix::new("typhoon", [0.0, 1.0]),
+        ],
+    )
+    .unwrap()
+}
+
+fn clip(frames: &[Frame]) -> AudioClip {
+    AudioClip::from_data(StaticSoundData {
+        sample_rate: 48_000,
+        frames: frames.into(),
+        settings: Default::default(),
+        slice: None,
+    })
+}
+
+fn app_with_deck() -> App {
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let deck = test_deck();
+    let world = app.world_mut().unwrap();
+    for stem in deck.stems() {
+        world
+            .resource_mut::<Assets<AudioClip>>()
+            .insert(stem.clip, clip(&[Frame::from_mono(0.25); 16]));
+    }
+    world.insert_resource(deck);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app
+}
+
+fn advance(app: &mut App, ms: u64) {
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AudioMixer>()
+        .advance_mock(Duration::from_millis(ms));
+}
+
+fn cue(app: &mut App, name: &str, quantize: BeatQuantize, duration: f32) {
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<MusicDeck>()
+        .transition_to_state(name, quantize, duration)
+        .unwrap();
+}
+
+fn weights(app: &App) -> [f32; 2] {
+    let deck = app.world().resource::<MusicDeck>();
+    [deck.stem_weight(0).unwrap(), deck.stem_weight(1).unwrap()]
+}
+
+#[test]
+fn beat_and_bar_math_uses_strict_next_boundaries() {
+    let mut clock = MusicClock::new(120.0, 4).unwrap();
+    assert_eq!(clock.seconds_until_next_beat(), 0.5);
+    assert_eq!(clock.seconds_until_next_bar(), 2.0);
+    clock.advance(Duration::from_millis(1750));
+    assert_eq!(clock.beat_position(), 3.5);
+    assert_eq!((clock.bar_index(), clock.beat_in_bar()), (0, 3));
+    assert_eq!(clock.seconds_until_next_beat(), 0.25);
+    assert_eq!(clock.seconds_until_next_bar(), 0.25);
+    clock.advance(Duration::from_millis(250));
+    assert_eq!((clock.bar_index(), clock.beat_in_bar()), (1, 0));
+    assert_eq!(clock.seconds_until_next_bar(), 2.0);
+    let mut stepped = MusicClock::new(120.0, 4).unwrap();
+    for _ in 0..200 {
+        stepped.advance(Duration::from_millis(10));
+    }
+    assert_eq!(stepped.beat_position(), clock.beat_position());
+    assert_eq!(stepped.seconds_until_next_bar(), 2.0);
+    assert!(MusicClock::new(f32::NAN, 4).is_err());
+    assert!(MusicClock::new(120.0, 0).is_err());
+    assert_eq!(
+        MusicClock::new(120.0, 3)
+            .unwrap()
+            .boundary(BeatQuantize::NextHalfBar),
+        0.75
+    );
+}
+
+#[test]
+fn mock_quantizes_at_sample_boundaries_and_consumes_fade_overshoot() {
+    for (quantize, boundary) in [
+        (BeatQuantize::NextBeat, 500),
+        (BeatQuantize::NextHalfBar, 1000),
+        (BeatQuantize::NextBar, 2000),
+    ] {
+        let mut app = app_with_deck();
+        advance(&mut app, 125);
+        cue(&mut app, "typhoon", quantize, 0.0);
+        advance(&mut app, boundary - 126);
+        assert_eq!(weights(&app), [1.0, 0.0]);
+        advance(&mut app, 1);
+        assert_eq!(weights(&app), [0.0, 1.0]);
+        cue(&mut app, "calm", BeatQuantize::NextBeat, 0.5);
+        advance(&mut app, 750);
+        assert_eq!(weights(&app), [0.5, 0.5]);
+        advance(&mut app, 250);
+        assert_eq!(weights(&app), [1.0, 0.0]);
+    }
+}
+
+#[test]
+fn immediate_mix_and_future_cue_can_share_a_callback() {
+    let mut app = app_with_deck();
+    cue(&mut app, "warning", BeatQuantize::Immediate, 0.0);
+    cue(&mut app, "storm", BeatQuantize::NextBeat, 0.0);
+    advance(&mut app, 1);
+    assert_eq!(weights(&app), [0.75, 0.25]);
+    advance(&mut app, 499);
+    assert_eq!(weights(&app), [0.25, 0.75]);
+}
+
+#[test]
+fn validation_rejects_ambiguous_mixes_and_clamps_finite_power() {
+    let deck = test_deck();
+    let mut stems = deck.stems().to_vec();
+    let clock = deck.clock();
+    assert!(matches!(
+        MusicDeck::new(
+            clock,
+            stems.clone(),
+            vec![MusicStateMix::new("short", [1.0])]
+        ),
+        Err(MusicError::InvalidMix)
+    ));
+    assert!(matches!(
+        MusicDeck::new(
+            clock,
+            stems.clone(),
+            vec![MusicStateMix::new("same", [0.0, 1.0]); 2]
+        ),
+        Err(MusicError::InvalidMix)
+    ));
+    stems[0].initial_weight = -0.25;
+    let deck = MusicDeck::new(clock, stems, vec![MusicStateMix::new("loud", [1.5, -2.0])]).unwrap();
+    assert_eq!(deck.stem_weight(0), Some(0.0));
+    assert_eq!(deck.states[0].weights, [1.0, 0.0]);
+}
+
+#[test]
+fn latest_request_replaces_queued_and_already_received_cues() {
+    let mut app = app_with_deck();
+    cue(&mut app, "warning", BeatQuantize::NextBeat, 0.0);
+    advance(&mut app, 125);
+    cue(&mut app, "typhoon", BeatQuantize::NextBeat, 0.0);
+    cue(&mut app, "storm", BeatQuantize::NextBar, 0.0);
+    advance(&mut app, 375);
+    assert_eq!(weights(&app), [1.0, 0.0]);
+    advance(&mut app, 1500);
+    assert_eq!(weights(&app), [0.25, 0.75]);
+    cue(&mut app, "warning", BeatQuantize::NextBar, 0.0);
+    cue(&mut app, "calm", BeatQuantize::Immediate, 0.0);
+    advance(&mut app, 2000);
+    assert_eq!(weights(&app), [1.0, 0.0]);
+}
+
+#[test]
+fn equal_power_crossfade_and_silent_stem_keep_the_same_pcm_phase() {
+    let mut deck = test_deck();
+    let mut clips = Assets::default();
+    let [left, right] = [deck.stems[0].clip, deck.stems[1].clip];
+    clips.insert(left, clip(&[Frame::new(1.0, 0.0); 4]));
+    clips.insert(
+        right,
+        clip(&[Frame::ZERO, Frame::new(0.0, 1.0), Frame::ZERO, Frame::ZERO]),
+    );
+    let readers = deck.readers.take().unwrap();
+    let mut sound = MusicSound::new(&deck, readers, &clips);
+    let info = MockInfoBuilder::new().build();
+    let dt = 1.0 / 48_000.0;
+    sound.process_one(dt, &info);
+    deck.transition_to_state("typhoon", BeatQuantize::Immediate, 0.5)
+        .unwrap();
+    sound.on_start_processing();
+    assert_eq!(deck.stem_weight(1), Some(0.0));
+    let mut block = [Frame::ZERO; 120];
+    for _ in 0..100 {
+        sound.process(&mut block, dt, &info);
+    }
+    assert_eq!(deck.stem_weight(1), Some(0.5));
+    let mid = sound.process_one(dt, &info);
+    assert!((mid.left - mid.right).abs() < 1e-5);
+    assert!((mid.left * mid.left + mid.right * mid.right - 1.0).abs() < 1e-5);
+    for _ in 0..100 {
+        sound.process(&mut block, dt, &info);
+    }
+    assert_eq!(deck.stem_weight(1), Some(1.0));
+    assert_eq!(deck.stem_weight(0), Some(0.0));
+}
+
+#[test]
+fn waits_for_all_stems_then_follows_realtime_and_bgm_pause() {
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let deck = test_deck();
+    let handles = [deck.stems[0].clip, deck.stems[1].clip];
+    let world = app.world_mut().unwrap();
+    world.insert_resource(deck);
+    let tick = Duration::from_millis(25);
+    for (i, handle) in handles.into_iter().enumerate() {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<AudioClip>>()
+            .insert(handle, clip(&[Frame::from_mono(0.2); 8]));
+        app.update_with_delta(tick).unwrap();
+        let clock = app.world().resource::<MusicDeck>().clock();
+        assert!((clock.elapsed_seconds() - i as f64 * tick.as_secs_f64()).abs() < 1e-9);
+    }
+    let before = app.world().resource::<MusicDeck>().clock();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AudioMixer>()
+        .pause_bus(&AudioBusId::BGM)
+        .unwrap();
+    app.update_with_delta(tick).unwrap();
+    assert_eq!(app.world().resource::<MusicDeck>().clock(), before);
+    let world = app.world_mut().unwrap();
+    let deck = world.remove_resource::<MusicDeck>().unwrap();
+    let activity = deck.voice.as_ref().unwrap().activity();
+    drop(deck);
+    assert!(!activity.active());
+}
+
+#[test]
+fn interrupted_ramps_restart_from_the_audible_mix_and_reject_invalid_commands() {
+    let mut app = app_with_deck();
+    cue(&mut app, "typhoon", BeatQuantize::Immediate, 1.0);
+    advance(&mut app, 500);
+    assert_eq!(weights(&app), [0.5, 0.5]);
+    {
+        let mut deck = app.world_mut().unwrap().resource_mut::<MusicDeck>();
+        deck.set_stem_weight(1, -1.0, 0.5).unwrap();
+        assert_eq!(
+            deck.set_stem_weight(2, 0.0, 0.5),
+            Err(MusicError::UnknownStem(2))
+        );
+        assert_eq!(
+            deck.set_stem_weight(1, f32::NAN, 0.5),
+            Err(MusicError::InvalidWeight)
+        );
+        assert_eq!(
+            deck.transition_to_state("calm", BeatQuantize::Immediate, -1.0),
+            Err(MusicError::InvalidFade)
+        );
+        assert_eq!(
+            deck.transition_to_state("missing", BeatQuantize::Immediate, 0.0),
+            Err(MusicError::UnknownState)
+        );
+    }
+    advance(&mut app, 250);
+    assert_eq!(weights(&app)[1], 0.25);
+    advance(&mut app, 250);
+    assert_eq!(weights(&app), [0.0, 0.0]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn steady_mock_rendering_and_crossfades_neither_allocate_nor_free() {
+    use crate::test_allocations::CALLBACK_ALLOCATIONS;
+    let mut app = app_with_deck();
+    let world = app.world_mut().unwrap();
+    let mut deck = world.remove_resource::<MusicDeck>().unwrap();
+    let mut mixer = world.resource_mut::<AudioMixer>();
+    let tick = Duration::from_millis(4);
+    for _ in 0..5 {
+        mixer.advance_mock(tick);
+    }
+    CALLBACK_ALLOCATIONS.set(Some(0));
+    for _ in 0..50 {
+        mixer.advance_mock(tick);
+    }
+    deck.transition_to_state("typhoon", BeatQuantize::NextBeat, 0.5)
+        .unwrap();
+    for _ in 0..200 {
+        mixer.advance_mock(tick);
+    }
+    let count = CALLBACK_ALLOCATIONS.replace(None);
+    assert_eq!(count, Some(0));
+    assert_eq!(deck.stem_weight(1), Some(1.0));
+}

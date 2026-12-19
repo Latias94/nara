@@ -23,6 +23,7 @@ mod dsp;
 mod handoff;
 mod mix_asset;
 mod mixer;
+pub mod music;
 #[cfg(feature = "occlusion-3d")]
 pub mod occlusion_3d;
 mod occlusion_probe;
@@ -35,6 +36,8 @@ mod plugin;
 mod source;
 mod spatial;
 mod stream;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_allocations;
 
 #[cfg(feature = "authoring")]
 pub use clip::register_audio_importer;
@@ -59,6 +62,7 @@ pub use mixer::{
     AudioOutput, AudioSendId, BusDucking, MAX_AUDIO_BUSES, MAX_SEND_TRACKS, ReverbSendConfig,
     SendPoolConfig,
 };
+pub use music::{BeatQuantize, MusicClock, MusicDeck, MusicError, MusicStateMix, MusicStemSpec};
 pub use nara_scene::spatial::{
     AudioDopplerSettings, AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d,
 };
@@ -90,8 +94,9 @@ pub mod prelude {
         AudioMixAsset, AudioMixer, AudioOcclusion, AudioOcclusion3d, AudioPlayback, AudioPlayer,
         AudioPlugin, AudioReverbZone3d, AudioSendId, AudioStream, AudioStreamError,
         AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback, AudioStreamPlayer,
-        AudioStreamSettings, AudioVelocity3d, AudioVoiceBudget, AudioVoiceDiagnostics, BusDucking,
-        BusEffectConfig, LookaheadLimiterSettings, OneShot, OneShotOptions, PlaybackState,
+        AudioStreamSettings, AudioVelocity3d, AudioVoiceBudget, AudioVoiceDiagnostics,
+        BeatQuantize, BusDucking, BusEffectConfig, LookaheadLimiterSettings, MusicClock, MusicDeck,
+        MusicError, MusicStateMix, MusicStemSpec, OneShot, OneShotOptions, PlaybackState,
         ReverbSendConfig, SpatialAudio2d, SpatialAudio3d, StreamPlayback, VoiceVirtualization,
     };
     #[cfg(feature = "authoring")]

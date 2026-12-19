@@ -132,6 +132,34 @@ impl MultiMesh2dInstances {
         })
     }
 
+    #[must_use]
+    pub fn dirty_stats(&self) -> crate::DirtyRevisionStats {
+        self.history.dirty_stats()
+    }
+
+    /// Rebuilds all records and invalidates existing baselines, retaining diagnostics.
+    pub fn replace_all(
+        &mut self,
+        records: impl Into<Arc<[MultiMesh2dInstance]>>,
+    ) -> Result<(), MultiMesh2dInstancesError> {
+        let mut next = Self::new(records)?;
+        let resized = self.as_slice().len() != next.as_slice().len();
+        next.history.inherit_stats(self.dirty_stats(), resized);
+        *self = next;
+        Ok(())
+    }
+
+    /// Stages edits by ordinal and validates the final record at each touched slot.
+    /// Any out-of-range write or invalid final record rejects the entire transaction.
+    pub fn edit_batch(
+        &mut self,
+        edit: impl FnOnce(&mut crate::MultiMesh2dBatch<'_>),
+    ) -> Result<(), MultiMesh2dInstancesError> {
+        let staged = crate::MultiMeshBatch::stage(self.as_slice(), edit)
+            .ok_or(MultiMesh2dInstancesError::OutOfRange)?;
+        staged.commit(|ranges| self.set_ranges(ranges))
+    }
+
     /// Edits a contiguous range, preserving the count and every instance ordinal.
     pub fn set_range(
         &mut self,
@@ -391,6 +419,19 @@ impl Default for MultiMesh2d {
 }
 
 impl MultiMesh2d {
+    #[must_use]
+    pub fn dirty_stats(&self) -> crate::DirtyRevisionStats {
+        self.instances.dirty_stats()
+    }
+
+    /// See [MultiMesh2dInstances::edit_batch].
+    pub fn edit_batch(
+        &mut self,
+        edit: impl FnOnce(&mut crate::MultiMesh2dBatch<'_>),
+    ) -> Result<(), MultiMesh2dInstancesError> {
+        self.instances.edit_batch(edit)
+    }
+
     render_setters!(
         with_size(size: Vec2),
         with_normal_scale(normal_scale: f32),

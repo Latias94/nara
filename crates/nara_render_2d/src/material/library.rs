@@ -15,6 +15,7 @@ use crate::material::{
 #[cfg(feature = "shader-reflect")]
 use crate::material::ShaderCompileError;
 
+mod setters;
 #[cfg(feature = "shader-reflect")]
 mod updates;
 #[cfg(feature = "shader-reflect")]
@@ -254,7 +255,9 @@ impl Material2dGeneration {
     }
 }
 
-/// Immutable per-draw values and typed resource references bound to one admitted generation.
+/// Copy-on-write per-draw values and typed resources bound to one immutable generation.
+/// Typed setters use stable field IDs and report whether the encoded binding changed.
+/// Existing snapshots retain their original uniforms and textures.
 ///
 /// The consuming render domain resolves handles to exact prepared Image captures; this value
 /// does not allocate native resources or make a GPU submission.
@@ -264,7 +267,7 @@ pub struct Material2dBinding {
     values: Arc<BindingValues>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct BindingValues {
     parameters: MaterialParameterValues,
     uniform: Box<[u8]>,
