@@ -4,6 +4,26 @@ use crate::{
 };
 
 #[test]
+fn webgpu_core_weighted_oit() {
+    for stock in [
+        builtin::PBR(),
+        builtin::PBR_NO_CLOUD(),
+        builtin::PBR_LEAN(),
+        builtin::PBR_LEAN_NO_CLOUD(),
+    ] {
+        let (prefix, source) =
+            crate::replay::append_source(stock, "nara_surface_", builtin::oit_material());
+        let entries = assert_webgpu_core("oit", &source, false);
+        for suffix in ["fs_blend", "fs_blend_lod"] {
+            let name = format!("oit/{prefix}{suffix}");
+            assert!(entries.iter().any(|(id, _)| id == &name), "{name}");
+        }
+    }
+    let entries = assert_webgpu_core("oit", builtin::OIT_COMPOSITE(), false);
+    assert!(entries.contains(&("oit/fs_composite".to_owned(), [2, 1, 0, 0, 0])));
+}
+
+#[test]
 fn webgpu_core_pbr_binding_budget() {
     for (name, source) in builtin::all_builtins() {
         if name.starts_with("PBR_MATERIAL_") || name.starts_with("PBR_VIEW_") {

@@ -24,6 +24,8 @@ pub(in crate::gpu) mod texture {
                     | COPY_SOURCE
                     | COPY_DESTINATION
                     | OPAQUE_COLOR
+                    | OIT_ACCUM
+                    | OIT_REVEAL
                     | DECAL_EXCLUSIONS
                     | SSR_SURFACE
                     | SSR_F0
@@ -58,6 +60,8 @@ pub(in crate::gpu) mod texture {
     pub(in crate::gpu) const COPY_SOURCE: GraphResourceKey = key("3d.copy_source");
     pub(in crate::gpu) const COPY_DESTINATION: GraphResourceKey = key("3d.copy_destination");
     pub(in crate::gpu) const OPAQUE_COLOR: GraphResourceKey = key("3d.scene_color_copy");
+    pub(in crate::gpu) const OIT_ACCUM: GraphResourceKey = key("3d.oit_accum");
+    pub(in crate::gpu) const OIT_REVEAL: GraphResourceKey = key("3d.oit_reveal");
     pub(in crate::gpu) const DECAL_EXCLUSIONS: GraphResourceKey = key("3d.decal_exclusions");
     pub(in crate::gpu) const SSR_SURFACE: GraphResourceKey = key("3d.ssr.surface");
     pub(in crate::gpu) const SSR_F0: GraphResourceKey = key("3d.ssr.f0");
@@ -75,6 +79,8 @@ pub(in crate::gpu) const ATLAS: ViewStepId = ViewStepId::new("atlas");
 pub(in crate::gpu) const DEPTH: ViewStepId = ViewStepId::new("depth");
 pub(in crate::gpu) const OPAQUE: ViewStepId = ViewStepId::new("opaque");
 pub(in crate::gpu) const TRANSPARENT: ViewStepId = ViewStepId::new("transparent");
+pub(in crate::gpu) const OIT_ACCUM: ViewStepId = ViewStepId::new("oit_accum");
+pub(in crate::gpu) const OIT_COMPOSITE: ViewStepId = ViewStepId::new("oit_composite");
 pub(in crate::gpu) const MSAA_SEED: ViewStepId = ViewStepId::new("msaa_seed");
 pub(in crate::gpu) const DEPTH_RESOLVE: ViewStepId = ViewStepId::new("depth_resolve");
 pub(in crate::gpu) const IBL_BAKE: ViewStepId = ViewStepId::new("ibl_bake");

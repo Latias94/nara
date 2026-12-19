@@ -397,7 +397,8 @@ impl Gpu3dPass {
             schedule::ATLAS => Some(FeatureHook::LocalShadow),
             schedule::CULL_MAIN => Some(FeatureHook::Cull),
             schedule::MOTION | schedule::MOTION_INPUTS => Some(FeatureHook::Motion),
-            schedule::TRANSPARENT => Some(FeatureHook::Transparent),
+            schedule::OIT_ACCUM => Some(FeatureHook::Transparent),
+            schedule::TRANSPARENT if batches.oit().is_empty() => Some(FeatureHook::Transparent),
             _ => None,
         };
         if let Some(hook) = input_hook {
@@ -537,6 +538,9 @@ impl Gpu3dPass {
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
 
         match step {
+            schedule::OIT_COMPOSITE => {
+                return gpu.record_oit_composite(context, view, pass, samples);
+            }
             schedule::CULL_MAIN => {
                 return super::gpu_driven::cull_main(
                     &mut self.driven,
@@ -864,6 +868,7 @@ impl Gpu3dPass {
                 Ok(())
             }
             schedule::SCENE_COLOR_OPAQUE => gpu.record_scene_color_opaque(context, record, pass),
+            schedule::OIT_ACCUM => gpu.record_oit_accum(context, record, pass),
             schedule::TRANSPARENT => {
                 let effects = if let Some(effects) = &mut self.effects
                     && effects.has_transparency(&batches.visibility)

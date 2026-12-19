@@ -1,0 +1,29 @@
+struct nara_surface_Oit {
+    @location(0) accum: vec4f,
+    @location(1) reveal: f32,
+};
+
+fn nara_surface_weighted(input: Varyings, front: bool, g: MaterialGradients) -> nara_surface_Oit {
+    // blended_color already includes coverage. Keep the fogged color premultiplied
+    // for both straight and premultiplied materials.
+    let color = blended_color(input, front, g);
+    let a = clamp(color.a, 0.0, 1.0);
+    let fog = nara_surface_fog(input);
+    let rgb = color.rgb * fog.a + fog.rgb * (a * view.fog.near_center.w);
+    let view_z = (nara_surface_view.world_to_view_normal * input.relative).z;
+    let z = max(abs(view_z), 0.001);
+    let w = clamp(a * max(1e-2, 3e3 * pow(1.0 / (1.0 + z * 0.1), 3.0)), 1e-2, 3e3);
+    return nara_surface_Oit(vec4f(rgb * w, a * w), a);
+}
+
+@fragment
+fn nara_surface_fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> nara_surface_Oit {
+    return nara_surface_weighted(input, front, material_gradients(input));
+}
+
+@fragment
+fn nara_surface_fs_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> nara_surface_Oit {
+    let g = material_gradients(input);
+    clip_lod(input);
+    return nara_surface_weighted(input, front, g);
+}

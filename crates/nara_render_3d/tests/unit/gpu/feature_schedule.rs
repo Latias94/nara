@@ -73,6 +73,14 @@ fn feature_writes_cannot_alias_internal_attachments() {
             hook: FeatureHook::Prepare,
         }],
         &[FeatureTextureWrite {
+            key: texture::OIT_ACCUM,
+            hook: FeatureHook::Prepare,
+        }],
+        &[FeatureTextureWrite {
+            key: texture::OIT_REVEAL,
+            hook: FeatureHook::Prepare,
+        }],
+        &[FeatureTextureWrite {
             key: texture::FEATURE_SCRATCH.indexed(3),
             hook: FeatureHook::Prepare,
         }],

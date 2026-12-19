@@ -71,6 +71,7 @@ const fn mesh(
 use HookMetadata::{None, ReservedNames, ReservedNamesAndDefaults};
 
 pub(super) const SHADERS: &[BuiltinShader] = &[
+    BuiltinShader::stock("OIT_COMPOSITE", "pbr::oit_composite"),
     mesh(
         "PBR_LEAN",
         &features(LEAN, STOCK, false, sparse(true, false)),

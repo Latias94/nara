@@ -133,6 +133,7 @@ pub(super) struct CapturedScene {
     pub(super) quality: crate::RenderQualityTier,
     pub(super) shadow_config: ShadowConfig3d,
     pub(super) shadow_filter: crate::ShadowFilterMode,
+    pub(super) transparency: crate::TransparencyMode,
     pub(super) world_origin: WorldOriginOffset3d,
     environments: OnceCell<Environments>,
     pub(super) probes: Vec<Probe>,
@@ -447,6 +448,7 @@ impl Scene {
         }
         self.target.quality = world.get_resource().copied().unwrap_or_default();
         self.target.shadow_filter = world.get_resource().copied().unwrap_or_default();
+        self.target.transparency = world.get_resource().copied().unwrap_or_default();
         self.target.shadow_config = world
             .get_resource::<ShadowConfig3d>()
             .copied()

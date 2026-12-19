@@ -1,7 +1,8 @@
 use std::{env, error::Error, path::PathBuf};
 
 use nara_shader_build::build::{
-    BuiltinShader, HookMetadata, MultiRootResolver, dependency_shaders_dir, write_builtins_dedup,
+    BuiltinShader, HookMetadata, MultiRootResolver, dependency_shaders_dir,
+    write_builtins_dedup_with_fragments,
 };
 
 #[path = "build_shaders/material_3d.rs"]
@@ -32,7 +33,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             capabilities: spec.capabilities,
         })
         .collect();
-    let out = write_builtins_dedup(&resolver, specs.iter())?;
+    // Only OIT pipelines append these declarations to the stock mesh module.
+    // The material supplies the imports, including the camera and mesh varyings.
+    let mut oit = String::new();
+    for module in ["froxel_lut", "surface_view", "oit_accum"] {
+        let path = shaders.join("pbr").join(format!("{module}.wesl"));
+        let unit = std::fs::read_to_string(&path)?
+            .parse()
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        oit.push_str(&nara_shader_build::lowering::emit(&unit, |_, _, _| {}));
+    }
+    let out =
+        write_builtins_dedup_with_fragments(&resolver, specs.iter(), vec![("oit_material", oit)])?;
     material_3d::write_view_selector(&out, &specs)?;
     Ok(())
 }

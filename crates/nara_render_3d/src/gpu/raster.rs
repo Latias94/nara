@@ -305,6 +305,55 @@ impl DeviceData {
         Ok(())
     }
 
+    fn transparent_bindings(
+        &mut self,
+        graph: ViewPassResources<'_>,
+    ) -> Result<ColorBindings, WgpuRenderError> {
+        let mut bindings = self
+            .color_bindings
+            .take()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "3D transparent pass requires its opaque pass bindings",
+            ))?;
+        if !graph.has_read(AtmosphereLut::TEXTURE) {
+            return Ok(bindings);
+        }
+        let fog = graph.read(AtmosphereLut::TEXTURE)?;
+        if bindings.fog.0 != *fog.target.view {
+            bindings.fog = (fog.target.view.clone(), fog.allocation_id);
+            bindings.groups = PbrViewGroups::default();
+        }
+        Ok(bindings)
+    }
+
+    pub(super) fn record_oit_accum(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        graph: ViewPassResources<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let mut bindings = self.transparent_bindings(graph)?;
+        let attachments = ColorAttachments {
+            surfaces: Default::default(),
+            color: graph.write(texture::OIT_ACCUM)?.target,
+            resolve: None,
+            depth: graph.read(texture::DEPTH)?.target.view,
+            depth_write: false,
+            preserve_color: true,
+            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        };
+        self.record_color(
+            context,
+            record,
+            attachments,
+            &mut bindings,
+            ColorLayer::Oit(graph.write(texture::OIT_REVEAL)?.target.view),
+            None,
+        )?;
+        self.color_bindings = Some(bindings);
+        Ok(())
+    }
+
     pub(super) fn record_transparent(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -312,17 +361,7 @@ impl DeviceData {
         graph: ViewPassResources<'_>,
         mut vfx: Option<&mut (dyn SortedTransparency3d + 'static)>,
     ) -> Result<(), WgpuRenderError> {
-        let mut bindings = self
-            .color_bindings
-            .take()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D transparent pass requires its opaque pass bindings",
-            ))?;
-        if graph.has_read(AtmosphereLut::TEXTURE) {
-            let fog = graph.read(AtmosphereLut::TEXTURE)?;
-            bindings.fog = (fog.target.view.clone(), fog.allocation_id);
-            bindings.groups = PbrViewGroups::default();
-        }
+        let mut bindings = self.transparent_bindings(graph)?;
         let multisampled = record.samples == MsaaSamples::X4;
         let resolves = multisampled && !record.after_transparent;
         let writes_depth = record.batches.transmission_writes_depth();
@@ -341,7 +380,7 @@ impl DeviceData {
         attachments.surfaces = Default::default();
         attachments.depth_write = false;
         let snapshot = opaque_scene_color(graph, record.batches.uses_scene_color)?;
-        let mut batches = record.batches.transparent();
+        let mut batches = record.batches.sorted();
         let mut ordered = Vec::new();
         let sort_depth = |batch: &DrawBatch| {
             let draw = &record.scene.instances.draws[batch.draw];
@@ -540,6 +579,7 @@ impl DeviceData {
                 "nara_3d_scene_color_opaque",
                 *scene_color,
             ),
+            ColorLayer::Oit(_) => (record.batches.oit(), "3d.oit_accum", (None, None)),
             ColorLayer::Transparent {
                 batches,
                 scene_color,
@@ -547,7 +587,9 @@ impl DeviceData {
             } => (*batches, "nara_3d_transparent", *scene_color),
         };
         let wireframe = record.batches.shading == CameraShading3d::Wireframe;
-        let draw_pass = if wireframe {
+        let draw_pass = if matches!(layer, ColorLayer::Oit(_)) {
+            DrawPass::Oit
+        } else if wireframe {
             DrawPass::Wireframe(attachments.color.format, record.samples)
         } else {
             DrawPass::Scene(
@@ -574,12 +616,31 @@ impl DeviceData {
         let fused = attachments.surfaces.mrt() != OpaqueMrt::COLOR;
         let separate_sky = fused
             && matches!(&layer, ColorLayer::Opaque { viewport_clear, sky } if viewport_clear.is_some() || sky.is_some());
-        let mut pass = if separate_sky {
-            attachments.color_only()
+        let mut pass = if let ColorLayer::Oit(reveal) = &layer {
+            let clear = wgpu::Color {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            };
+            begin_raster_pass(
+                context.encoder,
+                label,
+                &[
+                    color_attachment(attachments.color.view, attachments.load, None),
+                    color_attachment(reveal, wgpu::LoadOp::Clear(clear), None),
+                ],
+                Some(depth_attachment(
+                    attachments.depth,
+                    None,
+                    wgpu::StoreOp::Store,
+                )),
+            )
+        } else if separate_sky {
+            attachments.color_only().begin(context.encoder, label)
         } else {
-            attachments
-        }
-        .begin(context.encoder, label);
+            attachments.begin(context.encoder, label)
+        };
         set_viewport(&mut pass, record.view.viewport);
         let mut draws = 0;
         if let ColorLayer::Opaque {
@@ -606,8 +667,10 @@ impl DeviceData {
             pass = attachments.begin(context.encoder, label);
             set_viewport(&mut pass, record.view.viewport);
         }
-        let transparent = matches!(layer, ColorLayer::Transparent { .. });
-        if transparent {
+        let transparent = matches!(layer, ColorLayer::Transparent { .. } | ColorLayer::Oit(_));
+        if matches!(layer, ColorLayer::Oit(_)) {
+            pass.insert_debug_marker("3d.oit_accum.draw");
+        } else if transparent {
             pass.insert_debug_marker("3d.transparent.draw");
         }
         let mut previous_mask = None;
@@ -818,6 +881,7 @@ enum ColorLayer<'a> {
         sky: Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>,
     },
     SceneColorOpaque(SceneColorViews<'a>),
+    Oit(&'a wgpu::TextureView),
     Transparent {
         batches: &'a [DrawBatch],
         vfx: Option<&'a mut (dyn SortedTransparency3d + 'static)>,
