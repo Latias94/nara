@@ -1,0 +1,155 @@
+
+// ---- 4. Asset Browser Pane ----
+export component AssetsPane() {
+    state list_mode: Bool = false
+    state folders_open: Bool = true
+    col(skin: PaneRootSkin)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        row(skin: BarSkin) {
+            button(key: "assets-toggle-folders", skin: TabChipSkin(active: folders_open), a11y_label: "Toggle folders") {
+                on click => set folders_open = !folders_open
+                Icon(glyph: $Icons.folder, size: 14dp, color: $Studio.text.secondary, a11y: .decorative)
+            }
+            button(key: "assets-view", skin: ToolSkin(active: list_mode), a11y_label: list_mode ? "Grid view" : "List view") {
+                on click => set list_mode = !list_mode
+                NamedIcon(name: list_mode ? "nara.grid_view" : "nara.list_view", size: 15dp, color: null, a11y: .decorative)
+            }
+            studio::Breadcrumb(items: assets_breadcrumbs, w: .fit) {
+                on select(key) => emit assets_breadcrumb(key)
+            }
+            text(assets_selected_label, w: 1fr, truncate: true, font_size: $Studio.font.size_2xs, color: $Studio.text.secondary, selectable: false)
+            text_input(
+                key: "assets-search",
+                w: clamp(110dp, 24%, 220dp),
+                skin: SmallInputSkin,
+                value <=> assets_query using .change,
+                placeholder: "Filter assets…",
+                a11y_label: "Filter assets",
+            )
+            if assets_can_open_selected {
+                button(skin: ActionButtonSkin(accent: true), a11y_label: "Open selected asset") {
+                    on click => emit assets_open(assets_selected_key)
+                    text("Open", selectable: false)
+                }
+            }
+            if assets_can_place_selected {
+                button(skin: ActionButtonSkin(), a11y_label: "Place selected asset in Scene") {
+                    on click => emit assets_place(assets_selected_key)
+                    text("Place", selectable: false)
+                }
+            }
+            button(key: "assets-refresh", skin: ToolSkin(), a11y_label: "Refresh Assets") {
+                on click => emit assets_refresh()
+                Icon(glyph: $Icons.refresh, size: 12dp, color: null, a11y: .decorative)
+            }
+        }
+        row(w: .fill, h: 1fr, gap: 1px) {
+            if folders_open {
+                scroll_view(key: "assets-folders", w: 152dp, bg: $Studio.surface.frame, border_end_width: 1px, border_end_color: $Studio.border.subtle, h: .fill, axis: .y, overscroll: .contain, focusable: false) {
+                    col(w: .fill, pad: 6dp, gap: 2dp) {
+                        for folder in assets_folders key folder.id {
+                            button(w: .fill, skin: ListRowSkin(selected: folder.active), h: 24dp, radius: 4dp, a11y_label: f"Open {folder.label}") {
+                                on click => emit assets_folder(folder.id)
+                                row(w: .fill, gap: 4dp, align_y: .center) {
+                                    frame(w: 7dp * folder.depth, hit: .none)
+                                    Icon(glyph: folder.active ? $Icons.folder_open : $Icons.folder, size: 14dp, color: null, a11y: .decorative)
+                                    text(folder.label, w: 1fr, truncate: true, selectable: false)
+                                    text(f"{folder.count}", font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            col(w: 1fr, h: .fill) {
+                row(skin: SubBarSkin, gap: 2dp) {
+                    scroll_view(w: 1fr, h: 28dp, axis: .x, overscroll: .contain, focusable: false) {
+                        row(w: .fit, h: .fill, gap: 2dp, align_y: .center) {
+                            for filter in [
+                                { id: "all", label: "All" }, { id: "scenes", label: "Scenes" },
+                                { id: "prefabs", label: "Prefabs" }, { id: "models", label: "Models" },
+                                { id: "audio", label: "Audio" }, { id: "ui", label: "UI" }, { id: "other", label: "Other" },
+                            ] key filter.id {
+                                button(skin: ToolSkin(active: assets_type_filter == filter.id), border_width: 0px, a11y_label: f"Filter {filter.label}") {
+                                    on click => emit assets_filter(filter.id)
+                                    text(filter.label, font_size: $Studio.font.size_2xs, selectable: false)
+                                }
+                            }
+                        }
+                    }
+                    button(skin: ToolSkin(), a11y_label: "Create Scene") {
+                        on click => emit assets_create("scene")
+                        text("+ Scene", selectable: false)
+                    }
+                    button(skin: ToolSkin(), a11y_label: "Create Prefab") {
+                        on click => emit assets_create("prefab")
+                        text("+ Prefab", selectable: false)
+                    }
+                    button(skin: ToolSkin(), a11y_label: "Create Folder") {
+                        on click => emit assets_create("folder")
+                        text("+ Folder", selectable: false)
+                    }
+                }
+                if assets_back || assets_more {
+                    row(skin: SubBarSkin) {
+                        text(assets_delivery_summary, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
+                        if assets_back {
+                            button(key: "assets-prev", skin: ActionButtonSkin(), a11y_label: "Previous asset page") {
+                                on click => emit assets_page("back")
+                                text("Prev", selectable: false)
+                            }
+                        }
+                        if assets_more {
+                            button(key: "assets-next", skin: ActionButtonSkin(), a11y_label: "Next asset page") {
+                                on click => emit assets_page("more")
+                                text("Next", selectable: false)
+                            }
+                        }
+                    }
+                }
+                AssetActions()
+                scroll_view(key: "assets-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+                    if list_mode {
+                        col(w: .fill, gap: 1dp, pad: 4dp) {
+                            row(w: .fill, h: 24dp, gap: 6dp, pad_x: 6dp, align_y: .center) {
+                                button(w: 2fr, skin: ToolSkin(active: assets_sort == "label"), a11y_label: "Sort by Name") {
+                                    on click => emit assets_sort_by("label")
+                                    text(assets_sort == "label" ? (assets_descending ? "Name ↓" : "Name ↑") : "Name", selectable: false)
+                                }
+                                button(w: 88dp, skin: ToolSkin(active: assets_sort == "kind"), a11y_label: "Sort by Type") {
+                                    on click => emit assets_sort_by("kind")
+                                    text(assets_sort == "kind" ? (assets_descending ? "Type ↓" : "Type ↑") : "Type", selectable: false)
+                                }
+                                button(w: 104dp, skin: ToolSkin(active: assets_sort == "dimensions"), a11y_label: "Sort by Details") {
+                                    on click => emit assets_sort_by("dimensions")
+                                    text(assets_sort == "dimensions" ? (assets_descending ? "Details ↓" : "Details ↑") : "Details", selectable: false)
+                                }
+                                button(w: 3fr, skin: ToolSkin(active: assets_sort == "path"), a11y_label: "Sort by Path") {
+                                    on click => emit assets_sort_by("path")
+                                    text(assets_sort == "path" ? (assets_descending ? "Path ↓" : "Path ↑") : "Path", selectable: false)
+                                }
+                            }
+                            for asset in assets_sorted key asset.id {
+                                row(key: "asset-list-row", item_key: asset.id, skin: ListRowSkin(selected: asset.selected), w: .fill, h: 24dp,
+                                    pad_x: 6dp, gap: 6dp, hit: .opaque, align_y: .center, a11y_role: .button, a11y_label: asset.path,
+                                    draggable: true, drag_kind: assets_drag_kind, drag_handle: asset.id, drag_preview: "self") {
+                                    on click => emit assets_select(asset.id)
+                                    text(asset.name, w: 2fr, truncate: true, selectable: false)
+                                    text(asset.kind, w: 88dp, truncate: true, color: $Studio.accent.text, selectable: false)
+                                    text(asset.dimensions, w: 104dp, truncate: true, font_numeric: .tabular, selectable: false)
+                                    text(asset.path, w: 3fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+                                }
+                            }
+                        }
+                    } else {
+                        flow(w: .fill, h: .fit, wrap: true, pad: 6dp, gap: 8dp) {
+                            for asset in assets_tiles key asset.id {
+                                AssetCard(asset: asset)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

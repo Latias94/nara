@@ -41,6 +41,7 @@ pub struct ExtensionContribution {
     pub owner: String,
     pub bundle: EditorExtensionBundle,
     pub commands: Vec<ExtensionCommandBinding>,
+    pub inspector_fields: Vec<crate::InspectorFieldExtension>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +161,7 @@ impl ExtensionHost {
             owner,
             bundle,
             commands,
+            inspector_fields,
         } = contribution;
         let prefix = format!("{owner}.");
         EditorExtensionId::new(format!("{prefix}tool"))?;
@@ -174,6 +176,17 @@ impl ExtensionHost {
         staged.insert_bundle(bundle)?;
         for binding in commands {
             if let Some(previous) = staged.commands.insert(binding.id.clone(), binding) {
+                return Err(EditorExtensionError::DuplicateId(previous.id).into());
+            }
+        }
+        for field in inspector_fields {
+            if field.owner != owner || !field.id.as_str().starts_with(&prefix) {
+                return Err(ExtensionHostError::Namespace(field.id.as_str().into()));
+            }
+            if staged.commands.contains_key(&field.id) || staged.ids().any(|id| id == &field.id) {
+                return Err(EditorExtensionError::DuplicateId(field.id).into());
+            }
+            if let Some(previous) = staged.inspector_fields.insert(field.id.clone(), field) {
                 return Err(EditorExtensionError::DuplicateId(previous.id).into());
             }
         }

@@ -126,6 +126,7 @@ fn open(ws: &mut DocumentWorkspace, n: u32) -> DocumentId {
 
 fn tools() -> ExtensionContribution {
     ExtensionContribution {
+        inspector_fields: vec![],
         owner: "mygame.tools".into(),
         bundle: EditorExtensionBundle {
             menu_items: vec![menu("run")],
@@ -284,4 +285,108 @@ fn nested_field_edits_require_both_selection_and_grant() {
         ));
         assert!(!ws.session(doc).unwrap().can_undo());
     }
+}
+
+#[test]
+fn inspector_specificity_ties_and_reinstallation_are_deterministic() {
+    use nara_editor_core::{
+        AggregateState, InspectorControlSpec,
+        InspectorExtensionMode::{Decorate, Replace},
+        InspectorField, InspectorFieldExtension,
+        InspectorFieldMatcher::{ExactField, FieldAttribute, ValueShape},
+        InspectorFieldState, InspectorValue,
+    };
+    use nara_reflect::{ComponentFieldId, ComponentFieldSchema, ComponentValueKind};
+
+    let component = ComponentTypeId::new("test.Entry");
+    let path = ComponentFieldPath::from_fields(["weight"]);
+    let field = InspectorField {
+        schema: ComponentFieldSchema::required(
+            ComponentFieldId::new("weight"),
+            "weight",
+            path.clone(),
+            ComponentValueKind::U64,
+        )
+        .with_attribute("probability", ComponentValue::Bool(true)),
+        value: InspectorValue::Missing,
+        editable: false,
+        state: InspectorFieldState {
+            targets: vec![],
+            aggregate: AggregateState::MissingOnSome,
+        },
+    };
+    let scene = SceneDocument::new(DocumentId::try_from_uuid(entity(10).as_uuid()).unwrap());
+    let context = field.context(&component, &scene);
+    let exact = ExactField {
+        component: component.clone(),
+        path: path.clone(),
+    };
+    let attribute = FieldAttribute {
+        key: "probability".into(),
+    };
+    let shape = ValueShape {
+        shape: "u64".into(),
+    };
+    let extension = |name: &str, mode, matcher| InspectorFieldExtension {
+        id: id(name),
+        owner: "mygame.tools".into(),
+        mode,
+        matcher,
+        priority_override: None,
+        compute: Arc::new(|_| {
+            Some(InspectorControlSpec::PercentageBar {
+                label: "Chance".into(),
+                ratio: 0.5,
+            })
+        }),
+    };
+    let mut fields = vec![
+        extension("a", Decorate, shape.clone()),
+        extension("b", Decorate, attribute.clone()),
+        extension("d", Decorate, exact.clone()),
+        extension("c", Decorate, exact.clone()),
+        extension("shape", Replace, shape),
+        extension("attribute", Replace, attribute),
+    ];
+    let mut host = ExtensionHost::default();
+    let install = |host: &mut ExtensionHost, fields: &[InspectorFieldExtension]| {
+        let mut contribution = tools();
+        contribution.inspector_fields = fields.to_vec();
+        host.install(contribution)
+    };
+    install(&mut host, &fields).unwrap();
+    let resolve = |host: &ExtensionHost| host.catalog().resolve_inspector(&context);
+    let resolution = resolve(&host);
+    assert_eq!(resolution.replacement.unwrap().0, id("attribute"));
+    assert_eq!(
+        resolution
+            .decorations
+            .into_iter()
+            .map(|pair| pair.0)
+            .collect::<Vec<_>>(),
+        ["c", "d", "b", "a"].map(id)
+    );
+    fields.push(extension("first", Replace, exact.clone()));
+    let previous = install(&mut host, &fields).unwrap();
+    assert_eq!(resolve(&host).replacement.unwrap().0, id("first"));
+    fields.push(extension("second", Replace, exact));
+    install(&mut host, &fields).unwrap();
+    assert!(!host.remove(&previous).unwrap());
+    let tied = resolve(&host);
+    assert!(tied.replacement.is_none());
+    assert_eq!(tied.decorations.len(), 4);
+    assert_eq!(tied.conflicts[0].candidates, [id("first"), id("second")]);
+    fields.last_mut().unwrap().priority_override = Some(1);
+    let current = install(&mut host, &fields).unwrap();
+    assert_eq!(resolve(&host).replacement.unwrap().0, id("second"));
+    let revision = host.catalog().inspector_revision();
+    fields[0].id = id("run");
+    assert!(install(&mut host, &fields).is_err());
+    fields[0].id = id("a");
+    fields[0].owner = "other".into();
+    assert!(install(&mut host, &fields).is_err());
+    assert_eq!(revision, host.catalog().inspector_revision());
+    assert_eq!(resolve(&host).replacement.unwrap().0, id("second"));
+    assert!(host.remove(&current).unwrap());
+    assert_eq!(resolve(&host), Default::default());
 }

@@ -1,0 +1,83 @@
+
+export component ScenePane() {
+    stack(w: 100vw, h: 100vh)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        col(skin: PaneRootSkin) {
+            if len(editor_tabs) > 1 || prefab_stage_active {
+                row(skin: SubBarSkin) {
+                    scroll_view(w: 1fr, h: 26dp, axis: .x, overscroll: .contain, focusable: false) {
+                        row(w: .fit, align_y: .center, gap: 4dp, h: .fill) {
+                            for tab in editor_tabs key tab.id {
+                                button(skin: TabChipSkin(active: tab.active), a11y_label: tab.title) {
+                                    on click => emit editor_switch_tab(tab.id)
+                                    text(tab.dirty ? f"{tab.title} •" : tab.title, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if prefab_stage_active {
+                row(key: "prefab-stage-strip", skin: SubBarSkin, gap: 6dp, align_y: .center) {
+                    text("Prefab Stage", font_weight: 600, font_size: $Studio.font.size_sm, color: $Studio.accent.text, selectable: false)
+                    text(prefab_stage_label, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+                    if prefab_stage_has_base {
+                        button(key: "prefab-base", skin: ActionButtonSkin(), a11y_label: "Edit Base Prefab") {
+                            on click => emit editor_menu_command(56u64)
+                            text("Edit Base Prefab", selectable: false)
+                        }
+                    }
+                    button(key: "prefab-back", skin: ActionButtonSkin(), a11y_label: "Back to Parent Stage") {
+                        on click => emit editor_menu_command(57u64)
+                        text("Back to Scene", selectable: false)
+                    }
+                }
+            }
+            ViewportToolbar()
+            if brushing {
+                row(skin: SubBarSkin, gap: 5dp, align_y: .center) {
+                    button(key: "tile-prev", skin: TabChipSkin(), a11y_label: "Previous tile") {
+                        on click => emit editor_toolbar_command(106u64)
+                        text("−", selectable: false)
+                    }
+                    text(f"Tile {tile_index}", font_numeric: .tabular, font_size: $Studio.font.size_sm, selectable: false)
+                    button(key: "tile-next", skin: TabChipSkin(), a11y_label: "Next tile") {
+                        on click => emit editor_toolbar_command(107u64)
+                        text("+", selectable: false)
+                    }
+                    button(key: "tile-paint", skin: TabChipSkin(active: tile_mode == "Paint"), radius: $Studio.radius.pill, a11y_label: "Paint tiles") {
+                        on click => emit editor_toolbar_command(108u64)
+                        text("Paint", selectable: false)
+                    }
+                    button(key: "tile-fill", skin: TabChipSkin(active: tile_mode == "Fill"), radius: $Studio.radius.pill, a11y_label: "Flood fill connected tiles") {
+                        on click => emit editor_toolbar_command(110u64)
+                        text("Fill", selectable: false)
+                    }
+                    button(key: "tile-auto", skin: TabChipSkin(active: tile_mode == "Auto"), radius: $Studio.radius.pill, a11y_label: "Autotile cardinal neighbors") {
+                        on click => emit editor_toolbar_command(111u64)
+                        text("Auto", selectable: false)
+                    }
+                    button(key: "tile-erase", skin: TabChipSkin(active: tile_mode == "Erase"), radius: $Studio.radius.pill, a11y_label: "Erase tiles") {
+                        on click => emit editor_toolbar_command(109u64)
+                        text("Erase", selectable: false)
+                    }
+                    text(tile_hint, w: 1fr, pad_x: 5dp, truncate: true, font_numeric: .tabular, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+                }
+            }
+
+            // Keep the entire viewport available to the external texture.
+            stack(w: .fill, h: 1fr, bg: $Studio.surface.viewport) {
+                viewport &viewport(
+                    key: "viewport",
+                    interactive: true,
+                    w: .fill,
+                    h: .fill,
+                    bg: $Studio.surface.viewport,
+                    hit: .opaque,
+                    a11y_label: "Scene viewport",
+                )
+            }
+        }
+
+    }
+}

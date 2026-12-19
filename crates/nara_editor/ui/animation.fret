@@ -1,0 +1,89 @@
+
+component TransportButton(command: String, caption: String, label: String, active: Bool = false, enabled: Bool = true) {
+    button(skin: ToolSkin(active: active), h: 23dp, pad_x: 6dp, disabled: !enabled, a11y_label: label) {
+        on click => emit timeline_command(command)
+        text(caption, font_size: $Studio.font.size_sm, selectable: false)
+    }
+}
+
+export component AnimationPane() {
+    col(skin: PaneRootSkin)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        if !timeline_ready {
+            col(w: .fill, h: .fill, align_x: .center, align_y: .center, gap: 8dp) {
+                NamedIcon(name: "nara.timeline", size: 24dp, color: $Studio.text.secondary, a11y: .decorative)
+                text(timeline_error == "" ? "Select a property animation or flipbook in Assets" : timeline_error,
+                    color: $Studio.text.secondary, selectable: true)
+            }
+        } else {
+            row(skin: BarSkin, gap: 4dp) {
+                TransportButton(command: "prev", caption: "‹", label: "Step back")
+                TransportButton(command: "play", caption: timeline_playing ? "Pause" : "Play", label: "Play or pause", active: timeline_playing)
+                TransportButton(command: "next", caption: "›", label: "Step forward")
+                TransportButton(command: "loop", caption: "Loop", label: "Loop preview", active: timeline_loop)
+                text(timeline_clock, font_numeric: .tabular, font_size: $Studio.font.size_sm, selectable: false)
+                text(timeline_clip, w: 1fr, truncate: true, font_weight: 600, color: $Studio.accent.text, selectable: false)
+                TransportButton(command: "out", caption: "−", label: "Zoom out")
+                TransportButton(command: "in", caption: "+", label: "Zoom in")
+                TransportButton(command: "undo", caption: "Undo", label: "Undo animation edit")
+                TransportButton(command: "redo", caption: "Redo", label: "Redo animation edit")
+                TransportButton(command: "save", caption: "Save", label: "Save animation", enabled: timeline_dirty)
+            }
+            scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain, a11y_label: "Animation tracks") {
+                scroll_view(w: .fill, h: .fit, axis: .x, overscroll: .contain, a11y_label: "Dopesheet") {
+                    col(w: timeline_width * 1dp + 238dp, gap: 1dp) {
+                        row(w: .fill, h: 24dp, bg: $Studio.surface.track, align_y: .center) {
+                            text("Tracks", w: 172dp, pad_x: 8dp, color: $Studio.text.secondary, selectable: false)
+                            stack(w: 1fr, h: .fill) {
+                                for mark in timeline_ticks key mark.id {
+                                    frame(w: 1px, h: 8dp, anchor: .bottom_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.strong)
+                                    text(mark.label, anchor: .top_start, offset_x: mark.x * 1dp + 10dp, font_numeric: .tabular,
+                                        font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                                }
+                                frame(w: 7dp, h: 10dp, anchor: .bottom_start, offset_x: timeline_head * 1dp + 5dp, radius: 2dp, bg: $Studio.accent.primary)
+                            }
+                        }
+                        for lane in timeline_lanes key lane.id {
+                            row(w: .fill, h: 28dp, bg: lane.active ? $Studio.accent.subtle : $Studio.surface.section) {
+                                button(w: 172dp, h: .fill, pad_x: 8dp, align_x: .start, a11y_label: lane.label) {
+                                    on click => emit timeline_command(lane.id)
+                                    text(lane.label, w: 1fr, truncate: true, selectable: false)
+                                }
+                                stack(w: 1fr, h: .fill, hit: .opaque, drop_kinds: lane.active && anim_editable ? timeline_drag_kind : null) {
+                                    for mark in timeline_ticks key mark.id {
+                                        frame(w: 1px, h: .fill, anchor: .top_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.subtle, hit: .none)
+                                    }
+                                    frame(w: 1px, h: .fill, anchor: .top_start, offset_x: timeline_head * 1dp + 8dp, bg: $Studio.accent.primary, hit: .none)
+                                    for diamond in lane.diamonds key diamond.id {
+                                        button(key: "timeline-key", draggable: lane.active && anim_editable, drag_kind: timeline_drag_kind, drag_handle: diamond.handle, drag_preview: "self", anchor: .top_start, offset_x: diamond.x * 1dp, w: 16dp, h: 28dp, pad: 0dp,
+                                            align_x: .center, align_y: .center, a11y_label: diamond.label) {
+                                            on click => emit timeline_command(diamond.id)
+                                            text("◆", color: diamond.active ? $Studio.accent.primary : $Studio.text.secondary, selectable: false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if anim_ready {
+                row(skin: SubBarSkin, gap: 4dp) {
+                    text_input(key: "timeline-time", skin: SmallInputSkin, w: 88dp, placeholder: "Time (ms)", value <=> anim_time_input using .change, a11y_label: "Playhead or key time in milliseconds")
+                    TransportButton(command: "scrub", caption: "Seek", label: "Scrub to time")
+                    TransportButton(command: "move", caption: "Move", label: "Move key to time", enabled: timeline_remove && anim_editable)
+                    text_input(key: "timeline-value", skin: SmallInputSkin, w: 1fr, disabled: !anim_editable, placeholder: "Value or x, y, …", value <=> anim_value_input using .change, a11y_label: "Key value, comma separated")
+                    TransportButton(command: "value", caption: "Apply", label: "Apply key value", enabled: timeline_remove && anim_editable)
+                    TransportButton(command: "cancel", caption: "Stop", label: "End scene preview")
+                }
+            }
+            row(skin: SubBarSkin, gap: 6dp) {
+                text("Curve", font_weight: 600, selectable: false)
+                text(timeline_error == "" ? timeline_summary : timeline_error, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: true)
+                TransportButton(command: "cycle", caption: "Easing", label: "Cycle interpolation", enabled: timeline_cycle)
+                TransportButton(command: "add", caption: "+ Key", label: "Add keyframe", enabled: timeline_add)
+                TransportButton(command: "remove", caption: "Delete", label: "Delete keyframe", enabled: timeline_remove)
+            }
+        }
+    }
+}

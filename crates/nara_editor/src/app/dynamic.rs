@@ -402,6 +402,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let lease = app
                 .register_extensions(ExtensionContribution {
+                    inspector_fields: vec![],
                     owner: "sample.loot".into(),
                     bundle: EditorExtensionBundle {
                         panels: vec![EditorPanelDescriptor {

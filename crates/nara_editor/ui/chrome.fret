@@ -1,0 +1,164 @@
+
+export component EditorHeader() {
+    row(skin: PaneRootSkin, h: 36dp, align_y: .center, pad_x: 0dp, bg: $Studio.surface.frame, border_bottom_width: 1px, border_bottom_color: $Studio.border.subtle)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        row(w: 1fr, align_y: .center, gap: 4dp, pad_x: 8dp) {
+            if window_macos { spacer(78dp) }
+            NamedIcon(name: "nara.brand", size: 22dp, color: $Studio.accent.primary, hit: .none, a11y: .decorative)
+            if 100vw >= 1080dp {
+                text("nara", font_size: 16dp, font_weight: 700, color: $Studio.text.primary, selectable: false)
+            }
+            Divider()
+            button(key: "project-selector", skin: ToolSkin(), w: clamp(30dp, 1fr, 154dp), bg: $Studio.surface.section, a11y_label: "Open Project") {
+                on click => emit editor_menu_command(24u64)
+                row(w: 1fr, align_y: .center, gap: 4dp, hit: .none) {
+                    text(project_name, w: 1fr, truncate: true, selectable: false)
+                    Icon(glyph: $Icons.chevron_down, size: 12dp, color: null, a11y: .decorative)
+                }
+            }
+            for menu in editor_menus key menu.id {
+                button(key: "menu-trigger", skin: ToolSkin(active: active_menu == menu.id), a11y_label: menu.label) {
+                    on click => emit editor_menu_toggle(menu.id)
+                    text(menu.label, selectable: false)
+                }
+            }
+            if project_open && !project_trusted {
+                button(key: "trust-btn", skin: ActionButtonSkin(), color: $Studio.status.warning, a11y_label: "Trust Project") {
+                    on click => emit editor_trust()
+                    text("Trust", selectable: false)
+                }
+            }
+        }
+        row(gap: 6dp, align_y: .center, pad_x: 8dp) {
+            row(skin: CapsuleSkin) {
+                button(
+                    key: "play-btn",
+                    skin: ToolSkin(active: play_active), color: play_can_start ? $Studio.accent.primary : $Studio.text.disabled,
+                    disabled: !play_can_start,
+                    a11y_label: "Play",
+                ) {
+                    on click => emit editor_play()
+                    Icon(glyph: $Icons.play, size: 15dp, color: null, a11y: .decorative)
+                }
+                button(
+                    key: "pause-btn",
+                    skin: ToolSkin(),
+                    disabled: !play_can_pause,
+                    a11y_label: "Pause or Resume",
+                ) {
+                    on click => emit editor_pause()
+                    Icon(glyph: $Icons.pause, size: 15dp, color: null, a11y: .decorative)
+                }
+                button(
+                    key: "step-btn",
+                    skin: ToolSkin(),
+                    disabled: !play_can_step,
+                    a11y_label: "Step one fixed tick",
+                ) {
+                    on click => emit editor_step()
+                    Icon(glyph: $Icons.arrow_right, size: 15dp, color: null, a11y: .decorative)
+                }
+                button(
+                    key: "stop-btn",
+                    skin: ToolSkin(), color: play_can_stop ? $Studio.status.danger : $Studio.text.disabled,
+                    disabled: !play_can_stop,
+                    a11y_label: "Stop",
+                ) {
+                    on click => emit editor_stop()
+                    Icon(glyph: $Icons.stop, size: 15dp, color: null, a11y: .decorative)
+                }
+                if live_changes_count > 0 {
+                    button(
+                        key: "keep-live-btn",
+                        skin: ActionButtonSkin(accent: true), h: 24dp,
+                        a11y_label: "Keep Live Changes",
+                    ) {
+                        on click => emit editor_keep_live_all()
+                        text(f"Keep ({live_changes_count})", selectable: false)
+                    }
+                }
+            }
+            if project_open {
+                row(align_y: .center, h: 22dp, pad_x: 8dp, gap: 6dp, radius: $Studio.radius.pill,
+                    bg: play_active ? $Studio.accent.subtle : $Studio.surface.section) {
+                    frame(w: 6dp, h: 6dp, radius: 3dp, bg: play_active ? $Studio.status.success : $Studio.text.muted)
+                    text(play_status_label == "Running" ? "Playing" : play_status_label, font_size: $Studio.font.size_sm,
+                        color: play_active ? $Studio.accent.text : $Studio.text.secondary, selectable: false)
+                }
+            }
+            if play_steps_label != "" && 100vw >= 1200dp {
+                text(
+                    play_steps_label,
+                    font_family: $Studio.font.mono,
+                    font_numeric: .tabular,
+                    font_size: $Studio.font.size_sm,
+                    color: $Studio.text.secondary,
+                    selectable: false,
+                )
+            }
+        }
+        row(w: 1fr, align_y: .center, align_x: .end, gap: 4dp) {
+            button(key: "save-btn", skin: ToolSkin(), disabled: !scene_can_save, a11y_label: "Save",
+                color: !scene_can_save ? $Studio.text.disabled : (scene_dirty ? $Studio.status.warning : $Studio.text.secondary)) {
+                on click => emit editor_save()
+                NamedIcon(name: "nara.save", size: 15dp, color: null, a11y: .decorative)
+            }
+            button(key: "undo-btn", skin: ToolSkin(), disabled: !scene_can_undo, a11y_label: "Undo") {
+                on click => emit editor_undo()
+                Icon(glyph: $Icons.undo, size: 14dp, color: null, a11y: .decorative)
+            }
+            button(key: "redo-btn", skin: ToolSkin(), disabled: !scene_can_redo, a11y_label: "Redo") {
+                on click => emit editor_redo()
+                Icon(glyph: $Icons.redo, size: 14dp, color: null, a11y: .decorative)
+            }
+            button(key: "history-toggle", skin: TabChipSkin(active: active_menu == 100u64), disabled: !project_open, a11y_label: "Undo history") {
+                on click => emit editor_menu_toggle(100u64)
+                Icon(glyph: $Icons.reset, size: 15dp, color: null, a11y: .decorative)
+            }
+            // Relative to the window, not the right-hand group.
+            button(key: "palette-open", skin: ActionButtonSkin(), w: 100vw >= 1140dp ? clamp(184dp, 16vw, 224dp) : 32dp, h: 24dp,
+                pad_x: 7dp, bg: $Studio.surface.input, color: $Studio.text.secondary, a11y_label: "Command Palette") {
+                on click => emit editor_palette_open()
+                row(w: 1fr, gap: 6dp, align_y: .center, hit: .none) {
+                    Icon(glyph: $Icons.search, size: 14dp, color: null, a11y: .decorative)
+                    if 100vw >= 1140dp {
+                        text("Search commands", w: 1fr, max_lines: 1, truncate: true, selectable: false)
+                        text(window_macos ? "⌘K" : "Ctrl+K", pad_x: 4dp, radius: 3dp, bg: $Studio.surface.control,
+                            font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs, selectable: false)
+                    }
+                }
+            }
+            if !window_macos {
+                row(align_y: .center, gap: 0dp) {
+                    button(key: "window-minimize", skin: ToolSkin(), w: 46dp, h: 34dp, radius: 0dp, a11y_label: "Minimize") {
+                        on click => emit window_minimize()
+                        NamedIcon(name: "nara.window_min", size: 16dp, color: null, a11y: .decorative)
+                    }
+                    button(key: "window-maximize", skin: ToolSkin(), w: 46dp, h: 34dp, radius: 0dp, a11y_label: "Maximize or restore") {
+                        on click => emit window_maximize()
+                        NamedIcon(name: "nara.window_max", size: 16dp, color: null, a11y: .decorative)
+                    }
+                    button(key: "window-close", skin: ToolSkin(), w: 46dp, h: 34dp, radius: 0dp, a11y_label: "Close") {
+                        on click => emit window_close()
+                        NamedIcon(name: "nara.window_close", size: 16dp, color: null, a11y: .decorative)
+                    }
+                }
+            } else {
+                spacer(8dp)
+            }
+        }
+    }
+}
+
+export component EditorStatusBar() {
+    row(skin: PaneRootSkin, h: 24dp, align_y: .center, pad_x: 10dp, gap: 8dp, bg: $Studio.surface.frame, border_top_width: 1px, border_top_color: $Studio.border.default)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        frame(w: 7dp, h: 7dp, radius: 4dp, bg: play_active ? $Studio.status.success : $Studio.accent.primary)
+        text(status_text, w: 1fr, max_lines: 1, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+        Divider()
+        if status_source != "" {
+            text(status_source, pad_x: 5dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, font_size: $Studio.font.size_2xs, selectable: false)
+        }
+        text(status_metric, w: clamp(0dp, .fit, 68%), max_lines: 1, truncate: true, font_family: $Studio.font.mono, font_size: $Studio.font.size_sm, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
+    }
+}

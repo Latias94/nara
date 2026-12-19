@@ -1,3 +1,6 @@
+#[path = "plugins/loot.rs"]
+mod loot;
+
 use fret_host::{HostSession, session::SurfaceCoordinates};
 use nara_editor::{
     app::EditorApp,

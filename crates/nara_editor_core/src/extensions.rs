@@ -130,6 +130,8 @@ enum Descriptor {
 #[derive(Clone, Default)]
 pub struct ExtensionCatalog {
     descriptors: BTreeMap<EditorExtensionId, Descriptor>,
+    pub(crate) inspector_fields: BTreeMap<EditorExtensionId, crate::InspectorFieldExtension>,
+    inspector_revision: u64,
     pub(crate) commands: BTreeMap<EditorExtensionId, crate::ExtensionCommandBinding>,
 }
 
@@ -178,13 +180,28 @@ impl ExtensionCatalog {
         Ok(())
     }
 
+    /// Changes when an installation can affect the Inspector, independently of document edits.
+    pub fn inspector_revision(&self) -> u64 {
+        self.inspector_revision
+    }
+
     pub(crate) fn replace_owner(&mut self, prefix: &str, staged: Self) {
         self.remove_owner(prefix);
         self.descriptors.extend(staged.descriptors);
         self.commands.extend(staged.commands);
+        if !staged.inspector_fields.is_empty() {
+            self.inspector_fields.extend(staged.inspector_fields);
+            self.inspector_revision += 1;
+        }
     }
 
     pub(crate) fn remove_owner(&mut self, prefix: &str) {
+        let before = self.inspector_fields.len();
+        self.inspector_fields
+            .retain(|id, _| !id.as_str().starts_with(prefix));
+        if before != self.inspector_fields.len() {
+            self.inspector_revision += 1;
+        }
         self.descriptors
             .retain(|id, _| !id.as_str().starts_with(prefix));
         self.commands

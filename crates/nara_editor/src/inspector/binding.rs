@@ -10,6 +10,8 @@ impl InspectorPanel {
     ) {
         let session = workspace.session();
         let revision = session.stamp();
+        let catalog = workspace.extensions.catalog();
+        let inspector_changed = self.last_inspector_revision != catalog.inspector_revision();
         if self
             .last_revision
             .is_some_and(|stamp| stamp.id != revision.id)
@@ -38,6 +40,7 @@ impl InspectorPanel {
             .to_lowercase();
 
         if !force
+            && !inspector_changed
             && self.last_revision == Some(revision)
             && self.last_selection == active_selection
             && self.last_floating == floating
@@ -58,6 +61,7 @@ impl InspectorPanel {
             self.rebuilds += 1;
         }
         self.last_revision = Some(revision);
+        self.last_inspector_revision = catalog.inspector_revision();
         self.last_selection = active_selection.to_vec();
         self.last_floating = floating;
         self.last_live_revision = workspace.live_revision;
@@ -67,10 +71,12 @@ impl InspectorPanel {
         set_bool(store, "nara.inspector.pinned", self.pinned);
 
         let selection = Rc::new(Selection::for_entities(session, active_selection));
-        if self.selection_snapshot.as_ref() != Some(&selection) {
-            // Retire mounted row controls (including open overlays) only on target changes.
-            self.rotation_degrees.clear();
+        let targets_changed = self.selection_snapshot.as_ref() != Some(&selection);
+        if targets_changed || inspector_changed {
             self.target_generation += 1;
+        }
+        if targets_changed {
+            self.rotation_degrees.clear();
             self.active_asset_picker = None;
             set_bool(store, "nara.inspector.adding", false);
             set_str(store, "nara.inspector.search", "");
@@ -245,7 +251,8 @@ impl InspectorPanel {
                 ("options", list([])),
             ]
             .into_iter()
-            .chain(ColorSeed::default().ports())));
+            .chain(ColorSeed::default().ports())
+            .chain(extensions::Presentation::default().ports())));
 
             if !expanded {
                 continue;
@@ -365,7 +372,19 @@ impl InspectorPanel {
                         .targets
                         .iter()
                         .all(|t| target::editable(field.schema.shape(), shape, &t.access));
-                    let reason = "";
+                    let mut context = field.context(&component.id, session.preview_scene());
+                    context.path = &path;
+                    context.value = shared;
+                    context.shape = shape;
+                    context.range = shape.numeric_interval();
+                    context.is_mixed = mixed;
+                    context.is_writable = !read_only;
+                    if !read_only {
+                        context.readonly_reason = None;
+                    }
+                    let presentation =
+                        extensions::Presentation::new(catalog.resolve_inspector(&context));
+                    let read_only = read_only || presentation.kind == Some("display");
 
                     // Check for live Play diff on single-selected entity
                     let (has_live_diff, live_diff_text) = if let [single] = rows_ref.as_slice() {
@@ -479,13 +498,13 @@ impl InspectorPanel {
                         ),
                         ("label", label.into()),
                         ("subtitle", "".into()),
-                        ("kind", kind_str.into()),
+                        ("kind", presentation.kind.unwrap_or(kind_str).into()),
                         ("value_text", displayed_text.into()),
                         ("bool_value", UiValue::Bool(bool_value)),
                         ("mixed", UiValue::Bool(mixed)),
                         ("overridden", UiValue::Bool(overridden)),
                         ("read_only", UiValue::Bool(read_only)),
-                        ("reason", reason.into()),
+                        ("reason", "".into()),
                         ("expanded", UiValue::Bool(true)),
                         ("can_remove", UiValue::Bool(false)),
                         ("can_apply_prefab", UiValue::Bool(can_apply_prefab)),
@@ -511,7 +530,8 @@ impl InspectorPanel {
                         ("options", list(enum_options.into_iter().map(Into::into))),
                     ]
                     .into_iter()
-                    .chain(picker.unwrap_or_default().ports())));
+                    .chain(picker.unwrap_or_default().ports())
+                    .chain(presentation.ports())));
                 }
             }
         }

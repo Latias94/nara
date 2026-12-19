@@ -1,0 +1,257 @@
+
+export component OverlayPane() {
+    stack(w: 100vw, h: 100vh, hit: active_menu != null || palette_open || !project_open || proposal_open || file_dialog_open || close_modal_open || prefab_modal_open || post_play_open ? .passthrough : .none)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        studio::CommandPalette(open: palette_open, query <=> palette_query, commands: palette_rows) {
+            on open => emit editor_palette_open()
+            on close => emit editor_palette_close()
+            on select(key) => emit editor_palette_select(key)
+            on submit => emit editor_palette_submit()
+            fill trigger {
+                row(w: 0dp, h: 0dp, hit: .none, a11y_label: "Command Palette") as part trigger {}
+            }
+        }
+        for menu in editor_menus key menu.id {
+            if active_menu == menu.id {
+                stack(w: .fill, h: .fill, hit: .passthrough) {
+                    button(anchor: .top_start, offset_y: 36dp, w: .fill, h: max(0dp, 100vh - 36dp), bg: #0000, a11y_label: "Dismiss menu") {
+                        on click => emit editor_menu_toggle(0u64)
+                    }
+                    scroll_view(key: "menu-panel", anchor: .top_start, offset_x: clamp(0dp, menu_x * 1dp, max(0dp, 100vw - 266dp)), offset_y: 36dp, w: min(266dp, 100vw), h: clamp(0dp, .fit, max(0dp, 100vh - 36dp)), axis: .y, bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
+                        col(w: .fill, pad: 4dp) {
+                            for entry in menu.items key entry.id {
+                                button(key: "menu-item", skin: ToolSkin(), w: .fill, h: 25dp, disabled: entry.disabled, a11y_label: entry.label) {
+                                    on click => emit editor_menu_command(entry.id)
+                                    row(w: .fill, align_y: .center, hit: .none) {
+                                        text(entry.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
+                                        if let hint = entry.shortcut {
+                                            text(hint, color: $Studio.text.muted, font_size: $Studio.font.size_sm, selectable: false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if active_menu == 100u64 {
+            stack(w: .fill, h: .fill, hit: .passthrough) {
+                button(anchor: .top_start, offset_y: 36dp, w: .fill, h: max(0dp, 100vh - 36dp), bg: #0000, a11y_label: "Dismiss history") {
+                    on click => emit editor_menu_toggle(0u64)
+                }
+                col(key: "history-panel", anchor: .top_start, offset_x: clamp(0dp, menu_x * 1dp, max(0dp, 100vw - 380dp)), offset_y: 36dp, w: min(380dp, 100vw), h: clamp(0dp, .fit, max(0dp, 100vh - 36dp)), bg: $Studio.surface.panel, border: { width: 1px, color: $Studio.border.strong }) {
+                    text("Undo history", pad: 8dp, font_weight: 600, color: $Studio.text.primary, font_size: $Studio.font.size_sm, selectable: false)
+                    scroll_view(w: .fill, h: clamp(0dp, .fit, min(340dp, 100vh - 36dp)), axis: .y, overscroll: .contain) {
+                        col(w: .fill, pad: 4dp) {
+                            for entry in history_rows key entry.id {
+                                button(key: "history-entry", skin: ToolSkin(active: entry.steps == 0), w: .fill, h: 25dp, disabled: !entry.enabled, a11y_label: entry.label) {
+                                    on click => emit history_jump(entry.steps)
+                                    row(w: .fill, align_y: .center, hit: .none) {
+                                        text(entry.label, w: 1fr, max_lines: 1, truncate: true, font_size: $Studio.font.size_sm, color: entry.steps == 0 ? $Studio.accent.text : $Studio.text.primary, selectable: false)
+                                        text(entry.steps == 0 ? "Current" : (entry.steps > 0 ? f"Redo +{entry.steps}" : f"Undo {entry.steps}"), font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Project Manager overlay when no project is open
+        if !project_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
+                col(anchor: .center, skin: ModalCardSkin) {
+                    text("Nara Editor — Project Manager", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(
+                        "Enter a project directory containing nara.toml, or open one of the reference projects.",
+                        color: $Studio.text.secondary,
+                        selectable: false,
+                    )
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        text_input(
+                            key: "project-path-input",
+                            skin: SmallInputSkin,
+                            value <=> project_path_input using .change,
+                            placeholder: "reference-game",
+                            a11y_label: "Project path",
+                        )
+                        button(skin: ActionButtonSkin(accent: true), a11y_label: "Open project") {
+                            on click => emit editor_open_project()
+                            text("Open", selectable: false)
+                        }
+                    }
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        button(skin: ActionButtonSkin(), a11y_label: "Open Night Relay 2D") {
+                            on click => emit editor_open_preset("reference-game")
+                            text("Open reference-game (2D)", selectable: false)
+                        }
+                        button(skin: ActionButtonSkin(), a11y_label: "Open Relay Vault 3D") {
+                            on click => emit editor_open_preset("reference-game-3d")
+                            text("Open reference-game-3d (3D)", selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+
+        if proposal_open && !file_dialog_open && !close_modal_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
+                col(key: "proposal-review", anchor: .center, skin: ModalCardSkin) {
+                    text("Review AI Proposal", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(proposal_title, w: .fill, overflow_wrap: .anywhere, color: $Studio.text.secondary, selectable: false)
+                    scroll_view(w: .fill, h: 180dp, axis: .y, overscroll: .contain) {
+                        text(proposal_details, w: .fill, overflow_wrap: .anywhere, selectable: true)
+                    }
+                    if proposal_multiple {
+                        row(w: .fill, gap: $Studio.space.sm) {
+                            button(skin: ActionButtonSkin(), a11y_label: "Previous proposal") {
+                                on click => emit editor_proposal_navigate("previous")
+                                text("Previous", selectable: false)
+                            }
+                            button(skin: ActionButtonSkin(), a11y_label: "Next proposal") {
+                                on click => emit editor_proposal_navigate("next")
+                                text("Next", selectable: false)
+                            }
+                        }
+                    }
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        button(key: "proposal-close", skin: ActionButtonSkin(), a11y_label: "Close proposal review") {
+                            on click => emit editor_proposal_navigate("close")
+                            text("Close", selectable: false)
+                        }
+                        spacer(1fr)
+                        button(key: "proposal-reject", skin: ActionButtonSkin(danger: true), a11y_label: "Reject proposal") {
+                            on click => emit editor_proposal_reject(proposal_id)
+                            text("Reject", selectable: false)
+                        }
+                        button(key: "proposal-accept", skin: ActionButtonSkin(accent: true), disabled: !proposal_can_accept, a11y_label: "Accept proposal") {
+                            on click => emit editor_proposal_accept(proposal_id)
+                            text("Accept", selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+
+        if file_dialog_open && !close_modal_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
+                col(key: "file-dialog", anchor: .center, skin: ModalCardSkin) {
+                    text(file_dialog_title, font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(file_dialog_detail, w: .fill, color: $Studio.text.secondary, selectable: false)
+                    if file_dialog_has_path {
+                        text_input(key: "file-path", skin: SmallInputSkin, value <=> file_dialog_path using .change, a11y_label: "Path")
+                    }
+                    if file_dialog_error != "" {
+                        text(file_dialog_error, w: .fill, overflow_wrap: .anywhere, selectable: true)
+                    }
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        spacer(1fr)
+                        button(key: "file-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel file action") {
+                            on click => emit editor_file_action("cancel")
+                            text("Cancel", selectable: false)
+                        }
+                        button(key: "file-confirm", skin: ActionButtonSkin(accent: file_dialog_has_path, danger: !file_dialog_has_path), a11y_label: file_dialog_confirm) {
+                            on click => emit editor_file_action("confirm")
+                            text(file_dialog_confirm, selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Close and project-switch confirmation
+        if close_modal_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
+                col(key: "close-modal", anchor: .center, skin: ModalCardSkin) {
+                    text(close_modal_title, font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(close_modal_detail, w: .fill, color: $Studio.text.secondary, selectable: false)
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        spacer(1fr)
+                        button(key: "close-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel close") {
+                            on click => emit editor_close_action("cancel")
+                            text("Cancel", selectable: false)
+                        }
+                        if close_modal_has_live {
+                            button(key: "close-discard-live", skin: ActionButtonSkin(danger: true), a11y_label: "Discard live changes") {
+                                on click => emit editor_close_action("discard_live")
+                                text("Discard Live", selectable: false)
+                            }
+                            button(key: "close-keep-live", skin: ActionButtonSkin(accent: true), a11y_label: "Keep live changes") {
+                                on click => emit editor_close_action("keep_live")
+                                text("Keep Live", selectable: false)
+                            }
+                        } else {
+                            if close_modal_has_drafts {
+                                button(key: "review-drafts", skin: ActionButtonSkin(accent: true), a11y_label: "Review in Inspector") {
+                                    on click => emit editor_close_action("review_drafts")
+                                    text("Review Drafts", selectable: false)
+                                }
+                            }
+                            if close_modal_has_dirty && !close_modal_has_drafts && !close_modal_has_untitled {
+                                button(key: "save-close", skin: ActionButtonSkin(accent: true), a11y_label: close_save_label) {
+                                    on click => emit editor_close_action("save")
+                                    text(close_save_label, selectable: false)
+                                }
+                            }
+                            button(key: "close-discard", skin: ActionButtonSkin(danger: true), a11y_label: "Discard All Changes") {
+                                on click => emit editor_close_action("discard")
+                                text("Discard All Changes", selectable: false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prefab Apply confirmation modal
+        if prefab_modal_open && !close_modal_open && !file_dialog_open && !proposal_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
+                col(key: "prefab-modal", anchor: .center, skin: ModalCardSkin) {
+                    text("Apply Override to Shared Prefab", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(prefab_modal_detail, color: $Studio.text.secondary, selectable: false)
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        spacer(1fr)
+                        button(skin: ActionButtonSkin(), a11y_label: "Cancel prefab apply") {
+                            on click => emit editor_prefab_apply_confirm("cancel")
+                            text("Cancel", selectable: false)
+                        }
+                        if !prefab_modal_blocked {
+                            button(skin: ActionButtonSkin(accent: true), a11y_label: "Confirm apply to prefab") {
+                                on click => emit editor_prefab_apply_confirm("apply")
+                                text("Apply to Prefab", selectable: false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // PostPlayReview modal
+        if post_play_open && !close_modal_open && !file_dialog_open && !proposal_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
+                col(key: "post-play-modal", anchor: .center, skin: ModalCardSkin) {
+                    text("Post-Play Live Changes Review", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(post_play_summary, color: $Studio.text.secondary, selectable: false)
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        spacer(1fr)
+                        button(skin: ActionButtonSkin(), a11y_label: "Dismiss live changes") {
+                            on click => emit editor_post_play_action("dismiss")
+                            text("Dismiss", selectable: false)
+                        }
+                        button(skin: ActionButtonSkin(), a11y_label: "Review in Inspector") {
+                            on click => emit editor_post_play_action("review")
+                            text("Review in Inspector", selectable: false)
+                        }
+                        button(skin: ActionButtonSkin(accent: true), a11y_label: "Keep All Live Changes") {
+                            on click => emit editor_post_play_action("keep_all")
+                            text("Keep All Live", selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

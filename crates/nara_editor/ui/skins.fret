@@ -1,0 +1,175 @@
+
+// ---- Reusable Studio Skins ----
+skin PaneRootSkin {
+    w: 100vw
+    h: 100vh
+    bg: $Studio.surface.panel
+    color: $Studio.text.primary
+    text_style: $Studio.font.body
+}
+
+skin BarSkin {
+    w: .fill
+    h: 32dp
+    align_y: .center
+    gap: 6dp
+    pad_x: 10dp
+    bg: $Studio.surface.frame
+    border_bottom_width: 1px
+    border_bottom_color: $Studio.border.subtle
+}
+
+skin SubBarSkin {
+    w: .fill
+    h: 30dp
+    align_y: .center
+    gap: 6dp
+    pad_x: 10dp
+    bg: $Studio.surface.panel
+    border_bottom_width: 1px
+    border_bottom_color: $Studio.border.hairline
+}
+
+skin ActionButtonSkin(accent: Bool = false, danger: Bool = false) {
+    w: .fit
+    h: clamp(24dp, .fit, 32dp)
+    align_x: .center
+    align_y: .center
+    pad_x: 10dp
+    gap: $Studio.space.xs
+    radius: 4dp
+    bg: $Studio.surface.control
+    color: $Studio.text.primary
+    border: { width: 1px, color: $Studio.border.default }
+    font_size: $Studio.font.size_sm
+    when accent {
+        bg: $Studio.accent.primary
+        color: $Studio.text.on_accent
+        border_color: $Studio.accent.hover
+    }
+    when danger {
+        bg: $Studio.status.danger_tint
+        color: $Studio.status.danger
+        border_color: $Studio.status.danger
+    }
+    when .hover && !.disabled {
+        bg: accent ? $Studio.accent.hover : $Studio.surface.hover
+        border_color: accent ? $Studio.accent.hover : $Studio.border.strong
+    }
+    when .pressed && !.disabled {
+        bg: accent ? $Studio.accent.active : $Studio.surface.pressed
+    }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
+    when .disabled {
+        color: accent ? $Studio.text.on_accent : $Studio.text.disabled
+        border_color: $Studio.border.hairline
+    }
+}
+
+skin SmallInputSkin {
+    w: 1fr
+    h: clamp(22dp, .fit, 32dp)
+    pad_x: 8dp
+    bg: $Studio.surface.input
+    color: $Studio.text.primary
+    border: { width: 1px, color: $Studio.border.default }
+    radius: 4dp
+    font_size: $Studio.font.size_sm
+    when .hover && !.disabled { border_color: $Studio.border.control }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
+    when .disabled { color: $Studio.text.disabled }
+}
+
+skin TabChipSkin(active: Bool = false) {
+    h: 24dp
+    pad_x: 8dp
+    gap: 4dp
+    align_y: .center
+    radius: 4dp
+    bg: #0000
+    color: $Studio.text.secondary
+    border: { width: 1px, color: #0000 }
+    font_size: $Studio.font.size_sm
+    when active {
+        bg: $Studio.accent.subtle
+        color: $Studio.accent.text
+        border_color: $Studio.accent.primary
+    }
+    when .hover && !active && !.disabled { bg: $Studio.surface.hover }
+    when .pressed && !.disabled { bg: $Studio.surface.pressed }
+    when .disabled { color: $Studio.text.disabled }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
+}
+
+skin ToolSkin(active: Bool = false) {
+    ...TabChipSkin(active: active)
+    pad_x: 5dp
+    align_x: .center
+    when active { color: $Studio.accent.primary }
+}
+
+skin CapsuleSkin {
+    align_y: .center
+    pad: 2dp
+    gap: 2dp
+    bg: $Studio.surface.input
+    border: { width: 1px, color: $Studio.border.subtle }
+    radius: 6dp
+}
+
+skin DetailCardSkin {
+    w: .fill
+    pad: 12dp
+    gap: 10dp
+    bg: $Studio.surface.section
+    border: { width: 1px, color: $Studio.border.subtle }
+    radius: 6dp
+}
+
+component Divider() {
+    frame(w: 1px, h: 16dp, bg: $Studio.border.separator, hit: .none)
+}
+
+skin CheckSkin(checked: Bool) {
+    w: 16dp
+    h: 16dp
+    align_x: .center
+    align_y: .center
+    radius: 3dp
+    border: { width: 1px, color: $Studio.border.strong }
+    bg: $Studio.surface.input
+    when checked {
+        bg: $Studio.accent.subtle
+        border_color: $Studio.accent.primary
+    }
+    when .hover && !.disabled { border_color: $Studio.accent.text }
+    when .disabled { border_color: $Studio.border.subtle }
+    when .focus_visible { outline: { width: 1px, offset: 1px, color: $Studio.border.focus } }
+}
+
+skin ListRowSkin(selected: Bool = false) {
+    w: .fill
+    h: clamp(24dp, .fit, 32dp)
+    align_y: .center
+    gap: $Studio.space.xs
+    pad_x: $Studio.space.sm
+    radius: $Studio.radius.xs
+    color: $Studio.text.primary
+    when selected {
+        bg: $Studio.accent.subtle
+        color: $Studio.accent.text
+    }
+    when .hover && !selected { bg: $Studio.surface.hover }
+}
+
+skin ModalCardSkin {
+    w: clamp(320dp, 46%, 520dp)
+    h: .fit
+    pad: $Studio.space.xl
+    gap: $Studio.space.md
+    bg: $Studio.surface.overlay
+    color: $Studio.text.primary
+    border: { width: 1px, color: $Studio.border.strong }
+    radius: $Studio.radius.md
+    box_shadow: { blur: 20dp, offset_y: 8dp, color: $Studio.shadow.overlay }
+}

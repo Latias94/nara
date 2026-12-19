@@ -281,6 +281,7 @@ fn review_gate_schema_preserves_tools() {
     let command_id = EditorExtensionId::new("tools.review.run").unwrap();
     ws.extensions
         .install(nara_editor_core::ExtensionContribution {
+            inspector_fields: vec![],
             owner: "tools.review".into(),
             bundle: nara_editor_core::EditorExtensionBundle {
                 menu_items: vec![EditorMenuExtension {

@@ -30,6 +30,8 @@ pub mod extensions;
 pub mod field_draft;
 pub mod flipbook;
 mod inspector;
+mod inspector_extensions;
+pub use inspector_extensions::*;
 mod models;
 pub mod outliner;
 pub mod profiler;
