@@ -312,7 +312,10 @@ fn override_transform_keeps_the_sign_of_zero() {
     plan.apply(&mut docs).unwrap();
     let layer = docs.prefabs[&asset(2)].variant.as_ref().unwrap();
     let value = layer.overrides["probe.Health.hp"].as_ron();
-    assert_eq!(value.parse::<f64>().unwrap().to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(
+        value.parse::<f64>().unwrap().to_bits(),
+        (-0.0_f64).to_bits()
+    );
 }
 
 #[test]
@@ -371,7 +374,8 @@ fn variant_added_instance_can_use_inherited_asset_aliases() {
         "icon",
         ComponentFieldPath::from_fields(["icon"]),
         ComponentValueKind::AssetRef,
-    );
+    )
+    .with_capability(nara_reflect::ComponentCapability::AssetRef);
     let schema =
         ComponentSchema::new(health(), "Health", ComponentSchemaVersion::ONE).with_fields([field]);
     let catalog = ComponentSchemaCatalog::from_components([schema]).unwrap();

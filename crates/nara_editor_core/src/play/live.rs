@@ -26,6 +26,8 @@ mod review;
 mod writes;
 
 pub(super) use baseline::{attach_prefab_origins, prefab_origins};
+#[cfg(test)]
+pub(crate) use protocol::PROTOCOL_VERSION;
 use protocol::ReplyKind;
 pub(super) use writes::PendingWrites;
 

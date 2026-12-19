@@ -25,7 +25,7 @@ use crate::play::{
     PendingPlaySample, PlayModeSession, PlaySampleRequest, PlayState, Snapshot, SnapshotReply,
 };
 
-pub(super) const PROTOCOL_VERSION: u32 = 1;
+pub(crate) const PROTOCOL_VERSION: u32 = 2;
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]

@@ -325,9 +325,8 @@ pub(super) fn audit_catalog(
                     key: key.clone(),
                     category,
                     reference_category,
-                    representative_count: count.filter(|_| {
-                        reference_category.is_some() || category.is_some()
-                    }),
+                    representative_count: count
+                        .filter(|_| reference_category.is_some() || category.is_some()),
                     expected: expected.into_iter().map(str::to_owned).collect(),
                     actual: actual.into_iter().map(str::to_owned).collect(),
                 });

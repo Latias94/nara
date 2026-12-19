@@ -4,7 +4,7 @@ use nara_animation::MeshSkin3d;
 use nara_asset::model::{SkeletonAsset, SkeletonJoint};
 use nara_core::{Affine3A, Mat4, Quat, Vec3};
 use nara_ecs::World;
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene_data::spatial::{GlobalTransform3d, Transform3d};
 
 #[test]
 fn palette_uses_host_space_and_withdraws_on_nonfinite_inverse() {

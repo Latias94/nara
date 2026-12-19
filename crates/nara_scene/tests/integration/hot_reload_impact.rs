@@ -319,7 +319,10 @@ fn a_queued_reload_keeps_surviving_consumers_without_targeting_the_new_main() {
         .find(|&(id, _)| id != incoming)
         .unwrap();
     assert_eq!(
-        world.get::<Name>(root(world, replacement)).unwrap().as_str(),
+        world
+            .get::<Name>(root(world, replacement))
+            .unwrap()
+            .as_str(),
         "new"
     );
 }

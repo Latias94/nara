@@ -99,7 +99,7 @@ fn reads_require_the_bound_epoch_and_bind_when_capabilities_arrive() {
         Err(LiveRequestError::BaselineUnbound)
     ));
     let capabilities = Response::Capabilities {
-        protocol_version: 1,
+        protocol_version: crate::play::PROTOCOL_VERSION,
         stamp: observed.stamp,
         scene_revision: 1,
         main_scene: Scene {

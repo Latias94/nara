@@ -59,7 +59,7 @@ fn capabilities_reply(stamp: LiveSampleStamp) -> Vec<u8> {
 
     runtime_wire::encode_json(&Reply {
         capabilities: Capabilities {
-            protocol_version: 1,
+            protocol_version: crate::play::PROTOCOL_VERSION,
             stamp,
             scene_revision: 23,
             main_scene: LiveScene {

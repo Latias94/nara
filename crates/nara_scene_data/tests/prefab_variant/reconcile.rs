@@ -238,7 +238,9 @@ fn signed_zero_is_a_real_override_and_a_real_base_edit() {
     let old = snapshot(0.0);
     let edits = std::slice::from_ref(&change);
     assert_eq!(
-        reconcile_prefab_overrides(&old, &old, edits).preserved().count(),
+        reconcile_prefab_overrides(&old, &old, edits)
+            .preserved()
+            .count(),
         1
     );
     change.value = ComponentValue::f64(1.0).unwrap();

@@ -254,7 +254,9 @@ fn weighted_oit_preserves_finite_hdr_radiance_in_deep_stacks() {
 
     let gpu = request_gpu();
     let mut renderer = Renderer::new(gpu.clone());
-    Gpu3dPass::default().register(renderer.passes_mut()).unwrap();
+    Gpu3dPass::default()
+        .register(renderer.passes_mut())
+        .unwrap();
     // Scale *after* OIT so clipping to display white cannot hide an overflow.
     renderer
         .passes_mut()

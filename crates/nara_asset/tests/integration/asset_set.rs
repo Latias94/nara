@@ -432,18 +432,16 @@ fn required_kind_constraints_merge_by_exact_product() {
     load_asset_product_sync::<u8>(world, auxiliary).unwrap();
     let edge =
         |target, kind| AssetDependencyEdge::new(target, Some(kind), AssetDependencyKind::Hard);
-    world.resource_mut::<AssetServer>().set_dependencies(
-        product(1),
-        [edge(auxiliary, NpakEntryKind::Raw)],
-    );
+    world
+        .resource_mut::<AssetServer>()
+        .set_dependencies(product(1), [edge(auxiliary, NpakEntryKind::Raw)]);
     let mut tracker = AssetSetTracker::new();
     let set = tracker
         .subscribe(AssetSetRequest::new([id(1)]).with_expected_kind(id(2), NpakEntryKind::Image));
     assert!(poll(&mut tracker, set, world).is_up_to_date());
-    world.resource_mut::<AssetServer>().set_dependencies(
-        product(2),
-        [edge(auxiliary, NpakEntryKind::Image)],
-    );
+    world
+        .resource_mut::<AssetServer>()
+        .set_dependencies(product(2), [edge(auxiliary, NpakEntryKind::Image)]);
     let both = tracker.subscribe(AssetSetRequest::new([id(1), id(2)]));
     assert!(matches!(
         poll(&mut tracker, both, world).blocking_paths[0].reason,

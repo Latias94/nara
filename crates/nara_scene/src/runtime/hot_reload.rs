@@ -450,13 +450,9 @@ fn prepare_impact(
     let scene_id = event.reference.source_id();
     let (mut plan, asset, include_published_root) = batch.inspect(world, |world| {
         let source = loaded_candidate(world, event)?;
-        let (plan, prepared) = world.resource::<SceneHotReloadCoordinator>().plan_candidate(
-            world,
-            scene_id,
-            event.version.raw(),
-            &source,
-            consumers,
-        );
+        let (plan, prepared) = world
+            .resource::<SceneHotReloadCoordinator>()
+            .plan_candidate(world, scene_id, event.version.raw(), &source, consumers);
         let asset = prepared?;
         let include_root = std::ptr::eq(source.bytes(), asset.bytes());
         Ok::<_, SceneError>((plan, asset, include_root))
