@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::sync::Mutex;
 
 use nara_core::Vec3;
 use nara_ecs::Entity;
@@ -123,9 +123,12 @@ impl PhysicsWorld3d {
 
 type Collision = (RapierCollisionEvent, ContactGeometry);
 
+// Rapier lends callbacks a shared handler, then returns exclusive access for
+// publication. Drain the same buffers each step instead of allocating channel blocks.
+#[derive(Default)]
 struct Collector {
-    collision_send: mpsc::Sender<Collision>,
-    contact_force_send: mpsc::Sender<RapierContactForceEvent>,
+    collisions: Mutex<Vec<Collision>>,
+    forces: Mutex<Vec<RapierContactForceEvent>>,
 }
 
 impl EventHandler for Collector {
@@ -142,7 +145,7 @@ impl EventHandler for Collector {
         } else {
             ContactGeometry::default()
         };
-        let _ = self.collision_send.send((event, geometry));
+        self.collisions.lock().unwrap().push((event, geometry));
     }
 
     fn handle_contact_force_event(
@@ -155,35 +158,17 @@ impl EventHandler for Collector {
     ) {
         let force =
             RapierContactForceEvent::from_contact_pair(dt, contact_pair, total_force_magnitude);
-        let _ = self.contact_force_send.send(force);
+        self.forces.lock().unwrap().push(force);
     }
 
     fn handle_soft_body_tear_event(&self, _: &SoftBodySet, _: &SoftBodyTearEvent) {}
 }
 
+#[derive(Default)]
 pub(crate) struct RapierEvents {
     collector: Collector,
-    collision_recv: mpsc::Receiver<Collision>,
-    contact_force_recv: mpsc::Receiver<RapierContactForceEvent>,
     contacts: Vec<(ContactPair<Vec3>, bool)>,
-    forces: Vec<ContactForceEvent3d>,
-}
-
-impl Default for RapierEvents {
-    fn default() -> Self {
-        let (collision_send, collision_recv) = mpsc::channel();
-        let (contact_force_send, contact_force_recv) = mpsc::channel();
-        Self {
-            collector: Collector {
-                collision_send,
-                contact_force_send,
-            },
-            collision_recv,
-            contact_force_recv,
-            contacts: Vec::new(),
-            forces: Vec::new(),
-        }
-    }
+    forces: Vec<(usize, ContactForceEvent3d)>,
 }
 
 impl RapierEvents {
@@ -192,7 +177,7 @@ impl RapierEvents {
     }
 
     fn collect_contacts(&mut self, physics: &mut PhysicsWorld3d) {
-        for (event, geometry) in self.collision_recv.try_iter() {
+        for (event, geometry) in self.collector.collisions.get_mut().unwrap().drain(..) {
             let is_sensor = event.sensor();
             let Some(pair) =
                 physics.contact_pair(event.collider1(), event.collider2(), is_sensor, geometry)
@@ -221,27 +206,45 @@ impl RapierEvents {
         });
         messages.write_contacts(contacts);
 
-        self.forces
-            .extend(self.contact_force_recv.try_iter().filter_map(|force| {
-                let a = physics.collider_entity(force.collider1)?;
-                let b = physics.collider_entity(force.collider2)?;
-                let (a, b, sign) = if physics.entity_order(a) <= physics.entity_order(b) {
-                    (a, b, 1.0)
-                } else {
-                    (b, a, -1.0)
-                };
-                Some(ContactForceEvent3d {
-                    a,
-                    b,
-                    total_force: scene_vector(force.total_force) * sign,
-                    total_force_magnitude: force.total_force_magnitude,
-                    max_force_direction: scene_vector(force.max_force_direction) * sign,
-                    max_force_magnitude: force.max_force_magnitude,
-                })
-            }));
-        self.forces
-            .sort_by_key(|event| (physics.entity_order(event.a), physics.entity_order(event.b)));
-        messages.forces.write_batch(self.forces.drain(..));
+        self.forces.extend(
+            self.collector
+                .forces
+                .get_mut()
+                .unwrap()
+                .drain(..)
+                .enumerate()
+                .filter_map(|(index, force)| {
+                    let a = physics.collider_entity(force.collider1)?;
+                    let b = physics.collider_entity(force.collider2)?;
+                    let (a, b, sign) = if physics.entity_order(a) <= physics.entity_order(b) {
+                        (a, b, 1.0)
+                    } else {
+                        (b, a, -1.0)
+                    };
+                    Some((
+                        index,
+                        ContactForceEvent3d {
+                            a,
+                            b,
+                            total_force: scene_vector(force.total_force) * sign,
+                            total_force_magnitude: force.total_force_magnitude,
+                            max_force_direction: scene_vector(force.max_force_direction) * sign,
+                            max_force_magnitude: force.max_force_magnitude,
+                        },
+                    ))
+                }),
+        );
+        // Keep callback order for equal pairs without stable sort scratch.
+        self.forces.sort_unstable_by_key(|(index, event)| {
+            (
+                physics.entity_order(event.a),
+                physics.entity_order(event.b),
+                *index,
+            )
+        });
+        messages
+            .forces
+            .write_batch(self.forces.drain(..).map(|(_, event)| event));
     }
 }
 
@@ -303,15 +306,18 @@ mod tests {
                     };
                     events
                         .collector
-                        .collision_send
-                        .send((event, geometry))
-                        .unwrap();
+                        .collisions
+                        .get_mut()
+                        .unwrap()
+                        .push((event, geometry));
                 }
                 if flags.is_empty() {
                     events
                         .collector
-                        .contact_force_send
-                        .send(RapierContactForceEvent {
+                        .forces
+                        .get_mut()
+                        .unwrap()
+                        .push(RapierContactForceEvent {
                             collider1: first,
                             collider2: second,
                             total_force: rapier3d::math::Vector::X,
@@ -319,8 +325,7 @@ mod tests {
                             max_force_direction: rapier3d::math::Vector::X,
                             max_force_magnitude: 1.0,
                             started: true,
-                        })
-                        .unwrap();
+                        });
                 }
             }
             events.publish(&mut physics, &mut messages);

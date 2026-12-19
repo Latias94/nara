@@ -50,6 +50,8 @@ pub struct UdpTransportStats {
     pub bytes_sent: u64,
     pub bytes_received: u64,
     pub retransmits: u64,
+    /// Reliable payloads still retained for retransmission.
+    pub pending_reliable: usize,
     pub dropped_malformed: u64,
     pub dropped_stale: u64,
     pub rtt_ms_ema: Option<f32>,
@@ -87,15 +89,20 @@ impl<'a> Datagram<'a> {
         })
     }
 
+    fn encode_into(&self, bytes: &mut [u8]) {
+        bytes[..5].copy_from_slice(b"NUDP\x01");
+        bytes[5] = self.kind;
+        bytes[6..10].copy_from_slice(&self.seq.to_le_bytes());
+        bytes[10..14].copy_from_slice(&self.ack.to_le_bytes());
+        bytes[14..18].copy_from_slice(&self.ack_bits.to_le_bytes());
+        bytes[18..HEADER].copy_from_slice(&(self.payload.len() as u16).to_le_bytes());
+        bytes[HEADER..].copy_from_slice(self.payload);
+    }
+
+    #[cfg(test)]
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(HEADER + self.payload.len());
-        bytes.extend_from_slice(b"NUDP\x01");
-        bytes.push(self.kind);
-        for field in [self.seq, self.ack, self.ack_bits] {
-            bytes.extend_from_slice(&field.to_le_bytes());
-        }
-        bytes.extend_from_slice(&(self.payload.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(self.payload);
+        let mut bytes = vec![0; HEADER + self.payload.len()];
+        self.encode_into(&mut bytes);
         bytes
     }
 }
@@ -140,6 +147,13 @@ impl PeerLinkState {
             reordered: HashMap::new(),
             ready: VecDeque::new(),
             ack_due: false,
+        }
+    }
+
+    fn stats(&self) -> UdpTransportStats {
+        UdpTransportStats {
+            pending_reliable: self.unacked.len(),
+            ..self.stats
         }
     }
 
@@ -337,7 +351,18 @@ fn transmit(
     stats: &mut UdpTransportStats,
     d: Datagram<'_>,
 ) -> io::Result<()> {
-    let len = socket.send_to(&d.encode(), peer)?;
+    // Keep ordinary MTU-sized data and acknowledgements on the stack.
+    let mut inline = [0; HEADER + 1200];
+    let mut large;
+    let size = HEADER + d.payload.len();
+    let bytes = if let Some(buf) = inline.get_mut(..size) {
+        buf
+    } else {
+        large = vec![0; size];
+        &mut large
+    };
+    d.encode_into(bytes);
+    let len = socket.send_to(bytes, peer)?;
     stats.packets_sent += 1;
     stats.bytes_sent += len as u64;
     Ok(())
@@ -433,7 +458,7 @@ impl UdpPeerTransport {
     }
 
     pub fn stats(&self) -> UdpTransportStats {
-        self.link.stats
+        self.link.stats()
     }
 
     /// Call explicitly on idle frames and to surface receive errors (recv returns only Option).
@@ -488,7 +513,7 @@ impl UdpServerHub {
     }
 
     pub fn peer_stats(&self, peer: SocketAddr) -> Option<UdpTransportStats> {
-        self.links.get(&peer).map(|link| link.stats)
+        self.links.get(&peer).map(PeerLinkState::stats)
     }
 
     pub fn poll(&mut self) -> Result<(), NetError> {

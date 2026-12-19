@@ -265,7 +265,13 @@ impl NavAgent3d {
         });
         let revised = plan.is_none_or(|p| {
             !Arc::ptr_eq(&p.revision, nav.revision())
-                || (removed && !nav.only_removed_since(&p.removal_revision))
+                || (removed
+                    && !nav.only_removed_since(&p.removal_revision)
+                    && (self.partial
+                        || !self
+                            .path
+                            .as_ref()
+                            .is_some_and(|path| nav.isolated_route(path))))
         });
         let carve_changed =
             plan.is_none_or(|plan| !Arc::ptr_eq(&plan.surface_revision, nav.carve_revision()));

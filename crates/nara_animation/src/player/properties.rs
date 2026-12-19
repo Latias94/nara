@@ -263,9 +263,47 @@ pub(crate) fn apply_sample<'a>(
     samples: impl Iterator<Item = PropertySample<'a>>,
     is_current: impl Fn(&mut World) -> bool,
 ) -> Result<bool, PropertyAnimationError> {
+    // A single built-in transform field needs no heap-backed transaction.
+    // Keep the same flush, ownership checks and restoration as a staged write.
+    let mut samples = samples;
+    let first = samples.next();
+    let second = samples.next();
+    if let (Some(sample), None) = (&first, &second)
+        && sample.component.as_str() == Transform2d::COMPONENT_ID
+        && world
+            .get_resource::<PropertyAppliers>()
+            .and_then(|writers| writers.get(sample.component))
+            .is_some_and(|writer| writer.native_transform)
+    {
+        let Some(entity) = property_target(world, owner, sample.target)? else {
+            return Ok(false);
+        };
+        if !skipped_component(world, entity, sample.component)
+            && let Some(field) = transform_field(sample.path, &sample.value)?
+        {
+            let before = *world.get::<Transform2d>(entity).ok_or(
+                PropertyAnimationError::MissingComponent(Transform2d::COMPONENT_ID),
+            )?;
+            world.flush();
+            if !is_current(world) {
+                return Ok(false);
+            }
+            let applied = world
+                .get_mut::<Transform2d>(entity)
+                .map(|t| field.write(t))
+                .is_some();
+            world.flush();
+            if is_current(world) && applied {
+                return Ok(true);
+            }
+            restore_component(world, entity, before);
+            world.flush();
+            return Ok(false);
+        }
+    }
     apply_properties(
         world,
-        samples,
+        first.into_iter().chain(second).chain(samples),
         |world, target| property_target(world, owner, target),
         is_current,
     )
@@ -418,6 +456,23 @@ fn transform_field(
     Ok(Some(property))
 }
 
+impl TransformField {
+    fn write(self, mut transform: nara_ecs::Mut<Transform2d>) {
+        let mut next = *transform;
+        match self {
+            TransformField::Translation(value) => next.translation = value,
+            TransformField::TranslationX(value) => next.translation.x = value,
+            TransformField::TranslationY(value) => next.translation.y = value,
+            TransformField::Rotation(value) => next.rotation = value,
+            TransformField::Scale(value) => next.scale = value,
+            TransformField::ScaleX(value) => next.scale.x = value,
+            TransformField::ScaleY(value) => next.scale.y = value,
+            TransformField::Z(value) => next.z = value,
+        }
+        transform.set_if_neq(next);
+    }
+}
+
 fn transform_property(
     world: &World,
     entity: Entity,
@@ -435,21 +490,10 @@ fn transform_property(
             ))?;
     Ok(PreparedPropertyWrite::reversible(
         move |world| {
-            let Some(mut transform) = world.get_mut::<Transform2d>(entity) else {
+            let Some(transform) = world.get_mut::<Transform2d>(entity) else {
                 return false;
             };
-            let mut next = *transform;
-            match field {
-                TransformField::Translation(value) => next.translation = value,
-                TransformField::TranslationX(value) => next.translation.x = value,
-                TransformField::TranslationY(value) => next.translation.y = value,
-                TransformField::Rotation(value) => next.rotation = value,
-                TransformField::Scale(value) => next.scale = value,
-                TransformField::ScaleX(value) => next.scale.x = value,
-                TransformField::ScaleY(value) => next.scale.y = value,
-                TransformField::Z(value) => next.z = value,
-            }
-            transform.set_if_neq(next);
+            field.write(transform);
             true
         },
         move |world| restore_component(world, entity, before),

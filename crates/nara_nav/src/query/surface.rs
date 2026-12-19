@@ -213,14 +213,25 @@ impl NavMesh3dQuery {
     }
 
     pub(crate) fn set_carves(&mut self, carves: Vec<Carve>) -> bool {
+        self.update_carves(carves.iter().copied(), &mut Vec::new())
+    }
+
+    pub(crate) fn update_carves(
+        &mut self,
+        carves: impl Iterator<Item = Carve> + Clone,
+        carved: &mut Vec<bool>,
+    ) -> bool {
         let Some(surface) = self.surface.as_mut() else {
             return false;
         };
-        if carves == surface.carves {
+        if carves.clone().eq(surface.carves.iter().copied()) {
             return false;
         }
-        let mut carved = vec![false; surface.areas.len()];
-        for &carve in &carves {
+        carved.clear();
+        carved.resize(surface.areas.len(), false);
+        surface.carves.clear();
+        for carve in carves {
+            surface.carves.push(carve);
             let center = carve.base;
             let radius = carve.radius;
             let extent = DVec3::new(radius, 0.0, radius);
@@ -240,9 +251,8 @@ impl NavMesh3dQuery {
                 }
             }
         }
-        surface.carves = carves;
-        if surface.carved != carved {
-            surface.carved = carved;
+        if surface.carved != *carved {
+            std::mem::swap(&mut surface.carved, carved);
             self.carve_revision = Arc::new(());
             true
         } else {

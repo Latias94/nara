@@ -352,6 +352,10 @@ serde = [
     "nara_window?/serde",
 ]
 
+[[test]]
+name = "perf_soak"
+required-features = ["physics-2d", "audio-occlusion-3d", "nav-3d", "net", "runtime-2d", "camera-rig-3d", "scene-cook"]
+
 [[example]]
 name = "first_game"
 required-features = ["physics-2d", "audio", "render-2d", "presentation-ui", "desktop-winit"]

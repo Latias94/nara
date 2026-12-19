@@ -61,7 +61,7 @@ impl<S: States> FixedStateSnapshot<S> {
 #[derive(Resource, Clone, Debug)]
 pub struct FixedEventLog<M: Message> {
     tick: Option<u64>,
-    events: Arc<[M]>,
+    events: Arc<Vec<M>>,
 }
 
 impl<M: Message> FixedEventLog<M> {
@@ -221,7 +221,17 @@ impl App {
                   messages: Res<Messages<M>>,
                   mut log: ResMut<FixedEventLog<M>>| {
                     log.tick = Some(time.tick());
-                    log.events = messages.iter_current_update_messages().cloned().collect();
+                    // A checkpoint may still own the previous tick. Reuse unique storage
+                    // without cloning messages that will immediately be discarded.
+                    let mut current = messages.iter_current_update_messages().peekable();
+                    if current.peek().is_some() || !log.events.is_empty() {
+                        if let Some(events) = Arc::get_mut(&mut log.events) {
+                            events.clear();
+                            events.extend(current.cloned());
+                        } else {
+                            log.events = Arc::new(current.cloned().collect());
+                        }
+                    }
                 })
                 .in_set(FixedMessageCommit::Capture),
             )?;
