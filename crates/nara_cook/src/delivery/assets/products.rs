@@ -176,10 +176,23 @@ impl Cooker {
             NpakEntryKind::TileSet => {
                 let tileset =
                     TileSetAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
-                linked.push((
-                    AssetProductRef::primary(tileset.image),
-                    NpakEntryKind::Image,
-                ));
+                let image = AssetProductRef::primary(tileset.image);
+                linked.push((image, NpakEntryKind::Image));
+                #[cfg(feature = "2d")]
+                if matches!(
+                    asset.meta.importer(),
+                    nara_asset::TILED_IMPORTER | nara_asset::LDTK_IMPORTER
+                ) {
+                    let size = tileset.layout.atlas_size();
+                    links.tile_atlases.push((
+                        reference,
+                        image,
+                        nara_asset::image::ImageExtent {
+                            width: size.x as u32,
+                            height: size.y as u32,
+                        },
+                    ));
+                }
                 links.tile_counts.insert(reference, tileset.tiles.len());
             }
             NpakEntryKind::SpriteAnimation => {

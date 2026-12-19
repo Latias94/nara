@@ -1,0 +1,317 @@
+use super::*;
+
+impl EffectCandidate {
+    pub(super) fn applies_to(&self, view: usize) -> bool {
+        self.view.is_none_or(|index| index == view)
+    }
+
+    pub(super) fn resolve(
+        &self,
+        shared: &[SharedTransient],
+    ) -> Result<Option<PlannedEffect>, WgpuRenderError> {
+        self.resolve_reads(|label| shared_resource(shared, label, self.view))
+    }
+
+    pub(super) fn resolve_reads(
+        &self,
+        mut resolve: impl FnMut(&str) -> Option<ResourceId>,
+    ) -> Result<Option<PlannedEffect>, WgpuRenderError> {
+        let scratch = self.scratch.clone()?;
+        let Some(view_reads) = self.labels.iter().map(|label| resolve(label)).collect() else {
+            return Ok(None);
+        };
+        Ok(Some(PlannedEffect {
+            seed: self.seed,
+            index: self.index,
+            invocation: self.invocation,
+            id: self.id,
+            stage: self.stage,
+            output: self.output,
+            view_reads,
+            scratch,
+        }))
+    }
+}
+
+pub(super) fn shared_resource(
+    shared: &[SharedTransient],
+    label: &str,
+    view: Option<usize>,
+) -> Option<ResourceId> {
+    shared.iter().find_map(|entry| {
+        (entry.label == label
+            && view.map_or_else(
+                || entry.scope.is_none() && !entry.writers.is_empty(),
+                |view| entry.writers.contains(&view),
+            ))
+        .then_some(entry.resource)
+    })
+}
+
+pub(super) fn resolve_post_process_invocations<'a>(
+    world: &'a World,
+    packet: &'a RenderFramePacket,
+    extent: Extent2d,
+    stage: PostProcessStage,
+    pipeline: Option<ViewPipelineId>,
+    scope: &'a PostProcessViewScope,
+) -> impl Iterator<Item = Option<usize>> + 'a {
+    use PostProcessStage::*;
+    let views = packet.views();
+    let per_camera = matches!(scope, PostProcessViewScope::Target)
+        && (pipeline.is_some()
+            || match stage {
+                BeforeTransparent => true,
+                AfterView => false,
+                BeforeToneMapping | AfterBloom => !views.is_empty(),
+                AfterToneMapping => {
+                    matches!(views, [view] if Some(view.viewport) == crate::ViewportRect::from_extent(extent))
+                }
+            });
+    let cameras = if per_camera { views.len() } else { 0 };
+    scope
+        .invocations(packet)
+        .take_while(move |_| !per_camera)
+        .chain((0..cameras).map(Some))
+        .filter(move |view| match view {
+            Some(index) => pipeline.is_none_or(|id| views[*index].pipeline(world) == id),
+            None => stage != AfterView,
+        })
+}
+
+pub(super) fn plan_effects(
+    world: &World,
+    packet: &RenderFramePacket,
+    extent: Extent2d,
+    gpu: &GpuContext,
+    passes: &RenderPassRegistry,
+) -> Vec<EffectCandidate> {
+    if packet.post_process_mode() != PostProcessMode::Inherit {
+        return Vec::new();
+    }
+    let output = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
+    let mut effects = Vec::new();
+    for (index, id, stage, pipeline, pass) in passes.post_processes() {
+        let scope = pass.view_scope(world, packet);
+        for view in resolve_post_process_invocations(world, packet, extent, stage, pipeline, &scope)
+        {
+            let extracted = view.map(|index| &packet.views()[index]);
+            for invocation in 0..pass.invocation_count(world, extracted) {
+                let scratch = pass
+                    .plan_view_with_gpu(
+                        world,
+                        packet,
+                        output,
+                        gpu,
+                        PostProcessInvocation {
+                            view: extracted,
+                            index: invocation,
+                        },
+                    )
+                    .transpose();
+                if let Some(scratch) = scratch {
+                    effects.push(EffectCandidate {
+                        seed: extracted.is_some_and(|v| {
+                            needs_scope_seed(v.viewport, extent, pass.overwrites_viewport())
+                        }),
+                        index,
+                        invocation,
+                        id,
+                        stage,
+                        output,
+                        view,
+                        labels: pass.required_view_transients().to_vec(),
+                        view_demands: if scratch.is_ok() {
+                            pass.view_demands()
+                        } else {
+                            &[]
+                        },
+                        history: extracted.and_then(|view| {
+                            let requests = pass.history_textures(view);
+                            (!requests.is_empty())
+                                .then(|| history_group(packet, view.id, requests, false))
+                        }),
+                        scratch,
+                    });
+                }
+            }
+        }
+    }
+    effects.sort_by_key(|effect| effect.stage as u8);
+    effects
+}
+
+impl PostChain<'_> {
+    fn append(&mut self, effect: &PlannedEffect) {
+        let (color, pass) = append_effect(
+            self.graph,
+            self.color,
+            self.last.as_slice(),
+            effect,
+            self.view,
+        );
+        self.color = color;
+        self.last = Some(pass);
+    }
+
+    fn effects(&mut self, effects: &[PlannedEffect], stages: &[PostProcessStage]) {
+        for effect in effects
+            .iter()
+            .filter(|effect| stages.contains(&effect.stage))
+        {
+            self.append(effect);
+        }
+    }
+
+    fn pass(
+        &mut self,
+        id: &'static str,
+        step: PostProcessStep,
+        extra: Option<ResourceId>,
+        output: Option<ResourceId>,
+    ) {
+        let target = output.unwrap_or_else(|| {
+            self.graph.transient(
+                id,
+                PooledTextureDescriptor::target(self.extent, SceneComposite::FORMAT),
+            )
+        });
+        let reads = [self.color, extra.unwrap_or(self.color)];
+        self.last = Some(self.graph.add_pass(
+            PassId(id),
+            FrameNode::PostProcess {
+                step,
+                view: self.view,
+            },
+            &reads[..1 + usize::from(extra.is_some())],
+            &[target],
+            self.last.as_slice(),
+        ));
+        self.color = target;
+    }
+
+    pub(super) fn camera(
+        &mut self,
+        settings: CameraPostProcess,
+        effects: &[PlannedEffect],
+        viewport_extent: Extent2d,
+        velocity: Option<ResourceId>,
+        output: Option<ResourceId>,
+    ) {
+        use PostProcessStage::*;
+        self.effects(effects, &[AfterView, BeforeToneMapping]);
+        let mut bloom = settings.bloom.map(|bloom| {
+            let texture = SceneComposite::declare_bloom(
+                self.graph,
+                self.color,
+                viewport_extent,
+                self.last.as_slice(),
+                bloom,
+                self.view,
+                velocity,
+            );
+            (bloom.mode, texture)
+        });
+        if effects.iter().any(|effect| effect.stage == AfterBloom) {
+            if let Some((mode, texture)) = bloom.take() {
+                self.pass(
+                    "nara.bloom.composite",
+                    PostProcessStep::MergeBloom(mode),
+                    Some(texture),
+                    None,
+                );
+            }
+            self.effects(effects, &[AfterBloom]);
+        }
+        let (mode, texture) = bloom.unzip();
+        let mut after = effects
+            .iter()
+            .filter(|effect| effect.stage == AfterToneMapping)
+            .peekable();
+        let finish = after.peek().is_none();
+        self.pass(
+            "nara.composite",
+            PostProcessStep::Composite {
+                bloom: mode,
+                finish,
+            },
+            texture,
+            output.filter(|_| finish),
+        );
+        if finish {
+            return;
+        }
+        while after
+            .peek()
+            .is_some_and(|effect| [COLOR_GRADING_PASS, FXAA_PASS].contains(&effect.id))
+        {
+            self.append(after.next().unwrap());
+        }
+        if settings.vignette.is_some() {
+            let direct = after.peek().is_none() && settings.fade.is_none();
+            self.pass(
+                "nara.post.vignette",
+                PostProcessStep::Vignette,
+                None,
+                output.filter(|_| direct),
+            );
+        }
+        for effect in after {
+            self.append(effect);
+        }
+        if settings.fade.is_some() {
+            self.pass("nara.post.fade", PostProcessStep::Fade, None, output);
+        }
+    }
+}
+
+pub(super) fn needs_scope_seed(
+    viewport: crate::ViewportRect,
+    extent: Extent2d,
+    overwrites: bool,
+) -> bool {
+    !overwrites || Some(viewport) != crate::ViewportRect::from_extent(extent)
+}
+pub(super) fn append_effect(
+    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    color: ResourceId,
+    after: &[PassIndex],
+    effect: &PlannedEffect,
+    view: Option<usize>,
+) -> (ResourceId, PassIndex) {
+    let mut next = graph.transient("post.color", effect.output);
+    if view.is_some() && effect.seed {
+        graph.add_pass(
+            PassId("nara.post.scope_seed"),
+            FrameNode::PostProcess {
+                step: PostProcessStep::Copy,
+                view: None,
+            },
+            &[color],
+            &[next],
+            after,
+        );
+        next = graph.next_version(next);
+    }
+    let mut reads = vec![color];
+    reads.extend_from_slice(&effect.view_reads);
+    let mut writes = vec![next];
+    writes.extend(
+        effect
+            .scratch
+            .iter()
+            .map(|descriptor| graph.transient("post.scratch", descriptor.normalized())),
+    );
+    let pass = graph.add_pass(
+        effect.id,
+        FrameNode::Effect {
+            index: effect.index,
+            invocation: effect.invocation,
+            view,
+        },
+        &reads,
+        &writes,
+        after,
+    );
+    (next, pass)
+}

@@ -55,6 +55,8 @@ pub(super) struct ProductLinks {
     pub(super) audio_products: BTreeMap<AssetProductRef, (AudioCodec, bool)>,
     pub(super) product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind, bool)>,
     pub(super) image_extents: BTreeMap<AssetProductRef, ImageExtent>,
+    #[cfg(feature = "2d")]
+    pub(super) tile_atlases: Vec<(AssetProductRef, AssetProductRef, ImageExtent)>,
     pub(super) fret_atlas_pages: Vec<(AssetProductRef, usize, FretAtlasPage)>,
     pub(super) skins: BTreeMap<(AssetProductRef, AssetProductRef, usize), AssetProductRef>,
     pub(super) morphs: BTreeMap<(AssetProductRef, usize), (AssetProductRef, EntityUuid)>,
@@ -211,6 +213,24 @@ impl ProductLinks {
                         "product {owner} mesh {mesh} lacks UV set {set} required by material {material}"
                     )));
                 }
+            }
+        }
+        #[cfg(feature = "2d")]
+        for (owner, image, expected) in self.tile_atlases {
+            check_stop(stop)?;
+            let actual = self
+                .image_extents
+                .get(&image)
+                .ok_or_else(|| cooker.missing_product(image, Some(owner)))?;
+            if *actual != expected {
+                return Err(cooker.asset(owner.source_id())?.error(format!(
+                    "tileset declares {}x{} for '{}', whose cooked extent is {}x{}",
+                    expected.width,
+                    expected.height,
+                    cooker.asset(image.source_id())?.record.path(),
+                    actual.width,
+                    actual.height
+                )));
             }
         }
         for (owner, index, page) in self.fret_atlas_pages {

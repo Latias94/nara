@@ -45,6 +45,7 @@ struct Sheet {
 #[derive(Deserialize)]
 struct Meta {
     size: Size,
+    image: Option<String>,
     #[serde(default, rename = "frameTags")]
     tags: Vec<Tag>,
     #[serde(default)]
@@ -131,6 +132,12 @@ fn read_frames<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<RawFrame>, D::
 
 /// Imports non-rotated Aseprite exports, retaining the original frame order and timing.
 pub fn import_aseprite_json(bytes: &[u8]) -> Result<ImportedAsepriteSheet, Import2dError> {
+    parse_sheet(bytes).map(|(sheet, _)| sheet)
+}
+
+pub(super) fn parse_sheet(
+    bytes: &[u8],
+) -> Result<(ImportedAsepriteSheet, Option<String>), Import2dError> {
     let Sheet { frames: raw, meta } = parse(bytes)?;
     let Size { w, h } = meta.size;
     dimensions(w, h)?;
@@ -214,10 +221,13 @@ pub fn import_aseprite_json(bytes: &[u8]) -> Result<ImportedAsepriteSheet, Impor
             });
         }
     }
-    Ok(ImportedAsepriteSheet {
-        animation: SpriteAnimationSet::new(clips)?,
-        frames,
-        slices,
-        sheet_size,
-    })
+    Ok((
+        ImportedAsepriteSheet {
+            animation: SpriteAnimationSet::new(clips)?,
+            frames,
+            slices,
+            sheet_size,
+        },
+        meta.image,
+    ))
 }

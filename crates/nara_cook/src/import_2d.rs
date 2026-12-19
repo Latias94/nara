@@ -1,4 +1,12 @@
-//! Bounded import of embedded 2D authoring data. No paths in a document are opened.
+//! Bounded import of embedded 2D authoring data. The standalone parsers never open paths.
+//! Project Cook resolves image references through the scoped project catalogue.
+//!
+//! With the 2d feature, project Cook discovers these exports even without explicit
+//! delivery roots. Aseprite publishes a sprite animation and a named `atlas`
+//! product (NUIA). A map publishes its tileset and a named `tilemap` scene (NSCN).
+//! Use `AssetProductRef::named` with the source UUID to select either auxiliary product.
+//! The scene contains tile layers from one embedded atlas. Object groups, entities
+//! and nonvisual IntGrid data remain available from the standalone parsers.
 //!
 //! Inputs are limited to 8 MiB and 524,288 JSON values. Each grid admits at most
 //! 262,144 cells and dimensions up to 16,384. No allocation is sized from declared
@@ -17,7 +25,11 @@ use serde::{
 use std::fmt;
 
 mod aseprite;
+#[cfg(feature = "2d")]
+pub(crate) mod cook;
 mod ldtk;
+#[cfg(feature = "2d")]
+mod tile_scene;
 mod tiled;
 pub use aseprite::*;
 pub use ldtk::*;

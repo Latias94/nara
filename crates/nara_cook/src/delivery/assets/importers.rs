@@ -33,6 +33,8 @@ mod tabular;
 pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
     register_png_importer(&mut importers)?;
+    #[cfg(feature = "2d")]
+    crate::import_2d::cook::register(&mut importers)?;
     register(
         &mut importers,
         BAKED_SCENE_IMPORTER,
