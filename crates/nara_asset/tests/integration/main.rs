@@ -1,6 +1,8 @@
 #[cfg(any(feature = "image-import", feature = "mip-bake"))]
 mod alpha_coverage_mips;
 mod asset_server;
+#[cfg(feature = "runtime")]
+mod asset_set;
 #[cfg(feature = "image-import")]
 mod code_first_images;
 mod convex_hull;

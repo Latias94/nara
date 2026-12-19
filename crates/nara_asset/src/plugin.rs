@@ -1,4 +1,6 @@
-use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{
+    App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
+};
 use nara_ecs::{Mut, ResMut, SystemParam, World};
 
 use crate::{
@@ -11,7 +13,11 @@ pub struct AssetPlugin;
 
 pub const ASSET_PLUGIN_ID: PluginId = PluginId::new("nara.asset");
 pub const ASSET_PLUGIN_DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(ASSET_PLUGIN_ID, PluginCategory::Asset);
+    PluginDeclaration::new(ASSET_PLUGIN_ID, PluginCategory::Asset).with_rollback_compatibility(
+        RollbackCompatibility::Incompatible {
+            reason: "Asset publication depends on I/O completion outside fixed-tick replay",
+        },
+    );
 
 impl Plugin for AssetPlugin {
     fn declaration() -> &'static PluginDeclaration {

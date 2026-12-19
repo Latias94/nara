@@ -25,6 +25,28 @@ use super::{
 };
 
 impl AssetLoadError {
+    pub(crate) fn kind_mismatch(&self) -> Option<(NpakEntryKind, NpakEntryKind)> {
+        match self {
+            Self::WrongKind {
+                expected, actual, ..
+            }
+            | Self::Request(
+                AssetError::WrongRuntimeKind {
+                    expected, actual, ..
+                }
+                | AssetError::WrongRuntimeProductKind {
+                    expected, actual, ..
+                },
+            ) => Some((*expected, *actual)),
+            #[cfg(feature = "cooked-portable")]
+            Self::Archive(crate::cooked::NpakError::WrongKind {
+                expected, actual, ..
+            }) => Some((*expected, *actual)),
+            Self::ResidencyProbe(inner) => inner.kind_mismatch(),
+            _ => None,
+        }
+    }
+
     fn from_loader(reference: AssetProductRef, source: impl Error + Send + Sync + 'static) -> Self {
         let mut cause: &(dyn Error + 'static) = &source;
         loop {

@@ -984,6 +984,10 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
         true
     }
 
+    fn segment_id(&self, reference: AssetProductRef) -> Option<SegmentId> {
+        Some(self.manifest().index().get(&reference)?.segment)
+    }
+
     fn read_asset(
         &self,
         id: AssetId,
