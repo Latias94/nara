@@ -151,7 +151,8 @@ pub fn sync_cameras(world: &mut World, ctrl: &SeasonController, snap: bool) {
                 orbit.pitch = orbit.pitch.clamp(min_pitch, 1.32);
             }
         }
-        let enabled = ctrl.active_shot == CameraShotKind::IntimateCloseup;
+        let enabled = ctrl.active_shot == CameraShotKind::IntimateCloseup
+            && !world.resource::<crate::ShowcaseQuality>().skip_post;
         let mut optics = world
             .get_mut::<DepthOfFieldSettings>(camera)
             .expect("showcase optics");

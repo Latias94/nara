@@ -1,5 +1,9 @@
 //! Persistent offscreen qualification runs for the showcase.
 
+#[path = "frametime.rs"]
+mod frametime;
+use frametime::{BenchmarkReport, Samples};
+
 use std::{
     fs,
     path::Path,
@@ -59,7 +63,11 @@ impl Preset {
     }
 }
 
-pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
+pub fn run_verify(
+    out_dir: Option<&Path>,
+    quality: ShowcaseQuality,
+    report: Option<&Path>,
+) -> DemoResult<()> {
     use CameraShotKind::{CreekWalk, HeroPanorama, SeasonWitness};
     use SeasonId::{Autumn, Spring, Summer, Winter};
     use TimeOfDay::{BlueHour, GoldenHour, Noon};
@@ -96,14 +104,23 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
         ),
     ];
     prepare_output(out_dir)?;
-    let (mut runner, target) = build_runner(EXTENT, spring, ShowcaseQuality::default())?;
+    let (mut runner, target) = build_runner(EXTENT, spring, quality)?;
     let cpu_device =
         runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
     warm_up(&mut runner, spring, cpu_device)?;
+    let mut samples = Samples::default();
     let mut frames = Vec::with_capacity(captures.len());
     let mut spans = 0;
     for (name, preset) in captures {
-        let (pixels, timed) = capture(&mut runner, target, name, preset, out_dir, cpu_device)?;
+        let (pixels, timed) = capture(
+            &mut runner,
+            target,
+            name,
+            preset,
+            out_dir,
+            cpu_device,
+            &mut samples,
+        )?;
         spans += timed;
         frames.push(pixels);
     }
@@ -141,14 +158,14 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
     for (index, &season) in scrub_seasons.iter().enumerate() {
         let preset = Preset { season, ..spring };
         apply_preset(&mut runner, preset, false)?;
-        let output = runner.step(STEP)?;
+        let output = samples.step(&mut runner, STEP)?;
         let pixels = runner.readback_primary(&output)?;
         verify_pixels(
             &pixels,
             &format!("scrub frame {} at {season:.2}", index + 1),
             true,
         )?;
-        verify_finite_reflection(&runner, reflection(&runner, &output)?)?;
+        verify_reflection(&runner, &output)?;
         spans += verify_timings(&runner, &output, target, preset)?;
     }
     println!(
@@ -156,7 +173,26 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
         scrub_seasons.len(),
         start.elapsed().as_secs_f64()
     );
-    Ok(runner.finish()?)
+    let timing = runner.timing_summary();
+    let info = runner.renderer().context().adapter().get_info();
+    runner.finish()?;
+    BenchmarkReport {
+        scenario: "ghibli_seasons/verify",
+        adapter: &info,
+        quality: quality.tier.as_str(),
+        ablations: &quality.ablations(),
+        extent: EXTENT,
+        target_fps: None,
+        warmup_frames: if cpu_device {
+            CPU_WARMUP_FRAMES
+        } else {
+            WARMUP_FRAMES
+        },
+        samples: &samples,
+        timing: &timing,
+    }
+    .emit(report)?;
+    Ok(())
 }
 
 pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
@@ -170,6 +206,7 @@ pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
     let cpu_device =
         runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
     warm_up(&mut runner, initial, cpu_device)?;
+    let mut samples = Samples::default();
     for season in SeasonId::ALL {
         for time in [Noon, GoldenHour, BlueHour] {
             for shot in [HeroPanorama, IntimateCloseup] {
@@ -186,6 +223,7 @@ pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
                     Preset::new(season, time, shot),
                     out_dir,
                     cpu_device,
+                    &mut samples,
                 )?;
             }
         }
@@ -202,7 +240,15 @@ pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
                 season: from.season_t() + percent as f32 / 100.0,
                 ..Preset::new(from, GoldenHour, SeasonWitness)
             };
-            capture(&mut runner, target, &name, preset, out_dir, cpu_device)?;
+            capture(
+                &mut runner,
+                target,
+                &name,
+                preset,
+                out_dir,
+                cpu_device,
+                &mut samples,
+            )?;
         }
     }
     for season in [SeasonId::Spring, SeasonId::Winter] {
@@ -211,7 +257,15 @@ pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
             raw: true,
             ..Preset::new(season, Noon, HeroPanorama)
         };
-        capture(&mut runner, target, &name, preset, out_dir, cpu_device)?;
+        capture(
+            &mut runner,
+            target,
+            &name,
+            preset,
+            out_dir,
+            cpu_device,
+            &mut samples,
+        )?;
     }
     println!(
         "Verified 38 matrix captures in {:.2}s",
@@ -220,15 +274,26 @@ pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
     Ok(runner.finish()?)
 }
 
-pub fn run_bench(
-    extent: Extent2d,
-    frames: u64,
-    season: SeasonId,
-    time: TimeOfDay,
-    shot: CameraShotKind,
-    raw_pbr: bool,
-    quality: ShowcaseQuality,
-) -> DemoResult<()> {
+pub struct Benchmark {
+    pub extent: Extent2d,
+    pub frames: u64,
+    pub season: SeasonId,
+    pub time: TimeOfDay,
+    pub shot: CameraShotKind,
+    pub raw_pbr: bool,
+    pub quality: ShowcaseQuality,
+}
+
+pub fn run_bench(bench: Benchmark, report: Option<&Path>) -> DemoResult<()> {
+    let Benchmark {
+        extent,
+        frames,
+        season,
+        time,
+        shot,
+        raw_pbr,
+        quality,
+    } = bench;
     let preset = Preset {
         raw: raw_pbr,
         ..Preset::new(season, time, shot)
@@ -253,22 +318,38 @@ pub fn run_bench(
     let mut resize_warmup = 0;
     if quality.dyn_res {
         for _ in 0..warmup_frames {
-            adaptive_step(&mut runner, target, extent, &mut resize_warmup)?;
+            adaptive_step(&mut runner, target, extent, &mut resize_warmup, None)?;
         }
     } else {
         runner.step_frames(warmup_frames, STEP)?;
     }
     let mut totals = [0; 5];
     let mut peaks = [0; 5];
+    let mut samples = Samples::default();
+    let mut measured_extent = extent;
     for _ in 0..frames {
         let output = if quality.dyn_res {
             while resize_warmup > 0 {
                 runner.warm_up_again(resize_warmup);
-                adaptive_step(&mut runner, target, extent, &mut resize_warmup)?;
+                adaptive_step(&mut runner, target, extent, &mut resize_warmup, None)?;
             }
-            adaptive_step(&mut runner, target, extent, &mut resize_warmup)?
+            let output = adaptive_step(
+                &mut runner,
+                target,
+                extent,
+                &mut resize_warmup,
+                Some(&mut samples),
+            )?;
+            measured_extent = output
+                .images
+                .iter()
+                .find(|(packet, _)| RenderTarget::Image(packet.image()) == target)
+                .ok_or("missing adaptive benchmark image")?
+                .0
+                .extent();
+            output
         } else {
-            runner.step(STEP)?
+            samples.step(&mut runner, STEP)?
         };
         let work = output.report.work;
         let counts = [
@@ -321,7 +402,31 @@ pub fn run_bench(
     {
         println!("  {label}: {total} total, {peak} peak/frame");
     }
-    Ok(runner.finish()?)
+    let info = runner.renderer().context().adapter().get_info();
+    let excluded = runner.frame_index() - frames;
+    runner.finish()?;
+    let mut ablations = quality.ablations();
+    if raw_pbr {
+        ablations.push("raw-pbr");
+    }
+    BenchmarkReport {
+        scenario: &format!(
+            "ghibli_seasons/bench/{}/{}/{}",
+            season.slug(),
+            time.slug(),
+            shot.slug()
+        ),
+        adapter: &info,
+        quality: quality.tier.as_str(),
+        ablations: &ablations,
+        extent: measured_extent,
+        target_fps: quality.dyn_res.then_some(quality.target_fps),
+        warmup_frames: excluded,
+        samples: &samples,
+        timing: &timing,
+    }
+    .emit(report)?;
+    Ok(())
 }
 
 fn adaptive_step(
@@ -329,16 +434,21 @@ fn adaptive_step(
     target: RenderTarget,
     base: Extent2d,
     resize_warmup: &mut u64,
+    samples: Option<&mut Samples>,
 ) -> DemoResult<RenderFrameOutput> {
     let start = Instant::now();
     let output = runner.step(STEP)?;
+    let interval = start.elapsed();
+    if let Some(samples) = samples {
+        samples.record(interval, &output);
+    }
     // step waits for completion, so elapsed time also covers GPU work on untimed adapters.
     let elapsed = runner
         .renderer()
         .gpu_timings_for_submission(output.report.ticket.ticket())
         .map(|(timing, _)| timing.duration)
         .filter(|d| !d.is_zero())
-        .unwrap_or_else(|| start.elapsed());
+        .unwrap_or(interval);
     let RenderTarget::Image(image) = target else {
         return Err("benchmark requires an image target".into());
     };
@@ -499,6 +609,7 @@ fn capture(
     preset: Preset,
     out_dir: Option<&Path>,
     cpu_device: bool,
+    samples: &mut Samples,
 ) -> DemoResult<(Vec<u8>, usize)> {
     apply_preset(runner, preset, true)?;
     // Advance surface accumulation toward seasonal equilibrium before the 60 Hz temporal settle.
@@ -507,9 +618,9 @@ fn capture(
     } else {
         (4, Duration::from_millis(200), SETTLE_FRAMES)
     };
-    runner.step_frames(accum_steps, accum_dt)?;
-    let output = runner.step_frames(settle_frames, STEP)?;
-    verify_finite_reflection(runner, reflection(runner, &output)?)?;
+    samples.steps(runner, accum_steps, accum_dt)?;
+    let output = samples.steps(runner, settle_frames, STEP)?;
+    verify_reflection(runner, &output)?;
     let pixels = runner.readback_primary(&output)?;
     let spans = verify_timings(runner, &output, target, preset)?;
     verify_pixels(&pixels, name, true)?;
@@ -519,6 +630,26 @@ fn capture(
         println!("Saved {}", path.display());
     }
     Ok((pixels, spans))
+}
+
+fn verify_reflection(runner: &OffscreenRunner, output: &RenderFrameOutput) -> DemoResult<()> {
+    let world = runner.runtime().world();
+    if world.resource::<ShowcaseQuality>().skip_water {
+        if world
+            .try_query::<&WaterPlanarReflectionRig3d>()
+            .is_some_and(|mut rigs| rigs.iter(world).next().is_some())
+            || world
+                .try_query::<&Water3d>()
+                .is_some_and(|mut ponds| ponds.iter(world).next().is_some())
+            || world
+                .try_query::<&River3d>()
+                .is_some_and(|mut rivers| rivers.iter(world).any(|river| !river.hydrology_only))
+        {
+            return Err("water ablation left a surface or reflection rig active".into());
+        }
+        return Ok(());
+    }
+    verify_finite_reflection(runner, reflection(runner, output)?)
 }
 
 fn reflection<'a>(
@@ -626,11 +757,16 @@ fn verify_timings(
         }
         spans += 1;
     }
-    if !main_passes.contains(&"nara.3d.taa")
+    let post = !runner
+        .runtime()
+        .world()
+        .resource::<ShowcaseQuality>()
+        .skip_post;
+    if main_passes.contains(&"nara.3d.taa") != post
         || main_passes.contains(&"nara.3d.depth_of_field")
-            != (preset.shot == CameraShotKind::IntimateCloseup)
-        || main_passes.contains(&"nara.3d.painterly") == preset.raw
-        || main_passes.contains(&"nara.3d.ink_crease") == preset.raw
+            != (post && preset.shot == CameraShotKind::IntimateCloseup)
+        || main_passes.contains(&"nara.3d.painterly") != (post && !preset.raw)
+        || main_passes.contains(&"nara.3d.ink_crease") != (post && !preset.raw)
     {
         return Err(format!("unexpected main-view GPU pass timings: {main_passes:?}").into());
     }

@@ -1,5 +1,6 @@
 //! The headless capture contract shared by the command dispatcher and its GPU helper.
 
+mod diff;
 mod output;
 
 use std::{
@@ -12,6 +13,7 @@ use std::{
 
 use nara_core::{EntityUuid, Vec2, Vec3};
 
+pub use diff::{VisualDiffReport, VisualTolerance};
 pub use output::{open_regular, validate_png_output};
 
 pub const DEFAULT_CHANNEL_TOLERANCE: u8 = 2;

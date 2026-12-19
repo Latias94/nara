@@ -7,6 +7,10 @@ use nara::{
 
 use crate::{DemoResult, install_app, save_state, simulation};
 
+#[path = "../ghibli_seasons/frametime.rs"]
+mod frametime;
+use frametime::{BenchmarkReport as TideportBenchmarkReport, Samples};
+
 pub const WARMUP_FRAMES: u64 = 16;
 const EXTENT: Extent2d = Extent2d {
     width: 1280,
@@ -66,7 +70,11 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     runner.runtime_mut().apply_command(|world: &mut World| {
         set_capture_state(world, false, 1);
     })?;
-    let overview = runner.step_frames(WARMUP_FRAMES, FixedTime::DEFAULT_TIMESTEP)?;
+    // The first two presets consumed eight of the sixteen warmup submissions.
+    // Preserve the original sixteen overview steps and measure only the last eight.
+    runner.step_frames(WARMUP_FRAMES - 8, FixedTime::DEFAULT_TIMESTEP)?;
+    let mut samples = Samples::default();
+    let overview = samples.steps(&mut runner, 8, FixedTime::DEFAULT_TIMESTEP)?;
     let overview_pixels = runner.readback_primary(&overview)?;
     drop(overview);
     save_capture(out_dir, "overview.png", &overview_pixels)?;
@@ -85,7 +93,7 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     runner.runtime_mut().apply_command(|world: &mut World| {
         set_capture_state(world, true, 1);
     })?;
-    let bridge = runner.step_frames(8, FixedTime::DEFAULT_TIMESTEP)?;
+    let bridge = samples.steps(&mut runner, 8, FixedTime::DEFAULT_TIMESTEP)?;
     let bridge_pixels = runner.readback_primary(&bridge)?;
     save_capture(out_dir, "bridge_action.png", &bridge_pixels)?;
     drop(bridge);
@@ -94,14 +102,28 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
             .resource_mut::<simulation::TideportSimulation>()
             .camera_preset = 2;
     })?;
-    let harbor = runner.step_frames(8, FixedTime::DEFAULT_TIMESTEP)?;
+    let harbor = samples.steps(&mut runner, 8, FixedTime::DEFAULT_TIMESTEP)?;
     let pixels = runner.readback_primary(&harbor)?;
     save_capture(out_dir, "harbor_closeup.png", &pixels)?;
     println!(
         "Verified deterministic 512-resident round trip, Sim-LOD migration, three readbacks, and steady-state zero new buffers/textures/pipelines"
     );
-    println!("{}", runner.timing_summary());
+    let timing = runner.timing_summary();
+    println!("{timing}");
     runner.finish()?;
+    let path = out_dir.map(|dir| dir.join("tideport-benchmark.json"));
+    TideportBenchmarkReport {
+        scenario: "tideport/verify",
+        adapter: &info,
+        quality: "high",
+        ablations: &[],
+        extent: EXTENT,
+        target_fps: None,
+        warmup_frames: WARMUP_FRAMES,
+        samples: &samples,
+        timing: &timing,
+    }
+    .emit(path.as_deref())?;
     Ok(())
 }
 

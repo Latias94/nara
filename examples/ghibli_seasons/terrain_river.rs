@@ -10,7 +10,7 @@ use nara::prelude::*;
 #[derive(Resource)]
 pub struct ValleyHydrologyRig {
     pub(crate) terrain: Entity,
-    pond: Entity,
+    pond: Option<Entity>,
 }
 
 fn path_distance(p: Vec2) -> f32 {
@@ -149,7 +149,8 @@ pub fn spawn_terrain_and_river(
     reflection_rig: Option<&mut WaterPlanarReflectionRig3d>,
     climate: &SeasonClimate,
 ) -> DemoResult<()> {
-    let land = valley(world.resource::<crate::ShowcaseQuality>().tier)?;
+    let quality = *world.resource::<crate::ShowcaseQuality>();
+    let land = valley(quality.tier)?;
     let terrain = world.spawn(land).id();
     let ribbon = river();
     // Seed queries before the first fixed tick. World3dSimulationPlugin subsequently owns
@@ -181,18 +182,20 @@ pub fn spawn_terrain_and_river(
         world.spawn(River3d {
             points: points.to_vec(),
             render_layers: ribbon.render_layers,
-            hydrology_only,
+            hydrology_only: hydrology_only || quality.skip_water,
         });
     }
-    let mut pond_entity = world.spawn((
-        water,
-        Transform3d::from_xyz(river_center_x(5.0), BASIN_WATER_Y, 5.0)
-            .with_rotation(Quat::from_rotation_y(-0.054)),
-    ));
-    if let Some(binding) = binding {
-        pond_entity.insert(binding);
-    }
-    let pond = pond_entity.id();
+    let pond = (!quality.skip_water).then(|| {
+        let mut pond_entity = world.spawn((
+            water,
+            Transform3d::from_xyz(river_center_x(5.0), BASIN_WATER_Y, 5.0)
+                .with_rotation(Quat::from_rotation_y(-0.054)),
+        ));
+        if let Some(binding) = binding {
+            pond_entity.insert(binding);
+        }
+        pond_entity.id()
+    });
     let field = SurfaceAccumulation3d {
         cascade_extents_m: [48.0, 116.0, 240.0],
         resolution: 256,
@@ -228,7 +231,9 @@ pub fn sync_terrain_and_river(
     climate: &SeasonClimate,
 ) {
     let pond = world.resource::<ValleyHydrologyRig>().pond;
-    if let Some(mut water) = world.get_mut::<Water3d>(pond) {
+    if let Some(pond) = pond
+        && let Some(mut water) = world.get_mut::<Water3d>(pond)
+    {
         let mut next = *water;
         tune(&mut next, climate);
         if *water != next {

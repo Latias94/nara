@@ -18,6 +18,8 @@ mod architecture;
 mod atmosphere;
 mod cameras;
 mod ecosystem;
+#[cfg(not(target_arch = "wasm32"))]
+mod experiment;
 mod hud;
 mod materials;
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,15 +61,20 @@ Usage:
                  [--shot panorama|creek_walk|closeup|witness|orbit]
                  [--quality low|medium|high|ultra] [--lite]
                  [--skip LIST] [--raw-pbr] [--dyn-res] [--target-fps N]
-  ghibli_seasons --verify [--output-dir DIR | --out-dir DIR]
+  ghibli_seasons --verify [--output-dir DIR | --out-dir DIR] [--json-report FILE]
   ghibli_seasons --full-matrix [--output-dir DIR]
   ghibli_seasons --bench [--frames N] [--resolution WxH]
                  [--season SEASON] [--time TIME] [--shot SHOT]
                  [--quality TIER] [--lite] [--skip LIST] [--raw-pbr]
-                 [--dyn-res] [--target-fps N]
+                 [--dyn-res] [--target-fps N] [--ab-disable LIST] [--json-report FILE]
   ghibli_seasons --help
 
 --bench reports offscreen GPU-equivalent throughput from median GPU timestamps.
+--bench and --verify accept --json-report FILE and repeatable --ab-disable LIST.
+  Choose clouds,water,shadows,post. Water includes planar reflections and retains
+  terrain hydrology. Post disables TAA, bloom, DoF, grading, painterly and ink.
+  For A/B runs keep the adapter, backend, quality, resolution, shot and frame
+  count fixed. Leave dynamic resolution off. Intervals include the GPU wait.
 --dyn-res adapts the benchmark image or interactive planar reflection to frame time.
 --target-fps N sets its target (default 60, clamped to 20–240). Scaling is opt-in.
 Without GPU timestamps, ema_gpu_ms uses elapsed frame time including CPU work.
@@ -93,6 +100,8 @@ pub struct ShowcaseQuality {
     pub skip_forest: bool,
     pub skip_tree_shadows: bool,
     pub skip_clouds: bool,
+    pub skip_water: bool,
+    pub skip_post: bool,
     pub skip_shadows: bool,
     pub skip_gi: bool,
     pub skip_fog: bool,
@@ -118,6 +127,8 @@ impl Default for ShowcaseQuality {
             skip_forest: false,
             skip_tree_shadows: false,
             skip_clouds: false,
+            skip_water: false,
+            skip_post: false,
             skip_shadows: false,
             skip_gi: false,
             skip_fog: false,
@@ -223,7 +234,10 @@ pub fn setup_world(
     let camera_entity = {
         let world = app.world_mut()?;
         materials::build_material_palette(world, &climate)?;
-        if quality.skip_reflection || !quality.tier.planar_reflection_enabled() {
+        if quality.skip_water
+            || quality.skip_reflection
+            || !quality.tier.planar_reflection_enabled()
+        {
             terrain_river::spawn_terrain_and_river(world, None, &climate)?;
         } else {
             let mut reflection_rig = WaterPlanarReflectionRig3d::create(
@@ -242,7 +256,7 @@ pub fn setup_world(
         ecosystem::bind_particle_collision_camera(world, cam);
         atmosphere::install_camera_effects(world, cam);
         sync_world_now(world);
-        if install_interactive_hud {
+        if install_interactive_hud && !quality.skip_post {
             atmosphere::stage_interactive_luts(world, &climate)?;
         }
         cam
@@ -480,7 +494,8 @@ fn main() -> DemoResult<()> {
         ],
         standalone_flag: Some("--out-dir"),
     };
-    let Some(mode) = showcase_cli::parse(HELP, options, |flag, args| {
+    let experiment = experiment::parse(args, &mut quality)?;
+    let Some(mode) = experiment.mode(options, |flag, args| {
         match flag {
             "--out-dir" => out_dir = Some(PathBuf::from(args.value(flag)?)),
             "--season" => season = args.text(flag)?.parse()?,
@@ -517,17 +532,24 @@ fn main() -> DemoResult<()> {
             if output_dir.is_some() && out_dir.is_some() {
                 return Err("specify only one of --output-dir and --out-dir".into());
             }
-            runner::run_verify(output_dir.or(out_dir).as_deref())
+            runner::run_verify(
+                output_dir.or(out_dir).as_deref(),
+                quality,
+                experiment.report.as_deref(),
+            )
         }
         _ if out_dir.is_some() => Err("--out-dir requires --verify".into()),
         Mode::Bench { extent, frames } => runner::run_bench(
-            extent,
-            u64::from(frames),
-            season,
-            time,
-            shot,
-            raw_pbr,
-            quality,
+            runner::Benchmark {
+                extent,
+                frames: u64::from(frames),
+                season,
+                time,
+                shot,
+                raw_pbr,
+                quality,
+            },
+            experiment.report.as_deref(),
         ),
         Mode::Interactive => interactive(season, time, shot, raw_pbr, quality),
     }

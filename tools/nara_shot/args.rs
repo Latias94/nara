@@ -7,6 +7,9 @@ Capture a cooked Nara scene to PNG without opening a window.
 
 Usage: nara-shot --archive <path.npak> --out <image.png> [options]
        nara-shot --budget --json [--strict] [--archive <path.npak>] [--scene <path|uuid>] [options]
+       nara-shot diff <actual.png> <golden.png> [--out-diff diff.png] [--json]
+                      [--min-ssim N] [--max-mae N] [--max-mismatch-ratio N] [--channel-tolerance N]
+                                    Diff defaults to exact RGBA equality. MAE and ratios use 0..1.
   --budget                          Sample offscreen runtime budgets after warmup.
                                     Uses .nara/game.npak and 20 samples by default. --frames overrides.
   --strict                          Reject blank or corrupt PNGs. In budget mode reject skipped components or dependencies.
@@ -38,6 +41,7 @@ Usage: nara-shot --archive <path.npak> --out <image.png> [options]
 pub enum Command {
     Help,
     Version,
+    Diff(crate::diff_cli::Options),
     Capture(Box<Options>, PathBuf),
     Budget(Box<Options>, bool),
 }
@@ -64,6 +68,12 @@ impl Deref for Options {
 }
 
 pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
+    if arguments.first().is_some_and(|arg| arg == "diff") {
+        if arguments.len() == 2 && (arguments[1] == "--help" || arguments[1] == "-h") {
+            return Ok(Command::Help);
+        }
+        return crate::diff_cli::parse(arguments.into_iter().skip(1)).map(Command::Diff);
+    }
     if let [only] = arguments.as_slice() {
         match only.to_str() {
             Some("--version" | "-V") => return Ok(Command::Version),
