@@ -11,8 +11,8 @@ mod asset_files;
 #[cfg(any(unix, windows))]
 pub use asset_files::{
     AssetFileError, AssetImportDraft, AssetReferenceHit, AssetThumbnail, AssetThumbnailCache,
-    AssetThumbnailEntry, AssetThumbnailRequest, ContainerCompression, ImageCompression, ImageFilter,
-    ImageSettings, delete_project_asset, rename_project_asset, scan_asset_references,
+    AssetThumbnailEntry, AssetThumbnailRequest, ContainerCompression, ImageCompression,
+    ImageFilter, ImageSettings, delete_project_asset, rename_project_asset, scan_asset_references,
 };
 mod collider;
 pub use collider::{Collider2dShape, ColliderProduct};

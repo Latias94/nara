@@ -44,9 +44,9 @@ impl ThumbJob {
         let request = self.request;
         match self.preview {
             Preview::Image => request.decode_in(&assets, decode),
-            Preview::Material => request.render_in(&assets, 0, None, |bytes, _| {
-                AssetThumbnail::material(bytes)
-            }),
+            Preview::Material => {
+                request.render_in(&assets, 0, None, |bytes, _| AssetThumbnail::material(bytes))
+            }
             Preview::Animation => request.render_in(&assets, 0, None, |bytes, _| {
                 AssetThumbnail::animation(bytes)
             }),
