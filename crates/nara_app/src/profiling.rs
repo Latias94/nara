@@ -17,7 +17,11 @@ use nara_ecs::bevy_ecs::schedule::InternedScheduleLabel;
 #[macro_export]
 macro_rules! profile_scope {
     ($($fields:tt)*) => {
-        let _phase = $crate::profiling::info_span!($($fields)*).entered();
+        let _phase = if $crate::profiling::has_active_subscriber() {
+            Some($crate::profiling::info_span!($($fields)*).entered())
+        } else {
+            None
+        };
     };
 }
 
@@ -25,6 +29,13 @@ macro_rules! profile_scope {
 #[macro_export]
 macro_rules! profile_scope {
     ($($fields:tt)*) => {};
+}
+
+#[cfg(feature = "profiling")]
+#[inline]
+#[doc(hidden)]
+pub fn has_active_subscriber() -> bool {
+    tracing::dispatcher::get_default(|dispatch| !dispatch.is::<tracing::subscriber::NoSubscriber>())
 }
 
 #[cfg(feature = "profiling")]
