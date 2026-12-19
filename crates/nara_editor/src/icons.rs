@@ -2,6 +2,10 @@ use fret_data::DataStore;
 use fret_render::Icon;
 
 const ICONS: &[(&str, &[u8])] = &[
+    (
+        "nara.brand",
+        include_bytes!("../assets/icons/nara-icon.svg"),
+    ),
     ("nara.eye", include_bytes!("../assets/icons/eye.svg")),
     (
         "nara.eye_off",
@@ -65,15 +69,6 @@ const ICONS: &[(&str, &[u8])] = &[
 ];
 
 pub(crate) fn publish(store: &mut DataStore) -> anyhow::Result<()> {
-    // Fret reads paint attributes on svg and path only. Hoist the logo's group style.
-    let brand = include_str!("../assets/icons/nara-icon.svg");
-    let style = brand
-        .split_once("<g ")
-        .and_then(|(_, group)| group.split_once('>'))
-        .ok_or_else(|| anyhow::anyhow!("Missing brand stroke group"))?
-        .0;
-    let svg = brand.replacen("<svg ", &format!("<svg {style} "), 1);
-    store.publish_icon_svg("nara.brand", svg.as_bytes())?;
     for &(name, svg) in ICONS {
         store.publish_icon_svg(name, svg)?;
     }

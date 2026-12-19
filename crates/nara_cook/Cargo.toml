@@ -81,6 +81,7 @@ nara_ecs.workspace = true
 nara_render_2d = { workspace = true, features = ["runtime"] }
 nara_render_frame = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["runtime"] }
+nara_ui = { workspace = true, features = ["runtime"] }
 tempfile.workspace = true
 
 [[example]]
