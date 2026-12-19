@@ -27,6 +27,8 @@ pub(super) use pack::Payload;
 pub(super) use pack::{ArchiveKind, Pack};
 pub use pack::{CookPackLimits, DEFAULT_COOK_TOTAL_BYTES, DEFAULT_MAX_PACK_BYTES};
 
+#[cfg(feature = "2d")]
+mod discovery;
 pub(super) mod importers;
 mod links;
 mod pack;
@@ -41,6 +43,8 @@ pub(super) struct Cooker {
     tools: crate::external_importer::ToolRun,
     source: DirAssetSource,
     database: ProjectAssetDatabase,
+    #[cfg(feature = "2d")]
+    automatic_assets: Vec<AssetId>,
     scope: AssetPathScope,
     catalog: ComponentSchemaCatalog,
     catalog_fingerprint: nara_reflect::CatalogFingerprint,
@@ -74,6 +78,24 @@ impl Cooker {
         let root = session.asset_root().clone();
         let source = session.directory().clone();
         let scan = session.scan()?;
+        #[cfg(feature = "2d")]
+        let (scan, automatic_assets) = if matches!(
+            policy.schema_publication,
+            super::SchemaPublication::DeliveryAndAuthoring
+        ) {
+            let scan = discovery::admit(session, scan)?;
+            let roots = scan
+                .database
+                .records()
+                .filter_map(|record| {
+                    crate::import_2d::cook::Format::for_id(record.meta()?.importer())?;
+                    Some(record.stable_id())
+                })
+                .collect();
+            (scan, roots)
+        } else {
+            (scan, Vec::new())
+        };
         let importers = session.importers.clone();
         // A selected bake can give a more specific diagnostic than the inventory scan.
         let scan_errors = scan.errors;
@@ -88,6 +110,8 @@ impl Cooker {
             limits: policy.limits,
             tools: session.tools.clone(),
             database: scan.database,
+            #[cfg(feature = "2d")]
+            automatic_assets,
             scope: AssetPathScope::under(root),
             catalog_fingerprint: catalog.fingerprint(),
             catalog,
@@ -116,6 +140,8 @@ impl Cooker {
             tools: Default::default(),
             source: index.directory().clone(),
             database: index.scan_report().database.clone(),
+            #[cfg(feature = "2d")]
+            automatic_assets: Vec::new(),
             scope: AssetPathScope::under(index.asset_root().clone()),
             catalog: catalog.clone(),
             catalog_fingerprint: catalog.fingerprint(),
@@ -231,6 +257,9 @@ impl Cooker {
                 }
             }
         }
+        // The product walk deduplicates explicitly selected and discovered roots.
+        #[cfg(feature = "2d")]
+        assets.extend_from_slice(&self.automatic_assets);
         self.pinned_baked_scenes = profile.pinned_baked_scenes.iter().copied().collect();
         for id in freshness {
             self.record_delivery_scene(id, Vec::new(), stop)?;

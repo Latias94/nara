@@ -112,6 +112,9 @@ suffix_table! {
         MATERIAL_IMPORTER = "nara.material", MATERIAL_EXTENSIONS = &["mat2d.ron"], Direct(Material), RequireCooked;
         MATERIAL_3D_IMPORTER = "nara.material-3d", MATERIAL_3D_EXTENSIONS = &["mat3d.ron"], Imported(Material3d), RequireCooked;
         TILESET_IMPORTER = "nara.tileset", TILESET_EXTENSIONS = &["tileset.ron"], Direct(TileSet), RequireCooked;
+        ASEPRITE_IMPORTER = "nara.aseprite", ASEPRITE_EXTENSIONS = &["aseprite.json"], Imported(SpriteAnimation), RequireCooked;
+        TILED_IMPORTER = "nara.tiled", TILED_EXTENSIONS = &["tmj", "tiled.json"], Imported(TileSet), RequireCooked;
+        LDTK_IMPORTER = "nara.ldtk", LDTK_EXTENSIONS = &["ldtk", "ldtk.json"], Imported(TileSet), RequireCooked;
         MESH_2D_IMPORTER = "nara.mesh2d", MESH_2D_EXTENSIONS = &["mesh2d.ron"], Imported(Mesh2d), RequireCooked;
         SPRITE_ANIMATION_IMPORTER = "nara.sprite-animation", SPRITE_ANIMATION_EXTENSIONS = &["flipbook.ron"], Direct(SpriteAnimation), RequireCooked;
         PROPERTY_ANIMATION_IMPORTER = "nara.property-animation", PROPERTY_ANIMATION_EXTENSIONS = &["anim.ron"], Direct(PropertyAnimation), RequireCooked;

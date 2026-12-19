@@ -1,0 +1,495 @@
+use super::*;
+
+pub(crate) fn advance_fixed(
+    world: &mut World,
+    query: &mut ActiveGraphs,
+    scratch: Local<TickScratch>,
+) {
+    let deltas = ClockDeltas::fixed(world);
+    advance(world, query, scratch, deltas);
+}
+
+pub(crate) fn advance_frame(
+    world: &mut World,
+    query: &mut ActiveGraphs,
+    scratch: Local<TickScratch>,
+) {
+    let deltas = ClockDeltas::frame(world);
+    advance(world, query, scratch, deltas);
+}
+
+fn advance(
+    world: &mut World,
+    query: &mut ActiveGraphs,
+    mut scratch: Local<TickScratch>,
+    deltas: ClockDeltas,
+) {
+    let scratch = &mut *scratch;
+    scratch.entities.clear();
+    scratch.entities.extend(query.iter(world));
+    scratch.entities.sort_unstable();
+    for index in 0..scratch.entities.len() {
+        let entity = scratch.entities[index];
+        let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
+            continue;
+        };
+        let clock = player.clock;
+        let Some(delta) = deltas.get(clock) else {
+            continue;
+        };
+
+        scratch.despawned_targets.clear();
+        scratch
+            .despawned_targets
+            .extend(player.bindings.despawned(world, entity));
+        if !scratch.despawned_targets.is_empty() {
+            let Some(mut cached) = world.get_mut::<AnimationGraphPlayer>(entity) else {
+                continue;
+            };
+            let cached = cached.bypass_change_detection();
+            cached
+                .bindings
+                .remove_despawned(&scratch.despawned_targets, &mut scratch.binding_remap);
+            cached.layer_only.retain_mut(|index| {
+                let Some(retained) = scratch.binding_remap[*index] else {
+                    return false;
+                };
+                *index = retained;
+                true
+            });
+            cached.snapshot.remap(&scratch.binding_remap);
+            if let Some(blend) = &mut cached.dead_blend {
+                blend.remap(&scratch.binding_remap);
+            }
+        }
+
+        let mut motion = RootMotionDelta::IDENTITY;
+        if world
+            .get::<AnimationGraphPlayer>(entity)
+            .is_some_and(|player| player.playing)
+        {
+            match prepare_tick(world, entity, scratch, delta) {
+                Ok(tick) => motion = commit(world, entity, tick, scratch),
+                Err(EvalError::Pending) => {}
+                Err(EvalError::Failed(error)) => {
+                    if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) {
+                        player.error = Some(error);
+                    }
+                }
+            }
+            scratch.pending_bindings.clear();
+        }
+        if let Some(mut root) = world.get_mut::<RootMotion3d>(entity) {
+            if clock == SimClock::Fixed {
+                root.bypass_change_detection().stage_fixed(motion);
+            } else if root.delta() != motion {
+                root.set_delta(motion);
+            }
+        }
+    }
+}
+
+fn commit(
+    world: &mut World,
+    entity: Entity,
+    tick: PreparedTick,
+    scratch: &mut TickScratch,
+) -> RootMotionDelta {
+    let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) else {
+        return RootMotionDelta::IDENTITY;
+    };
+    player.bypass_change_detection().sampling = true;
+    let clock = player.clock;
+    // A component hook can restart, replace, or remove the player during a prepared write.
+    let result = commit_properties(world, tick.writes, false, |world| {
+        world
+            .get::<AnimationGraphPlayer>(entity)
+            .is_some_and(|player| player.sampling && player.clock == clock && player.playing)
+    });
+    if !matches!(result, Ok(true)) {
+        if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity)
+            && player.sampling
+        {
+            player.sampling = false;
+            player.error = Some(match result {
+                Err(error) => error.into(),
+                _ => AnimationGraphError::PoseCommitInterrupted,
+            });
+        }
+        return RootMotionDelta::IDENTITY;
+    }
+    let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
+        return RootMotionDelta::IDENTITY;
+    };
+    let snapshot = player.snapshot.capture(
+        world,
+        player.bindings.with_pending(&scratch.pending_bindings),
+        &scratch.samples,
+        tick.delta,
+    );
+    let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) else {
+        return RootMotionDelta::IDENTITY;
+    };
+    player.sampling = false;
+    player.error = tick.reload_error;
+    if tick.swapping {
+        player
+            .parameters
+            .retain(|name, value| tick.asset.graph.0.parameter(name, *value).is_ok());
+    }
+    for (parameter, &consumed) in tick.asset.graph.0.parameters.iter().zip(&scratch.consumed) {
+        if consumed {
+            player.parameters.remove(&parameter.name);
+        }
+    }
+    if !scratch.resolved_requests.is_empty() {
+        scratch.resolved_requests.sort_unstable();
+        player.navigation.retain(|_, request| {
+            scratch
+                .resolved_requests
+                .binary_search(&request.id)
+                .is_err()
+        });
+    }
+    player.bindings.commit(&mut scratch.pending_bindings);
+    std::mem::swap(&mut player.layer_only, &mut scratch.layer_only);
+    if tick.installing {
+        player.candidate = None;
+    }
+    player.snapshot = snapshot;
+    player.dead_blend = tick.blend;
+    let runtime = player.runtime.get_or_insert_with(|| Playback {
+        asset: tick.asset.clone(),
+        nodes: Vec::new(),
+    });
+    runtime.asset = tick.asset;
+    std::mem::swap(&mut runtime.nodes, &mut scratch.nodes);
+    world.resource_mut::<AnimationIds>().graph[clock as usize] = scratch.last_play_id;
+    while let Some(queued) = scratch.events.pop() {
+        scratch.ordered_events.push(queued.event);
+    }
+    for event in scratch.ordered_events.drain(..).rev() {
+        crate::events::emit(world, clock, event);
+    }
+    while let Some(queued) = scratch.state_events.pop() {
+        scratch.ordered_state_events.push(queued.event);
+    }
+    for event in scratch.ordered_state_events.drain(..).rev() {
+        crate::events::emit(world, clock, event);
+    }
+    tick.motion
+}
+
+struct PreparedTick {
+    asset: ResolvedGraph,
+    motion: RootMotionDelta,
+    writes: Vec<CommitProperty>,
+    delta: Duration,
+    installing: bool,
+    swapping: bool,
+    blend: Option<DeadBlend>,
+    reload_error: Option<AnimationGraphError>,
+}
+
+fn prepare_tick(
+    world: &mut World,
+    entity: Entity,
+    scratch: &mut TickScratch,
+    delta: Duration,
+) -> Result<PreparedTick, EvalError> {
+    let candidate = resolve_graph(world, entity);
+    let player = world
+        .get::<AnimationGraphPlayer>(entity)
+        .ok_or(EvalError::Pending)?;
+    let failure = match candidate {
+        Ok(Some(asset)) => match prepare(world, entity, player, &asset, scratch, delta, true) {
+            Ok(tick) => return Ok(tick),
+            Err(error) => error,
+        },
+        Ok(None) => return prepare_current(world, entity, scratch, delta),
+        Err(error) => error,
+    };
+    if player.runtime.is_none()
+        || world
+            .resource::<Assets<AnimationGraph>>()
+            .get(player.graph)
+            .is_none()
+    {
+        return Err(failure);
+    }
+    let diagnostic = match failure {
+        EvalError::Pending => AnimationGraphError::ReloadPending,
+        EvalError::Failed(error) => error,
+    };
+    match prepare_current(world, entity, scratch, delta) {
+        Ok(mut tick) => {
+            tick.reload_error = Some(diagnostic);
+            Ok(tick)
+        }
+        Err(_) => Err(diagnostic.into()),
+    }
+}
+
+fn prepare_current(
+    world: &mut World,
+    entity: Entity,
+    scratch: &mut TickScratch,
+    delta: Duration,
+) -> Result<PreparedTick, EvalError> {
+    let mut asset = world
+        .get::<AnimationGraphPlayer>(entity)
+        .and_then(|player| player.runtime.as_ref())
+        .ok_or(EvalError::Pending)?
+        .asset
+        .clone();
+    let stamp = assets::clip_stamp(world);
+    let preload = if stamp.is_some() && asset.resident_clips == stamp {
+        Ok(())
+    } else {
+        let result = request_clips(world, &asset);
+        asset.resident_clips = if result.is_ok() && assets::all_resident(world, &asset.clips) {
+            stamp
+        } else {
+            None
+        };
+        result
+    };
+    let player = world
+        .get::<AnimationGraphPlayer>(entity)
+        .ok_or(EvalError::Pending)?;
+    match prepare(world, entity, player, &asset, scratch, delta, false) {
+        Ok(mut tick) => {
+            if let Err(EvalError::Failed(error)) = preload {
+                tick.reload_error = Some(error);
+            }
+            Ok(tick)
+        }
+        Err(EvalError::Pending) => Err(preload.err().unwrap_or(EvalError::Pending)),
+        Err(error) => Err(error),
+    }
+}
+
+fn prepare(
+    world: &World,
+    entity: Entity,
+    player: &AnimationGraphPlayer,
+    asset: &ResolvedGraph,
+    scratch: &mut TickScratch,
+    delta: Duration,
+    installing: bool,
+) -> Result<PreparedTick, EvalError> {
+    let data = &asset.graph.0;
+    let swapping = installing && player.runtime.is_some();
+    scratch.clock = player.clock;
+    scratch.last_play_id = world.resource::<AnimationIds>().graph[player.clock as usize];
+    scratch.pending_bindings.clear();
+    scratch.state_events.clear();
+    scratch.state_event_order = 0;
+    if !installing && let Some(runtime) = &player.runtime {
+        scratch.nodes.clone_from(&runtime.nodes);
+    } else {
+        scratch.nodes.clear();
+        scratch.nodes.resize(data.nodes.len(), NodeState::New);
+        if let Some(previous) = &player.runtime {
+            reload::migrate_states(previous, data, entity, scratch);
+        }
+    }
+
+    scratch.parameters.clear();
+    scratch.parameters.resize(data.parameters.len(), None);
+    scratch.consumed.clear();
+    scratch.consumed.resize(data.parameters.len(), false);
+    scratch.machine_triggers.clear();
+    scratch.visited_machines.clear();
+    scratch.visited_machines.resize(data.nodes.len(), false);
+    scratch.navigation.clear();
+    scratch.resolved_requests.clear();
+    let mut navigation_error = None;
+    for (name, request) in &player.navigation {
+        match data.navigation_target(name, &request.state) {
+            Ok((slot, state)) => {
+                scratch
+                    .navigation
+                    .insert(slot, (request.id, state, request.duration));
+            }
+            Err(error) => {
+                navigation_error.get_or_insert(error);
+                scratch.resolved_requests.push(request.id);
+            }
+        }
+    }
+    scratch.motions.clear();
+    scratch.masks.clear();
+    scratch.influences.clear();
+    scratch.events.clear();
+    for (name, &value) in &player.parameters {
+        match data.parameter(name, value) {
+            Ok(index) => scratch.parameters[index] = Some(value),
+            Err(_) if swapping => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let root = if let Some(motion) = world.get::<RootMotion3d>(entity) {
+        let target = match motion.root() {
+            Some(root) => scene_target(world, entity, root)?.1,
+            None => entity,
+        };
+        Some(
+            RootMotionContext::new(world, entity, target, motion.mode())
+                .ok_or(AnimationGraphError::InvalidRootMotionBasis)?,
+        )
+    } else {
+        None
+    };
+
+    let mut pose = Evaluation::new(world, entity, player, asset, root, scratch).evaluate(delta)?;
+    let motion = pose
+        .motion
+        .map_or_else(RootMotionDelta::default, Motion::delta);
+    let fields = player.bindings.with_pending(&scratch.pending_bindings);
+    scratch.restoring.clear();
+    for &index in &player.layer_only {
+        let field = fields.field(index);
+        if pose.covers(index, fields)
+            || (swapping && player.snapshot.contains(index))
+            || root.is_some_and(|root| {
+                root.extracts_full_pose(field.target, &field.component, &field.path)
+            })
+        {
+            continue;
+        }
+        let rest = field.rest()?;
+        if read_rest_property(world, field.target, &field.component, &field.path, rest).is_ok() {
+            pose.fields
+                .insert(index, Sample::new(rest.clone(), rest.clone(), None));
+            scratch.restoring.push(index);
+        }
+    }
+    let planar_owner = root
+        .filter(|root| root.keeps_owner_plane())
+        .and_then(|_| world.get::<Transform3d>(entity));
+    preserve_planar_pose(&mut pose, fields, entity, planar_owner);
+    let prepared = (|| {
+        let blend = if swapping {
+            // Validate the destination before the outgoing pose can hide a rejected write.
+            stage_pose(world, player, scratch, &pose)?;
+            let fields = player.bindings.with_pending(&scratch.pending_bindings);
+            DeadBlend::start(
+                world,
+                &mut pose,
+                fields,
+                &player.snapshot,
+                player.hot_reload_blend_duration,
+                root,
+            )?
+        } else if let Some(blend) = player.dead_blend.clone() {
+            blend.step(
+                world,
+                &mut pose,
+                player.bindings.with_pending(&scratch.pending_bindings),
+                delta,
+                root,
+            )?
+        } else {
+            None
+        };
+        if swapping || player.dead_blend.is_some() {
+            preserve_planar_pose(
+                &mut pose,
+                player.bindings.with_pending(&scratch.pending_bindings),
+                entity,
+                planar_owner,
+            );
+        }
+        let writes = stage_pose(world, player, scratch, &pose)?;
+        Ok(PreparedTick {
+            asset: asset.clone(),
+            motion,
+            writes,
+            delta,
+            installing,
+            swapping,
+            blend,
+            reload_error: navigation_error,
+        })
+    })();
+    scratch.poses.recycle(pose);
+    prepared
+}
+
+fn preserve_planar_pose(
+    pose: &mut Pose,
+    fields: super::super::pose::BindingFields<'_>,
+    entity: Entity,
+    owner: Option<&Transform3d>,
+) {
+    if let Some(owner) = owner {
+        for (&index, sample) in &mut pose.fields {
+            let field = fields.field(index);
+            if field.target == entity && field.component.as_str() == Transform3d::COMPONENT_ID {
+                preserve_owner_plane(owner, &field.path, &mut sample.value);
+            }
+        }
+    }
+}
+
+fn stage_pose(
+    world: &World,
+    player: &AnimationGraphPlayer,
+    scratch: &mut TickScratch,
+    pose: &Pose,
+) -> Result<Vec<CommitProperty>, EvalError> {
+    let fields = player.bindings.with_pending(&scratch.pending_bindings);
+    scratch.layer_only.clear();
+    scratch.deferred_restores.clear();
+    scratch.field_order.clear();
+    scratch.field_order.extend(pose.fields.keys().copied());
+    scratch
+        .field_order
+        .sort_unstable_by(|&a, &b| fields.field(a).key().cmp(&fields.field(b).key()));
+    let samples = scratch.field_order.iter().map(|&index| {
+        let field = fields.field(index);
+        PropertySample {
+            target: index,
+            component: &field.component,
+            path: &field.path,
+            value: Cow::Borrowed(&pose.fields[&index].value),
+        }
+    });
+    scratch.layer_only.extend(
+        scratch
+            .field_order
+            .iter()
+            .copied()
+            .filter(|index| pose.fields[index].uses_rest),
+    );
+    let writes = stage_properties(
+        world,
+        samples,
+        |_, index| Ok(Some(fields.field(index).target)),
+        |index| {
+            if scratch.restoring.contains(&index) {
+                // An inactive layer can restore after hydration while the base keeps playing.
+                scratch.layer_only.push(index);
+                scratch.deferred_restores.push(index);
+                true
+            } else {
+                false
+            }
+        },
+    )?
+    .ok_or(EvalError::Pending)?;
+    scratch.samples.clear();
+    scratch.samples.extend(
+        scratch
+            .field_order
+            .iter()
+            .filter(|&&index| {
+                let field = fields.field(index);
+                !scratch.deferred_restores.contains(&index)
+                    && !nara_scene::cooked::skipped_component(world, field.target, &field.component)
+            })
+            .map(|&index| (index, pose.fields[&index].value.clone())),
+    );
+    Ok(writes)
+}

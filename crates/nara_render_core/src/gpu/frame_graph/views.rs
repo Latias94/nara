@@ -1,0 +1,308 @@
+use super::*;
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn declare_views(
+    world: &World,
+    frame: &RenderInput,
+    device: &wgpu::Device,
+    target_format: wgpu::TextureFormat,
+    linear: bool,
+    passes: &RenderPassRegistry,
+    effects: &[EffectCandidate],
+    shared_consumers: &[Vec<&'static str>],
+    (target_consumers, submission): (&[&'static str], Option<&SubmissionPlan>),
+) -> Result<DeclaredViews, WgpuRenderError> {
+    let packet = frame.packet();
+    let canvas = packet.world_canvas();
+    let extent = canvas.map_or(packet.target().extent(), |canvas| canvas.extent());
+    let scene_format = if linear {
+        SceneComposite::FORMAT
+    } else if canvas.is_some() {
+        WgpuImageOutput::FORMAT
+    } else {
+        target_format
+    };
+    let mut graph = RenderGraph::new();
+    let mut shared_transients = Vec::new();
+    let mut view_keys = Vec::new();
+    let mut submission_textures = Vec::new();
+    let mut history = Vec::new();
+    let output = graph.import("target.color");
+    let scene = if linear || canvas.is_some() {
+        graph.transient(
+            "scene.color",
+            PooledTextureDescriptor::target(extent, scene_format),
+        )
+    } else {
+        output
+    };
+    let mut color = scene;
+    let mut last = None;
+    let full_clear = matches!(packet.views(), [view] if !matches!(view.load, ViewLoadOp::Load)
+        && Some(view.viewport) == crate::ViewportRect::from_extent(extent));
+    if packet.views().is_empty() || linear && !full_clear {
+        color = graph.next_version(color);
+        last = Some(graph.add_pass(
+            PassId("nara.clear"),
+            if packet.views().is_empty() {
+                FrameNode::Clear(None)
+            } else {
+                FrameNode::ClearTransparent
+            },
+            &[],
+            &[color],
+            &[],
+        ));
+    }
+    let mut pipeline_view_counts = HashMap::new();
+    let mut has_scoped_effect = false;
+    for (index, view) in packet.views().iter().enumerate() {
+        let settings = frame.camera_post_process(index);
+        let scoped = effects.iter().filter(|effect| effect.view == Some(index));
+        let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
+        let isolated = enabled && linear;
+        let previous = color;
+        let viewport = view.viewport;
+        let replaces_raster = !matches!(view.load, ViewLoadOp::Load)
+            && Some(viewport) == crate::ViewportRect::from_extent(extent);
+        if isolated && !replaces_raster && matches!(view.load, ViewLoadOp::Clear(_)) {
+            color = graph.next_version(color);
+            last = Some(graph.add_pass(
+                PassId("nara.view.clear"),
+                FrameNode::Clear(Some(index)),
+                &[],
+                &[color],
+                last.as_slice(),
+            ));
+        }
+        let raster = if isolated && !full_clear {
+            graph.transient(
+                "post.camera",
+                PooledTextureDescriptor::target(extent, scene_format),
+            )
+        } else {
+            color
+        };
+        let seed = isolated && !full_clear && !matches!(view.load, ViewLoadOp::Clear(_));
+        if seed {
+            last = Some(graph.add_pass(
+                PassId("nara.view.layer_clear"),
+                FrameNode::ClearTransparent,
+                &[],
+                &[raster],
+                last.as_slice(),
+            ));
+        }
+        // Plan against an independent layer. Load still means source-over when the layer
+        // rejoins the display raster, including when camera viewports overlap.
+        let view_graph = declare_one_view(
+            &mut graph,
+            &mut shared_transients,
+            &mut view_keys,
+            &mut pipeline_view_counts,
+            ViewDescription {
+                world,
+                packet,
+                device,
+                extent,
+                scene_format,
+                passes,
+                index,
+                view,
+                shared_consumers: &shared_consumers[index],
+                target_consumers,
+                effects,
+                history: &mut history,
+                submission,
+                submission_textures: &mut submission_textures,
+                isolated,
+                color: raster,
+                last,
+            },
+        )?;
+        if isolated {
+            let mut chain = PostChain {
+                graph: &mut graph,
+                extent,
+                view: Some(index),
+                color: view_graph.0,
+                last: view_graph.1,
+            };
+            let planned = scoped
+                .filter(|effect| effect.stage != PostProcessStage::BeforeTransparent)
+                .map(|effect| {
+                    let planned = effect.resolve(&shared_transients)?;
+                    if planned.is_some() {
+                        history.extend(effect.history.clone());
+                    }
+                    Ok::<_, WgpuRenderError>(planned)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let planned: Vec<_> = planned.into_iter().flatten().collect();
+            has_scoped_effect |= !planned.is_empty();
+            if settings.bloom.is_some() && view.dimension() == crate::ViewDimension::ThreeD {
+                history.push(history_group(
+                    packet,
+                    view.id,
+                    [crate::gpu::post_process::bloom::history_texture(
+                        viewport.extent(),
+                    )],
+                    false,
+                ));
+            }
+            let direct_output = (replaces_raster && packet.views().len() == 1).then_some(output);
+            chain.camera(
+                settings,
+                &planned,
+                viewport.extent(),
+                shared_resource(&shared_transients, VELOCITY_LABEL, Some(index)),
+                direct_output,
+            );
+            (color, last) = if replaces_raster {
+                (chain.color, chain.last)
+            } else {
+                let base = if matches!(view.load, ViewLoadOp::Clear(_)) {
+                    color
+                } else {
+                    previous
+                };
+                let merged = chain.graph.next_version(base);
+                let merge = chain.graph.add_pass(
+                    PassId("nara.post.camera_composite"),
+                    FrameNode::PostProcess {
+                        step: PostProcessStep::MergeView {
+                            blend: matches!(view.load, ViewLoadOp::Load),
+                        },
+                        view: Some(index),
+                    },
+                    &[chain.color, base],
+                    &[merged],
+                    chain.last.as_slice(),
+                );
+                (merged, Some(merge))
+            };
+        } else {
+            (color, last) = view_graph;
+        }
+    }
+    Ok(DeclaredViews {
+        graph,
+        shared_transients,
+        view_keys,
+        submission_textures,
+        scene,
+        output,
+        color,
+        last,
+        has_scoped_effect,
+        history,
+    })
+}
+
+struct ViewDescription<'a> {
+    world: &'a World,
+    packet: &'a RenderFramePacket,
+    device: &'a wgpu::Device,
+    extent: Extent2d,
+    scene_format: wgpu::TextureFormat,
+    passes: &'a RenderPassRegistry,
+    index: usize,
+    view: &'a crate::ExtractedView,
+    shared_consumers: &'a [&'static str],
+    target_consumers: &'a [&'static str],
+    effects: &'a [EffectCandidate],
+    history: &'a mut Vec<HistoryGroup>,
+    submission: Option<&'a SubmissionPlan>,
+    submission_textures: &'a mut Vec<(GraphResourceKey, ResourceId)>,
+    isolated: bool,
+    color: ResourceId,
+    last: Option<PassIndex>,
+}
+
+fn declare_one_view(
+    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    shared_transients: &mut Vec<SharedTransient>,
+    view_keys: &mut Vec<GraphResourceKey>,
+    pipeline_view_counts: &mut HashMap<ViewPipelineId, usize>,
+    description: ViewDescription<'_>,
+) -> Result<(ResourceId, Option<PassIndex>), WgpuRenderError> {
+    let ViewDescription {
+        world,
+        packet,
+        device,
+        extent,
+        scene_format,
+        passes,
+        index,
+        view,
+        shared_consumers,
+        target_consumers,
+        effects,
+        history,
+        submission,
+        submission_textures,
+        isolated,
+        color,
+        last,
+    } = description;
+    let pipeline = view.pipeline(world);
+    let pipeline_view_index = pipeline_view_counts.entry(pipeline).or_insert(0);
+    let mut view_graph = ViewGraph {
+        graph,
+        shared_transients,
+        shared_consumers,
+        target_consumers,
+        effects,
+        history,
+        submission,
+        submission_textures,
+        packet,
+        isolated,
+        scene: color,
+        device,
+        extent,
+        format: scene_format,
+        view: index,
+        pipeline,
+        pipeline_view_index: *pipeline_view_index,
+        keys: view_keys,
+        invalid_bindings: false,
+        color,
+        replaced_scene: false,
+        depth: None,
+        last,
+        has_overlays: passes.view_overlays(view.dimension()).next().is_some(),
+        final_color_reads: Vec::new(),
+    };
+    *pipeline_view_index += 1;
+    if let Some(pass) = passes.view_renderer(pipeline) {
+        pass.plan(&mut view_graph, view)?;
+    } else if pipeline != ViewPipelineId::for_dimension(view.dimension()) {
+        return Err(WgpuRenderError::InvalidTarget(
+            "camera selected an unregistered view pipeline",
+        ));
+    } else if matches!(
+        view.load,
+        ViewLoadOp::Clear(_) | ViewLoadOp::ClearViewport(_)
+    ) {
+        view_graph.clear(matches!(view.load, ViewLoadOp::ClearViewport(_)));
+    }
+    if view_graph.replaced_scene {
+        return Err(WgpuRenderError::InvalidTarget(
+            "view pass replaced scene color with an unrelated resource",
+        ));
+    }
+    for (overlay, id, pass) in passes.view_overlays(view.dimension()) {
+        let scratch = pass.scratch_textures(world, packet, extent, scene_format);
+        view_graph.overlay(overlay, id, &scratch);
+    }
+    for (id, step) in std::mem::take(&mut view_graph.final_color_reads) {
+        view_graph.add_pass(id, step, &[view_graph.scene_color()], &[]);
+    }
+    if view_graph.invalid_bindings {
+        return Err(WgpuRenderError::InvalidTarget(
+            "duplicate texture key in a view pass",
+        ));
+    }
+    Ok((view_graph.color, view_graph.last))
+}
