@@ -8,6 +8,7 @@ mod modeling;
 mod motor;
 mod one_way_and_areas;
 mod platformer;
+mod soak;
 mod stateless_character;
 mod stateless_geometry;
 mod stateless_scene;
