@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use nara_asset::{
     AssetAppExt, AssetPlugin, RuntimeAssetSource,
@@ -551,15 +554,20 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
     let mut previous = None;
     for cycle in 1..=3 {
         teleport(&mut app, a, 1.);
-        for _ in 0..32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let current = loop {
             advance(&mut app, 1);
-            if instance(&app).is_some_and(|i| {
+            if let Some(current) = instance(&app).filter(|&i| {
                 app.world().resource::<SceneManager>().state(i) == Some(&SceneLoadState::Ready)
             }) {
-                break;
+                break current;
             }
-        }
-        let current = instance(&app).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "partition cycle {cycle} did not settle to Ready"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
         assert_ne!(Some(current), previous);
         previous = Some(current);
         assert_eq!(
