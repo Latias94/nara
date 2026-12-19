@@ -53,6 +53,7 @@ fn setup() -> (App, AssetId) {
         [(scene, NpakEntryKind::Scene)],
     ))
     .unwrap();
+    app.initialize_simulation().unwrap();
     (app, scene)
 }
 
