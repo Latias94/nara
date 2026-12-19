@@ -196,7 +196,13 @@ fn parse_args(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn main() -> DemoResult {
+#[path = "../common/web_entry.rs"]
+mod web_entry;
+#[cfg(target_arch = "wasm32")]
+web_entry::web_entry!(interactive());
+
+#[cfg(target_arch = "wasm32")]
+fn interactive() -> DemoResult {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new("Tideport | The Last Train"))?;
     install_app(&mut app, RenderTarget::PrimaryWindow, true)?;
