@@ -30,10 +30,11 @@ same project in a lightweight native editor.
 - **Qualify every target with evidence.** Develop for Windows, Linux, macOS, and WebGPU browsers,
   backing release claims with automated replay, visual capture, and platform verification records.
 
-## Delivery through Wave 72
+## Delivery through Wave 79
 
-Nara aligns with Fret `a7ab216a`, Dockspace `0.8.0` and Baozi `0.2.2` on Rust `1.100.0`
-and one crates.io `wgpu = "=30.0.2"` identity per lockfile.
+The Wave 79 integration targets Fret `7dce43bf` (Plans 47 and 48), Dockspace `0.9.0`,
+Dopesheet `0.3.0` and Baozi `0.2.2` on Rust `1.100.0` with one crates.io
+`wgpu = "=30.0.2"` identity per lockfile.
 
 - **Shipping and simulation.** `ExportPreset` resolves to `ResolvedExportProfile` through
   cook and export. Cooked `NM3S` custom 3D shaders load without runtime reflection.
@@ -51,6 +52,12 @@ and one crates.io `wgpu = "=30.0.2"` identity per lockfile.
   `StandardMaterial3d` surface detail and `nara_audio::MusicDeck` support changing conditions
   in a scene. Compare `ghibli_seasons` and `tideport` against their own fixed-hardware
   baselines using frame times and `nara_shot` SSIM, PSNR and image heatmaps.
+
+| Waves | What developers can now do |
+| --- | --- |
+| 74–75 | Run cancellable editor jobs, audit rollback admission against fixed checkpoints, plan schema migrations and track asset readiness across dependencies. |
+| 76–77 | Extend panels and Inspector fields through public APIs, as the Loot plugin demonstrates. Preview scene reload impact per instance, layer settings and freeze extracted render data before GPU preparation. |
+| 78–79 | Exercise rollback, transparent rendering and save continuity in the Gallery with `rollback_arena_2d`, `lantern_citadel_3d` and `tideport`. The Wave 78B/78C audit guided fixes to the editor, runtime, asset handling, rendering and save migration. |
 
 ## Measures
 

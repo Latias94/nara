@@ -1015,3 +1015,85 @@ fn selection_mask_3d_pass_tracks_skin_and_charges_native_work() {
         .insert(nara_render_3d::CameraEntityExclusions3d([selected].into()));
     assert!(draw(&world, 3).0.iter().all(|p| p[0] == 0));
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn selection_cutouts_discard_both_occluder_depth_and_selected_coverage() {
+    let gpu = request_gpu();
+    let mut world = World::new();
+    let camera = world
+        .spawn((
+            Camera3d::default().with_projection(Projection3d::Orthographic {
+                viewport_height: 2.0,
+                near: 0.1,
+                far: 10.0,
+            }),
+            Transform3d::from_xyz(0.0, 0.0, 3.0),
+        ))
+        .id();
+    let rear = world
+        .spawn(solid_quad(
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Color::WHITE,
+        ))
+        .id();
+    let fence = quad(
+        Vec3::new(-1.0, -1.0, 1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        MeshAttributes {
+            tex_coords_1: Some(QUAD_UVS.to_vec()),
+            ..Default::default()
+        },
+    );
+    let texture = TextureBinding3d {
+        uv_set: TextureUvSet::Uv1,
+        uv_transform: UvTransform2d {
+            offset: Vec2::X,
+            scale: Vec2::new(-1.0, 1.0),
+            rotation: 0.0,
+        },
+        ..half_coverage_texture(&mut world)
+    };
+    let mode = AlphaMode::Mask { cutoff: 0.5 };
+    let masked = |color| unlit(color, Some(texture.clone()), mode);
+    let front = world.spawn((fence, masked(Color::BLACK))).id();
+    propagate_scene(&mut world);
+    let image = image_target(Extent2d::new(32, 32).unwrap())
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_overlay(
+            OUTLINE,
+            nara_render_3d::SelectionMask3dPass::from_materials(image.image(), camera, |mesh| {
+                mesh.material
+                    .as_ref()
+                    .is_some_and(|base| base.descriptor().base_color.r > 0.5)
+            }),
+        )
+        .unwrap();
+    let views = ExtractedViews::default();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut draw = |world: &World, index| {
+        let mut frame = RenderFrameBuilder::new(source, index, &views);
+        frame.add_image(image);
+        let rendered = renderer
+            .render_frame(world, &frame.build().unwrap(), &[])
+            .unwrap();
+        let pixels = read_image(&gpu, &rendered.images[0].1);
+        renderer.check_errors().unwrap();
+        [pixels[16 * 32 + 8][0], pixels[16 * 32 + 24][0]]
+    };
+    // Mirrored UV1 puts the hole on the left. Swap selection without moving either mesh.
+    assert_eq!(draw(&world, 1), [255, 0]);
+    world
+        .entity_mut(rear)
+        .insert(unlit(Color::BLACK, None, AlphaMode::Opaque));
+    world.entity_mut(front).insert(masked(Color::WHITE));
+    assert_eq!(draw(&world, 2), [0, 255]);
+    world
+        .entity_mut(front)
+        .insert(masked(Color::rgba(1.0, 1.0, 1.0, 0.25)));
+    assert_eq!(draw(&world, 3), [0, 0]);
+}
