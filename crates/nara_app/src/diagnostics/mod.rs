@@ -1,5 +1,8 @@
 //! Routes runtime diagnostics to the configured tracing subscriber.
 
+mod correlation;
+
+pub use correlation::{DiagnosticCorrelation, DiagnosticCorrelator};
 pub use nara_core::diagnostics::*;
 use nara_core::{Diagnostic, DiagnosticSeverity};
 use nara_ecs::bevy_ecs::{

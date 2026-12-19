@@ -1,6 +1,9 @@
 //! Stamped inspection and reliable writes for live bridge sessions.
 
-use std::{collections::VecDeque, io};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+};
 
 use nara_core::{AssetId, DocumentId};
 use nara_ecs::{Messages, Resource, bevy_ecs::message::MessageCursor};
@@ -8,8 +11,10 @@ use nara_reflect::{
     RuntimeAccessError::*,
     runtime_wire::{decode_json_seed, encode_json_to_writer},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use thiserror::Error;
+
+pub(crate) mod atomic;
 
 use crate::SceneEvent;
 
@@ -133,6 +138,10 @@ pub struct LiveCapabilities {
     pub supported_fence_checks: Vec<FenceCheck>,
     pub idempotency_window_capacity: u32,
     pub max_reliable_callers: u32,
+    #[serde(default)]
+    pub supports_field_versions: bool,
+    #[serde(default)]
+    pub supports_atomic_multi_field_write: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,22 +154,68 @@ pub struct OperationKey {
     pub request_digest: [u8; 32],
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FencedWrite {
     pub operation: RuntimeOp,
     /// Requires read access to the field and applies only to `WriteField`.
     #[serde(default, deserialize_with = "wire::deserialize_option_component_value")]
     pub expected_value: Option<ComponentValue>,
+    /// Session-local version returned by a live field read. Initially zero.
+    #[serde(default)]
+    pub expected_field_version: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Preserve the original JSON digest for callers omitting the optional guards.
+// Postcard requires every positional field, even when its value is None.
+impl Serialize for FencedWrite {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let extended = !serializer.is_human_readable() || self.expected_field_version.is_some();
+        let mut record = serializer.serialize_struct("FencedWrite", 2 + usize::from(extended))?;
+        record.serialize_field("operation", &self.operation)?;
+        record.serialize_field("expected_value", &self.expected_value)?;
+        if extended {
+            record.serialize_field("expected_field_version", &self.expected_field_version)?;
+        }
+        record.end()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveWriteAtomicity {
+    /// Commit the successful prefix, stopping at the first failure.
+    #[default]
+    Batch,
+    /// Check all field guards against the initial sample and publish the complete edit together.
+    AllOrNothing,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReliableWritePayload {
     pub fence: LiveFence,
     pub expected_revision: Option<u64>,
     #[serde(deserialize_with = "deserialize_writes")]
     pub operations: Vec<FencedWrite>,
+    #[serde(default)]
+    pub atomicity: LiveWriteAtomicity,
+}
+
+impl Serialize for ReliableWritePayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let extended =
+            !serializer.is_human_readable() || self.atomicity != LiveWriteAtomicity::Batch;
+        let mut record =
+            serializer.serialize_struct("ReliableWritePayload", 3 + usize::from(extended))?;
+        record.serialize_field("fence", &self.fence)?;
+        record.serialize_field("expected_revision", &self.expected_revision)?;
+        record.serialize_field("operations", &self.operations)?;
+        if extended {
+            record.serialize_field("atomicity", &self.atomicity)?;
+        }
+        record.end()
+    }
 }
 
 fn deserialize_writes<'de, D: serde::Deserializer<'de>>(
@@ -229,6 +284,8 @@ pub enum LiveBridgeResponse {
         stamp: LiveSampleStamp,
         #[serde(deserialize_with = "wire::deserialize_component_value")]
         value: ComponentValue,
+        #[serde(default)]
+        field_version: u64,
     },
     Receipt(ReliableWriteReceipt),
     OperationStatus(OperationStatus),
@@ -299,7 +356,7 @@ pub enum LiveWriteError {
     ExpectedValueMismatch,
     #[error("this operation cannot be used as a reliable write")]
     UnsupportedOperation,
-    #[error("a value precondition requires a field write")]
+    #[error("a field precondition requires a field write")]
     InvalidPrecondition,
     #[error("the scene revision changed")]
     StaleRevision,
@@ -327,6 +384,10 @@ pub enum LiveWriteError {
     TooManyTransformTargets,
     #[error("the operation was rejected by the runtime bridge")]
     RuntimeRejected,
+    #[error("the field version changed")]
+    StaleFieldVersion,
+    #[error("atomic writes require a registered native scene component")]
+    MissingAtomicCodec,
 }
 
 impl From<RuntimeBridgeError> for LiveWriteError {
@@ -367,6 +428,102 @@ impl Default for LiveReceiptLimits {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FieldVersionKey {
+    target: LiveEntityAddress,
+    component: ComponentTypeId,
+    path: ComponentFieldPath,
+}
+
+// The live receipt resource is scoped out during reliable writes. Keep the counters
+// available to both that path and ordinary runtime batches in the same world.
+#[derive(Default, Resource)]
+struct FieldVersions(BTreeMap<FieldVersionKey, u64>);
+
+impl FieldVersionKey {
+    fn version(&self, world: &World) -> u64 {
+        let versions = &world.resource::<FieldVersions>().0;
+        // A parent write replaces its children, and a nested edit changes the
+        // enclosing value. Sibling fields keep independent versions.
+        let segments = self.path.segments();
+        let mut version = versions
+            .range(self.clone()..)
+            .take_while(|(key, _)| {
+                key.target == self.target
+                    && key.component == self.component
+                    && key.path.segments().starts_with(segments)
+            })
+            .fold(0_u64, |sum, (_, count)| sum.saturating_add(*count));
+        for depth in 1..segments.len() {
+            let parent = Self {
+                target: self.target,
+                component: self.component.clone(),
+                path: ComponentFieldPath::new(segments[..depth].iter().cloned()),
+            };
+            if let Some(count) = versions.get(&parent) {
+                version = version.saturating_add(*count);
+            }
+        }
+        version
+    }
+
+    fn check(
+        &self,
+        world: &World,
+        expected_version: Option<u64>,
+        expected_value: Option<&ComponentValue>,
+    ) -> Result<(), LiveWriteError> {
+        if expected_version.is_some_and(|expected| expected != self.version(world)) {
+            return Err(LiveWriteError::StaleFieldVersion);
+        }
+        if let Some(expected) = expected_value
+            && !same_value(
+                &read_field(world, self.target, &self.component, &self.path)?,
+                expected,
+            )
+        {
+            return Err(LiveWriteError::ExpectedValueMismatch);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn record_field_write(
+    world: &mut World,
+    target: LiveEntityAddress,
+    component: ComponentTypeId,
+    path: ComponentFieldPath,
+) {
+    if let Some(mut versions) = world.get_resource_mut::<FieldVersions>() {
+        let version = versions
+            .0
+            .entry(FieldVersionKey {
+                target,
+                component,
+                path,
+            })
+            .or_default();
+        *version = version.saturating_add(1);
+    }
+}
+
+pub(super) fn record_transform_writes(
+    world: &mut World,
+    targets: &[LiveEntityAddress],
+    component: &ComponentTypeId,
+    fields: [&str; 3],
+) {
+    if !world.contains_resource::<FieldVersions>() {
+        return;
+    }
+    let paths = fields.map(|field| ComponentFieldPath::from_fields([field]));
+    for &target in targets {
+        for path in &paths {
+            record_field_write(world, target, component.clone(), path.clone());
+        }
+    }
+}
+
 #[derive(Debug, Resource)]
 struct LiveSession {
     epoch: u64,
@@ -399,6 +556,7 @@ impl RuntimeBridgeSession {
         let activation_cursor = world
             .get_resource::<Messages<SceneEvent>>()
             .map_or_else(MessageCursor::default, Messages::get_cursor_current);
+        world.insert_resource(FieldVersions::default());
         world.insert_resource(LiveSession {
             epoch,
             world: world.id(),
@@ -575,6 +733,8 @@ fn dispatch(
                 ],
                 idempotency_window_capacity: live.capacity as u32,
                 max_reliable_callers: MAX_CALLERS as u32,
+                supports_field_versions: true,
+                supports_atomic_multi_field_write: true,
             })
         }
         LiveBridgeRequest::ReadField {
@@ -591,7 +751,17 @@ fn dispatch(
             let value = budget
                 .reserve_value(&value)
                 .map_err(|_| LiveBridgeError::ResponseUnavailable)?;
-            LiveBridgeResponse::Field { stamp, value }
+            let field_version = FieldVersionKey {
+                target,
+                component,
+                path,
+            }
+            .version(world);
+            LiveBridgeResponse::Field {
+                stamp,
+                value,
+                field_version,
+            }
         }
         LiveBridgeRequest::LookupOperationStatus(key) => {
             LiveBridgeResponse::OperationStatus(live.lookup(key))
@@ -665,30 +835,48 @@ fn write_batch(
         failed_op: None,
         unattempted_suffix: 0,
     };
-    let fence_result = payload.fence.check(stamp);
+    let check = |world: &World| {
+        payload.fence.check(stamp)?;
+        if payload
+            .expected_revision
+            .is_some_and(|expected| expected != revision(world))
+        {
+            return Err(LiveWriteError::StaleRevision);
+        }
+        Ok(())
+    };
     let mut mutated = false;
-    for (index, write) in payload.operations.into_iter().enumerate() {
-        let result = fence_result.and_then(|()| {
-            if payload
-                .expected_revision
-                .is_some_and(|expected| expected != revision(world))
-            {
-                return Err(LiveWriteError::StaleRevision);
-            }
-            apply_write(world, limits, write)
-        });
-        match result {
-            Ok(changed) => mutated |= changed,
-            Err(error) => {
-                receipt.failed_op = Some(FailedWrite {
-                    index: index as u32,
-                    error,
-                });
-                receipt.unattempted_suffix = (count - index - 1) as u32;
-                break;
+    match payload.atomicity {
+        LiveWriteAtomicity::Batch => {
+            for (index, write) in payload.operations.into_iter().enumerate() {
+                match check(world).and_then(|()| apply_write(world, limits, write)) {
+                    Ok(changed) => mutated |= changed,
+                    Err(error) => {
+                        receipt.failed_op = Some(FailedWrite {
+                            index: index as u32,
+                            error,
+                        });
+                        break;
+                    }
+                }
+                receipt.committed_prefix += 1;
             }
         }
-        receipt.committed_prefix += 1;
+        LiveWriteAtomicity::AllOrNothing => {
+            match check(world)
+                .map_err(|error| FailedWrite { index: 0, error })
+                .and_then(|()| atomic::commit(world, payload.operations))
+            {
+                Ok(changed) => {
+                    mutated = changed;
+                    receipt.committed_prefix = count as u32;
+                }
+                Err(failure) => receipt.failed_op = Some(failure),
+            }
+        }
+    }
+    if let Some(failure) = receipt.failed_op {
+        receipt.unattempted_suffix = count as u32 - failure.index - 1;
     }
     if live.receipts.len() == live.capacity {
         live.receipts.pop_front();
@@ -711,18 +899,23 @@ fn apply_write(
             path,
             ..
         } => {
-            if let Some(expected) = write.expected_value
-                && !same_value(&read_field(world, *target, component, path)?, &expected)
-            {
-                return Err(LiveWriteError::ExpectedValueMismatch);
-            }
             written_entity = Some(resolve(world, *target)?);
+            FieldVersionKey {
+                target: *target,
+                component: component.clone(),
+                path: path.clone(),
+            }
+            .check(
+                world,
+                write.expected_field_version,
+                write.expected_value.as_ref(),
+            )?;
         }
         RuntimeOp::InsertComponent { .. }
         | RuntimeOp::RemoveComponent { .. }
         | RuntimeOp::WriteTransforms2d { .. }
         | RuntimeOp::WriteTransforms3d { .. } => {
-            if write.expected_value.is_some() {
+            if write.expected_value.is_some() || write.expected_field_version.is_some() {
                 return Err(LiveWriteError::InvalidPrecondition);
             }
         }

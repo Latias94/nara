@@ -39,6 +39,8 @@ mod scene;
 mod source;
 
 pub(super) struct Cooker {
+    pub(super) contracts: Option<super::ProductContractRegistry>,
+    target: super::ExportTarget,
     limits: CookPackLimits,
     tools: crate::external_importer::ToolRun,
     source: DirAssetSource,
@@ -106,6 +108,8 @@ impl Cooker {
             .flatten()
             .map(ImportCache::best_effort);
         Ok(Self {
+            contracts: None,
+            target: export.map_or(super::ExportTarget::Host, |plan| plan.target),
             source,
             limits: policy.limits,
             tools: session.tools.clone(),
@@ -136,6 +140,8 @@ impl Cooker {
         pinned_baked_scenes: &[AssetId],
     ) -> Self {
         Self {
+            contracts: index.contracts.clone(),
+            target: super::ExportTarget::Host,
             limits: CookPackLimits::default(),
             tools: Default::default(),
             source: index.directory().clone(),

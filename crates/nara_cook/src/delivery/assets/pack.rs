@@ -316,6 +316,20 @@ impl Cooker {
                         if product_ref != reference {
                             walk.schedule(product_ref, Some(reference));
                         }
+                        // Both cache hits and fresh imports pass here before metadata shortcuts.
+                        if let Some(contracts) = &self.contracts
+                            && matches!(product.kind, NpakEntryKind::Custom(_))
+                        {
+                            contracts
+                                .validate_product(
+                                    source.record.path().as_str(),
+                                    product_ref,
+                                    product.kind,
+                                    (!metadata_only).then_some(product.bytes.as_slice()),
+                                    self.target,
+                                )
+                                .map_err(|error| walk.locate(source.error(error), product_ref))?;
+                        }
                         if metadata_only
                             && matches!(
                                 product.kind,

@@ -7,6 +7,11 @@ pub mod cargo;
 pub mod check;
 #[cfg(feature = "delivery")]
 pub mod delivery;
+#[cfg(feature = "delivery")]
+pub use delivery::{
+    DeliveryImporters, ProductContract, ProductContractError, ProductContractRegistry,
+    ProductContractTarget, ProductPayloadValidator, ProductValidationOutcome,
+};
 pub mod diagnostics;
 #[cfg(feature = "delivery")]
 pub mod external_importer;

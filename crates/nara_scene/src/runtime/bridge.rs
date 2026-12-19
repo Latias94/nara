@@ -656,6 +656,8 @@ fn execute_operation(
             value,
         } => {
             capabilities.write_field(world, resolve(world, target)?, &component, &path, value)?;
+            #[cfg(feature = "serde")]
+            live::record_field_write(world, target, component, path);
             RuntimeOpResult::Written
         }
         RuntimeOp::InsertComponent {

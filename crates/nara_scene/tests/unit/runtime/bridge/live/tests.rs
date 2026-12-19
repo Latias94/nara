@@ -80,7 +80,35 @@ impl Fixture {
                 value: ComponentValue::f64(value).unwrap(),
             },
             expected_value: expected.map(|value| ComponentValue::f64(value).unwrap()),
+            expected_field_version: None,
         }
+    }
+
+    fn field(&mut self, path: &str) -> (ComponentValue, u64) {
+        let response = self.send(LiveBridgeRequest::ReadField {
+            session_epoch: self.stamp.session_epoch,
+            target: self.target,
+            component: ComponentTypeId::new(Transform2d::COMPONENT_ID),
+            path: path.parse().unwrap(),
+        });
+        let LiveBridgeResponse::Field {
+            value,
+            field_version,
+            ..
+        } = response
+        else {
+            panic!("expected field, got {response:?}");
+        };
+        (value, field_version)
+    }
+
+    fn write_y(&self, value: f64) -> FencedWrite {
+        let mut write = self.write(value, Some(20.0));
+        let RuntimeOp::WriteField { path, .. } = &mut write.operation else {
+            unreachable!()
+        };
+        *path = "translation.y".parse().unwrap();
+        write
     }
 
     fn batch(&self, id: u64, fence: LiveFence, operations: Vec<FencedWrite>) -> ReliableWriteBatch {
@@ -88,6 +116,7 @@ impl Fixture {
             fence,
             expected_revision: None,
             operations,
+            atomicity: LiveWriteAtomicity::Batch,
         };
         ReliableWriteBatch {
             key: OperationKey {
@@ -98,6 +127,13 @@ impl Fixture {
             },
             payload,
         }
+    }
+
+    fn atomic(&self, id: u64, operations: Vec<FencedWrite>) -> ReliableWriteBatch {
+        let mut batch = self.batch(id, self.stamp.into(), operations);
+        batch.payload.atomicity = LiveWriteAtomicity::AllOrNothing;
+        batch.key.request_digest = batch.payload.digest().unwrap();
+        batch
     }
 
     fn receipt(&mut self, batch: ReliableWriteBatch) -> ReliableWriteReceipt {
@@ -130,6 +166,8 @@ fn discovers_grants_actions_caps_and_the_current_stamp_on_json() {
         panic!("expected capabilities");
     };
     assert_eq!(capabilities.protocol_version, LIVE_BRIDGE_PROTOCOL_VERSION);
+    assert!(capabilities.supports_field_versions);
+    assert!(capabilities.supports_atomic_multi_field_write);
     assert_eq!(capabilities.stamp, fixture.stamp);
     assert_eq!(
         capabilities.main_scene.unwrap().instance,
@@ -204,6 +242,250 @@ fn every_stale_fence_and_expected_value_rejects_without_mutation() {
         assert_eq!(receipt.failed_op, Some(FailedWrite { index: 0, error }));
         assert_eq!(fixture.position(), 1.0);
     }
+}
+
+#[test]
+fn field_version_catches_reverted_values_without_a_topology_change() {
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let topology = revision(fixture.app.world_mut().unwrap());
+    let (initial, version) = fixture.field("translation.x");
+    assert_eq!(version, 0);
+    let mut stale = fixture.write(99.0, Some(1.0));
+    stale.expected_field_version = Some(version);
+    let mut batch = fixture.batch(1, fixture.stamp.into(), vec![stale]);
+    batch.key.caller_id = 10;
+    batch.payload.expected_revision = Some(topology);
+    batch.key.request_digest = batch.payload.digest().unwrap();
+    let first = fixture.batch(
+        1,
+        fixture.stamp.into(),
+        vec![fixture.write(4.0, None), fixture.write(1.0, None)],
+    );
+    assert_eq!(fixture.receipt(first.clone()).committed_prefix, 2);
+    assert_eq!(fixture.receipt(first).committed_prefix, 2);
+    assert_eq!(fixture.field("translation.x"), (initial.clone(), 2));
+    assert_eq!(fixture.field("translation.y").1, 0);
+    assert_eq!(revision(fixture.app.world_mut().unwrap()), topology);
+    let receipt = fixture.receipt(batch);
+    assert_eq!(receipt.committed_prefix, 0);
+    assert_eq!(
+        receipt.failed_op,
+        Some(FailedWrite {
+            index: 0,
+            error: LiveWriteError::StaleFieldVersion
+        })
+    );
+    assert_eq!(fixture.field("translation.x"), (initial, 2));
+}
+
+#[test]
+fn atomic_second_field_rejection_preserves_the_first_value_version_and_change_tick() {
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let x = fixture.field("translation.x");
+    let y = fixture.field("translation.y");
+    let target = fixture.target;
+    let change_tick = |world: &World| {
+        world
+            .entity(resolve(world, target).unwrap())
+            .get_change_ticks::<Transform2d>()
+            .unwrap()
+            .changed
+    };
+    let original_tick = change_tick(fixture.app.world_mut().unwrap());
+    for (index, error) in [
+        LiveWriteError::StaleFieldVersion,
+        LiveWriteError::ExpectedValueMismatch,
+        LiveWriteError::Validation,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut second = fixture.write_y(5.0);
+        match error {
+            LiveWriteError::StaleFieldVersion => second.expected_field_version = Some(1),
+            LiveWriteError::ExpectedValueMismatch => {
+                second.expected_value = Some(ComponentValue::Null)
+            }
+            _ => {
+                let RuntimeOp::WriteField { value, .. } = &mut second.operation else {
+                    unreachable!()
+                };
+                *value = ComponentValue::Bool(true);
+            }
+        }
+        let batch = fixture.atomic(
+            index as u64 + 1,
+            vec![fixture.write(4.0, Some(1.0)), second],
+        );
+        let bytes = encode_json(&LiveBridgeRequest::ReliableWrite(batch.clone())).unwrap();
+        let (reply, changed) = execute_live_bridge_json_observed(
+            fixture.app.world_mut().unwrap(),
+            fixture.stamp,
+            &bytes,
+        )
+        .unwrap();
+        assert!(!changed);
+        let LiveBridgeResponse::Receipt(receipt) = decode_json(&reply).unwrap() else {
+            panic!("missing rejection")
+        };
+        assert_eq!(receipt.failed_op, Some(FailedWrite { index: 1, error }));
+        assert_eq!(receipt.committed_prefix, 0);
+        assert_eq!(fixture.receipt(batch), receipt);
+        assert_eq!(fixture.field("translation.x"), x);
+        assert_eq!(fixture.field("translation.y"), y);
+        assert_eq!(change_tick(fixture.app.world_mut().unwrap()), original_tick);
+    }
+}
+
+#[test]
+fn atomic_nested_fields_commit_together_and_replay_once() {
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let mut first = fixture.write(4.0, Some(1.0));
+    first.expected_field_version = Some(0);
+    let batch = fixture.atomic(1, vec![first, fixture.write_y(5.0)]);
+    let mut downgraded = batch.clone();
+    downgraded.payload.atomicity = LiveWriteAtomicity::Batch;
+    assert_eq!(
+        fixture.send(LiveBridgeRequest::ReliableWrite(downgraded)),
+        LiveBridgeResponse::Error(LiveBridgeError::DigestMismatch)
+    );
+    let receipt = fixture.receipt(batch.clone());
+    assert_eq!(receipt.committed_prefix, 2);
+    assert_eq!(receipt.failed_op, None);
+    assert_eq!(fixture.receipt(batch), receipt);
+    assert_eq!(
+        fixture.field("translation.x"),
+        (ComponentValue::f64(4.0).unwrap(), 1)
+    );
+    assert_eq!(
+        fixture.field("translation.y"),
+        (ComponentValue::f64(5.0).unwrap(), 1)
+    );
+}
+
+#[test]
+fn atomic_preflight_requires_each_write_grant_and_live_component() {
+    use crate::spatial::Transform3d;
+
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Transform2d>(
+        RuntimeComponentPermissions::write_fields(["translation.x".parse().unwrap()])
+            .with_read(nara_reflect::FieldScope::All),
+    )
+    .unwrap();
+    caps.register::<Transform3d>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    fixture.app.world_mut().unwrap().insert_resource(caps);
+    let denied = fixture.write_y(3.0);
+    let mut absent = fixture.write(4.0, None);
+    let RuntimeOp::WriteField { component, .. } = &mut absent.operation else {
+        unreachable!()
+    };
+    *component = ComponentTypeId::new(Transform3d::COMPONENT_ID);
+    for (id, second, error) in [
+        (1, denied, LiveWriteError::Unauthorized),
+        (2, absent, LiveWriteError::MissingComponent),
+    ] {
+        let batch = fixture.atomic(id, vec![fixture.write(2.0, None), second]);
+        let receipt = fixture.receipt(batch);
+        assert_eq!(receipt.failed_op, Some(FailedWrite { index: 1, error }));
+        assert_eq!(receipt.committed_prefix, 0);
+        assert_eq!(
+            fixture.field("translation.x"),
+            (ComponentValue::f64(1.0).unwrap(), 0)
+        );
+    }
+}
+
+#[test]
+fn packed_writes_invalidate_nested_guards_and_no_op_writes_advance_versions() {
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let packed = FencedWrite {
+        operation: RuntimeOp::WriteTransforms2d {
+            targets: vec![fixture.target],
+            values: vec![2.0, 20.0, 0.0, 1.0, 1.0],
+        },
+        expected_value: None,
+        expected_field_version: None,
+    };
+    let mut stale = fixture.write(6.0, None);
+    stale.expected_field_version = Some(0);
+    let batch = fixture.batch(1, fixture.stamp.into(), vec![packed, stale]);
+    let receipt = fixture.receipt(batch);
+    assert_eq!(receipt.committed_prefix, 1);
+    assert_eq!(
+        receipt.failed_op,
+        Some(FailedWrite {
+            index: 1,
+            error: LiveWriteError::StaleFieldVersion
+        })
+    );
+    let mut same = fixture.write(2.0, Some(2.0));
+    same.expected_field_version = Some(1);
+    let no_op = fixture.atomic(2, vec![same]);
+    let (response, changed) = execute_live_bridge_observed(
+        fixture.app.world_mut().unwrap(),
+        fixture.stamp,
+        LiveBridgeRequest::ReliableWrite(no_op),
+    );
+    assert!(matches!(
+        response,
+        LiveBridgeResponse::Receipt(ReliableWriteReceipt {
+            committed_prefix: 1,
+            ..
+        })
+    ));
+    assert!(!changed);
+    assert_eq!(fixture.field("translation.x").1, 2);
+    assert_eq!(fixture.field("translation.y").1, 1);
+    assert_eq!(fixture.field("translation").1, 2);
+}
+
+#[test]
+fn ordinary_batch_commits_independently_and_advances_live_versions() {
+    use crate::bridge::{
+        RUNTIME_BRIDGE_PROTOCOL_VERSION, RuntimeBatchRequest, execute_runtime_batch,
+    };
+
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let mut missing = fixture.write(9.0, None).operation;
+    let RuntimeOp::WriteField { path, .. } = &mut missing else {
+        unreachable!()
+    };
+    *path = "missing".parse().unwrap();
+    let operations = vec![
+        fixture.write(3.0, None).operation,
+        missing,
+        fixture.write_y(5.0).operation,
+    ];
+    let world = fixture.app.world_mut().unwrap();
+    let session = RuntimeBridgeSession::open(world, RuntimeBridgeLimits::default()).unwrap();
+    let result = execute_runtime_batch(
+        world,
+        RuntimeBatchRequest {
+            protocol_version: RUNTIME_BRIDGE_PROTOCOL_VERSION,
+            session,
+            expected_revision: None,
+            operations,
+        },
+    );
+    assert!(matches!(
+        result.results.as_slice(),
+        [
+            RuntimeOpResult::Written,
+            RuntimeOpResult::Error(_),
+            RuntimeOpResult::Written
+        ]
+    ));
+    assert_eq!(
+        fixture.field("translation.x"),
+        (ComponentValue::f64(3.0).unwrap(), 1)
+    );
+    assert_eq!(
+        fixture.field("translation.y"),
+        (ComponentValue::f64(5.0).unwrap(), 1)
+    );
 }
 
 #[test]
@@ -440,6 +722,7 @@ fn postcard_bulk_digest_can_expand_past_the_json_transport_budget() {
             values: vec![1.234_567_8e-30; 5 * MAX_BULK_TRANSFORMS as usize],
         },
         expected_value: None,
+        expected_field_version: None,
     };
     let request = LiveBridgeRequest::ReliableWrite(fixture.batch(
         1,
@@ -490,6 +773,35 @@ fn postcard_bulk_digest_can_expand_past_the_json_transport_budget() {
             .0,
         expected
     );
+}
+
+#[cfg(feature = "postcard")]
+#[test]
+fn atomic_version_guards_round_trip_on_postcard() {
+    use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
+
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let mut second = fixture.write_y(3.0);
+    second.expected_field_version = Some(1);
+    let batch = fixture.atomic(1, vec![fixture.write(2.0, None), second]);
+    let request = LiveBridgeRequest::ReliableWrite(batch.clone());
+    let bytes = encode_postcard(&request).unwrap();
+    let response =
+        execute_live_bridge_postcard(fixture.app.world_mut().unwrap(), fixture.stamp, &bytes)
+            .unwrap();
+    let (response, []) = decode_postcard_prefix::<LiveBridgeResponse>(&response).unwrap() else {
+        panic!("trailing bytes in atomic receipt");
+    };
+    let receipt = fixture.receipt(batch);
+    assert_eq!(response, LiveBridgeResponse::Receipt(receipt));
+    assert_eq!(
+        receipt.failed_op,
+        Some(FailedWrite {
+            index: 1,
+            error: LiveWriteError::StaleFieldVersion
+        })
+    );
+    assert_eq!(fixture.field("translation.x").1, 0);
 }
 
 #[cfg(feature = "postcard")]

@@ -7,6 +7,8 @@ use nara_reflect::{
 };
 use nara_scene_data::components::{BuiltinComponentVisitor, visit_builtin_components};
 
+#[cfg(feature = "serde")]
+use crate::bridge::live::atomic;
 use crate::prefab_identity::visit_entity_references_mut;
 #[cfg(feature = "runtime")]
 use nara_reflect::{ComponentTypeId, SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
@@ -73,6 +75,8 @@ pub(crate) struct ComponentRegistration {
     native_type: std::any::TypeId,
     #[cfg(feature = "runtime")]
     properties: SchemaPropertyOps,
+    #[cfg(feature = "serde")]
+    prepare_field: atomic::PrepareField,
     #[cfg(feature = "runtime")]
     pub(crate) cached_schema:
         fn() -> Result<std::borrow::Cow<'static, TypeSchema>, ComponentCodecError>,
@@ -88,6 +92,8 @@ impl ComponentRegistration {
             native_type: std::any::TypeId::of::<T>(),
             #[cfg(feature = "runtime")]
             properties: SchemaPropertyOps::of::<T>(),
+            #[cfg(feature = "serde")]
+            prepare_field: atomic::prepare_field::<T>,
             #[cfg(feature = "runtime")]
             cached_schema: T::cached_type_schema,
         }
@@ -165,6 +171,8 @@ impl CookedRegistry {
                 decode: native.decode,
                 #[cfg(feature = "runtime")]
                 properties: native.properties,
+                #[cfg(feature = "serde")]
+                prepare_field: native.prepare_field,
             },
         ))
     }
@@ -255,6 +263,16 @@ impl CookedRegistry {
         let entry = self.entries.get(&wire::type_hash(id))?;
         (entry.component == id).then_some(entry.properties)
     }
+
+    #[cfg(feature = "serde")]
+    pub(crate) fn atomic_writer(
+        &self,
+        id: &ComponentTypeId,
+    ) -> Option<(&TypeSchema, atomic::PrepareField)> {
+        let id = id.as_str();
+        let entry = self.entries.get(&wire::type_hash(id))?;
+        (entry.component == id).then_some((entry.schema.as_ref(), entry.prepare_field))
+    }
 }
 
 impl BuiltinComponentVisitor for CookedRegistry {
@@ -283,6 +301,8 @@ pub(crate) struct Entry {
     decode: DecodeColumn,
     #[cfg(feature = "runtime")]
     properties: SchemaPropertyOps,
+    #[cfg(feature = "serde")]
+    prepare_field: atomic::PrepareField,
 }
 
 pub(super) trait ReadyColumn: Any {

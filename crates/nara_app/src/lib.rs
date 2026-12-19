@@ -35,8 +35,12 @@ pub use ambiguity::{
 };
 mod clocks;
 mod configuration;
+mod confirmed_effects;
+pub use confirmed_effects::{ConfirmedEffectQueue, ConfirmedEffectRecord};
 #[cfg(feature = "diagnostics")]
 pub mod diagnostics;
+#[cfg(feature = "diagnostics")]
+pub use diagnostics::{DiagnosticCorrelation, DiagnosticCorrelator};
 #[cfg(feature = "diagnostics")]
 pub use nara_core::diagnostics::*;
 mod drive;

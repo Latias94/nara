@@ -1,5 +1,155 @@
 use super::*;
 
+fn loot_contract() -> ProductContract {
+    ProductContract {
+        stable_kind: "sample.loot.table".into(),
+        tag: *b"LOOT",
+        version: 1,
+        supported_targets: vec![ProductContractTarget::Host],
+        validate_payload: std::sync::Arc::new(|bytes| {
+            if bytes == b"loot-v1" {
+                Ok(())
+            } else {
+                Err("invalid loot header".into())
+            }
+        }),
+    }
+}
+
+#[test]
+fn contracts_reject_collisions_and_distinguish_metadata_from_validated_bytes() {
+    let mut registry = ProductContractRegistry::default();
+    let contract = loot_contract();
+    let kind = contract.entry_kind();
+    let product = AssetProductRef::primary(ENTRY.parse().unwrap());
+    let validate = |registry: &ProductContractRegistry, kind, bytes: Option<&[u8]>| {
+        registry.validate_product(
+            "assets/reward.loot",
+            product,
+            kind,
+            bytes,
+            ExportTarget::Host,
+        )
+    };
+    assert!(matches!(
+        validate(&registry, kind, None),
+        Err(ProductContractError::Unregistered { .. })
+    ));
+    registry.register(contract.clone()).unwrap();
+    assert!(matches!(
+        registry.register(ProductContract {
+            stable_kind: "other.kind".into(),
+            ..contract.clone()
+        }),
+        Err(ProductContractError::DuplicateTag(_))
+    ));
+    assert!(matches!(
+        registry.register(ProductContract {
+            tag: *b"NEXT",
+            ..contract.clone()
+        }),
+        Err(ProductContractError::DuplicateStableKind(_))
+    ));
+    for kind in [kind, NpakEntryKind::custom(&contract.stable_kind).unwrap()] {
+        assert_eq!(
+            validate(&registry, kind, None).unwrap(),
+            ProductValidationOutcome::MetadataOnlyUnverified
+        );
+        assert_eq!(
+            validate(&registry, kind, Some(b"loot-v1")).unwrap(),
+            ProductValidationOutcome::FullContractVerified
+        );
+        assert!(matches!(
+            validate(&registry, kind, Some(b"")),
+            Err(ProductContractError::InvalidPayload { .. })
+        ));
+    }
+}
+
+#[cfg(feature = "web-export")]
+#[test]
+fn web_reader_diagnostic_identifies_the_source_product_and_contract() {
+    let mut registry = ProductContractRegistry::default();
+    let contract = loot_contract();
+    let kind = contract.entry_kind();
+    registry.register(contract).unwrap();
+    let product = AssetProductRef::primary(ENTRY.parse().unwrap());
+    let message = registry
+        .validate_product("assets/reward.loot", product, kind, None, ExportTarget::Web)
+        .unwrap_err()
+        .to_string();
+    for part in [
+        "assets/reward.loot",
+        ENTRY,
+        "sample.loot.table",
+        "LOOT",
+        "Web lacks reader",
+        "Host",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+}
+
+#[test]
+fn cached_custom_products_run_the_current_validator_before_publication() {
+    use nara_asset::ImportedBundle;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path();
+    fs::write(
+        project.join("nara.toml"),
+        format!("[project]\nname='Loot'\nversion='0.1.0'\n[delivery]\nassets=['{ENTRY}']\n"),
+    )
+    .unwrap();
+    let root = project.join("assets");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("reward.loot"), b"corrupt").unwrap();
+    fs::write(
+        root.join("reward.loot.meta"),
+        format!(r#"AssetMeta(id: "{ENTRY}", importer: "sample.loot", settings: ())"#),
+    )
+    .unwrap();
+    let kind = loot_contract().entry_kind();
+    let imports = Arc::new(AtomicUsize::new(0));
+    let calls = imports.clone();
+    let mut importers = default_importers().unwrap();
+    importers
+        .register_limited_adapter("sample.loot", "1", 1024, move |bytes, ctx| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                kind,
+                bytes.to_vec(),
+                vec![],
+            ))
+        })
+        .unwrap();
+    let cook = |importers: DeliveryImporters| {
+        cook_project_with_importers(
+            project,
+            ProjectTrust::Untrusted,
+            importers,
+            || false,
+            |_| {},
+        )
+    };
+    assert_eq!(cook(importers.clone().into()).unwrap().cache_misses, 1);
+    let mut registry = ProductContractRegistry::default();
+    registry.register(loot_contract()).unwrap();
+    let strict = || cook(registry.clone().with_importers(importers.clone()));
+    let error = strict().unwrap_err().to_string();
+    assert!(error.contains("invalid loot header"), "{error}");
+    assert_eq!(imports.load(Ordering::Relaxed), 1);
+    fs::write(root.join("reward.loot"), b"loot-v1").unwrap();
+    assert_eq!(strict().unwrap().cache_misses, 1);
+    assert_eq!(strict().unwrap().cache_hits, 1);
+    assert_eq!(imports.load(Ordering::Relaxed), 2);
+}
+
 #[test]
 fn cook_supplies_uuid_source_to_uncached_path_independent_importers() {
     use nara_asset::{AssetImporter, ImportContext, ImportError, ImportedBundle};
