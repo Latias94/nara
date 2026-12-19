@@ -15,6 +15,7 @@ use crate::{NavMesh3dAsset, NavPath3d, NavQueryFilter};
 
 mod dispatch;
 pub(crate) mod grid;
+mod links;
 mod obstacle;
 pub(crate) mod query;
 mod queue;
@@ -49,6 +50,7 @@ pub struct NavTileRevision {
 pub struct TiledNavMesh3d {
     source_config: NavTileConfig,
     source_to_local: DVec3,
+    links: links::Links,
     tiles: HashMap<NavTileCoord, NavMeshTile3d>,
     slots: HashMap<NavTileCoord, TileSlot>,
     coverage: RTree<[f64; 2]>,
@@ -107,6 +109,7 @@ impl TiledNavMesh3d {
         Self {
             source_config: config,
             source_to_local: DVec3::ZERO,
+            links: links::Links::default(),
             tiles: HashMap::new(),
             slots: HashMap::new(),
             coverage: RTree::new(),
@@ -126,11 +129,14 @@ impl TiledNavMesh3d {
     }
 
     /// Splits the walkable triangles of a cooked mesh in source coordinates.
-    /// Authored off-mesh links belong to the standalone [`crate::NavMesh3dQuery`].
+    /// Registers authored links after all their endpoint tiles have been published.
     pub fn from_mesh(config: NavTileConfig, mesh: &NavMesh3dAsset) -> Result<Self, NavTileError> {
         let mut grid = Self::new(config)?;
         for (coord, tile) in grid::split_mesh(config, mesh)? {
             grid.insert_tile(coord, tile)?;
+        }
+        for link in mesh.resolved_links() {
+            grid.add_off_mesh_link(link.declaration.link, link.declaration.max_snap_distance)?;
         }
         Ok(grid)
     }
@@ -262,6 +268,8 @@ impl TiledNavMesh3d {
             path,
             query::CorridorCursor::default(),
             &NavQueryFilter::default(),
+            0,
+            false,
         )
     }
 
@@ -429,6 +437,7 @@ impl TiledNavMesh3d {
         };
         if let Some(tile) = &previous {
             self.adjust_costs(tile, false);
+            self.refresh_link_endpoints(coord);
         }
         if previous.is_some() || self.tiles.contains_key(&coord) {
             self.restitch(coord);

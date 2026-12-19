@@ -121,6 +121,8 @@ pub enum NavTileError {
     GenerationExhausted(NavTileCoord),
     #[error(transparent)]
     Mesh(#[from] NavMeshError),
+    #[error(transparent)]
+    Link(#[from] crate::NavQueryError),
 }
 
 impl NavTileConfig {

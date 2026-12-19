@@ -8,6 +8,8 @@ mod binding;
 mod buffer;
 mod calibration;
 mod capture;
+#[cfg(test)]
+mod context_tests;
 mod control;
 mod definition;
 mod devices;
@@ -35,6 +37,8 @@ mod rumble;
 mod state;
 mod trigger;
 
+/// Identifier used by both static bindings and dynamic context layers.
+pub use action_types::ActionContext as InputContextId;
 pub use action_types::{
     ActionContext, ActionId, ActionIdError, ActionPhase, ActionValue, BindingId, InputBinding,
     MouseAxis,
@@ -87,7 +91,10 @@ pub use overrides::{BindingOverride, RebindOverrideRecovery, RebindOverrides};
 pub use physical::{ButtonInput, ButtonTransition, PointerState};
 pub use plugin::{INPUT_PLUGIN_DECLARATION, INPUT_PLUGIN_ID, InputPlugin, InputSet};
 pub use rumble::{GamepadRumble, MAX_GAMEPAD_RUMBLE_DURATION};
-pub use state::{ActionMap, ActionMapInstallError, ActionMaps, MAX_SEAT_ACTION_MAPS};
+pub use state::{
+    ActionMap, ActionMapInstallError, ActionMaps, InputContextLayer, InputContextStack,
+    InputContextToken, MAX_SEAT_ACTION_MAPS, ModalPolicy,
+};
 pub use trigger::{ActionTrigger, PausePolicy};
 
 /// Actions, physical controls, and the systems and events used by games.
@@ -104,11 +111,12 @@ pub mod prelude {
         DeadZoneShape, DeviceCalibrationKey, DeviceCalibrationProfile, DeviceCalibrations,
         FixedActionState, GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind,
         GamepadLayout, GamepadRumble, ImeEvent, ImeEventKind, InputBinding, InputCapture,
-        InputCaptureResult, InputDeviceKind, InputEdge, InputEdgeKind, InputFrame, InputPlugin,
+        InputCaptureResult, InputContextId, InputContextLayer, InputContextStack,
+        InputContextToken, InputDeviceKind, InputEdge, InputEdgeKind, InputFrame, InputPlugin,
         InputPointerId, InputSeatId, InputSet, InputWindowEvent, InputWindowId, KeyCode,
-        KeyboardContext, MouseAxis, MouseButton, MouseWheel, MouseWheelUnit, PausePolicy,
-        PointerCalibration, PointerState, RadialDeadZone, RebindOverrides, RebindPolicy,
-        StickCalibration, StickCalibrationSession, TextInput, TouchInput, TouchPhase,
+        KeyboardContext, ModalPolicy, MouseAxis, MouseButton, MouseWheel, MouseWheelUnit,
+        PausePolicy, PointerCalibration, PointerState, RadialDeadZone, RebindOverrides,
+        RebindPolicy, StickCalibration, StickCalibrationSession, TextInput, TouchInput, TouchPhase,
         TriggerCalibration, VirtualActionPulse,
     };
     #[cfg(all(

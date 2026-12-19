@@ -7,13 +7,13 @@ use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::Vec3;
 
 use crate::{
-    NavPath3d, NavQueryFilter, NavReachability,
+    NavPath3d, NavPathLink3d, NavQueryFilter, NavReachability,
     query::{
         SurfaceTriangle,
         funnel::{self, PortalEdge},
         horizontal_rounding, signed_distance,
     },
-    search::SearchQueue,
+    search::{DirectedLink, SearchQueue},
 };
 
 use super::{
@@ -38,10 +38,10 @@ pub enum TiledNavRaycastOutcome {
     Hit(TiledNavRaycastHit),
 }
 
-#[derive(Clone, Copy)]
-struct Projection {
-    position: DVec3,
-    face: FaceId,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Projection {
+    pub(super) position: DVec3,
+    pub(super) face: FaceId,
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,6 +49,7 @@ enum Arrival {
     Start,
     Goal,
     Portal(PortalId),
+    Link(DirectedLink),
 }
 
 #[derive(Clone, Copy)]
@@ -66,7 +67,13 @@ struct Trace {
 #[derive(Clone, Debug)]
 pub(crate) struct TiledCorridor {
     faces: Vec<(FaceId, u64)>,
-    portals: Vec<PortalEdge>,
+    portals: Vec<Crossing>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Crossing {
+    Portal(PortalEdge),
+    Link { exit_waypoint: usize },
 }
 
 impl PartialEq for TiledCorridor {
@@ -93,6 +100,19 @@ pub(crate) struct SurfaceStep {
 }
 
 impl TiledCorridor {
+    pub(crate) fn landing(&self, waypoint: usize) -> Option<CorridorCursor> {
+        let index = self.portals.iter().position(|edge| {
+            *edge
+                == Crossing::Link {
+                    exit_waypoint: waypoint,
+                }
+        })?;
+        Some(CorridorCursor {
+            face: index + 1,
+            crossing: None,
+        })
+    }
+
     pub(crate) fn at_goal(&self, cursor: CorridorCursor) -> bool {
         cursor.face + 1 == self.faces.len() && cursor.crossing.is_none()
     }
@@ -150,8 +170,17 @@ mod rollback {
             }
             digest.push_u64(self.portals.len() as u64);
             for edge in &self.portals {
-                for point in edge.outgoing.into_iter().chain(edge.incoming) {
-                    dvec3(digest, point)?;
+                match edge {
+                    Crossing::Link { exit_waypoint } => {
+                        digest.push_bool(true);
+                        digest.push_u64(*exit_waypoint as u64);
+                    }
+                    Crossing::Portal(edge) => {
+                        digest.push_bool(false);
+                        for point in edge.outgoing.into_iter().chain(edge.incoming) {
+                            dvec3(digest, point)?;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -241,7 +270,28 @@ impl TiledNavMesh3d {
         let goals = self.goal_faces(goal, max_snap_distance, filter)?;
         let position = goals.first()?.position;
         let end_face = |face| goals.binary_search_by_key(&face, |goal| goal.face).ok();
-        let minimum = self.minimum_cost(filter);
+        // A discounted jump can beat even a straight, unobstructed surface route.
+        let minimum = self
+            .links
+            .entries
+            .values()
+            .filter(|link| {
+                link.policy == crate::OffMeshLinkPolicy::Open
+                    && filter.area_mask.contains(link.spec.area)
+            })
+            .fold(self.minimum_cost(filter), |cost, link| {
+                let directional = |p: Projection| {
+                    filter.cost(link.spec.area, self.tiles[&p.face.tile].mesh.area_costs())
+                        * f64::from(link.spec.cost_multiplier)
+                };
+                let [a, b] = link.anchors;
+                let cost = cost.min(directional(a));
+                if link.spec.bidirectional {
+                    cost.min(directional(b))
+                } else {
+                    cost
+                }
+            });
         let estimate = |point: DVec3| minimum * point.distance(position);
 
         if self.cost(start.face, filter) == minimum
@@ -256,7 +306,7 @@ impl TiledNavMesh3d {
                     .all(|&id| self.cost(self.portal(id).to, filter) == minimum)
                 && let Some(goal) = end_face(trace.hit.face).map(|index| goals[index])
             {
-                let path = self.make_path(start, goal, corridor);
+                let path = self.make_path(start, goal, corridor.into_iter().map(Arrival::Portal));
                 if path.points().len() <= 2 {
                     return Some(path);
                 }
@@ -274,17 +324,15 @@ impl TiledNavMesh3d {
             let Projection { position, face } = match arrival {
                 Arrival::Start => start,
                 Arrival::Goal => {
-                    let corridor: Vec<_> = queue
-                        .trace_between(arrival, Arrival::Start, Arrival::Goal)
-                        .into_iter()
-                        .filter_map(|arrival| match arrival {
-                            Arrival::Portal(id) => Some(id),
-                            _ => None,
-                        })
-                        .collect();
-                    let face = corridor.last().map_or(start.face, |&id| self.portal(id).to);
+                    let corridor = queue.trace_between(arrival, Arrival::Start, Arrival::Goal);
+                    let face = match corridor.last() {
+                        Some(Arrival::Portal(id)) => self.portal(*id).to,
+                        Some(Arrival::Link(key)) => self.links.traverse(*key).2.face,
+                        _ => start.face,
+                    };
                     return Some(self.make_path(start, goals[end_face(face)?], corridor));
                 }
+                Arrival::Link(key) => self.links.traverse(key).2,
                 Arrival::Portal(id) => {
                     let portal = self.portal(id);
                     Projection {
@@ -304,6 +352,20 @@ impl TiledNavMesh3d {
                     0.0,
                     arrival,
                 );
+            }
+            for key in self.links.outgoing(face) {
+                let (link, from, to) = self.links.traverse(key);
+                if filter.area_mask.contains(link.area) && self.walkable(to.face, filter) {
+                    let crossing = from.position.distance(to.position)
+                        * f64::from(link.cost_multiplier)
+                        * filter.cost(link.area, self.tiles[&face.tile].mesh.area_costs());
+                    queue.offer(
+                        Arrival::Link(key),
+                        cost + position.distance(from.position) * area_cost + crossing,
+                        estimate(to.position),
+                        arrival,
+                    );
+                }
             }
             for (id, portal) in self.tiles[&face.tile].neighbors(face) {
                 if self.walkable(portal.to, filter) {
@@ -389,8 +451,33 @@ impl TiledNavMesh3d {
         path: &NavPath3d,
         cursor: CorridorCursor,
         filter: &NavQueryFilter,
+        next: usize,
+        committed: bool,
     ) -> bool {
-        path.belongs_to(&self.identity)
+        if !path.belongs_to(&self.identity) {
+            return false;
+        }
+        // A later closure must not pull a committed agent back over a valid span.
+        // Keep the plan stamp until landing so the remaining route is rechecked.
+        if committed && let Some(marker) = path.active_link(next) {
+            return self.links.entries.get(&marker.id).is_some_and(|link| {
+                link.policy.permits(true)
+                    && filter.area_mask.contains(marker.area)
+                    && link
+                        .anchors
+                        .iter()
+                        .all(|anchor| self.walkable(anchor.face, filter))
+            });
+        }
+        path.links()
+            .iter()
+            .filter(|link| link.start_index + 1 >= next)
+            .all(|link| {
+                filter.area_mask.contains(link.area)
+                    && self
+                        .off_mesh_link_policy(link.id)
+                        .is_some_and(|policy| policy.permits(false))
+            })
             && path
                 .tiled_corridor()
                 .and_then(|corridor| corridor.faces.get(cursor.face..))
@@ -434,7 +521,9 @@ impl TiledNavMesh3d {
         if let Some(crossing) = cursor.crossing {
             triangle_at(cursor.face)?;
             triangle_at(cursor.face + 1)?;
-            let portal = *corridor.portals.get(cursor.face)?;
+            let Crossing::Portal(portal) = *corridor.portals.get(cursor.face)? else {
+                return None;
+            };
             let [outgoing, incoming] = portal_at(portal, crossing)?;
             let anchor = outgoing.with_y(
                 position
@@ -483,7 +572,10 @@ impl TiledNavMesh3d {
         let clamped = loop {
             let triangle = triangle_at(cursor.face)?;
             let exit = segment_exit(&triangle, origin, end, entry, tolerance);
-            let crossing = corridor.portals.get(cursor.face).and_then(|&portal| {
+            let crossing = corridor.portals.get(cursor.face).and_then(|&edge| {
+                let Crossing::Portal(portal) = edge else {
+                    return None;
+                };
                 let [left, right] = portal.outgoing.map(|point| point.xz());
                 let (fraction, along) = funnel::crossing(origin, direction, left, right, entry)?;
                 (direction.length_squared() <= tolerance * tolerance
@@ -550,7 +642,7 @@ impl TiledNavMesh3d {
             .filter(|start| self.walkable(start.face, filter))
     }
 
-    fn project(
+    pub(super) fn project(
         &self,
         point: DVec3,
         distance: f32,
@@ -696,7 +788,7 @@ impl TiledNavMesh3d {
         }
     }
 
-    fn walkable(&self, face: FaceId, filter: &NavQueryFilter) -> bool {
+    pub(super) fn walkable(&self, face: FaceId, filter: &NavQueryFilter) -> bool {
         self.tile(face.tile).is_some_and(|tile| {
             tile.mesh
                 .triangle_areas()
@@ -731,7 +823,7 @@ impl TiledNavMesh3d {
         &self,
         start: Projection,
         goal: Projection,
-        ids: impl IntoIterator<Item = PortalId>,
+        ids: impl IntoIterator<Item = Arrival>,
     ) -> NavPath3d {
         let mut seen = HashSet::new();
         let mut stamps = Vec::new();
@@ -745,26 +837,62 @@ impl TiledNavMesh3d {
         };
         stamp(start.face.tile);
         let mut faces = vec![(start.face, self.tiles[&start.face.tile].publication)];
-        let portals: Vec<_> = ids
-            .into_iter()
-            .map(|id| {
-                let Portal {
-                    to,
-                    outgoing,
-                    incoming,
-                } = self.portal(id);
-                stamp(to.tile);
-                faces.push((to, self.tiles[&to.tile].publication));
-                PortalEdge { outgoing, incoming }
-            })
-            .collect();
-        let points = funnel::pull(&portals, start.position, goal.position);
+        let mut portals = Vec::new();
+        let mut section = Vec::new();
+        let mut origin = start.position;
+        let mut points = vec![origin];
+        let mut links = Vec::new();
+        for arrival in ids {
+            let face = match arrival {
+                Arrival::Portal(id) => {
+                    let Portal {
+                        to,
+                        outgoing,
+                        incoming,
+                    } = self.portal(id);
+                    let edge = PortalEdge { outgoing, incoming };
+                    section.push(edge);
+                    portals.push(Crossing::Portal(edge));
+                    to
+                }
+                Arrival::Link(key) => {
+                    let (spec, from, to) = self.links.traverse(key);
+                    points.extend(
+                        funnel::pull(&section, origin, from.position)
+                            .into_iter()
+                            .skip(1),
+                    );
+                    section.clear();
+                    links.push(NavPathLink3d {
+                        id: key.id,
+                        tag: spec.tag,
+                        area: spec.area,
+                        start_index: points.len() - 1,
+                    });
+                    portals.push(Crossing::Link {
+                        exit_waypoint: points.len(),
+                    });
+                    points.push(to.position);
+                    origin = to.position;
+                    to.face
+                }
+                Arrival::Start | Arrival::Goal => continue,
+            };
+            stamp(face.tile);
+            faces.push((face, self.tiles[&face.tile].publication));
+        }
+        points.extend(
+            funnel::pull(&section, origin, goal.position)
+                .into_iter()
+                .skip(1),
+        );
         NavPath3d::tiled(
             points,
             self.source_to_local,
             Arc::clone(&self.identity),
             stamps,
             TiledCorridor { faces, portals },
+            links,
         )
     }
 
@@ -970,6 +1098,7 @@ mod tests {
             Arc::clone(grid.identity()),
             path.tile_corridor().to_vec(),
             corridor,
+            Vec::new(),
         );
         assert!(!grid.is_path_current(&invalid));
         assert!(

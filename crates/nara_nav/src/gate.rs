@@ -115,6 +115,13 @@ impl OffMeshLinkController3d {
             && query.set_off_mesh_link_policy(self.link, self.policy)
     }
 
+    /// Apply this gate to the matching tiled handle, reporting actual transitions.
+    pub fn sync_tiled(&self, grid: &mut crate::TiledNavMesh3d) -> bool {
+        grid.off_mesh_link_policy(self.link)
+            .is_some_and(|current| current != self.policy)
+            && grid.set_off_mesh_link_policy(self.link, self.policy)
+    }
+
     pub fn step_and_sync(
         &mut self,
         query: &mut NavMesh3dQuery,

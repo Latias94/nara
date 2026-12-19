@@ -69,7 +69,7 @@ pub use plugin::{
     PluginDefinition, PluginDefinitionId, PluginDomainError, PluginDomainErrorError, PluginError,
     PluginGroup, PluginGroupBuilder, PluginHook, PluginId, PluginPlanEntry, PluginPlanError,
     PluginPreflightContext, PluginPreflightResource, PluginSchemaProviderId, PluginShutdownContext,
-    Plugins,
+    Plugins, RollbackCompatibility, RollbackCompatibilityReport,
 };
 pub use runtime::{
     RuntimeCandidateRetirementState, RuntimeCloseCause, RuntimeCloseContext,
@@ -104,8 +104,9 @@ pub mod prelude {
         App, AppExit, AppExitRequests, CoreStage,
         CoreStage::{First, FixedUpdate, Last, PostUpdate, PreUpdate, Update},
         DespawnOnEnter, DespawnOnExit, FixedMessage, FixedPreStep, FixedSimSet, FixedTime,
-        FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, RealTime, ScheduleAmbiguity,
-        ScheduleAmbiguityPolicy, SimClock, StartupStage,
+        FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, RealTime, RollbackCompatibility,
+        RollbackCompatibilityReport, ScheduleAmbiguity, ScheduleAmbiguityPolicy, SimClock,
+        StartupStage,
         StartupStage::Scene as Startup,
         State, StateTransition, States, VirtualTime, in_state,
     };

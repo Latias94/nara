@@ -80,6 +80,7 @@ impl NavAgent3d {
             digest.push_u64(
                 query
                     .and_then(|q| q.link_ordinal(link.id))
+                    .or_else(|| tiled.and_then(|grid| grid.link_ordinal(link.id)))
                     .map_or(u64::MAX, |n| n as u64),
             );
             digest.push_vec3(link.start)?;
