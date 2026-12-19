@@ -32,8 +32,9 @@ pub fn tick_to_ns(tick: Tick) -> u64 {
     ((i128::from(tick.as_i64().max(0)) * NS_PER_SECOND + rate / 2) / rate) as u64
 }
 
-fn tick(time: Duration) -> Tick {
-    ns_to_tick(time.as_nanos() as u64)
+#[must_use]
+pub fn tick(time: Duration) -> Tick {
+    ns_to_tick(u64::try_from(time.as_nanos()).unwrap_or(u64::MAX))
 }
 
 fn millis(time: Duration) -> u64 {
@@ -85,6 +86,7 @@ pub enum AnimationTimelineCommand {
     SetDurationMs(u64),
     SelectTrack(usize),
     SetPlayheadMs(u64),
+    SetPlayhead(Duration),
     UpsertScalarKey {
         track_index: usize,
         time_ms: u64,
@@ -139,7 +141,7 @@ pub struct AnimationTrackSummary {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimationKeySummary {
-    pub time_ms: u64,
+    pub time: Duration,
     pub value: KeyframeValue,
     pub easing: Easing,
     pub explicit_tangents: bool,
@@ -357,7 +359,7 @@ pub struct AnimationTimelineSession {
     markers: TrackId,
     settings: TrackId,
     selected: Option<usize>,
-    playhead_ms: u64,
+    playhead: Duration,
     fresh_key: Option<(usize, usize)>,
 }
 
@@ -393,13 +395,13 @@ impl AnimationTimelineSession {
             #[cfg(any(unix, windows))]
             baseline: None,
             selected: (!bindings.is_empty()).then_some(0),
-            playhead_ms: 0,
+            playhead: Duration::ZERO,
             fresh_key: None,
             source: clip.clone(),
             saved: clip.clone(),
             current: clip,
             dirty: false,
-            workspace: DopesheetWorkspace::from_doc(doc, Viewport2D::default()),
+            workspace: DopesheetWorkspace::from_doc(doc, Viewport2D::default())?,
             bindings,
             markers,
             settings,
@@ -474,7 +476,12 @@ impl AnimationTimelineSession {
 
     #[must_use]
     pub fn playhead_ms(&self) -> u64 {
-        self.playhead_ms
+        millis(self.playhead)
+    }
+
+    #[must_use]
+    pub fn playhead(&self) -> Duration {
+        self.playhead
     }
 
     #[must_use]
@@ -514,6 +521,15 @@ impl AnimationTimelineSession {
     }
 
     #[must_use]
+    pub fn selected_key_index(&self, tick_id: u64) -> Option<usize> {
+        let track = self.current.tracks().get(self.selected?)?;
+        track
+            .keyframes()
+            .binary_search_by_key(&tick_id, |k| tick(k.time).as_i64() as u64)
+            .ok()
+    }
+
+    #[must_use]
     pub fn selected_track_keys(&self) -> Vec<AnimationKeySummary> {
         let Some(index) = self.selected else {
             return Vec::new();
@@ -531,7 +547,7 @@ impl AnimationTimelineSession {
             .keyframes()
             .iter()
             .map(|key| AnimationKeySummary {
-                time_ms: millis(key.time),
+                time: key.time,
                 value: key.value.clone(),
                 easing: key.easing,
                 explicit_tangents: key.tangents.is_some(),
@@ -595,7 +611,7 @@ impl AnimationTimelineSession {
         self.dirty = self.current != self.saved;
         let settings = self.settings()?.payloads();
         let selected = settings[2].0 as usize;
-        self.playhead_ms = self.playhead_ms.min(self.duration_ms());
+        self.playhead = self.playhead.min(self.current.duration());
         self.selected = (!self.bindings.is_empty()).then_some(selected);
         Ok(true)
     }
@@ -735,7 +751,7 @@ impl AnimationTimelineSession {
         };
         let mut fresh_key = None;
         let mut selected = self.selected;
-        let mut playhead = self.playhead_ms;
+        let mut playhead = self.playhead;
         let mut ops = Vec::new();
         let mut duration = self.current.duration();
         let mut mode = self.mode();
@@ -747,7 +763,8 @@ impl AnimationTimelineSession {
                 selected = Some(index);
                 "Select track"
             }
-            Cmd::SetPlayheadMs(ms) => return Ok(self.seek(ms)),
+            Cmd::SetPlayheadMs(ms) => return Ok(self.seek(Duration::from_millis(ms))),
+            Cmd::SetPlayhead(time) => return Ok(self.seek(time)),
             Cmd::SetPlaybackMode(value) => {
                 mode = value;
                 "Change playback mode"
@@ -768,7 +785,7 @@ impl AnimationTimelineSession {
                     return Err(Error::InvalidChannels);
                 }
                 let index = match keys.binary_search_by_key(&tick(time), |k| tick(k.time)) {
-                    Ok(_) => return Ok(self.seek(time_ms)),
+                    Ok(_) => return Ok(self.seek(time)),
                     Err(index) => index,
                 };
                 let value = track.sample(time).into_owned();
@@ -780,7 +797,7 @@ impl AnimationTimelineSession {
                 }
                 keys.insert(index, key);
                 duration = duration.max(time);
-                playhead = time_ms;
+                playhead = time;
                 fresh_key = Some((track_index, index));
                 tracks.to_mut()[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
                 "Insert key"
@@ -821,7 +838,7 @@ impl AnimationTimelineSession {
                     return Err(Error::InvalidChannels);
                 }
                 key.value = value;
-                playhead = millis(key.time);
+                playhead = key.time;
                 tracks.to_mut()[track_index] = self.plan_keys(track_index, keys, &mut ops)?;
                 "Update key"
             }
@@ -841,7 +858,7 @@ impl AnimationTimelineSession {
                 let time = Duration::from_millis(time_ms);
                 check_time(time)?;
                 if old == tick(time) {
-                    return Ok(self.seek(time_ms));
+                    return Ok(self.seek(time));
                 }
                 key.time = time;
                 keys.sort_by_key(|k| k.time);
@@ -852,7 +869,7 @@ impl AnimationTimelineSession {
                     return Err(Error::TickCollision);
                 }
                 duration = duration.max(time);
-                playhead = time_ms;
+                playhead = time;
                 tracks.to_mut()[track_index] =
                     self.plan_key_changes(track_index, keys, &mut ops, Some((old, tick(time))))?;
                 "Move key"
@@ -870,7 +887,7 @@ impl AnimationTimelineSession {
                 }
                 let time = Duration::from_millis(time_ms);
                 check_time(time)?;
-                playhead = time_ms;
+                playhead = time;
                 let value = KeyframeValue::F32(value);
                 let label = match keys.binary_search_by_key(&tick(time), |k| tick(k.time)) {
                     Ok(index) => {
@@ -1013,9 +1030,9 @@ impl AnimationTimelineSession {
         Ok(true)
     }
 
-    fn seek(&mut self, ms: u64) -> bool {
-        let next = ms.min(self.duration_ms());
-        std::mem::replace(&mut self.playhead_ms, next) != next
+    fn seek(&mut self, time: Duration) -> bool {
+        let next = time.min(self.current.duration());
+        std::mem::replace(&mut self.playhead, next) != next
     }
 
     fn track(&self, index: usize) -> Result<&PropertyTrack> {
@@ -1313,6 +1330,42 @@ mod tests {
         assert_eq!(editor.to_clip().unwrap(), clip);
         editor.redo().unwrap();
         assert_eq!(editor.to_clip().unwrap().tracks()[1], clip.tracks()[1]);
+    }
+
+    #[test]
+    fn keys_within_one_millisecond_retain_distinct_selection_and_values() {
+        let text = SOURCE
+            .replace("time_ns: 2, value", "time_ns: 1100000, value")
+            .replace(
+                "time_ns: 500000000, value: F32",
+                "time_ns: 1500000, value: F32",
+            );
+        let mut editor = AnimationTimelineSession::new(
+            "sub.anim.ron",
+            PropertyAnimationClip::from_ron(&text).unwrap(),
+        )
+        .unwrap();
+        let keys = editor.selected_track_keys();
+        assert_ne!(tick(keys[0].time), tick(keys[1].time));
+        editor.apply(SetPlayhead(keys[1].time)).unwrap();
+        editor
+            .apply(SetKeyValue {
+                track_index: 0,
+                key_index: 1,
+                value: KeyframeValue::F32(8.),
+            })
+            .unwrap();
+        assert_eq!(editor.playhead(), Duration::from_micros(1500));
+        editor
+            .apply(InsertSampledKey {
+                track_index: 0,
+                time_ms: 1,
+            })
+            .unwrap();
+        let after = editor.selected_track_keys();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[1], keys[0]);
+        assert_eq!(after[2].value, KeyframeValue::F32(8.));
     }
 
     #[test]

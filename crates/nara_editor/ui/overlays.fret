@@ -62,7 +62,7 @@ export component OverlayPane() {
 
         // Project Manager overlay when no project is open
         if !project_open {
-            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
+            stack(key: "project-manager", anchor: .top_start, offset_y: 36dp, w: .fill, h: max(0dp, 100vh - 36dp), bg: $Studio.scrim.modal, hit: .opaque) {
                 col(anchor: .center, skin: ModalCardSkin) {
                     text("Nara Editor — Project Manager", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
                     text(
@@ -219,7 +219,7 @@ export component OverlayPane() {
                             text("Cancel", selectable: false)
                         }
                         if !prefab_modal_blocked {
-                            button(skin: ActionButtonSkin(accent: true), a11y_label: "Confirm apply to prefab") {
+                            button(key: "prefab-confirm", skin: ActionButtonSkin(accent: true), a11y_label: "Confirm apply to prefab") {
                                 on click => emit editor_prefab_apply_confirm("apply")
                                 text("Apply to Prefab", selectable: false)
                             }

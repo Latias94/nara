@@ -18,8 +18,8 @@ pub struct TrashedAsset {
 
 fn bin(project: &Path) -> io::Result<SafeDir> {
     SafeDir::open_root(project)?
-        .ensure_dir(".nara")?
-        .ensure_dir("trash")
+        .ensure_durable_dir(".nara")?
+        .ensure_durable_dir("trash")
 }
 
 pub(super) fn store(
@@ -41,7 +41,7 @@ pub(super) fn store(
         has_meta: meta.is_some(),
     };
     let trash = bin(project)?;
-    let dir = trash.ensure_dir(&item.key)?;
+    let dir = trash.ensure_durable_dir(&item.key)?;
     let mut backup = copy_to(&mut asset, &dir, "asset")?;
     if let Some(sidecar) = &mut meta {
         copy_to(sidecar, &dir, "asset.meta")?;
@@ -110,7 +110,9 @@ pub fn restore_trashed_asset(project: &Path, key: &str) -> Result<VfsPath, Asset
     let target = folder
         .split('/')
         .filter(|part| !part.is_empty())
-        .try_fold(assets, |parent, part| parent.ensure_authored_dir(part))?;
+        .try_fold(assets, |parent, part| {
+            parent.ensure_durable_authored_dir(part)
+        })?;
     let meta_name = format!("{name}.meta");
     if optional(target.file_entry(name))?.is_some()
         || optional(target.file_entry(&meta_name))?.is_some()

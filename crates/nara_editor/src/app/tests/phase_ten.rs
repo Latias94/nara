@@ -588,6 +588,44 @@ mod review {
     }
 
     #[test]
+    fn save_all_in_a_locked_inspector_includes_primary_clip() {
+        with_workbench_stack(|| {
+            let (tmp, _) = fixture();
+            let mut ui = Workbench::new(tmp.path());
+            let entity = setup_edits(&mut ui);
+            ui.workspace().select([entity]);
+            let (id, mut locked) = ui.locked_inspector();
+            let input =
+                SurfaceFrameInput::new(locked.root, ViewportMetrics::new([440., 960.]), 1., 0.);
+            locked
+                .step_with_app(id, input, &mut ui.text, &mut ui.app)
+                .unwrap();
+            let primary = locked.tree.shortcut_platform().primary_modifiers();
+            let stroke = KeyStroke::logical(
+                KeyCode::Character("s".into()),
+                Modifiers {
+                    shift: true,
+                    ..primary
+                },
+            );
+            dispatch_pane(
+                &mut ui.app,
+                &mut locked,
+                &mut ui.text,
+                id,
+                input,
+                InputEvent::KeyDown {
+                    stroke,
+                    repeat: false,
+                },
+            );
+            assert!(!ui.app.inspector_panel.animation_pending());
+            assert!(!ui.workspace().session().is_dirty());
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn review_gate_save_all_includes_clip() {
         with_workbench_stack(|| {
             let (tmp, initial) = fixture();

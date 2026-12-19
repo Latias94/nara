@@ -7,10 +7,13 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import call, patch
 
-from ci import check_boundaries
+if __package__:
+    from ci import check_boundaries
+else:
+    import check_boundaries
 
 
-PIN = "a7ab216a96a0838c9eeeaf0081e76c24995f8df8"
+PIN = "7dce43bf6f4e189e4e68f3863ffb33e81c7bd204"
 GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
@@ -1317,3 +1320,7 @@ class Dev3dGraphTests(unittest.TestCase):
                         patch.object(check_boundaries.subprocess, "check_output", return_value=self.tree(runtime)):
                     with self.assertRaisesRegex(SystemExit, rf"is missing runtime features: {package}/{feature}$"):
                         check_boundaries.check_dev_3d()
+
+
+if __name__ == "__main__":
+    unittest.main()

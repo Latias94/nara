@@ -83,12 +83,16 @@ pub struct EditorAssetAction {
 
 impl EditorAssetAction {
     pub fn matches_extension(&self, extension: &str) -> bool {
-        let extension = extension.trim_start_matches('.');
+        let filename = extension.rsplit('/').next().unwrap_or_default();
         self.extensions.is_empty()
             || self.extensions.iter().any(|candidate| {
-                candidate
-                    .trim_start_matches('.')
-                    .eq_ignore_ascii_case(extension)
+                let suffix = candidate.trim_start_matches('.');
+                let start = filename.len().saturating_sub(suffix.len());
+                !suffix.is_empty()
+                    && (start == 0 || filename.as_bytes()[start - 1] == b'.')
+                    && filename
+                        .get(start..)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
             })
     }
 }

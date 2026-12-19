@@ -37,7 +37,7 @@ struct Entry {
     after: [u8; 32],
 }
 
-pub(super) struct Journal {
+pub(crate) struct Journal {
     dir: SafeDir,
     _lock: File,
     staged: BTreeMap<nara_core::DocumentId, super::disk::StagedDocument>,
@@ -78,15 +78,46 @@ impl Journal {
         })
     }
 
+    pub(crate) fn for_project(project: &EditorProject) -> io::Result<Self> {
+        Self::at_root(project.directory())
+    }
+
+    fn at_root(root: &Path) -> io::Result<Self> {
+        Self::lock(
+            SafeDir::open_root(root)?
+                .ensure_durable_dir(".nara")?
+                .ensure_durable_dir("save-journal")?,
+        )
+    }
+
+    // A path-only save has no project catalog for realigning other sessions.
+    // Hold the same lock through publication and defer recovery to the project.
+    pub(super) fn guard_path(path: &Path) -> Result<Option<Self>, EditorError> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let directory = parent.canonicalize().map_err(EditorError::SaveJournal)?;
+        for root in directory.ancestors() {
+            if root
+                .join("nara.toml")
+                .try_exists()
+                .map_err(EditorError::SaveJournal)?
+            {
+                let journal = Self::at_root(root).map_err(EditorError::SaveJournal)?;
+                journal.require_clean().map_err(EditorError::SaveJournal)?;
+                return Ok(Some(journal));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn prepare(
+        &mut self,
         project: &EditorProject,
         workspace: &DocumentWorkspace,
         paths: &[(nara_core::DocumentId, PathBuf)],
-    ) -> Result<Self, EditorError> {
-        let dir = SafeDir::open_root(project.directory())?
-            .ensure_dir(".nara")?
-            .ensure_dir("save-journal")?;
-        let mut journal = Self::lock(dir)?;
+    ) -> Result<(), EditorError> {
         let mut entries = Vec::new();
         for (id, path) in paths {
             let mut session = workspace.session(*id)?.snapshot_for_background()?;
@@ -108,10 +139,10 @@ impl Journal {
                 staging,
                 staged_backup: format!("backup-{}.tmp", entries.len()),
             });
-            journal.staged.insert(*id, staged);
+            self.staged.insert(*id, staged);
         }
-        journal.stage(project.asset_directory(), entries)?;
-        Ok(journal)
+        self.stage(project.asset_directory(), entries)?;
+        Ok(())
     }
 
     pub(super) fn take_staged(
@@ -121,12 +152,17 @@ impl Journal {
         self.staged.remove(&id)
     }
 
-    fn stage(&self, assets: &Path, entries: Vec<Entry>) -> io::Result<()> {
+    pub(crate) fn require_clean(&self) -> io::Result<()> {
         match self.dir.open_file(MANIFEST) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
             Ok(_) => return Err(io::Error::other("Pending save needs recovery")),
         }
+        Ok(())
+    }
+
+    fn stage(&self, assets: &Path, entries: Vec<Entry>) -> io::Result<()> {
+        self.require_clean()?;
         for entry in &entries {
             let (dir, name) = destination(assets, &entry.target)?;
             let bytes = read_stream_bounded(dir.open_file(&name)?, DOCUMENT_BYTE_LIMIT as usize)?;
@@ -156,7 +192,20 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn recover(&self, assets: &Path) -> io::Result<SaveRecoveryReport> {
+    pub(super) fn recover(
+        &self,
+        assets: &Path,
+        realign: impl FnOnce(&SaveRecoveryReport) -> io::Result<()>,
+    ) -> io::Result<SaveRecoveryReport> {
+        self.recover_with_sync(assets, realign, SafeDir::sync_entries)
+    }
+
+    fn recover_with_sync(
+        &self,
+        assets: &Path,
+        realign: impl FnOnce(&SaveRecoveryReport) -> io::Result<()>,
+        sync: impl Fn(&SafeDir) -> io::Result<()>,
+    ) -> io::Result<SaveRecoveryReport> {
         let manifest = match self.dir.open_file(MANIFEST) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(SaveRecoveryReport::Clean);
@@ -218,13 +267,18 @@ impl Journal {
             {
                 file.remove()?;
             }
+            // A rename may have succeeded while its directory sync failed. Retry
+            // every target, including those already restored on an earlier attempt.
+            sync(&dir)?;
         }
-        self.finish(entries.len())?;
-        Ok(if complete {
+        let report = if complete {
             SaveRecoveryReport::Committed(targets)
         } else {
             SaveRecoveryReport::RolledBack(targets)
-        })
+        };
+        realign(&report)?;
+        self.finish(entries.len())?;
+        Ok(report)
     }
 }
 
@@ -244,7 +298,7 @@ pub fn recover_pending_save_journals(
         }
         result => result?,
     };
-    Journal::lock(dir)?.recover(assets)
+    Journal::lock(dir)?.recover(assets, |_| Ok(()))
 }
 
 #[cfg(test)]
@@ -296,10 +350,42 @@ mod tests {
             ids.insert(id, project.asset_reference(&relative).unwrap().id);
             (id, path)
         });
-        let mut journal = Journal::prepare(&project, &ws, &targets).unwrap();
+        let mut project = project;
+        let mut journal = Journal::for_project(&project).unwrap();
+        journal.prepare(&project, &ws, &targets).unwrap();
         let first = journal.take_staged(targets[0].0).unwrap();
         first.file.persist(&targets[0].1).unwrap();
         drop(journal);
+        let before = fs::read(&targets[1].1).unwrap();
+        fs::write(&targets[1].1, "external edit").unwrap();
+        assert!(matches!(
+            ws.save(targets[1].0),
+            Err(EditorError::SaveJournal(_))
+        ));
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            let mut untitled = EditorSession::new_untitled(
+                "f2ccaa32-1010-7000-8000-000000000099".parse().unwrap(),
+                EditorRegistry::default(),
+            )
+            .unwrap();
+            let destination = assets.join("new.scene.ron");
+            let error = project
+                .save_new_scene(&mut untitled, &destination)
+                .unwrap_err();
+            assert!(error.to_string().contains("Pending save needs recovery"));
+            assert!(!destination.exists());
+        }
+        let blocked = ws.save_selected(
+            &mut project,
+            |id| ids.get(&id).copied(),
+            0,
+            Some(targets[0].0),
+        );
+        assert!(!blocked.failures.is_empty());
+        assert!(blocked.saved_documents.is_empty());
+        assert!(root.join(".nara/save-journal/pending.ron").exists());
+        fs::write(&targets[1].1, before).unwrap();
         let mut project = EditorProject::open(root).unwrap();
         assert!(
             matches!(&project.save_recovery,SaveRecoveryReport::RolledBack(files) if files.len()==2)
@@ -310,7 +396,51 @@ mod tests {
                 "Before"
             );
         }
-        let saved = ws.save_path_backed(&mut project, |id| ids.get(&id).copied(), 0);
+        // Both renames reached disk but the last directory flush failed. A
+        // single-tab retry must settle both baselines before planning new work.
+        let mut journal = Journal::for_project(&project).unwrap();
+        journal.prepare(&project, &ws, &targets).unwrap();
+        for (id, path) in &targets {
+            journal
+                .take_staged(*id)
+                .unwrap()
+                .file
+                .persist(path)
+                .unwrap();
+        }
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            journal
+                .recover_with_sync(
+                    &assets,
+                    |_| panic!("premature commit"),
+                    |dir| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 2 {
+                            return Err(io::Error::other("directory sync"));
+                        }
+                        dir.sync_entries()
+                    }
+                )
+                .is_err()
+        );
+        assert!(root.join(".nara/save-journal/pending.ron").exists());
+        drop(journal);
+        let saved = ws.save_selected(
+            &mut project,
+            |id| ids.get(&id).copied(),
+            0,
+            Some(targets[1].0),
+        );
+        for (id, _) in &targets {
+            let session = ws.session(*id).unwrap();
+            assert!(!session.is_dirty());
+            session.document().check_baseline().unwrap();
+            assert_eq!(
+                session.document().saved_scene.as_deref(),
+                Some(session.document().scene())
+            );
+        }
         assert!(saved.failures.is_empty(), "{saved:?}");
         assert_eq!(saved.saved_documents.len(), 2);
         for (_, path) in &targets {

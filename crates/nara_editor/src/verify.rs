@@ -76,6 +76,9 @@ enum Stage {
     WaitPlayStepped,
     WaitPlayResumed,
     WaitPlayStopped,
+    ShowPanel,
+    ClosingPanel,
+    ReopenPanel,
     Done,
     Failed,
 }
@@ -96,6 +99,7 @@ pub struct VerifyDriver {
     pub outcome: Result<(), String>,
     shared_outcome: SharedVerifyOutcome,
     is_night_relay: bool,
+    panel_probe: Vec<fret_host::SurfaceId>,
 }
 
 impl VerifyDriver {
@@ -114,7 +118,59 @@ impl VerifyDriver {
             outcome: Ok(()),
             shared_outcome,
             is_night_relay: false,
+            panel_probe: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_panel_probe(&mut self, panels: [fret_host::SurfaceId; 2]) {
+        self.panel_probe = panels.into_iter().rev().collect();
+    }
+
+    fn check_next_panel(&mut self, commands: &mut Vec<HostCommand>) {
+        if let Some(&id) = self.panel_probe.last() {
+            self.transition(Stage::ShowPanel);
+            commands.push(HostCommand::Show(id));
+        } else {
+            println!("Editor verification passed");
+            self.transition(Stage::Done);
+            commands.push(HostCommand::Exit);
+        }
+    }
+
+    pub(crate) fn panel_destroyed(&mut self, id: fret_host::SurfaceId) -> Option<HostCommand> {
+        if self.stage != Stage::ClosingPanel || self.panel_probe.last() != Some(&id) {
+            return None;
+        }
+        self.transition(Stage::ReopenPanel);
+        Some(HostCommand::Show(id))
+    }
+
+    pub(crate) fn panel_frame(
+        &mut self,
+        id: fret_host::SurfaceId,
+        mounted: bool,
+    ) -> Vec<HostCommand> {
+        let mut commands = Vec::new();
+        if self.panel_probe.last() != Some(&id) {
+            return commands;
+        }
+        match self.stage {
+            Stage::ShowPanel => {
+                self.transition(Stage::ClosingPanel);
+                commands.push(HostCommand::CloseTab(id));
+            }
+            Stage::ReopenPanel => {
+                if mounted {
+                    println!("Native tab {id:?} closed and remounted");
+                    self.panel_probe.pop();
+                    self.check_next_panel(&mut commands);
+                } else {
+                    self.fail("Reopened panel has no live mount", &mut commands);
+                }
+            }
+            _ => {}
+        }
+        commands
     }
 
     fn publish_outcome(&self) {
@@ -524,9 +580,7 @@ impl VerifyDriver {
                             self.fail(format!("{error:#}"), commands);
                             return true;
                         }
-                        println!("Editor verification passed");
-                        self.transition(Stage::Done);
-                        commands.push(HostCommand::Exit);
+                        self.check_next_panel(commands);
                     }
                     commands.push(HostCommand::Redraw(SCENE));
                     needs_redraw = true;
@@ -650,12 +704,14 @@ impl VerifyDriver {
                         "External game started with {} edited shields and acknowledged Pause, single Step, Resume, and contained Stop",
                         self.edited_shields
                     );
-                    println!("Night Relay editor verification passed");
-                    self.transition(Stage::Done);
-                    commands.push(HostCommand::Exit);
+                    self.check_next_panel(commands);
                 }
             }
-            Stage::Done | Stage::Failed => {}
+            Stage::ShowPanel
+            | Stage::ClosingPanel
+            | Stage::ReopenPanel
+            | Stage::Done
+            | Stage::Failed => {}
         }
         needs_redraw
     }
@@ -853,10 +909,18 @@ impl VerifyDriver {
         docking::save_layout_bytes(&layout_file, json)?;
         let reloaded = docking::load_layout_bytes(&layout_file)?
             .context("Saved editor-layout.json was not readable")?;
-        let (dock, _, items) = docking::validate_document_json(&reloaded)?;
+        let (dock, keys, items) = docking::validate_document_json(&reloaded)?;
+        let mut expected: Vec<_> = items.values().copied().collect();
+        if !self.panel_probe.is_empty() {
+            expected.push(
+                keys.id_of(&dockspace::ExternalKey::from("ext/verify.loot/weights/one"))
+                    .context("Restored layout lost the registered Loot Weights tab")?,
+            );
+        }
+        let restored = dock.all_items();
         ensure!(
-            dock.all_items().len() == docking::builtin_factories().len(),
-            "Window chrome leaked into the dock layout"
+            restored.len() == expected.len() && expected.iter().all(|id| restored.contains(id)),
+            "Restored dock items differ from the registered workspace panes"
         );
         let loc = dock
             .item_location(items[&INSPECTOR])
@@ -966,7 +1030,7 @@ fn verify_prefab(root: &std::path::Path) -> Result<()> {
     let mut store = fret_data::DataStore::new();
     crate::inspector::InspectorPanel::seed(&mut store);
     inspector.sync(&mut store, &ws, false, true);
-    let edit = inspector
+    let (_, edit) = inspector
         .request_apply_prefab("nara.Transform2d::rotation")
         .context("Inspector did not bind the rotation override")?;
     ensure!(

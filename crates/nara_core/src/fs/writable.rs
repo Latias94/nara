@@ -31,6 +31,20 @@ impl SafeDir {
         self.ensure_child_dir(name, true)
     }
 
+    /// Make a private child reachable after a crash, even on retries following a failed sync.
+    pub fn ensure_durable_dir(&self, name: &str) -> io::Result<Self> {
+        let child = self.ensure_dir(name)?;
+        self.sync_entries()?;
+        Ok(child)
+    }
+
+    /// As above, with ordinary directory permissions for authored content.
+    pub fn ensure_durable_authored_dir(&self, name: &str) -> io::Result<Self> {
+        let child = self.ensure_authored_dir(name)?;
+        self.sync_entries()?;
+        Ok(child)
+    }
+
     fn ensure_child_dir(&self, name: &str, authored: bool) -> io::Result<Self> {
         check_name(name)?;
         let handle = match native::open_dir(&self.handle, name, true) {

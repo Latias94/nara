@@ -189,6 +189,7 @@ impl EditorApp {
     }
 
     fn edit_scene(&mut self, action: FileAction, path: &Path) -> anyhow::Result<()> {
+        let drafts = self.draft_count();
         let Some(ws) = &mut self.workspace else {
             return Ok(());
         };
@@ -214,7 +215,7 @@ impl EditorApp {
                 "Expected a .scene.ron file"
             );
             if action == FileAction::SaveAs {
-                ws.save_scene_as(&relative, self.inspector_panel.draft_count())?;
+                ws.save_scene_as(&relative, drafts)?;
             } else {
                 ensure!(ws.open_asset(&relative), "Could not open {relative}");
             }
@@ -222,7 +223,7 @@ impl EditorApp {
                 .detect_scene_mode(ws.session().preview_scene());
         } else {
             anyhow::ensure!(
-                !self.inspector_panel.has_drafts(),
+                drafts == 0,
                 "Review or discard Inspector drafts before closing Untitled."
             );
             ws.discard_untitled()?;
@@ -247,6 +248,7 @@ impl EditorApp {
                 self.assets_panel.reset_project();
                 self.rename_requested = false;
                 self.proposal_review = None;
+                self.pending_prefab_apply = None;
                 self.viewport
                     .detect_scene_mode(ws.session().preview_scene());
                 self.viewport.sync_scene(

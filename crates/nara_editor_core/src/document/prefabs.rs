@@ -895,16 +895,61 @@ fn copy_asset_aliases(
     });
 }
 
+pub(super) fn authored_rows(scene: &SceneDocument) -> impl Iterator<Item = &SceneEntity> {
+    scene
+        .entities
+        .iter()
+        .chain(scene.variant.iter().flat_map(|v| &v.added_children))
+}
+
+pub(super) fn visit_override_assets(
+    scene: &SceneDocument,
+    registry: &EditorRegistry,
+    mut visit: impl FnMut(&str, nara_asset::AssetRef),
+) -> bool {
+    let catalog = registry.catalog();
+    let mut complete = true;
+    let overrides = authored_rows(scene)
+        .filter_map(|row| row.prefab.as_ref().map(|p| &p.overrides))
+        .chain(scene.variant.iter().map(|v| &v.overrides));
+    for (address, raw) in overrides.flatten() {
+        if let Ok(path) = PrefabOverridePath::parse(address, catalog)
+            && let Ok(shape) = path.value_shape(catalog)
+            && let Ok(value) = decode_override_value(&path, raw, catalog, &scene.assets)
+        {
+            complete &=
+                super::edits::walk_asset_references(&value, shape.as_deref(), &mut |reference| {
+                    visit(address, reference);
+                    true
+                });
+        } else {
+            complete = false;
+        }
+    }
+    complete
+}
+
 pub(super) fn collect_authored_assets(
     scene: &SceneDocument,
     registry: &EditorRegistry,
     referenced: &mut BTreeSet<AssetId>,
 ) {
-    let catalog = registry.catalog();
+    if let Some(variant) = &scene.variant {
+        referenced.insert(variant.base_prefab);
+    }
+    visit_override_assets(scene, registry, |_, reference| match reference {
+        nara_asset::AssetRef::StableId(id) => {
+            referenced.insert(id);
+        }
+        nara_asset::AssetRef::Product(product) => {
+            referenced.insert(product.source_id());
+        }
+        nara_asset::AssetRef::Path(_) => {}
+    });
     let mut collect = |id| {
         referenced.insert(id);
     };
-    for row in &scene.entities {
+    for row in authored_rows(scene) {
         let added = row
             .prefab
             .iter()
@@ -927,14 +972,6 @@ pub(super) fn collect_authored_assets(
         }
         if let Some(prefab) = &row.prefab {
             collect(prefab.asset);
-            for (address, raw) in &prefab.overrides {
-                if let Ok(path) = PrefabOverridePath::parse(address, catalog)
-                    && let Ok(shape) = path.value_shape(catalog)
-                    && let Ok(value) = decode_override_value(&path, raw, catalog, &scene.assets)
-                {
-                    visit_assets(&value, shape.as_deref(), &mut collect);
-                }
-            }
         }
     }
 }

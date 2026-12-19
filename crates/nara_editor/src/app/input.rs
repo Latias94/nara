@@ -528,12 +528,16 @@ impl EditorApp {
                         }
                         "nara.prefab.confirm_apply" => {
                             let choice = payload.as_ref().and_then(UiValue::as_str);
-                            if let Some((stamp, edit)) =
-                                self.inspector_panel.pending_prefab_apply.take()
+                            if let Some((source, stamp, edit)) = self.pending_prefab_apply.take()
                                 && choice == Some("apply")
                                 && let Some(ws) = &mut self.workspace
                             {
-                                if ws.session().stamp() == stamp {
+                                if ws.session().stamp() == stamp
+                                    && (source == INSPECTOR
+                                        || self.panels.surface(source).is_some_and(|p| {
+                                            p.inspector.is_some() && p.mount.is_some()
+                                        }))
+                                {
                                     ws.apply_to_prefab(&edit);
                                 } else {
                                     ws.warn(
@@ -746,8 +750,11 @@ impl EditorApp {
                         }
                         "nara.inspector.apply_prefab" => {
                             if let Some(row_id) = payload.as_ref().and_then(UiValue::as_str)
-                                && self.inspector_panel.request_apply_prefab(row_id).is_some()
+                                && let Some((stamp, edit)) =
+                                    self.inspector_panel.request_apply_prefab(row_id)
                             {
+                                self.pending_prefab_apply =
+                                    Some((self.dispatching_inspector, stamp, edit));
                                 mutated = true;
                             }
                         }

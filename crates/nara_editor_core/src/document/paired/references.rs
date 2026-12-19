@@ -11,11 +11,16 @@ use nara_core::{
 };
 use nara_scene::authoring::document_digest;
 
-use super::{AssetId, BTreeSet, DocumentWorkspace, SceneDocument};
+use super::{AssetId, DocumentWorkspace, SceneDocument};
 use crate::{
     AssetKind, EditorProject, EditorRegistry, EditorSession,
     document::{edits, prefabs},
 };
+
+fn strip_suffix_ascii<'a>(path: &'a str, suffix: &str) -> Option<&'a str> {
+    let (stem, tail) = path.split_at_checked(path.len().checked_sub(suffix.len())?)?;
+    tail.eq_ignore_ascii_case(suffix).then_some(stem)
+}
 
 impl DocumentWorkspace {
     pub fn authoring_references(
@@ -48,7 +53,9 @@ impl DocumentWorkspace {
                     continue;
                 }
                 let mut record = record(&graph, path.clone());
-                if name.ends_with(".ron") || name.ends_with(".meta") {
+                if strip_suffix_ascii(name, ".ron").is_some()
+                    || strip_suffix_ascii(name, ".meta").is_some()
+                {
                     let file = dir.open_file(name)?;
                     if file.metadata()?.len() <= crate::document::disk::DOCUMENT_BYTE_LIMIT {
                         let bytes = read_stream_bounded(
@@ -174,7 +181,16 @@ fn index_scene(record: &mut AuthoringDocRecord, scene: &SceneDocument, registry:
             PathHint,
         );
     }
-    for row in &scene.entities {
+    if let Some(variant) = &scene.variant {
+        edge(
+            record,
+            scene.id.to_string(),
+            "variant.base_prefab".into(),
+            AuthoringRefTarget::AssetId(variant.base_prefab),
+            ExactStructured,
+        );
+    }
+    for row in prefabs::authored_rows(scene) {
         if let Some(prefab) = &row.prefab {
             edge(
                 record,
@@ -184,47 +200,56 @@ fn index_scene(record: &mut AuthoringDocRecord, scene: &SceneDocument, registry:
                 ExactStructured,
             );
         }
-        for (id, component) in &row.components {
+        for (id, component) in row
+            .components
+            .iter()
+            .chain(row.prefab.iter().flat_map(|p| &p.added_components))
+        {
             let Some(value) = component.value() else {
                 record.opaque = true;
                 continue;
             };
-            let Some(schema) = registry.schema(id) else {
+            let Some(schema) = registry
+                .schema(id)
+                .filter(|s| s.version() == component.version())
+            else {
                 record.opaque = true;
                 continue;
             };
             for field in schema.fields() {
                 if let Some(item) = value.get_path(field.path()).ok().or(field.default_value()) {
-                    edits::walk_asset_references(item, Some(field.shape()), &mut |reference| {
-                        if let Some(target) = reference_target(reference) {
-                            edge(
-                                record,
-                                row.id.to_string(),
-                                format!("{id}.{}", field.path()),
-                                target,
-                                ExactStructured,
-                            );
-                        }
-                        true
-                    });
+                    let complete =
+                        edits::walk_asset_references(item, Some(field.shape()), &mut |reference| {
+                            if let Some(target) = reference_target(reference) {
+                                edge(
+                                    record,
+                                    row.id.to_string(),
+                                    format!("{id}.{}", field.path()),
+                                    target,
+                                    ExactStructured,
+                                );
+                            }
+                            true
+                        });
+                    record.opaque |= !complete;
                 }
             }
         }
     }
-    let mut referenced = BTreeSet::new();
-    prefabs::collect_authored_assets(scene, registry, &mut referenced);
-    for id in referenced {
-        let target = AuthoringRefTarget::AssetId(id);
-        if !record.edges.iter().any(|e| e.target == target) {
+    let complete = prefabs::visit_override_assets(scene, registry, |address, reference| {
+        if let Some(target) = reference_target(reference) {
             edge(
                 record,
                 scene.id.to_string(),
-                "prefab.override".into(),
+                format!("prefab.override.{address}"),
                 target,
                 ExactStructured,
             );
+        } else {
+            record.opaque = true;
         }
-    }
+    });
+    record.opaque |= !complete;
 }
 
 fn index_text(
@@ -243,7 +268,7 @@ fn index_text(
     } else if record
         .source_path
         .as_ref()
-        .is_some_and(|path| path.as_str().ends_with(".meta"))
+        .is_some_and(|path| strip_suffix_ascii(path.as_str(), ".meta").is_some())
         && let Ok(meta) = nara_asset::AssetMeta::from_ron(text)
     {
         // Default import settings contain no references. Other importers own their schema.
@@ -259,7 +284,7 @@ fn index_text(
     let own_sidecar_id = record
         .source_path
         .as_ref()
-        .and_then(|p| p.as_str().strip_suffix(".meta"))
+        .and_then(|p| strip_suffix_ascii(p.as_str(), ".meta"))
         .and_then(|path| VfsPath::new(path).ok())
         .and_then(|path| graph.resolve_path(&path))
         .map(AuthoringRefTarget::AssetId);
@@ -338,6 +363,43 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn variant_mounts_and_unknown_overrides_are_indexed_conservatively() {
+        use nara_scene::authoring::{PrefabInstance, RawRon, SceneEntity, prefab::PrefabVariant};
+        let base = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let nested = "0193a100-1111-7000-8000-000000000002".parse().unwrap();
+        let mut scene = SceneDocument::new("f2ccaa32-1010-7000-8000-000000000003".parse().unwrap());
+        let mut variant = PrefabVariant::new(base);
+        let mut row = SceneEntity::new(
+            "f2ccaa32-1010-7000-8000-000000000004".parse().unwrap(),
+            "Added",
+        );
+        row.prefab = Some(PrefabInstance::new(nested));
+        variant.added_children.push(row);
+        variant
+            .overrides
+            .insert("unregistered.field".into(), RawRon::from_ron("42").unwrap());
+        scene.variant = Some(variant);
+        let mut record = record(
+            &AuthoringReferenceGraph::new(),
+            VfsPath::new("sample.PREFAB.RON").unwrap(),
+        );
+        index_scene(&mut record, &scene, &EditorRegistry::default());
+        assert!(record.opaque);
+        for id in [base, nested] {
+            assert!(
+                record
+                    .edges
+                    .iter()
+                    .any(|edge| edge.target == AuthoringRefTarget::AssetId(id))
+            );
+        }
+        assert_eq!(
+            strip_suffix_ascii("icon.png.META", ".meta"),
+            Some("icon.png")
+        );
+    }
+
+    #[test]
     fn disk_and_dirty_layers_distinguish_full_paths_comments_and_opaque_sources() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -357,7 +419,7 @@ mod tests {
         let project = EditorProject::open(root).unwrap();
         fs::write(assets.join("data.custombin"), [255]).unwrap();
         fs::write(
-            assets.join("config.ron"),
+            assets.join("config.RoN"),
             r#"(image: (kind: "path", value: "a/icon.png"))"#,
         )
         .unwrap();

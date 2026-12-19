@@ -6,6 +6,10 @@ pub(super) enum PendingClose {
 }
 
 impl EditorApp {
+    pub(super) fn draft_count(&self) -> usize {
+        self.inspector_panel.draft_count() + self.additional_drafts()
+    }
+
     fn additional_drafts(&self) -> usize {
         self.panels
             .instances()
@@ -48,10 +52,7 @@ impl EditorApp {
                 PendingClose::Project(_) => CloseDecision::Cancel,
             };
         }
-        let decision = check_close(
-            self.workspace.as_ref(),
-            self.inspector_panel.draft_count() + self.additional_drafts(),
-        );
+        let decision = check_close(self.workspace.as_ref(), self.draft_count());
         if decision == CloseDecision::Defer {
             self.pending_close = Some(PendingClose::Window(plan.clone()));
             self.panels.mark(SCENE);
@@ -69,11 +70,7 @@ impl EditorApp {
         if self.pending_close.is_some() {
             return false;
         }
-        if check_close(
-            self.workspace.as_ref(),
-            self.inspector_panel.draft_count() + self.additional_drafts(),
-        ) == CloseDecision::Defer
-        {
+        if check_close(self.workspace.as_ref(), self.draft_count()) == CloseDecision::Defer {
             self.pending_close = Some(PendingClose::Project(dir.to_owned()));
             return true;
         }
@@ -84,7 +81,7 @@ impl EditorApp {
         let Some(target) = self.pending_close.take() else {
             return false;
         };
-        let drafts = self.inspector_panel.draft_count() + self.additional_drafts();
+        let drafts = self.draft_count();
         let other_drafts = self.additional_drafts();
         let reviewing_live = self
             .workspace

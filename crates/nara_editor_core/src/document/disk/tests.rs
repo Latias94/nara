@@ -55,6 +55,22 @@ fn setup() -> (tempfile::TempDir, PathBuf, SceneDocument, EntityUuid) {
 }
 
 #[test]
+fn oversized_ron_is_rejected_before_opening_the_staging_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("missing/large.scene.ron");
+    let mut scene = SceneDocument::new("f2ccaa32-1010-7000-8000-000000000003".parse().unwrap());
+    let id = "f2ccaa32-1010-7000-8000-000000000004".parse().unwrap();
+    scene.entities.push(nara_scene::authoring::SceneEntity::new(
+        id,
+        "x".repeat(DOCUMENT_BYTE_LIMIT as usize),
+    ));
+    assert!(
+        matches!(stage_document(&scene,&path,&[]),Err(EditorError::Scene(SceneDocumentError::Io{source,..})) if source.kind()==io::ErrorKind::FileTooLarge)
+    );
+    assert!(!path.parent().unwrap().exists());
+}
+
+#[test]
 fn competing_saves_of_one_baseline_publish_only_once() {
     let (_dir, path, _, entity) = setup();
     let barrier = Barrier::new(2);

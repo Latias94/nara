@@ -80,6 +80,7 @@ impl Entry {
 }
 
 struct Task<T> {
+    coalesceable: bool,
     entry: Entry,
     work: Box<dyn FnOnce(JobContext) -> T + Send>,
 }
@@ -265,15 +266,24 @@ impl<T: Send + 'static> EditorJobScheduler<T> {
             && let Some(old) = state
                 .pending
                 .iter_mut()
-                .find(|task| task.entry.same_key(&entry))
+                .rfind(|task| task.entry.same_key(&entry))
+            && old.coalesceable
         {
             old.entry
                 .context
                 .cancellation
                 .store(true, Ordering::Release);
-            *old = Task { entry, work };
+            *old = Task {
+                entry,
+                work,
+                coalesceable: coalesce,
+            };
         } else {
-            state.pending.push_back(Task { entry, work });
+            state.pending.push_back(Task {
+                entry,
+                work,
+                coalesceable: coalesce,
+            });
         }
         self.queue.changed.notify_all();
         context
@@ -401,6 +411,30 @@ mod tests {
                 .map(|c| c.result.unwrap())
                 .collect::<Vec<_>>(),
             [0, 100]
+        );
+    }
+
+    #[test]
+    fn fifo_jobs_separate_coalescing_intervals() {
+        let scheduler = EditorJobScheduler::new().unwrap();
+        let (release, wait) = mpsc::channel();
+        scheduler.submit(IoBounded, Some("s".into()), "gate", move |_| {
+            wait.recv().unwrap();
+            0
+        });
+        scheduler.submit_coalesced(IoBounded, "s", "before", |_| 1);
+        scheduler.submit(IoBounded, Some("s".into()), "fifo", |_| 2);
+        scheduler.submit_coalesced(IoBounded, "s", "old", |_| 3);
+        scheduler.submit_coalesced(IoBounded, "s", "new", |_| 4);
+        release.send(()).unwrap();
+        scheduler.wait_for_lane(IoBounded);
+        assert_eq!(
+            scheduler
+                .poll_completions()
+                .into_iter()
+                .map(|c| c.result.unwrap())
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 4]
         );
     }
 

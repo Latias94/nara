@@ -5,6 +5,7 @@ use nara_scene::authoring::prefab::ExpandedScene;
 use super::*;
 use crate::document::{
     disk::{StagedDocument, same_target_path},
+    journal::{Journal, SaveRecoveryReport},
     prefabs, row_index,
 };
 
@@ -60,6 +61,61 @@ impl CloseRequirements {
 }
 
 impl DocumentWorkspace {
+    // Keep the journal and document locks until every affected baseline is readable.
+    // Local edits made since an interrupted save must remain dirty.
+    fn recover_project_save(
+        &mut self,
+        journal: &Journal,
+        project: &crate::EditorProject,
+    ) -> std::io::Result<Vec<DocumentId>> {
+        let mut committed = Vec::new();
+        journal.recover(project.asset_directory(), |report| {
+            let paths = match report {
+                SaveRecoveryReport::Clean => return Ok(()),
+                SaveRecoveryReport::Committed(paths) | SaveRecoveryReport::RolledBack(paths) => {
+                    paths
+                }
+            };
+            let mut updates = Vec::new();
+            for path in paths {
+                let Some((&id, session)) = self
+                    .sessions
+                    .iter()
+                    .find(|(_, s)| s.document.path().is_some_and(|p| same_target_path(p, path)))
+                else {
+                    continue;
+                };
+                let disk = crate::document::disk::open_document(
+                    path,
+                    session.registry.catalog().components(),
+                )
+                .map_err(std::io::Error::other)?;
+                if disk.scene.id != id {
+                    return Err(std::io::Error::other(EditorError::ReloadedDocumentId));
+                }
+                updates.push((id, disk));
+            }
+            for (id, disk) in updates {
+                let session = self.sessions.get_mut(&id).expect("open document");
+                if matches!(report, SaveRecoveryReport::Committed(_)) {
+                    committed.push(id);
+                    session.refresh_asset_hints(|asset| project.asset_hint(asset));
+                    session.saved_revision =
+                        (session.document.scene == disk.scene).then(|| session.history.revision());
+                }
+                crate::document::disk::DiskReload::Adopt(Box::new(disk))
+                    .publish(&mut session.document);
+                session.document.reload_conflict = None;
+                if !session.is_dirty() && matches!(report, SaveRecoveryReport::Committed(_)) {
+                    session.finish_saved_autosave();
+                }
+            }
+            self.prune_obligations();
+            Ok(())
+        })?;
+        Ok(committed)
+    }
+
     /// Resolve all named destinations before writing in dependency order. Stop on
     /// the first failure so a dependent cannot be saved ahead of its prerequisite.
     pub fn save_path_backed(
@@ -82,6 +138,9 @@ impl DocumentWorkspace {
         let mut saved = Vec::new();
         let mut moved = false;
         let result = (|| -> Result<(), WorkspaceSaveError> {
+            self.require_idle_for_edit()?;
+            let mut journal = Journal::for_project(project)?;
+            saved = self.recover_project_save(&journal, project)?;
             let mut paths = Vec::new();
             let order = if let Some(id) = active {
                 let session = self.session(id)?;
@@ -103,48 +162,49 @@ impl DocumentWorkspace {
                 moved |= project.asset_hint(asset) != previous;
                 paths.push((id, path));
             }
-            let mut transaction = if paths.len() > 1 {
-                let journal = crate::document::journal::Journal::prepare(project, self, &paths)?;
+            let count = paths.len();
+            let transaction = if count > 1 {
+                journal.prepare(project, self, &paths)?;
                 let sessions = self
                     .sessions
                     .iter()
                     .map(|(&id, session)| (id, session.stage_edit()))
                     .collect();
-                Some((journal, sessions, self.obligations.clone()))
+                Some((sessions, self.obligations.clone()))
             } else {
                 None
             };
+            let mut written = Vec::new();
             for (id, path) in paths {
-                let staged = transaction
-                    .as_mut()
-                    .and_then(|(journal, ..)| journal.take_staged(id));
+                let staged = journal.take_staged(id);
                 if let Err(error) = self.save_staged_with_hints(
                     id,
                     &path,
                     |asset| project.asset_hint(asset),
                     staged,
                 ) {
-                    if let Some((journal, sessions, obligations)) = transaction
-                        && matches!(
-                            journal.recover(project.asset_directory())?,
-                            crate::SaveRecoveryReport::RolledBack(_)
-                        )
-                    {
+                    if let Some((sessions, obligations)) = transaction {
                         self.sessions = sessions;
                         self.obligations = obligations;
-                        saved.clear();
+                        let recovered = self.recover_project_save(&journal, project)?;
+                        if !recovered.is_empty() {
+                            saved.extend(recovered);
+                            return Ok(());
+                        }
                         self.note_history_conflict(&error);
                     }
                     return Err(WorkspaceSaveError::Write(id, Box::new(error)));
                 }
-                saved.push(id);
+                written.push(id);
             }
-            if let Some((journal, ..)) = transaction {
-                journal.finish(saved.len())?;
-                for &id in &saved {
+            if transaction.is_some() {
+                journal.finish(count)?;
+                for &id in &written {
                     self.session_mut(id)?.finish_saved_autosave();
                 }
             }
+            saved.retain(|id| !written.contains(id));
+            saved.extend(written);
             Ok(())
         })();
         let mut summary = self.save_summary(project, saved, pending_drafts);
@@ -291,6 +351,7 @@ impl DocumentWorkspace {
         path: &Path,
         hint: impl Fn(AssetId) -> Option<nara_core::vfs::VfsPath>,
     ) -> Result<(), EditorError> {
+        let _journal = Journal::guard_path(path)?;
         self.save_staged_with_hints(id, path, hint, None)
     }
 
@@ -456,6 +517,8 @@ impl DocumentWorkspace {
         pending_drafts: usize,
     ) -> Result<(AssetId, WorkspaceSaveSummary), crate::ProjectError> {
         self.require_idle_for_edit()?;
+        let journal = Journal::for_project(project)?;
+        self.recover_project_save(&journal, project)?;
         let session = self.session(document)?;
         if session.document.path().is_some() || self.sources.values().any(|&id| id == document) {
             return Err(EditorError::WorkspaceManagedDocument.into());
@@ -496,6 +559,8 @@ impl DocumentWorkspace {
         path: &nara_core::vfs::VfsPath,
     ) -> Result<(AssetId, WorkspaceSaveSummary), crate::ProjectError> {
         self.require_idle_for_edit()?;
+        let journal = Journal::for_project(project)?;
+        self.recover_project_save(&journal, project)?;
         self.check_has_no_pair(document)?;
         if self.sources.values().any(|&id| id == document)
             || self
@@ -527,6 +592,7 @@ impl DocumentWorkspace {
         document: DocumentId,
         path: impl AsRef<Path>,
     ) -> Result<(), EditorError> {
+        let _journal = Journal::guard_path(path.as_ref())?;
         self.save_staged(document, path.as_ref(), None)
     }
 
@@ -836,10 +902,9 @@ fn substitute(target: &mut Library, source: &Library, asset: AssetId) {
 
 fn dependencies(scene: &SceneDocument, libraries: [&Library; 2]) -> BTreeSet<AssetId> {
     fn mounts(scene: &SceneDocument) -> impl Iterator<Item = AssetId> + '_ {
-        scene
-            .entities
-            .iter()
+        prefabs::authored_rows(scene)
             .filter_map(|row| Some(row.prefab.as_ref()?.asset))
+            .chain(scene.variant.iter().map(|v| v.base_prefab))
     }
     let mut result = BTreeSet::new();
     let mut pending: Vec<_> = mounts(scene).collect();

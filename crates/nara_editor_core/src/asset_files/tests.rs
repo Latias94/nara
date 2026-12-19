@@ -188,6 +188,8 @@ fn recycle_bin_preserves_bytes_identity_and_refuses_overwrites() {
         Err(AssetFileError::Exists(_))
     ));
     fs::remove_file(&file).unwrap();
+    let nested = root.join("assets/sprites");
+    fs::rename(&nested, root.join("assets/old-sprites")).unwrap();
     assert_eq!(
         restore_trashed_asset(root, &entry.key).unwrap().as_str(),
         path

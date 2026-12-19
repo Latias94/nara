@@ -513,6 +513,7 @@ impl EditorSession {
 
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), EditorError> {
         self.require_unmanaged()?;
+        let _journal = super::journal::Journal::guard_path(path.as_ref())?;
         self.save_as_admitted(path.as_ref(), None)
     }
 
@@ -575,6 +576,7 @@ impl EditorSession {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn save_new(&mut self, path: &Path) -> Result<(), EditorError> {
         self.poll_gizmo_lease();
+        let _journal = super::journal::Journal::guard_path(path)?;
         let staging = self.stage_new(path)?;
         self.publish_new(path, staging)
     }
@@ -749,6 +751,9 @@ fn stage_document(
     schemas: &[ComponentSchema],
 ) -> Result<StagedDocument, EditorError> {
     let source = scene.to_ron_for_path(path, schemas)?;
+    if source.len() as u64 > DOCUMENT_BYTE_LIMIT {
+        return Err(disk_io(path, io::ErrorKind::FileTooLarge.into()));
+    }
     let file = stage_new_file(path, source.as_bytes()).map_err(|error| disk_io(path, error))?;
     let identity = FileIdentity::of(file.as_file()).map_err(|error| disk_io(path, error))?;
     Ok(StagedDocument {

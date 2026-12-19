@@ -17,7 +17,7 @@ use nara_core::{AssetId, vfs::VfsPath};
 use nara_editor_core::{AssetThumbnail, AssetThumbnailCache, DocumentStamp, EditorProject};
 use nara_scene::components::{SpriteAnimatorSource, SpriteSource};
 
-use super::{AssetsPanel, Workspace, set_value};
+use super::{AssetsPanel, Workspace};
 use crate::workspace::jobs::WakeCallback;
 use worker::{Completion, Preview, ThumbJob, Worker};
 
@@ -44,7 +44,7 @@ pub(super) struct Thumbnails {
     atlas_stamp: Option<(DocumentStamp, u64)>,
     atlases: HashMap<AssetId, VfsPath>,
     tiles: Vec<Tile>,
-    uploaded: Vec<Option<Arc<AssetThumbnail>>>,
+    uploaded: Vec<Option<(Arc<AssetThumbnail>, fret_wgpu::ExternalTextureHandle)>>,
     ready: HashMap<String, (TextureId, [f32; 2])>,
     changed: bool,
 }
@@ -195,17 +195,11 @@ impl Thumbnails {
             changed = true;
         }
         self.submit();
-        // Fret binds the whole list. Copy it at most once and share unaffected rows.
         if !captions.is_empty() {
+            use fret_data::ValueStep::{Field, Index};
             let path = store.path("nara.assets.tiles");
-            if let Some(UiValue::List(mut rows)) = store.get(path).cloned() {
-                let items = Arc::make_mut(&mut rows);
-                for (row, caption) in captions {
-                    if let Some(UiValue::Object(fields)) = items.get_mut(row) {
-                        Arc::make_mut(fields).insert("dimensions".into(), caption);
-                    }
-                }
-                set_value(store, "nara.assets.tiles", UiValue::List(rows));
+            for (row, caption) in captions {
+                let _ = store.update_in_place(path, &[Index(row), Field("dimensions")], caption);
             }
         }
         self.changed |= changed;
@@ -326,10 +320,8 @@ impl AssetsPanel {
             return;
         }
         state.ready.clear();
-        for (index, old) in state.uploaded.iter().enumerate().skip(state.tiles.len()) {
-            if old.is_some() {
-                let _ = gpu.renderer.unregister_external_texture(texture_id(index));
-            }
+        for (_, handle) in state.uploaded.iter().skip(state.tiles.len()).flatten() {
+            let _ = handle.unregister(&mut gpu.renderer);
         }
         // Keep each tile's texture ID stable while earlier misses are still loading.
         state.uploaded.resize(state.tiles.len(), None);
@@ -337,12 +329,14 @@ impl AssetsPanel {
             let id = texture_id(index);
             let uploaded = &mut state.uploaded[index];
             let Some(image) = &tile.image else {
-                if uploaded.take().is_some() {
-                    let _ = gpu.renderer.unregister_external_texture(id);
+                if let Some((_, handle)) = uploaded.take() {
+                    let _ = handle.unregister(&mut gpu.renderer);
                 }
                 continue;
             };
-            if uploaded.as_ref().is_none_or(|old| !Arc::ptr_eq(old, image)) {
+            if uploaded.as_ref().is_none_or(|(old, handle)| {
+                !Arc::ptr_eq(old, image) || handle.resolve(&gpu.renderer).is_err()
+            }) {
                 let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("Asset thumbnail"),
                     size: wgpu::Extent3d {
@@ -373,11 +367,11 @@ impl AssetsPanel {
                     AlphaMode::Straight,
                     TextureSamplerDesc::LINEAR,
                 );
-                if gpu.renderer.register_external_texture(id, desc).is_err() {
+                let Ok(handle) = gpu.renderer.register_external_texture_handle(id, desc) else {
                     state.changed = true;
                     break;
-                }
-                *uploaded = Some(Arc::clone(image));
+                };
+                *uploaded = Some((Arc::clone(image), handle));
             }
             let size = [image.extent.width as f32, image.extent.height as f32];
             state.ready.insert(tile.path.clone(), (id, size));
