@@ -212,6 +212,7 @@ impl Localization {
 pub const LOCALIZATION_PLUGIN_ID: PluginId = PluginId::new("nara.localization");
 const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(LOCALIZATION_PLUGIN_ID, PluginCategory::Asset)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
         .requires_plugins(&[ASSET_PLUGIN_ID]);
 
 /// Installs the catalog loader, lookup resource and post-publication synchronization.

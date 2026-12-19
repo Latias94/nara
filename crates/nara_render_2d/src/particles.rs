@@ -469,6 +469,7 @@ pub struct ParticlePlugin;
 pub const PARTICLE_PLUGIN_ID: PluginId = PluginId::new("nara.particles");
 const PARTICLE_PLUGIN_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(PARTICLE_PLUGIN_ID, PluginCategory::Runtime)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
         .requires_plugins(&[SPATIAL_PLUGIN_ID]);
 
 impl Plugin for ParticlePlugin {

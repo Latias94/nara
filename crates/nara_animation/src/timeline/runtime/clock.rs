@@ -93,7 +93,7 @@ pub(super) fn active_at(intervals: &[ActivationInterval], time: f64) -> bool {
     end != 0 && time < f64::from(intervals[end - 1].end_secs)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Cursor {
     pub time: f64,
     pub(super) ping_forward: bool,

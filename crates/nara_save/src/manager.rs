@@ -513,7 +513,8 @@ impl SavePlugin {
 impl Plugin for SavePlugin {
     fn declaration() -> &'static PluginDeclaration {
         static DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(PluginId::new("nara.save"), PluginCategory::Service);
+            PluginDeclaration::new(PluginId::new("nara.save"), PluginCategory::Service)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::ConfirmedTickOnly);
         &DECLARATION
     }
 

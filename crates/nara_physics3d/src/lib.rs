@@ -107,7 +107,8 @@ pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
     nara_physics::PhysicsProvenance::rapier("rapier3d", rapier3d::VERSION, "dim3");
 const _: () = assert!(rapier3d::math::SIMD_WIDTH == 4);
 const PHYSICS_3D_DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(PHYSICS_3D_PLUGIN_ID, PluginCategory::Runtime);
+    PluginDeclaration::new(PHYSICS_3D_PLUGIN_ID, PluginCategory::Runtime)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
 
 /// System sets for preparing and stepping 3D physics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]

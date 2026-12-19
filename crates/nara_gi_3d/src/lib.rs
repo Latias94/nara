@@ -26,6 +26,7 @@ pub struct Gi3dPlugin;
 impl Plugin for Gi3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Render)
+            .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
             .requires_plugins(&[nara_render_3d::RENDER_3D_CORE_PLUGIN_ID]);
         &DECLARATION
     }

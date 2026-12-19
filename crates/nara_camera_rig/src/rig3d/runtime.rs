@@ -68,6 +68,7 @@ impl Plugin for CameraRig3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(CAMERA_RIG_3D_PLUGIN_ID, PluginCategory::Render)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[INPUT_PLUGIN_ID, nara_scene::spatial::SPATIAL_3D_PLUGIN_ID]);
         &DECLARATION
     }

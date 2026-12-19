@@ -30,6 +30,7 @@ impl Plugin for Camera2dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(CAMERA_2D_PLUGIN_ID, PluginCategory::Render)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[SPATIAL_PLUGIN_ID]);
         &DECLARATION
     }

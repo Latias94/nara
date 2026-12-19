@@ -21,7 +21,8 @@ pub struct DiagnosticsPlugin;
 impl Plugin for DiagnosticsPlugin {
     fn declaration() -> &'static PluginDeclaration {
         static DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(PluginId::new("nara.diagnostics"), PluginCategory::Service);
+            PluginDeclaration::new(PluginId::new("nara.diagnostics"), PluginCategory::Service)
+                .with_rollback_compatibility(crate::RollbackCompatibility::PresentationOnly);
         &DECLARATION
     }
 

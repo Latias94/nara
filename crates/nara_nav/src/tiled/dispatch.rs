@@ -182,7 +182,8 @@ impl TiledNavMesh3dPlugin {
 impl Plugin for TiledNavMesh3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(PluginId::new("nara.nav.tiled.3d"), PluginCategory::Runtime);
+            PluginDeclaration::new(PluginId::new("nara.nav.tiled.3d"), PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
         &DECLARATION
     }
 

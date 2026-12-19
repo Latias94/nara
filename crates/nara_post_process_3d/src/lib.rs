@@ -39,6 +39,7 @@ impl Plugin for PostProcess3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(POST_PROCESS_3D_PLUGIN_ID, PluginCategory::Render)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[RENDER_3D_CORE_PLUGIN_ID]);
         &DECLARATION
     }

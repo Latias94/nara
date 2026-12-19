@@ -85,7 +85,7 @@ impl AssetLoader for TimelineLoader {
 }
 
 /// Explicit entity bindings for a player. UUID bindings override the player's scene scope.
-#[derive(Debug, Default, Clone, Component)]
+#[derive(Debug, Default, Clone, Component, PartialEq)]
 pub struct TimelineBindings {
     pub entities: BTreeMap<EntityUuid, Entity>,
     pub named: BTreeMap<String, Entity>,
@@ -158,7 +158,7 @@ pub enum TimelinePlaybackError {
     Asset(#[from] nara_asset::AssetError),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Seek {
     time: f64,
     fire_events: bool,
@@ -329,6 +329,7 @@ impl Plugin for TimelinePlugin {
             LazyLock::new(|| [AnimationPlugin::declaration().id]);
         static DECLARATION: LazyLock<PluginDeclaration> = LazyLock::new(|| {
             PluginDeclaration::new(TIMELINE_PLUGIN_ID, PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
                 .requires_plugins(&*REQUIRES)
         });
         &DECLARATION
@@ -919,6 +920,20 @@ impl PendingStep {
 
 impl nara_app::FixedCheckpoint for TimelinePlayer {
     const KEY: &'static str = "nara.timeline.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.clock == saved.clock
+            && self.timeline == saved.timeline
+            && self.state == saved.state
+            && (self.time_secs + 0.0).to_bits() == (saved.time_secs + 0.0).to_bits()
+            && (self.speed + 0.0).to_bits() == (saved.speed + 0.0).to_bits()
+            && self.loop_mode == saved.loop_mode
+            && self.sampling == saved.sampling
+            && self.revision == saved.revision
+            && self.cursor == saved.cursor
+            && self.seek == saved.seek
+            && self.error.as_ref().map(ToString::to_string)
+                == saved.error.as_ref().map(ToString::to_string)
+    }
     fn fixed(&self) -> bool {
         self.clock == SimClock::Fixed
     }

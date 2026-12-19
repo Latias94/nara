@@ -4,6 +4,13 @@
 //! task under Bevy's cancellation semantics. A detached task may outlive the App.
 
 #[cfg(feature = "tasks")]
+mod policy;
+#[cfg(feature = "tasks")]
+pub use policy::{
+    ActiveTaskPoolConfig, TaskPoolDrift, TaskPoolInitReport, TaskPoolPolicy,
+    active_task_pool_config, configure_task_pools,
+};
+#[cfg(feature = "tasks")]
 mod queue;
 
 #[cfg(feature = "tasks")]
@@ -19,11 +26,7 @@ pub use queue::{CancellationToken, CompletedTask, ScopedTaskQueue, TaskId, TaskP
 /// Returns the process-wide pool for per-frame parallel ECS and compute workloads.
 #[cfg(any(feature = "tasks", not(target_arch = "wasm32")))]
 pub fn compute_pool() -> &'static ComputeTaskPool {
-    ComputeTaskPool::get_or_init(|| {
-        TaskPoolBuilder::new()
-            .thread_name("Nara Compute".to_owned())
-            .build()
-    })
+    ComputeTaskPool::get_or_init(|| build_pool("Nara Compute", bevy_tasks::available_parallelism()))
 }
 
 /// Returns the process-wide pool for work that may span multiple frames.
@@ -31,20 +34,23 @@ pub fn compute_pool() -> &'static ComputeTaskPool {
 #[cfg(feature = "tasks")]
 pub fn async_compute_pool() -> &'static AsyncComputeTaskPool {
     AsyncComputeTaskPool::get_or_init(|| {
-        TaskPoolBuilder::new()
-            .num_threads(bevy_tasks::available_parallelism().min(4))
-            .thread_name("Nara Async Compute".to_owned())
-            .build()
+        build_pool(
+            "Nara Async Compute",
+            bevy_tasks::available_parallelism().min(4),
+        )
     })
 }
 
 /// Returns the process-wide pool for I/O futures.
 #[cfg(feature = "tasks")]
 pub fn io_pool() -> &'static IoTaskPool {
-    IoTaskPool::get_or_init(|| {
-        TaskPoolBuilder::new()
-            .num_threads(bevy_tasks::available_parallelism().min(2))
-            .thread_name("Nara I/O".to_owned())
-            .build()
-    })
+    IoTaskPool::get_or_init(|| build_pool("Nara I/O", bevy_tasks::available_parallelism().min(2)))
+}
+
+#[cfg(any(feature = "tasks", not(target_arch = "wasm32")))]
+fn build_pool(name: &str, threads: usize) -> bevy_tasks::TaskPool {
+    TaskPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .thread_name(name.to_owned())
+        .build()
 }

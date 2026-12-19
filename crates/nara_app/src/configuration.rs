@@ -7,6 +7,10 @@ impl App {
 
     pub fn world_mut(&mut self) -> Result<&mut World, PluginError> {
         self.check_open()?;
+        // A caller can change structural resources or schedules through this borrow.
+        if self.generation.is_none() {
+            self.bump_configuration();
+        }
         let labels: Vec<_> = self
             .world
             .get_resource::<Schedules>()
@@ -66,7 +70,7 @@ impl App {
 
     /// Registers a message resource and advances its buffers in [`FrameCleanupSet::AdvanceMessages`].
     pub fn add_message<M: Message>(&mut self) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         let message_type = TypeId::of::<M>();
         if self.fixed_message_types.contains(&message_type) {
             return Err(PluginError::MessageCadenceConflict {
@@ -90,7 +94,7 @@ impl App {
     /// A message written during a tick remains readable through the next tick, and each
     /// `MessageReader` delivers it once. Use one cadence per message type.
     pub fn add_fixed_message<M: Message>(&mut self) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         let message_type = TypeId::of::<M>();
         if self.message_types.contains(&message_type) {
             return Err(PluginError::MessageCadenceConflict {
@@ -122,7 +126,7 @@ impl App {
         schedule: impl ScheduleLabel,
         systems: impl IntoScheduleConfigs<ScheduleSystem, M>,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         let label = schedule.intern();
         let names = ambiguity::Registration::new::<M>(&systems);
         self.add_registered_systems(label, systems.into_configs(), names);
@@ -134,7 +138,7 @@ impl App {
         schedule: impl ScheduleLabel,
         sets: impl IntoScheduleConfigs<InternedSystemSet, M>,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         let label = schedule.intern();
         self.schedule_entry(label).configure_sets(sets);
         Ok(self)
@@ -144,7 +148,7 @@ impl App {
         &mut self,
         observer: impl IntoAppObserver<M>,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         self.observers
             .push(observer.into_app_observer(self.reporter.clone()));
         Ok(self)
@@ -154,7 +158,7 @@ impl App {
         &mut self,
         schedule: impl ScheduleLabel,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         self.schedule_entry(schedule.intern());
         Ok(self)
     }
@@ -165,7 +169,7 @@ impl App {
         &mut self,
         schedule: impl ScheduleLabel,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         let label = schedule.intern();
         self.world
             .get_resource_or_init::<IncludeDisabledSchedules>()
@@ -180,7 +184,7 @@ impl App {
         schedule: impl ScheduleLabel,
         settings: ScheduleBuildSettings,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         ambiguity::set_settings(self.schedule_entry(schedule.intern()), settings);
         Ok(self)
     }
@@ -190,7 +194,7 @@ impl App {
         schedule: impl ScheduleLabel,
         apply: bool,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         let schedule = schedule.intern();
         self.final_deferred.insert(schedule, apply);
         self.schedule_entry(schedule)
@@ -206,7 +210,7 @@ impl App {
         &mut self,
         schedule: impl ScheduleLabel,
     ) -> Result<Option<&mut Schedule>, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         Ok(self.schedules_mut().get_mut(schedule))
     }
 
@@ -244,11 +248,25 @@ impl App {
         &mut self,
         inputs: impl Plugins<M>,
     ) -> Result<&mut Self, AddPluginsError> {
-        self.check_configuration()?;
-        if self.in_hook {
-            return Err(PluginError::ConfigurationInProgress.into());
-        }
-        let plugins = plugin::prepare(inputs, &self.plugins)?;
+        let plan = plugin::plan(self, inputs)?;
+        self.commit_plan(plan)
+    }
+
+    /// Resolves groups and dependencies without running factories, preflight or build.
+    pub fn plan_plugins<M>(
+        &self,
+        plugins: impl PluginSource<M>,
+    ) -> Result<PluginPlan, PluginError> {
+        Ok(plugin::plan(self, plugins)?)
+    }
+
+    /// Consumes a plan. A foreign or stale plan is rejected before any factory runs.
+    pub fn install_plan(&mut self, plan: PluginPlan) -> Result<&mut Self, PluginError> {
+        Ok(self.commit_plan(plan)?)
+    }
+
+    fn commit_plan(&mut self, plan: PluginPlan) -> Result<&mut Self, AddPluginsError> {
+        let plugins = plan.prepare(self)?;
         let entries: Vec<_> = self
             .plugins
             .iter()
@@ -274,6 +292,7 @@ impl App {
                 return Err(self.fail_configuration(error).into());
             }
             let plugin = installed.plugin.clone();
+            self.bump_configuration();
             self.plugins.push(installed);
             self.in_hook = true;
             let result = plugin::run_hook(id, PluginHook::Build, || plugin.build(self));
@@ -306,7 +325,7 @@ impl App {
         plugin: PluginId,
         validator: Arc<RuntimeValidator>,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         if self.validators.iter().any(|(owner, _)| *owner == plugin) {
             return Err(PluginError::SetupFailed {
                 plugin,
@@ -322,7 +341,7 @@ impl App {
         id: RuntimeCloseParticipantId,
         participant: impl RuntimeCloseParticipant,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         self.close.register(id, participant)?;
         Ok(self)
     }
@@ -336,7 +355,7 @@ impl App {
         &mut self,
         profile: ExecutionProfile,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         self.execution_profile = profile;
         Ok(self)
     }
@@ -352,6 +371,16 @@ impl App {
         if !self.close.is_open() {
             return Err(PluginError::LifecycleShutdown);
         }
+        Ok(())
+    }
+
+    pub(super) fn bump_configuration(&mut self) {
+        self.config_generation += 1;
+    }
+
+    pub(super) fn begin_configuration_edit(&mut self) -> Result<(), PluginError> {
+        self.check_configuration()?;
+        self.bump_configuration();
         Ok(())
     }
 

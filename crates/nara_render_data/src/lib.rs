@@ -353,7 +353,8 @@ impl nara_app::Plugin for RenderVisibilityPlugin {
         const DECLARATION: nara_app::PluginDeclaration = nara_app::PluginDeclaration::new(
             RENDER_VISIBILITY_PLUGIN_ID,
             nara_app::PluginCategory::Core,
-        );
+        )
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::Deterministic);
         &DECLARATION
     }
 
@@ -439,7 +440,8 @@ pub struct RenderDataPlugin;
 impl nara_app::Plugin for RenderDataPlugin {
     fn declaration() -> &'static nara_app::PluginDeclaration {
         const DECLARATION: nara_app::PluginDeclaration =
-            nara_app::PluginDeclaration::new(RENDER_DATA_PLUGIN_ID, nara_app::PluginCategory::Core);
+            nara_app::PluginDeclaration::new(RENDER_DATA_PLUGIN_ID, nara_app::PluginCategory::Core)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Deterministic);
         &DECLARATION
     }
 

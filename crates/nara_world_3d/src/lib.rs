@@ -139,6 +139,7 @@ impl Plugin for World3dSimulationPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(WORLD_3D_SIMULATION_PLUGIN_ID, PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
                 .requires_plugins(&[ASSET_PLUGIN_ID, SPATIAL_3D_PLUGIN_ID]);
         &DECLARATION
     }
@@ -167,6 +168,7 @@ impl Plugin for World3dRenderPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(WORLD_3D_RENDER_PLUGIN_ID, PluginCategory::Render)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[RENDER_3D_CORE_PLUGIN_ID, WORLD_3D_SIMULATION_PLUGIN_ID]);
         &DECLARATION
     }

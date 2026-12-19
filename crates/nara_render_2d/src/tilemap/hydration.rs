@@ -23,6 +23,7 @@ use super::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, TileSetAsset, Ti
 
 const ID: PluginId = PluginId::new("nara.tilemap-source-hydration");
 const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime)
+    .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
     .requires_plugins(&[SCENE_PLUGIN_ID, IMAGE_PLUGIN_ID]);
 
 /// Builds a renderable [`Tilemap`] from each authored [`TilemapSource`].

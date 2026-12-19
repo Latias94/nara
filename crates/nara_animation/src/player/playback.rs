@@ -9,13 +9,13 @@ use super::{
     PropertySample, apply_sample, blend::apply_blend, sample_time, visit_markers,
 };
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum Playback {
     Single(ClipState),
     Blended(Blend),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct ClipState {
     clip: Handle<PropertyAnimationClip>,
     elapsed: Duration,
@@ -34,19 +34,19 @@ impl ClipState {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Blend {
     clips: Vec<WeightedClip>,
     fade: Option<Fade>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct WeightedClip {
     state: ClipState,
     weight: f64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Fade {
     destination: usize,
     duration: Duration,
@@ -440,6 +440,17 @@ impl ClipStep {
 
 impl nara_app::FixedCheckpoint for super::AnimationPlayer {
     const KEY: &'static str = "nara.clip.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.clock == saved.clock
+            && (self.speed + 0.0).to_bits() == (saved.speed + 0.0).to_bits()
+            && self.playing == saved.playing
+            && self.sampling == saved.sampling
+            && self.generated_by_source == saved.generated_by_source
+            && self.following_source == saved.following_source
+            && self.asset_revision == saved.asset_revision
+            && self.error == saved.error
+            && self.playback == saved.playback
+    }
     fn fixed(&self) -> bool {
         self.clock == SimClock::Fixed
     }

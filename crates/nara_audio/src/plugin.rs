@@ -17,7 +17,8 @@ use crate::{
 
 pub const AUDIO_PLUGIN_ID: PluginId = PluginId::new("nara.audio");
 const DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(AUDIO_PLUGIN_ID, PluginCategory::Runtime);
+    PluginDeclaration::new(AUDIO_PLUGIN_ID, PluginCategory::Runtime)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
 
 /// Gameplay audio player updates in fixed-step finalization, after [`SpatialSet::AfterFixed`].
 /// Realtime audio player updates in [`CoreStage::Last`] use the latest propagated poses.

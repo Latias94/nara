@@ -97,6 +97,7 @@ pub struct DesktopPresentationPlugin;
 
 const ID: PluginId = PluginId::new("nara.winit-runner");
 const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Platform)
+    .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
     .requires_plugins(&[WINDOW_PLUGIN_ID, RENDER_PLUGIN_ID]);
 
 impl Plugin for DesktopPresentationPlugin {

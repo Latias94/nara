@@ -194,7 +194,7 @@ impl App {
     /// Installs `S::default()` at frame cadence unless this state type is already initialized.
     /// An existing state keeps its value, queued change, and cadence.
     pub fn init_state<S: States + Default>(&mut self) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         if !self
             .state_drivers
             .iter()
@@ -207,7 +207,7 @@ impl App {
 
     /// Installs `S::default()` at fixed cadence if this state type is uninitialized.
     pub fn init_fixed_state<S: States + Default>(&mut self) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         if !self
             .state_drivers
             .iter()
@@ -222,7 +222,7 @@ impl App {
     /// Reinserting before startup replaces the initial value and clears any queued change.
     /// A state already registered at fixed cadence is rejected.
     pub fn insert_state<S: States>(&mut self, initial: S) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         self.install_state(initial, StateCadence::Frame)?;
         Ok(self)
     }
@@ -232,7 +232,7 @@ impl App {
     /// Reinserting before startup replaces the initial value and clears any queued change.
     /// A state already registered at frame cadence is rejected.
     pub fn insert_fixed_state<S: States>(&mut self, initial: S) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         self.install_state(initial, StateCadence::Fixed)?;
         Ok(self)
     }
@@ -294,7 +294,7 @@ impl App {
         derive: DeriveState,
         mutable: bool,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         if self
             .state_drivers
             .iter()

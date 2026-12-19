@@ -32,6 +32,7 @@ pub struct Vfx3dRenderPlugin;
 impl Plugin for Vfx3dRenderPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Render)
+            .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
             .requires_plugins(&[
                 crate::simulation::ID,
                 nara_render_3d::RENDER_3D_CORE_PLUGIN_ID,

@@ -309,7 +309,8 @@ pub const WINDOW_PLUGIN_ID: nara_app::PluginId = nara_app::PluginId::new("nara.w
 const WINDOW_PLUGIN_DEFINITION_ID: nara_app::PluginDefinitionId =
     nara_app::PluginDefinitionId::new("nara.window.configured", 2);
 pub const WINDOW_PLUGIN_DECLARATION: nara_app::PluginDeclaration =
-    nara_app::PluginDeclaration::new(WINDOW_PLUGIN_ID, nara_app::PluginCategory::Platform);
+    nara_app::PluginDeclaration::new(WINDOW_PLUGIN_ID, nara_app::PluginCategory::Platform)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly);
 
 /// Creates a repeatable window plugin definition from primary-window data.
 #[must_use]

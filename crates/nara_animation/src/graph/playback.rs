@@ -144,7 +144,7 @@ impl super::loader::RuntimeGraph {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 enum NodeState {
     #[default]
     New,
@@ -209,7 +209,7 @@ impl Clone for NodeState {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct MachineState {
     current: usize,
     age: Duration,
@@ -217,7 +217,7 @@ struct MachineState {
     fade: Fade,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Fade {
     sources: Vec<(usize, f64)>,
     elapsed: Duration,

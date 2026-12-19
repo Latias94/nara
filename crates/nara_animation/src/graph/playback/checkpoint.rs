@@ -2,6 +2,42 @@ use super::*;
 
 impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
     const KEY: &'static str = "nara.graph.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        // Candidate links and request serials are local caches. Compare the active
+        // asset revision, requests and sampled pose that drive subsequent ticks.
+        self.clock == saved.clock
+            && self.graph == saved.graph
+            && self.playing == saved.playing
+            && self.sampling == saved.sampling
+            && (self.marker_threshold + 0.0).to_bits() == (saved.marker_threshold + 0.0).to_bits()
+            && self.hot_reload_blend_duration == saved.hot_reload_blend_duration
+            && self.parameters == saved.parameters
+            && self.marker_overlays == saved.marker_overlays
+            && self.bindings == saved.bindings
+            && self.snapshot == saved.snapshot
+            && self.dead_blend == saved.dead_blend
+            && self.layer_only == saved.layer_only
+            && self.error.as_ref().map(ToString::to_string)
+                == saved.error.as_ref().map(ToString::to_string)
+            && self
+                .navigation
+                .iter()
+                .map(|(path, r)| (path, &r.state, r.duration))
+                .eq(saved
+                    .navigation
+                    .iter()
+                    .map(|(path, r)| (path, &r.state, r.duration)))
+            && match (&self.runtime, &saved.runtime) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.asset.handle == b.asset.handle
+                        && a.asset.revision == b.asset.revision
+                        && a.asset.clips == b.asset.clips
+                        && a.nodes == b.nodes
+                }
+                _ => false,
+            }
+    }
     fn fixed(&self) -> bool {
         self.clock == SimClock::Fixed
     }

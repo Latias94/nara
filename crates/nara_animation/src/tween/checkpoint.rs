@@ -61,6 +61,9 @@ macro_rules! single {
     ($t:ty,$key:literal) => {
         impl FixedCheckpoint for $t {
             const KEY: &'static str = $key;
+            fn same_fixed_state(&self, saved: &Self) -> bool {
+                self.clock == saved.clock && self.core == saved.core
+            }
             fn fixed(&self) -> bool {
                 self.clock == SimClock::Fixed
             }
@@ -74,6 +77,9 @@ single!(Tween2d, "nara.tween2d.v1");
 single!(Tween3d, "nara.tween3d.v1");
 impl FixedCheckpoint for TweenSequence {
     const KEY: &'static str = "nara.tween-sequence.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self == saved
+    }
     fn fixed(&self) -> bool {
         self.clock == SimClock::Fixed
     }
@@ -95,6 +101,23 @@ impl FixedCheckpoint for TweenSequence {
 }
 impl FixedCheckpoint for Tweens {
     const KEY: &'static str = "nara.tweens.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.slots
+            .iter()
+            .filter(|s| s.core.clock == SimClock::Fixed)
+            .eq(saved
+                .slots
+                .iter()
+                .filter(|s| s.core.clock == SimClock::Fixed))
+            && self
+                .cancellations
+                .iter()
+                .filter(|c| c.1 == SimClock::Fixed)
+                .eq(saved
+                    .cancellations
+                    .iter()
+                    .filter(|c| c.1 == SimClock::Fixed))
+    }
     fn prune(&mut self) -> bool {
         self.slots.retain(|s| s.core.clock != SimClock::Fixed);
         self.cancellations.retain(|c| c.1 != SimClock::Fixed);
@@ -181,4 +204,23 @@ impl FixedCheckpoint for Tweens {
         }
         out.flag(false);
     }
+}
+
+#[test]
+fn fixed_equality_ignores_frame_tweens_and_signed_zero() {
+    let tween = |clock| Tween2d {
+        core: TweenCore::new(Duration::from_secs(1), Easing::Linear),
+        clock,
+    };
+    let mut saved = Tweens::new().with_2d(tween(SimClock::Fixed));
+    saved.slots[0].core.speed = 0.0;
+    let mut current = saved.clone().with_2d(tween(SimClock::Virtual));
+    current.slots[0].core.speed = -0.0;
+    current.slots[1].core.elapsed = Duration::from_millis(50);
+    assert!(current.same_fixed_state(&saved));
+    current.slots[0].core.elapsed = Duration::from_millis(1);
+    assert!(!current.same_fixed_state(&saved));
+    current.restore(&saved);
+    assert!(current.same_fixed_state(&saved));
+    assert_eq!(current.slots[1].core.elapsed, Duration::from_millis(50));
 }

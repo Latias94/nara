@@ -29,7 +29,10 @@ use states::StateCadence;
 use time::FrameDrive;
 
 mod ambiguity;
-pub use ambiguity::{ScheduleAmbiguity, ScheduleAmbiguityPolicy};
+pub use ambiguity::{
+    ScheduleAmbiguity, ScheduleAmbiguityPolicy, ScheduleHealth, ScheduleInspectionError,
+    ScheduleReport, ScheduleSystemInfo,
+};
 mod clocks;
 mod configuration;
 #[cfg(feature = "diagnostics")]
@@ -65,11 +68,13 @@ pub use fixed_checkpoint::{
     FixedStateSnapshot, FixedTimelineSnapshot,
 };
 pub use plugin::{
-    AddPluginsError, Plugin, PluginCategory, PluginCommitError, PluginDeclaration,
-    PluginDefinition, PluginDefinitionId, PluginDomainError, PluginDomainErrorError, PluginError,
-    PluginGroup, PluginGroupBuilder, PluginHook, PluginId, PluginPlanEntry, PluginPlanError,
-    PluginPreflightContext, PluginPreflightResource, PluginSchemaProviderId, PluginShutdownContext,
-    Plugins, RollbackCompatibility, RollbackCompatibilityReport,
+    AddPluginsError, PlannedPluginEntry, Plugin, PluginCategory, PluginCommitError,
+    PluginDeclaration, PluginDefinition, PluginDefinitionId, PluginDomainError,
+    PluginDomainErrorError, PluginError, PluginGroup, PluginGroupBuilder, PluginHook, PluginId,
+    PluginPlan, PluginPlanEntry, PluginPlanError, PluginPlanReport, PluginPreflightContext,
+    PluginPreflightResource, PluginSchemaProviderId, PluginShutdownContext, Plugins,
+    Plugins as PluginSource, RollbackCompatibility, RollbackCompatibilityReport,
+    SkippedOptionalPlugin,
 };
 pub use runtime::{
     RuntimeCandidateRetirementState, RuntimeCloseCause, RuntimeCloseContext,
@@ -469,6 +474,8 @@ pub struct App {
     final_deferred: HashMap<InternedScheduleLabel, bool>,
     ambiguity: ambiguity::AmbiguitySettings,
     reporter: RuntimeFaultReporter,
+    app_id: nara_ecs::bevy_ecs::world::WorldId,
+    config_generation: u64,
     generation: Option<RuntimeGeneration>,
     configuration_error: Option<PluginError>,
     in_hook: bool,
@@ -607,6 +614,8 @@ impl App {
             final_deferred: HashMap::new(),
             ambiguity: Default::default(),
             reporter,
+            app_id: world.id(),
+            config_generation: 0,
             generation: None,
             configuration_error: None,
             in_hook: false,

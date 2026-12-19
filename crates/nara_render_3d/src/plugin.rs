@@ -63,6 +63,7 @@ impl Plugin for Render3dCorePlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(RENDER_3D_CORE_PLUGIN_ID, PluginCategory::Render)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[
                     nara_scene::spatial::SPATIAL_3D_PLUGIN_ID,
                     nara_asset::ASSET_PLUGIN_ID,

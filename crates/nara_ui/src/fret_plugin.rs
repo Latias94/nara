@@ -18,6 +18,7 @@ impl Plugin for UiPlugin {
     fn declaration() -> &'static PluginDeclaration {
         static DECLARATION: PluginDeclaration =
             PluginDeclaration::new(UI_PLUGIN_ID, PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[nara_asset::ASSET_PLUGIN_ID, nara_input::INPUT_PLUGIN_ID]);
         &DECLARATION
     }

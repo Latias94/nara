@@ -165,3 +165,35 @@ fn global_policy_preserves_other_settings_and_applies_to_later_schedules() {
         LogLevel::Ignore
     );
 }
+
+#[test]
+fn inspection_distinguishes_absent_broken_ambiguous_and_clean_graphs() {
+    use crate::{ScheduleHealth, ScheduleInspectionError};
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, ScheduleLabel)]
+    struct Uninstalled;
+
+    let mut app = App::new();
+    assert!(matches!(
+        app.inspect_schedule(Uninstalled),
+        Err(ScheduleInspectionError::MissingSchedule { .. })
+    ));
+    app.configure_sets(
+        FixedUpdate,
+        FixedUpdateSet::Finalize.before(FixedUpdateSet::Prepare),
+    )
+    .unwrap()
+    .add_systems(Update, (move_left, move_right))
+    .unwrap()
+    .add_systems(Custom, move_left)
+    .unwrap();
+    let reports = app.inspect_all_schedules();
+    assert!(reports.iter().any(|result| matches!(result, Err(ScheduleInspectionError::BuildFailed { schedule, message }) if schedule == "FixedUpdate" && !message.is_empty())));
+    let conflict = app.inspect_schedule(Update).unwrap();
+    assert_eq!(conflict.health, ScheduleHealth::Ambiguous);
+    assert_eq!(conflict.ambiguities.len(), 1);
+    assert_eq!(conflict.systems.len(), 2);
+    let clean = app.inspect_schedule(Custom).unwrap();
+    assert_eq!(clean.health, ScheduleHealth::Clean);
+    assert!(clean.systems[0].name.ends_with("move_left"));
+    assert!(clean.ambiguities.is_empty());
+}

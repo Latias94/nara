@@ -35,7 +35,8 @@ use systems::{
 };
 
 const ID: PluginId = PluginId::new("nara.tween-2d");
-const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime);
+const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime)
+    .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
 
 /// Controls how a tween behaves when it reaches its duration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -73,7 +74,7 @@ impl TweenRepeat {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct TweenTrack {
     component: ComponentTypeId,
     path: ComponentFieldPath,
@@ -123,7 +124,7 @@ impl TweenTrack {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct TweenTracks {
     fields: Option<Arc<Vec<TweenTrack>>>,
     translation_offset: [f64; 3],
@@ -171,7 +172,7 @@ impl TweenTracks {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct TweenCore {
     life: TweenLife,
     tracks: TweenTracks,
@@ -384,7 +385,7 @@ impl SingleTween for Tween3d {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct ConcurrentSlot {
     name: Option<String>,
     core: TweenCore,
@@ -404,7 +405,7 @@ pub struct Tweens {
 /// Long runs of non-skippable steps may carry unused time into the next update.
 #[derive(Component)]
 #[component(on_discard = discard_sequence)]
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct TweenSequence {
     life: TweenLife,
     steps: Vec<TweenCore>,

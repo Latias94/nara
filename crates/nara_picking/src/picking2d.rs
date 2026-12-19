@@ -183,6 +183,7 @@ mod plugin {
         fn declaration() -> &'static PluginDeclaration {
             const DECLARATION: PluginDeclaration =
                 PluginDeclaration::new(RAY_PICK_2D_PLUGIN_ID, PluginCategory::Input)
+                    .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                     .requires_plugins(&[INPUT_PLUGIN_ID]);
             &DECLARATION
         }

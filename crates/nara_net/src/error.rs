@@ -71,6 +71,12 @@ pub enum NetError {
         component: &'static str,
     },
     #[cfg(feature = "rollback")]
+    #[error("rollback admission rejected by {policy:?} policy: {audit}")]
+    RollbackAdmissionRejected {
+        policy: crate::rollback::RollbackAdmissionPolicy,
+        audit: Box<crate::rollback::RollbackPlanAudit>,
+    },
+    #[cfg(feature = "rollback")]
     #[error("rollback has no checkpoint support for the installed resource {0}{help}", help = rollback_resource_help(.0))]
     UnsupportedRollbackResource(&'static str),
     #[cfg(feature = "rollback")]

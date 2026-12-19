@@ -30,7 +30,7 @@ pub enum RootMotionMode {
 /// or a mapped root in a separate hierarchy uses the clip's local frame.
 /// Descendant extraction uses the authored root orientation as part of its starting frame.
 /// A rig with a compensating rotation on the root bone should use clips authored in that frame.
-#[derive(Component, Debug, Default, Clone)]
+#[derive(Component, Debug, Default, Clone, PartialEq)]
 pub struct RootMotion3d {
     root: Option<EntityUuid>,
     mode: RootMotionMode,

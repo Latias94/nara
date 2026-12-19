@@ -41,6 +41,7 @@ pub const SPRITE_SOURCE_HYDRATION_PLUGIN_ID: PluginId =
     PluginId::new("nara.sprite-source-hydration");
 pub const SPRITE_SOURCE_HYDRATION_PLUGIN_DECLARATION: PluginDeclaration =
     PluginDeclaration::new(SPRITE_SOURCE_HYDRATION_PLUGIN_ID, PluginCategory::Runtime)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
         .requires_plugins(&[IMAGE_PLUGIN_ID]);
 
 impl Plugin for SpriteSourceHydrationPlugin {

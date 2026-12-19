@@ -20,7 +20,7 @@ use super::AnimationGraphError;
 type Paths = BTreeMap<Vec<ComponentFieldPathSegment>, usize>;
 type Components = BTreeMap<ComponentTypeId, Paths>;
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub(in crate::graph) struct Bindings {
     keys: BTreeMap<Entity, Components>,
     fields: Vec<Field>,
@@ -28,7 +28,7 @@ pub(in crate::graph) struct Bindings {
     transforms_3d: BTreeMap<Entity, Transform3d>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(in crate::graph) struct Field {
     pub target: Entity,
     pub component: ComponentTypeId,

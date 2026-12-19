@@ -253,6 +253,10 @@ pub enum PluginHook {
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PluginError {
     #[error(transparent)]
+    Plan(#[from] PluginPlanError),
+    #[error("plugin plan belongs to another app or an earlier configuration")]
+    StalePlan,
+    #[error(transparent)]
     CheckpointRegistration(#[from] crate::CheckpointRegistrationError),
     #[error(transparent)]
     Domain(#[from] PluginDomainError),
@@ -334,6 +338,15 @@ pub enum AddPluginsError {
     Plan(#[from] PluginPlanError),
     #[error(transparent)]
     Plugin(#[from] PluginCommitError),
+}
+
+impl From<AddPluginsError> for PluginError {
+    fn from(error: AddPluginsError) -> Self {
+        match error {
+            AddPluginsError::Plan(error) => Self::Plan(error),
+            AddPluginsError::Plugin(error) => error.0,
+        }
+    }
 }
 
 impl From<PluginError> for AddPluginsError {
@@ -522,7 +535,7 @@ impl PluginDefinition {
     }
 }
 
-enum PluginSource {
+enum PluginProvider {
     Value(Arc<dyn Plugin>),
     Definition(PluginDefinition),
 }
@@ -531,7 +544,7 @@ struct PluginMember {
     plugin_type: TypeId,
     declaration: fn() -> &'static PluginDeclaration,
     disabled_ids: Vec<PluginId>,
-    source: PluginSource,
+    source: PluginProvider,
 }
 
 impl PluginMember {
@@ -540,7 +553,7 @@ impl PluginMember {
             plugin_type: TypeId::of::<P>(),
             declaration: P::declaration,
             disabled_ids: Vec::new(),
-            source: PluginSource::Value(Arc::new(plugin)),
+            source: PluginProvider::Value(Arc::new(plugin)),
         }
     }
 
@@ -549,19 +562,13 @@ impl PluginMember {
             plugin_type: definition.key.plugin_type,
             declaration: definition.declaration,
             disabled_ids: Vec::new(),
-            source: PluginSource::Definition(definition),
+            source: PluginProvider::Definition(definition),
         }
     }
 
     fn declare(self) -> Option<PendingPlugin> {
         let mut declaration = *(self.declaration)();
-        // A replacement using the same public ID must declare its own contract.
-        #[cfg(feature = "diagnostics")]
-        if self.plugin_type == TypeId::of::<crate::diagnostics::DiagnosticsPlugin>() {
-            declaration =
-                declaration.with_rollback_compatibility(RollbackCompatibility::PresentationOnly);
-        }
-        if let PluginSource::Definition(definition) = &self.source
+        if let PluginProvider::Definition(definition) = &self.source
             && let Some(dependencies) = definition.optional_dependencies
         {
             declaration = declaration
@@ -810,23 +817,109 @@ pub(crate) struct InstalledPlugin {
     key: Option<DefinitionKey>,
 }
 
+/// One active declaration, in lifecycle order. Installed entries precede new builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedPluginEntry {
+    pub id: PluginId,
+    pub category: PluginCategory,
+    pub rollback_compatibility: RollbackCompatibility,
+    pub already_installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedOptionalPlugin {
+    pub plugin_id: PluginId,
+    pub missing_prerequisites: Vec<PluginId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginPlanReport {
+    pub ordered_plugins: Vec<PlannedPluginEntry>,
+    pub skipped_optional: Vec<SkippedOptionalPlugin>,
+    /// Identical definitions coalesced against installed or earlier batch entries.
+    pub reused_definitions: Vec<PluginId>,
+}
+
+impl Display for PluginPlanReport {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        for entry in &self.ordered_plugins {
+            let action = if entry.already_installed {
+                "installed"
+            } else {
+                "build"
+            };
+            writeln!(
+                f,
+                "{action} {} ({:?}, {:?})",
+                entry.id, entry.category, entry.rollback_compatibility
+            )?;
+        }
+        for skipped in &self.skipped_optional {
+            writeln!(
+                f,
+                "skip {} missing {:?}",
+                skipped.plugin_id, skipped.missing_prerequisites
+            )?;
+        }
+        for id in &self.reused_definitions {
+            writeln!(f, "reuse {id}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Single-use batch bound to the app configuration that resolved its dependencies.
+#[must_use]
+pub struct PluginPlan {
+    app_id: nara_ecs::bevy_ecs::world::WorldId,
+    config_generation: u64,
+    report: PluginPlanReport,
+    pending: Vec<PendingPlugin>,
+}
+
+impl std::fmt::Debug for PluginPlan {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.report, f)
+    }
+}
+
+impl PluginPlan {
+    pub fn report(&self) -> &PluginPlanReport {
+        &self.report
+    }
+
+    pub(super) fn prepare(self, app: &App) -> Result<Vec<InstalledPlugin>, AddPluginsError> {
+        if self.app_id != app.app_id || self.config_generation != app.config_generation {
+            return Err(PluginError::StalePlan.into());
+        }
+        app.check_configuration()?;
+        if app.in_hook {
+            return Err(PluginError::ConfigurationInProgress.into());
+        }
+        self.pending
+            .into_iter()
+            .map(PendingPlugin::prepare)
+            .collect()
+    }
+}
+
 struct PendingPlugin {
     entry: PluginPlanEntry,
-    source: PluginSource,
+    source: PluginProvider,
 }
 
 impl PendingPlugin {
     fn key(&self) -> Option<&DefinitionKey> {
         match &self.source {
-            PluginSource::Definition(definition) => Some(&definition.key),
-            PluginSource::Value(_) => None,
+            PluginProvider::Definition(definition) => Some(&definition.key),
+            PluginProvider::Value(_) => None,
         }
     }
 
     fn prepare(self) -> Result<InstalledPlugin, AddPluginsError> {
         let (plugin, key) = match self.source {
-            PluginSource::Value(plugin) => (plugin, None),
-            PluginSource::Definition(definition) => {
+            PluginProvider::Value(plugin) => (plugin, None),
+            PluginProvider::Definition(definition) => {
                 let plugin = catch_unwind(AssertUnwindSafe(|| (definition.factory)()))
                     .map_err(|_| PluginPlanError::FactoryPanicked {
                         plugin: self.entry.plugin_id(),
@@ -876,10 +969,13 @@ fn expand(
     Ok(members)
 }
 
-pub(crate) fn prepare<M>(
-    inputs: impl Plugins<M>,
-    installed: &[InstalledPlugin],
-) -> Result<Vec<InstalledPlugin>, AddPluginsError> {
+pub(super) fn plan<M>(app: &App, inputs: impl Plugins<M>) -> Result<PluginPlan, AddPluginsError> {
+    app.check_configuration()?;
+    if app.in_hook {
+        return Err(PluginError::ConfigurationInProgress.into());
+    }
+    let installed = &app.plugins;
+    let mut report = PluginPlanReport::default();
     let mut pending = catch_unwind(AssertUnwindSafe(|| {
         let members = expand(inputs.collect(PluginGroupBuilder::new()), &mut Vec::new())?;
         let pending: Vec<_> = members
@@ -890,7 +986,7 @@ pub(crate) fn prepare<M>(
     }))
     .map_err(|_| PluginPlanError::DeclarationPanicked)??;
 
-    retain_active_plugins(&mut pending, installed);
+    report.skipped_optional = retain_active_plugins(&mut pending, installed);
 
     let mut keys: HashMap<_, _> = installed
         .iter()
@@ -909,6 +1005,9 @@ pub(crate) fn prepare<M>(
                 && existing.as_ref() == candidate.key()
                 && *declaration == candidate.entry.0
             {
+                if !report.reused_definitions.contains(&plugin) {
+                    report.reused_definitions.push(plugin);
+                }
                 continue;
             }
             return Err(PluginPlanError::Duplicate { plugin }.into());
@@ -1001,31 +1100,75 @@ pub(crate) fn prepare<M>(
         deps.remove(&candidate.entry.plugin_id());
         ordered.push(candidate);
     }
-    ordered.into_iter().map(PendingPlugin::prepare).collect()
+    report.ordered_plugins = installed
+        .iter()
+        .map(|p| (p.entry.0, true))
+        .chain(ordered.iter().map(|p| (p.entry.0, false)))
+        .map(|(declaration, already_installed)| PlannedPluginEntry {
+            id: declaration.id,
+            category: declaration.category,
+            rollback_compatibility: declaration.rollback_compatibility,
+            already_installed,
+        })
+        .collect();
+    Ok(PluginPlan {
+        app_id: app.app_id,
+        config_generation: app.config_generation,
+        report,
+        pending: ordered,
+    })
 }
 
-fn retain_active_plugins(pending: &mut Vec<PendingPlugin>, installed: &[InstalledPlugin]) {
-    // An inactive optional plugin can also deactivate plugins that depend on it. Starting with all
-    // enabled declarations leaves fully present cycles for the dependency planner to report.
+fn retain_active_plugins(
+    pending: &mut Vec<PendingPlugin>,
+    installed: &[InstalledPlugin],
+) -> Vec<SkippedOptionalPlugin> {
+    // Compute the fixed point first so skipped bridges list every missing prerequisite,
+    // including those removed on later passes. Present cycles still reach the planner.
+    let installed_ids = || installed.iter().map(|p| p.entry.plugin_id());
+    let mut active: HashSet<_> = installed_ids()
+        .chain(pending.iter().map(|p| p.entry.plugin_id()))
+        .collect();
     loop {
-        let registered: HashSet<_> = installed
-            .iter()
-            .map(|plugin| plugin.entry.plugin_id())
-            .chain(pending.iter().map(|plugin| plugin.entry.plugin_id()))
+        let next: HashSet<_> = installed_ids()
+            .chain(
+                pending
+                    .iter()
+                    .filter(|p| {
+                        p.entry
+                            .0
+                            .optional_requires_all
+                            .iter()
+                            .all(|id| active.contains(id))
+                    })
+                    .map(|p| p.entry.plugin_id()),
+            )
             .collect();
-        let count = pending.len();
-        pending.retain(|plugin| {
-            plugin
-                .entry
-                .declaration()
-                .optional_requires_all
-                .iter()
-                .all(|id| registered.contains(id))
-        });
-        if pending.len() == count {
+        if next == active {
             break;
         }
+        active = next;
     }
+    let mut skipped = Vec::new();
+    pending.retain(|p| {
+        let missing_prerequisites: Vec<_> = p
+            .entry
+            .0
+            .optional_requires_all
+            .iter()
+            .copied()
+            .filter(|id| !active.contains(id))
+            .collect();
+        if missing_prerequisites.is_empty() {
+            return true;
+        }
+        skipped.push(SkippedOptionalPlugin {
+            plugin_id: p.entry.plugin_id(),
+            missing_prerequisites,
+        });
+        false
+    });
+    skipped
 }
 
 pub(crate) fn run_hook(

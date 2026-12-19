@@ -116,8 +116,9 @@ pub struct UiDebugHudPlugin;
 
 impl Plugin for UiDebugHudPlugin {
     fn declaration() -> &'static PluginDeclaration {
-        static DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(ID, PluginCategory::Runtime).requires_plugins(&[UI_PLUGIN_ID]);
+        static DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime)
+            .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
+            .requires_plugins(&[UI_PLUGIN_ID]);
         &DECLARATION
     }
 

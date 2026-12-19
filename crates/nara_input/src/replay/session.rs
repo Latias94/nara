@@ -187,6 +187,7 @@ impl Plugin for FixedInputReplayPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(PluginId::new("nara.input.replay"), PluginCategory::Input)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Deterministic)
                 .requires_plugins(&[INPUT_PLUGIN_ID]);
         &DECLARATION
     }

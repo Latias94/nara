@@ -56,7 +56,7 @@ pub(crate) fn encode_targets(world: &World, owner: Entity, out: &mut FixedBytes<
     );
 }
 
-pub(crate) fn save_components<T: nara_ecs::Component + Clone>(
+pub(crate) fn save_components<T: nara_ecs::Component + Clone + PartialEq>(
     world: &World,
     owners: &[Entity],
 ) -> impl Fn(&mut World, FixedRestorePhase) + Send + Sync + use<T> {
@@ -68,7 +68,7 @@ pub(crate) fn save_components<T: nara_ecs::Component + Clone>(
         for (e, value) in &rows {
             if let Ok(mut row) = world.get_entity_mut(*e) {
                 match (phase, value) {
-                    (FixedRestorePhase::Write, Some(value)) => {
+                    (FixedRestorePhase::Write, Some(value)) if row.get::<T>() != Some(value) => {
                         row.insert(value.clone());
                     }
                     (FixedRestorePhase::Prune, None) => {

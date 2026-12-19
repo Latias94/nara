@@ -254,6 +254,7 @@ pub struct SpriteAnimationPlugin;
 pub const SPRITE_ANIMATION_PLUGIN_ID: PluginId = PluginId::new("nara.sprite-animation");
 const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(SPRITE_ANIMATION_PLUGIN_ID, PluginCategory::Runtime)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
         .requires_plugins(&[ASSET_PLUGIN_ID]);
 
 impl Plugin for SpriteAnimationPlugin {
@@ -400,6 +401,19 @@ fn advance_animations(
 
 impl nara_app::FixedCheckpoint for SpriteAnimator {
     const KEY: &'static str = "nara.sprite-animator.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        #[cfg(feature = "animation-scene")]
+        if self.generated_by_source != saved.generated_by_source {
+            return false;
+        }
+        self.clock == saved.clock
+            && self.set == saved.set
+            && self.clip == saved.clip
+            && self.elapsed == saved.elapsed
+            && self.state == saved.state
+            && (self.speed + 0.0).to_bits() == (saved.speed + 0.0).to_bits()
+            && (self.fractional_nanos + 0.0).to_bits() == (saved.fractional_nanos + 0.0).to_bits()
+    }
     fn fixed(&self) -> bool {
         self.clock == SpriteAnimationClock::Fixed
     }
@@ -444,7 +458,9 @@ impl nara_app::FixedCheckpoint for SpriteAnimator {
             .collect();
         Box::new(move |w| {
             for &(e, region) in &regions {
-                if let Some(mut sprite) = w.get_mut::<Sprite>(e) {
+                if let Some(mut sprite) = w.get_mut::<Sprite>(e)
+                    && sprite.texture_region != region
+                {
                     sprite.texture_region = region;
                 }
             }
