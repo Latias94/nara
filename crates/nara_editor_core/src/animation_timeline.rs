@@ -455,7 +455,16 @@ impl AnimationTimelineSession {
         let Some(index) = self.selected else {
             return Vec::new();
         };
-        self.current.tracks()[index]
+        self.track_keys(index)
+    }
+
+    /// Read another lane without moving selection or recording a navigation edit.
+    #[must_use]
+    pub fn track_keys(&self, index: usize) -> Vec<AnimationKeySummary> {
+        let Some(track) = self.current.tracks().get(index) else {
+            return Vec::new();
+        };
+        track
             .keyframes()
             .iter()
             .map(|key| AnimationKeySummary {

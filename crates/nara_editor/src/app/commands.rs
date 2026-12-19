@@ -339,6 +339,10 @@ impl EditorApp {
                     changed = true;
                 }
             }
+            Command::TabAnimation => {
+                commands.push(HostCommand::Show(ANIMATION));
+                changed = true;
+            }
             Command::TabConsole | Command::TabProfiler => {
                 self.console_panel.profiler_active = cmd_id == CMD_TAB_PROFILER;
                 commands.push(HostCommand::Show(CONSOLE));
@@ -347,9 +351,12 @@ impl EditorApp {
             Command::ProfilerPause => {
                 let history = &mut self.console_panel.profiler;
                 history.set_paused(!history.is_paused());
+                self.console_panel.pending = None;
+                self.console_panel.presented = None;
                 changed = true;
             }
             Command::ProfilerClear => {
+                self.console_panel.pending = None;
                 self.console_panel.profiler.clear();
                 changed = true;
             }
@@ -365,6 +372,7 @@ impl EditorApp {
                 commands.push(HostCommand::DockPane(INSPECTOR));
                 commands.push(HostCommand::DockPane(CONSOLE));
                 commands.push(HostCommand::DockPane(HIERARCHY));
+                commands.push(HostCommand::DockPane(ANIMATION));
                 commands.push(HostCommand::DockPane(ASSETS));
                 changed = true;
             }

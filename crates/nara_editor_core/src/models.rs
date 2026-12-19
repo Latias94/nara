@@ -17,9 +17,46 @@ pub enum SelectionMode {
 pub struct SelectionState {
     entities: Vec<EntityUuid>,
     anchor: Option<EntityUuid>,
+    hidden: BTreeSet<EntityUuid>,
+    locked: BTreeSet<EntityUuid>,
+    filter_revision: u64,
 }
 
 impl SelectionState {
+    pub fn hidden(&self) -> &BTreeSet<EntityUuid> {
+        &self.hidden
+    }
+    pub fn is_locked(&self, id: EntityUuid) -> bool {
+        self.locked.contains(&id)
+    }
+    pub fn selectable(&self, id: EntityUuid) -> bool {
+        !self.hidden.contains(&id) && !self.is_locked(id)
+    }
+    pub fn filter_revision(&self) -> u64 {
+        self.filter_revision
+    }
+    pub fn toggle_visibility(&mut self, id: EntityUuid) {
+        Self::toggle(&mut self.hidden, id);
+        self.filter_changed(id);
+    }
+    pub fn toggle_lock(&mut self, id: EntityUuid) {
+        Self::toggle(&mut self.locked, id);
+        self.filter_changed(id);
+    }
+    fn toggle(set: &mut BTreeSet<EntityUuid>, id: EntityUuid) {
+        if !set.remove(&id) {
+            set.insert(id);
+        }
+    }
+    fn filter_changed(&mut self, id: EntityUuid) {
+        self.filter_revision = self.filter_revision.wrapping_add(1);
+        if !self.selectable(id) {
+            self.entities.retain(|e| *e != id);
+            if self.anchor == Some(id) {
+                self.anchor = self.active();
+            }
+        }
+    }
     pub fn entities(&self) -> &[EntityUuid] {
         &self.entities
     }
@@ -33,19 +70,23 @@ impl SelectionState {
     }
 
     pub fn clear(&mut self) {
-        *self = Self::default();
+        self.entities.clear();
+        self.anchor = None;
     }
 
     pub fn replace(&mut self, entities: impl IntoIterator<Item = EntityUuid>) {
         let mut seen = BTreeSet::new();
         self.entities = entities
             .into_iter()
-            .filter(|entity| seen.insert(*entity))
+            .filter(|entity| self.selectable(*entity) && seen.insert(*entity))
             .collect();
         self.anchor = self.active();
     }
 
     pub fn select(&mut self, entity: EntityUuid, mode: SelectionMode, visible: &[EntityUuid]) {
+        if !self.selectable(entity) {
+            return;
+        }
         match mode {
             SelectionMode::Replace => {
                 self.entities.clear();
@@ -79,7 +120,7 @@ impl SelectionState {
                                 from - offset
                             }]
                         })
-                        .filter(|id| *id != entity && seen.insert(*id))
+                        .filter(|id| *id != entity && self.selectable(*id) && seen.insert(*id))
                         .chain(std::iter::once(entity))
                         .collect();
                 } else {
@@ -93,6 +134,8 @@ impl SelectionState {
     }
 
     pub(crate) fn retain(&mut self, mut contains: impl FnMut(EntityUuid) -> bool) {
+        self.hidden.retain(|id| contains(*id));
+        self.locked.retain(|id| contains(*id));
         self.entities.retain(|entity| contains(*entity));
         if self.anchor.is_some_and(|anchor| !contains(anchor)) {
             self.anchor = self.active();
@@ -210,4 +253,24 @@ impl ConsoleModel {
             self.revision = self.revision.saturating_add(1);
         }
     }
+}
+
+#[test]
+fn editor_filters_survive_selection_changes_and_skip_range_members() {
+    let [a, b, c] = std::array::from_fn(|_| EntityUuid::try_random().unwrap());
+    let mut selection = SelectionState::default();
+    selection.replace([a, b]);
+    selection.toggle_lock(b);
+    assert_eq!(selection.active(), Some(a));
+    selection.select(c, SelectionMode::Range, &[a, b, c]);
+    assert_eq!(selection.entities(), &[a, c]);
+    selection.toggle_visibility(c);
+    selection.clear();
+    selection.replace([b, c]);
+    assert!(selection.entities().is_empty());
+    selection.toggle_visibility(c);
+    selection.select(c, SelectionMode::Replace, &[]);
+    assert_eq!(selection.active(), Some(c));
+    selection.toggle_lock(b);
+    assert!(selection.selectable(b));
 }

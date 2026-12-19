@@ -34,6 +34,7 @@ impl EditorApp {
         ui: &mut HostedSurface,
         event: Option<&InputEvent>,
         response: &mut InputResponse,
+        clipboard: &mut ClipboardService,
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
         let mut mutated = false;
@@ -145,6 +146,22 @@ impl EditorApp {
                     {
                         self.hierarchy_panel.drop_row(ws, *source, parent);
                         mutated = true;
+                    }
+                }
+                UiAction::DragDrop {
+                    target, payload, ..
+                } if id == INSPECTOR
+                    && i64::from(payload.kind.0)
+                        == crate::panels::hierarchy::HIERARCHY_DRAG_KIND =>
+                {
+                    if let [key] = payload.handles.as_slice()
+                        && let Some(entity) = self.hierarchy_panel.entity_for_row(*key)
+                        && let Some(field) =
+                            drop_key(&ui.store, *target, "nara.inspector.asset_drop")
+                        && let Some(row) = field.as_str()
+                        && let Some(ws) = &mut self.workspace
+                    {
+                        mutated |= self.inspector_panel.assign_entity(row, Some(entity), ws);
                     }
                 }
                 UiAction::DragDrop {
@@ -417,12 +434,35 @@ impl EditorApp {
                                 payload.as_ref().and_then(UiValue::as_str) == Some("more"),
                             );
                         }
+                        "nara.hierarchy.visibility" | "nara.hierarchy.lock" => {
+                            if let Some(entity) = payload
+                                .as_ref()
+                                .and_then(UiValue::as_u64)
+                                .and_then(|key| self.hierarchy_panel.entity_for_row(key))
+                                && let Some(ws) = &mut self.workspace
+                                && !ws.session().gesture_active()
+                                && let Ok(state) = ws.documents.selection_mut(ws.active_tab().id)
+                            {
+                                if name == "nara.hierarchy.visibility" {
+                                    state.toggle_visibility(entity);
+                                } else {
+                                    state.toggle_lock(entity);
+                                }
+                                if !state.selectable(entity) {
+                                    self.inspector_panel.follow_selection();
+                                }
+                                mutated = true;
+                            }
+                        }
                         "nara.hierarchy.select" => {
                             if let (Some(row_key), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_u64),
                                 &mut self.workspace,
                             ) && let Some(entity) = self.hierarchy_panel.entity_for_row(row_key)
                             {
+                                if !ws.session().selection().selectable(entity) {
+                                    continue;
+                                }
                                 let mods = ui.tree.input_modifiers();
                                 if ws.outliner_lens == OutlinerLensKind::Remote {
                                     if ws.tracks_runtime_entity(entity)
@@ -508,6 +548,30 @@ impl EditorApp {
                                     _ => OutlinerLensKind::Spatial,
                                 };
                                 mutated = true;
+                            }
+                        }
+                        "nara.inspector.link" => {
+                            if let Some(row) = payload.as_ref().and_then(UiValue::as_str) {
+                                mutated |= self.inspector_panel.toggle_link(row);
+                            }
+                        }
+                        "nara.inspector.locate" | "nara.inspector.clear_reference" => {
+                            if let (Some(row), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                if name == "nara.inspector.locate" {
+                                    if let Some(pane) =
+                                        self.inspector_panel.locate_reference(row, ws)
+                                    {
+                                        self.assets_panel.reveal = pane == ASSETS;
+                                        self.hierarchy_panel.reveal = pane == HIERARCHY;
+                                        commands.push(HostCommand::Show(pane));
+                                        mutated = true;
+                                    }
+                                } else {
+                                    mutated |= self.inspector_panel.clear_reference(row, ws);
+                                }
                             }
                         }
                         "nara.inspector.fold" => {
@@ -619,15 +683,6 @@ impl EditorApp {
                         "nara.inspector.cancel_drafts" => {
                             mutated |= self.inspector_panel.cancel_drafts(&mut ui.store, true);
                         }
-                        "nara.inspector.float_toggle" => {
-                            mutated |= self.execute_command(CMD_FLOAT_INSPECTOR, &mut commands);
-                        }
-                        "nara.inspector.pin_toggle" => {
-                            if let Some(ws) = &self.workspace {
-                                self.inspector_panel.toggle_pin(ws.session());
-                                mutated = true;
-                            }
-                        }
                         "nara.import.edit" => {
                             if let (Some(action), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_str),
@@ -661,6 +716,16 @@ impl EditorApp {
                                 mutated = true;
                             }
                         }
+                        "nara.timeline.command" => {
+                            if let (Some(action), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                self.inspector_panel
+                                    .timeline_command(action, &mut ui.store, ws);
+                                mutated = true;
+                            }
+                        }
                         "nara.assets.select" => {
                             if let (Some(key), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_u64),
@@ -676,6 +741,9 @@ impl EditorApp {
                                 {
                                     ws.warn("Apply or revert import settings first");
                                 } else {
+                                    if crate::panels::assets::is_animation(&path) {
+                                        commands.push(HostCommand::Show(ANIMATION));
+                                    }
                                     ws.selected_asset = Some(path);
                                 }
                                 if !self.inspector_panel.pinned {
@@ -689,8 +757,22 @@ impl EditorApp {
                                 payload.as_ref().and_then(UiValue::as_u64),
                                 &mut self.workspace,
                             ) && let Some(path) = self.assets_panel.path_for_key(key).cloned()
-                                && ws.open_asset(&path)
                             {
+                                if crate::panels::assets::is_animation(&path) {
+                                    if ws.selected_asset.as_ref() == Some(&path)
+                                        || (!self.inspector_panel.animation_pending()
+                                            && !self.inspector_panel.import_pending())
+                                    {
+                                        ws.selected_asset = Some(path);
+                                        commands.push(HostCommand::Show(ANIMATION));
+                                        mutated = true;
+                                    }
+                                    continue;
+                                }
+                                if !ws.open_asset(&path) {
+                                    continue;
+                                }
+
                                 self.viewport
                                     .detect_scene_mode(ws.session().preview_scene());
                                 mutated = true;
@@ -760,14 +842,35 @@ impl EditorApp {
                                 }
                             }
                         }
+                        "nara.assets.sort_by" => {
+                            if let Some(key) = payload.as_ref().and_then(UiValue::as_str) {
+                                self.assets_panel.sort_by(key);
+                                mutated = true;
+                            }
+                        }
+                        "nara.console.select" => {
+                            self.console_panel.selected = payload
+                                .as_ref()
+                                .and_then(UiValue::as_u64)
+                                .filter(|id| *id != 0);
+                            mutated = true;
+                        }
+                        "nara.console.copy" => {
+                            if let Some(message) =
+                                crate::panels::get_str(&ui.store, "nara.console.message")
+                                && let Err(error) = clipboard.set_text(message)
+                                && let Some(ws) = &mut self.workspace
+                            {
+                                ws.warn(format!("Could not copy message: {error:?}"));
+                                mutated = true;
+                            }
+                        }
                         "nara.console.clear" => {
+                            self.console_panel.selected = None;
                             if let Some(ws) = &mut self.workspace {
                                 ws.console.clear();
                                 mutated = true;
                             }
-                        }
-                        "nara.console.float_toggle" => {
-                            mutated |= self.execute_command(CMD_FLOAT_CONSOLE, &mut commands);
                         }
                         name if id == INSPECTOR => {
                             if let Some(action) = name.strip_prefix("nara.inspector.anim.") {
@@ -787,6 +890,17 @@ impl EditorApp {
                     mode,
                     ..
                 } if id == INSPECTOR => {
+                    if self
+                        .inspector_panel
+                        .preview_channel(
+                            &mut ui.store,
+                            *path,
+                            (*phase == EditPhase::Live).then_some(mode),
+                        )
+                        .is_some()
+                    {
+                        continue;
+                    }
                     let text = match (phase, mode) {
                         (EditPhase::Cancel, _) => None,
                         (_, EditMode::Absolute(UiValue::Str(value))) => Some(value.as_ref()),

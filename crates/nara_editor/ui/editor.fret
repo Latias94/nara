@@ -82,6 +82,42 @@ action inspector_pick_asset(String) = "nara.inspector.pick_asset"
 action inspector_choose_asset(String) = "nara.inspector.choose_asset"
 action inspector_clear_asset() = "nara.inspector.clear_asset"
 action inspector_asset_drop(String) = "nara.inspector.asset_drop"
+
+// ---- Animation dock ----
+action timeline_command(String) = "nara.timeline.command"
+struct TimelineTickItem {
+    id: RowKey
+    x: Number
+    label: String
+}
+struct TimelineDiamond {
+    id: String
+    x: Number
+    active: Bool
+    label: String
+}
+struct TimelineLane {
+    id: String
+    label: String
+    active: Bool
+    diamonds: List<TimelineDiamond>
+}
+extern readonly timeline_ready: Bool = "nara.timeline.ready"
+extern readonly timeline_playing: Bool = "nara.timeline.playing"
+extern readonly timeline_loop: Bool = "nara.timeline.loop"
+extern readonly timeline_add: Bool = "nara.timeline.add"
+extern readonly timeline_remove: Bool = "nara.timeline.remove"
+extern readonly timeline_cycle: Bool = "nara.timeline.cycle"
+extern readonly timeline_dirty: Bool = "nara.timeline.dirty"
+extern readonly timeline_clip: String = "nara.timeline.clip"
+extern readonly timeline_clock: String = "nara.timeline.clock"
+extern readonly timeline_summary: String = "nara.timeline.summary"
+extern readonly timeline_error: String = "nara.timeline.error"
+extern readonly timeline_width: Number = "nara.timeline.width"
+extern readonly timeline_head: Number = "nara.timeline.head"
+extern readonly timeline_ticks: List<TimelineTickItem> = "nara.timeline.ticks"
+extern readonly timeline_lanes: List<TimelineLane> = "nara.timeline.lanes"
+
 action anim_change_mode() = "nara.inspector.anim.mode"
 action anim_key() = "nara.inspector.anim.key"
 action anim_tangent() = "nara.inspector.anim.tangent"
@@ -110,6 +146,17 @@ action assets_create(String) = "nara.assets.create"
 action console_toggle(String) = "nara.console.toggle"
 action console_clear() = "nara.console.clear"
 action console_tab_console() = "nara.console.tab.console"
+action assets_sort_by(String) = "nara.assets.sort_by"
+extern readonly assets_sorted: List<AssetTileItem> = "nara.assets.sorted"
+extern readonly assets_sort: String = "nara.assets.sort"
+extern readonly assets_descending: Bool = "nara.assets.descending"
+action console_select(RowKey) = "nara.console.select"
+action console_copy() = "nara.console.copy"
+extern readonly console_details: Bool = "nara.console.details"
+extern readonly console_index: String = "nara.console.index"
+extern readonly console_severity: String = "nara.console.severity"
+extern readonly console_source: String = "nara.console.source"
+extern readonly console_message: String = "nara.console.message"
 action console_tab_profiler() = "nara.console.tab.profiler"
 action profiler_toggle_pause() = "nara.profiler.toggle_pause"
 action profiler_clear() = "nara.profiler.clear"
@@ -161,6 +208,15 @@ extern readonly anim_markers: List<AnimationMarkerItem> = "nara.anim.markers"
 
 extern readonly console_profiler_active: Bool = "nara.console.profiler_active"
 extern readonly profiler_paused: Bool = "nara.profiler.paused"
+struct PassTimingItem {
+    id: RowKey
+    label: String
+    time: String
+}
+extern readonly profiler_source: String = "nara.profiler.source"
+extern readonly profiler_present: String = "nara.profiler.present"
+extern readonly profiler_gpu: String = "nara.profiler.gpu"
+extern readonly profiler_passes: List<PassTimingItem> = "nara.profiler.passes"
 extern readonly profiler_fps: String = "nara.profiler.fps"
 extern readonly profiler_cpu_p50: String = "nara.profiler.cpu_p50"
 extern readonly profiler_cpu_p95: String = "nara.profiler.cpu_p95"
@@ -192,7 +248,12 @@ struct RemoteRowItem {
     selected: Bool
 }
 
+action hierarchy_visibility(RowKey) = "nara.hierarchy.visibility"
+action hierarchy_lock(RowKey) = "nara.hierarchy.lock"
 struct HierarchyRowItem {
+    hidden: Bool
+    locked: Bool
+    guides: List<RowKey>
     id: RowKey
     label: String
     icon: String
@@ -204,7 +265,14 @@ struct HierarchyRowItem {
     inherited: Bool
 }
 
+action inspector_link(String) = "nara.inspector.link"
+action inspector_locate(String) = "nara.inspector.locate"
+action inspector_clear_reference(String) = "nara.inspector.clear_reference"
 struct InspectorRowItem {
+    scale: Bool
+    linked: Bool
+    optional: Bool
+    short_name: String
     mount_key: String
     id: String
     role: String
@@ -246,6 +314,7 @@ struct AddComponentOption {
 }
 
 struct AssetTileItem {
+    name: String
     dimensions: String
     id: RowKey
     label: String
@@ -310,6 +379,7 @@ extern readonly scene_mode: String = "nara.scene.mode"
 extern readonly scene_shading: String = "nara.scene.shading"
 extern readonly scene_can_shade: Bool = "nara.scene.can_shade"
 extern readonly status_text: String = "nara.status.text"
+extern readonly status_source: String = "nara.status.source"
 extern readonly status_metric: String = "nara.status.metric"
 extern readonly palette_open: Bool = "nara.palette.open"
 extern palette_query: String = "nara.palette.query"
@@ -860,6 +930,9 @@ export component EditorStatusBar() {
         frame(w: 7dp, h: 7dp, radius: 4dp, bg: play_active ? $Studio.status.success : $Studio.accent.primary)
         text(status_text, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
         Divider()
+        if status_source != "" {
+            text(status_source, pad_x: 5dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, font_size: $Studio.font.size_2xs, selectable: false)
+        }
         text(status_metric, w: clamp(0dp, .fit, 60%), truncate: true, font_family: $Studio.font.mono, font_size: $Studio.font.size_sm, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
     }
 }
@@ -1371,8 +1444,17 @@ export component HierarchyPane() {
                                 on expand(key) => emit hierarchy_toggle_fold(key)
                                 fill accessories {
                                     if row_item.badge != "" {
-                                        text(row_item.badge, pad_x: 5dp, radius: 3dp, bg: $Studio.accent.subtle,
-                                            font_size: $Studio.font.size_2xs, color: $Studio.accent.text, selectable: false)
+                                        text(row_item.badge, pad_x: 5dp, radius: 4dp, bg: #193c3c,
+                                            font_size: $Studio.font.size_2xs, color: #72d9cc, selectable: false)
+                                    }
+                                    frame(w: 44dp, hit: .none)
+                                }
+                            }
+                            row(w: .fit, h: .fill, hit: .none, pad_x: 6dp) {
+                                for guide, depth_index in row_item.guides key guide {
+                                    row(w: 14dp, h: .fill, align_y: .center, hit: .none) {
+                                        frame(w: 1px, h: .fill, bg: #38414e)
+                                        if depth_index + 1 == len(row_item.guides) { frame(w: 9dp, h: 1px, bg: #38414e) }
                                     }
                                 }
                             }
@@ -1383,7 +1465,7 @@ export component HierarchyPane() {
                                     frame(w: 1dp * row_item.indent_px + 2px + 2 * $Studio.space.sm + ($env.pointer_coarse ? 44dp : 20dp), hit: .none)
                                 }
                                 row(key: "entity-row", w: 1fr, h: .fill, hit: .opaque, a11y_label: row_item.label,
-                                    draggable: hierarchy_lens_name == "spatial", drag_kind: hierarchy_drag_kind,
+                                    draggable: hierarchy_lens_name == "spatial" && !row_item.locked && !row_item.hidden, drag_kind: hierarchy_drag_kind,
                                     drag_handle: row_item.id, drop_kinds: hierarchy_lens_name == "spatial" ? hierarchy_drag_kind : null) {
                                     on drop => emit hierarchy_drop(row_item.id)
                                     when .drop_target { bg: $Studio.accent.subtle }
@@ -1391,8 +1473,16 @@ export component HierarchyPane() {
                                     on click => emit hierarchy_select(row_item.id)
                                     on context_menu => {
                                         if !row_item.selected { emit hierarchy_select(row_item.id) }
-                                        set context_open = true
+                                        if !row_item.locked && !row_item.hidden { set context_open = true }
                                     }
+                                }
+                                button(key: "entity-visibility", skin: ToolSkin(active: row_item.hidden), w: 22dp, h: 22dp, pad: 2dp, a11y_label: row_item.hidden ? "Show entity" : "Hide entity") {
+                                    on click => emit hierarchy_visibility(row_item.id)
+                                    NamedIcon(name: row_item.hidden ? "nara.eye_off" : "nara.eye", size: 14dp, color: row_item.hidden ? $Studio.accent.text : $Studio.text.muted, a11y: .decorative)
+                                }
+                                button(key: "entity-lock", skin: ToolSkin(active: row_item.locked), w: 22dp, h: 22dp, pad: 2dp, a11y_label: row_item.locked ? "Unlock entity" : "Lock entity") {
+                                    on click => emit hierarchy_lock(row_item.id)
+                                    NamedIcon(name: row_item.locked ? "nara.lock" : "nara.unlock", size: 13dp, color: row_item.locked ? $Studio.accent.text : $Studio.text.muted, a11y: .decorative)
                                 }
                             }
                         }
@@ -1421,6 +1511,15 @@ component EnumSelect(label: String, options: List<String>, inout choice: String?
                     }
                 }
             }
+        }
+    }
+}
+
+component ChannelSlider(label: String, inout channel: Number?, tint: Color, locked: Bool) wraps headless::Slider {
+    stack(w: 1fr, h: 14dp, direction: .ltr, value <=>? channel, min: 0.0, max: 1.0, step: 0.0039215686, disabled: locked, a11y_label: label) {
+        frame(w: 1fr, h: 14dp, radius: 4dp, bg: linear_gradient(0deg, [(#171c24, 0.0), (tint, 1.0)])) as part track {}
+        frame(w: 10dp, h: 14dp, anchor: .top_start, radius: 3dp, border: { width: 2px, color: $Studio.picker.marker_light }, a11y_label: label) as part thumb {
+            when .focus_visible { outline: { width: 2px, color: $Studio.border.focus } }
         }
     }
 }
@@ -1461,6 +1560,11 @@ component ColorEditor(
             frame(w: 1fr, h: 32dp, radius: 4dp, bg: view.linear ?? #0000,
                 border: { width: 1px, color: $Studio.border.control })
             HueStrip(hue <=>? hue, locked: locked)
+            ChannelSlider(label: "Red", channel <=>? red, tint: #e05a5a, locked: locked)
+            ChannelSlider(label: "Green", channel <=>? green, tint: #48b878, locked: locked)
+            ChannelSlider(label: "Blue", channel <=>? blue, tint: #4c90e0, locked: locked)
+            ChannelSlider(label: "Alpha", channel <=>? alpha, tint: #ffffff, locked: locked)
+
             row(w: 1fr, gap: 3dp) {
                 studio::ScrubNumber(label: "H", value <=>? hue, min: 0.0, max: 360.0, drag_speed: 1.0, precision: 0, read_only: locked)
                 studio::ScrubNumber(label: "S", value <=>? saturation, min: 0.0, max: 1.0, read_only: locked)
@@ -1739,13 +1843,12 @@ export component InspectorPane() {
                         row(
                             w: .fill,
                             h: 30dp,
-                            border_top_width: 1px,
-                            border_top_color: $Studio.border.subtle,
+                            border: { width: 1px, color: #2a3342 },
                             pad_x: 8dp,
                             gap: $Studio.space.xs,
                             align_y: .center,
-                            bg: $Studio.surface.section,
-                            radius: 0dp,
+                            bg: #1b212a,
+                            radius: 6dp,
                         ) {
                             button(w: 1fr, h: .fill, align_x: .start, align_y: .center, gap: $Studio.space.xs, a11y_label: item.label) {
                                 on click => emit inspector_toggle_section(item.id)
@@ -1756,6 +1859,7 @@ export component InspectorPane() {
                                         color: $Studio.text.secondary,
                                         a11y: .decorative,
                                     )
+                                    Icon(glyph: $Icons.layers, size: 14dp, color: $Studio.text.muted, a11y: .decorative)
                                     text(item.label, font_weight: 600, font_size: 13dp, truncate: true, selectable: false)
                                 }
                             }
@@ -1796,18 +1900,34 @@ export component InspectorPane() {
                     } else {
                         col(w: .fill, h: clamp(26dp, .fit, .unbounded), pad_x: 6dp, gap: 2px) {
                             if item.kind == "vec2" {
-                                studio::Vec2Row(
-                                    label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y,
-                                    overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
-                                ) {
-                                    on reset => emit inspector_revert_field(item.id)
+                                row(w: .fill, align_y: .center, gap: 3dp) {
+                                    studio::Vec2Row(w: 1fr,
+                                        label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y,
+                                        overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
+                                    ) {
+                                        on reset => emit inspector_revert_field(item.id)
+                                    }
+                                    if item.scale {
+                                        button(key: "scale-link", skin: ToolSkin(active: item.linked), w: 22dp, pad: 2dp, disabled: item.read_only, a11y_label: "Link scale axes") {
+                                            on click => emit inspector_link(item.id)
+                                            NamedIcon(name: item.linked ? "nara.link" : "nara.unlock", size: 14dp, color: null, a11y: .decorative)
+                                        }
+                                    }
                                 }
                             } else if item.kind == "vec3" {
-                                studio::Vec3Row(
-                                    label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y, z <=> inspector_rows[index].z,
-                                    overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
-                                ) {
-                                    on reset => emit inspector_revert_field(item.id)
+                                row(w: .fill, align_y: .center, gap: 3dp) {
+                                    studio::Vec3Row(w: 1fr,
+                                        label: item.label, x <=> inspector_rows[index].x, y <=> inspector_rows[index].y, z <=> inspector_rows[index].z,
+                                        overridden: item.overridden, can_reset: item.overridden, read_only: item.read_only, mixed: item.mixed,
+                                    ) {
+                                        on reset => emit inspector_revert_field(item.id)
+                                    }
+                                    if item.scale {
+                                        button(key: "scale-link", skin: ToolSkin(active: item.linked), w: 22dp, pad: 2dp, disabled: item.read_only, a11y_label: "Link scale axes") {
+                                            on click => emit inspector_link(item.id)
+                                            NamedIcon(name: item.linked ? "nara.link" : "nara.unlock", size: 14dp, color: null, a11y: .decorative)
+                                        }
+                                    }
                                 }
                             } else if item.kind == "vec4" {
                                 studio::Vec4Row(
@@ -1855,22 +1975,28 @@ export component InspectorPane() {
                                                 }
                                             } else if item.kind == "enum" {
                                                 EnumSelect(label: item.label, locked: item.read_only, options: item.options, choice <=> inspector_rows[index].choice)
-                                            } else if item.kind == "asset" {
-                                                row(key: "asset-slot", w: 1fr, align_y: .center, hit: .opaque, drop_kinds: item.read_only ? null : assets_drag_kind, a11y_label: item.id) {
+                                            } else if item.kind == "asset" || item.kind == "entity" {
+                                                row(key: "asset-slot", w: 1fr, h: 24dp, pad_x: 4dp, gap: 3dp, radius: 6dp, bg: $Studio.surface.input,
+                                                    border: { width: 1px, color: $Studio.border.subtle }, align_y: .center, hit: .opaque,
+                                                    drop_kinds: item.read_only ? null : (item.kind == "entity" ? hierarchy_drag_kind : assets_drag_kind), a11y_label: item.id) {
                                                     on drop => emit inspector_asset_drop(item.id)
                                                     when .drop_target { bg: $Studio.accent.subtle }
-                                                    text(
-                                                        item.mixed ? "Mixed" : item.value_text,
-                                                        w: 1fr,
-                                                        truncate: true,
-                                                        font_family: $Studio.font.mono,
-                                                        font_size: $Studio.font.size_sm,
-                                                        color: $Studio.text.secondary,
-                                                        selectable: false,
-                                                    )
-                                                    button(key: "asset-pick", skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: f"Pick {item.label}") {
-                                                        on click => emit inspector_pick_asset(item.id)
-                                                        text("Pick", selectable: false)
+                                                    Icon(glyph: item.kind == "entity" ? $Icons.layers : $Icons.file, size: 13dp, color: $Studio.text.secondary, a11y: .decorative)
+                                                    text(item.mixed ? "Mixed" : item.short_name, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
+                                                    text(item.kind == "asset" ? "Asset" : "Entity", pad_x: 3dp, radius: 3dp, bg: $Studio.surface.track, color: $Studio.text.muted, font_size: $Studio.font.size_2xs, selectable: false)
+                                                    if item.kind == "asset" {
+                                                        button(key: "asset-pick", skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: f"Pick {item.label}") {
+                                                            on click => emit inspector_pick_asset(item.id)
+                                                            text("Pick", selectable: false)
+                                                        }
+                                                    }
+                                                    button(skin: ToolSkin(), w: 18dp, pad: 1dp, disabled: item.mixed || item.short_name == "None", a11y_label: "Locate") {
+                                                        on click => emit inspector_locate(item.id)
+                                                        Icon(glyph: $Icons.search, size: 13dp, color: null, a11y: .decorative)
+                                                    }
+                                                    button(skin: ToolSkin(), w: 18dp, pad: 1dp, disabled: !item.optional || item.read_only, a11y_label: "Clear reference") {
+                                                        on click => emit inspector_clear_reference(item.id)
+                                                        text("×", selectable: false)
                                                     }
                                                 }
                                             } else {
@@ -1954,6 +2080,7 @@ export component InspectorPane() {
 
 // ---- 4. Asset Browser Pane ----
 export component AssetsPane() {
+    state list_mode: Bool = false
     state folders_open: Bool = true
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
@@ -1961,6 +2088,10 @@ export component AssetsPane() {
             button(key: "assets-toggle-folders", skin: TabChipSkin(active: folders_open), a11y_label: "Toggle folders") {
                 on click => set folders_open = !folders_open
                 Icon(glyph: $Icons.folder, size: 14dp, color: $Studio.text.secondary, a11y: .decorative)
+            }
+            button(key: "assets-view", skin: ToolSkin(active: list_mode), a11y_label: list_mode ? "Grid view" : "List view") {
+                on click => set list_mode = !list_mode
+                NamedIcon(name: list_mode ? "nara.grid_view" : "nara.list_view", size: 15dp, color: null, a11y: .decorative)
             }
             studio::Breadcrumb(items: assets_breadcrumbs, w: .fit) {
                 on select(key) => emit assets_breadcrumb(key)
@@ -2040,9 +2171,43 @@ export component AssetsPane() {
                 }
                 AssetActions()
                 scroll_view(key: "assets-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
-                    flow(w: .fill, h: .fit, wrap: true, pad: 6dp, gap: 8dp) {
-                        for asset in assets_tiles key asset.id {
-                            AssetCard(asset: asset)
+                    if list_mode {
+                        col(w: .fill, gap: 1dp, pad: 4dp) {
+                            row(w: .fill, h: 24dp, gap: 6dp, pad_x: 6dp, align_y: .center) {
+                                button(w: 2fr, skin: ToolSkin(active: assets_sort == "label"), a11y_label: "Sort by Name") {
+                                    on click => emit assets_sort_by("label")
+                                    text(assets_sort == "label" ? (assets_descending ? "Name ↓" : "Name ↑") : "Name", selectable: false)
+                                }
+                                button(w: 88dp, skin: ToolSkin(active: assets_sort == "kind"), a11y_label: "Sort by Type") {
+                                    on click => emit assets_sort_by("kind")
+                                    text(assets_sort == "kind" ? (assets_descending ? "Type ↓" : "Type ↑") : "Type", selectable: false)
+                                }
+                                button(w: 104dp, skin: ToolSkin(active: assets_sort == "dimensions"), a11y_label: "Sort by Details") {
+                                    on click => emit assets_sort_by("dimensions")
+                                    text(assets_sort == "dimensions" ? (assets_descending ? "Details ↓" : "Details ↑") : "Details", selectable: false)
+                                }
+                                button(w: 3fr, skin: ToolSkin(active: assets_sort == "path"), a11y_label: "Sort by Path") {
+                                    on click => emit assets_sort_by("path")
+                                    text(assets_sort == "path" ? (assets_descending ? "Path ↓" : "Path ↑") : "Path", selectable: false)
+                                }
+                            }
+                            for asset in assets_sorted key asset.id {
+                                row(key: "asset-list-row", item_key: asset.id, skin: ListRowSkin(selected: asset.selected), w: .fill, h: 24dp,
+                                    pad_x: 6dp, gap: 6dp, hit: .opaque, align_y: .center, a11y_role: .button, a11y_label: asset.path,
+                                    draggable: true, drag_kind: assets_drag_kind, drag_handle: asset.id, drag_preview: "self") {
+                                    on click => emit assets_select(asset.id)
+                                    text(asset.name, w: 2fr, truncate: true, selectable: false)
+                                    text(asset.kind, w: 88dp, truncate: true, color: $Studio.accent.text, selectable: false)
+                                    text(asset.dimensions, w: 104dp, truncate: true, font_numeric: .tabular, selectable: false)
+                                    text(asset.path, w: 3fr, truncate: true, color: $Studio.text.secondary, selectable: false)
+                                }
+                            }
+                        }
+                    } else {
+                        flow(w: .fill, h: .fit, wrap: true, pad: 6dp, gap: 8dp) {
+                            for asset in assets_tiles key asset.id {
+                                AssetCard(asset: asset)
+                            }
                         }
                     }
                 }
@@ -2056,7 +2221,12 @@ component ProfilerCard() {
         col(w: .fill, pad: 6dp) {
             col(skin: DetailCardSkin, pad: 8dp, gap: 6dp) {
                 row(w: .fill, gap: 12dp, align_y: .center) {
-                    text(f"~{profiler_fps} FPS", color: $Studio.accent.text, font_weight: 600, font_numeric: .tabular, selectable: false)
+                    text(profiler_source, pad_x: 6dp, pad_y: 2dp, radius: 4dp, bg: $Studio.accent.subtle, color: $Studio.accent.text, selectable: false)
+                    text(f"Present  {profiler_present}", font_numeric: .tabular, selectable: false)
+                    text(f"{profiler_fps} FPS", color: $Studio.accent.text, font_weight: 600, font_numeric: .tabular, selectable: false)
+                }
+                row(w: .fill, gap: 12dp, align_y: .center) {
+                    text("CPU Work", font_weight: 600, selectable: false)
                     text(f"P50  {profiler_cpu_p50}", font_numeric: .tabular, selectable: false)
                     text(f"P95  {profiler_cpu_p95}", font_numeric: .tabular, selectable: false)
                     text(f"P99  {profiler_cpu_p99}", font_numeric: .tabular, selectable: false)
@@ -2072,6 +2242,13 @@ component ProfilerCard() {
                             frame(w: .fill, h: bar.height_px * 1dp, radius: 1dp,
                                 bg: bar.over ? $Studio.status.danger : (bar.warning ? $Studio.status.warning : $Studio.accent.primary))
                         }
+                    }
+                }
+                text(profiler_gpu, color: $Studio.text.secondary, selectable: false)
+                for pass_item in profiler_passes key pass_item.id {
+                    row(w: .fill, gap: 8dp) {
+                        text(pass_item.label, w: 1fr, truncate: true, selectable: false)
+                        text(pass_item.time, font_numeric: .tabular, color: $Studio.accent.text, selectable: false)
                     }
                 }
                 text(profiler_counts_label, w: .fill, truncate: true, color: $Studio.text.secondary,
@@ -2151,9 +2328,114 @@ export component ConsolePane() {
                         text("No messages", pad: 10dp, color: $Studio.text.muted, selectable: false)
                     }
                     for entry in console_rows key entry.id {
-                        studio::LogRow(entry: entry, w: .fill)
+                        row(w: .fill, hit: .opaque, a11y_role: .button, a11y_label: entry.message) {
+                            on click => emit console_select(entry.id)
+                            when .hover { bg: $Studio.surface.section }
+                            col(w: .fill, hit: .none) { studio::LogRow(entry: entry, w: .fill) }
+                        }
                     }
                 }
+            }
+            if console_details {
+                col(w: .fill, h: 44%, pad: 6dp, gap: 4dp, bg: #1b212a, border_top_width: 1px, border_top_color: #2a3342) {
+                    row(w: .fill, align_y: .center, gap: 6dp) {
+                        text(console_index, font_numeric: .tabular, selectable: false)
+                        text(console_severity, pad_x: 5dp, radius: 3dp, bg: $Studio.surface.track, color: console_severity == "Error" ? $Studio.status.danger : (console_severity == "Warn" ? $Studio.status.warning : $Studio.accent.text), selectable: false)
+                        text(console_source, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: true)
+                        button(skin: ActionButtonSkin(), a11y_label: "Copy message") {
+                            on click => emit console_copy()
+                            text("Copy", selectable: false)
+                        }
+                        button(skin: ActionButtonSkin(), a11y_label: "Clear selection") {
+                            on click => emit console_select(0u64)
+                            text("Clear Selection", selectable: false)
+                        }
+                    }
+                    scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain) {
+                        scroll_view(w: .fill, h: .fit, axis: .x, overscroll: .contain) {
+                            text(console_message, w: .fit, font_family: $Studio.font.mono, selectable: true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component TransportButton(command: String, caption: String, label: String, active: Bool = false, enabled: Bool = true) {
+    button(skin: ToolSkin(active: active), h: 23dp, pad_x: 6dp, disabled: !enabled, a11y_label: label) {
+        on click => emit timeline_command(command)
+        text(caption, font_size: $Studio.font.size_sm, selectable: false)
+    }
+}
+
+export component AnimationPane() {
+    col(skin: PaneRootSkin)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        if !timeline_ready {
+            col(w: .fill, h: .fill, align_x: .center, align_y: .center, gap: 8dp) {
+                NamedIcon(name: "nara.timeline", size: 24dp, color: $Studio.text.secondary, a11y: .decorative)
+                text(timeline_error == "" ? "Select a property animation or flipbook in Assets" : timeline_error,
+                    color: $Studio.text.secondary, selectable: true)
+            }
+        } else {
+            row(skin: BarSkin, gap: 4dp) {
+                TransportButton(command: "prev", caption: "‹", label: "Step back")
+                TransportButton(command: "play", caption: timeline_playing ? "Pause" : "Play", label: "Play or pause", active: timeline_playing)
+                TransportButton(command: "next", caption: "›", label: "Step forward")
+                TransportButton(command: "loop", caption: "Loop", label: "Loop preview", active: timeline_loop)
+                text(timeline_clock, font_numeric: .tabular, font_size: $Studio.font.size_sm, selectable: false)
+                text(timeline_clip, w: 1fr, truncate: true, font_weight: 600, color: $Studio.accent.text, selectable: false)
+                TransportButton(command: "out", caption: "−", label: "Zoom out")
+                TransportButton(command: "in", caption: "+", label: "Zoom in")
+                TransportButton(command: "undo", caption: "Undo", label: "Undo animation edit")
+                TransportButton(command: "redo", caption: "Redo", label: "Redo animation edit")
+                TransportButton(command: "save", caption: "Save", label: "Save animation", enabled: timeline_dirty)
+            }
+            scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain, a11y_label: "Animation tracks") {
+                scroll_view(w: .fill, h: .fit, axis: .x, overscroll: .contain, a11y_label: "Dopesheet") {
+                    col(w: timeline_width * 1dp + 238dp, gap: 1dp) {
+                        row(w: .fill, h: 24dp, bg: $Studio.surface.track, align_y: .center) {
+                            text("Tracks", w: 172dp, pad_x: 8dp, color: $Studio.text.secondary, selectable: false)
+                            stack(w: 1fr, h: .fill) {
+                                for mark in timeline_ticks key mark.id {
+                                    frame(w: 1px, h: 8dp, anchor: .bottom_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.strong)
+                                    text(mark.label, anchor: .top_start, offset_x: mark.x * 1dp + 10dp, font_numeric: .tabular,
+                                        font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                                }
+                                frame(w: 7dp, h: 10dp, anchor: .bottom_start, offset_x: timeline_head * 1dp + 5dp, radius: 2dp, bg: $Studio.accent.primary)
+                            }
+                        }
+                        for lane in timeline_lanes key lane.id {
+                            row(w: .fill, h: 28dp, bg: lane.active ? $Studio.accent.subtle : $Studio.surface.section) {
+                                button(w: 172dp, h: .fill, pad_x: 8dp, align_x: .start, a11y_label: lane.label) {
+                                    on click => emit timeline_command(lane.id)
+                                    text(lane.label, w: 1fr, truncate: true, selectable: false)
+                                }
+                                stack(w: 1fr, h: .fill) {
+                                    for mark in timeline_ticks key mark.id {
+                                        frame(w: 1px, h: .fill, anchor: .top_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.subtle, hit: .none)
+                                    }
+                                    frame(w: 1px, h: .fill, anchor: .top_start, offset_x: timeline_head * 1dp + 8dp, bg: $Studio.accent.primary, hit: .none)
+                                    for diamond in lane.diamonds key diamond.id {
+                                        button(key: "timeline-key", anchor: .top_start, offset_x: diamond.x * 1dp, w: 16dp, h: 28dp, pad: 0dp,
+                                            align_x: .center, align_y: .center, a11y_label: diamond.label) {
+                                            on click => emit timeline_command(diamond.id)
+                                            text("◆", color: diamond.active ? $Studio.accent.primary : $Studio.text.secondary, selectable: false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            row(skin: SubBarSkin, gap: 6dp) {
+                text("Curve", font_weight: 600, selectable: false)
+                text(timeline_error == "" ? timeline_summary : timeline_error, w: 1fr, truncate: true, color: $Studio.text.secondary, selectable: true)
+                TransportButton(command: "cycle", caption: "Easing", label: "Cycle interpolation", enabled: timeline_cycle)
+                TransportButton(command: "add", caption: "+ Key", label: "Add keyframe", enabled: timeline_add)
+                TransportButton(command: "remove", caption: "Delete", label: "Delete keyframe", enabled: timeline_remove)
             }
         }
     }

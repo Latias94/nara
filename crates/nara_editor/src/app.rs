@@ -26,7 +26,10 @@ use nara_render_host::encode_rgba8_png;
 
 use crate::{
     blueprints::{find_key, mount_pane_surface},
-    docking::{self, ASSETS, CONSOLE, HEADER, HIERARCHY, INSPECTOR, PaneItems, SCENE, STATUS_BAR},
+    docking::{
+        self, ANIMATION, ASSETS, CONSOLE, HEADER, HIERARCHY, INSPECTOR, PaneItems, SCENE,
+        STATUS_BAR,
+    },
     inspector::InspectorPanel,
     panels::{
         assets::AssetsPanel, console::ConsolePanel, get_str, hierarchy::HierarchyPanel, list, obj,
@@ -63,6 +66,7 @@ pub struct EditorSurfaces {
     pub inspector: HostedSurface,
     pub assets: HostedSurface,
     pub console: HostedSurface,
+    pub animation: HostedSurface,
 }
 
 impl EditorSurfaces {
@@ -76,6 +80,7 @@ impl EditorSurfaces {
             (INSPECTOR, self.inspector),
             (ASSETS, self.assets),
             (CONSOLE, self.console),
+            (ANIMATION, self.animation),
             (HEADER, self.header),
             (STATUS_BAR, self.status_bar),
         ] {
@@ -96,8 +101,13 @@ const PANE_BIT_HIERARCHY: u8 = 1 << 1;
 const PANE_BIT_INSPECTOR: u8 = 1 << 2;
 const PANE_BIT_ASSETS: u8 = 1 << 3;
 const PANE_BIT_CONSOLE: u8 = 1 << 4;
-const PANE_BITS_ALL: u8 =
-    PANE_BIT_SCENE | PANE_BIT_HIERARCHY | PANE_BIT_INSPECTOR | PANE_BIT_ASSETS | PANE_BIT_CONSOLE;
+const PANE_BIT_ANIMATION: u8 = 1 << 5;
+const PANE_BITS_ALL: u8 = PANE_BIT_SCENE
+    | PANE_BIT_HIERARCHY
+    | PANE_BIT_INSPECTOR
+    | PANE_BIT_ASSETS
+    | PANE_BIT_CONSOLE
+    | PANE_BIT_ANIMATION;
 
 fn pane_bit(id: SurfaceId) -> u8 {
     if id == SCENE {
@@ -108,6 +118,8 @@ fn pane_bit(id: SurfaceId) -> u8 {
         PANE_BIT_INSPECTOR
     } else if id == ASSETS {
         PANE_BIT_ASSETS
+    } else if id == ANIMATION {
+        PANE_BIT_ANIMATION
     } else if id == CONSOLE {
         PANE_BIT_CONSOLE
     } else {
@@ -136,6 +148,7 @@ pub struct EditorApp {
     inspector_mount: MountedBlueprint,
     assets_mount: MountedBlueprint,
     console_mount: MountedBlueprint,
+    animation_mount: MountedBlueprint,
     viewport_node: NodeId,
     pub dock_items: Option<PaneItems>,
     last_dock_surface: Option<SolvedSurface>,
@@ -249,7 +262,12 @@ impl EditorApp {
         seed_shared(&mut console_store, &proj_name, project_open, trusted);
         ConsolePanel::seed(&mut console_store);
         let (mut console, console_mount) =
-            mount_pane_surface(blueprint, "ConsolePane", console_store, text)?;
+            mount_pane_surface(blueprint.clone(), "ConsolePane", console_store, text)?;
+        let mut timeline_store = DataStore::new();
+        seed_shared(&mut timeline_store, &proj_name, project_open, trusted);
+        InspectorPanel::seed_timeline(&mut timeline_store);
+        let (mut animation, animation_mount) =
+            mount_pane_surface(blueprint, "AnimationPane", timeline_store, text)?;
 
         let screen = UiSurface::ScreenOverlay {
             width: DEFAULT_WINDOW_SIZE[0] as f32,
@@ -264,6 +282,7 @@ impl EditorApp {
             &mut inspector,
             &mut assets,
             &mut console,
+            &mut animation,
         ] {
             register_shortcut_commands(surface);
             let _ = surface.layout(screen, text);
@@ -302,6 +321,7 @@ impl EditorApp {
             inspector_mount,
             assets_mount,
             console_mount,
+            animation_mount,
             viewport_node,
             dock_items: None,
             last_dock_surface: None,
@@ -333,6 +353,7 @@ impl EditorApp {
                 inspector,
                 assets,
                 console,
+                animation,
             },
         ))
     }
@@ -393,7 +414,7 @@ impl EditorApp {
 
     fn all_siblings() -> Vec<SurfaceId> {
         vec![
-            SCENE, HEADER, STATUS_BAR, HIERARCHY, INSPECTOR, ASSETS, CONSOLE,
+            SCENE, HEADER, STATUS_BAR, HIERARCHY, INSPECTOR, ASSETS, CONSOLE, ANIMATION,
         ]
     }
 
@@ -566,6 +587,7 @@ impl HostApp for EditorApp {
             INSPECTOR => Some(&mut self.inspector_mount),
             ASSETS => Some(&mut self.assets_mount),
             CONSOLE => Some(&mut self.console_mount),
+            ANIMATION => Some(&mut self.animation_mount),
             _ => None,
         };
         mount.into_iter()
@@ -627,10 +649,10 @@ impl HostApp for EditorApp {
         ui: &mut HostedSurface,
         event: Option<&InputEvent>,
         response: &mut InputResponse,
-        _clipboard: &mut ClipboardService,
+        clipboard: &mut ClipboardService,
         _text: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
-        self.dispatch_input(id, ui, event, response)
+        self.dispatch_input(id, ui, event, response, clipboard)
     }
 
     fn presented(
@@ -640,7 +662,7 @@ impl HostApp for EditorApp {
         _stats: FrameStats,
     ) -> Vec<HostCommand> {
         if surface == SCENE {
-            self.viewport.presented();
+            self.presented_viewport();
         }
         Vec::new()
     }
@@ -659,7 +681,7 @@ impl HostApp for EditorApp {
             .all_panes()
             .any(|pane| pane.item == items.scene)
         {
-            self.viewport.presented();
+            self.presented_viewport();
         }
         let mut commands = Vec::new();
         let next_inspector = docking::is_pane_floating(surface, items.inspector);
@@ -742,16 +764,24 @@ impl HostApp for EditorApp {
             }
             HeaderActionId::Float => {
                 let selected = tabs.selected.and_then(|key| key.item());
-                let command = if contains(items.console)
-                    && (selected == Some(items.console) || !contains(items.inspector))
-                {
-                    CMD_FLOAT_CONSOLE
-                } else if contains(items.inspector) {
-                    CMD_FLOAT_INSPECTOR
+                if selected == Some(items.animation) {
+                    commands.push(if docking::is_pane_floating(surface, items.animation) {
+                        HostCommand::DockPane(ANIMATION)
+                    } else {
+                        HostCommand::FloatPane(ANIMATION)
+                    });
                 } else {
-                    return;
-                };
-                self.execute_command(command, &mut commands);
+                    let command = if contains(items.console)
+                        && (selected == Some(items.console) || !contains(items.inspector))
+                    {
+                        CMD_FLOAT_CONSOLE
+                    } else if contains(items.inspector) {
+                        CMD_FLOAT_INSPECTOR
+                    } else {
+                        return;
+                    };
+                    self.execute_command(command, &mut commands);
+                }
             }
             _ => return,
         }
@@ -819,6 +849,7 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_bool(store, "nara.scene.can_shade", false);
     set_bool(store, "nara.window.macos", cfg!(target_os = "macos"));
     set_str(store, "nara.status.text", "Ready");
+    set_str(store, "nara.status.source", "");
     set_str(store, "nara.status.metric", "0 selected");
     set_bool(store, "nara.palette.open", false);
     set_str(store, "nara.palette.query", "");

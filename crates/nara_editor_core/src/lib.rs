@@ -27,7 +27,8 @@ mod models;
 pub mod outliner;
 pub mod profiler;
 pub use profiler::{
-    ProfilerBar, ProfilerFrameSample, ProfilerHistory, ProfilerSeverity, ProfilerSummary,
+    GpuPassTimingSample, ProfilerBar, ProfilerFrameSample, ProfilerHistory, ProfilerSeverity,
+    ProfilerSource, ProfilerSummary,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod play;

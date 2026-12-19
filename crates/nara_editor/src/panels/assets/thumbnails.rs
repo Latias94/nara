@@ -252,6 +252,7 @@ impl AssetsPanel {
                 break;
             }
             self.thumbnails.publish(store, batch);
+            self.sync_sorted(store);
         }
         Ok(())
     }
@@ -306,7 +307,11 @@ impl AssetsPanel {
             return false;
         };
         let completed = worker.poll();
-        !completed.is_empty() && self.thumbnails.publish(store, completed)
+        let changed = !completed.is_empty() && self.thumbnails.publish(store, completed);
+        if changed {
+            self.sync_sorted(store);
+        }
+        changed
     }
 
     pub fn reset_textures(&mut self) {

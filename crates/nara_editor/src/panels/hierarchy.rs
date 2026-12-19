@@ -31,7 +31,9 @@ pub struct HierarchyPanel {
     folds: HierarchyModel,
     pages: Vec<PageStart>,
     next: Option<PageStart>,
+    pub(crate) reveal: bool,
     page_changed: bool,
+    filter_revision: u64,
     last_remote: Option<(bool, u64)>,
     last_lens: OutlinerLensKind,
     last_query: String,
@@ -50,7 +52,9 @@ impl Default for HierarchyPanel {
             folds: HierarchyModel::default(),
             pages: Vec::new(),
             next: None,
+            reveal: false,
             page_changed: false,
+            filter_revision: 0,
             last_remote: None,
             last_lens: OutlinerLensKind::Spatial,
             last_query: String::new(),
@@ -102,6 +106,10 @@ impl HierarchyPanel {
                 _ => return false,
             },
         };
+        let state = ws.session().selection();
+        if !state.selectable(child) || parent.is_some_and(|id| !state.selectable(id)) {
+            return false;
+        }
         ws.reparent_entity(child, parent)
     }
 
@@ -138,6 +146,19 @@ impl HierarchyPanel {
     }
 
     pub fn sync(&mut self, store: &mut DataStore, workspace: &Workspace, force: bool) {
+        if std::mem::take(&mut self.reveal) {
+            let active = workspace.session().selection().active();
+            let label = workspace
+                .session()
+                .preview_scene()
+                .entities
+                .iter()
+                .find(|row| Some(row.id) == active)
+                .map_or("", |row| row.name.as_str());
+            set_str(store, "nara.hierarchy.query", label);
+            self.pages.clear();
+            self.page_changed = true;
+        }
         let query = get_str(store, "nara.hierarchy.query")
             .unwrap_or("")
             .to_owned();
@@ -148,7 +169,8 @@ impl HierarchyPanel {
         );
         let remote_state = remote.then_some((playing, workspace.live_revision));
         let stamp = workspace.session().stamp();
-        let selection = workspace.session().selection().entities();
+        let state = workspace.session().selection();
+        let selection = state.entities();
         let rebuild = self.snapshot.as_ref().is_none_or(|(key, _)| *key != stamp);
         if rebuild {
             self.snapshot = Some((stamp, workspace.outliner_snapshot()));
@@ -162,6 +184,7 @@ impl HierarchyPanel {
             self.pages.clear();
             self.folds = workspace.hierarchy.clone();
         } else if !force
+            && self.filter_revision == state.filter_revision()
             && !self.page_changed
             && self.last_remote == remote_state
             && self.last_selection == selection
@@ -172,6 +195,7 @@ impl HierarchyPanel {
         {
             self.rebuilds += 1;
         }
+        self.filter_revision = state.filter_revision();
         self.last_remote = remote_state;
         self.page_changed = false;
         self.last_lens = workspace.outliner_lens;
@@ -313,7 +337,16 @@ impl HierarchyPanel {
                             ("label", item.name.into()),
                             ("icon", icon.into()),
                             ("badge", badge.into()),
-                            ("indent_px", UiValue::F64((item.depth as f64) * 14.0)),
+                            ("indent_px", UiValue::F64(item.depth.min(8) as f64 * 14.0)),
+                            (
+                                "guides",
+                                list((0..item.depth.min(8)).map(|i| UiValue::U64(i as u64 + 1))),
+                            ),
+                            (
+                                "hidden",
+                                UiValue::Bool(state.hidden().contains(&item.entity)),
+                            ),
+                            ("locked", UiValue::Bool(state.is_locked(item.entity))),
                             ("has_children", UiValue::Bool(item.has_children)),
                             ("collapsed", UiValue::Bool(item.collapsed)),
                             ("selected", UiValue::Bool(selected)),
@@ -335,6 +368,12 @@ impl HierarchyPanel {
                             ("label", item.name.as_str().into()),
                             ("badge", badge.into()),
                             ("icon", "prefab".into()),
+                            ("guides", list([])),
+                            (
+                                "hidden",
+                                UiValue::Bool(state.hidden().contains(&item.instance)),
+                            ),
+                            ("locked", UiValue::Bool(state.is_locked(item.instance))),
                             ("indent_px", UiValue::F64(0.0)),
                             ("has_children", UiValue::Bool(false)),
                             ("collapsed", UiValue::Bool(false)),
@@ -348,6 +387,9 @@ impl HierarchyPanel {
                             ("label", item.name.as_str().into()),
                             ("badge", "Live".into()),
                             ("icon", "entity".into()),
+                            ("guides", list([])),
+                            ("hidden", UiValue::Bool(false)),
+                            ("locked", UiValue::Bool(false)),
                             ("indent_px", UiValue::F64(0.0)),
                             ("has_children", UiValue::Bool(false)),
                             ("collapsed", UiValue::Bool(false)),

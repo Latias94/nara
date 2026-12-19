@@ -53,6 +53,26 @@ pub(super) fn classify_field(
                 Vec::new(),
             )
         }
+        ComponentValueShape::EntityRef => {
+            let name = match shared {
+                Some(ComponentValue::EntityReference(id)) => workspace
+                    .session()
+                    .preview_scene()
+                    .entities
+                    .iter()
+                    .find(|row| row.id == *id)
+                    .map(|row| row.name.clone())
+                    .unwrap_or_else(|| id.to_string()),
+                _ => "None".to_owned(),
+            };
+            (
+                FieldWidgetKind::Entity,
+                name,
+                false,
+                Color::TRANSPARENT,
+                Vec::new(),
+            )
+        }
         ComponentValueShape::AssetRef { .. }
         | ComponentValueShape::AssetProductRef { .. }
         | ComponentValueShape::StableAssetRef { .. } => {

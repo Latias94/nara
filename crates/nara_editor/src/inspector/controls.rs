@@ -177,6 +177,7 @@ impl BoundField {
         session: &EditorSession,
         edits: &[(&str, &EditMode)],
         preview: Option<ComponentValue>,
+        linked: bool,
     ) -> Result<Vec<EditorCommand>, String> {
         let mut commands = Vec::new();
         for (&entity, expected) in self.target.selection.targets.iter().zip(&self.expected) {
@@ -186,7 +187,38 @@ impl BoundField {
                 .cloned()
                 .ok_or(target::CHANGED)?;
             for &(port, mode) in edits {
-                value = self.edited_value(&value, port, mode)?;
+                let mut next = self.edited_value(&value, port, mode)?;
+                if linked
+                    && edits.len() == 1
+                    && let FieldWidgetKind::Vector(size) = self.kind
+                {
+                    let original = value
+                        .get(port)
+                        .and_then(ComponentValue::as_f64)
+                        .ok_or("Missing scale axis")?;
+                    let edited = next
+                        .get(port)
+                        .and_then(ComponentValue::as_f64)
+                        .ok_or("Missing scale axis")?;
+                    // A zero baseline has no ratio. Translate all axes by the edit delta.
+                    for axis in AXES.iter().take(size).copied().filter(|axis| *axis != port) {
+                        let other = value
+                            .get(axis)
+                            .and_then(ComponentValue::as_f64)
+                            .ok_or("Missing scale axis")?;
+                        let scaled = if original == 0.0 {
+                            other + edited
+                        } else {
+                            other * (edited / original)
+                        };
+                        next.set_path(
+                            &ComponentFieldPath::from_fields([axis]),
+                            ComponentValue::f64(scaled).map_err(|e| e.to_string())?,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+                value = next;
             }
             let mut target = self.target.clone();
             target.selection = Rc::new(Selection::for_entities(session, &[entity]));
@@ -199,6 +231,51 @@ impl BoundField {
 }
 
 impl InspectorPanel {
+    pub(crate) fn toggle_link(&mut self, row: &str) -> bool {
+        if !self.fields.get(row).is_some_and(|f| {
+            !f.read_only
+                && matches!(f.kind, FieldWidgetKind::Vector(2 | 3))
+                && f.target
+                    .key
+                    .full_path()
+                    .to_string()
+                    .eq_ignore_ascii_case("scale")
+        }) {
+            return false;
+        }
+        if !self.linked_scales.remove(row) {
+            self.linked_scales.insert(row.to_owned());
+        }
+        true
+    }
+    pub(crate) fn preview_channel(
+        &self,
+        store: &mut DataStore,
+        path: PathId,
+        mode: Option<&EditMode>,
+    ) -> Option<()> {
+        let (index, port) = row_binding(store, path)?;
+        let bound = self.field_at(store, index)?;
+        let seed = bound.color_seed?;
+        if port == "value_text" {
+            return None;
+        }
+        let draft = self
+            .pending_drafts
+            .get(&bound.draft_key())
+            .and_then(|d| seed.parse_hex_or_rgba(&d.text).ok());
+        let base = draft.as_ref().or(bound.expected.first()?.as_ref())?;
+        let value = match mode {
+            Some(mode) => bound.edited_value(base, port, mode).ok()?,
+            None => base.clone(),
+        };
+        let color = ColorSeed::admit([&value].into_iter(), Some(&value))?.display_color();
+        let (list, key_field, key, _) = store.row_projection(path)?;
+        let (key_field, key) = (key_field.to_owned(), key.clone());
+        let target = store.project_row(list, &key_field, &key, index, "swatch_color")?;
+        store.set(target, UiValue::Color(color));
+        Some(())
+    }
     pub(super) fn field_at(&self, store: &DataStore, index: usize) -> Option<&BoundField> {
         self.fields.get(row_id(store, index)?)
     }
@@ -255,7 +332,12 @@ impl InspectorPanel {
         } else {
             None
         };
-        let commands = match bound.commands(session, edits, preview) {
+        let commands = match bound.commands(
+            session,
+            edits,
+            preview,
+            row_id(store, index).is_some_and(|id| self.linked_scales.contains(id)),
+        ) {
             Ok(commands) => commands,
             Err(error) if error == target::CHANGED || error == target::SELECTION_CHANGED => {
                 return ControlResult::Conflict;
@@ -286,6 +368,60 @@ mod tests {
     use super::*;
     use nara_core::Vec2;
     use nara_scene::spatial::Transform2d;
+
+    #[test]
+    fn scale_link_preserves_ratio_and_commits_one_edit() {
+        let (_copy, mut ws) = crate::workspace::fixture();
+        let entity = ws.create(Vec2::ZERO, None, None).unwrap();
+        ws.select([entity]);
+        let mut panel = InspectorPanel::default();
+        let mut store = DataStore::new();
+        InspectorPanel::seed(&mut store);
+        panel.sync(&mut store, &ws, false, true);
+        let id = "nara.Transform2d::scale";
+        let index = store
+            .get(store.find_path("nara.inspector.rows").unwrap())
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .position(|row| row.as_object().unwrap()["id"].as_str() == Some(id))
+            .unwrap();
+        let scale = |ws: &Workspace| {
+            ws.session()
+                .preview_scene()
+                .entities
+                .iter()
+                .find(|row| row.id == entity)
+                .unwrap()
+                .typed::<Transform2d>()
+                .unwrap()
+                .unwrap()
+                .scale
+        };
+        assert!(matches!(
+            panel.commit_control(
+                &mut store,
+                &mut ws,
+                index,
+                &[("x", &EditMode::Absolute(UiValue::F64(2.)))]
+            ),
+            ControlResult::Accepted { .. }
+        ));
+        assert!(panel.toggle_link(id));
+        assert!(matches!(
+            panel.commit_control(
+                &mut store,
+                &mut ws,
+                index,
+                &[("y", &EditMode::Absolute(UiValue::F64(3.)))]
+            ),
+            ControlResult::Accepted { .. }
+        ));
+        assert_eq!(scale(&ws), Vec2::new(6., 3.));
+        assert!(ws.undo());
+        assert_eq!(scale(&ws), Vec2::new(2., 1.));
+    }
 
     #[test]
     fn mixed_vector_scrubs_preserve_other_axes_and_undo_as_one_edit() {

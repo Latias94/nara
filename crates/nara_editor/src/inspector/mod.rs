@@ -12,6 +12,7 @@ mod stops;
 mod target;
 #[cfg(test)]
 mod tests;
+mod timeline;
 pub(crate) use controls::{ControlResult, row_binding};
 pub(crate) use format::format_compact;
 #[cfg(test)]
@@ -66,6 +67,7 @@ enum FieldWidgetKind {
     Color,
     Enum,
     Asset,
+    Entity,
     Text,
 }
 
@@ -92,12 +94,14 @@ pub struct InspectorPanel {
     #[cfg(test)]
     pub(crate) rebuilds: usize,
     animation: animation::AnimationInspector,
+    transport: timeline::Transport,
     import: import::ImportInspector,
     flipbook: flipbook::FlipbookInspector,
     shape_override: Option<PrefabFieldOverride>,
     active_asset_picker: Option<String>,
     last_picker_query: String,
     last_assets: Option<(crate::workspace::AssetRevision, u64)>,
+    linked_scales: BTreeSet<String>,
     collapsed_sections: BTreeSet<ComponentTypeId>,
     fields: HashMap<String, BoundField>,
     removals: HashMap<String, ComponentRemoval>,
@@ -123,6 +127,11 @@ impl InspectorPanel {
         flipbook::FlipbookInspector::seed(store);
         set_i64(
             store,
+            "nara.hierarchy.drag_kind",
+            crate::panels::hierarchy::HIERARCHY_DRAG_KIND,
+        );
+        set_i64(
+            store,
             "nara.assets.drag_kind",
             crate::panels::assets::ASSET_DRAG_KIND,
         );
@@ -136,7 +145,6 @@ impl InspectorPanel {
         set_str(store, "nara.inspector.entity_name", "");
         set_bool(store, "nara.inspector.single_selected", false);
         set_bool(store, "nara.inspector.pinned", false);
-        set_str(store, "nara.inspector.floating_label", "Float");
         set_i64(store, "nara.inspector.draft_count", 0);
         set_bool(store, "nara.inspector.name_pending", false);
         set_str(store, "nara.inspector.cook_notice", "");

@@ -5,15 +5,18 @@ use super::*;
 #[cfg(unix)]
 #[test]
 fn document_open_options_reject_links_and_open_fifos_without_waiting() {
-    use std::{
-        ffi::CString,
-        os::unix::{ffi::OsStrExt as _, fs::symlink},
-    };
+    use std::{os::unix::fs::symlink, process::Command};
 
     let directory = tempfile::tempdir().unwrap();
     let fifo = directory.path().join("document.fifo");
-    let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    assert!(
+        Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&fifo)
+            .status()
+            .expect("run POSIX mkfifo")
+            .success()
+    );
     let (send, receive) = std::sync::mpsc::channel();
     let fifo_path = fifo.clone();
     thread::spawn(move || {

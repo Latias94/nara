@@ -114,10 +114,11 @@ pub(super) fn compose(
         (INSPECTOR, &mut panes.inspector),
         (ASSETS, &mut panes.assets),
         (CONSOLE, &mut panes.console),
+        (ANIMATION, &mut panes.animation),
     ];
     let mut lists = std::collections::HashMap::new();
     for (id, ui) in surfaces {
-        if id != bottom && matches!(id, ASSETS | CONSOLE) {
+        if id != bottom && matches!(id, ASSETS | CONSOLE | ANIMATION) {
             continue;
         }
         let item = items.item_for(id).unwrap();

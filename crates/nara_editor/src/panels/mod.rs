@@ -58,7 +58,7 @@ pub fn list(items: impl IntoIterator<Item = UiValue>) -> UiValue {
     UiValue::List(Arc::from_iter(items))
 }
 
-/// Seeds shared bindings present across all five dockable editor panes.
+/// Seeds shared bindings present across all dockable editor panes.
 pub fn seed_shared(store: &mut DataStore, project_name: &str, project_open: bool, trusted: bool) {
     set_bool(store, "nara.play.active", false);
     set_str(store, "nara.play.status_label", "Idle");

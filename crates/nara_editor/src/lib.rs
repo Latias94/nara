@@ -28,7 +28,7 @@ mod tests {
     use fret_data::DataStore;
 
     #[test]
-    fn editor_fret_blueprints_compile_and_mount_all_five_panes() {
+    fn editor_fret_blueprints_compile_and_mount_all_six_panes() {
         with_workbench_stack(|| {
             let blueprint = compile_editor_blueprint().expect("compile Nara editor .fret package");
             let mut text = editor_text_cache(false);
@@ -60,6 +60,13 @@ mod tests {
                     Box::new(|s: &mut DataStore| {
                         seed_shared(s, "Test", true, true);
                         AssetsPanel::seed(s);
+                    }),
+                ),
+                (
+                    "AnimationPane",
+                    Box::new(|s: &mut DataStore| {
+                        seed_shared(s, "Test", true, true);
+                        InspectorPanel::seed_timeline(s);
                     }),
                 ),
                 (

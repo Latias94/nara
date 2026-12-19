@@ -36,8 +36,12 @@ pub(crate) fn display_message(message: &str) -> std::borrow::Cow<'_, str> {
 
 #[derive(Default)]
 pub struct ConsolePanel {
+    pub(crate) pending: Option<nara_editor_core::ProfilerFrameSample>,
+    pub(crate) presented: Option<std::time::Instant>,
     pub(crate) profiler: ProfilerHistory,
     pub(crate) profiler_active: bool,
+    pub(crate) selected: Option<u64>,
+    last_selected: Option<u64>,
     last_revision: u64,
     last_search: String,
     last_filters: [bool; 5],
@@ -46,9 +50,17 @@ pub struct ConsolePanel {
 
 impl ConsolePanel {
     pub fn seed(store: &mut DataStore) {
+        set_bool(store, "nara.console.details", false);
+        for key in ["index", "severity", "source", "message"] {
+            set_str(store, &format!("nara.console.{key}"), "");
+        }
         set_bool(store, "nara.console.profiler_active", false);
         set_bool(store, "nara.profiler.paused", false);
-        set_str(store, "nara.profiler.fps", "—");
+        set_str(store, "nara.profiler.fps", "N/A");
+        set_str(store, "nara.profiler.source", "Editor Viewport");
+        set_str(store, "nara.profiler.present", "N/A");
+        set_str(store, "nara.profiler.gpu", "GPU: N/A (unsupported)");
+        set_value(store, "nara.profiler.passes", list([]));
         set_str(store, "nara.profiler.cpu_p50", "—");
         set_str(store, "nara.profiler.cpu_p95", "—");
         set_str(store, "nara.profiler.cpu_p99", "—");
@@ -68,16 +80,57 @@ impl ConsolePanel {
         set_bool(store, "nara.console.error", true);
         set_bool(store, "nara.console.success", true);
         set_bool(store, "nara.console.collapse", false);
-        set_str(store, "nara.console.floating_label", "Float");
     }
 
     fn sync_profiler(&self, store: &mut DataStore) {
         let summary = self.profiler.summary();
-        let ms = |value: f32| format!("{value:.2} ms");
+        let ms = |value: f32| {
+            if summary.sample_count == 0 {
+                "N/A".to_owned()
+            } else {
+                format!("{value:.2} ms")
+            }
+        };
         set_str(
             store,
             "nara.profiler.fps",
-            format!("{:.0}", summary.fps_estimate),
+            summary
+                .measured_fps
+                .map_or_else(|| "N/A".to_owned(), |fps| format!("{fps:.0}")),
+        );
+        set_str(store, "nara.profiler.source", summary.source.label());
+        set_str(
+            store,
+            "nara.profiler.present",
+            summary
+                .avg_present_ms
+                .zip(summary.p95_present_ms)
+                .map_or_else(
+                    || "N/A".to_owned(),
+                    |(avg, p95)| format!("{avg:.2} ms · p95 {p95:.2} ms"),
+                ),
+        );
+        set_str(
+            store,
+            "nara.profiler.gpu",
+            if !summary.gpu_timestamps_supported {
+                "GPU: N/A (unsupported)".to_owned()
+            } else if let Some(avg) = summary.avg_gpu_ms {
+                format!("GPU · Average {:.2} ms · Last completed passes", avg)
+            } else {
+                "GPU: awaiting timestamps".to_owned()
+            },
+        );
+        set_value(
+            store,
+            "nara.profiler.passes",
+            list(summary.gpu_passes.iter().enumerate().map(|(i, p)| {
+                obj([
+                    ("id", UiValue::U64(i as u64 + 1)),
+                    ("label", p.label.as_str().into()),
+                    ("time", ms(p.gpu_ms).into()),
+                ])
+            })),
         );
         set_str(store, "nara.profiler.cpu_p50", ms(summary.p50_cpu_ms));
         set_str(store, "nara.profiler.cpu_p95", ms(summary.p95_cpu_ms));
@@ -87,11 +140,11 @@ impl ConsolePanel {
             "nara.profiler.vram_label",
             if summary.vram_budget_mb > 0.0 {
                 format!(
-                    "VRAM {:.1} / {:.1} MB reserved",
+                    "GPU {:.0} / {:.0} MB (resv)",
                     summary.vram_used_mb, summary.vram_budget_mb
                 )
             } else {
-                "VRAM unavailable".to_owned()
+                "GPU memory unavailable".to_owned()
             },
         );
         set_str(
@@ -149,6 +202,7 @@ impl ConsolePanel {
         let show_success = get_bool(store, "nara.console.success").unwrap_or(true);
         let filters = [show_info, show_warn, show_err, show_success, collapse];
         if !force
+            && self.selected == self.last_selected
             && self.last_revision == revision
             && self.last_search == search
             && self.last_filters == filters
@@ -160,12 +214,6 @@ impl ConsolePanel {
         self.last_search = search.clone();
         self.last_filters = filters;
         self.last_floating = floating;
-
-        set_str(
-            store,
-            "nara.console.floating_label",
-            if floating { "Dock" } else { "Float" },
-        );
 
         let mut success = 0i64;
         let mut info = 0i64;
@@ -241,11 +289,46 @@ impl ConsolePanel {
         }
 
         let start = filtered.len().saturating_sub(MAX_CONSOLE_ROWS);
+        let base = revision.saturating_sub(entries.len() as u64);
+        let selection = filtered[start..]
+            .iter()
+            .find(|row| self.selected == Some(base + row.0));
+        set_bool(store, "nara.console.details", selection.is_some());
+        if let Some((id, level, message, detail, _)) = selection {
+            let category = entries[*id as usize - 1]
+                .code
+                .as_deref()
+                .unwrap_or("Editor");
+            set_str(store, "nara.console.index", format!("#{id:04}"));
+            set_str(
+                store,
+                "nara.console.severity",
+                ["Info", "Warn", "Error", "OK"][*level as usize],
+            );
+            set_str(
+                store,
+                "nara.console.source",
+                if detail.is_empty() {
+                    category.to_owned()
+                } else {
+                    format!("{category} · {detail}")
+                },
+            );
+            set_str(
+                store,
+                "nara.console.message",
+                display_message(message).as_ref(),
+            );
+        } else {
+            self.selected = None;
+            set_str(store, "nara.console.message", "");
+        }
+        self.last_selected = self.selected;
         let rows: Vec<UiValue> = filtered[start..]
             .iter()
             .map(|(id, level, message, detail, repeats)| {
                 obj([
-                    ("id", UiValue::U64(*id)),
+                    ("id", UiValue::U64(base + *id)),
                     ("time", format!("#{id:04}").into()),
                     ("level", UiValue::U64(*level)),
                     ("level_label", UiValue::Null),
@@ -386,4 +469,28 @@ fn startup_and_console_rows_do_not_expose_host_paths() {
     for path in [copy.path(), runtime.path()] {
         assert!(!format!("{rows:?}").contains(path.file_name().unwrap().to_str().unwrap()));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn detail_selection_tracks_the_entry_and_clears_when_filtered() {
+    let (_copy, mut ws) = crate::workspace::fixture();
+    ws.console.clear();
+    ws.warn("First line\nSecond line");
+    let mut panel = ConsolePanel::default();
+    let mut store = DataStore::new();
+    ConsolePanel::seed(&mut store);
+    panel.selected = Some(ws.console.revision());
+    panel.sync(&mut store, &ws, false, false);
+    assert_eq!(get_str(&store, "nara.console.index"), Some("#0001"));
+    assert_eq!(
+        get_str(&store, "nara.console.message"),
+        Some("First line\nSecond line")
+    );
+    ws.info("Next");
+    panel.sync(&mut store, &ws, false, false);
+    assert_eq!(get_str(&store, "nara.console.severity"), Some("Warn"));
+    set_bool(&mut store, "nara.console.warning", false);
+    panel.sync(&mut store, &ws, false, false);
+    assert_eq!(panel.selected, None);
 }

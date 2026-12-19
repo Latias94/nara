@@ -41,6 +41,22 @@ fn animation_actions_round_trip_the_selected_asset() {
         assert!(flag(&ui, "nara.anim.ready"));
         assert!(!flag(&ui, "nara.anim.dirty"));
         assert_eq!(rows(&ui.inspector.store, "nara.anim.tracks"), 1);
+        let mut dock = DataStore::new();
+        InspectorPanel::seed_timeline(&mut dock);
+        let app = &mut ui.app;
+        let ws = app.workspace.as_mut().unwrap();
+        app.inspector_panel.sync_timeline(&mut dock, ws, 0., true);
+        assert_eq!(rows(&dock, "nara.timeline.lanes"), 1);
+        assert_eq!(get_bool(&dock, "nara.timeline.ready"), Some(true));
+        app.inspector_panel.timeline_command("play", &mut dock, ws);
+        app.inspector_panel
+            .sync_timeline(&mut dock, ws, 0.25, false);
+        assert_eq!(
+            get_str(&dock, "nara.timeline.clock"),
+            Some("250 / 1000 ms · F15")
+        );
+        app.inspector_panel.timeline_command("0:0", &mut dock, ws);
+        assert!(!app.inspector_panel.has_drafts());
         ui.tap("anim-mode");
         assert_eq!(get_str(&ui.inspector.store, "nara.anim.mode"), Some("Loop"));
         assert!(ui.app.inspector_panel.has_drafts());
@@ -106,6 +122,7 @@ impl Workbench {
         let started = Instant::now();
         self.frame();
         self.app.record_viewport_frame(started);
+        self.app.presented_viewport();
         self.console_frame();
     }
 }
@@ -128,6 +145,14 @@ fn console_profiler_records_workbench_frames_and_respects_pause_and_clear() {
         assert_eq!(bars(&ui), 2);
         let summary = ui.app.console_panel.profiler.summary();
         assert!(summary.avg_cpu_ms > 0.0);
+        assert_eq!(
+            get_str(&ui.console.store, "nara.profiler.source"),
+            Some("Editor Viewport")
+        );
+        assert_eq!(
+            get_str(&ui.console.store, "nara.profiler.gpu"),
+            Some("GPU: N/A (unsupported)")
+        );
         assert_eq!(
             summary.latest_entities,
             ui.workspace().session().preview_scene().entities.len()
