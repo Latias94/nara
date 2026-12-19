@@ -10,7 +10,7 @@ description = "Runtime schema reflection, typed paths, and deterministic seriali
 [dependencies]
 blake3.workspace = true
 bytemuck = { workspace = true, optional = true }
-nara_app.workspace = true
+nara_app = { workspace = true, optional = true }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_reflect_derive.workspace = true
@@ -26,6 +26,7 @@ toml.workspace = true
 trybuild.workspace = true
 
 [features]
-default = []
+default = ["runtime"]
+runtime = ["dep:nara_app"]
 serde = ["dep:serde", "dep:serde_json", "nara_core/serde"]
 postcard = ["dep:bytemuck", "dep:postcard", "dep:serde", "dep:uuid"]

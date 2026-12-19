@@ -15,7 +15,7 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "saf
 nara_app = { workspace = true, optional = true }
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
-nara_reflect = { workspace = true, optional = true }
+nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false, optional = true }
 ron = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -56,7 +56,7 @@ heightfield-import = ["authoring", "dep:image"]
 hot-reload = ["image-import", "dep:notify"]
 image-import = ["runtime", "dep:image"]
 mip-bake = ["dep:block_compression"]
-runtime = ["dep:nara_app", "dep:nara_ecs"]
+runtime = ["dep:nara_app", "dep:nara_ecs", "nara_reflect?/runtime"]
 reflect = ["dep:nara_reflect"]
 serde = ["dep:serde", "nara_core/serde"]
 tasks = ["runtime", "nara_app/tasks"]

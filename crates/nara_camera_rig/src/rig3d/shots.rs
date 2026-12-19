@@ -1,11 +1,14 @@
-use nara_render_data::Projection3d;
-
-use super::CameraLens3d;
-use crate::{CameraBlendState, CameraBlendTransition, CameraTransition};
-use nara_core::Affine3A;
-use nara_ecs::{Component, Entity};
+use crate::schema_values::{Easing, Projection3d};
+use nara_ecs::Component;
 use nara_reflect::Schema;
-use nara_scene::{Easing, spatial::Transform3d};
+#[cfg(feature = "3d")]
+use {
+    super::CameraLens3d,
+    crate::{CameraBlendState, CameraBlendTransition, CameraTransition},
+    nara_core::Affine3A,
+    nara_ecs::Entity,
+    nara_scene::spatial::Transform3d,
+};
 
 /// A shot described by its world transform and an optional projection override.
 #[derive(Debug, Clone, Copy, Component, Schema)]
@@ -16,7 +19,7 @@ use nara_scene::{Easing, spatial::Transform3d};
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[cfg_attr(feature = "3d", require(Transform3d))]
 pub struct VirtualCamera3d {
     pub priority: i32,
     pub enabled: bool,
@@ -26,6 +29,7 @@ pub struct VirtualCamera3d {
     pub blend_duration: f32,
     pub blend_easing: Easing,
     /// Runtime transition override.
+    #[cfg(feature = "3d")]
     #[schema(skip)]
     pub transition: CameraTransition,
 }
@@ -39,11 +43,13 @@ impl Default for VirtualCamera3d {
             projection: None,
             blend_duration: 0.0,
             blend_easing: Easing::Linear,
+            #[cfg(feature = "3d")]
             transition: CameraTransition::Inherit,
         }
     }
 }
 
+#[cfg(feature = "3d")]
 impl VirtualCamera3d {
     #[must_use]
     pub fn with_transition(mut self, transition: CameraTransition) -> Self {
@@ -66,6 +72,7 @@ pub struct CameraBrain3d {
     pub channel: u32,
     pub default_blend_duration: f32,
     pub default_blend_easing: Easing,
+    #[cfg(feature = "3d")]
     #[schema(skip)]
     state: CameraBlendState<CameraShot3d>,
 }
@@ -83,6 +90,7 @@ impl CameraBrain3d {
             channel,
             default_blend_duration: 0.25,
             default_blend_easing: Easing::Linear,
+            #[cfg(feature = "3d")]
             state: CameraBlendState::default(),
         }
     }
@@ -93,7 +101,10 @@ impl CameraBrain3d {
         self.default_blend_easing = easing;
         self
     }
+}
 
+#[cfg(feature = "3d")]
+impl CameraBrain3d {
     #[must_use]
     pub const fn active(&self) -> Option<Entity> {
         self.state.active()
@@ -128,6 +139,7 @@ impl CameraBrain3d {
     }
 }
 
+#[cfg(feature = "3d")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraShot3d {
     pub pose: Affine3A,
@@ -135,6 +147,7 @@ pub struct CameraShot3d {
     pub lens: Option<CameraLens3d>,
 }
 
+#[cfg(feature = "3d")]
 impl CameraShot3d {
     pub const fn new(pose: Affine3A, projection: Projection3d) -> Self {
         Self {
@@ -201,6 +214,7 @@ impl CameraShot3d {
     }
 }
 
+#[cfg(feature = "3d")]
 fn blend_projection(from: Projection3d, to: Projection3d, weight: f32) -> Projection3d {
     use Projection3d::{Orthographic, Perspective};
 

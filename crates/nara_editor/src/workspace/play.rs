@@ -1,0 +1,261 @@
+use super::*;
+
+impl Workspace {
+    pub fn refresh_schema(&mut self) {
+        let wake = self.wake.clone();
+        self.start_job(JobKind::Schema, move |project, trust| {
+            Job::refresh(project.to_path_buf(), trust, wake)
+        });
+    }
+
+    pub fn play(&mut self) {
+        if self.session().gesture_active()
+            || self.status != JobStatus::Idle
+            || self.trust != ProjectTrust::Trusted
+        {
+            return;
+        }
+        if !self.live_deltas.is_empty() {
+            self.post_play_review_open = true;
+            return;
+        }
+        self.live_revision = self.live_revision.wrapping_add(1);
+        self.live = live::LiveInspector::default();
+        let scene = self.session().document().scene().clone();
+        let prefabs = self.session().prefab_sources().clone();
+        let schemas = self.session().registry().catalog().clone();
+        let wake = self.wake.clone();
+        self.steps = 0;
+        self.live_deltas.clear();
+        self.post_play_review_open = false;
+        self.start_job(JobKind::Play, move |project, trust| {
+            Job::play(project.to_path_buf(), scene, prefabs, schemas, trust, wake)
+        });
+    }
+
+    fn start_job(
+        &mut self,
+        kind: JobKind,
+        start: impl FnOnce(&Path, ProjectTrust) -> std::io::Result<Job>,
+    ) {
+        if self.status != JobStatus::Idle {
+            return;
+        }
+        if self.trust != ProjectTrust::Trusted {
+            self.warn("Trust this project before building or running its Rust code");
+            return;
+        }
+        let directory = self.project.directory();
+        match start(directory, self.trust) {
+            Ok(worker) => {
+                let origin = Rc::new(JobOrigin {
+                    directory: directory.to_path_buf(),
+                    kind,
+                });
+                self.job = Some(ProjectJob { origin, worker });
+                self.status = match kind {
+                    JobKind::Schema => JobStatus::Schema,
+                    JobKind::Play => JobStatus::Building,
+                };
+                self.pending = None;
+            }
+            Err(error) => self.warn(error.to_string()),
+        }
+    }
+
+    pub fn control_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn control(&mut self, control: PlayControl) {
+        if self.control_pending() || !matches!(self.status, JobStatus::Running | JobStatus::Paused)
+        {
+            return;
+        }
+        if let Some(job) = &self.job {
+            match job.worker.control(control) {
+                Ok(()) => self.pending = Some(PendingPlayControl::Queued(control)),
+                Err(error) => self.warn(format!("Could not send Play control: {error}")),
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(job) = &self.job {
+            if job.origin.kind == JobKind::Schema {
+                self.deferred_schema = None;
+            }
+            job.worker.stop();
+            self.status = JobStatus::Stopping;
+            self.pending = None;
+        } else if self.deferred_schema.take().is_some() && self.status == JobStatus::Schema {
+            self.status = JobStatus::Idle;
+        }
+    }
+
+    pub fn dismiss_post_play(&mut self) {
+        self.live_revision = self.live_revision.wrapping_add(1);
+        self.live = live::LiveInspector::default();
+        self.live_deltas.clear();
+        self.post_play_review_open = false;
+        self.post_play_summary.clear();
+    }
+
+    /// Drains background Schema/Play and AssetWatcher messages without blocking the UI loop.
+    pub fn poll_background(&mut self, inspector_has_drafts: bool) -> bool {
+        let mut changed = self.poll_job();
+        changed |= self.poll_control();
+        changed |= self.poll_hot_reload(inspector_has_drafts);
+        changed |= self.tick_autosave(std::time::Instant::now());
+        if !self.session().gesture_active() && self.deferred_schema.is_some() {
+            self.publish_deferred_schema();
+            changed = true;
+        }
+        changed
+    }
+
+    fn poll_job(&mut self) -> bool {
+        let Some(job) = &self.job else { return false };
+        let origin = Rc::clone(&job.origin);
+        let (messages, logs) = job.worker.drain();
+        let changed = !messages.is_empty() || !logs.lines.is_empty() || logs.omitted != 0;
+        for message in messages {
+            self.receive_job_message(message, &origin);
+        }
+        for line in logs.lines {
+            self.console.push(line);
+        }
+        if logs.omitted != 0 {
+            self.warn(format!("... {} log lines omitted ...", logs.omitted));
+        }
+        changed
+    }
+
+    fn receive_job_message(&mut self, message: Message, origin: &Rc<JobOrigin>) {
+        match message {
+            Message::Started(play) => self.live.play = Some(play),
+            Message::Review(review) => self.review_live(*review),
+            Message::Sample(sample) => self.live.sample = Some(*sample),
+            Message::Schema(catalog) if self.status != JobStatus::Stopping => {
+                self.deferred_schema = Some(DeferredSchema {
+                    origin: Rc::clone(origin),
+                    catalog,
+                });
+                self.publish_deferred_schema();
+            }
+            Message::Schema(_) => {}
+            Message::Play {
+                state,
+                mode,
+                pending,
+                steps,
+            } => {
+                if self.status != JobStatus::Stopping {
+                    self.status = match state {
+                        PlayState::Starting => JobStatus::Starting,
+                        PlayState::Running if mode == EditorPlayMode::External => {
+                            JobStatus::RunningExternal
+                        }
+                        PlayState::Running => JobStatus::Running,
+                        PlayState::Paused => JobStatus::Paused,
+                        PlayState::Exited(_) => self.status,
+                    };
+                }
+                self.steps = steps;
+                if self.pending == Some(PendingPlayControl::Delivered) && pending.is_none() {
+                    self.pending = None;
+                }
+            }
+            Message::PlayControlResult { control, result }
+                if self.pending == Some(PendingPlayControl::Queued(control)) =>
+            {
+                match result {
+                    Ok(()) => self.pending = Some(PendingPlayControl::Delivered),
+                    Err(error) => {
+                        self.pending = None;
+                        self.warn(error);
+                    }
+                }
+            }
+            Message::PlayControlResult { .. } => {}
+            Message::Finished(result) => self.finish_job(result),
+        }
+    }
+
+    fn publish_deferred_schema(&mut self) {
+        if self.session().gesture_active() {
+            return;
+        }
+        let Some(schema) = self.deferred_schema.take() else {
+            return;
+        };
+        if self.status == JobStatus::Schema && self.job.is_none() {
+            self.status = JobStatus::Idle;
+        }
+        if schema.origin.directory != self.project.directory()
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| !Rc::ptr_eq(&schema.origin, &job.origin))
+        {
+            return;
+        }
+        let result = (|| -> Result<Vec<_>> {
+            let registry = EditorRegistry::new(builtin_component_schemas()?, schema.catalog)?;
+            Ok(self.documents.set_registry_all(registry)?)
+        })();
+        match result {
+            Ok(diagnostics) => {
+                self.success("Schema refreshed");
+                self.request_preview_assets();
+                for error in diagnostics {
+                    self.warn(error.to_string());
+                }
+            }
+            Err(error) => self.warn(error.to_string()),
+        }
+    }
+
+    fn finish_job(&mut self, result: Result<(), String>) {
+        let was_play = self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.origin.kind == JobKind::Play);
+        let unexpected_exit = was_play && result.is_err() && self.status != JobStatus::Stopping;
+        if let Err(error) = result {
+            if self
+                .deferred_schema
+                .as_ref()
+                .is_some_and(|schema| schema.origin.kind == JobKind::Schema)
+            {
+                self.deferred_schema = None;
+            }
+            self.console.line(DiagnosticSeverity::Error, error);
+        } else if self.status == JobStatus::Stopping {
+            self.info("Stopped the project process");
+        }
+        self.live.play = None;
+        self.job = None;
+        self.status = if self.deferred_schema.is_some() {
+            JobStatus::Schema
+        } else {
+            JobStatus::Idle
+        };
+        self.pending = None;
+        self.publish_deferred_schema();
+        if was_play && !self.live_deltas.is_empty() {
+            self.post_play_review_open = true;
+            self.post_play_summary = if unexpected_exit {
+                format!(
+                    "Play ended unexpectedly with {} uncaptured live change(s). Keep them into authoring Undo or discard?",
+                    self.live_deltas.len()
+                )
+            } else {
+                format!(
+                    "Play stopped with {} uncaptured live change(s). Keep them into authoring Undo or discard?",
+                    self.live_deltas.len()
+                )
+            };
+        }
+    }
+}

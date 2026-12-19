@@ -1,6 +1,9 @@
 //! Camera controllers, virtual shots, and viewport-scoped input for 2D and 3D scenes.
+//!
+//! Use `schema-2d` or `schema-3d` to collect authored schemas without an app or renderer.
+//! The `2d` and `3d` features also expose the corresponding runtime types and plugins.
 
-#[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
 macro_rules! collect_schemas {
     ($($component:ty),+;) => {{
         use nara_reflect::Schema as _;
@@ -26,18 +29,20 @@ mod blend;
 mod effects;
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod input;
-#[cfg(feature = "2d")]
+#[cfg(feature = "schema-2d")]
 pub mod rig2d;
-#[cfg(feature = "3d")]
+#[cfg(feature = "schema-3d")]
 pub mod rig3d;
+#[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
+mod schema_values;
 
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub use blend::{CameraBlendState, CameraBlendTransition, CameraTransition};
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub use input::CameraInputTarget;
-#[cfg(feature = "2d")]
+#[cfg(feature = "schema-2d")]
 pub use rig2d::*;
-#[cfg(feature = "3d")]
+#[cfg(feature = "schema-3d")]
 pub use rig3d::*;
 
 /// Camera controls, tracking, and virtual shots for the enabled dimensions.
@@ -64,13 +69,13 @@ pub mod prelude {
 }
 
 /// Schemas for the enabled dimensions' authored camera components.
-#[cfg(any(feature = "2d", feature = "3d"))]
+#[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
 pub fn builtin_camera_rig_schemas()
 -> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
     let mut schemas = Vec::new();
-    #[cfg(feature = "2d")]
+    #[cfg(feature = "schema-2d")]
     schemas.extend(rig2d::schemas()?);
-    #[cfg(feature = "3d")]
+    #[cfg(feature = "schema-3d")]
     schemas.extend(rig3d::schemas()?);
     Ok(schemas)
 }

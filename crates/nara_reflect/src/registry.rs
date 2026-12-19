@@ -166,6 +166,7 @@ impl ComponentSchemaCatalog {
         Ok(())
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn insert(
         &mut self,
         mut schema: ComponentSchema,

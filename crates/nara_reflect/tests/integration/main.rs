@@ -10,10 +10,12 @@ mod dynamic_map;
 mod math_schema;
 mod numeric_domains;
 mod numeric_intervals;
+#[cfg(feature = "runtime")]
 mod runtime_access;
 #[cfg(any(feature = "serde", feature = "postcard"))]
 mod runtime_wire;
 mod schema;
+#[cfg(feature = "runtime")]
 mod schema_registration;
 mod shape_builders;
 mod value_contract;

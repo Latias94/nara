@@ -1,9 +1,10 @@
 use nara_core::{InputSeatId, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
+#[cfg(feature = "3d")]
 use nara_scene::spatial::Transform3d;
 
-use nara_animation::PoseEntity3d;
+use crate::schema_values::PoseEntity3d;
 
 /// The authored rest pose and control settings for an orbit camera.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Schema)]
@@ -15,7 +16,7 @@ use nara_animation::PoseEntity3d;
     authoring_initial,
     validate = Self::validate_schema
 )]
-#[require(Transform3d)]
+#[cfg_attr(feature = "3d", require(Transform3d))]
 pub struct OrbitCamera3d {
     /// Input seat. `None` disables stock controls.
     pub input_seat: Option<InputSeatId>,
@@ -148,7 +149,7 @@ impl OrbitCamera3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d)]
+#[cfg_attr(feature = "3d", require(Transform3d))]
 pub struct SpringArm3d {
     pub target: Option<PoseEntity3d>,
     pub pivot_offset: Vec3,
@@ -274,5 +275,32 @@ impl SpringArm3d {
     pub const fn with_collision(mut self, sweep: SpringArmSweep3d) -> Self {
         self.collision = Some(sweep);
         self
+    }
+}
+
+/// Physical lens of a render camera or virtual shot. World units are meters.
+#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.CameraLens3d",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+pub struct CameraLens3d {
+    pub focal_length_mm: f32,
+    pub sensor_height_mm: f32,
+    pub f_stop: f32,
+    pub focus_distance: f32,
+}
+
+impl Default for CameraLens3d {
+    fn default() -> Self {
+        Self {
+            focal_length_mm: 35.0,
+            sensor_height_mm: 24.0,
+            f_stop: 4.0,
+            focus_distance: 12.0,
+        }
     }
 }

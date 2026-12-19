@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 nara_core.workspace = true
-nara_reflect.workspace = true
+nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false }
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
@@ -21,5 +21,5 @@ nara_asset = { workspace = true, optional = true, features = ["authoring"] }
 asset-scan = ["dep:nara_asset"]
 
 [dev-dependencies]
-nara_reflect = { workspace = true, features = ["postcard"] }
+nara_reflect = { version = "0.1.0", path = "../nara_reflect", default-features = false, features = ["postcard"] }
 serde_json.workspace = true
