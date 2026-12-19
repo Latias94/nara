@@ -4,13 +4,24 @@ use super::*;
 use crate as asset_api;
 use crate::{
     AssetEvent, AssetEventKind, AssetImporter, AssetPlugin, ImportContext, ImportError,
-    ImportedBundle, ImporterRegistry,
+    ImportedBundle, ImporterRegistry, LoadState,
 };
 
 #[path = "../support/runtime_project_imports.rs"]
 mod fixtures;
 
 use fixtures::{COMPANION, ENTRY, IMPORTER, app, asset_app, compound_registry, project};
+
+fn refresh_project_import(
+    world: &mut World,
+    source: &RuntimeAssetSource,
+    id: AssetId,
+) -> Result<(), AssetLoadError> {
+    if let Some(reload) = ProjectReload::observe(world, source, id) {
+        reload.prepare(source).publish(world).unwrap_or(Ok(()))?;
+    }
+    Ok(())
+}
 
 fn manual_reload_app(source: &RuntimeAssetSource, loader: impl AssetLoader) -> App {
     let mut app = asset_app(source, loader);

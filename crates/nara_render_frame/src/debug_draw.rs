@@ -12,10 +12,13 @@
 mod tests;
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_core::{Aabb3d, Color, Mat4, Ray3d, Vec2, Vec3};
-use nara_ecs::{Entity, IntoScheduleConfigs, ResMut, Resource, SystemSet};
+use nara_core::{Aabb3d, Affine2, Color, Mat4, Ray3d, Vec2, Vec3};
+use nara_ecs::{Entity, IntoScheduleConfigs, ResMut, Resource, SystemSet, World};
+use std::collections::HashMap;
 
-use crate::ViewMapping3d;
+use crate::{
+    FrozenFeatureFrame, RenderFramePacket, RenderViewId, ViewMapping3d, view::ViewEntityTransform2d,
+};
 
 /// Visibility switches for the developer geometry supplied by game plugins.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Resource)]
@@ -99,6 +102,71 @@ pub struct Line<Point> {
 pub type DebugDraw2d = DebugLines<Vec2>;
 /// World-space outlines for 3D views.
 pub type DebugDraw3d = DebugLines<Vec3>;
+
+pub type FrozenDebugDrawFrame = FrozenFeatureFrame<DebugDrawSnapshot>;
+
+/// A single copy of each queue, shared across all camera projections for this target.
+pub struct DebugDrawSnapshot {
+    pub frame: RenderFramePacket,
+    pub two_d: Vec<Line<Vec2>>,
+    pub three_d: Vec<Line<Vec3>>,
+    pub developer_2d: Vec<Line<Vec2>>,
+    pub developer_3d: Vec<Line<Vec3>>,
+    attachments: HashMap<(RenderViewId, Entity), Option<Affine2>>,
+}
+
+impl DebugDrawSnapshot {
+    pub fn extract(
+        world: &World,
+        frame: &RenderFramePacket,
+        gpu_epoch: u64,
+    ) -> FrozenDebugDrawFrame {
+        let generated = world.get_resource::<DeveloperDebugGeometry>();
+        let mut snapshot = Self {
+            frame: frame.clone(),
+            two_d: world
+                .get_resource::<DebugDraw2d>()
+                .map(|queue| queue.lines.clone())
+                .unwrap_or_default(),
+            three_d: world
+                .get_resource::<DebugDraw3d>()
+                .map(|queue| queue.lines.clone())
+                .unwrap_or_default(),
+            developer_2d: generated
+                .map(|draw| draw.two_d.lines.clone())
+                .unwrap_or_default(),
+            developer_3d: generated
+                .map(|draw| draw.three_d.lines.clone())
+                .unwrap_or_default(),
+            attachments: HashMap::new(),
+        };
+        if let Some(resolve) = world.get_resource::<ViewEntityTransform2d>() {
+            for entity in snapshot
+                .two_d
+                .iter()
+                .chain(&snapshot.developer_2d)
+                .filter_map(|line| line.entity)
+            {
+                for view in frame
+                    .composited_views()
+                    .iter()
+                    .filter(|view| view.mapping_2d().is_some())
+                {
+                    snapshot
+                        .attachments
+                        .entry((view.id, entity))
+                        .or_insert_with(|| resolve.0(world, entity, view));
+                }
+            }
+        }
+        frame.freeze_feature(snapshot, gpu_epoch)
+    }
+
+    /// Resolve an entity-local line using the transform captured for this specific view.
+    pub fn attachment(&self, view: RenderViewId, entity: Entity) -> Option<Affine2> {
+        self.attachments.get(&(view, entity)).copied().flatten()
+    }
+}
 
 /// Bounded debug geometry queue. Colors are linear sRGB with straight alpha.
 /// Color channels are clamped to the unit interval. Empty or invalid segments are skipped.

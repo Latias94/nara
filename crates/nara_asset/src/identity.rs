@@ -16,12 +16,6 @@ pub struct AssetHandleId(u64);
 
 impl AssetHandleId {
     #[must_use]
-    #[cfg(test)]
-    pub(crate) const fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    #[must_use]
     pub const fn raw(self) -> u64 {
         self.0
     }

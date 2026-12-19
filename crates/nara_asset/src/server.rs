@@ -510,13 +510,6 @@ impl AssetServer {
     }
 
     #[must_use]
-    #[cfg(test)]
-    pub(crate) fn id_for_stable_id(&self, stable_id: AssetId) -> Option<AssetHandleId> {
-        let primary = AssetProductRef::primary(stable_id);
-        self.products.get(&primary).copied()
-    }
-
-    #[must_use]
     pub fn path(&self, id: AssetHandleId) -> Option<&AssetSourcePath> {
         self.reverse_paths.get(&id)
     }
@@ -634,31 +627,3 @@ impl AssetServer {
 #[cfg(test)]
 #[path = "../tests/unit/asset_server.rs"]
 mod tests;
-
-#[test]
-fn retiring_procedural_assets_releases_claims_and_tombstones() {
-    let mut server = AssetServer::new();
-    let mut states = crate::AssetStates::new();
-    let mut events = crate::AssetEvents::new();
-    let mut assets = crate::Assets::default();
-    for i in 0..10_000u32 {
-        let handle = server.reserve_anonymous().unwrap();
-        assets
-            .commit_loaded(handle, i, &mut states, &mut events)
-            .unwrap();
-        if i % 2 == 0 {
-            assets
-                .remove_with_state(handle, &mut states, &mut events)
-                .unwrap();
-            assert!(server.get_handle::<u32>(handle.id()).is_some());
-        }
-        assert_eq!(
-            assets
-                .retire(handle, &mut server, &mut states, &mut events)
-                .unwrap(),
-            (i % 2 != 0).then_some(i)
-        );
-        assert!(server.type_claims.is_empty());
-        assert!(states.is_empty());
-    }
-}

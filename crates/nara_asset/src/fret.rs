@@ -12,6 +12,7 @@ mod cooked;
 #[cfg(feature = "runtime")]
 mod loader;
 #[cfg(test)]
+#[path = "../tests/unit/fret.rs"]
 mod tests;
 
 pub use atlas::{FretAtlasAsset, FretAtlasPage, FretAtlasSprite};

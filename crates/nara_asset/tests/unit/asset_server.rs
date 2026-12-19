@@ -8,6 +8,14 @@ use crate::{AssetPathScope, AssetRef, AssetRefError, AssetRefExt, AssetSourceKin
 mod fixtures;
 use fixtures::{auxiliary, product, source_record};
 
+impl AssetServer {
+    #[must_use]
+    pub(crate) fn id_for_stable_id(&self, stable_id: AssetId) -> Option<AssetHandleId> {
+        let primary = AssetProductRef::primary(stable_id);
+        self.products.get(&primary).copied()
+    }
+}
+
 #[test]
 fn unknown_products_and_wrong_types_leave_the_catalogue_unchanged() {
     let mut server = AssetServer::new();
@@ -244,4 +252,32 @@ fn product_identity_does_not_imply_asset_residency() {
         Some("prepared by the concrete owner")
     );
     assert_eq!(server, baseline);
+}
+
+#[test]
+fn retiring_procedural_assets_releases_claims_and_tombstones() {
+    let mut server = AssetServer::new();
+    let mut states = crate::AssetStates::new();
+    let mut events = crate::AssetEvents::new();
+    let mut assets = crate::Assets::default();
+    for i in 0..10_000u32 {
+        let handle = server.reserve_anonymous().unwrap();
+        assets
+            .commit_loaded(handle, i, &mut states, &mut events)
+            .unwrap();
+        if i % 2 == 0 {
+            assets
+                .remove_with_state(handle, &mut states, &mut events)
+                .unwrap();
+            assert!(server.get_handle::<u32>(handle.id()).is_some());
+        }
+        assert_eq!(
+            assets
+                .retire(handle, &mut server, &mut states, &mut events)
+                .unwrap(),
+            (i % 2 != 0).then_some(i)
+        );
+        assert!(server.type_claims.is_empty());
+        assert!(states.is_empty());
+    }
 }

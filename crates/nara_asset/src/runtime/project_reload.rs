@@ -793,18 +793,6 @@ impl ReloadCandidates {
     }
 }
 
-#[cfg(test)]
-pub(super) fn refresh_project_import(
-    world: &mut World,
-    source: &RuntimeAssetSource,
-    id: AssetId,
-) -> Result<(), AssetLoadError> {
-    if let Some(reload) = ProjectReload::observe(world, source, id) {
-        reload.prepare(source).publish(world).unwrap_or(Ok(()))?;
-    }
-    Ok(())
-}
-
 fn record_project_reload_failure(world: &mut World, handle: AssetHandleId, message: &str) {
     world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
         if matches!(states.state(handle).map(|state| state.load_state()), Some(LoadState::Failed { message: previous }) if previous == message) {

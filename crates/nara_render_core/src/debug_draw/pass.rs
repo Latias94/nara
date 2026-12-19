@@ -5,18 +5,14 @@ use nara_core::Vec4;
 use nara_ecs::World;
 
 use crate::{
-    RenderFramePacket, ViewLoadOp, ViewMapping, ViewportRect,
-    gpu::{
-        DeveloperDebugGeometry, RenderPass, RenderPassContext, RenderPassRegistry, WgpuRenderError,
-        wgpu,
-    },
+    RenderFramePacket, ViewMapping, ViewportRect,
+    gpu::{RenderPass, RenderPassContext, RenderPassRegistry, WgpuRenderError, wgpu},
     graph::{GraphError, PassId},
     shader::builtin::DEBUG_LINES,
-    view::ViewEntityTransform2d,
 };
 
 use super::{
-    DebugDraw2d, DebugDraw3d, Line,
+    DebugDrawSnapshot, FrozenDebugDrawFrame, Line,
     projection::{OverlayViewport, clip_line},
 };
 
@@ -39,7 +35,7 @@ pub(super) struct ViewDraw {
 /// A capture survives [`RenderPass::begin_frame`] and is consumed when the overlay executes.
 #[derive(Default)]
 pub struct DebugDrawPass {
-    prepared_for: Option<RenderFramePacket>,
+    prepared_for: Option<FrozenDebugDrawFrame>,
     pub(super) vertices: Vec<Vertex>,
     pub(super) draws: Vec<ViewDraw>,
     device: Option<wgpu::Device>,
@@ -57,34 +53,15 @@ impl DebugDrawPass {
 
 impl RenderPass for DebugDrawPass {
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.prepared_for = None;
-        self.vertices.clear();
-        self.draws.clear();
-        let lines_2d = world
-            .get_resource::<DebugDraw2d>()
-            .map_or(&[][..], DebugDraw2d::lines);
-        let lines_3d = world
-            .get_resource::<DebugDraw3d>()
-            .map_or(&[][..], DebugDraw3d::lines);
-        self.project(Some(world), frame, lines_2d, lines_3d);
-        if let Some(generated) = world.get_resource::<DeveloperDebugGeometry>() {
-            self.project(
-                Some(world),
-                frame,
-                generated.two_d.lines(),
-                generated.three_d.lines(),
-            );
-        }
-        if !self.draws.is_empty() {
-            self.prepared_for = Some(frame.clone());
-        }
+        let epoch = frame.gpu_epoch().map_or(0, |epoch| epoch.get());
+        self.prepare_frozen(DebugDrawSnapshot::extract(world, frame, epoch));
     }
 
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         if !self
             .prepared_for
             .take()
-            .is_some_and(|prepared| prepared.matches_prepared(context.frame))
+            .is_some_and(|prepared| context.accepts_overlay(&prepared, &prepared.snapshot().frame))
         {
             self.vertices.clear();
             self.draws.clear();
@@ -135,9 +112,28 @@ impl RenderPass for DebugDrawPass {
 }
 
 impl DebugDrawPass {
+    pub fn prepare_frozen(&mut self, frozen: FrozenDebugDrawFrame) {
+        self.vertices.clear();
+        self.draws.clear();
+        let snapshot = frozen.snapshot();
+        self.project(
+            Some(snapshot),
+            &snapshot.frame,
+            &snapshot.two_d,
+            &snapshot.three_d,
+        );
+        self.project(
+            Some(snapshot),
+            &snapshot.frame,
+            &snapshot.developer_2d,
+            &snapshot.developer_3d,
+        );
+        self.prepared_for = (!self.draws.is_empty()).then_some(frozen);
+    }
+
     fn project(
         &mut self,
-        world: Option<&World>,
+        snapshot: Option<&DebugDrawSnapshot>,
         frame: &RenderFramePacket,
         lines_2d: &[Line<nara_core::Vec2>],
         lines_3d: &[Line<nara_core::Vec3>],
@@ -145,14 +141,7 @@ impl DebugDrawPass {
         if lines_2d.is_empty() && lines_3d.is_empty() {
             return;
         }
-        let attachments =
-            world.and_then(|world| Some((world, world.get_resource::<ViewEntityTransform2d>()?)));
-        let views = frame.views();
-        let first = views
-            .iter()
-            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
-            .unwrap_or(0);
-        for view in &views[first..] {
+        for view in frame.composited_views() {
             let Some(viewport) =
                 OverlayViewport::new(view.viewport, frame.world_canvas(), frame.target().extent())
             else {
@@ -164,8 +153,7 @@ impl DebugDrawPass {
                     project_lines(lines_2d, &viewport, &mut self.vertices, |line| {
                         let mut points = line.points;
                         if let Some(entity) = line.entity {
-                            let (world, resolver) = attachments?;
-                            let transform = resolver.0(world, entity, view)?;
+                            let transform = snapshot?.attachment(view.id, entity)?;
                             points = points.map(|point| transform.transform_point2(point));
                         }
                         Some(

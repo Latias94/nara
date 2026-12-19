@@ -150,29 +150,63 @@ impl PartialEq for RecordedFrameImages {
 
 /// A presentation lease that expires when its submitting GPU epoch is retired.
 #[derive(Clone, Debug)]
-pub struct PresentationEpoch(Weak<AtomicBool>);
+pub struct PresentationEpoch {
+    unavailable: Weak<AtomicBool>,
+    gpu_epoch: Option<NonZeroU64>,
+}
 
 impl PartialEq for PresentationEpoch {
     fn eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
+        self.unavailable.ptr_eq(&other.unavailable) && self.gpu_epoch == other.gpu_epoch
     }
 }
 
 impl PresentationEpoch {
     #[must_use]
     pub const fn new(unavailable: Weak<AtomicBool>) -> Self {
-        Self(unavailable)
+        Self {
+            unavailable,
+            gpu_epoch: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_gpu_epoch(mut self, epoch: NonZeroU64) -> Self {
+        self.gpu_epoch = Some(epoch);
+        self
     }
 
     #[must_use]
     pub fn is_live(&self) -> bool {
-        self.0
+        self.unavailable
             .upgrade()
             .is_some_and(|signal| !signal.load(Ordering::Acquire))
     }
 }
 
 impl RenderFramePacket {
+    /// Device generation for submitted packets. Manual CPU preparation precedes device binding.
+    pub fn gpu_epoch(&self) -> Option<NonZeroU64> {
+        self.presentation_epoch.as_ref()?.gpu_epoch
+    }
+
+    /// Bind owned feature data to this packet's producer, submission and physical size.
+    pub fn freeze_feature<T>(&self, snapshot: T, gpu_epoch: u64) -> crate::FrozenFeatureFrame<T> {
+        let generation = match self.source_generation.0 {
+            RenderFrameSourceKind::Runtime(generation) => generation.get(),
+            RenderFrameSourceKind::Independent(generation) => generation,
+        };
+        let extent = self.target.extent();
+        crate::FrozenFeatureFrame::new(
+            snapshot,
+            self.frame_index,
+            generation,
+            self.submission_id.map_or(0, NonZeroU64::get),
+            [extent.width, extent.height],
+            gpu_epoch,
+        )
+    }
+
     /// Matches the destination and projection captured during pass preparation.
     #[must_use]
     pub fn matches_prepared(&self, other: &Self) -> bool {
@@ -256,6 +290,16 @@ impl RenderFramePacket {
     #[must_use]
     pub fn views(&self) -> &[ExtractedView] {
         &self.views
+    }
+
+    /// Cameras whose contributions survive the final full-target clear.
+    pub fn composited_views(&self) -> &[ExtractedView] {
+        let first = self
+            .views
+            .iter()
+            .rposition(|view| matches!(view.load, ViewLoadOp::Clear(_)))
+            .unwrap_or(0);
+        &self.views[first..]
     }
 
     pub fn shared_views(&self) -> Arc<[ExtractedView]> {

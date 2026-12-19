@@ -342,4 +342,5 @@ where
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/authoring_refs.rs"]
 mod tests;

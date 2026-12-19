@@ -3,6 +3,140 @@ use nara_core::{Mat4, camera::rh::proj::directx};
 use super::*;
 
 #[test]
+fn frozen_overlay_keeps_queues_camera_and_view_attachments_after_world_edits() {
+    use crate::{
+        Extent2d, ExtractedView, ExtractedViews, FrozenTargetOutcome, RenderFrameSourceGeneration,
+        RenderImage2d, RenderImagePacket, RenderTarget, TargetInvalidationReason, ViewLoadOp,
+        ViewMapping2d, ViewportRect, build_image_render_frame_packet,
+    };
+    use nara_core::Mat3;
+
+    #[derive(nara_ecs::Component)]
+    struct Pose(Vec2);
+
+    let mut world = World::new();
+    let camera = world.spawn(Pose(Vec2::new(1.5, -2.25))).id();
+    let anchor = world.spawn(Pose(Vec2::new(-3.0, 4.0))).id();
+    world.insert_resource(ViewEntityTransform2d(|world, entity, _| {
+        Some(Affine2::from_translation(world.get::<Pose>(entity)?.0))
+    }));
+    let mut queue = DebugDraw2d::default();
+    let points = [Vec2::new(-0.0, 1.25), Vec2::new(2.5, -3.0)];
+    queue.line_attached(
+        anchor,
+        points[0],
+        points[1],
+        Color::rgba(1.0, 0.5, 0.25, 0.5),
+    );
+    world.insert_resource(queue);
+    let mut generated = DeveloperDebugGeometry::default();
+    generated.three_d.line(Vec3::X, Vec3::Y, Color::BLACK);
+    world.insert_resource(generated);
+
+    let extent = Extent2d::new(128, 64).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let target = RenderImage2d::allocate_handle().unwrap();
+    let mapping = ViewMapping2d::orthographic(
+        Mat3::from_translation(world.get::<Pose>(camera).unwrap().0),
+        8.0,
+        viewport,
+    )
+    .unwrap();
+    let view = ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(target),
+        viewport,
+        mapping: mapping.into(),
+        order: 0,
+        load: ViewLoadOp::Clear(Color::BLACK),
+    };
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    world.insert_resource(views);
+    let mut frame = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        17,
+        world.resource::<ExtractedViews>(),
+        RenderImagePacket::new(target, extent).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let epoch = std::num::NonZeroU64::new(7).unwrap();
+    frame.set_submission(
+        std::num::NonZeroU64::new(23).unwrap(),
+        crate::frame::PresentationEpoch::new(std::sync::Weak::new()).with_gpu_epoch(epoch),
+    );
+    let frozen = DebugDrawSnapshot::extract(&world, &frame, frame.gpu_epoch().unwrap().get());
+    world.resource_mut::<DebugDraw2d>().clear();
+    world
+        .resource_mut::<DeveloperDebugGeometry>()
+        .three_d
+        .clear();
+    world.get_mut::<Pose>(camera).unwrap().0 = Vec2::splat(90.0);
+    world.resource_mut::<ExtractedViews>().clear();
+    assert!(world.despawn(anchor));
+    assert!(world.despawn(camera));
+
+    let snapshot = frozen.snapshot();
+    assert!(std::ptr::eq(snapshot, frozen.clone().snapshot()));
+    assert_eq!(frozen.frame_index(), 17);
+    assert_ne!(frozen.source_generation(), 0);
+    assert_eq!(frozen.presentation_stamp(), 23);
+    assert_eq!(frozen.gpu_epoch(), 7);
+    assert_eq!(snapshot.two_d.len(), 1);
+    let line = snapshot.two_d[0];
+    let bits = |point: Vec2| point.to_array().map(f32::to_bits);
+    assert_eq!(line.points.map(bits), points.map(bits));
+    assert_eq!(
+        line.color.map(f32::to_bits),
+        [0.5_f32, 0.25, 0.125, 0.5].map(f32::to_bits)
+    );
+    assert_eq!(line.entity, Some(anchor));
+    assert_eq!(
+        snapshot.attachment(view.id, anchor).unwrap().translation,
+        Vec2::new(-3.0, 4.0)
+    );
+    assert_eq!(snapshot.developer_3d.len(), 1);
+    let generated = snapshot.developer_3d[0];
+    let bits = |point: Vec3| point.to_array().map(f32::to_bits);
+    assert_eq!(generated.points.map(bits), [Vec3::X, Vec3::Y].map(bits));
+    assert_eq!(
+        generated.color.map(f32::to_bits),
+        [0.0_f32, 0.0, 0.0, 1.0].map(f32::to_bits)
+    );
+    let captured = snapshot.frame.views()[0];
+    assert_eq!(captured.camera_entity, camera);
+    let matrices = |mapping: ViewMapping2d| {
+        [
+            mapping.world_to_clip_matrix(),
+            mapping.clip_to_world_matrix(),
+        ]
+        .map(|matrix| matrix.to_cols_array().map(f32::to_bits))
+    };
+    assert_eq!(matrices(captured.mapping_2d().unwrap()), matrices(mapping));
+    assert!(frozen.is_valid_for([128, 64], 7));
+    assert_eq!(
+        frozen.target_outcome([128, 64], 7),
+        FrozenTargetOutcome::Valid
+    );
+    assert_eq!(
+        frozen.target_outcome([129, 64], 7),
+        FrozenTargetOutcome::Cancelled(TargetInvalidationReason::SizeChanged {
+            extracted: [128, 64],
+            current: [129, 64]
+        })
+    );
+    assert_eq!(
+        frozen.target_outcome([128, 64], 8),
+        FrozenTargetOutcome::Cancelled(TargetInvalidationReason::DeviceEpochMismatch {
+            extracted: 7,
+            current: 8
+        })
+    );
+}
+
+#[test]
 fn grids_are_centered_or_corner_anchored_and_bounded() {
     let mut flat = DebugDraw2d::default();
     flat.grid(Vec2::ONE, 2., 3, 2, Color::WHITE);
