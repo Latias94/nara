@@ -25,6 +25,21 @@ pub struct TideportCamera {
     pub pitch: f32,
 }
 
+pub fn apply_quality(world: &mut World, tier: RenderQualityTier) {
+    let filter = match tier {
+        RenderQualityTier::Low | RenderQualityTier::Medium => ShadowFilterMode::Pcf,
+        RenderQualityTier::High | RenderQualityTier::Ultra => ShadowFilterMode::Pcss {
+            light_angular_radius: 0.009,
+            pcss_penumbra_scale: 1.5,
+        },
+    };
+    world
+        .resource_mut::<crate::simulation::TideportSimulation>()
+        .quality_tier = tier;
+    world.insert_resource(tier);
+    world.insert_resource(filter);
+}
+
 pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<TideportWorld> {
     let wind = world
         .spawn((
@@ -95,8 +110,9 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
         raining: false,
     });
     let mut coast = Model::default();
+    let mut stonework = Stonework::default();
     for side in [-1.0, 1.0] {
-        island(&mut coast, side);
+        island(&mut coast, &mut stonework, side);
     }
     // Distant pine-covered skerries frame the open shipping lane.
     for (x, z, w, h) in [
@@ -110,7 +126,7 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
             let t = (i as f32 - 3.0) / 3.0;
             let height = h * (1.0 - t.abs() * 0.6);
             let center = Vec3::new(x + t * w * 0.39, -1.0, z + i as f32 % 3.0);
-            coast.faceted.push(piece(
+            stonework.rocks.push(piece(
                 center,
                 Vec3::new(0.44 * w, height * 2.0, 25.0),
                 Vec3::new(0.06, 0.18, 0.18),
@@ -125,7 +141,8 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
         }
     }
     lighthouse(world, &mut coast)?;
-    coast.spawn(world, "Tideport archipelago")?;
+    let root = coast.spawn(world, "Tideport archipelago")?;
+    stonework.spawn(world, root)?;
 
     let camera_pose = Transform3d::from_translation(Vec3::new(0.0, 94.0, 112.0))
         .try_looking_at(Vec3::new(0.0, 0.0, 0.0), Vec3::Y)
@@ -156,6 +173,7 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
         .id();
 
     install_navigation(world)?;
+    apply_quality(world, RenderQualityTier::High);
     let handles = TideportWorld {
         rain: spawn_rain(world)?,
         water,
@@ -313,7 +331,46 @@ impl Model {
     }
 }
 
-fn island(model: &mut Model, side: f32) {
+// Keep the world-space finish off the grass caps, tree crowns and pier fittings
+// that share these primitives. Rain only replaces the base material.
+#[derive(Default)]
+struct Stonework {
+    cliffs: Vec<MultiMesh3dInstance>,
+    foundations: Vec<MultiMesh3dInstance>,
+    rocks: Vec<MultiMesh3dInstance>,
+}
+
+impl Stonework {
+    fn spawn(self, world: &mut World, root: Entity) -> DemoResult {
+        let surface = StandardMaterial3d {
+            triplanar_scale: 0.35,
+            triplanar_sharpness: 6.0,
+            detail_uv_scale: 4.0,
+            detail_albedo_strength: 0.14,
+            detail_roughness_strength: 0.18,
+            detail_normal_strength: 0.22,
+        };
+        let dry = world.resource::<HarborPaint>().dry.clone();
+        for (parts, mesh) in [
+            (self.cliffs, geometry::cylinder(0.5, 1.0, 20)?),
+            (self.foundations, geometry::cuboid(Vec3::ONE)?),
+            (self.rocks, geometry::icosphere(0.5, 1)?),
+        ] {
+            let batch = world
+                .spawn((
+                    ChildOf(root),
+                    MultiMesh3d::from_mesh(mesh, MultiMesh3dInstances::new(parts)?),
+                    dry.clone(),
+                    surface,
+                ))
+                .id();
+            world.resource_mut::<HarborPaint>().batches.push(batch);
+        }
+        Ok(())
+    }
+}
+
+fn island(model: &mut Model, stonework: &mut Stonework, side: f32) {
     let stone = Vec3::new(0.115, 0.155, 0.18);
     let grass = if side < 0.0 {
         Vec3::new(0.40, 0.58, 0.15)
@@ -330,14 +387,24 @@ fn island(model: &mut Model, side: f32) {
         (105.0, -41.0, 12.0, 14.0, 0.6),
         (86.0, 38.0, 15.0, 11.0, 0.28),
     ] {
-        model.round(at(x, -1.4 + h * 0.5, z), Vec3::new(w, 4.2 + h, d), stone);
+        stonework.cliffs.push(piece(
+            at(x, -1.4 + h * 0.5, z),
+            Vec3::new(w, 4.2 + h, d),
+            stone,
+            Quat::IDENTITY,
+        ));
         model.round(
             at(x, 0.91 + h, z),
             Vec3::new(w - 1.2, 0.48, d - 1.2),
             grass * (1.0 - h * 0.11),
         );
     }
-    model.block(at(28.0, -1.3, 0.0), Vec3::new(20.0, 4.3, 48.0), stone);
+    stonework.foundations.push(piece(
+        at(28.0, -1.3, 0.0),
+        Vec3::new(20.0, 4.3, 48.0),
+        stone,
+        Quat::IDENTITY,
+    ));
     model.block(at(30.0, 0.99, 0.0), Vec3::new(17.0, 0.30, 47.0), grass);
     for i in -8..8 {
         model.block(
@@ -389,14 +456,19 @@ fn island(model: &mut Model, side: f32) {
             model.round(p + Vec3::Y * 3.35, Vec3::new(0.9, 0.15, 0.9), INK);
         }
     }
-    model.block(at(49.0, 1.53, 0.0), Vec3::new(62.0, 1.19, 5.0), stone);
+    stonework.foundations.push(piece(
+        at(49.0, 1.53, 0.0),
+        Vec3::new(62.0, 1.19, 5.0),
+        stone,
+        Quat::IDENTITY,
+    ));
     model.rails(at(49.0, 1.8, 0.0), 62.0);
     // Group rough breakwater stones along the exposed headland.
     for i in 0..32 {
         let a = i as f32 * 0.09 + 0.14;
         let d = 1.6 + (i * 17 % 9) as f32 * 0.27;
         let p = at(49.0 + 27.0 * a.cos(), 0.05, 26.0 + 17.0 * a.sin());
-        model.faceted.push(piece(
+        stonework.rocks.push(piece(
             p,
             Vec3::new(d, d * 0.92, d * 1.26),
             stone * (1.0 + d * 0.28),

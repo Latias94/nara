@@ -209,7 +209,7 @@ fn passenger_ferry(world: &mut World) -> DemoResult<Entity> {
     ship.spawn(world, "Passenger ferry")
 }
 
-pub fn spawn(world: &mut World, _: &TideportWorld) -> DemoResult {
+pub fn install_routes(world: &mut World) -> DemoResult {
     let train = Spline3d::try_catmull_rom(
         [Vec3::new(-76.0, 2.45, 0.0), Vec3::new(76.0, 2.45, 0.0)],
         CatmullRomKind::Chordal,
@@ -223,6 +223,11 @@ pub fn spawn(world: &mut World, _: &TideportWorld) -> DemoResult {
     world.insert_resource(TransitRoutes { train, ferry });
     // Leave enough approach track for both coaches at time zero.
     world.resource_mut::<TideportSimulation>().train.distance = 2.0 * CAR_SPACING;
+    Ok(())
+}
+
+pub fn spawn(world: &mut World, _: &TideportWorld) -> DemoResult {
+    install_routes(world)?;
     let bridge = [leaf(world, 1.0)?, leaf(world, -1.0)?];
     let signals = towers(world)?;
     let train = [
