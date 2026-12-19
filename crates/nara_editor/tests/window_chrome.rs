@@ -1,4 +1,4 @@
-use fret_host::HostSession;
+use fret_host::{HostSession, session::SurfaceCoordinates};
 use nara_editor::{
     app::EditorApp,
     blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack},
@@ -12,7 +12,7 @@ fn registered_window_chrome_survives_five_pane_workspace_restore() {
         let mut text = editor_text_cache(false);
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::empty();
-        let (_app, surfaces) = EditorApp::build(
+        let (app, surfaces) = EditorApp::build(
             compile_editor_blueprint().unwrap(),
             &mut text,
             wgpu::Instance::new(descriptor),
@@ -27,6 +27,26 @@ fn registered_window_chrome_survives_five_pane_workspace_restore() {
             .unwrap();
         *host.text_cache_mut() = text;
         docking::install_workspace(&mut host, None).unwrap();
+        host.present_dock_layout(&app, SurfaceCoordinates::new([1440, 900], 1., 1.))
+            .unwrap();
+        let config = host.dock_layout_config().unwrap();
+        assert_eq!(config.surface_padding, dockspace::EdgeInsets::uniform(6.));
+        assert_eq!(
+            (
+                config.pane_gap,
+                config.splitter_thickness,
+                config.splitter_hit_extent
+            ),
+            (6., 1., 8.)
+        );
+        for (id, _, _) in docking::ALL_PANES {
+            assert!(host.dock_tab_decoration(id).unwrap().icon().is_some());
+            assert!(host.surface(id).unwrap().store.icon("nara.brand").is_some());
+        }
+        assert_eq!(
+            host.dock_tabs_node(docking::ASSETS),
+            host.dock_tabs_node(docking::CONSOLE)
+        );
         let bytes = host.snapshot_workspace().unwrap();
         let (dock, _, _) = docking::validate_document_json(&bytes).unwrap();
         assert_eq!(dock.all_items().len(), 5);

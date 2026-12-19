@@ -12,7 +12,10 @@ use fret_dockspace::SolvedSurface;
 use fret_host::{
     CloseDecision, ClosePlan, CloseReason, DeviceErrorState, FrameRequests, HostApp, HostCommand,
     HostWindowId, SharedGpuConfig, SharedGpuContext, SurfaceId, SurfaceRole,
-    session::{ClipboardService, HostEvent, HostEventProxy, HostedSurface, RedrawPolicy},
+    session::{
+        ClipboardService, DockChromeTheme, HeaderActionId, HostEvent, HostEventProxy,
+        HostedSurface, RedrawPolicy,
+    },
 };
 use fret_render::UiSurface;
 use fret_wgpu::{BackdropSource, FrameStats, PassTargetKey, UiRenderPass};
@@ -136,6 +139,7 @@ pub struct EditorApp {
     viewport_node: NodeId,
     pub dock_items: Option<PaneItems>,
     last_dock_surface: Option<SolvedSurface>,
+    window_maximized: bool,
     inspector_floating: bool,
     rename_requested: bool,
     console_floating: bool,
@@ -301,6 +305,7 @@ impl EditorApp {
             viewport_node,
             dock_items: None,
             last_dock_surface: None,
+            window_maximized: false,
             inspector_floating: false,
             rename_requested: false,
             console_floating: false,
@@ -567,11 +572,15 @@ impl HostApp for EditorApp {
     }
 
     fn ready(&mut self, proxy: HostEventProxy) {
+        // A completion must also wake a detached Assets pane when Scene is hidden.
+        let thumbnails = proxy.clone();
+        self.assets_panel.set_thumbnail_wake(Arc::new(move || {
+            let _ = thumbnails.send_event(HostEvent::Commands(vec![HostCommand::Redraw(ASSETS)]));
+        }));
         self.proxy = Some(proxy);
         if let Some(wake) = self.make_wake()
             && let Some(ws) = &mut self.workspace
         {
-            self.assets_panel.set_thumbnail_wake(Arc::clone(&wake));
             ws.set_wake(wake);
         }
     }
@@ -687,11 +696,68 @@ impl HostApp for EditorApp {
     }
 
     fn pane_title(&self, id: SurfaceId) -> Option<&str> {
-        let dirty = self
-            .workspace
-            .as_ref()
-            .is_some_and(Workspace::has_dirty_documents);
-        docking::pane_title(id, dirty)
+        if id == SCENE
+            && let Some(ws) = &self.workspace
+        {
+            return Some(
+                ws.session()
+                    .document()
+                    .path()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&ws.active_tab().title),
+            );
+        }
+        docking::ALL_PANES
+            .iter()
+            .find_map(|&(pane, _, title)| (pane == id).then_some(title))
+    }
+
+    fn dock_chrome_theme(&self) -> Option<DockChromeTheme> {
+        let mut theme = docking::chrome_theme();
+        if !self.scene_dirty() {
+            theme.dirty_indicator = Some(fret_render::Color::TRANSPARENT);
+        }
+        Some(theme)
+    }
+
+    fn on_dock_header_action(&mut self, group: dockspace::NodeId, action: HeaderActionId) {
+        let (Some(items), Some(surface)) = (self.dock_items, &self.last_dock_surface) else {
+            return;
+        };
+        let Some(tabs) = surface.layout().all_tabs().find(|tabs| tabs.node == group) else {
+            return;
+        };
+        let contains = |item| tabs.members.iter().any(|m| m.item == Some(item));
+        let mut commands = Vec::new();
+        match action {
+            HeaderActionId::Pin if contains(items.inspector) => {
+                let Some(ws) = &self.workspace else { return };
+                if !self.inspector_panel.pinned && ws.session().selection().entities().is_empty() {
+                    return;
+                }
+                self.inspector_panel.toggle_pin(ws.session());
+                self.dirty_panes |= PANE_BIT_INSPECTOR;
+                commands.push(HostCommand::Redraw(INSPECTOR));
+            }
+            HeaderActionId::Float => {
+                let selected = tabs.selected.and_then(|key| key.item());
+                let command = if contains(items.console)
+                    && (selected == Some(items.console) || !contains(items.inspector))
+                {
+                    CMD_FLOAT_CONSOLE
+                } else if contains(items.inspector) {
+                    CMD_FLOAT_INSPECTOR
+                } else {
+                    return;
+                };
+                self.execute_command(command, &mut commands);
+            }
+            _ => return,
+        }
+        if let Some(proxy) = &self.proxy {
+            let _ = proxy.send_event(HostEvent::Commands(commands));
+        }
     }
 
     fn surface_role(&self, id: SurfaceId) -> SurfaceRole {
@@ -751,8 +817,7 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_bool(store, "nara.stage.has_base", false);
     set_str(store, "nara.scene.shading", "Lit");
     set_bool(store, "nara.scene.can_shade", false);
-    set_str(store, "nara.scene.hud_badge", "2D · Move");
-    set_str(store, "nara.scene.hud_camera", "");
+    set_bool(store, "nara.window.macos", cfg!(target_os = "macos"));
     set_str(store, "nara.status.text", "Ready");
     set_str(store, "nara.status.metric", "0 selected");
     set_bool(store, "nara.palette.open", false);

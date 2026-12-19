@@ -140,7 +140,7 @@ component AssetActions() {
 component AssetCard(asset: AssetTileItem) {
     col(key: "tile", item_key: asset.id, selected: asset.selected, focusable: true,
         a11y_role: .button, a11y_label: asset.label, draggable: true, drag_kind: assets_drag_kind,
-        drag_handle: asset.id, drag_preview: "self", w: 112dp, h: 122dp, radius: 6dp,
+        drag_handle: asset.id, drag_preview: "self", w: 112dp, h: 100vh < 190dp ? 94dp : 120dp, radius: 6dp,
         pad: 4dp, gap: 3dp, overflow: .clip, bg: $Studio.surface.section,
         border: { width: 1px, color: $Studio.border.subtle }) {
         on click => emit assets_select(asset.id)
@@ -151,10 +151,10 @@ component AssetCard(asset: AssetTileItem) {
             bg: $Studio.accent.subtle
         }
         when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
-        row(w: .fill, h: 74dp, align_x: .center, align_y: .center, hit: .none,
+        row(w: .fill, h: 1fr, align_x: .center, align_y: .center, hit: .none,
             bg: $Studio.surface.input, radius: 4dp) {
             if asset.dimensions != "" {
-                viewport(key: "asset-thumbnail", interactive: false, w: 64dp, h: 64dp,
+                viewport(key: "asset-thumbnail", interactive: false, w: 64dp, h: 100vh < 190dp ? 46dp : 64dp,
                     fit: .contain, hit: .none, a11y_label: asset.path)
             } else {
                 Icon(

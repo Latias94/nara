@@ -155,12 +155,9 @@ impl Worker {
         completed
     }
 
-    #[cfg(test)]
-    pub fn wait_for_batch(&mut self) -> Vec<Completion> {
+    pub fn wait_for_batch(&mut self) -> Result<Vec<Completion>, mpsc::RecvError> {
         let count = std::mem::take(&mut self.outstanding);
-        let batch = (0..count)
-            .map(|_| self.results.recv().expect("thumbnail worker exited"))
-            .collect();
+        let batch = (0..count).map(|_| self.results.recv()).collect();
         self.ready.store(false, Ordering::Release);
         batch
     }

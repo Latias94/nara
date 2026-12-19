@@ -409,12 +409,22 @@ fn history_jumps_between_document_states() {
         let (project, _ws) = fixture();
         let mut ui = Workbench::new(project.path());
         let before = ui.document().clone();
+        let title = ui.app.pane_title(SCENE).unwrap().to_owned();
         ui.command(CMD_CREATE_ENTITY);
+        assert_eq!(ui.app.pane_title(SCENE), Some(title.as_str()));
+        assert_eq!(
+            ui.app.dock_chrome_theme().unwrap().dirty_indicator,
+            docking::chrome_theme().dirty_indicator
+        );
         ui.command(CMD_CREATE_ENTITY);
         let second = ui.document().clone();
         ui.command(CMD_CREATE_ENTITY);
         assert_eq!(ui.workspace().session().history_window(2).1, 2);
         ui.jump_history(-3);
+        assert_eq!(
+            ui.app.dock_chrome_theme().unwrap().dirty_indicator,
+            Some(fret_render::Color::TRANSPARENT)
+        );
         assert_eq!(ui.document().entities, before.entities);
         assert!(!ui.workspace().session().is_dirty());
         assert!(ui.workspace().session().selection().entities().is_empty());

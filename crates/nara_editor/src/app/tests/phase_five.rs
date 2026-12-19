@@ -40,7 +40,10 @@ impl Workbench {
         let ui = &mut self.assets;
         let ws = self.app.workspace.as_ref().unwrap();
         self.app.assets_panel.sync(&mut ui.store, ws, true);
-        self.app.assets_panel.flush_thumbnails(&mut ui.store, ws);
+        self.app
+            .assets_panel
+            .flush_thumbnails(&mut ui.store, ws)
+            .unwrap();
         let input = SurfaceFrameInput::new(ui.root, ViewportMetrics::new([1100., 420.]), 1., 0.);
         ui.step_with_app(ASSETS, input, &mut self.text, &mut self.app)
             .unwrap();

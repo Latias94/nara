@@ -80,6 +80,12 @@ impl EditorApp {
         set_str(store, "nara.live.post_play_summary", &ws.post_play_summary);
     }
 
+    pub(super) fn scene_dirty(&self) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|ws| ws.session().is_dirty() || self.inspector_panel.has_drafts())
+    }
+
     pub(super) fn sync_chrome(&self, id: SurfaceId, store: &mut DataStore) {
         self.sync_shared_bindings(store);
         if id == HEADER {
@@ -135,17 +141,22 @@ impl EditorApp {
             if ws.session().has_autosave_recovery() {
                 status = "Autosave available · Recover or discard in Command Palette".into();
             }
-            let dirty = if ws.session().is_dirty() { " *" } else { "" };
+            let sel_len = ws.session().selection().entities().len();
+            let dirty = if self.scene_dirty() { " *" } else { "" };
             set_str(
                 store,
                 "nara.status.text",
-                format!("{}{dirty} · {status}", ws.active_tab().title),
+                format!(
+                    "{}{dirty} · {} · {sel_len} selected · {status}",
+                    self.pane_title(SCENE).unwrap_or("Untitled"),
+                    self.viewport.mode.label()
+                ),
             );
-            let sel_len = ws.session().selection().entities().len();
             let frames = self.viewport.stats().rendered_frames;
             let vram = format_vram_metric(self.viewport.residency_snapshot());
             let metric = format!(
-                "{sel_len} selected · {entities} entities · Frame {frames}{}",
+                "{} · {entities} entities · Frame {frames}{}",
+                self.viewport.camera_summary(),
                 vram.map_or_else(String::new, |value| format!(" · {value}"))
             );
             set_str(store, "nara.status.metric", metric);
@@ -314,20 +325,6 @@ impl EditorApp {
                 });
                 set_value(store, "nara.scene.history", list(rows));
             }
-            let badge = if ws.status.is_playing() {
-                format!("PLAYING · {}", ws.status.label())
-            } else {
-                action(tool_to_id(self.viewport.tool))
-                    .unwrap()
-                    .tool
-                    .to_owned()
-            };
-            set_str(store, "nara.scene.hud_badge", badge);
-            set_str(
-                store,
-                "nara.scene.hud_camera",
-                self.viewport.camera_summary(),
-            );
         }
 
         self.sync_close(store);

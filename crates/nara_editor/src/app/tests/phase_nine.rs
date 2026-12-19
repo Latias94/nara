@@ -103,7 +103,7 @@ fn asset_cards_use_clip_data_and_invalidate_changed_materials_and_atlases() {
     let mut store = DataStore::new();
     AssetsPanel::seed(&mut store);
     panel.sync(&mut store, &ws, true);
-    panel.flush_thumbnails(&mut store, &ws);
+    panel.flush_thumbnails(&mut store, &ws).unwrap();
     for (path, caption) in [
         ("cell-breathe.anim.ron", "Anim · 1 track"),
         ("courier.flipbook.ron", "Flipbook · 3f"),
@@ -126,7 +126,7 @@ fn asset_cards_use_clip_data_and_invalidate_changed_materials_and_atlases() {
     let png = encode_rgba8_png(2, 1, &[15, 80, 10, 255, 5, 10, 220, 255]).unwrap();
     fs::write(assets.join("courier.png"), png).unwrap();
     panel.sync(&mut store, &ws, true);
-    panel.flush_thumbnails(&mut store, &ws);
+    panel.flush_thumbnails(&mut store, &ws).unwrap();
     assert!(Arc::ptr_eq(
         &clip,
         panel.thumbnail("cell-breathe.anim.ron").unwrap()
@@ -154,7 +154,7 @@ fn model_card_uses_real_mesh_and_falls_back_on_invalid_input() {
     let mut store = DataStore::new();
     AssetsPanel::seed(&mut store);
     panel.sync(&mut store, &ws, true);
-    panel.flush_thumbnails(&mut store, &ws);
+    panel.flush_thumbnails(&mut store, &ws).unwrap();
     let path = "relay-robot.glb";
     let model = panel.thumbnail(path).unwrap();
     check_card(model);
@@ -163,7 +163,7 @@ fn model_card_uses_real_mesh_and_falls_back_on_invalid_input() {
     assert_ne!(model.rgba, fallback.rgba);
     fs::write(ws.project.asset_directory().join(path), b"bad model").unwrap();
     panel.sync(&mut store, &ws, true);
-    panel.flush_thumbnails(&mut store, &ws);
+    panel.flush_thumbnails(&mut store, &ws).unwrap();
     assert_eq!(panel.thumbnail(path).unwrap().rgba, fallback.rgba);
 }
 

@@ -6,6 +6,7 @@
 pub mod app;
 pub mod blueprints;
 pub mod docking;
+mod icons;
 pub mod inspector;
 pub mod panels;
 pub mod verify;

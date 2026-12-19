@@ -74,6 +74,21 @@ export theme nara_dark for StudioTokens {
     override {
         bar = #5EC8BF
     }
+    dirty {
+        indicator = #E4BF7B
+    }
+    radius {
+        xs = 4dp
+        sm = 4dp
+        md = 4dp
+        lg = 6dp
+    }
+    space {
+        xs = 2dp
+        sm = 4dp
+        md = 6dp
+        lg = 8dp
+    }
     font {
         size_sm = 0.75rem
         size_md = 0.8125rem
@@ -103,7 +118,7 @@ export theme nara_play for StudioTokens {
         on_accent = #102522
     }
     accent {
-        primary = #75D6AC
+        primary = #5EC8BF
         hover = #75D7CF
         active = #46A89F
         text = #78E0D5
@@ -152,6 +167,21 @@ export theme nara_play for StudioTokens {
     }
     override {
         bar = #75D6AC
+    }
+    dirty {
+        indicator = #E4BF7B
+    }
+    radius {
+        xs = 4dp
+        sm = 4dp
+        md = 4dp
+        lg = 6dp
+    }
+    space {
+        xs = 2dp
+        sm = 4dp
+        md = 6dp
+        lg = 8dp
     }
     font {
         size_sm = 0.75rem
