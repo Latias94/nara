@@ -323,8 +323,9 @@ impl VerifyDriver {
                     }
                 };
                 println!("Authoring checks passed · {summary}");
-                let target = viewport.stats().rendered_frames + 12;
-                viewport.request_frames(12);
+                // Let timestamp-enabled backends fill their in-flight slots before sampling.
+                let target = viewport.stats().rendered_frames + 24;
+                viewport.request_frames(24);
                 self.transition(Stage::WarmupRetained { target });
                 commands.push(HostCommand::Redraw(SCENE));
                 needs_redraw = true;

@@ -492,23 +492,37 @@ impl EditorViewport {
         self.dirty = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn full_rebuilds(&self) -> u64 {
+        self.scene.full_rebuilds
+    }
+
     pub fn sync_workspace(&mut self, ws: &Workspace) {
         let revision = ws.preview_revision();
         let session = ws.session();
-        if self.filter_revision != session.selection().filter_revision() {
+        if self.filter_revision != session.selection().filter_revision()
+            || self.last_revision != Some(revision)
+        {
+            match self.scene.sync_hidden(session.selection().hidden()) {
+                Ok(true) => {
+                    if let Err(error) = self
+                        .scene
+                        .install_document(session.preview_scene(), Some(ws.preview_assets()))
+                    {
+                        self.last_error = Some(error.to_string());
+                        self.last_revision = None;
+                        return;
+                    }
+                    self.finish_sync(revision, ws.preview_assets());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.last_error = Some(error.to_string());
+                    return;
+                }
+            }
             self.filter_revision = session.selection().filter_revision();
             self.dirty = true;
-        }
-        if self.scene.sync_hidden(session.selection().hidden()) {
-            if let Err(error) = self
-                .scene
-                .install_document(session.preview_scene(), Some(ws.preview_assets()))
-            {
-                self.last_error = Some(error.to_string());
-                self.last_revision = None;
-                return;
-            }
-            self.finish_sync(revision, ws.preview_assets());
         }
         if let Some(previous) = self.last_revision
             && previous != revision

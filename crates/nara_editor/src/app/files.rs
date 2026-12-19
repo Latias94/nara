@@ -239,6 +239,7 @@ impl EditorApp {
                 // Release the previous endpoint before reopening the same project.
                 self.services.cancel_pending();
                 self.services.menu().retire_surfaces();
+                self.native_menu = Default::default();
                 self.pending_dialog = None;
                 drop(self.workspace.take());
                 ws.bind_control();

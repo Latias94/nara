@@ -10,6 +10,8 @@ use crate::{viewport::ViewportMode, workspace::Workspace};
 
 mod thumbnails;
 
+const PAGE_SIZE: usize = 200;
+
 pub const ASSET_DRAG_KIND: i64 = 0x4E41_5241;
 
 #[derive(Default)]
@@ -25,6 +27,9 @@ pub struct AssetsPanel {
     sort: &'static str,
     descending: bool,
     resort: bool,
+    offset: usize,
+    more: bool,
+    page_changed: bool,
     pub(crate) reveal: bool,
     folders: BTreeMap<String, usize>,
     last_scan_revision: u64,
@@ -76,6 +81,19 @@ impl AssetsPanel {
         self.sort = column;
         self.resort = true;
     }
+    pub(crate) fn turn_page(&mut self, forward: bool) -> bool {
+        if self.page_changed {
+            return false;
+        }
+        match forward {
+            true if self.more => self.offset += PAGE_SIZE,
+            false if self.offset != 0 => self.offset -= PAGE_SIZE,
+            _ => return false,
+        }
+        self.page_changed = true;
+        true
+    }
+
     pub fn seed(store: &mut DataStore) {
         set_str(store, "nara.assets.sort", "label");
         set_bool(store, "nara.assets.descending", false);
@@ -89,6 +107,8 @@ impl AssetsPanel {
             list([obj([("id", UiValue::U64(0)), ("label", "Assets".into())])]),
         );
         set_str(store, "nara.assets.delivery_summary", "");
+        set_bool(store, "nara.assets.back", false);
+        set_bool(store, "nara.assets.more", false);
         set_i64(store, "nara.assets.drag_kind", ASSET_DRAG_KIND);
         set_value(store, "nara.assets.tiles", list([]));
         set_value(store, "nara.assets.sorted", list([]));
@@ -295,12 +315,17 @@ impl AssetsPanel {
             set_str(store, "nara.assets.operation", "");
         }
         let atlases_changed = self.thumbnails.sync_atlases(workspace);
-        let new_view = self.last_mode.is_none()
+        let reset_page = self.last_mode.is_none()
             || self.last_scan_revision != scan_rev
-            || self.last_thumbnail_revision != workspace.thumbnail_revision
             || self.last_query != query
             || self.last_type_filter != type_filter
-            || self.last_folder != self.current_folder
+            || self.last_folder != self.current_folder;
+        if reset_page {
+            self.offset = 0;
+        }
+        let new_view = std::mem::take(&mut self.page_changed)
+            || reset_page
+            || self.last_thumbnail_revision != workspace.thumbnail_revision
             || atlases_changed;
         if !force
             && !self.resort
@@ -323,16 +348,10 @@ impl AssetsPanel {
         self.last_mode = Some(mode);
         self.last_scan_revision = scan_rev;
         self.last_thumbnail_revision = workspace.thumbnail_revision;
-        self.last_query = query.clone();
-        self.last_type_filter = type_filter.clone();
+        self.last_query.clone_from(&query);
+        self.last_type_filter.clone_from(&type_filter);
         self.last_folder.clone_from(&self.current_folder);
         self.last_selected = workspace.selected_asset.clone();
-
-        set_str(
-            store,
-            "nara.assets.delivery_summary",
-            format!("{} assets", workspace.assets.entries().len()),
-        );
 
         let mut breadcrumbs = vec![obj([("id", UiValue::U64(0)), ("label", "Assets".into())])];
         for (idx, part) in self
@@ -381,7 +400,8 @@ impl AssetsPanel {
             self.set_thumbnail_wake(wake);
         }
         let folder_prefix = format!("{}/", self.current_folder);
-        let mut tiles = Vec::new();
+        let mut matched = 0;
+        let mut tiles = Vec::with_capacity(PAGE_SIZE.min(workspace.assets.entries().len()));
         let mut selected_key = 0u64;
         let mut selected_label = String::new();
         let mut can_open_selected = false;
@@ -405,6 +425,12 @@ impl AssetsPanel {
                 AssetKind::File => file_label(path_str),
             };
             if !asset_type_matches(&type_filter, kind_label) {
+                continue;
+            }
+            // Keep the original asset index as the drag key, even on filtered pages.
+            // Only visible entries participate in thumbnail work and Fret projection.
+            matched += 1;
+            if matched <= self.offset || tiles.len() == PAGE_SIZE {
                 continue;
             }
             self.key_to_path.insert(key, entry.path.clone());
@@ -467,6 +493,19 @@ impl AssetsPanel {
             ]));
         }
 
+        self.more = matched > self.offset + tiles.len();
+        set_bool(store, "nara.assets.more", self.more);
+        set_bool(store, "nara.assets.back", self.offset != 0);
+        let summary = if self.more || self.offset != 0 {
+            format!(
+                "{}–{} of {matched} assets",
+                self.offset + 1,
+                self.offset + tiles.len()
+            )
+        } else {
+            format!("{matched} assets")
+        };
+        set_str(store, "nara.assets.delivery_summary", summary);
         self.thumbnails.submit();
         self.resort = false;
         set_value(store, "nara.assets.tiles", list(tiles));

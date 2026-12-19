@@ -49,6 +49,10 @@ pub struct ConsolePanel {
 }
 
 impl ConsolePanel {
+    pub(crate) fn profiler_active(&self) -> bool {
+        self.profiler_active
+    }
+
     pub fn seed(store: &mut DataStore) {
         set_bool(store, "nara.console.details", false);
         for key in ["index", "severity", "source", "message"] {
