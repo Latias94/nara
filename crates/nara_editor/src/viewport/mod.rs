@@ -821,7 +821,6 @@ impl EditorViewport {
                         extent.height as f32,
                     ]));
                 }
-                shared.renderer.mark_texture_updated(SCENE_TEXTURE_ID);
                 true
             }
             Err(ViewportError::TargetsBusy) => {

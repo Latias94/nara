@@ -3,7 +3,7 @@ use nara_asset::{PROPERTY_ANIMATION_IMPORTER, SuffixClassification, classify_aut
 use nara_core::vfs::{VfsPath, join_native_path};
 use nara_editor_core::{
     AnimationTimelineCommand as Cmd, AnimationTimelineError, AnimationTimelineSession,
-    animation_timeline::{Easing, KeyframeValue, PropertyPlaybackMode, key_from_channels},
+    animation_timeline::{Easing, KeyframeValue, PropertyPlaybackMode, key_from_channels, tick},
 };
 
 use super::{InspectorPanel, UiValue, Workspace, list, obj, set_bool, set_str, set_value};
@@ -146,7 +146,7 @@ impl AnimationInspector {
             ])
         });
         set_value(store, "nara.anim.tracks", list(rows));
-        let rows = keys.iter().enumerate().map(|(i, key)| {
+        let rows = keys.iter().map(|key| {
             let badge = if key.explicit_tangents {
                 "Hermite".into()
             } else if key.easing == Easing::CubicIn {
@@ -160,11 +160,17 @@ impl AnimationInspector {
                 value => format!("{value:?}").into(),
             };
             obj([
-                ("id", i.to_string().into()),
-                ("time", format!("{} ms", key.time_ms).into()),
+                ("id", tick(key.time).as_i64().to_string().into()),
+                (
+                    "time",
+                    format!("{} ms", key.time.as_secs_f64() * 1000.).into(),
+                ),
                 ("value", value),
                 ("badge", badge.into()),
-                ("active", UiValue::Bool(key.time_ms == editor.playhead_ms())),
+                (
+                    "active",
+                    UiValue::Bool(tick(key.time) == tick(editor.playhead())),
+                ),
             ])
         });
         set_value(store, "nara.anim.keys", list(rows));
@@ -228,6 +234,12 @@ fn edit(
 ) -> anyhow::Result<()> {
     let index = || payload.unwrap_or_default().parse::<usize>();
     let selected = editor.selected_track_index().unwrap_or_default();
+    let key_index = || -> anyhow::Result<usize> {
+        let id = payload.unwrap_or_default().parse()?;
+        editor
+            .selected_key_index(id)
+            .ok_or_else(|| anyhow::anyhow!("The selected keyframe no longer exists"))
+    };
     let time = get_str(store, "nara.anim.time_input")
         .unwrap_or_default()
         .trim();
@@ -242,18 +254,19 @@ fn edit(
         }),
         "track" => Cmd::SelectTrack(index()?),
         "seek" => {
-            let i = index()?;
+            let i = key_index()?;
             let keys = editor.selected_track_keys();
             let key = keys.get(i).ok_or(AnimationTimelineError::MissingKey(i))?;
-            Cmd::SetPlayheadMs(key.time_ms)
+            Cmd::SetPlayhead(key.time)
         }
         "key" => {
             let keys = editor.selected_track_keys();
             let mut time_ms = editor.playhead_ms();
+            let key_tick = |ms| tick(std::time::Duration::from_millis(ms));
             if time.is_empty() {
                 // A blank time always inserts, even on the initial key at zero.
                 while keys
-                    .binary_search_by_key(&time_ms, |key| key.time_ms)
+                    .binary_search_by_key(&key_tick(time_ms), |key| tick(key.time))
                     .is_ok()
                 {
                     time_ms += 100;
@@ -261,7 +274,9 @@ fn edit(
             } else {
                 time_ms = time.parse()?;
             }
-            let existing = keys.iter().position(|key| key.time_ms == time_ms);
+            let existing = keys
+                .iter()
+                .position(|key| tick(key.time) == key_tick(time_ms));
             let parsed = if value.is_empty() {
                 None
             } else {
@@ -280,8 +295,9 @@ fn edit(
                 })?;
             }
             if let Some(value) = parsed {
-                let key_index =
-                    existing.unwrap_or_else(|| keys.partition_point(|key| key.time_ms < time_ms));
+                let key_index = existing.unwrap_or_else(|| {
+                    keys.partition_point(|key| tick(key.time) < key_tick(time_ms))
+                });
                 editor.apply(Cmd::SetKeyValue {
                     track_index: selected,
                     key_index,
@@ -295,7 +311,7 @@ fn edit(
         "tangent" => {
             let keys = editor.selected_track_keys();
             let key_index = keys
-                .partition_point(|key| key.time_ms <= editor.playhead_ms())
+                .partition_point(|key| tick(key.time) <= tick(editor.playhead()))
                 .saturating_sub(1);
             Cmd::CycleKeyEasing {
                 track_index: selected,
@@ -304,11 +320,11 @@ fn edit(
         }
         "cycle" => Cmd::CycleKeyEasing {
             track_index: selected,
-            key_index: index()?,
+            key_index: key_index()?,
         },
         "remove_key" => Cmd::RemoveKey {
             track_index: selected,
-            key_index: index()?,
+            key_index: key_index()?,
         },
         "marker" => {
             let markers = editor.marker_summaries();
@@ -345,4 +361,34 @@ fn edit(
     };
     editor.apply(command)?;
     Ok(())
+}
+#[test]
+fn sub_millisecond_keys_survive_integer_insertion_and_stale_row_actions() {
+    let clip = nara_editor_core::animation_timeline::PropertyAnimationClip::from_ron(
+        r#"(
+        duration_ns: 10000000, tracks:[(component:"nara.Transform2d",path:"rotation",keyframes:[
+            (time_ns:1100000,value:F32(1.0)), (time_ns:1500000,value:F32(2.0))])])"#,
+    )
+    .unwrap();
+    let mut editor = AnimationTimelineSession::new("test.anim.ron", clip).unwrap();
+    let mut store = DataStore::new();
+    AnimationInspector::seed(&mut store);
+    let id = tick(editor.selected_track_keys()[1].time)
+        .as_i64()
+        .to_string();
+    set_str(&mut store, "nara.anim.time_input", "1");
+    set_str(&mut store, "nara.anim.value_input", "42");
+    edit(&mut editor, "key", None, &mut store).unwrap();
+    assert_eq!(
+        editor.selected_track_keys()[0].value,
+        KeyframeValue::F32(42.)
+    );
+    edit(&mut editor, "seek", Some(&id), &mut store).unwrap();
+    assert_eq!(editor.playhead(), std::time::Duration::from_micros(1500));
+    edit(&mut editor, "remove_key", Some(&id), &mut store).unwrap();
+    assert!(edit(&mut editor, "remove_key", Some(&id), &mut store).is_err());
+    assert_eq!(
+        editor.selected_track_keys()[1].value,
+        KeyframeValue::F32(1.)
+    );
 }

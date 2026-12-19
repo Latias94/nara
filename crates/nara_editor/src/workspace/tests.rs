@@ -699,6 +699,58 @@ fn reparent_preserves_planar_and_spatial_world_pose_and_depth_in_one_step() {
 }
 
 #[test]
+fn groups_compensate_the_first_transform_in_each_space() {
+    use nara_scene::spatial::Transform3d;
+    let (_tmp, mut ws) = fixture();
+    let [parent, group, planar, spatial] =
+        std::array::from_fn(|_| EntityUuid::try_random().unwrap());
+    let mut root = SceneEntity::new(parent, "Parent");
+    root.set(&Transform2d::from_xyz(7., 1., 4.)).unwrap();
+    root.set(&Transform3d::from_xyz(3., 4., 5.)).unwrap();
+    let mut a = SceneEntity::new(planar, "2D");
+    a.parent = Some(group);
+    a.set(&Transform2d::IDENTITY).unwrap();
+    let mut b = SceneEntity::new(spatial, "3D");
+    b.parent = Some(planar);
+    b.set(&Transform3d::IDENTITY).unwrap();
+    for row in [root, SceneEntity::new(group, "Group"), a, b] {
+        assert!(ws.apply(EditorCommand::Create(row)));
+    }
+    let before = ws.session().document().scene().clone();
+    assert!(ws.reparent_entity(group, Some(parent)));
+    let rows = &ws.session().document().scene().entities;
+    let row = |id| rows.iter().find(|r| r.id == id).unwrap();
+    assert!(row(group).components.is_empty());
+    assert_eq!(
+        row(planar).typed::<Transform2d>().unwrap().unwrap(),
+        Transform2d::from_xyz(-7., -1., -4.)
+    );
+    assert_eq!(
+        row(spatial).typed::<Transform3d>().unwrap().unwrap(),
+        Transform3d::from_xyz(-3., -4., -5.)
+    );
+    assert_eq!(row(spatial).parent, Some(planar));
+    assert!(ws.undo());
+    assert_eq!(&before, ws.session().document().scene());
+}
+
+#[test]
+fn restore_skips_a_newer_sidecar_conflict() {
+    let (_tmp, mut ws) = fixture();
+    let root = ws.project.directory().to_owned();
+    let assets = ws.project.asset_directory().to_owned();
+    for path in ["earlier.png", "later.png"] {
+        std::fs::write(assets.join(path), [9]).unwrap();
+        nara_editor_core::delete_project_asset(&root, path, false).unwrap();
+    }
+    std::fs::write(assets.join("later.png.meta"), [3]).unwrap();
+    ws.restore_latest_asset().unwrap();
+    assert_eq!(std::fs::read(assets.join("earlier.png")).unwrap(), [9]);
+    assert_eq!(std::fs::read(assets.join("later.png.meta")).unwrap(), [3]);
+    assert!(!assets.join("later.png").exists());
+}
+
+#[test]
 fn reparent_preserves_state_on_singular_parent_rejection() {
     use nara_scene::spatial::Transform3d;
     let (_copy, mut ws) = fixture();

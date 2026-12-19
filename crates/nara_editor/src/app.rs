@@ -129,6 +129,12 @@ pub struct EditorApp {
     console_floating: bool,
     palette_open: bool,
     palette_index: nara_editor_core::actions::CommandPaletteIndex,
+    dispatching_inspector: SurfaceId,
+    pending_prefab_apply: Option<(
+        SurfaceId,
+        nara_editor_core::DocumentStamp,
+        nara_editor_core::PrefabFieldOverride,
+    )>,
     pending_close: Option<close::PendingClose>,
     file_dialog: Option<files::FileDialog>,
     proposal_review: Option<proposals::ProposalReview>,
@@ -292,6 +298,8 @@ impl EditorApp {
             console_floating: false,
             palette_open: false,
             palette_index: Default::default(),
+            dispatching_inspector: INSPECTOR,
+            pending_prefab_apply: None,
             pending_close: None,
             file_dialog: None,
             proposal_review: None,
@@ -326,8 +334,11 @@ impl EditorApp {
         ))
     }
 
+    /// Register extensions before the native event loop takes ownership of the host.
+    /// New panel bindings can be installed before or after the initial workspace.
     pub fn register_extensions(
         &mut self,
+        host: &mut fret_host::HostSession,
         contribution: nara_editor_core::ExtensionContribution,
     ) -> anyhow::Result<nara_editor_core::ExtensionInstallationLease> {
         let ws = self
@@ -335,8 +346,26 @@ impl EditorApp {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Missing project"))?;
         let owner = contribution.owner.clone();
+        let needs_bindings = self.dock_items.is_some()
+            && contribution.bundle.panels.iter().any(|panel| {
+                panel
+                    .id
+                    .as_str()
+                    .strip_prefix(&owner)
+                    .and_then(|s| s.strip_prefix('.'))
+                    .is_none_or(|name| self.panels.extension_surface(&owner, name).is_none())
+            });
+        let layout = needs_bindings
+            .then(|| host.snapshot_workspace())
+            .transpose()?;
         let lease = ws.extensions.install(contribution)?;
         self.panels.sync_extensions(&ws.extensions, Some(&owner));
+        if let Some(layout) = layout
+            && let Err(error) = docking::install_workspace(host, Some(&layout), self)
+        {
+            self.remove_extensions(&lease)?;
+            return Err(error);
+        }
         Ok(lease)
     }
 
@@ -525,6 +554,54 @@ impl EditorApp {
 }
 
 impl HostApp for EditorApp {
+    fn pane_scheduling(&self, id: SurfaceId) -> fret_host::session::PaneScheduling {
+        use fret_host::session::PaneScheduling;
+        if id == SCENE {
+            PaneScheduling::AlwaysBeforeFrame
+        } else {
+            PaneScheduling::OnDirty
+        }
+    }
+
+    fn pane_has_pending_work(&self, id: SurfaceId) -> bool {
+        self.panels.needs_sync(id)
+            || (id == ANIMATION && self.inspector_panel.timeline_playing())
+            || (id == ASSETS && self.assets_panel.thumbnails_ready())
+    }
+
+    fn on_surface_destroyed(&mut self, id: SurfaceId, _ui: &mut HostedSurface) {
+        if id.0 > OVERLAY.0
+            && let Some(p) = self.panels.surface_mut(id)
+        {
+            p.mount = None;
+            if let Some(command) = self.verify.as_mut().and_then(|v| v.panel_destroyed(id))
+                && let Some(proxy) = &self.proxy
+            {
+                let _ = proxy.send_event(HostEvent::Commands(vec![command]));
+            }
+            if self
+                .pending_prefab_apply
+                .as_ref()
+                .is_some_and(|(source, ..)| *source == id)
+            {
+                self.pending_prefab_apply = None;
+            }
+        }
+    }
+
+    fn restore_tab(&mut self, id: SurfaceId) -> Option<HostedSurface> {
+        if id.0 <= OVERLAY.0 {
+            return None;
+        }
+        match self.build_dynamic_surface(id, &mut crate::blueprints::editor_text_cache(false)) {
+            Ok(ui) => Some(ui),
+            Err(error) => {
+                self.log_startup_warning(format!("Could not reopen panel: {error:#}"));
+                None
+            }
+        }
+    }
+
     fn install_platform_services(&mut self, services: fret_host::services::PlatformServices) {
         self.services.cancel_pending();
         self.pending_dialog = None;
@@ -637,7 +714,21 @@ impl HostApp for EditorApp {
         input: SurfaceFrameInput,
         text: &mut TextLayoutCache,
     ) -> FrameRequests {
-        self.prepare_frame(id, ui, gpu, input, text)
+        let requests = self.prepare_frame(id, ui, gpu, input, text);
+        if id.0 > OVERLAY.0
+            && let (Some(verify), Some(proxy)) = (&mut self.verify, &self.proxy)
+        {
+            let mounted = self
+                .panels
+                .surface(id)
+                .and_then(|p| p.mount.as_ref())
+                .is_some_and(|mount| ui.tree.kind(mount.root()).is_some());
+            let commands = verify.panel_frame(id, mounted);
+            if !commands.is_empty() {
+                let _ = proxy.send_event(HostEvent::Commands(commands));
+            }
+        }
+        requests
     }
 
     fn on_actions(
@@ -655,7 +746,9 @@ impl HostApp for EditorApp {
             .and_then(|p| p.inspector.as_mut())
         {
             std::mem::swap(&mut self.inspector_panel, panel);
+            self.dispatching_inspector = id;
             let commands = self.dispatch_input(INSPECTOR, ui, event, response, clipboard);
+            self.dispatching_inspector = INSPECTOR;
             if let Some(panel) = self
                 .panels
                 .surface_mut(id)
@@ -849,12 +942,12 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_value(
         store,
         "nara.scene.menus",
-        menu_bar_items(None, &InspectorPanel::default(), false, false),
+        menu_bar_items(None, (&InspectorPanel::default()).into(), false, false),
     );
     set_value(
         store,
         "nara.scene.tools",
-        toolbar_items(None, &InspectorPanel::default(), true, true, false),
+        toolbar_items(None, (&InspectorPanel::default()).into(), true, true, false),
     );
     set_value(store, "nara.scene.active_tool", UiValue::U64(TOOL_MOVE));
     set_value(store, "nara.scene.tabs", list([]));
@@ -876,7 +969,7 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
             &mut Default::default(),
             "",
             None,
-            &InspectorPanel::default(),
+            (&InspectorPanel::default()).into(),
             false,
             false,
         ),

@@ -32,7 +32,7 @@ mod clipboard;
 #[cfg(any(unix, windows))]
 mod disk;
 #[cfg(any(unix, windows))]
-mod journal;
+pub(crate) mod journal;
 #[cfg(any(unix, windows))]
 pub use autosave::{AutosaveRecovery, AutosaveSnapshot, detect_autosave_recovery};
 pub use changes::SceneChangeSet;
@@ -187,6 +187,8 @@ pub enum EditorError {
     #[cfg(any(unix, windows))]
     #[error("save paired document {0} at its current path to preserve its on-disk dependency")]
     PairedSavePathChanged(DocumentId),
+    #[error("project save journal is unavailable: {0}")]
+    SaveJournal(#[source] std::io::Error),
     #[error("this document is managed by a prefab apply workspace")]
     WorkspaceManagedDocument,
     #[error(

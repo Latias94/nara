@@ -40,7 +40,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliOptions> {
             }
             "--trusted" => trusted = true,
             "--verify" => verify = true,
-            "--capture-screenshot" => {
+            "--capture-screenshot" | "--output-dir" => {
                 let path = args
                     .next()
                     .context("--capture-screenshot requires an output directory")?;
@@ -66,7 +66,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliOptions> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: nara_editor [--trusted] [--project <dir> [--verify] [--capture-screenshot <dir> [--capture-tile-brush <scene>]] [--capture-frames <n>]]"
+                    "Usage: nara_editor [--trusted] [--project <dir> [--verify] [--output-dir <dir> [--capture-tile-brush <scene>]] [--capture-frames <n>]]"
                 );
                 std::process::exit(0);
             }
@@ -169,6 +169,9 @@ fn run_editor(cli: CliOptions) -> Result<()> {
         app.log_startup_warning(warning);
     }
 
+    if cli.verify {
+        app.install_panel_verification(&mut host)?;
+    }
     host.run(app)
         .map_err(|error| anyhow::anyhow!("Nara Editor host exited with error: {error}"))?;
     if expecting_verify {

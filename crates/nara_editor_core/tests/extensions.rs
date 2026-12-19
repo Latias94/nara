@@ -80,7 +80,11 @@ fn descriptors_share_one_sorted_namespace_and_bundle_failure_is_atomic() {
 fn asset_actions_match_exact_extensions_and_wildcards_in_id_order() {
     let mut host = ExtensionHost::default();
     let mut contribution = tools();
-    for (name, extensions) in [("image", vec![".png".into()]), ("all", vec![])] {
+    for (name, extensions) in [
+        ("scene", vec![".scene.ron".into()]),
+        ("image", vec![".png".into()]),
+        ("all", vec![]),
+    ] {
         contribution.bundle.asset_actions.push(EditorAssetAction {
             id: id(name),
             label: name.into(),
@@ -99,6 +103,8 @@ fn asset_actions_match_exact_extensions_and_wildcards_in_id_order() {
     assert_eq!(labels("PNG"), ["all", "image"]);
     assert_eq!(labels(".png"), ["all", "image"]);
     assert_eq!(labels("apng"), ["all"]);
+    assert_eq!(labels("levels/level.SCENE.Ron"), ["all", "scene"]);
+    assert_eq!(labels("level.cutscene.ron"), ["all"]);
 }
 
 use nara_core::{DocumentId, EntityUuid};

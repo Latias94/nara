@@ -213,9 +213,10 @@ pub fn install_workspace(
         Some(restored) => restored,
         None => default_layout()?,
     };
-    app.mount_dynamic(host, &mut keys, &mut items)?;
+    let mut dock = Dockspace::from_layout(layout, workspace_policy())?;
+    app.mount_dynamic(host, &mut dock, &mut keys, &mut items)?;
     host.set_dockspace_document(
-        layout,
+        dock.to_layout(),
         keys,
         items.iter().map(|(&surface, &item)| (item, surface)),
     )?;

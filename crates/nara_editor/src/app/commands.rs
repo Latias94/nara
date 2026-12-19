@@ -27,38 +27,40 @@ impl EditorApp {
         if spatial && cmd_id == TOOL_BRUSH {
             return false;
         }
-        if !action.enabled(self.workspace.as_ref(), &self.inspector_panel)
-            || (self.viewport.dragging()
-                && matches!(
-                    action.command,
-                    Command::Frame
-                        | Command::ResetCamera
-                        | Command::Select
-                        | Command::Move
-                        | Command::Rotate
-                        | Command::Scale
-                        | Command::Brush
-                        | Command::ToggleMode
-                        | Command::CycleShading3d
-                        | Command::ToggleProjection
-                        | Command::ToggleSpace
-                        | Command::CreateEntity
-                        | Command::CreateChild
-                        | Command::Copy
-                        | Command::Paste
-                        | Command::Recover
-                        | Command::DiscardRecovery
-                        | Command::Duplicate
-                        | Command::Rename
-                        | Command::Unparent
-                        | Command::ParentPrevious
-                        | Command::ViewFront
-                        | Command::ViewRight
-                        | Command::ViewTop
-                        | Command::DeleteSelection
-                        | Command::Undo
-                        | Command::Redo
-                ))
+        if !action.enabled(
+            self.workspace.as_ref(),
+            MenuInspector::new(&self.inspector_panel, &self.panels),
+        ) || (self.viewport.dragging()
+            && matches!(
+                action.command,
+                Command::Frame
+                    | Command::ResetCamera
+                    | Command::Select
+                    | Command::Move
+                    | Command::Rotate
+                    | Command::Scale
+                    | Command::Brush
+                    | Command::ToggleMode
+                    | Command::CycleShading3d
+                    | Command::ToggleProjection
+                    | Command::ToggleSpace
+                    | Command::CreateEntity
+                    | Command::CreateChild
+                    | Command::Copy
+                    | Command::Paste
+                    | Command::Recover
+                    | Command::DiscardRecovery
+                    | Command::Duplicate
+                    | Command::Rename
+                    | Command::Unparent
+                    | Command::ParentPrevious
+                    | Command::ViewFront
+                    | Command::ViewRight
+                    | Command::ViewTop
+                    | Command::DeleteSelection
+                    | Command::Undo
+                    | Command::Redo
+            ))
         {
             return false;
         }
@@ -72,11 +74,24 @@ impl EditorApp {
                 if let Some(ws) = &mut self.workspace {
                     let all = cmd_id == CMD_SAVE_ALL;
                     let target = self.inspector_panel.undo_target(ws);
-                    if let Err(error) = self.inspector_panel.save_assets(ws, all) {
+                    let result = self.inspector_panel.save_assets(ws, all).and_then(|()| {
+                        if all {
+                            for panel in self.panels.inspectors_mut() {
+                                panel.save_assets(ws, true)?;
+                            }
+                        }
+                        Ok(())
+                    });
+                    if let Err(error) = result {
                         ws.warn(format!("Save failed · {error}"));
                     } else if all || target == crate::inspector::UndoTarget::Scene {
                         ws.save_selected(
-                            self.inspector_panel.unapplied_count(),
+                            self.inspector_panel.unapplied_count()
+                                + self
+                                    .panels
+                                    .inspectors_mut()
+                                    .map(|p| p.unapplied_count())
+                                    .sum::<usize>(),
                             (!all).then_some(ws.active_tab().id),
                         );
                     }

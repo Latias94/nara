@@ -111,7 +111,7 @@ fn autosave_deadline_recovery_commands_and_save_leave_the_source_under_user_cont
             &mut Default::default(),
             "autosave",
             ui.app.workspace.as_ref(),
-            &InspectorPanel::default(),
+            (&InspectorPanel::default()).into(),
             false,
             false,
         );

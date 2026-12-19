@@ -42,6 +42,10 @@ struct Workbench {
 
 impl Workbench {
     fn new(project: &Path) -> Self {
+        Self::build(Some(project))
+    }
+
+    fn build(project: Option<&Path>) -> Self {
         let mut text = editor_text_cache(false);
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::empty();
@@ -50,7 +54,7 @@ impl Workbench {
             &mut text,
             wgpu::Instance::new(descriptor),
             Arc::default(),
-            Some(project),
+            project,
             ProjectTrust::Untrusted,
             None,
         )
@@ -109,7 +113,7 @@ impl Workbench {
             || self.app.pending_close.is_some()
             || self.app.file_dialog.is_some()
             || self.app.proposal_review.is_some()
-            || self.app.inspector_panel.pending_prefab_apply.is_some()
+            || self.app.pending_prefab_apply.is_some()
             || self
                 .app
                 .workspace
@@ -269,6 +273,21 @@ fn click_pane(
         dispatch_pane(app, surface, text, id, input, event);
     }
     surface.step_with_app(id, input, text, app).unwrap();
+}
+
+#[test]
+fn project_manager_scrim_leaves_the_titlebar_clear() {
+    with_workbench_stack(|| {
+        let ui = Workbench::build(None);
+        let bounds = ui
+            .overlay
+            .tree
+            .bounds(find_key(&ui.overlay, "project-manager").unwrap())
+            .unwrap();
+        assert_eq!(bounds.y, 36.);
+        assert_eq!(bounds.height, 564.);
+    })
+    .unwrap();
 }
 
 #[test]
@@ -1120,6 +1139,29 @@ impl Workbench {
             1.,
             0.,
         )
+    }
+
+    fn locked_inspector(&mut self) -> (SurfaceId, HostedSurface) {
+        let mut commands = Vec::new();
+        assert!(self.app.open_locked_inspector(&mut commands));
+        let HostCommand::Show(id) = commands[0] else {
+            panic!("expected a locked panel")
+        };
+        let mut surface = self.app.build_dynamic_surface(id, &mut self.text).unwrap();
+        self.app
+            .panels
+            .surface_mut(id)
+            .unwrap()
+            .inspector
+            .as_mut()
+            .unwrap()
+            .sync(
+                &mut surface.store,
+                self.app.workspace.as_ref().unwrap(),
+                false,
+                true,
+            );
+        (id, surface)
     }
 
     fn inspector_frame(&mut self) {

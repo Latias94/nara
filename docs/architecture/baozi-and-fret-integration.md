@@ -168,10 +168,10 @@ Pass `--write` to rebuild them after editing the matching `.fret` sources.
 Cargo identifies a package by its source as well as its name and version. The old WGPU Git
 pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara, `nara_editor`, and Fret
 resolve the crates.io `wgpu 30.0.2` release. The active Fret v1 revision
-`a7ab216a96a0838c9eeeaf0081e76c24995f8df8` pins the compiler, hostless runtime, atlas parser,
+`7dce43bf6f4e189e4e68f3863ffb33e81c7bd204` pins the compiler, hostless runtime, atlas parser,
 and shared quad ABI used by Cook.
 [Dependency contract](adr/ADR-001-workspace-and-dependency-law.md)
-[Fret revision](https://github.com/fret-ui/fret/commit/a7ab216a96a0838c9eeeaf0081e76c24995f8df8)
+[Fret revision](https://github.com/fret-ui/fret/commit/7dce43bf6f4e189e4e68f3863ffb33e81c7bd204)
 
 Earlier Fret integrations uploaded instance data when preparing an unchanged nonempty draw
 list, so the host cached preparation. The current renderer tracks the draw-list identity and revision, render

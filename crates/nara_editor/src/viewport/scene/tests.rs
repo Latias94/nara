@@ -34,6 +34,58 @@ fn document(entities: Vec<SceneEntity>) -> SceneDocument {
     document
 }
 
+#[test]
+fn loop_end_pose_and_restore_use_the_expanded_prefab_child() {
+    use nara_editor_core::{
+        EditorDocument, EditorRegistry, EditorSession, animation_timeline::PropertyAnimationClip,
+    };
+    let (_tmp, ws) = crate::workspace::fixture();
+    let [root, local, authored] = [1, 2, 3].map(entity_id);
+    let mut child = SceneEntity::new(authored, "Child");
+    child.parent = Some(local);
+    child.set(&Transform2d::IDENTITY).unwrap();
+    let mut player = SceneEntity::new(local, "Local");
+    player
+        .set(&nara_scene::components::AnimationSource { clip: asset_id(2) })
+        .unwrap();
+    let mut prefab = document(vec![player, child]);
+    prefab.id = "3a66a71f-f13a-4d5b-8c0c-b561f7838374".parse().unwrap();
+    let mut mount = SceneEntity::new(root, "Instance");
+    mount.prefab = Some(nara_scene::authoring::PrefabInstance::new(asset_id(1)));
+    let mut session = EditorSession::new(
+        EditorDocument::new(document(vec![mount])).unwrap(),
+        EditorRegistry::default(),
+    );
+    session
+        .set_prefabs(BTreeMap::from([(asset_id(1), prefab)]))
+        .unwrap();
+    let doc = session.preview_scene();
+    let resolved = doc.animation_targets.resolve(root, authored);
+    assert_ne!(resolved, authored);
+    let mut scene = PreviewScene::new().unwrap();
+    scene
+        .install_document(doc, Some(&PreviewAssets::default()))
+        .unwrap();
+    let clip=PropertyAnimationClip::from_ron(&format!(r#"(duration_ns:1000000000, mode:Loop,tracks:[(target_child:Some("{authored}"),component:"nara.Transform2d",path:"rotation",keyframes:[(time_ns:0,value:F32(0.0)),(time_ns:1000000000,value:F32(1.0))])])"#)).unwrap();
+    let stamp = crate::workspace::PreviewStamp {
+        document: session.stamp(),
+        ..ws.preview_revision()
+    };
+    let rotation = |s: &PreviewScene| {
+        s.runtime
+            .world()
+            .get::<Transform2d>(s.entities[&resolved])
+            .unwrap()
+            .rotation
+    };
+    scene
+        .preview_animation(&session, stamp, Some((root, &clip, clip.duration())))
+        .unwrap();
+    assert_eq!(rotation(&scene), 1.);
+    scene.preview_animation(&session, stamp, None).unwrap();
+    assert_eq!(rotation(&scene), 0.);
+}
+
 fn sprite_entity(id: EntityUuid, layer: i32, image: Option<AssetId>) -> SceneEntity {
     let mut entity = SceneEntity::new(id, "Sprite");
     entity

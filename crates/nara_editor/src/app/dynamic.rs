@@ -31,6 +31,7 @@ impl EditorApp {
     pub(crate) fn mount_dynamic(
         &mut self,
         host: &mut fret_host::HostSession,
+        dock: &mut dockspace::Dockspace,
         keys: &mut dockspace::ItemKeyMap,
         items: &mut DockBindings,
     ) -> anyhow::Result<()> {
@@ -50,46 +51,144 @@ impl EditorApp {
                 let (owner, name) = panel_parts(ws, descriptor);
                 let prefix = format!("ext/{owner}/{name}/");
                 if !dynamic.iter().any(|key| key.as_str().starts_with(&prefix)) {
-                    dynamic.push(PanelInstanceKey::parse(&format!("{prefix}one"))?);
+                    use nara_editor_core::EditorPanelDock::*;
+                    let key = PanelInstanceKey::parse(&format!("{prefix}one"))?;
+                    let anchor = match descriptor.default_dock {
+                        Left => Some(HIERARCHY),
+                        Right => Some(INSPECTOR),
+                        Bottom => Some(ASSETS),
+                        Center => Some(SCENE),
+                        Floating => None,
+                    };
+                    if let Some(anchor) = anchor {
+                        let item = keys.ensure_item(key.as_str());
+                        let node = dock
+                            .item_location(items[&anchor])
+                            .ok_or_else(|| anyhow::anyhow!("Missing panel anchor"))?
+                            .node;
+                        dock.add_item(item, node, dockspace::DropZone::Center, None)?;
+                        dock.set_item_visibility(item, false)?;
+                    }
+                    dynamic.push(key);
                 }
             }
         }
         for key in dynamic {
+            let unplaced = keys
+                .id_of(&dockspace::ExternalKey::from(key.as_str()))
+                .is_none();
             let item = keys.ensure_item(key.as_str());
             let handle = self.panels.open(key)?;
             let instance = self.panels.get(handle).expect("new panel");
             let id = instance.surface;
-            let template = self
-                .panels
-                .factory(&instance.key)
-                .map_or("ExtensionPane", |f| f.template);
-            let mut store = DataStore::new();
-            seed_shared(
-                &mut store,
-                "",
-                self.workspace.is_some(),
-                self.trust_default == ProjectTrust::Trusted,
-            );
-            if instance.inspector.is_some() {
-                seed_overview(&mut store);
-                InspectorPanel::seed(&mut store);
-            } else {
-                sync_extension_panel(instance, &mut store, self.workspace.as_ref());
+            if unplaced {
+                self.panels.surface_mut(id).unwrap().float_on_show = true;
             }
-            let (mut ui, mount) = mount_pane_surface(
-                self.blueprint.clone(),
-                template,
-                store,
-                host.text_cache_mut(),
-            )?;
-            register_shortcut_commands(&mut ui);
-            anyhow::ensure!(
-                host.add_tab(id, ui, fret_core::behaviors::KeepLifecycle::Keep),
-                "Duplicate panel surface"
-            );
-            self.panels.surface_mut(id).unwrap().mount = Some(mount);
+            if host.surface(id).is_none() {
+                let ui = self.build_dynamic_surface(id, host.text_cache_mut())?;
+                anyhow::ensure!(
+                    host.add_tab(id, ui, fret_core::behaviors::KeepLifecycle::Keep),
+                    "Duplicate panel surface"
+                );
+            }
             items.insert(id, item);
         }
+        Ok(())
+    }
+
+    pub(super) fn build_dynamic_surface(
+        &mut self,
+        id: SurfaceId,
+        text: &mut TextLayoutCache,
+    ) -> anyhow::Result<HostedSurface> {
+        let instance = self
+            .panels
+            .surface(id)
+            .ok_or_else(|| anyhow::anyhow!("Missing panel"))?;
+        let template = self
+            .panels
+            .factory(&instance.key)
+            .map_or("ExtensionPane", |f| f.template);
+        let mut store = DataStore::new();
+        seed_shared(
+            &mut store,
+            "",
+            self.workspace.is_some(),
+            self.trust_default == ProjectTrust::Trusted,
+        );
+        if instance.inspector.is_some() {
+            seed_overview(&mut store);
+            InspectorPanel::seed(&mut store);
+        } else {
+            sync_extension_panel(instance, &mut store, self.workspace.as_ref());
+        }
+        let (mut ui, mount) = mount_pane_surface(self.blueprint.clone(), template, store, text)?;
+        register_shortcut_commands(&mut ui);
+
+        let custom = self
+            .panels
+            .factory(&instance.key)
+            .is_some_and(|f| f.blueprint_asset.is_some());
+        let instance = self.panels.surface_mut(id).expect("live surface");
+        instance.mount = Some(mount);
+        instance.reload_bundle = custom;
+        self.refresh_panel_bundle(id, &mut ui, text);
+        self.panels.mark(id);
+        Ok(ui)
+    }
+
+    /// Exercise real native close, destruction and Show, including late registration.
+    pub fn install_panel_verification(
+        &mut self,
+        host: &mut fret_host::HostSession,
+    ) -> anyhow::Result<()> {
+        use nara_editor_core::{
+            EditorExtensionBundle, EditorExtensionId, EditorPanelDock, ExtensionContribution,
+        };
+        self.register_extensions(
+            host,
+            ExtensionContribution {
+                owner: "verify.loot".into(),
+                commands: vec![],
+                inspector_fields: vec![],
+                bundle: EditorExtensionBundle {
+                    panels: vec![EditorPanelDescriptor {
+                        id: EditorExtensionId::new("verify.loot.weights")?,
+                        title: "Loot Weights".into(),
+                        blueprint_asset: None,
+                        default_dock: EditorPanelDock::Right,
+                    }],
+                    ..Default::default()
+                },
+            },
+        )?;
+        let plugin = self
+            .panels
+            .extension_surface("verify.loot", "weights")
+            .expect("registered panel");
+        let locked = self
+            .panels
+            .instances()
+            .find(|p| p.inspector.is_some())
+            .expect("locked inspector")
+            .surface;
+        let entity = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.session().preview_scene().entities.first())
+            .ok_or_else(|| anyhow::anyhow!("Missing verification entity"))?
+            .id;
+        self.panels
+            .surface_mut(locked)
+            .unwrap()
+            .inspector
+            .as_mut()
+            .unwrap()
+            .lock_to(entity);
+        self.verify
+            .as_mut()
+            .expect("verification driver")
+            .set_panel_probe([plugin, locked]);
         Ok(())
     }
 
@@ -233,7 +332,13 @@ impl EditorApp {
         inspector.lock_to(entity);
         self.panels.mark(surface);
         commands.push(HostCommand::Show(surface));
-        commands.push(HostCommand::FloatPane(surface));
+        if self
+            .panels
+            .surface_mut(surface)
+            .is_some_and(|p| std::mem::take(&mut p.float_on_show))
+        {
+            commands.push(HostCommand::FloatPane(surface));
+        }
         true
     }
 
@@ -250,7 +355,11 @@ impl EditorApp {
                 return false;
             };
             commands.push(HostCommand::Show(surface));
-            if panel.default_dock == nara_editor_core::EditorPanelDock::Floating {
+            if self
+                .panels
+                .surface_mut(surface)
+                .is_some_and(|p| std::mem::take(&mut p.float_on_show))
+            {
                 commands.push(HostCommand::FloatPane(surface));
             }
             return true;
@@ -397,44 +506,71 @@ mod tests {
                     );
                 }
             }
+            let store = &mut host.surface_mut(locked).unwrap().store;
+            let name = store.path("nara.inspector.entity_name");
+            assert!(
+                app.panels
+                    .surface_mut(locked)
+                    .unwrap()
+                    .inspector
+                    .as_mut()
+                    .unwrap()
+                    .edit_draft(store, name, Some("Locked draft"))
+            );
+            assert_eq!(app.draft_count(), 1);
+            assert!(!app.execute_command(CMD_SAVE_AS, &mut commands));
+            assert!(!app.execute_command(CMD_DISCARD_UNTITLED, &mut commands));
+            assert!(app.execute_command(CMD_SAVE_ALL, &mut commands));
+            assert_eq!(app.draft_count(), 1);
+            app.panels
+                .surface_mut(locked)
+                .unwrap()
+                .inspector
+                .as_mut()
+                .unwrap()
+                .cancel_drafts(store, true);
+            assert_eq!(app.draft_count(), 0);
             let id =
                 |suffix: &str| EditorExtensionId::new(format!("sample.loot.{suffix}")).unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
             let lease = app
-                .register_extensions(ExtensionContribution {
-                    inspector_fields: vec![],
-                    owner: "sample.loot".into(),
-                    bundle: EditorExtensionBundle {
-                        panels: vec![EditorPanelDescriptor {
-                            id: id("weights"),
-                            title: "Weights".into(),
-                            blueprint_asset: None,
-                            default_dock: nara_editor_core::EditorPanelDock::Right,
+                .register_extensions(
+                    &mut host,
+                    ExtensionContribution {
+                        inspector_fields: vec![],
+                        owner: "sample.loot".into(),
+                        bundle: EditorExtensionBundle {
+                            panels: vec![EditorPanelDescriptor {
+                                id: id("weights"),
+                                title: "Weights".into(),
+                                blueprint_asset: None,
+                                default_dock: nara_editor_core::EditorPanelDock::Right,
+                            }],
+                            validation_commands: vec![EditorValidationCommand {
+                                id: id("check"),
+                                command_id: id("run"),
+                                label: "Check loot".into(),
+                                description: "Check weights".into(),
+                            }],
+                            asset_actions: vec![EditorAssetAction {
+                                id: id("inspect"),
+                                command_id: id("run"),
+                                label: "Inspect loot".into(),
+                                extensions: vec![".scene.ron".into()],
+                            }],
+                            ..Default::default()
+                        },
+                        commands: vec![ExtensionCommandBinding {
+                            id: id("run"),
+                            available: None,
+                            grant: ExtensionEditGrant::ReadOnly,
+                            handler: Arc::new(move |_, input| {
+                                tx.send(input.asset.clone()).unwrap();
+                                Ok(vec![])
+                            }),
                         }],
-                        validation_commands: vec![EditorValidationCommand {
-                            id: id("check"),
-                            command_id: id("run"),
-                            label: "Check loot".into(),
-                            description: "Check weights".into(),
-                        }],
-                        asset_actions: vec![EditorAssetAction {
-                            id: id("inspect"),
-                            command_id: id("run"),
-                            label: "Inspect loot".into(),
-                            extensions: vec!["png".into()],
-                        }],
-                        ..Default::default()
                     },
-                    commands: vec![ExtensionCommandBinding {
-                        id: id("run"),
-                        available: None,
-                        grant: ExtensionEditGrant::ReadOnly,
-                        handler: Arc::new(move |_, input| {
-                            tx.send(input.asset.clone()).unwrap();
-                            Ok(vec![])
-                        }),
-                    }],
-                })
+                )
                 .unwrap();
             for surface in restored {
                 assert_eq!(app.pane_title(surface), Some("Weights"));
@@ -446,7 +582,7 @@ mod tests {
                 .unwrap();
             assert!(app.execute_command(menu::extension_key(&panel), &mut commands));
             assert!(matches!(commands.last(),Some(HostCommand::Show(id)) if restored.contains(id)));
-            let asset = VfsPath::new("loot.png").unwrap();
+            let asset = VfsPath::new("loot.SCENE.ron").unwrap();
             app.workspace.as_mut().unwrap().selected_asset = Some(asset.clone());
             for suffix in ["check", "inspect"] {
                 let item = menu::extensions(app.workspace.as_ref())
@@ -466,6 +602,53 @@ mod tests {
                 assert_eq!(app.pane_title(surface), Some("Extension Disabled"));
             }
             assert_eq!(host.snapshot_workspace().unwrap(), layout);
+            use nara_editor_core::EditorPanelDock::*;
+            let placements = [
+                ("left", Left, HIERARCHY),
+                ("right", Right, INSPECTOR),
+                ("bottom", Bottom, ASSETS),
+                ("center", Center, SCENE),
+            ];
+            app.register_extensions(
+                &mut host,
+                ExtensionContribution {
+                    owner: "late".into(),
+                    commands: vec![],
+                    inspector_fields: vec![],
+                    bundle: EditorExtensionBundle {
+                        panels: placements
+                            .iter()
+                            .map(|(name, dock, _)| EditorPanelDescriptor {
+                                id: EditorExtensionId::new(format!("late.{name}")).unwrap(),
+                                title: name.to_string(),
+                                blueprint_asset: None,
+                                default_dock: *dock,
+                            })
+                            .collect(),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+            for (name, _, anchor) in placements {
+                let id = app.panels.extension_surface("late", name).unwrap();
+                host.prepare_show(&mut app, id).unwrap();
+                assert!(host.surface(id).is_some());
+                assert_eq!(
+                    host.dock_tabs_node(id).unwrap(),
+                    host.dock_tabs_node(anchor).unwrap()
+                );
+            }
+            host.prepare_show(&mut app, SCENE).unwrap();
+            host.prepare_show(&mut app, HIERARCHY).unwrap();
+            let coordinates = fret_host::session::SurfaceCoordinates::new([1440, 900], 1., 1.);
+            app.panels.take_dirty(HIERARCHY);
+            for _ in 0..3 {
+                host.step_dock_frame(&mut app, coordinates).unwrap();
+            }
+            host.reset_pane_wake_stats(HIERARCHY).unwrap();
+            host.step_dock_frame(&mut app, coordinates).unwrap();
+            assert_eq!(host.pane_wake_stats(HIERARCHY).unwrap().skipped_frames(), 1);
         })
         .unwrap();
     }

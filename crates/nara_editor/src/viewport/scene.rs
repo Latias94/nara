@@ -472,7 +472,9 @@ impl PreviewScene {
         let mut rows = BTreeMap::new();
         for (_, root, clip, _) in self.animation.iter().chain(next.iter()) {
             for track in clip.tracks() {
-                let id = track.target_child.unwrap_or(*root);
+                let id = track.target_child.map_or(*root, |child| {
+                    document.animation_targets.resolve(*root, child)
+                });
                 if let Ok(index) = document.entities.binary_search_by_key(&id, |row| row.id) {
                     rows.entry(id)
                         .or_insert_with(|| document.entities[index].clone());
@@ -480,10 +482,12 @@ impl PreviewScene {
             }
         }
         if let Some((root, clip, elapsed)) = preview {
-            let time = clip.sample_time(elapsed);
+            let time = elapsed.min(clip.duration());
             for track in clip.tracks() {
                 let Some(component) = rows
-                    .get_mut(&track.target_child.unwrap_or(root))
+                    .get_mut(&track.target_child.map_or(root, |child| {
+                        document.animation_targets.resolve(root, child)
+                    }))
                     .and_then(|row| row.components.get_mut(&track.component))
                     .and_then(|component| component.value_mut())
                 else {

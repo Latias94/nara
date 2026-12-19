@@ -154,14 +154,21 @@ impl Workspace {
 
     pub(crate) fn restore_latest_asset(&mut self) -> Result<()> {
         let root = self.project.directory();
-        let last = nara_editor_core::trashed_assets(root)?
-            .into_iter()
-            .next()
-            .context("The project trash is empty")?;
-        let path = nara_editor_core::restore_trashed_asset(root, &last.key)?;
-        self.info(format!("Restored {path}"));
-        self.asset_files_changed(Some(path));
-        Ok(())
+        let mut conflict = None;
+        for item in nara_editor_core::trashed_assets(root)? {
+            match nara_editor_core::restore_trashed_asset(root, &item.key) {
+                Ok(path) => {
+                    self.info(format!("Restored {path}"));
+                    self.asset_files_changed(Some(path));
+                    return Ok(());
+                }
+                Err(error @ nara_editor_core::AssetFileError::Exists(_)) => {
+                    conflict.get_or_insert(error);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(conflict.context("The project trash is empty")?.into())
     }
 
     pub fn asset_files_changed(&mut self, selected: Option<VfsPath>) {

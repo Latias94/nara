@@ -382,8 +382,11 @@ impl InspectorPanel {
                     if !read_only {
                         context.readonly_reason = None;
                     }
-                    let presentation =
+                    let mut presentation =
                         extensions::Presentation::new(catalog.resolve_inspector(&context));
+                    if presentation.guard_slider(shape.value_kind(), &expected) {
+                        widget_kind = FieldWidgetKind::Text;
+                    }
                     let read_only = read_only || presentation.kind == Some("display");
 
                     // Check for live Play diff on single-selected entity

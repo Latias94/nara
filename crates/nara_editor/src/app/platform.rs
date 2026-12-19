@@ -53,7 +53,7 @@ impl EditorApp {
         let state = (
             MenuState::read(
                 ws,
-                &self.inspector_panel,
+                MenuInspector::new(&self.inspector_panel, &self.panels),
                 self.viewport.can_cycle_shading_3d(),
                 spatial,
             ),
@@ -96,13 +96,19 @@ impl EditorApp {
             let enabled = !modal
                 && !a.disabled(
                     ws,
-                    &self.inspector_panel,
+                    MenuInspector::new(&self.inspector_panel, &self.panels),
                     self.viewport.can_cycle_shading_3d(),
                     spatial,
                 );
-            let mut descriptor =
-                CommandDescriptor::new(id, a.live_label(ws, &self.inspector_panel, spatial))
-                    .with_enablement(move |_, _, _| enabled);
+            let mut descriptor = CommandDescriptor::new(
+                id,
+                a.live_label(
+                    ws,
+                    MenuInspector::new(&self.inspector_panel, &self.panels),
+                    spatial,
+                ),
+            )
+            .with_enablement(move |_, _, _| enabled);
             if let Some(key) = a.shortcut() {
                 descriptor = descriptor.with_shortcut_hint(key);
             }

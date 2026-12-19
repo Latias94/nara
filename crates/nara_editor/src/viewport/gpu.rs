@@ -211,7 +211,7 @@ pub struct ViewportGpu {
     overlay: OverlayState,
     overlay_3d: OverlayState3d,
     pub(super) spatial_overlay_active: bool,
-    registered_texture: bool,
+    registered_texture: Option<fret_wgpu::ExternalTextureHandle>,
     last_output: Option<Arc<WgpuImageOutput>>,
 }
 
@@ -244,7 +244,7 @@ impl ViewportGpu {
             trace: nara_app::profiling::ChromeTraceRecorder::new(0),
             reports: Default::default(),
             overlay,
-            registered_texture: false,
+            registered_texture: None,
             last_output: None,
         })
     }
@@ -349,18 +349,21 @@ impl ViewportGpu {
         )
         .with_owner(owner_any);
 
-        let imported = if self.registered_texture {
-            ui_renderer
-                .update_external_texture(SCENE_TEXTURE_ID, desc)
+        let imported = self.registered_texture.is_none();
+        if let Some(handle) = &self.registered_texture {
+            handle
+                .update(ui_renderer, desc)
                 .map_err(|error| ViewportError::FretTexture(error.to_string()))?;
-            false
         } else {
-            ui_renderer
-                .register_external_texture(SCENE_TEXTURE_ID, desc)
-                .map_err(|error| ViewportError::FretTexture(error.to_string()))?;
-            self.registered_texture = true;
-            true
-        };
+            self.registered_texture = Some(
+                ui_renderer
+                    .register_external_texture_handle(SCENE_TEXTURE_ID, desc)
+                    .map_err(|error| ViewportError::FretTexture(error.to_string()))?,
+            );
+        }
+        if let Some(handle) = &self.registered_texture {
+            handle.mark_updated(ui_renderer);
+        }
         self.last_output = Some(owner);
 
         Ok((

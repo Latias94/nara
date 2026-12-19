@@ -103,6 +103,7 @@ pub struct PanelInstance {
     pub placeholder: bool,
     pub(crate) mount: Option<MountedBlueprint>,
     pub(crate) reload_bundle: bool,
+    pub(crate) float_on_show: bool,
     pub(crate) inspector: Option<Box<crate::inspector::InspectorPanel>>,
     dirty: bool,
     queued: bool,
@@ -148,6 +149,18 @@ impl Default for PanelStore {
 impl PanelStore {
     pub fn instances(&self) -> impl Iterator<Item = &PanelInstance> {
         self.slots.iter().filter_map(|slot| slot.panel.as_ref())
+    }
+
+    pub(crate) fn inspectors_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut crate::inspector::InspectorPanel> {
+        self.slots
+            .iter_mut()
+            .filter_map(|slot| slot.panel.as_mut()?.inspector.as_deref_mut())
+    }
+    pub(crate) fn needs_sync(&self, id: SurfaceId) -> bool {
+        self.surface(id)
+            .is_some_and(|panel| panel.dirty || panel.reload_bundle)
     }
 
     pub fn get(&self, handle: PanelHandle) -> Option<&PanelInstance> {
@@ -280,6 +293,7 @@ impl PanelStore {
             placeholder,
             mount: None,
             reload_bundle,
+            float_on_show: false,
             inspector,
             dirty: true,
             queued: true,

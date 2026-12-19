@@ -1683,7 +1683,8 @@ fn timeline_previews_relay_scale_only_in_the_viewport() {
     panel.sync_timeline(&mut store, &ws, 0.8, false);
     panel.timeline_command("play", &mut store, &mut ws);
     check(&mut viewport, &panel, &ws, Vec2::splat(1.22));
-    panel.move_timeline_key(2, 168., &mut ws);
+    let key = nara_editor_core::animation_timeline::tick(std::time::Duration::from_millis(800));
+    panel.move_timeline_key(key.as_i64() as u64 + 1, 168., &mut ws);
     panel.sync_timeline(&mut store, &ws, 0., true);
     assert_eq!(
         panel.animation_preview(&ws).unwrap().2,

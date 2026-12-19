@@ -1,7 +1,8 @@
 //! A separate presentation of the inspector sessions. Preview ticks never enter Undo.
 use super::*;
 use nara_editor_core::{
-    AnimationTimelineCommand as Cmd, FlipbookCommand, animation_timeline::Easing,
+    AnimationTimelineCommand as Cmd, FlipbookCommand,
+    animation_timeline::{Easing, tick},
 };
 
 #[derive(Default)]
@@ -15,7 +16,7 @@ pub(super) struct Transport {
     zoom: i8,
     cursor: f64,
     source: Option<nara_core::vfs::VfsPath>,
-    duration: u64,
+    duration: f64,
     selected: Option<usize>,
     frames: Vec<u64>,
 }
@@ -25,9 +26,14 @@ impl Transport {
         if !self.playing {
             return;
         }
-        let elapsed = f64::from(seconds.max(0.)) * 1000.;
-        if self.ping_pong && self.duration > 0 {
-            let end = self.duration as f64;
+        let elapsed = if seconds.is_finite() {
+            f64::from(seconds.max(0.)) * 1000.
+        } else {
+            0.
+        };
+        self.cursor = self.cursor.clamp(0., self.duration);
+        if self.ping_pong && self.duration > 0. {
+            let end = self.duration;
             let period = end * 2.;
             let phase = if self.returning {
                 period - self.cursor
@@ -45,11 +51,13 @@ impl Transport {
             return;
         }
         self.cursor += elapsed;
-        if self.cursor >= self.duration as f64 {
-            if self.looping && self.duration > 0 {
-                self.cursor %= self.duration as f64;
+        if self.cursor >= self.duration {
+            if self.looping && self.duration > 0. {
+                if self.cursor > self.duration {
+                    self.cursor %= self.duration;
+                }
             } else {
-                self.cursor = self.duration as f64;
+                self.cursor = self.duration;
                 self.playing = false;
             }
         }
@@ -58,7 +66,7 @@ impl Transport {
         640. * 2f64.powi(self.zoom.into())
     }
     fn x(&self, time: f64) -> f64 {
-        time / self.duration.max(1) as f64 * self.width()
+        time / self.duration.max(f64::EPSILON) * self.width()
     }
     fn frame(&self) -> usize {
         if self.frames.is_empty() {
@@ -76,9 +84,12 @@ impl Transport {
             self.frame().saturating_sub(1)
         };
         if self.frames.is_empty() {
-            ((frame as f64 * 1000. / 60.).round() as u64).min(self.duration)
+            ((frame as f64 * 1000. / 60.).round() as u64).min(self.duration.ceil() as u64)
         } else {
-            self.frames.get(frame).copied().unwrap_or(self.duration)
+            self.frames
+                .get(frame)
+                .copied()
+                .unwrap_or(self.duration as u64)
         }
     }
     fn publish_clock(&self, store: &mut DataStore) {
@@ -128,9 +139,11 @@ impl InspectorPanel {
         if self.animation.selection != ws.selected_asset || handle == 0 {
             return;
         }
-        let key_index = (handle - 1) as usize;
+        let Some(key_index) = editor.selected_key_index(handle - 1) else {
+            return;
+        };
         let fraction = ((f64::from(local_x) - 8.) / t.width()).clamp(0., 1.);
-        let time_ms = (fraction * t.duration as f64).round() as u64;
+        let time_ms = (fraction * t.duration).round() as u64;
         t.playing = false;
         t.cancelled = false;
         self.animation.refresh = true;
@@ -184,7 +197,7 @@ impl InspectorPanel {
         Some((
             target,
             editor.clip(),
-            std::time::Duration::from_millis(editor.playhead_ms()),
+            editor.playhead().min(editor.clip().duration()),
         ))
     }
 
@@ -201,7 +214,9 @@ impl InspectorPanel {
         if self.transport.playing && self.transport.source == ws.selected_asset {
             self.transport.advance(delta);
             if let Some(editor) = &mut self.animation.editor {
-                let _ = editor.apply(Cmd::SetPlayheadMs(self.transport.cursor.round() as u64));
+                let _ = editor.apply(Cmd::SetPlayhead(std::time::Duration::from_secs_f64(
+                    self.transport.cursor / 1000.,
+                )));
             }
             if !force && self.transport.playing {
                 self.transport.publish_clock(store);
@@ -249,11 +264,11 @@ impl InspectorPanel {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            t.duration = editor.duration_ms();
+            t.duration = editor.clip().duration().as_secs_f64() * 1000.;
             t.ping_pong = editor.mode()
                 == nara_editor_core::animation_timeline::PropertyPlaybackMode::PingPong;
             if !t.playing {
-                t.cursor = editor.playhead_ms() as f64;
+                t.cursor = editor.playhead().as_secs_f64() * 1000.;
             }
             for (index, track) in editor.track_summaries().into_iter().enumerate() {
                 let active = editor.selected_track_index() == Some(index);
@@ -262,7 +277,7 @@ impl InspectorPanel {
                 }
                 let mut diamonds = Vec::new();
                 for (i, key) in editor.track_keys(index).into_iter().enumerate() {
-                    let selected = active && key.time_ms == editor.playhead_ms();
+                    let selected = active && tick(key.time) == tick(editor.playhead());
                     if selected {
                         t.selected = Some(i);
                         cycle = track.editable_easing;
@@ -270,15 +285,15 @@ impl InspectorPanel {
                             "{} · {:?} · {} ms",
                             easing_label(key.easing, key.explicit_tangents),
                             key.value,
-                            key.time_ms
+                            key.time.as_secs_f64() * 1000.
                         );
                     }
                     diamonds.push(diamond(
                         index,
-                        i,
-                        t.x(key.time_ms as f64),
+                        tick(key.time).as_i64() as u64,
+                        t.x(key.time.as_secs_f64() * 1000.),
                         selected,
-                        key.time_ms,
+                        key.time.as_secs_f64() * 1000.,
                     ));
                 }
                 lanes.push(lane(index, track.label, active, diamonds));
@@ -287,8 +302,8 @@ impl InspectorPanel {
             && let Some(clip) = editor.selected_clip_name()
         {
             name = clip.to_owned();
-            t.duration = editor.clip_duration_ms(clip).unwrap_or_default();
-            t.cursor = t.cursor.min(t.duration as f64);
+            t.duration = editor.clip_duration_ms(clip).unwrap_or_default() as f64;
+            t.cursor = t.cursor.min(t.duration);
             t.frames = editor
                 .frame_timings(clip)
                 .unwrap_or_default()
@@ -303,13 +318,13 @@ impl InspectorPanel {
                     add = true;
                     summary = format!("Step · Frame {i} · {ms} ms");
                 }
-                diamonds.push(diamond(0, i, t.x(ms as f64), selected, ms));
+                diamonds.push(diamond(0, i as u64, t.x(ms as f64), selected, ms as f64));
             }
             lanes.push(lane(0, "Sprite frames".into(), true, diamonds));
         } else {
             t.playing = false;
             t.cursor = 0.;
-            t.duration = 0;
+            t.duration = 0.;
         }
         set_bool(
             store,
@@ -344,10 +359,7 @@ impl InspectorPanel {
                 obj([
                     ("id", UiValue::U64(i + 1)),
                     ("x", UiValue::F64(fraction * t.width())),
-                    (
-                        "label",
-                        format!("{:.0}", fraction * t.duration as f64).into(),
-                    ),
+                    ("label", format!("{:.0}", fraction * t.duration).into()),
                 ])
             })),
         );
@@ -387,10 +399,10 @@ impl InspectorPanel {
         }
         match action {
             "play" if !t.playing => {
-                if t.cursor >= t.duration as f64 && !t.ping_pong {
+                if t.cursor >= t.duration && !t.ping_pong {
                     t.cursor = 0.;
                 }
-                t.playing = t.duration > 0;
+                t.playing = t.duration > 0.;
                 return Ok(());
             }
             "loop" => {
@@ -410,6 +422,9 @@ impl InspectorPanel {
         };
         if let Some(editor) = &mut self.animation.editor {
             self.animation.refresh = true;
+            if action == "play" {
+                return Ok(());
+            }
             self.animation.error.clear();
             let track_index = editor.selected_track_index().unwrap_or_default();
             if matches!(action, "scrub" | "move" | "add" | "value") {
@@ -422,7 +437,8 @@ impl InspectorPanel {
                     time.parse()?
                 };
                 let selected = || {
-                    t.selected
+                    editor
+                        .selected_key_index(tick(editor.playhead()).as_i64() as u64)
                         .ok_or_else(|| anyhow::anyhow!("Select a keyframe"))
                 };
                 let command = match action {
@@ -453,7 +469,7 @@ impl InspectorPanel {
                     },
                 };
                 editor.apply(command)?;
-                t.cursor = editor.playhead_ms() as f64;
+                t.cursor = editor.playhead().as_secs_f64() * 1000.;
                 t.returning = false;
                 set_str(store, "nara.anim.time_input", "");
                 set_str(store, "nara.anim.value_input", "");
@@ -464,14 +480,25 @@ impl InspectorPanel {
                 editor.apply(Cmd::SelectTrack(index))?;
                 if !key.is_empty() {
                     let keys = editor.selected_track_keys();
-                    seek = keys.get(key.parse::<usize>()?).map(|k| k.time_ms);
+                    let i = editor
+                        .selected_key_index(key.parse()?)
+                        .ok_or_else(|| anyhow::anyhow!("The selected keyframe no longer exists"))?;
+                    let key = keys
+                        .get(i)
+                        .ok_or_else(|| anyhow::anyhow!("Select a keyframe"))?;
+                    editor.apply(Cmd::SetPlayhead(key.time))?;
+                    t.selected = Some(i);
+                    t.cursor = key.time.as_secs_f64() * 1000.;
+                    return Ok(());
                 }
             }
             if let Some(time) = seek {
                 editor.apply(Cmd::SetPlayheadMs(time))?;
                 return Ok(());
             }
-            let payload = t.selected.map(|i| i.to_string());
+            let payload = t
+                .selected
+                .map(|_| tick(editor.playhead()).as_i64().to_string());
             let command = match action {
                 "remove" => "remove_key",
                 "cycle" => "cycle",
@@ -489,9 +516,10 @@ impl InspectorPanel {
                 return Ok(());
             }
             if matches!(action, "add" | "remove") {
-                let Some(frame) = t.selected else {
+                if t.frames.is_empty() {
                     return Ok(());
-                };
+                }
+                let frame = t.frame();
                 let clip = editor.selected_clip_name().unwrap_or_default().to_owned();
                 self.flipbook.refresh = true;
                 editor.apply(if action == "add" {
@@ -506,10 +534,10 @@ impl InspectorPanel {
         Ok(())
     }
 }
-fn diamond(track: usize, index: usize, x: f64, selected: bool, time: u64) -> UiValue {
+fn diamond(track: usize, index: u64, x: f64, selected: bool, time: f64) -> UiValue {
     obj([
         ("id", format!("{track}:{index}").into()),
-        ("handle", UiValue::U64(index as u64 + 1)),
+        ("handle", UiValue::U64(index + 1)),
         ("x", UiValue::F64(x)),
         ("active", UiValue::Bool(selected)),
         ("label", format!("Key at {time} ms").into()),
@@ -527,12 +555,14 @@ fn lane(index: usize, label: String, active: bool, diamonds: Vec<UiValue>) -> Ui
 #[test]
 fn transport_keeps_fractional_time_and_wraps_at_duration() {
     let mut t = Transport {
-        duration: 1000,
+        duration: 1000.,
         playing: true,
         looping: true,
         ..Default::default()
     };
-    t.advance(1.25);
+    t.advance(1.);
+    assert_eq!(t.cursor, 1000.);
+    t.advance(0.25);
     assert_eq!(t.cursor, 250.);
     assert_eq!(t.frame(), 15);
     assert_eq!(t.step(false), 233);
@@ -540,4 +570,36 @@ fn transport_keeps_fractional_time_and_wraps_at_duration() {
     t.advance(0.8);
     assert_eq!(t.cursor, 1000.);
     assert!(!t.playing);
+}
+#[test]
+fn duplicate_uses_the_frame_reached_during_playback() {
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    ws.selected_asset = Some(nara_core::vfs::VfsPath::new("courier.flipbook.ron").unwrap());
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed_timeline(&mut store);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    panel
+        .flipbook
+        .editor
+        .as_mut()
+        .unwrap()
+        .apply(FlipbookCommand::SelectClip("thrust".into()))
+        .unwrap();
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    panel.timeline_command("play", &mut store, &mut ws);
+    panel.sync_timeline(&mut store, &ws, 0.14, false);
+    assert_eq!(panel.transport.frame(), 1);
+    panel.timeline_command("add", &mut store, &mut ws);
+    let frames = panel
+        .flipbook
+        .editor
+        .as_ref()
+        .unwrap()
+        .selected_clip()
+        .unwrap()
+        .frames();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[1], frames[2]);
+    assert_ne!(frames[0], frames[1]);
 }

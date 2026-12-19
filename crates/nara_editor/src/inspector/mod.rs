@@ -111,7 +111,6 @@ pub struct InspectorPanel {
     removals: HashMap<String, ComponentRemoval>,
     add_options: HashMap<String, AddComponent>,
     pending_drafts: HashMap<DraftKey, Draft>,
-    pub pending_prefab_apply: Option<(DocumentStamp, PrefabFieldOverride)>,
     pub pinned: bool,
     locked_entity: Option<EntityUuid>,
     pinned_selection: Vec<EntityUuid>,
@@ -309,10 +308,11 @@ impl InspectorPanel {
         workspace.apply(EditorCommand::RevertPrefabOverride(override_edit))
     }
 
-    pub fn request_apply_prefab(&mut self, row_id: &str) -> Option<PrefabFieldOverride> {
-        let edit = self.override_for(row_id)?;
-        self.pending_prefab_apply = Some((self.last_revision?, edit.clone()));
-        Some(edit)
+    pub fn request_apply_prefab(
+        &self,
+        row_id: &str,
+    ) -> Option<(DocumentStamp, PrefabFieldOverride)> {
+        Some((self.last_revision?, self.override_for(row_id)?))
     }
 
     pub fn remove_component(&mut self, section_id: &str, workspace: &mut Workspace) -> bool {

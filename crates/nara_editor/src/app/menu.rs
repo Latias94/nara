@@ -2,6 +2,37 @@ use super::*;
 use crate::inspector::UndoTarget;
 use nara_editor_core::{EditorMenuExtension, EntityPreset};
 
+#[derive(Clone, Copy)]
+pub(super) struct MenuInspector<'a> {
+    panel: &'a InspectorPanel,
+    has_drafts: bool,
+}
+impl<'a> MenuInspector<'a> {
+    pub(super) fn new(panel: &'a InspectorPanel, panels: &docking::PanelStore) -> Self {
+        Self {
+            panel,
+            has_drafts: panel.has_drafts()
+                || panels
+                    .instances()
+                    .any(|p| p.inspector.as_ref().is_some_and(|i| i.has_drafts())),
+        }
+    }
+}
+impl<'a> From<&'a InspectorPanel> for MenuInspector<'a> {
+    fn from(panel: &'a InspectorPanel) -> Self {
+        Self {
+            panel,
+            has_drafts: panel.has_drafts(),
+        }
+    }
+}
+impl std::ops::Deref for MenuInspector<'_> {
+    type Target = InspectorPanel;
+    fn deref(&self) -> &Self::Target {
+        self.panel
+    }
+}
+
 pub(super) struct ActionDescriptor {
     pub(super) command: Command,
     pub(super) id: u64,
@@ -123,7 +154,7 @@ impl ActionDescriptor {
     pub(super) fn disabled(
         &self,
         ws: Option<&Workspace>,
-        inspector: &InspectorPanel,
+        inspector: MenuInspector<'_>,
         shading: bool,
         spatial: bool,
     ) -> bool {
@@ -157,7 +188,7 @@ impl ActionDescriptor {
     pub(super) fn live_label(
         &self,
         ws: Option<&Workspace>,
-        inspector: &InspectorPanel,
+        inspector: MenuInspector<'_>,
         spatial: bool,
     ) -> String {
         if let Some(ws) = ws {
@@ -194,7 +225,7 @@ impl ActionDescriptor {
                     }
                     .into();
                 }
-                CMD_SAVE_ALL if ws.has_dirty_documents() || inspector.animation_pending() => {
+                CMD_SAVE_ALL if ws.has_dirty_documents() || inspector.has_drafts => {
                     return "Save All *".into();
                 }
                 _ => {}
@@ -203,7 +234,7 @@ impl ActionDescriptor {
         self.label.into()
     }
 
-    pub(super) fn enabled(&self, ws: Option<&Workspace>, inspector: &InspectorPanel) -> bool {
+    pub(super) fn enabled(&self, ws: Option<&Workspace>, inspector: MenuInspector<'_>) -> bool {
         if matches!(
             self.id,
             CMD_QUIT
@@ -221,14 +252,14 @@ impl ActionDescriptor {
         };
         let session = ws.session();
         let idle = !session.gesture_active();
-        let has_drafts = inspector.has_drafts();
+        let has_drafts = inspector.has_drafts;
         match self.id {
             CMD_LOCK_INSPECTOR => idle && session.selection().active().is_some(),
             CMD_ASSET_REFS => ws.selected_asset.is_some(),
             CMD_SAVE => idle && inspector.active_dirty(ws),
             CMD_SAVE_ALL => idle && (has_drafts || ws.has_dirty_documents()),
             CMD_SAVE_AS => idle && !has_drafts && !ws.active_tab().title.ends_with(".prefab.ron"),
-            CMD_DISCARD_UNTITLED => idle && ws.untitled_tab().is_some(),
+            CMD_DISCARD_UNTITLED => idle && !has_drafts && ws.untitled_tab().is_some(),
             CMD_UNDO => idle && inspector.can_step(ws, false),
             CMD_REDO => idle && inspector.can_step(ws, true),
             CMD_COPY => idle && !session.selection().entities().is_empty(),
@@ -382,8 +413,7 @@ pub(super) fn extensions(ws: Option<&Workspace>) -> Vec<EditorMenuExtension> {
         );
     }
     if let Some(asset) = &ws.selected_asset {
-        let extension = asset.as_str().rsplit_once('.').map_or("", |(_, ext)| ext);
-        for action in catalog.asset_actions_for(extension) {
+        for action in catalog.asset_actions_for(asset.as_str()) {
             add("Assets", &action.id, &action.label, &action.command_id);
         }
     }
@@ -459,7 +489,7 @@ pub(super) struct MenuState {
 impl MenuState {
     pub(super) fn read(
         ws: Option<&Workspace>,
-        inspector: &InspectorPanel,
+        inspector: MenuInspector<'_>,
         shading: bool,
         spatial: bool,
     ) -> Self {
@@ -470,7 +500,7 @@ impl MenuState {
             disabled: std::array::from_fn(|i| ACTIONS[i].disabled(ws, inspector, shading, spatial)),
             spatial,
             project_open: ws.is_some(),
-            dirty: ws.is_some_and(Workspace::has_dirty_documents) || inspector.animation_pending(),
+            dirty: ws.is_some_and(Workspace::has_dirty_documents) || inspector.has_drafts,
             paused: ws.is_some_and(|ws| ws.status == JobStatus::Paused),
             recovery: ws.is_some_and(|ws| ws.session().has_autosave_recovery()),
             undo: undo.and_then(|status| status.label),
@@ -488,7 +518,7 @@ impl MenuState {
 
 pub(super) fn menu_bar_items(
     ws: Option<&Workspace>,
-    inspector: &InspectorPanel,
+    inspector: MenuInspector<'_>,
     shading_enabled: bool,
     spatial: bool,
 ) -> UiValue {
@@ -529,7 +559,7 @@ pub(super) fn menu_bar_items(
 
 pub(super) fn toolbar_items(
     ws: Option<&Workspace>,
-    inspector: &InspectorPanel,
+    inspector: MenuInspector<'_>,
     grid: bool,
     colliders: bool,
     spatial: bool,
@@ -559,7 +589,7 @@ pub(super) fn palette_items(
     index: &mut nara_editor_core::actions::CommandPaletteIndex,
     query: &str,
     ws: Option<&Workspace>,
-    inspector: &InspectorPanel,
+    inspector: MenuInspector<'_>,
     shading_enabled: bool,
     spatial: bool,
 ) -> UiValue {
@@ -701,7 +731,7 @@ mod tests {
             let (project, _) = crate::workspace::fixture();
             let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
             descriptor.backends = wgpu::Backends::empty();
-            let (mut app, _) = EditorApp::build(
+            let (mut app, surfaces) = EditorApp::build(
                 compile_editor_blueprint().unwrap(),
                 &mut editor_text_cache(false),
                 wgpu::Instance::new(descriptor),
@@ -720,26 +750,32 @@ mod tests {
             };
             let key = extension_key(&item);
             let (sender, receiver) = std::sync::mpsc::channel();
-            app.register_extensions(nara_editor_core::ExtensionContribution {
-                inspector_fields: vec![],
-                owner: "game".into(),
-                bundle: EditorExtensionBundle {
-                    menu_items: vec![item.clone()],
-                    ..Default::default()
+            let mut host = surfaces
+                .into_host(|scene| Ok(fret_host::HostSession::new(Default::default(), scene)))
+                .unwrap();
+            app.register_extensions(
+                &mut host,
+                nara_editor_core::ExtensionContribution {
+                    inspector_fields: vec![],
+                    owner: "game".into(),
+                    bundle: EditorExtensionBundle {
+                        menu_items: vec![item.clone()],
+                        ..Default::default()
+                    },
+                    commands: vec![nara_editor_core::ExtensionCommandBinding {
+                        id: item.command_id.clone(),
+                        grant: nara_editor_core::ExtensionEditGrant::ReadOnly,
+                        available: None,
+                        handler: Arc::new(move |_, _| {
+                            sender.send("validated").unwrap();
+                            Ok(vec![])
+                        }),
+                    }],
                 },
-                commands: vec![nara_editor_core::ExtensionCommandBinding {
-                    id: item.command_id.clone(),
-                    grant: nara_editor_core::ExtensionEditGrant::ReadOnly,
-                    available: None,
-                    handler: Arc::new(move |_, _| {
-                        sender.send("validated").unwrap();
-                        Ok(vec![])
-                    }),
-                }],
-            })
+            )
             .unwrap();
             let ws = app.workspace.as_ref();
-            let menus = menu_bar_items(ws, &InspectorPanel::default(), false, false);
+            let menus = menu_bar_items(ws, (&InspectorPanel::default()).into(), false, false);
             let tools = menus
                 .as_list()
                 .unwrap()
@@ -753,7 +789,7 @@ mod tests {
                 &mut app.palette_index,
                 "drops",
                 ws,
-                &InspectorPanel::default(),
+                (&InspectorPanel::default()).into(),
                 false,
                 false,
             );
@@ -775,7 +811,13 @@ mod tests {
             assert_eq!(display_shortcut(binding, false), windows);
             assert_eq!(display_shortcut(binding, true), mac);
         }
-        let tools = toolbar_items(None, &InspectorPanel::default(), false, false, false);
+        let tools = toolbar_items(
+            None,
+            (&InspectorPanel::default()).into(),
+            false,
+            false,
+            false,
+        );
         let keys: Vec<_> = tools
             .as_list()
             .unwrap()
@@ -789,7 +831,7 @@ mod tests {
     fn descriptors_cover_both_directions_of_every_command_surface() {
         let all: BTreeSet<_> = ACTIONS.iter().map(|a| a.id).collect();
         assert_eq!(all.len(), ACTIONS.len());
-        let menu = menu_bar_items(None, &InspectorPanel::default(), false, false);
+        let menu = menu_bar_items(None, (&InspectorPanel::default()).into(), false, false);
         let menu_ids: BTreeSet<_> = menu
             .as_list()
             .unwrap()
@@ -803,7 +845,7 @@ mod tests {
                 &mut Default::default(),
                 "",
                 None,
-                &InspectorPanel::default(),
+                (&InspectorPanel::default()).into(),
                 false,
                 false
             ))
@@ -811,7 +853,7 @@ mod tests {
         assert_eq!(
             ids(&toolbar_items(
                 None,
-                &InspectorPanel::default(),
+                (&InspectorPanel::default()).into(),
                 true,
                 false,
                 false
@@ -876,7 +918,7 @@ mod tests {
                 &mut Default::default(),
                 "undo",
                 Some(ws),
-                &InspectorPanel::default(),
+                (&InspectorPanel::default()).into(),
                 false,
                 false,
             )

@@ -77,6 +77,7 @@ impl EditorApp {
         );
         set_bool(store, "nara.play.active", playing);
         set_str(store, "nara.play.status_label", ws.status.label());
+        let inspector = MenuInspector::new(&self.inspector_panel, &self.panels);
         for (binding, id) in [
             ("nara.play.can_start", CMD_PLAY),
             ("nara.play.can_pause", CMD_PAUSE),
@@ -86,7 +87,7 @@ impl EditorApp {
             set_bool(
                 store,
                 binding,
-                action(id).is_some_and(|a| a.enabled(Some(ws), &self.inspector_panel)),
+                action(id).is_some_and(|a| a.enabled(Some(ws), inspector)),
             );
         }
         set_str(
@@ -106,7 +107,7 @@ impl EditorApp {
     pub(super) fn scene_dirty(&self) -> bool {
         self.workspace
             .as_ref()
-            .is_some_and(|ws| ws.session().is_dirty() || self.inspector_panel.has_drafts())
+            .is_some_and(|ws| ws.session().is_dirty() || self.draft_count() != 0)
     }
 
     pub(super) fn sync_chrome(&mut self, id: SurfaceId, store: &mut DataStore) {
@@ -128,6 +129,7 @@ impl EditorApp {
         }
         if let Some(ws) = &self.workspace {
             if id != STATUS_BAR {
+                let inspector = MenuInspector::new(&self.inspector_panel, &self.panels);
                 for (path, command) in [
                     ("nara.scene.can_save", CMD_SAVE),
                     ("nara.scene.can_undo", CMD_UNDO),
@@ -136,15 +138,13 @@ impl EditorApp {
                     set_bool(
                         store,
                         path,
-                        action(command)
-                            .unwrap()
-                            .enabled(Some(ws), &self.inspector_panel),
+                        action(command).unwrap().enabled(Some(ws), inspector),
                     );
                 }
                 set_bool(
                     store,
                     "nara.scene.dirty",
-                    ws.has_dirty_documents() || self.inspector_panel.has_drafts(),
+                    ws.has_dirty_documents() || self.draft_count() != 0,
                 );
                 if id == HEADER {
                     return;
@@ -250,7 +250,7 @@ impl EditorApp {
             self.open_menu.map_or(UiValue::Null, UiValue::U64),
         );
         let ws = self.workspace.as_ref();
-        let drafts = &self.inspector_panel;
+        let drafts = MenuInspector::new(&self.inspector_panel, &self.panels);
         let shading = self.viewport.can_cycle_shading_3d();
         let spatial = self.viewport.mode == crate::viewport::ViewportMode::ThreeD;
         let state = MenuState::read(ws, drafts, shading, spatial);
@@ -326,7 +326,7 @@ impl EditorApp {
                 "nara.scene.tools",
                 toolbar_items(
                     Some(ws),
-                    &self.inspector_panel,
+                    MenuInspector::new(&self.inspector_panel, &self.panels),
                     self.viewport.show_grid,
                     self.viewport.show_colliders,
                     self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
@@ -390,7 +390,7 @@ impl EditorApp {
                 &mut self.palette_index,
                 query,
                 self.workspace.as_ref(),
-                &self.inspector_panel,
+                MenuInspector::new(&self.inspector_panel, &self.panels),
                 self.viewport.can_cycle_shading_3d(),
                 self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
             );
@@ -445,9 +445,9 @@ impl EditorApp {
         self.sync_proposal_review(store);
 
         // Prefab Apply confirmation modal bindings
-        let prefab_open = self.inspector_panel.pending_prefab_apply.is_some();
+        let prefab_open = self.pending_prefab_apply.is_some();
         set_bool(store, "nara.prefab.open", prefab_open);
-        if let Some((_, edit)) = &self.inspector_panel.pending_prefab_apply {
+        if let Some((_, _, edit)) = &self.pending_prefab_apply {
             set_bool(store, "nara.prefab.blocked", false);
             set_str(
                 store,
@@ -498,7 +498,7 @@ impl EditorApp {
         text: &mut TextLayoutCache,
     ) -> FrameRequests {
         let mut siblings = Vec::new();
-        let has_drafts = self.inspector_panel.has_drafts();
+        let has_drafts = self.draft_count() != 0;
         if id == SCENE {
             let started = Instant::now();
             let mut rendered = false;

@@ -650,6 +650,8 @@ impl EditorProject {
         destination: &Path,
     ) -> Result<AssetId, ProjectError> {
         session.require_unmanaged()?;
+        let journal = crate::document::journal::Journal::for_project(self)?;
+        journal.require_clean()?;
         session.poll_gizmo_lease();
         let mut staged = session.snapshot_for_background()?;
         staged.refresh_asset_hints(|id| self.asset_hint(id));

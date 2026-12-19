@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nara_core::{Affine2, Affine3A, AssetId, EntityUuid, Mat3, Vec3};
 use nara_scene::{
@@ -79,22 +79,52 @@ pub(super) fn preserve_world(
     let destination = world(view, parent)?;
     // Resolve every source against the original hierarchy, including selections
     // containing both an ancestor and its child. Publish one scene patch.
+    let moving = entities.into_iter().collect::<BTreeSet<_>>();
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    for row in &view.entities {
+        if let Some(id) = row.parent
+            && !moving.contains(&row.id)
+        {
+            children.entry(id).or_default().push(row.id);
+        }
+    }
+    // Each space inherits independently through grouping nodes. Compensate only
+    // the first transform in each branch, stopping at separately selected roots.
     let mut updates = Vec::new();
-    for id in entities {
+    let mut pending = moving
+        .iter()
+        .map(|&id| (id, true, true))
+        .collect::<Vec<_>>();
+    while let Some((id, planar, spatial)) = pending.pop() {
         let row = prefabs::row(view, id).ok_or(EditorError::MissingEntity(id))?;
-        if row.parent == parent {
+        if moving.contains(&id) && row.parent == parent {
+            continue;
+        }
+        let adjust_2d = planar && row.typed::<Transform2d>()?.is_some();
+        let adjust_3d = spatial && row.typed::<Transform3d>()?.is_some();
+        let remaining = (planar && !adjust_2d, spatial && !adjust_3d);
+        if (remaining.0 || remaining.1)
+            && let Some(descendants) = children.get(&id)
+        {
+            pending.extend(
+                descendants
+                    .iter()
+                    .map(|&child| (child, remaining.0, remaining.1)),
+            );
+        }
+        if !adjust_2d && !adjust_3d {
             continue;
         }
         let old = world(view, Some(id))?;
         let mut changes = SceneEntity::new(id, &row.name);
-        if row.typed::<Transform2d>()?.is_some() {
+        if adjust_2d {
             check_parent(destination.planar.matrix2.determinant(), parent)?;
             let local = destination.planar.inverse() * old.planar;
             let transform = planar_trs(local, old.depth - destination.depth)
                 .ok_or(EditorError::UnrepresentableTransform(id))?;
             changes.set(&transform)?;
         }
-        if row.typed::<Transform3d>()?.is_some() {
+        if adjust_3d {
             check_parent(destination.spatial.matrix3.determinant(), parent)?;
             let local = destination.spatial.inverse() * old.spatial;
             let transform = Transform3d::try_from_affine(local)
@@ -115,7 +145,9 @@ pub(super) fn preserve_world(
                 &value,
             )?;
         }
-        row_mut(scene, changes.id)?.parent = parent;
+    }
+    for id in moving {
+        row_mut(scene, id)?.parent = parent;
     }
     Ok(())
 }
