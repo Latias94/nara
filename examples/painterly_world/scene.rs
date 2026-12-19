@@ -120,12 +120,7 @@ pub fn setup_world(
             PostProcessStage::BeforeToneMapping,
             PainterlyPostProcess::new(target, lanterns),
         )?;
-    if motion == SceneMotion::Interactive {
-        app.add_systems(CoreStage::Update, handle_keys)?;
-    }
-    if motion != SceneMotion::Still {
-        app.add_systems(CoreStage::Update, animate_cyclist)?;
-    }
+    install_systems(app, motion)?;
     Ok(())
 }
 
@@ -1656,5 +1651,26 @@ fn animate_cyclist(
     }
     for (part, mut transform) in &mut parts {
         *transform = part.pose(seconds);
+    }
+}
+
+fn install_systems(app: &mut App, motion: SceneMotion) -> Result<(), PluginError> {
+    if motion == SceneMotion::Interactive {
+        app.add_systems(CoreStage::Update, handle_keys)?;
+    }
+    if motion != SceneMotion::Still {
+        app.add_systems(CoreStage::Update, animate_cyclist)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn painterly_world_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app, SceneMotion::Interactive).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
     }
 }

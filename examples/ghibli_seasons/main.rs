@@ -22,6 +22,8 @@ mod ecosystem;
 mod experiment;
 mod hud;
 mod materials;
+#[path = "../common/showcase_render_modes.rs"]
+mod render_modes;
 #[cfg(not(target_arch = "wasm32"))]
 mod runner;
 // Keep the shared Wave 21D contracts read-only in this track.
@@ -86,7 +88,8 @@ Pass --skip once with a comma-separated list of targets
   cloud-deck,hero-clouds,godrays,froxel-fog,particles
 
 Controls:
-  1–5 shots, Q/E nudge season, T time, P painterly, I ink, C auto-cycle, Space pause
+  1–5 shots, Q/E nudge season, T time, Shift+P painterly, I ink, C auto-cycle, Space pause
+  P PCF/PCSS, O glass (sorted/weighted OIT)
   F1 Spring, F2 Summer, F3 Autumn, F4 Winter, Shift+F3 GPU debug HUD
   Drag the season slider to preview, release to commit, or press Escape to cancel
   Free Orbit: right-drag to orbit, scroll to zoom";
@@ -226,9 +229,6 @@ pub fn setup_world(
     if quality.dyn_res {
         app.insert_resource(quality.resolution_config())?
             .insert_resource(DynamicResolutionController::default())?;
-        if install_interactive_hud {
-            app.add_systems(Update, adapt_reflection.before(hud::refresh_readout))?;
-        }
     }
 
     let camera_entity = {
@@ -264,11 +264,26 @@ pub fn setup_world(
 
     if install_interactive_hud {
         hud::install_hud(app)?;
+    }
+    install_systems(app, install_interactive_hud, quality.dyn_res)?;
+    Ok(camera_entity)
+}
+
+fn install_systems(app: &mut App, interactive: bool, dyn_res: bool) -> DemoResult<()> {
+    if interactive {
+        app.init_resource::<TransparencyMode>()?;
+        if dyn_res {
+            app.add_systems(
+                Update,
+                adapt_reflection.before(atmosphere::retire_lut_warmup),
+            )?;
+        }
         app.add_systems(
             Update,
             (
                 atmosphere::retire_lut_warmup,
                 hud::apply_controls,
+                render_shortcuts,
                 tick_showcase_world,
                 hud::refresh_readout,
             )
@@ -277,7 +292,32 @@ pub fn setup_world(
     } else {
         app.add_systems(Update, tick_showcase_world)?;
     }
-    Ok(camera_entity)
+    Ok(())
+}
+
+fn render_shortcuts(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut filter: ResMut<ShadowFilterMode>,
+    mut transparency: ResMut<TransparencyMode>,
+    mut glass: Local<bool>,
+    mut commands: Commands,
+) -> SystemResult {
+    if keys.just_pressed(KeyCode::KeyP)
+        && !keys.pressed(KeyCode::ShiftLeft)
+        && !keys.pressed(KeyCode::ShiftRight)
+    {
+        render_modes::toggle_shadows(&mut filter);
+    }
+    if keys.just_pressed(KeyCode::KeyO) {
+        render_modes::toggle_glass(
+            &mut commands,
+            &mut glass,
+            &mut transparency,
+            Vec3::new(-6.0, 4.1, 10.0),
+            Vec2::new(6.0, 3.0),
+        )?;
+    }
+    Ok(())
 }
 
 fn scaled_extent(controller: &DynamicResolutionController, base: Extent2d) -> Extent2d {
@@ -364,6 +404,8 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
     let time_changed = previous.is_some_and(|old| old.key.time != next.time);
     let weather = time_changed || previous.is_none_or(|old| old.key.season != next.season);
     let climate_changed = weather || previous.is_none_or(|old| old.key.surface != next.surface);
+    let snow_changed = previous.is_none_or(|old| old.key.surface[0] != next.surface[0]);
+    let frost_changed = previous.is_none_or(|old| old.key.surface[3] != next.surface[3]);
     let shot_changed = previous.is_none_or(|old| old.key.shot != next.shot);
     let revision_changed = previous.is_none_or(|old| old.key != next);
     let climate = if !climate_changed && let Some(cached) = previous {
@@ -390,9 +432,13 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
             climate: climate.clone(),
         });
     }
-    if climate_changed {
+    if weather || snow_changed {
         materials::sync_material_palette(world, &ctrl, &climate);
+    }
+    if weather || frost_changed {
         terrain_river::sync_terrain_and_river(world, &ctrl, &climate);
+    }
+    if weather || snow_changed || frost_changed {
         ecosystem::sync_ecosystem(world, &ctrl, &climate);
     }
     architecture::sync_architecture(world, &ctrl, &climate);
@@ -405,7 +451,9 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
         weather,
         shot_changed,
     );
-    cameras::sync_cameras(world, &ctrl, snap);
+    if snap || shot_changed || ctrl.active_shot == CameraShotKind::FreeOrbit {
+        cameras::sync_cameras(world, &ctrl, snap);
+    }
 }
 
 fn tick_showcase_world(world: &mut World) {
@@ -658,3 +706,14 @@ web_entry::web_entry!(interactive(
     false,
     ShowcaseQuality::default()
 ));
+
+#[cfg(test)]
+#[test]
+fn ghibli_seasons_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app, true, true).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+    }
+}

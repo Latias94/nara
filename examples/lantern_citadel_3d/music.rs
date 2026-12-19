@@ -52,23 +52,27 @@ pub fn install(app: &mut App) -> DemoResult {
         MusicStateMix::new("mute", [0., 0.]),
         MusicStateMix::new("festival", [0.72, 0.85]),
     ];
-    app.insert_resource(MusicDeck::new(MusicClock::new(60., 4)?, stems, mixes)?)?
-        .add_systems(
-            Update,
-            |keys: Res<ButtonInput<KeyCode>>,
-             mut playing: Local<bool>,
-             mut deck: ResMut<MusicDeck>|
-             -> SystemResult {
-                if keys.just_pressed(KeyCode::KeyM) {
-                    *playing = !*playing;
-                    deck.transition_to_state(
-                        if *playing { "festival" } else { "mute" },
-                        BeatQuantize::Immediate,
-                        0.25,
-                    )?;
-                }
-                Ok(())
-            },
-        )?;
+    app.insert_resource(MusicDeck::new(MusicClock::new(60., 4)?, stems, mixes)?)?;
+    install_controls(app)
+}
+
+pub(super) fn install_controls(app: &mut App) -> DemoResult {
+    app.add_systems(
+        Update,
+        |keys: Res<ButtonInput<KeyCode>>,
+         mut playing: Local<bool>,
+         mut deck: ResMut<MusicDeck>|
+         -> SystemResult {
+            if keys.just_pressed(KeyCode::KeyM) {
+                *playing = !*playing;
+                deck.transition_to_state(
+                    if *playing { "festival" } else { "mute" },
+                    BeatQuantize::Immediate,
+                    0.25,
+                )?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }

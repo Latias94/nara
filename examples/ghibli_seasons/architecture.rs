@@ -937,6 +937,6 @@ pub fn sync_architecture(world: &mut World, ctrl: &SeasonController, climate: &S
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "world_tests.rs"]
 mod tests;

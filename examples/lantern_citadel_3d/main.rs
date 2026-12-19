@@ -71,11 +71,8 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult {
     app.init_resource::<Director>()?
         .insert_resource(OIT)?
         .insert_resource(PCSS)?
-        .insert_resource(RenderQualityTier::High)?
-        .add_systems(
-            Update,
-            (controls, camera, scene::drift, scene::ribbons).chain(),
-        )?;
+        .insert_resource(RenderQualityTier::High)?;
+    install_systems(app)?;
     let world = app.world_mut()?;
     world.spawn((
         MainView,
@@ -249,4 +246,25 @@ fn verify(dir: &std::path::Path) -> DemoResult {
         runner.finish()?;
     }
     Ok(())
+}
+
+fn install_systems(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(
+        Update,
+        (controls, camera, scene::drift, scene::ribbons).chain(),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn lantern_citadel_3d_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app).unwrap();
+    #[cfg(feature = "audio")]
+    music::install_controls(&mut app).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+    }
 }

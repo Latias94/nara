@@ -37,6 +37,8 @@ mod local_light_probe;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "pbr_demo/msaa_probe.rs"]
 mod msaa_probe;
+#[path = "common/showcase_render_modes.rs"]
+mod render_modes;
 #[path = "pbr_demo/showcase.rs"]
 mod showcase;
 #[cfg(not(target_arch = "wasm32"))]
@@ -494,10 +496,13 @@ fn read_pixels(
 fn setup_gallery(app: &mut App) -> Result<(), Box<dyn Error>> {
     let (width, height) = showcase::WINDOW_SIZE;
     app.add_plugins(
-        DefaultPlugins::new("Nara PBR | Dielectric above metal | Smooth → Rough")
-            .with_window_size(width, height),
+        DefaultPlugins::new(
+            "Nara PBR | Dielectric above metal | Smooth → Rough | P Shadows | O Glass",
+        )
+        .with_window_size(width, height),
     )?;
     showcase::setup(app.world_mut()?, RenderTarget::PrimaryWindow)?;
+    install_gallery_controls(app)?;
     Ok(())
 }
 
@@ -514,3 +519,61 @@ fn interactive() -> Result<(), Box<dyn Error>> {
 mod web_entry;
 #[cfg(target_arch = "wasm32")]
 web_entry::web_entry!(interactive());
+
+fn install_gallery_controls(app: &mut App) -> Result<(), PluginError> {
+    app.init_resource::<TransparencyMode>()?
+        .add_systems(Update, gallery_controls)?;
+    Ok(())
+}
+
+fn gallery_controls(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut filter: ResMut<ShadowFilterMode>,
+    mut transparency: ResMut<TransparencyMode>,
+    mut lighting: Local<bool>,
+    mut glass: Local<bool>,
+    mut commands: Commands,
+) -> SystemResult {
+    if keys.just_pressed(KeyCode::KeyP) {
+        if !*lighting {
+            let backdrop = nara::render3d::geometry::quad(Vec2::new(4.5, 3.4))?;
+            commands.spawn((
+                Mesh3d::from_mesh(backdrop),
+                StandardMaterial::matte(Color::rgb(0.34, 0.36, 0.40), 0.8),
+                Transform3d::from_xyz(0.0, 0.0, -0.85),
+                NotShadowCaster,
+            ));
+            commands.spawn((
+                DirectionalLight {
+                    shadows_enabled: true,
+                    intensity: 2.0,
+                    ..Default::default()
+                },
+                Transform3d::IDENTITY.with_looking_to(Vec3::new(0.26, -0.32, -1.0), Vec3::Y),
+            ));
+            *lighting = true;
+        }
+        render_modes::toggle_shadows(&mut filter);
+    }
+    if keys.just_pressed(KeyCode::KeyO) {
+        render_modes::toggle_glass(
+            &mut commands,
+            &mut glass,
+            &mut transparency,
+            Vec3::new(0.0, 0.0, 1.6),
+            Vec2::new(3.6, 1.6),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn pbr_demo_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_gallery_controls(&mut app).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+    }
+}

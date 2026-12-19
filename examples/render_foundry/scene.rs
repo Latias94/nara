@@ -998,12 +998,8 @@ pub fn setup_foundry(
 
     app.insert_resource(initial_hud)?
         .bind_ui_resource::<FoundryHudState>(hud_id, "")?
-        .bind_ui_resource::<FoundryHudState>(world_ui_id, "")?
-        .add_systems(
-            Update,
-            ((animate_foundry, animate_exhibits).chain(), handle_toggles),
-        )?;
-
+        .bind_ui_resource::<FoundryHudState>(world_ui_id, "")?;
+    install_systems(app)?;
     Ok(FoundryHandles {
         rtt_packet,
         prewarm,
@@ -1239,5 +1235,24 @@ fn handle_toggles(
                 "LIVE"
             },
         );
+    }
+}
+
+fn install_systems(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(
+        Update,
+        (animate_foundry, animate_exhibits, handle_toggles).chain(),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn render_foundry_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
     }
 }

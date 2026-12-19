@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn interactive(style: ToonStyle, time_of_day: TimeOfDay) -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(
-        DefaultPlugins::new("Nara Sky Shrine | Production Toon / Cel-Shading Pipeline")
+        DefaultPlugins::new("Nara Sky Shrine | Cel-Shading Pipeline | P PCF/PCSS")
             .with_window_size(1440, 810)
             .without_gamepad(),
     )?;

@@ -173,11 +173,8 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult<RenderImagePacke
     world.spawn(overlay);
     app.init_resource::<Deck>()?
         .init_resource::<Hud>()?
-        .bind_ui_resource::<Hud>(id, "hud")?
-        .add_systems(
-            Update,
-            (controls, views, flight::animate, bay::stream).chain(),
-        )?;
+        .bind_ui_resource::<Hud>(id, "hud")?;
+    install_systems(app)?;
     Ok(feed)
 }
 
@@ -256,5 +253,24 @@ fn views(
             title: title.into(),
             state: state.into(),
         };
+    }
+}
+
+fn install_systems(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(
+        Update,
+        (controls, views, flight::animate, bay::stream).chain(),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn command_deck_3d_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
     }
 }

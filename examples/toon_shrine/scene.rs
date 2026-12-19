@@ -819,9 +819,8 @@ pub fn setup_shrine(
 
     app.insert_resource(hud_state)?
         .bind_ui_resource::<ShrineHudState>(hud_id, "")?
-        .bind_ui_resource::<ShrineHudState>(tablet_id, "")?
-        .add_systems(Update, (animate_shrine, handle_shrine_keys))?;
-
+        .bind_ui_resource::<ShrineHudState>(tablet_id, "")?;
+    install_systems(app)?;
     Ok(())
 }
 
@@ -930,6 +929,15 @@ fn handle_shrine_keys(
         settings.time_of_day = settings.time_of_day.next();
         dirty = true;
     }
+    if keys.just_pressed(KeyCode::KeyP) {
+        settings.shadow_filter = match settings.shadow_filter {
+            ShadowFilterMode::Pcf => ShadowFilterMode::Pcss {
+                light_angular_radius: 0.035,
+                pcss_penumbra_scale: 1.5,
+            },
+            ShadowFilterMode::Pcss { .. } => ShadowFilterMode::Pcf,
+        };
+    }
     if keys.just_pressed(KeyCode::KeyO) {
         settings.outlines_enabled = !settings.outlines_enabled;
         dirty = true;
@@ -952,5 +960,21 @@ fn handle_shrine_keys(
 
     if dirty {
         sync_hud(&settings, &mut hud);
+    }
+}
+
+fn install_systems(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(Update, (animate_shrine, handle_shrine_keys).chain())?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn toon_shrine_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
     }
 }

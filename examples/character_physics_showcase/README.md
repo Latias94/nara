@@ -14,15 +14,15 @@ cargo +1.100.0 run --locked --example character_physics_showcase --no-default-fe
 | `R` | Release the moving test dummy or reset it upright |
 | `B` | Drop or lift the courtyard barrier |
 | `L` | Move the microphone between its clear and obstructed stations |
-| `M` | Toggle the spatial pulse. Interactive sessions start muted. |
+| `M` | Start or stop the spatial pulse. Interactive sessions start muted. |
 | `W` / `S`, `A` / `D` | Drive forward or in reverse and steer the buggy |
 | `Space`, `V` | Apply the handbrake or return the buggy to the starting line |
 
 The mint line on the courtyard follows the rover's actual waypoints. The baffle's meter
 shows the smoothed audio occlusion factor, and the dashed signal marks the test ray.
 Both remain active while the audio indicator reads `[M] AUDIO: MUTED`.
-`dev-3d` uses the engine's mock mixer by default. Add `audio-device` for audible desktop
-playback. The verification run always uses the mock mixer.
+The interactive loop starts only when you press `M`. The verification run starts it on the mock
+mixer to measure occlusion, attenuation and cutoff.
 
 ## Vulkan verification
 

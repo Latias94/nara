@@ -22,8 +22,8 @@ pub(super) fn show(
     app.add_plugins(
         DefaultPlugins::new("Nara PBR | Cooked model | Orbit with ← / →")
             .with_window_size(width, height),
-    )?
-    .add_systems(Update, orbit)?;
+    )?;
+    install_controls(app)?;
     setup(app, id, archive, RenderTarget::PrimaryWindow)?;
     Ok(())
 }
@@ -215,5 +215,21 @@ fn orbit(
     for (center, mut transform) in &mut cameras {
         transform.translation = center.0 + turn * (transform.translation - center.0);
         transform.rotation = (turn * transform.rotation).normalize();
+    }
+}
+
+fn install_controls(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(Update, orbit)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn imported_model_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_controls(&mut app).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
     }
 }

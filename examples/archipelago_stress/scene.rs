@@ -258,22 +258,7 @@ pub fn setup(
     let water = world.spawn((Name::new("Archipelago ocean"), ocean)).id();
     let (sailboat, skiff) = spawn_boats(world, &props, ocean)?;
 
-    app.add_systems(Update, (animate_explorer, billow_sails, follow_boats))?;
-    app.add_systems(
-        FixedUpdate,
-        steer_boats
-            .in_set(FixedUpdateSet::Simulate)
-            .before(Physics3dSet::Step),
-    )?;
-    app.add_systems(
-        PostUpdate,
-        (light_and_weather, update_spray.after(light_and_weather))
-            .after(extract_world_interactors)
-            .before(VfxSimulationSet),
-    )?;
-    if interactive {
-        app.add_systems(PreUpdate, controls)?;
-    }
+    install_systems(app, interactive)?;
     Ok(SceneHandles {
         camera,
         sailboat,
@@ -438,13 +423,14 @@ fn spawn_atmosphere(
                 sun_scattering: Color::rgb(0.016, 0.010, 0.007),
                 ..Default::default()
             },
-            #[cfg(target_arch = "wasm32")]
-            GtaoSettings {
-                half_resolution: RenderQualityTier::Medium.gtao_half_resolution(),
-                ..Default::default()
+            if cfg!(target_arch = "wasm32") {
+                GtaoSettings {
+                    half_resolution: RenderQualityTier::Medium.gtao_half_resolution(),
+                    ..Default::default()
+                }
+            } else {
+                GtaoSettings::default()
             },
-            #[cfg(not(target_arch = "wasm32"))]
-            GtaoSettings::default(),
         ))
         .id();
     Ok(camera)
@@ -1740,18 +1726,20 @@ fn follow_boats(
     mut lines: Query<(&MooringLine, &mut Transform3d), nara::ecs::Without<Boat>>,
 ) {
     for (velocity, mut wake) in &mut hulls {
-        wake.velocity_override = Some(velocity.linear);
+        if wake.velocity_override != Some(velocity.linear) {
+            wake.velocity_override = Some(velocity.linear);
+        }
     }
     let anchor = island.local_center(&origin) + Vec3::new(PIER_X + 1.42, 1.43, 35.40);
     for (line, mut pose) in &mut lines {
         if let Ok(boat) = boat_poses.get(line.0) {
             let cleat = boat.translation + boat.rotation * Vec3::new(-0.57, 0.33, 0.43);
             let delta = cleat - anchor;
-            *pose = Transform3d {
+            pose.set_if_neq(Transform3d {
                 translation: (anchor + cleat) * 0.5,
                 rotation: Quat::from_rotation_arc(Vec3::Y, delta.normalize_or(Vec3::Y)),
                 scale: Vec3::new(0.047, delta.length().max(0.01), 0.047),
-            };
+            });
         }
     }
 }
@@ -1763,18 +1751,26 @@ fn update_spray(
     mut spray: Query<(&GlobalTransform3d, &mut GpuParticleEmitter3d), nara::ecs::With<SprayAnchor>>,
 ) {
     if let (Ok(ocean), Ok((anchor, mut emitter))) = (ocean.single(), spray.single_mut()) {
+        let mut next = *emitter;
         ocean.sync_spray_emitter(
             anchor,
             &WorldWind3d::select(wind.iter()).unwrap_or_default(),
             &interactors,
-            &mut emitter,
+            &mut next,
         );
         // Keep the stock wind and speed response, concentrating it in the stern wash.
-        emitter.spawn_shape = GpuParticleSpawnShape3d::Box {
+        next.spawn_shape = GpuParticleSpawnShape3d::Box {
             half_extents: Vec3::new(0.70, 0.13, 1.05),
         };
-        emitter.spawn_rate *= 0.30;
-        emitter.initial_velocity.z -= 1.35;
+        next.spawn_rate *= 0.30;
+        next.initial_velocity.z -= 1.35;
+        if emitter.spawn_rate != next.spawn_rate
+            || emitter.spawn_shape != next.spawn_shape
+            || emitter.initial_velocity != next.initial_velocity
+            || emitter.velocity_spread != next.velocity_spread
+        {
+            *emitter = next;
+        }
     }
 }
 
@@ -1952,5 +1948,39 @@ fn billow_sails(
     for mut pose in &mut rigs {
         pose.rotation = Quat::from_rotation_y(-0.15 + 0.11 * (seconds * 2.2).sin());
         pose.scale.x = 0.90 + 0.018 * breeze.length();
+    }
+}
+
+fn install_systems(app: &mut App, interactive: bool) -> Result<(), PluginError> {
+    app.add_systems(
+        Update,
+        (animate_explorer, billow_sails, follow_boats).chain(),
+    )?;
+    app.add_systems(
+        FixedUpdate,
+        steer_boats
+            .in_set(FixedUpdateSet::Simulate)
+            .before(Physics3dSet::Step),
+    )?;
+    app.add_systems(
+        PostUpdate,
+        (light_and_weather, update_spray.after(light_and_weather))
+            .after(extract_world_interactors)
+            .before(VfxSimulationSet),
+    )?;
+    if interactive {
+        app.add_systems(PreUpdate, controls)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn archipelago_stress_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app, true).unwrap();
+    for stage in [PreUpdate, Update, FixedUpdate, PostUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
     }
 }

@@ -17,7 +17,7 @@ web_entry::web_entry!(interactive());
 
 use nara::prelude::*;
 use nara::render2d::lighting::LightingDiagnostics2d;
-use std::error::Error;
+use std::{error::Error, fmt::Write};
 type DemoResult<T = ()> = Result<T, Box<dyn Error>>;
 const CYAN: Color = Color::rgb(0.04, 1.9, 2.7);
 const AMBER: Color = Color::rgb(2.5, 0.78, 0.08);
@@ -220,18 +220,8 @@ fn configure(app: &mut App, target: RenderTarget, preset: Preset, scripted: bool
         ..Default::default()
     })?;
     app.init_resource::<Hud>()?
-        .bind_ui_resource::<Hud>(id, "hud")?
-        .add_systems(
-            FixedUpdate,
-            (pilot, harbor::agents, swarm::combat)
-                .chain()
-                .in_set(FixedUpdateSet::Simulate)
-                .after(Physics2dSet::Step),
-        )?
-        .add_systems(
-            Update,
-            (controls, swarm::upload, lights, camera, hud).chain(),
-        )?;
+        .bind_ui_resource::<Hud>(id, "hud")?;
+    install_systems(app)?;
     Ok(())
 }
 fn controls(
@@ -308,12 +298,17 @@ fn lights(
         Has<harbor::Beacon>,
     )>,
 ) {
+    if !game.is_changed() {
+        return;
+    }
     for (s, mut light) in &mut spots {
-        light.enabled = game.lit;
+        if light.enabled != game.lit {
+            light.enabled = game.lit;
+        }
         light.direction = Vec2::from_angle(s.0 + 0.48 * (game.time * 0.85 + s.0 * 3.).sin());
     }
     for (mut light, blast, base) in &mut points {
-        light.intensity = if !game.lit {
+        let intensity = if !game.lit {
             0.
         } else if let Some(blast) = blast {
             blast.1 * 8.
@@ -322,6 +317,9 @@ fn lights(
         } else {
             3.1
         };
+        if light.intensity != intensity {
+            light.intensity = intensity;
+        }
     }
 }
 fn camera(
@@ -329,23 +327,42 @@ fn camera(
     mut cam: Single<(&mut Camera2d, &mut Transform2d, &mut Lighting2d)>,
     mut ring: Single<&mut Transform2d, (With<Reticle>, Without<Camera2d>)>,
 ) {
+    if !game.is_changed() {
+        return;
+    }
     let (camera, t, light) = &mut *cam;
     let zoom = matches!(game.preset, Preset::Lights);
-    camera.zoom = if zoom { 2.05 } else { 1. };
-    t.translation = if zoom {
+    let magnification = if zoom { 2.05 } else { 1. };
+    if camera.zoom != magnification {
+        camera.zoom = magnification;
+    }
+    let position = if zoom {
         game.player.clamp(-CAMERA_LIMIT, CAMERA_LIMIT)
     } else {
         Vec2::ZERO
     };
-    light.ambient = if game.lit {
+    if t.translation != position {
+        t.translation = position;
+    }
+    let ambient = if game.lit {
         Color::rgb(0.18, 0.23, 0.33)
     } else {
         Color::WHITE
     };
+    if light.ambient != ambient {
+        light.ambient = ambient;
+    }
     ring.translation = game.player;
     ring.rotation = game.time;
 }
-type HudValues = (Preset, usize, usize, usize, usize, &'static str, f32, u32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HudValues {
+    preset: Preset,
+    total: usize,
+    telemetry: (usize, usize, usize),
+    status: (&'static str, u32, u32),
+}
 
 fn hud(
     game: Res<Game>,
@@ -375,31 +392,67 @@ fn hud(
     };
     let occluders = stats.occluders.applied;
     let agents = agents.iter().count();
-    let values = (
-        game.preset,
+    let values = HudValues {
+        preset: game.preset,
         total,
-        lights,
-        occluders,
-        agents,
-        state,
-        game.shield,
-        game.score,
-    );
+        telemetry: (lights, occluders, agents),
+        status: (state, game.shield.round_ties_even() as u32, game.score),
+    };
     if *previous == Some(values) {
         return;
     }
-    *previous = Some(values);
-    *model = Hud {
-        mode: game.preset.label().into(),
-        total: if total < 1000 {
-            total.to_string()
+    let old = previous.replace(values);
+    if old.is_none_or(|old| old.preset != values.preset) {
+        model.mode.clear();
+        model.mode.push_str(game.preset.label());
+    }
+    if old.is_none_or(|old| old.total != total) {
+        model.total.clear();
+        if total < 1000 {
+            let _ = write!(model.total, "{total}");
         } else {
-            format!("{},{:03}", total / 1000, total % 1000)
-        },
-        telemetry: format!("{lights} lights   /   {occluders} occluders   /   {agents} nav agents"),
-        status: format!(
+            let _ = write!(model.total, "{},{:03}", total / 1000, total % 1000);
+        }
+    }
+    if old.is_none_or(|old| old.telemetry != values.telemetry) {
+        model.telemetry.clear();
+        let _ = write!(
+            model.telemetry,
+            "{lights} lights   /   {occluders} occluders   /   {agents} nav agents"
+        );
+    }
+    if old.is_none_or(|old| old.status != values.status) {
+        model.status.clear();
+        let _ = write!(
+            model.status,
             "{state}  {:.0}%     /     {} INTERCEPTS",
             game.shield, game.score
-        ),
-    };
+        );
+    }
+}
+
+fn install_systems(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(
+        FixedUpdate,
+        (pilot, harbor::agents, swarm::combat)
+            .chain()
+            .in_set(FixedUpdateSet::Simulate)
+            .after(Physics2dSet::Step),
+    )?;
+    app.add_systems(
+        Update,
+        (controls, swarm::upload, lights, camera, hud).chain(),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn neon_swarm_2d_schedules_have_no_ambiguities() {
+    let mut app = App::new();
+    install_systems(&mut app).unwrap();
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+    }
 }

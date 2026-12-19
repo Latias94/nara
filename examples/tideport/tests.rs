@@ -508,10 +508,10 @@ fn tideport_schedules_have_no_ambiguities() {
     // without unrelated engine plugin schedules.
     let mut app = App::new();
     crate::install_app(&mut app, RenderTarget::PrimaryWindow, true).unwrap();
-    let fixed = app.check_schedule_ambiguities_in(FixedUpdate);
-    let presentation = app.check_schedule_ambiguities_in(Update);
-    assert!(fixed.is_empty(), "{fixed:#?}");
-    assert!(presentation.is_empty(), "{presentation:#?}");
+    for stage in [Update, FixedUpdate] {
+        let report = app.inspect_schedule(stage).unwrap();
+        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
