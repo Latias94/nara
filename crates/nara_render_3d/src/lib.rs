@@ -152,7 +152,9 @@ pub use plugin::{
 #[cfg(feature = "wgpu")]
 pub use reflection_probe::ReflectionProbe3d;
 #[cfg(feature = "wgpu")]
-pub use render_effects::{DecalTargets3d, EffectView3d, RenderEffects3d, SortedTransparency3d};
+pub use render_effects::{
+    DecalTargets3d, EffectView3d, RenderEffects3d, SortedTransparency3d, TransparencyMode,
+};
 #[cfg(feature = "wgpu")]
 pub use render_feature::{
     AtmosphereLut, ComputeOnlyFeatureError, DirectionalShadowCaster3d, FeatureDescriptor,
@@ -196,8 +198,9 @@ pub mod prelude {
         RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
         RenderQualityTier, SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d,
         ShadowFilterMode, ShadowLodPolicy, ShadowStability, SkinnedMesh, Skybox, SpotLight,
-        StandardMaterial3d, TemporalJitter3d, TextureRef, ViewBlackboard, ViewFrameContext3d,
-        ViewMetadata, ViewTemporalContext, WindField3d, geometry, set_weight_by_name,
+        StandardMaterial3d, TemporalJitter3d, TextureRef, TransparencyMode, ViewBlackboard,
+        ViewFrameContext3d, ViewMetadata, ViewTemporalContext, WindField3d, geometry,
+        set_weight_by_name,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{

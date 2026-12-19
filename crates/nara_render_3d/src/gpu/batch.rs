@@ -1,4 +1,4 @@
-use nara_asset::Handle;
+use nara_asset::{BlendMode, Handle};
 use nara_core::Aabb3d;
 use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::gpu::mesh_asset::{MeshPool, index_ranges};
@@ -20,7 +20,7 @@ use crate::{CameraShading3d, FeatureFlags, Material3d, RenderFeature3d};
 
 use super::{
     gpu_driven::CullLimits,
-    instances::Draw,
+    instances::{Draw, Material},
     local_shadows::LocalShadows,
     pipeline::{FrameMaterial, MeshPipeline},
     scene::{Camera, Scene, ViewVisibility},
@@ -35,6 +35,7 @@ pub(super) enum DrawLayer {
     SceneColorOpaque,
     TransmissionOpaque,
     Transparent,
+    Oit,
 }
 
 impl DrawLayer {
@@ -46,12 +47,25 @@ impl DrawLayer {
         }
     }
 
-    fn for_view(alpha: PsoAlphaMode, draw: &Draw, shading: CameraShading3d) -> Self {
-        let layer = Self::new(
-            alpha,
-            draw.route.scene_color,
-            shading == CameraShading3d::Wireframe,
-        );
+    fn for_view(
+        material: &Material,
+        draw: &Draw,
+        shading: CameraShading3d,
+        mode: crate::TransparencyMode,
+    ) -> Self {
+        let wireframe = shading == CameraShading3d::Wireframe;
+        let layer = Self::new(material.alpha, draw.route.scene_color, wireframe);
+        if mode == crate::TransparencyMode::WeightedBlendedOit
+            && !wireframe
+            && !draw.route.scene_color
+            && material.custom.is_none()
+            && matches!(
+                material.alpha,
+                PsoAlphaMode::Blend(BlendMode::Straight | BlendMode::Premultiplied)
+            )
+        {
+            return Self::Oit;
+        }
         if layer == Self::SceneColorOpaque
             && draw.route.stock_transmission
             && shading == CameraShading3d::Lit
@@ -180,6 +194,7 @@ impl ViewDraws {
                     scene_color_opaque: 0,
                     transmission_opaque: 0,
                     transparent: 0,
+                    oit: 0,
                     indirect_arguments: 0,
                     uses_scene_color: false,
                     stock_transmission: false,
@@ -438,7 +453,8 @@ impl ViewDraws {
                 selected != sample.selected
                     || draw.route != sample.route
                     || mesh != sample.mesh
-                    || DrawLayer::for_view(material.alpha, draw, view.shading) != sample.layer
+                    || DrawLayer::for_view(material, draw, view.shading, scene.transparency)
+                        != sample.layer
             }) {
                 continue;
             }
@@ -458,11 +474,16 @@ impl ViewDraws {
                     let index = index as usize;
                     let draw = &scene.instances.draws[index];
                     let material = scene.instances.materials.get(draw.material);
-                    let layer = DrawLayer::for_view(material.alpha, draw, view.shading);
+                    let layer =
+                        DrawLayer::for_view(material, draw, view.shading, scene.transparency);
                     (
                         index,
                         layer,
-                        view.camera.distance(draw.center),
+                        if layer == DrawLayer::Oit {
+                            0.0
+                        } else {
+                            view.camera.distance(draw.center)
+                        },
                         batch.indirect.is_some(),
                         draw.bounds
                             .is_none_or(|bounds| view.frustum.intersects_aabb(bounds)),
@@ -569,6 +590,7 @@ pub(super) struct ViewBatches {
     scene_color_opaque: usize,
     transmission_opaque: usize,
     transparent: usize,
+    oit: usize,
     pub(super) indirect_arguments: u32,
     pub(super) shadows: ShadowPlan,
     shadow_casters: bool,
@@ -661,7 +683,14 @@ impl ViewBatches {
             .partition_point(|batch| batch.layer < DrawLayer::TransmissionOpaque);
         self.transparent = self
             .batches
-            .partition_point(|batch| batch.layer != DrawLayer::Transparent);
+            .partition_point(|batch| batch.layer < DrawLayer::Transparent);
+        self.oit = if scene.transparency == crate::TransparencyMode::Sorted {
+            self.batches.len()
+        } else {
+            self.transparent
+                + self.batches[self.transparent..]
+                    .partition_point(|batch| batch.layer == DrawLayer::Transparent)
+        };
         self.indirect_arguments = 0;
         let mut instances = 0;
         for batch in &mut self.batches[..self.scene_color_opaque] {
@@ -745,6 +774,14 @@ impl ViewBatches {
 
     pub(super) fn transparent(&self) -> &[DrawBatch] {
         &self.batches[self.transmission_opaque..]
+    }
+
+    pub(super) fn sorted(&self) -> &[DrawBatch] {
+        &self.batches[self.transmission_opaque..self.oit]
+    }
+
+    pub(super) fn oit(&self) -> &[DrawBatch] {
+        &self.batches[self.oit..]
     }
 }
 

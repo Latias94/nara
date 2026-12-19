@@ -8,6 +8,19 @@ use nara_scene::spatial::Frustum;
 
 use crate::{ViewJitter3d, view_fog::ViewFog};
 
+/// Transparency rendering strategy for stock alpha-blended 3D meshes.
+/// Insert as a world resource. Defaults to back-to-front sorted blending.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, nara_ecs::Resource)]
+pub enum TransparencyMode {
+    /// Classic back-to-front per-object sorted alpha blending.
+    #[default]
+    Sorted,
+    /// McGuire & Bavoil (2013) weighted blended order-independent transparency.
+    /// Stock straight and premultiplied layers composite before sorted refraction,
+    /// custom materials, additive draws and effects.
+    WeightedBlendedOit,
+}
+
 /// The camera state and frame age used when preparing a raster effect.
 #[derive(Clone, Copy)]
 pub struct EffectView3d<'a> {

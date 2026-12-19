@@ -10,7 +10,7 @@ use super::{
     PassPipeline, Pipelines, RasterPipeline, depth_state,
 };
 use crate::gpu::{
-    motion,
+    motion, oit,
     reflectance::{self, SurfaceReplay},
 };
 
@@ -252,6 +252,19 @@ impl PipelineCompiler {
             targets[mrt.count() - 1] = Some(motion::FORMAT.into());
         }
         let target_count = match kind {
+            PassPipeline::Mesh(_, _, _, DrawLayer::Oit, ..) => {
+                targets[0] = Some(oit_target(
+                    oit::ACCUM_FORMAT,
+                    wgpu::BlendFactor::One,
+                    wgpu::BlendFactor::One,
+                ));
+                targets[1] = Some(oit_target(
+                    oit::REVEAL_FORMAT,
+                    wgpu::BlendFactor::Zero,
+                    wgpu::BlendFactor::OneMinusSrc,
+                ));
+                2
+            }
             PassPipeline::SurfaceReplay(_, _, output, _) => output.target_count(),
             _ => mrt.count(),
         };
@@ -350,6 +363,7 @@ pub(super) struct ReplayShaders {
     mrt: [Option<ReplayShader>; 5],
     surface: [Option<ReplayShader>; 2],
     transparent: Option<ReplayShader>,
+    oit: Option<ReplayShader>,
 }
 
 impl ReplayShaders {
@@ -441,6 +455,16 @@ impl ReplayShaders {
             PassPipeline::Mesh(..) if pass.mrt() != OpaqueMrt::COLOR => {
                 Some(self.mrt_shader(device, pass, source, self.has_surface_view))
             }
+            PassPipeline::Mesh(_, _, _, DrawLayer::Oit, ..) => {
+                Some(self.oit.get_or_insert_with(|| {
+                    ReplayShader::append(
+                        device,
+                        source,
+                        "nara_surface_",
+                        nara_pbr_shader::builtin::oit_material(),
+                    )
+                }))
+            }
             PassPipeline::Mesh(key, ..) if key.alpha.blend().is_some() => {
                 Some(self.transparent.get_or_insert_with(|| {
                     ReplayShader::append(
@@ -490,6 +514,26 @@ impl ReplayShader {
             source: wgpu::ShaderSource::Wgsl(source),
         });
         Self { module, prefix }
+    }
+}
+
+fn oit_target(
+    format: wgpu::TextureFormat,
+    src_factor: wgpu::BlendFactor,
+    dst_factor: wgpu::BlendFactor,
+) -> wgpu::ColorTargetState {
+    let component = wgpu::BlendComponent {
+        src_factor,
+        dst_factor,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState {
+            color: component,
+            alpha: component,
+        }),
+        write_mask: wgpu::ColorWrites::ALL,
     }
 }
 

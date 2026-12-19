@@ -119,6 +119,7 @@ impl DeviceData {
 #[derive(Clone, Copy)]
 pub(super) enum DrawPass {
     Scene(wgpu::TextureFormat, MsaaSamples, super::pipeline::OpaqueMrt),
+    Oit,
     Probe,
     Wireframe(wgpu::TextureFormat, MsaaSamples),
     Depth(MsaaSamples, bool),
@@ -131,7 +132,7 @@ pub(super) enum DrawPass {
 impl DrawPass {
     fn uses_surface(self, alpha: PsoAlphaMode) -> bool {
         match self {
-            Self::Scene(..) | Self::Probe | Self::SurfaceReplay(..) => true,
+            Self::Scene(..) | Self::Oit | Self::Probe | Self::SurfaceReplay(..) => true,
             Self::Wireframe(..) => false,
             Self::Depth(..) | Self::Motion(..) | Self::Shadow => alpha == PsoAlphaMode::Mask,
             Self::Outline(..) => alpha != PsoAlphaMode::Opaque,

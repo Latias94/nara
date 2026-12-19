@@ -1,0 +1,247 @@
+use nara_asset::BlendMode;
+use nara_render_core::{
+    ViewLoadOp,
+    gpu::{RenderGraphInspection, RenderViewPass},
+};
+
+use super::*;
+use crate::TransparencyMode;
+
+fn layer(world: &mut World, red: bool) {
+    let (color, position, blend) = if red {
+        (
+            Color::rgba(1.0, 0.0, 0.0, 0.5),
+            Vec3::new(-0.25, 0.0, -2.0),
+            BlendMode::Straight,
+        )
+    } else {
+        (
+            Color::rgba(0.0, 0.0, 1.0, 0.5),
+            Vec3::new(0.25, 0.0, -4.0),
+            BlendMode::Premultiplied,
+        )
+    };
+    spawn_quad(
+        world,
+        Vec2::splat(0.625),
+        position,
+        unlit(color, AlphaMode::Blend(blend)),
+    );
+}
+
+fn glass(world: &mut World) {
+    let material = Material3dAsset::new(Material3dDescriptor {
+        transmission_factor: 1.0,
+        ..Default::default()
+    })
+    .unwrap();
+    spawn_quad(
+        world,
+        Vec2::splat(0.2),
+        Vec3::NEG_Z,
+        StandardMaterial::from_asset(Arc::new(material)),
+    );
+}
+
+fn frame(world: &mut World, samples: MsaaSamples) -> RenderFramePacket {
+    let image = image_target(32, 32);
+    let camera = world
+        .spawn((
+            Camera3d::default().with_msaa(samples),
+            HdrSettings::linear(),
+        ))
+        .id();
+    propagate_scene(world);
+    let mut view = full_view(image, camera, Mat4::IDENTITY);
+    view.load = ViewLoadOp::Clear(Color::rgb(0.0, 1.0, 0.0));
+    single_target(image, [view])
+}
+
+#[test]
+fn extraction_routes_only_stock_source_over_layers_to_oit() {
+    let mut world = scene_world();
+    layer(&mut world, true);
+    layer(&mut world, false);
+    glass(&mut world);
+    spawn_quad(
+        &mut world,
+        Vec2::ONE,
+        Vec3::NEG_Z * 3.0,
+        unlit(Color::WHITE, AlphaMode::Blend(BlendMode::Additive)),
+    );
+    let packet = frame(&mut world, MsaaSamples::Off);
+    let mut pass = Gpu3dPass::default();
+    for (mode, expected) in [
+        (None, 0),
+        (Some(TransparencyMode::WeightedBlendedOit), 2),
+        (Some(TransparencyMode::Sorted), 0),
+    ] {
+        if let Some(mode) = mode {
+            world.insert_resource(mode);
+        }
+        pass.begin_frame(&world, &[&packet]);
+        pass.extract(&world, &packet, &|_, _| false);
+        let batches = pass.draws.view(packet.views()[0].id).unwrap();
+        assert_eq!(batches.oit().len(), expected);
+        assert_eq!(batches.sorted().len(), 4 - expected);
+        assert!(batches.stock_transmission);
+        assert!(batches.transmission_writes_depth());
+        if expected > 0 {
+            let order: Vec<_> = batches
+                .oit()
+                .iter()
+                .map(|batch| {
+                    let draw = &pass.scene.instances.draws[batch.draw];
+                    pass.scene
+                        .instances
+                        .materials
+                        .get(draw.material)
+                        .alpha
+                        .blend()
+                })
+                .collect();
+            assert_eq!(
+                order,
+                [Some(BlendMode::Straight), Some(BlendMode::Premultiplied)]
+            );
+        }
+        pass.finish_frame_extraction(false);
+    }
+}
+
+fn assert_oit_graph(graph: &RenderGraphInspection, enabled: bool) {
+    let passes: Vec<_> = graph
+        .passes
+        .iter()
+        .filter(|pass| pass.name.starts_with("3d.oit_"))
+        .map(|pass| pass.name)
+        .collect();
+    let textures: Vec<_> = graph
+        .resources
+        .iter()
+        .filter(|resource| resource.name.starts_with("3d.oit_"))
+        .collect();
+    if !enabled {
+        assert!(passes.is_empty());
+        assert!(textures.is_empty());
+        return;
+    }
+    assert_eq!(passes, ["3d.oit_accum", "3d.oit_composite"]);
+    assert_eq!(textures.len(), 2);
+    let index = |name| graph.passes.iter().position(|p| p.name == name).unwrap();
+    let accum = index("3d.oit_accum");
+    let composite = index("3d.oit_composite");
+    assert!(index("3d.opaque_sky") < accum && accum < composite);
+    assert!(composite < index("nara.composite"));
+    for name in ["3d.oit_accum", "3d.oit_reveal"] {
+        let texture = textures.iter().find(|t| t.name == name).unwrap();
+        assert!(texture.alias_group.is_some());
+        assert_eq!((texture.first_pass, texture.last_pass), (accum, composite));
+        assert!(graph.passes[accum].writes.contains(&name));
+        assert!(graph.passes[composite].reads.contains(&name));
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn oit_graph_skips_sorted_and_ineligible_views_and_precedes_refraction() {
+    let gpu = request_gpu();
+    let mut pass = Gpu3dPass::default();
+    pass.register_feature(FeatureQuad::new(
+        RenderFeature3dStage::AfterTransparent,
+        [-0.9, -0.9, -0.7, -0.7],
+        0.9,
+        Vec3::X,
+    ));
+    let mut renderer = renderer(&gpu, pass);
+    for (weighted, blend, refract) in [
+        (false, true, false),
+        (true, false, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let mut world = scene_world();
+        if weighted {
+            world.insert_resource(TransparencyMode::WeightedBlendedOit);
+        }
+        if blend {
+            layer(&mut world, true);
+        }
+        if refract {
+            glass(&mut world);
+        }
+        let packet = frame(&mut world, MsaaSamples::X4);
+        let input = RenderInput::capture(&world, packet);
+        let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+        let graph = report.graph_inspection(input.packet().target()).unwrap();
+        assert_oit_graph(graph, weighted && blend);
+        let index = |name| graph.passes.iter().position(|p| p.name == name);
+        assert_eq!(index("3d.transparent").is_some(), !weighted && blend);
+        assert_eq!(index("3d.scene_color_mips").is_some(), refract);
+        if let Some(composite) = index("3d.oit_composite") {
+            let glass = index("3d.scene_color_mips").unwrap();
+            assert!(composite < glass);
+            assert!(glass < index("3d.after_transparent").unwrap());
+        }
+        if !weighted {
+            let pixels = common::read_image(&gpu, &output);
+            assert_srgb(pixels[16 * 32 + 16], Vec3::new(0.5, 0.5, 0.0), 2);
+        }
+        wait_for_submission(&gpu, report.submission);
+    }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn weighted_oit_is_order_independent_with_single_sample_and_msaa_depth() {
+    let gpu = request_gpu();
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    for samples in SAMPLE_MODES {
+        let mut render = |red_first| {
+            let mut world = scene_world();
+            world.insert_resource(TransparencyMode::WeightedBlendedOit);
+            layer(&mut world, red_first);
+            layer(&mut world, !red_first);
+            spawn_quad(
+                &mut world,
+                Vec2::splat(0.1),
+                Vec3::new(0.0, 0.4, -1.0),
+                unlit(Color::WHITE, AlphaMode::Opaque),
+            );
+            let packet = frame(&mut world, samples);
+            let input = RenderInput::capture(&world, packet);
+            let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+            let graph = report.graph_inspection(input.packet().target()).unwrap();
+            assert_oit_graph(graph, true);
+            assert!(graph.passes.iter().all(|p| p.name != "3d.transparent"));
+            common::read_image(&gpu, &output)
+        };
+        let first = render(true);
+        let second = render(false);
+        assert_eq!(first.len(), 32 * 32);
+        assert_eq!(first.len(), second.len());
+        let delta = first
+            .iter()
+            .flatten()
+            .zip(second.iter().flatten())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap();
+        assert!(delta <= 1, "{samples:?} maximum channel delta {delta}");
+        let pixel = |x: usize, y: usize| first[y * 32 + x];
+        assert_srgb(pixel(0, 0), Vec3::Y, 1);
+        assert_srgb(pixel(16, 9), Vec3::ONE, 1);
+        assert_srgb(pixel(5, 16), Vec3::new(0.5, 0.5, 0.0), 2);
+        assert_srgb(pixel(26, 16), Vec3::new(0.0, 0.5, 0.5), 2);
+        // Two 50% layers leave 25% green. Depths 2 and 4 give a 14^3 : 12^3 ratio.
+        assert_srgb(pixel(16, 16), Vec3::new(0.46, 0.25, 0.29), 2);
+        common::capture_pixels(
+            "weighted-oit",
+            samples,
+            Extent2d::new(32, 32).unwrap(),
+            &first,
+        );
+    }
+    renderer.check_errors().unwrap();
+}

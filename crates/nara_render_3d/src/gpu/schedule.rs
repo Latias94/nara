@@ -9,7 +9,7 @@ use nara_render_core::{
 };
 
 use super::{
-    DrawPass, Gpu3dPass, gtao, ibl, local_shadows, raster,
+    DrawPass, Gpu3dPass, gtao, ibl, local_shadows, oit, raster,
     reflectance::{self, SurfaceReplay},
     scene::Background,
     shadows, validate_viewport,
@@ -130,7 +130,9 @@ pub(super) fn plan(
     let needs_screen_depth = needs_gtao || shared_plan.screen_depth;
     let needs_decals = renderer.has_decals(batches, opaque.active);
     let transparency_effects = renderer.has_transparency_effects(batches);
-    let transparent = !batches.transparent().is_empty() || transparency_effects;
+    let sorted = !batches.sorted().is_empty() || transparency_effects;
+    let weighted = !batches.oit().is_empty();
+    let transparent = sorted || weighted;
     let after_opaque = opaque.active;
     let before_transparent = before.active || composite.active;
     let after_transparent = after.active;
@@ -293,7 +295,7 @@ pub(super) fn plan(
 
     let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
     let multisampled = samples == MsaaSamples::X4;
-    let resolve_final = multisampled
+    let mut resolve_final = multisampled
         && needs_final_depth
         && (after_opaque
             || scene_color_opaque
@@ -312,6 +314,7 @@ pub(super) fn plan(
         indirect
             || resolve_early
             || resolve_final
+            || multisampled && weighted
             || needs_screen_depth
             || opaque_history
             || needs_decals
@@ -338,7 +341,7 @@ pub(super) fn plan(
         depth = recovered;
         graph.add_pass(PassId("3d.hiz_history"), HIZ_HISTORY, &[depth], &[]);
     }
-    let resolved_depth = if resolve_early {
+    let mut resolved_depth = if resolve_early {
         plan_depth_resolve(
             graph,
             depth,
@@ -797,7 +800,55 @@ pub(super) fn plan(
             );
         }
     }
-    if transparent {
+    if weighted {
+        // Accumulate against the latest single-sample reverse-Z depth. Reuse this
+        // resolve for overlays and post effects when no later stage can write depth.
+        if multisampled && (!resolve_early || raster_depth != depth) {
+            let final_here = !transmission_depth && !after_transparent;
+            resolved_depth = plan_depth_resolve(
+                graph,
+                raster_depth,
+                final_here && surface_depth,
+                final_here && publish_depth,
+                preserves_outside,
+            )?;
+            resolve_final &= !final_here;
+        }
+        let oit_depth = if multisampled {
+            resolved_depth
+        } else {
+            raster_depth
+        };
+        let accum = graph.transient(
+            texture::OIT_ACCUM,
+            PooledTextureDescriptor::target(extent, oit::ACCUM_FORMAT),
+        );
+        let reveal = graph.transient(
+            texture::OIT_REVEAL,
+            PooledTextureDescriptor::target(extent, oit::REVEAL_FORMAT),
+        );
+        let (mut inputs, _) = shared_plan.bindings(TRANSPARENT, &shared);
+        inputs.extend([oit_depth, mesh_color]);
+        inputs.extend(lighting_inputs.into_iter().flatten());
+        graph.add_pass(PassId("3d.oit_accum"), OIT_ACCUM, &inputs, &[accum, reveal]);
+
+        // Blend into the current raster attachment so refraction sees the composite
+        // and subsequent features retain their original multisample color and depth.
+        let color = graph.next_version(mesh_color);
+        let resolve = (multisampled && !sorted && !after_transparent)
+            .then(|| graph.next_version(prior_scene));
+        let mut outputs = vec![color.with_key(texture::COLOR)];
+        outputs.extend(resolve.map(|target| target.with_key(texture::RESOLVE_COLOR)));
+        graph.add_pass(
+            PassId("3d.oit_composite"),
+            OIT_COMPOSITE,
+            &[mesh_color, accum, reveal],
+            &outputs,
+        );
+        mesh_color = color;
+        scene_color = resolve.unwrap_or(color);
+    }
+    if sorted {
         let color = graph.next_version(mesh_color);
         let resolves = multisampled && !after_transparent;
         scene_color = if resolves {

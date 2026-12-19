@@ -43,6 +43,7 @@ mod lod;
 mod material;
 mod morph;
 mod motion;
+mod oit;
 mod pipeline;
 pub use pipeline::scene_lighting_layout_entries;
 
@@ -468,6 +469,7 @@ struct DeviceData {
         wgpu::BindGroup,
     >,
     msaa: Option<MsaaPipelines>,
+    oit: HashMap<(wgpu::TextureFormat, u32), oit::Composite>,
     motion: motion::MotionPipelines,
 }
 
@@ -502,6 +504,7 @@ impl DeviceData {
             surface_replay_resolve: [None, None],
             surface_resolve_groups: Default::default(),
             msaa: None,
+            oit: HashMap::new(),
             motion: motion::MotionPipelines::default(),
         }
     }

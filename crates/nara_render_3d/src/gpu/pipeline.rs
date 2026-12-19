@@ -202,6 +202,15 @@ impl PassPipeline {
             DrawPass::Scene(format, samples, mrt) => {
                 Self::Mesh(key, format, samples, layer, Default::default(), mrt, false)
             }
+            DrawPass::Oit => Self::Mesh(
+                key,
+                super::oit::ACCUM_FORMAT,
+                MsaaSamples::Off,
+                DrawLayer::Oit,
+                Default::default(),
+                OpaqueMrt::COLOR,
+                false,
+            ),
             DrawPass::Probe => Self::Mesh(
                 MeshPipeline {
                     dithered: false,

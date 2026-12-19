@@ -127,7 +127,7 @@ impl BatchScratch {
             // Off-camera casters still need shadow pipelines. Sample each variant
             // before camera rejection so request capture never scans the instance list.
             let material = scene.instances.materials.get(draw.material);
-            let layer = DrawLayer::for_view(material.alpha, draw, shading);
+            let layer = DrawLayer::for_view(material, draw, shading, scene.transparency);
             let mesh = &draw.mesh.0;
             let cpu_size = draw.multi.is_none()
                 || !scene.cpu_visibility.is_empty()
@@ -271,7 +271,8 @@ impl BatchScratch {
                 self.visible.push((
                     index,
                     layer,
-                    if indirect {
+                    // Weighted layers retain submission order regardless of camera depth.
+                    if indirect || layer == DrawLayer::Oit {
                         0.0
                     } else {
                         camera.distance(draw.center)
