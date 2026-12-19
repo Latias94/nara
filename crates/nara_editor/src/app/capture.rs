@@ -330,7 +330,7 @@ impl DockPainter for Painter<'_> {
                 } else {
                     theme.resolved_inactive_tab_ink()
                 };
-                let b = rect(tab.text_layout_bounds);
+                let b = rect(tab.text_layout_bounds());
                 let (leading, trailing) = tab_insets(decoration, theme);
                 self.list
                     .push(DrawCmd::PushClip(ClipShape::rect(rect(tab.visible_bounds))));
@@ -371,7 +371,7 @@ impl DockPainter for Painter<'_> {
                     self.list.push(DrawCmd::PopClip);
                 }
                 self.list.push(DrawCmd::PopClip);
-                if let Some(close) = tab.close_bounds
+                if let Some(close) = tab.close_bounds()
                     && let Some(icon) = crate::icons::dock_icon("nara.window_close")
                 {
                     self.centered_icon(rect(close), &icon, 12., ink);
