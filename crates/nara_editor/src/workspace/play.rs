@@ -201,7 +201,10 @@ impl Workspace {
             return;
         }
         let result = (|| -> Result<Vec<_>> {
-            let registry = EditorRegistry::new(builtin_component_schemas()?, schema.catalog)?;
+            let registry = self
+                .session()
+                .registry()
+                .with_schemas(builtin_component_schemas()?, schema.catalog)?;
             Ok(self.documents.set_registry_all(registry)?)
         })();
         match result {
@@ -258,4 +261,40 @@ impl Workspace {
             };
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn review_gate_schema_preserves_tools() {
+    use nara_editor_core::{EditorExtensionId, EditorMenuExtension};
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    let mut registry = ws.session().registry().clone();
+    registry
+        .register_menu_item(EditorMenuExtension {
+            id: EditorExtensionId::new("tools.review.marker").unwrap(),
+            label: "Marker".into(),
+            menu_path: "Tools".into(),
+            command_id: EditorExtensionId::new("tools.review.run").unwrap(),
+            shortcut: None,
+        })
+        .unwrap();
+    ws.documents.set_registry_all(registry).unwrap();
+    assert_eq!(ws.session().registry().menu_items().count(), 1);
+    let origin = Rc::new(JobOrigin {
+        directory: ws.project.directory().to_path_buf(),
+        kind: JobKind::Schema,
+    });
+    ws.deferred_schema = Some(DeferredSchema {
+        origin,
+        catalog: ComponentSchemaCatalog::default(),
+    });
+    ws.publish_deferred_schema();
+    assert!(
+        ws.console
+            .entries()
+            .iter()
+            .any(|e| e.message.contains("Schema refreshed"))
+    );
+    let after = ws.session().registry().menu_items().count();
+    assert_eq!(after, 1);
 }

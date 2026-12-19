@@ -35,7 +35,7 @@ impl EditorApp {
             self.dirty_panes |= PANE_BIT_SCENE;
             if let Some(proxy) = &self.proxy {
                 let _ = proxy.send_event(HostEvent::Commands(vec![
-                    HostCommand::Show(SCENE),
+                    HostCommand::Redraw(OVERLAY),
                     HostCommand::Redraw(SCENE),
                 ]));
             }
@@ -71,6 +71,17 @@ impl EditorApp {
             }
             commands.push(HostCommand::Show(INSPECTOR));
             CloseDecision::Cancel
+        } else if choice == "save"
+            && !reviewing_live
+            && let Some(ws) = &mut self.workspace
+        {
+            match self.inspector_panel.save_assets(ws, true) {
+                Ok(()) => save_and_close(Some(ws), self.inspector_panel.unapplied_count()),
+                Err(error) => {
+                    ws.warn(format!("Close cancelled: {error}"));
+                    CloseDecision::Defer
+                }
+            }
         } else {
             decide_close(self.workspace.as_mut(), drafts, choice)
         };
@@ -95,7 +106,7 @@ impl EditorApp {
     pub(super) fn sync_close(&self, store: &mut DataStore) {
         set_bool(store, "nara.close.open", self.pending_close.is_some());
         if let (Some(target), Some(ws)) = (&self.pending_close, &self.workspace) {
-            let has_drafts = self.inspector_panel.has_drafts();
+            let has_drafts = self.inspector_panel.unapplied_count() != 0;
             let has_untitled = ws.has_dirty_untitled();
             let has_live = ws.has_pending_live_review();
             let switching = matches!(target, PendingClose::Project(_));
@@ -110,12 +121,12 @@ impl EditorApp {
                     ws.live_deltas.len()
                 )
             } else if has_drafts {
-                draft_close_detail(ws, self.inspector_panel.draft_count())
+                draft_close_detail(ws, self.inspector_panel.unapplied_count())
             } else if has_untitled {
                 "Untitled has unsaved edits. Cancel to use Save Scene As, or discard all changes."
                     .to_owned()
             } else {
-                "Save or discard changes to your scenes and prefabs.".to_owned()
+                "Save or discard changes to your scenes, prefabs and animations.".to_owned()
             };
             set_str(store, "nara.close.title", title);
             set_str(store, "nara.close.detail", detail);
@@ -129,7 +140,11 @@ impl EditorApp {
                 },
             );
             set_bool(store, "nara.close.has_drafts", has_drafts);
-            set_bool(store, "nara.close.has_dirty", ws.has_dirty_documents());
+            set_bool(
+                store,
+                "nara.close.has_dirty",
+                ws.has_dirty_documents() || self.inspector_panel.animation_pending(),
+            );
             set_bool(store, "nara.close.has_untitled", has_untitled);
             set_bool(store, "nara.close.has_live", has_live);
         }
@@ -367,12 +382,12 @@ fn close_choices_and_page_controls_fit_their_panes() {
                 set_str(&mut store, "nara.close.detail", "Review unsaved changes.");
                 if case == "live" {
                     (
-                        "ScenePane",
+                        "OverlayPane",
                         ["close-cancel", "close-discard-live", "close-keep-live"],
                     )
                 } else {
                     (
-                        "ScenePane",
+                        "OverlayPane",
                         [
                             "close-cancel",
                             if case == "drafts" {

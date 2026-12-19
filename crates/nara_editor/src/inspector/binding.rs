@@ -69,6 +69,7 @@ impl InspectorPanel {
         let selection = Rc::new(Selection::for_entities(session, active_selection));
         if self.selection_snapshot.as_ref() != Some(&selection) {
             // Retire mounted row controls (including open overlays) only on target changes.
+            self.rotation_degrees.clear();
             self.target_generation += 1;
             self.active_asset_picker = None;
             set_bool(store, "nara.inspector.adding", false);
@@ -303,7 +304,7 @@ impl InspectorPanel {
                         _ => shape,
                     };
                     let color_seed = ColorSeed::admit(expected.iter().flatten(), shared);
-                    let (widget_kind, value_text, bool_value, swatch_color, enum_options) =
+                    let (mut widget_kind, value_text, bool_value, swatch_color, enum_options) =
                         if !field.schema.choices().is_empty() && member.segments().is_empty() {
                             (
                                 FieldWidgetKind::Enum,
@@ -332,8 +333,16 @@ impl InspectorPanel {
                     if let Some(kind) = stops::kind(shape) {
                         label.push_str(kind.hint());
                     }
-                    let numbers = [None, Some("x"), Some("y"), Some("z"), Some("w")]
-                        .map(|axis| controls::uniform_number(&expected, axis));
+                    let numbers = if row_id == "nara.Transform3d::rotation"
+                        && widget_kind == FieldWidgetKind::Vector(4)
+                    {
+                        label = "Rotation (°)".into();
+                        widget_kind = FieldWidgetKind::Vector(3);
+                        rotation::display(&expected, &mut self.rotation_degrees)
+                    } else {
+                        [None, Some("x"), Some("y"), Some("z"), Some("w")]
+                            .map(|axis| controls::uniform_number(&expected, axis))
+                    };
                     let [number, x, y, z, w] = numbers;
                     let choice = if widget_kind == FieldWidgetKind::Enum && !mixed {
                         value_text.as_str().into()

@@ -177,9 +177,7 @@ fn apply_command(
         }
         EditorCommand::Reparent { entities, parent } => {
             projection.initial = None;
-            for entity in entities {
-                row_mut(scene, entity)?.parent = parent;
-            }
+            super::reparent::preserve_world(scene, registry, prefabs, entities, parent)?;
         }
         EditorCommand::SetField {
             entities,

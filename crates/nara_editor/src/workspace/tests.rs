@@ -639,3 +639,100 @@ fn dangling_references_and_opaque_records_remain_lossless_with_distinct_diagnost
     let text = std::fs::read_to_string(ws.session().document().path().unwrap()).unwrap();
     assert!(text.contains("payload") && text.contains("77") && text.contains(&missing.to_string()));
 }
+
+#[test]
+fn reparent_preserves_planar_and_spatial_world_pose_and_depth_in_one_step() {
+    use nara_core::Quat;
+    use nara_scene::spatial::Transform3d;
+    let (_copy, mut ws) = fixture();
+    let parent = EntityUuid::try_random().unwrap();
+    let mut row = SceneEntity::new(parent, "Rig");
+    let planar = Transform2d {
+        rotation: 0.45,
+        scale: Vec2::splat(2.),
+        ..Transform2d::from_xyz(70., -10., 3.)
+    };
+    let spatial = Transform3d {
+        rotation: Quat::from_rotation_y(0.75),
+        scale: Vec3::splat(3.),
+        ..Transform3d::from_xyz(-4., 2., 5.)
+    };
+    row.set(&planar).unwrap();
+    row.set(&spatial).unwrap();
+    assert!(ws.apply(EditorCommand::Create(row)));
+    let child = EntityUuid::try_random().unwrap();
+    let mut row = SceneEntity::new(child, "Probe");
+    let pose = Transform2d {
+        rotation: -0.1,
+        ..Transform2d::from_xyz(10., 5., 7.)
+    };
+    let pose3 = Transform3d::from_xyz(1., 3., 6.).with_rotation(Quat::from_rotation_x(-0.33));
+    row.set(&pose).unwrap();
+    row.set(&pose3).unwrap();
+    assert!(ws.apply(EditorCommand::Create(row)));
+    let before = ws.session().document().scene().clone();
+    for destination in [Some(parent), None] {
+        let prior = ws.session().document().scene().clone();
+        assert!(ws.reparent_entity(child, destination));
+        let row = ws
+            .session()
+            .document()
+            .scene()
+            .entities
+            .iter()
+            .find(|row| row.id == child)
+            .unwrap();
+        assert_eq!(row.parent, destination);
+        let local = row.typed::<Transform2d>().unwrap().unwrap();
+        let local3 = row.typed::<Transform3d>().unwrap().unwrap();
+        let p = destination.map_or(Transform2d::IDENTITY, |_| planar);
+        let p3 = destination.map_or(Transform3d::IDENTITY, |_| spatial);
+        assert!((p.affine() * local.affine()).abs_diff_eq(pose.affine(), 1e-4));
+        assert_eq!(p.z + local.z, pose.z);
+        assert!((p3.affine() * local3.affine()).abs_diff_eq(pose3.affine(), 1e-4));
+        assert!(ws.undo());
+        assert_eq!(ws.session().document().scene(), &prior);
+        assert!(ws.redo());
+    }
+    assert!(ws.undo() && ws.undo());
+    assert_eq!(ws.session().document().scene(), &before);
+}
+
+#[test]
+fn reparent_preserves_state_on_singular_parent_rejection() {
+    use nara_scene::spatial::Transform3d;
+    let (_copy, mut ws) = fixture();
+    for spatial in [false, true] {
+        let parent = EntityUuid::try_random().unwrap();
+        let mut row = SceneEntity::new(parent, "Zero scale");
+        let child = if spatial {
+            row.set(&Transform3d {
+                scale: Vec3::ZERO,
+                ..Transform3d::IDENTITY
+            })
+            .unwrap();
+            ws.create_3d(Vec3::ONE).unwrap()
+        } else {
+            row.set(&Transform2d {
+                scale: Vec2::X,
+                ..Transform2d::IDENTITY
+            })
+            .unwrap();
+            ws.create(Vec2::ONE, None, None).unwrap()
+        };
+        assert!(ws.apply(EditorCommand::Create(row)));
+        let before = ws.session().stamp();
+        let result = ws.documents.apply(
+            before.id,
+            EditorCommand::Reparent {
+                entities: vec![child],
+                parent: Some(parent),
+            },
+        );
+        assert!(
+            matches!(result, Err(nara_editor_core::EditorError::SingularParent(id)) if id == parent),
+            "{result:?}"
+        );
+        assert_eq!(ws.session().stamp(), before);
+    }
+}

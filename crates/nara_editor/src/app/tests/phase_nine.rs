@@ -244,15 +244,15 @@ fn remote_tab_follows_the_play_document_and_selects_sampled_entities() {
             Some(false)
         );
         set_str(
-            &mut ui.scene.store,
+            &mut ui.overlay.store,
             "nara.palette.query",
             "View: Remote Scene Tree",
         );
         ui.frame();
         let palette = ui
-            .scene
+            .overlay
             .store
-            .get(ui.scene.store.find_path("nara.palette.rows").unwrap())
+            .get(ui.overlay.store.find_path("nara.palette.rows").unwrap())
             .unwrap()
             .as_list()
             .unwrap();

@@ -26,6 +26,7 @@ pub const ASSETS: SurfaceId = SurfaceId(4);
 pub const ANIMATION: SurfaceId = SurfaceId(8);
 pub const CONSOLE: SurfaceId = SurfaceId(5);
 
+pub const OVERLAY: SurfaceId = SurfaceId(9);
 pub const HEADER: SurfaceId = SurfaceId(6);
 pub const STATUS_BAR: SurfaceId = SurfaceId(7);
 
@@ -33,6 +34,7 @@ pub(crate) fn chrome_slots() -> WindowChromeSlots {
     WindowChromeSlots::default()
         .with_top(HEADER, 36.)
         .with_bottom(STATUS_BAR, 24.)
+        .with_overlay(OVERLAY)
         .with_client_titlebar(ClientTitlebarConfig::default())
 }
 

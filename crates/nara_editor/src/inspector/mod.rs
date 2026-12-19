@@ -8,6 +8,7 @@ mod flipbook;
 mod format;
 mod import;
 mod numeric;
+mod rotation;
 mod stops;
 mod target;
 #[cfg(test)]
@@ -94,6 +95,8 @@ pub struct InspectorPanel {
     #[cfg(test)]
     pub(crate) rebuilds: usize,
     animation: animation::AnimationInspector,
+    pub(crate) timeline_focused: bool,
+    rotation_degrees: Vec<[f64; 3]>,
     transport: timeline::Transport,
     import: import::ImportInspector,
     flipbook: flipbook::FlipbookInspector,
@@ -164,9 +167,13 @@ impl InspectorPanel {
     }
 
     pub fn draft_count(&self) -> usize {
-        self.pending_drafts.len()
-            + usize::from(self.import.dirty())
-            + usize::from(self.animation_pending())
+        self.unapplied_count()
+            + usize::from(self.animation.dirty())
+            + usize::from(self.flipbook.dirty())
+    }
+
+    pub(crate) fn unapplied_count(&self) -> usize {
+        self.pending_drafts.len() + usize::from(self.import.dirty())
     }
 
     pub fn has_drafts(&self) -> bool {
@@ -177,7 +184,6 @@ impl InspectorPanel {
         let count = self.draft_count();
         if all {
             self.import = import::ImportInspector::default();
-            self.animation = animation::AnimationInspector::default();
         }
         self.pending_drafts.retain(|(selection, _), _| {
             !all && Some(selection) != self.selection_snapshot.as_ref()
@@ -330,5 +336,137 @@ impl InspectorPanel {
         };
         let (entity, component, path) = bound.target.key.live_key(entity);
         workspace.keep_live_field(entity, component, path)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UndoTarget {
+    Scene,
+    Flipbook,
+    Animation,
+}
+
+impl InspectorPanel {
+    pub(crate) fn undo_target(&self, ws: &Workspace) -> UndoTarget {
+        if !self.timeline_focused
+            && (!ws.session().selection().entities().is_empty() || self.pinned)
+        {
+            return UndoTarget::Scene;
+        }
+        if self.animation.editor.is_some() && self.animation.selection == ws.selected_asset {
+            UndoTarget::Animation
+        } else if self.flipbook.editor.is_some() && self.flipbook.selection == ws.selected_asset {
+            UndoTarget::Flipbook
+        } else {
+            UndoTarget::Scene
+        }
+    }
+
+    pub(crate) fn active_dirty(&self, ws: &Workspace) -> bool {
+        match self.undo_target(ws) {
+            UndoTarget::Scene => ws.session().is_dirty() || self.unapplied_count() != 0,
+            UndoTarget::Animation => self.animation.dirty(),
+            UndoTarget::Flipbook => self.flipbook.dirty(),
+        }
+    }
+
+    pub(crate) fn can_step(&self, ws: &Workspace, redo: bool) -> bool {
+        match self.undo_target(ws) {
+            UndoTarget::Scene => {
+                let id = ws.active_tab().id;
+                if redo {
+                    ws.documents.redo_status(id).available
+                } else {
+                    ws.documents.undo_status(id).available
+                }
+            }
+            UndoTarget::Flipbook => self.flipbook.editor.as_ref().is_some_and(|editor| {
+                if redo {
+                    editor.can_redo()
+                } else {
+                    editor.can_undo()
+                }
+            }),
+            UndoTarget::Animation => self.animation.editor.as_ref().is_some_and(|editor| {
+                if redo {
+                    editor.can_redo()
+                } else {
+                    editor.can_undo()
+                }
+            }),
+        }
+    }
+
+    /// Asset editors expose the adjacent undo and redo steps.
+    pub(crate) fn asset_history(&self, target: UndoTarget) -> Vec<&str> {
+        match target {
+            UndoTarget::Scene => Vec::new(),
+            UndoTarget::Animation => self
+                .animation
+                .editor
+                .iter()
+                .flat_map(|editor| editor.undo_label().into_iter().chain(editor.redo_label()))
+                .collect(),
+            UndoTarget::Flipbook => self
+                .flipbook
+                .editor
+                .iter()
+                .flat_map(|editor| {
+                    [editor.can_undo(), editor.can_redo()]
+                        .into_iter()
+                        .filter_map(|available| available.then_some("Flipbook edit"))
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn step_history(&mut self, ws: &mut Workspace, redo: bool) -> bool {
+        self.transport.playing = false;
+        match self.undo_target(ws) {
+            UndoTarget::Scene => {
+                if redo {
+                    ws.redo()
+                } else {
+                    ws.undo()
+                }
+            }
+            UndoTarget::Flipbook => {
+                self.flipbook.refresh = true;
+                let editor = self.flipbook.editor.as_mut().unwrap();
+                if redo { editor.redo() } else { editor.undo() }
+            }
+            UndoTarget::Animation => {
+                self.animation.refresh = true;
+                let editor = self.animation.editor.as_mut().unwrap();
+                let result = if redo { editor.redo() } else { editor.undo() };
+                result.unwrap_or_else(|error| {
+                    ws.warn(error.to_string());
+                    false
+                })
+            }
+        }
+    }
+
+    pub(crate) fn save_assets(&mut self, ws: &mut Workspace, all: bool) -> anyhow::Result<()> {
+        let target = self.undo_target(ws);
+        if (all || target == UndoTarget::Animation)
+            && let Some(editor) = &mut self.animation.editor
+            && editor.is_dirty()
+        {
+            self.animation.refresh = true;
+            self.animation.error.clear();
+            editor.save()?;
+            ws.success("Saved animation to disk");
+        }
+        if (all || target == UndoTarget::Flipbook)
+            && let Some(editor) = &mut self.flipbook.editor
+            && editor.is_dirty()
+        {
+            self.flipbook.refresh = true;
+            self.flipbook.error.clear();
+            editor.save()?;
+            ws.success("Saved flipbook to disk");
+        }
+        Ok(())
     }
 }

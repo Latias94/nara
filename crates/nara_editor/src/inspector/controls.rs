@@ -178,47 +178,60 @@ impl BoundField {
         edits: &[(&str, &EditMode)],
         preview: Option<ComponentValue>,
         linked: bool,
+        mut rotation: Option<&mut [[f64; 3]]>,
     ) -> Result<Vec<EditorCommand>, String> {
         let mut commands = Vec::new();
-        for (&entity, expected) in self.target.selection.targets.iter().zip(&self.expected) {
+        for (index, (&entity, expected)) in self
+            .target
+            .selection
+            .targets
+            .iter()
+            .zip(&self.expected)
+            .enumerate()
+        {
             let mut value = preview
                 .as_ref()
                 .or(expected.as_ref())
                 .cloned()
                 .ok_or(target::CHANGED)?;
-            for &(port, mode) in edits {
-                let mut next = self.edited_value(&value, port, mode)?;
-                if linked
-                    && edits.len() == 1
-                    && let FieldWidgetKind::Vector(size) = self.kind
-                {
-                    let original = value
-                        .get(port)
-                        .and_then(ComponentValue::as_f64)
-                        .ok_or("Missing scale axis")?;
-                    let edited = next
-                        .get(port)
-                        .and_then(ComponentValue::as_f64)
-                        .ok_or("Missing scale axis")?;
-                    // A zero baseline has no ratio. Translate all axes by the edit delta.
-                    for axis in AXES.iter().take(size).copied().filter(|axis| *axis != port) {
-                        let other = value
-                            .get(axis)
+            if let Some(angles) = rotation.as_deref_mut() {
+                value =
+                    rotation::edit(&value, angles.get_mut(index).ok_or(target::CHANGED)?, edits)?;
+            } else {
+                for &(port, mode) in edits {
+                    let mut next = self.edited_value(&value, port, mode)?;
+                    if linked
+                        && edits.len() == 1
+                        && let FieldWidgetKind::Vector(size) = self.kind
+                    {
+                        let original = value
+                            .get(port)
                             .and_then(ComponentValue::as_f64)
                             .ok_or("Missing scale axis")?;
-                        let scaled = if original == 0.0 {
-                            other + edited
-                        } else {
-                            other * (edited / original)
-                        };
-                        next.set_path(
-                            &ComponentFieldPath::from_fields([axis]),
-                            ComponentValue::f64(scaled).map_err(|e| e.to_string())?,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        let edited = next
+                            .get(port)
+                            .and_then(ComponentValue::as_f64)
+                            .ok_or("Missing scale axis")?;
+                        // A zero baseline has no ratio. Translate all axes by the edit delta.
+                        for axis in AXES.iter().take(size).copied().filter(|axis| *axis != port) {
+                            let other = value
+                                .get(axis)
+                                .and_then(ComponentValue::as_f64)
+                                .ok_or("Missing scale axis")?;
+                            let scaled = if original == 0.0 {
+                                other + edited
+                            } else {
+                                other * (edited / original)
+                            };
+                            next.set_path(
+                                &ComponentFieldPath::from_fields([axis]),
+                                ComponentValue::f64(scaled).map_err(|e| e.to_string())?,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
                     }
+                    value = next;
                 }
-                value = next;
             }
             let mut target = self.target.clone();
             target.selection = Rc::new(Selection::for_entities(session, &[entity]));
@@ -332,11 +345,14 @@ impl InspectorPanel {
         } else {
             None
         };
+        let mut angles = (row_id(store, index) == Some("nara.Transform3d::rotation"))
+            .then(|| self.rotation_degrees.clone());
         let commands = match bound.commands(
             session,
             edits,
             preview,
             row_id(store, index).is_some_and(|id| self.linked_scales.contains(id)),
+            angles.as_deref_mut(),
         ) {
             Ok(commands) => commands,
             Err(error) if error == target::CHANGED || error == target::SELECTION_CHANGED => {
@@ -348,6 +364,9 @@ impl InspectorPanel {
             return ControlResult::Rejected("Could not apply this value".into());
         }
         self.pending_drafts.remove(&bound.draft_key());
+        if let Some(angles) = angles {
+            self.rotation_degrees = angles;
+        }
         self.sync(store, workspace, self.last_floating, true);
         let canonical = edits
             .iter()
@@ -368,6 +387,71 @@ mod tests {
     use super::*;
     use nara_core::Vec2;
     use nara_scene::spatial::Transform2d;
+
+    #[test]
+    fn euler_degrees_edit_quaternion_and_history_names_the_entity() {
+        use nara_core::{Quat, Vec3};
+        use nara_scene::spatial::Transform3d;
+        let (_copy, mut ws) = crate::workspace::fixture();
+        let entity = ws.create_3d(Vec3::ONE).unwrap();
+        assert!(ws.apply(EditorCommand::Rename {
+            entity,
+            name: "Station A".into()
+        }));
+        assert_eq!(
+            ws.session().history_window(1).0[0],
+            r#"Rename "New 3D Entity" -> "Station A""#
+        );
+        let mut panel = InspectorPanel::default();
+        let mut store = DataStore::new();
+        InspectorPanel::seed(&mut store);
+        panel.sync(&mut store, &ws, false, true);
+        let index = store
+            .get(store.find_path("nara.inspector.rows").unwrap())
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .position(|r| {
+                r.as_object().unwrap()["id"].as_str() == Some("nara.Transform3d::rotation")
+            })
+            .unwrap();
+        let fields = row(&store, index).unwrap().as_object().unwrap();
+        assert_eq!(fields["kind"].as_str(), Some("vec3"));
+        assert!(fields["label"].as_str().unwrap().contains('°'));
+        let before = ws.session().document().scene().clone();
+        let edits = [
+            ("x", &EditMode::Absolute(UiValue::F64(25.))),
+            ("y", &EditMode::Absolute(UiValue::F64(100.))),
+            ("z", &EditMode::Absolute(UiValue::F64(190.))),
+        ];
+        assert!(matches!(
+            panel.commit_control(&mut store, &mut ws, index, &edits),
+            ControlResult::Accepted { .. }
+        ));
+        let fields = row(&store, index).unwrap().as_object().unwrap();
+        for (axis, angle) in [("x", 25.), ("y", 100.), ("z", 190.)] {
+            assert!((fields[axis].as_f64().unwrap() - angle).abs() < 1e-3);
+        }
+        let actual = ws
+            .session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|r| r.id == entity)
+            .unwrap()
+            .typed::<Transform3d>()
+            .unwrap()
+            .unwrap()
+            .rotation;
+        let expected = Quat::from_rotation_z(190f32.to_radians())
+            * Quat::from_rotation_y(100f32.to_radians())
+            * Quat::from_rotation_x(25f32.to_radians());
+        assert!(actual.dot(expected).abs() > 0.99999);
+        assert_eq!(ws.session().history_window(1).0[0], r#"Rotate "Station A""#);
+        assert!(ws.undo());
+        assert_eq!(ws.session().document().scene(), &before);
+    }
 
     #[test]
     fn scale_link_preserves_ratio_and_commits_one_edit() {

@@ -38,6 +38,16 @@ pub(super) fn capture_compact(
             let b = ui.tree.bounds(node).unwrap();
             assert!(b.y + b.height <= next.y, "{b:?} overlaps {next:?}");
         }
+        app.inspector_panel.close_picker();
+        let list = capture::compose(app, panes, gpu, text, ASSETS, size).unwrap();
+        app.write_composite(&list, gpu, text, &dir.join("compact-2d.png"), size)
+            .unwrap();
+        // Show the popup straddling the Hierarchy / Scene splitter.
+        let wide = [1600, 900];
+        open_file_menu(app, &mut panes.header, text, wide[0] as f32);
+        let list = capture::compose(app, panes, gpu, text, ASSETS, wide).unwrap();
+        app.write_composite(&list, gpu, text, &dir.join("file-menu-overlay.png"), wide)
+            .unwrap();
     } else {
         // Exercise both sides of the cursor on the temporary project copy.
         let ws = app.workspace.as_mut().unwrap();
@@ -199,9 +209,9 @@ impl Workbench {
             PointerButton::Primary,
         );
         self.frame();
-        let panel = find_key(&self.scene, "history-panel").unwrap();
-        assert!(self.scene.tree.bounds(panel).unwrap().height > 38.);
-        let store = &self.scene.store;
+        let panel = find_key(&self.overlay, "history-panel").unwrap();
+        assert!(self.overlay.tree.bounds(panel).unwrap().height > 38.);
+        let store = &self.overlay.store;
         let rows = store
             .get(store.find_path("nara.scene.history").unwrap())
             .unwrap()
@@ -211,9 +221,9 @@ impl Workbench {
             .iter()
             .position(|r| r.as_object().unwrap()["steps"].as_i64() == Some(steps))
             .unwrap();
-        let mut entries = nodes(&self.scene, "history-entry");
-        entries.sort_by_key(|&node| center(&self.scene, node)[1] as i32);
-        let point = center(&self.scene, entries[index]);
+        let mut entries = nodes(&self.overlay, "history-entry");
+        entries.sort_by_key(|&node| center(&self.overlay, node)[1] as i32);
+        let point = center(&self.overlay, entries[index]);
         self.dispatch(press(point));
         self.dispatch(release(point));
         self.frame();
@@ -432,6 +442,97 @@ fn history_jumps_between_document_states() {
         assert_eq!(ui.document().entities, second.entities);
         assert!(ui.workspace().session().is_dirty());
         assert_eq!(ui.workspace().session().history_window(24).1, 2);
+    })
+    .unwrap();
+}
+
+fn open_file_menu(
+    app: &mut EditorApp,
+    header: &mut HostedSurface,
+    text: &mut TextLayoutCache,
+    width: f32,
+) -> f32 {
+    app.sync_chrome(HEADER, &mut header.store);
+    let input = SurfaceFrameInput::new(header.root, ViewportMetrics::new([width, 36.]), 1., 0.);
+    header.step_with_app(HEADER, input, text, app).unwrap();
+    let trigger = labeled(header, "File");
+    let point = center(header, trigger);
+    let x = header.tree.bounds(trigger).unwrap().x;
+    for event in [press(point), release(point)] {
+        dispatch_pane(app, header, text, HEADER, input, event);
+    }
+    assert_eq!(app.open_menu, Some(1));
+    x
+}
+
+#[test]
+fn file_menu_uses_window_overlay_and_releases_pointer_after_dismiss_or_selection() {
+    with_workbench_stack(|| {
+        let (project, _) = fixture();
+        let mut ui = Workbench::new(project.path());
+        assert_eq!(docking::chrome_slots().overlay(), Some(OVERLAY));
+        let outside = [12., 420.];
+        for select in [false, true] {
+            assert!(ui.overlay.tree.hit_test(ui.overlay.root, outside).is_none());
+            let x = open_file_menu(&mut ui.app, &mut ui.header, &mut ui.text, 800.);
+            ui.frame();
+            assert!(find_key(&ui.scene, "menu-panel").is_err());
+            let panel = find_key(&ui.overlay, "menu-panel").unwrap();
+            let bounds = ui.overlay.tree.visual_bounds(panel).unwrap();
+            assert!(
+                (bounds.y - 36.).abs() < 1. && (bounds.x - x).abs() < 1.,
+                "{bounds:?} trigger {x}"
+            );
+            let point = if select {
+                center(&ui.overlay, labeled(&ui.overlay, "Save Editor Layout"))
+            } else {
+                outside
+            };
+            assert!(ui.overlay.tree.hit_test(ui.overlay.root, point).is_some());
+            ui.dispatch(press(point));
+            ui.dispatch(release(point));
+            ui.frame();
+            assert!(ui.app.open_menu.is_none());
+            assert_eq!(ui.app.save_layout_on_snapshot, select);
+            assert!(find_key(&ui.overlay, "menu-panel").is_err());
+            assert!(ui.overlay.tree.hit_test(ui.overlay.root, point).is_none());
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn compact_hierarchy_fits_child_action_and_power_cell_suffixes() {
+    with_workbench_stack(|| {
+        let (project, _) = fixture();
+        let mut ui = Workbench::new(project.path());
+        let pane = &mut ui.hierarchy;
+        let width = 208.;
+        let input = SurfaceFrameInput::new(pane.root, ViewportMetrics::new([width, 480.]), 1., 0.);
+        pane.step_with_app(HIERARCHY, input, &mut ui.text, &mut ui.app)
+            .unwrap();
+        for label in ["+ Child", "Power cell A", "Power cell B", "Power cell C"] {
+            let mut pending = vec![pane.root];
+            let node = loop {
+                let node = pending.pop().unwrap_or_else(|| panic!("Missing {label}"));
+                if pane
+                    .tree
+                    .text_content(node)
+                    .is_some_and(|text| text.as_str() == label)
+                {
+                    break node;
+                }
+                pending.extend_from_slice(pane.tree.children(node));
+            };
+            let bounds = pane.tree.visual_bounds(node).unwrap();
+            let min_width = if label == "+ Child" { 34. } else { 68. };
+            assert!(
+                bounds.height <= 24.
+                    && bounds.width >= min_width
+                    && bounds.x + bounds.width <= width,
+                "{label} {bounds:?}"
+            );
+        }
     })
     .unwrap();
 }

@@ -13,7 +13,7 @@ impl Workspace {
             .session(id)
             .is_ok_and(EditorSession::has_autosave_recovery)
         {
-            self.warn("Unsaved scene found. Choose Recover Autosave or Discard Autosave.");
+            self.warn("Unsaved document found. Choose Recover Autosave or Discard Autosave.");
         }
     }
 

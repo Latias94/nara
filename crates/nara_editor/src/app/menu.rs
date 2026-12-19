@@ -1,4 +1,5 @@
 use super::*;
+use crate::inspector::UndoTarget;
 use nara_editor_core::{EditorExtensionCommand, EditorMenuExtension, EntityPreset};
 
 pub(super) struct ActionDescriptor {
@@ -21,7 +22,8 @@ macro_rules! actions {
 }
 actions! {
     CMD_OPEN_PROJECT: OpenProject = 24, "File", "Open Project…", "", [], "";
-    CMD_SAVE: Save = 1, "File", "Save All", "", ["Primary+S"], "editor_save";
+    CMD_SAVE: Save = 1, "File", "Save", "", ["Primary+S"], "editor_save";
+    CMD_SAVE_ALL: SaveAll = 63, "File", "Save All", "", ["Primary+Shift+S"], "editor_save_all";
     CMD_OPEN_SCENE: OpenScene = 41, "File", "Open Scene…", "", [], "";
     CMD_SAVE_AS: SaveAs = 25, "File", "Save Scene As…", "", [], "";
     CMD_DISCARD_UNTITLED: DiscardUntitled = 26, "File", "Discard Untitled…", "", [], "";
@@ -118,11 +120,11 @@ impl ActionDescriptor {
     pub(super) fn disabled(
         &self,
         ws: Option<&Workspace>,
-        drafts: bool,
+        inspector: &InspectorPanel,
         shading: bool,
         spatial: bool,
     ) -> bool {
-        !self.enabled(ws, drafts)
+        !self.enabled(ws, inspector)
             || (self.id == CMD_SHADING_3D && !shading)
             || (self.id == TOOL_BRUSH && spatial)
             || (!spatial
@@ -149,11 +151,21 @@ impl ActionDescriptor {
         }
     }
 
-    pub(super) fn live_label(&self, ws: Option<&Workspace>, spatial: bool) -> String {
+    pub(super) fn live_label(
+        &self,
+        ws: Option<&Workspace>,
+        inspector: &InspectorPanel,
+        spatial: bool,
+    ) -> String {
         if let Some(ws) = ws {
             let id = ws.active_tab().id;
             match self.id {
                 CMD_UNDO | CMD_REDO => {
+                    match inspector.undo_target(ws) {
+                        UndoTarget::Animation => return format!("{} Animation Edit", self.label),
+                        UndoTarget::Flipbook => return format!("{} Flipbook Edit", self.label),
+                        UndoTarget::Scene => {}
+                    }
                     let status = if self.id == CMD_UNDO {
                         ws.documents.undo_status(id)
                     } else {
@@ -179,14 +191,16 @@ impl ActionDescriptor {
                     }
                     .into();
                 }
-                CMD_SAVE if ws.has_dirty_documents() => return "Save All *".into(),
+                CMD_SAVE_ALL if ws.has_dirty_documents() || inspector.animation_pending() => {
+                    return "Save All *".into();
+                }
                 _ => {}
             }
         }
         self.label.into()
     }
 
-    pub(super) fn enabled(&self, ws: Option<&Workspace>, has_drafts: bool) -> bool {
+    pub(super) fn enabled(&self, ws: Option<&Workspace>, inspector: &InspectorPanel) -> bool {
         if matches!(
             self.id,
             CMD_QUIT
@@ -204,12 +218,14 @@ impl ActionDescriptor {
         };
         let session = ws.session();
         let idle = !session.gesture_active();
+        let has_drafts = inspector.has_drafts();
         match self.id {
-            CMD_SAVE => idle && (has_drafts || ws.has_dirty_documents()),
+            CMD_SAVE => idle && inspector.active_dirty(ws),
+            CMD_SAVE_ALL => idle && (has_drafts || ws.has_dirty_documents()),
             CMD_SAVE_AS => idle && !has_drafts && !ws.active_tab().title.ends_with(".prefab.ron"),
             CMD_DISCARD_UNTITLED => idle && ws.untitled_tab().is_some(),
-            CMD_UNDO => ws.documents.undo_status(ws.active_tab().id).available,
-            CMD_REDO => ws.documents.redo_status(ws.active_tab().id).available,
+            CMD_UNDO => idle && inspector.can_step(ws, false),
+            CMD_REDO => idle && inspector.can_step(ws, true),
             CMD_COPY => idle && !session.selection().entities().is_empty(),
             CMD_PASTE => idle && ws.documents.has_clipboard_entities(),
             CMD_RECOVER => {
@@ -266,7 +282,7 @@ pub(crate) fn editor_source(source: &str) -> String {
     for action in ACTIONS.iter().filter(|a| !a.trigger.is_empty()) {
         for key in action.shortcuts {
             let trigger = action.trigger;
-            let options = if matches!(action.id, CMD_PALETTE | CMD_SAVE) {
+            let options = if matches!(action.id, CMD_PALETTE | CMD_SAVE | CMD_SAVE_ALL) {
                 ", allow_in_text_input: true"
             } else {
                 ""
@@ -287,6 +303,7 @@ pub(crate) fn editor_source(source: &str) -> String {
 pub(super) fn register_shortcut_commands(ui: &mut HostedSurface) {
     for (id, name) in [
         (CMD_SAVE, "nara.scene.save"),
+        (CMD_SAVE_ALL, "nara.scene.save_all"),
         (CMD_UNDO, "nara.scene.undo"),
         (CMD_REDO, "nara.scene.redo"),
         (CMD_PALETTE, "nara.palette.open"),
@@ -359,6 +376,7 @@ pub(super) fn extension_command(ws: &Workspace, key: u64) -> Option<EditorExtens
 #[derive(PartialEq)]
 pub(super) struct MenuState {
     disabled: [bool; ACTIONS.len()],
+    target: Option<UndoTarget>,
     spatial: bool,
     project_open: bool,
     dirty: bool,
@@ -370,18 +388,20 @@ pub(super) struct MenuState {
 }
 
 impl MenuState {
-    pub(super) fn read(ws: Option<&Workspace>, drafts: bool, shading: bool, spatial: bool) -> Self {
+    pub(super) fn read(
+        ws: Option<&Workspace>,
+        inspector: &InspectorPanel,
+        shading: bool,
+        spatial: bool,
+    ) -> Self {
         let undo = ws.map(|ws| ws.documents.undo_status(ws.active_tab().id));
         let redo = ws.map(|ws| ws.documents.redo_status(ws.active_tab().id));
         Self {
-            disabled: std::array::from_fn(|i| match ACTIONS[i].id {
-                CMD_UNDO => undo.as_ref().is_none_or(|status| !status.available),
-                CMD_REDO => redo.as_ref().is_none_or(|status| !status.available),
-                _ => ACTIONS[i].disabled(ws, drafts, shading, spatial),
-            }),
+            target: ws.map(|ws| inspector.undo_target(ws)),
+            disabled: std::array::from_fn(|i| ACTIONS[i].disabled(ws, inspector, shading, spatial)),
             spatial,
             project_open: ws.is_some(),
-            dirty: ws.is_some_and(Workspace::has_dirty_documents),
+            dirty: ws.is_some_and(Workspace::has_dirty_documents) || inspector.animation_pending(),
             paused: ws.is_some_and(|ws| ws.status == JobStatus::Paused),
             recovery: ws.is_some_and(|ws| ws.session().has_autosave_recovery()),
             undo: undo.and_then(|status| status.label),
@@ -393,7 +413,7 @@ impl MenuState {
 
 pub(super) fn menu_bar_items(
     ws: Option<&Workspace>,
-    has_drafts: bool,
+    inspector: &InspectorPanel,
     shading_enabled: bool,
     spatial: bool,
 ) -> UiValue {
@@ -410,9 +430,9 @@ pub(super) fn menu_bar_items(
             .map(|a| {
                 menu_entry(
                     a.id,
-                    &a.live_label(ws, spatial),
+                    &a.live_label(ws, inspector, spatial),
                     a.shortcut().as_deref(),
-                    a.disabled(ws, has_drafts, shading_enabled, spatial),
+                    a.disabled(ws, inspector, shading_enabled, spatial),
                 )
             })
             .collect();
@@ -433,7 +453,7 @@ pub(super) fn menu_bar_items(
 
 pub(super) fn toolbar_items(
     ws: Option<&Workspace>,
-    has_drafts: bool,
+    inspector: &InspectorPanel,
     grid: bool,
     colliders: bool,
     spatial: bool,
@@ -453,7 +473,7 @@ pub(super) fn toolbar_items(
                     a.tool,
                     a.shortcuts.first().copied().filter(|key| key.len() == 1),
                     checked,
-                    !a.enabled(ws, has_drafts),
+                    !a.enabled(ws, inspector),
                 )
             }),
     )
@@ -463,7 +483,7 @@ pub(super) fn palette_items(
     index: &mut nara_editor_core::actions::CommandPaletteIndex,
     query: &str,
     ws: Option<&Workspace>,
-    has_drafts: bool,
+    inspector: &InspectorPanel,
     shading_enabled: bool,
     spatial: bool,
 ) -> UiValue {
@@ -486,10 +506,14 @@ pub(super) fn palette_items(
             let a = &ACTIONS[i];
             obj([
                 ("id", UiValue::U64(a.id)),
-                ("label", a.palette_label(&a.live_label(ws, spatial)).into()),
+                (
+                    "label",
+                    a.palette_label(&a.live_label(ws, inspector, spatial))
+                        .into(),
+                ),
                 (
                     "disabled",
-                    UiValue::Bool(a.disabled(ws, has_drafts, shading_enabled, spatial)),
+                    UiValue::Bool(a.disabled(ws, inspector, shading_enabled, spatial)),
                 ),
                 ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
             ])
@@ -626,7 +650,7 @@ mod tests {
             })
             .unwrap();
             let ws = app.workspace.as_ref();
-            let menus = menu_bar_items(ws, false, false, false);
+            let menus = menu_bar_items(ws, &InspectorPanel::default(), false, false);
             let tools = menus
                 .as_list()
                 .unwrap()
@@ -636,7 +660,14 @@ mod tests {
                 .unwrap();
             assert_eq!(tools.get("label").unwrap().as_str(), Some("Tools"));
             assert_eq!(ids(tools.get("items").unwrap()), BTreeSet::from([key]));
-            let rows = palette_items(&mut app.palette_index, "drops", ws, false, false, false);
+            let rows = palette_items(
+                &mut app.palette_index,
+                "drops",
+                ws,
+                &InspectorPanel::default(),
+                false,
+                false,
+            );
             assert_eq!(ids(&rows), BTreeSet::from([key]));
             assert!(app.execute_command(key, &mut Vec::new()));
             assert_eq!(
@@ -661,7 +692,7 @@ mod tests {
             assert_eq!(display_shortcut(binding, false), windows);
             assert_eq!(display_shortcut(binding, true), mac);
         }
-        let tools = toolbar_items(None, false, false, false, false);
+        let tools = toolbar_items(None, &InspectorPanel::default(), false, false, false);
         let keys: Vec<_> = tools
             .as_list()
             .unwrap()
@@ -675,7 +706,7 @@ mod tests {
     fn descriptors_cover_both_directions_of_every_command_surface() {
         let all: BTreeSet<_> = ACTIONS.iter().map(|a| a.id).collect();
         assert_eq!(all.len(), ACTIONS.len());
-        let menu = menu_bar_items(None, false, false, false);
+        let menu = menu_bar_items(None, &InspectorPanel::default(), false, false);
         let menu_ids: BTreeSet<_> = menu
             .as_list()
             .unwrap()
@@ -689,13 +720,19 @@ mod tests {
                 &mut Default::default(),
                 "",
                 None,
-                false,
+                &InspectorPanel::default(),
                 false,
                 false
             ))
         );
         assert_eq!(
-            ids(&toolbar_items(None, false, true, false, false)),
+            ids(&toolbar_items(
+                None,
+                &InspectorPanel::default(),
+                true,
+                false,
+                false
+            )),
             ACTIONS
                 .iter()
                 .filter(|a| !a.tool.is_empty())
@@ -722,6 +759,7 @@ mod tests {
                 if !a.trigger.is_empty() {
                     let host = match a.id {
                         CMD_SAVE => "nara.scene.save",
+                        CMD_SAVE_ALL => "nara.scene.save_all",
                         CMD_UNDO => "nara.scene.undo",
                         CMD_REDO => "nara.scene.redo",
                         CMD_COPY => "nara.editor.copy",
@@ -755,7 +793,7 @@ mod tests {
                 &mut Default::default(),
                 "undo",
                 Some(ws),
-                false,
+                &InspectorPanel::default(),
                 false,
                 false,
             )

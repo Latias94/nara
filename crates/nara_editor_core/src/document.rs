@@ -43,6 +43,7 @@ mod paired;
 mod prefab_stage;
 mod prefabs;
 mod presets;
+mod reparent;
 pub use presets::EntityPreset;
 
 #[cfg(any(unix, windows))]
@@ -126,6 +127,12 @@ pub enum EditorCommand {
 
 #[derive(Debug, Error)]
 pub enum EditorError {
+    #[error(transparent)]
+    Component(#[from] nara_scene::authoring::SceneComponentError),
+    #[error("cannot reparent under {0}: parent world transform is singular")]
+    SingularParent(EntityUuid),
+    #[error("cannot preserve world pose for {0}: local transform is non-finite or requires shear")]
+    UnrepresentableTransform(EntityUuid),
     #[error(transparent)]
     Scene(#[from] SceneDocumentError),
     #[error(transparent)]
@@ -646,7 +653,7 @@ impl EditorSession {
 
     /// Chronological labels and the number of applied steps in this window.
     /// Like undo and redo, skip satisfied edits while retaining paired boundaries.
-    pub fn history_window(&self, limit: usize) -> (Vec<&'static str>, usize) {
+    pub fn history_window(&self, limit: usize) -> (Vec<&str>, usize) {
         let (past, future) = self.history.entries.split_at(self.history.cursor);
         let mut labels: Vec<_> = past
             .iter()

@@ -63,11 +63,32 @@ impl DocumentWorkspace {
         asset_for: impl Fn(DocumentId) -> Option<AssetId>,
         pending_drafts: usize,
     ) -> WorkspaceSaveSummary {
+        self.save_selected(project, asset_for, pending_drafts, None)
+    }
+
+    /// Save a single tab (subject to prefab prerequisites) or all named tabs.
+    pub fn save_selected(
+        &mut self,
+        project: &mut crate::EditorProject,
+        asset_for: impl Fn(DocumentId) -> Option<AssetId>,
+        pending_drafts: usize,
+        active: Option<DocumentId>,
+    ) -> WorkspaceSaveSummary {
         let mut saved = Vec::new();
         let mut moved = false;
         let result = (|| -> Result<(), WorkspaceSaveError> {
             let mut paths = Vec::new();
-            for id in self.prepare_save_path_backed()?.order {
+            let order = if let Some(id) = active {
+                let session = self.session(id)?;
+                if session.is_dirty() && session.document.path().is_some() {
+                    vec![id]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                self.prepare_save_path_backed()?.order
+            };
+            for id in order {
                 let asset = asset_for(id)
                     .ok_or_else(|| WorkspaceSaveError::Write(id, Box::new(EditorError::NoPath)))?;
                 let previous = project.asset_hint(asset);

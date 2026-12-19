@@ -426,3 +426,332 @@ fn scale_10000_entities_1000_assets_interactive_responsiveness() {
     );
     assert_eq!(viewport.full_rebuilds(), installs);
 }
+
+mod review {
+    use super::*;
+    use nara_editor_core::{
+        AnimationTimelineCommand as Anim, AnimationTimelineSession as Timeline, EditorCommand,
+        FlipbookCommand as Flip, FlipbookEditorSession as Book,
+        animation_timeline::PropertyPlaybackMode,
+    };
+
+    #[test]
+    fn review_gate_animation_concurrent_save() {
+        let (tmp, _ws) = fixture();
+        let path = tmp.path().join("assets/cell-breathe.anim.ron");
+        let mut a = Timeline::open(&path).unwrap();
+        let mut b = Timeline::open(&path).unwrap();
+        a.apply(Anim::SetPlaybackMode(PropertyPlaybackMode::Loop))
+            .unwrap();
+        b.apply(Anim::SetPlaybackMode(PropertyPlaybackMode::Once))
+            .unwrap();
+        assert!(a.is_dirty() && b.is_dirty());
+        a.save().unwrap();
+        assert_eq!(
+            Timeline::open(&path).unwrap().mode(),
+            PropertyPlaybackMode::Loop
+        );
+        let result = b.save();
+        let final_mode = Timeline::open(&path).unwrap().mode();
+        use nara_editor_core::AnimationTimelineError::ExternalModification;
+        assert!(matches!(result, Err(ExternalModification(_))));
+        assert!(b.is_dirty());
+        assert_eq!(final_mode, PropertyPlaybackMode::Loop);
+
+        // A same-length edit in place also invalidates the baseline.
+        b.revert().unwrap();
+        assert_eq!(b.mode(), final_mode);
+        b.apply(Anim::SetPlaybackMode(PropertyPlaybackMode::PingPong))
+            .unwrap();
+        let external = fs::read_to_string(&path).unwrap().replace("Loop", "Once");
+        fs::write(&path, &external).unwrap();
+        assert!(matches!(b.save(), Err(ExternalModification(_))));
+        assert!(b.is_dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+    }
+
+    #[test]
+    fn review_gate_flipbook_concurrent_save() {
+        let (tmp, _ws) = fixture();
+        let path = tmp.path().join("assets/courier.flipbook.ron");
+        let mut a = Book::open(&path).unwrap();
+        let mut b = Book::open(&path).unwrap();
+        let change = |duration_ms| Flip::SetFrameDurationMs {
+            clip: "idle".into(),
+            frame: 0,
+            duration_ms,
+        };
+        let read = || {
+            Book::open(&path)
+                .unwrap()
+                .animation_set()
+                .get("idle")
+                .unwrap()
+                .frames()[0]
+                .duration()
+                .as_millis()
+        };
+
+        a.apply(change(220)).unwrap();
+        b.apply(change(330)).unwrap();
+        assert!(a.is_dirty() && b.is_dirty());
+        a.save().unwrap();
+        assert_eq!(read(), 220);
+        let result = b.save();
+        let final_ms = read();
+        assert!(
+            matches!(
+                result,
+                Err(nara_editor_core::FlipbookEditorError::ExternalModification(
+                    _
+                ))
+            ) && b.is_dirty()
+                && final_ms == 220
+        );
+        b.try_revert().unwrap();
+        assert!(!b.is_dirty());
+        b.apply(change(340)).unwrap();
+        b.save().unwrap();
+        assert_eq!(read(), 340);
+        // Replacement with byte-identical content must also conflict.
+        let old = path.with_extension("previous");
+        fs::rename(&path, &old).unwrap();
+        fs::copy(old, &path).unwrap();
+        b.apply(change(350)).unwrap();
+        assert!(matches!(
+            b.save(),
+            Err(nara_editor_core::FlipbookEditorError::ExternalModification(
+                _
+            ))
+        ));
+        assert!(b.is_dirty());
+        assert_eq!(read(), 340);
+    }
+
+    #[test]
+    fn review_gate_seek_does_not_consume_undo() {
+        let (tmp, _ws) = fixture();
+        let mut a = Timeline::open(tmp.path().join("assets/cell-breathe.anim.ron")).unwrap();
+        let first = a.mode();
+        a.apply(Anim::SetPlaybackMode(PropertyPlaybackMode::Loop))
+            .unwrap();
+        a.apply(Anim::SetPlayheadMs(300)).unwrap();
+        a.undo().unwrap();
+        assert_eq!(a.mode(), first);
+        assert_eq!(a.playhead_ms(), 300);
+        a.redo().unwrap();
+        assert_eq!(a.playhead_ms(), 300);
+    }
+
+    fn setup_edits(ui: &mut Workbench) -> EntityUuid {
+        let id = ui.workspace().create(Vec2::ZERO, None, None).unwrap();
+        ui.workspace().select([]);
+        ui.workspace().selected_asset = Some(VfsPath::new("courier.flipbook.ron").unwrap());
+        ui.inspector_frame();
+        ui.tap("flipbook-mode");
+        assert!(ui.app.inspector_panel.animation_pending());
+        assert!(ui.document().entities.iter().any(|row| row.id == id));
+        id
+    }
+
+    #[test]
+    fn review_gate_inspector_primary_z() {
+        with_workbench_stack(|| {
+            let (tmp, initial) = fixture();
+            drop(initial);
+            let mut ui = Workbench::new(tmp.path());
+            let id = setup_edits(&mut ui);
+            ui.press(
+                KeyCode::Character("z".into()),
+                ui.inspector.tree.shortcut_platform().primary_modifiers(),
+            );
+            let retained = ui.document().entities.iter().any(|row| row.id == id);
+            let pending = ui.app.inspector_panel.animation_pending();
+            assert!(retained && !pending);
+            let primary = ui.inspector.tree.shortcut_platform().primary_modifiers();
+            ui.press(KeyCode::Character("z".into()), primary);
+            assert!(ui.document().entities.iter().any(|row| row.id == id));
+            ui.press(KeyCode::Character("y".into()), primary);
+            assert!(ui.app.inspector_panel.animation_pending());
+            ui.command(CMD_UNDO);
+            ui.press(
+                KeyCode::Character("z".into()),
+                Modifiers {
+                    shift: true,
+                    ..primary
+                },
+            );
+            assert!(ui.app.inspector_panel.animation_pending());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn review_gate_save_all_includes_clip() {
+        with_workbench_stack(|| {
+            let (tmp, initial) = fixture();
+            drop(initial);
+            let path = tmp.path().join("assets/courier.flipbook.ron");
+            let bytes = fs::read(&path).unwrap();
+            let mut ui = Workbench::new(tmp.path());
+            let id = setup_edits(&mut ui);
+            let scene_path = ui
+                .workspace()
+                .session()
+                .document()
+                .path()
+                .unwrap()
+                .to_owned();
+            let primary = ui.inspector.tree.shortcut_platform().primary_modifiers();
+            ui.press(
+                KeyCode::Character("s".into()),
+                Modifiers {
+                    shift: true,
+                    ..primary
+                },
+            );
+            let changed = fs::read(&path).unwrap() != bytes;
+            let pending = ui.app.inspector_panel.animation_pending();
+            let dirty = ui.workspace().session().is_dirty();
+            assert!(!dirty && !pending && changed);
+            assert!(
+                EditorDocument::open(scene_path)
+                    .unwrap()
+                    .scene()
+                    .entities
+                    .iter()
+                    .any(|row| row.id == id)
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn animation_inspector_history_and_save_all_follow_selection() {
+        with_workbench_stack(|| {
+            let (tmp, initial) = fixture();
+            drop(initial);
+            let path = tmp.path().join("assets/cell-breathe.anim.ron");
+            let initial = Timeline::open(&path).unwrap().mode();
+            let mut ui = Workbench::new(tmp.path());
+            ui.workspace().create(Vec2::ZERO, None, None).unwrap();
+            ui.workspace().select([]);
+            ui.workspace().selected_asset = Some(VfsPath::new("cell-breathe.anim.ron").unwrap());
+            ui.inspector_frame();
+            ui.tap("anim-mode");
+            ui.command(CMD_UNDO);
+            assert!(!ui.app.inspector_panel.animation_pending());
+            assert!(!ui.app.execute_command(CMD_UNDO, &mut Vec::new()));
+            assert!(ui.workspace().session().is_dirty());
+            ui.command(CMD_REDO);
+            ui.command(CMD_SAVE_ALL);
+            assert!(!ui.app.inspector_panel.animation_pending());
+            assert!(!ui.workspace().session().is_dirty());
+            assert_ne!(Timeline::open(path).unwrap().mode(), initial);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn save_active_clip_leaves_scene_dirty() {
+        with_workbench_stack(|| {
+            let (tmp, initial) = fixture();
+            drop(initial);
+            let mut ui = Workbench::new(tmp.path());
+            setup_edits(&mut ui);
+            ui.save_shortcut();
+            assert!(!ui.app.inspector_panel.animation_pending());
+            assert!(ui.workspace().session().is_dirty());
+        })
+        .unwrap();
+    }
+
+    fn stage(ws: &mut Workspace) {
+        let instance = ws
+            .session()
+            .document()
+            .scene()
+            .entities
+            .iter()
+            .find(|e| e.prefab.is_some())
+            .unwrap()
+            .id;
+        ws.select([instance]);
+        assert!(ws.open_prefab_stage_for_selection());
+        assert_eq!(ws.prefab_stage_breadcrumbs().len(), 2);
+    }
+
+    #[test]
+    fn review_gate_stage_after_direct_switch() {
+        let (_tmp, mut ws) = fixture();
+        let root = ws.active_tab().id;
+        stage(&mut ws);
+        assert!(ws.switch_tab(root));
+        let crumbs = ws.prefab_stage_breadcrumbs();
+        assert!(crumbs.is_empty() || crumbs.last().unwrap().document == root);
+    }
+
+    #[test]
+    fn review_gate_dirty_prefab_autosave() {
+        let (tmp, mut ws) = fixture();
+        stage(&mut ws);
+        let entity = ws.session().document().scene().entities[0].id;
+        assert!(ws.apply(EditorCommand::Rename {
+            entity,
+            name: "Review variant".into()
+        }));
+        let s = ws.session();
+        assert!(s.is_dirty() && s.can_autosave());
+        assert!(s.write_autosave().unwrap());
+        let expected = s.document().scene().clone();
+        drop(ws);
+        let mut reopened = Workspace::open(tmp.path(), ProjectTrust::Untrusted, None).unwrap();
+        stage(&mut reopened);
+        assert!(reopened.session().has_autosave_recovery());
+        reopened.recover_autosave();
+        assert_eq!(reopened.session().document().scene(), &expected);
+        assert!(reopened.session().is_dirty());
+    }
+
+    #[test]
+    fn review_gate_shift_across_pages() {
+        let (_tmp, ws) = scale_project();
+        let mut tree = HierarchyPanel::default();
+        let mut store = DataStore::new();
+        HierarchyPanel::seed(&mut store);
+        tree.sync(&mut store, &ws, false);
+        let anchor = tree.visible_order()[198];
+        assert!(tree.turn_page(true));
+        tree.sync(&mut store, &ws, false);
+        let end = tree.visible_order()[1];
+        let range = tree.range_selection(Some(anchor), end);
+        assert_eq!(range.len(), 4);
+        assert!(range.contains(&anchor) && range.contains(&end));
+        let mut selection = nara_editor_core::SelectionState::default();
+        selection.replace([anchor]);
+        selection.toggle_lock(range[1]);
+        tree.select_range(&mut selection, end);
+        assert_eq!(selection.entities(), &[anchor, range[2], end]);
+        assert_eq!(selection.anchor(), Some(anchor));
+    }
+
+    #[test]
+    fn review_gate_rename_preserves_page() {
+        let (_tmp, mut ws) = scale_project();
+        let mut tree = HierarchyPanel::default();
+        let mut store = DataStore::new();
+        HierarchyPanel::seed(&mut store);
+        tree.sync(&mut store, &ws, false);
+        assert!(tree.turn_page(true));
+        tree.sync(&mut store, &ws, false);
+        let entity = tree.visible_order()[20];
+        ws.select([entity]);
+        assert!(ws.apply(EditorCommand::Rename {
+            entity,
+            name: "Sprite changed".into()
+        }));
+        tree.sync(&mut store, &ws, false);
+        let visible = tree.visible_order().contains(&entity);
+        assert!(visible);
+    }
+}

@@ -1,6 +1,26 @@
 use super::*;
 
 impl Workspace {
+    pub(super) fn reconcile_stage(&mut self) {
+        let active = self.active_tab().id;
+        if let Some(stage) = &mut self.prefab_stage {
+            let index = stage
+                .breadcrumbs()
+                .iter()
+                .position(|entry| entry.document == active);
+            if let Some(index) = index.filter(|&i| i > 0)
+                && stage
+                    .breadcrumbs()
+                    .iter()
+                    .all(|entry| self.tabs.iter().any(|tab| tab.id == entry.document))
+                && stage.jump_to(index).is_ok()
+            {
+                return;
+            }
+            self.prefab_stage = None;
+        }
+    }
+
     pub fn switch_tab(&mut self, tab_id: DocumentId) -> bool {
         if self.session().gesture_active() {
             return false;
@@ -9,6 +29,7 @@ impl Workspace {
             && self.active_tab != index
         {
             self.active_tab = index;
+            self.reconcile_stage();
             self.request_preview_assets();
             return true;
         }
@@ -178,8 +199,7 @@ impl Workspace {
         }
         match self.load_tab(path) {
             Ok(index) => {
-                self.active_tab = index;
-                self.request_preview_assets();
+                self.switch_tab(self.tabs[index].id);
                 true
             }
             Err(error) => {
@@ -228,9 +248,7 @@ impl Workspace {
             title,
             opened_asset: Some(asset),
         });
-        if AssetKind::of(path) == AssetKind::Scene {
-            self.bind_autosave(id);
-        }
+        self.bind_autosave(id);
         Ok(self.tabs.len() - 1)
     }
 
