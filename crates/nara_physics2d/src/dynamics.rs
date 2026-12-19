@@ -397,19 +397,20 @@ impl DynamicsInputItem<'_, '_> {
         handle: RigidBodyHandle,
         mass_changed: bool,
     ) -> Result<ConsumedImpulses, PhysicsError2d> {
-        let body = &mut native.bodies[handle];
+        // Mutable indexing queues a Rapier modification even if no setter runs.
+        // ECS writeback dirties moving bodies, so compare before borrowing mutably.
         let dominance = self.dominance.copied().unwrap_or_default().0;
-        if body.dominance_group() != dominance {
-            body.set_dominance_group(dominance);
+        if native.bodies[handle].dominance_group() != dominance {
+            native.bodies[handle].set_dominance_group(dominance);
         }
-        if body.body_type() == RigidBodyType::KinematicVelocityBased {
+        if native.bodies[handle].body_type() == RigidBodyType::KinematicVelocityBased {
             let velocity = self.velocity.copied().unwrap_or_default();
-            if velocity != Velocity2d::from_native(body) {
-                body.set_linvel(native_vector(velocity.linear), true);
-                body.set_angvel(velocity.angular, true);
+            if velocity != Velocity2d::from_native(&native.bodies[handle]) {
+                native.bodies[handle].set_linvel(native_vector(velocity.linear), true);
+                native.bodies[handle].set_angvel(velocity.angular, true);
             }
         }
-        if !body.is_dynamic() {
+        if !native.bodies[handle].is_dynamic() {
             return Ok(ConsumedImpulses::default());
         }
 
@@ -426,59 +427,59 @@ impl DynamicsInputItem<'_, '_> {
             .impulse_at_point
             .copied()
             .filter(|impulse| impulse.impulse != Vec2::ZERO);
-        let current_velocity = Velocity2d::from_native(body);
+        let current_velocity = Velocity2d::from_native(&native.bodies[handle]);
         let mut velocity = self.velocity.copied().unwrap_or(current_velocity);
         locks.constrain_velocity(&mut velocity);
         let axes = locks.native();
         if mass_changed {
             // Force application points and impulses use the updated center of mass immediately.
-            body.recompute_mass_properties_from_colliders(&native.colliders);
+            native.bodies[handle].recompute_mass_properties_from_colliders(&native.colliders);
         }
         let linear_force = native_vector(force.force + force_at_point.force);
-        let lever = native_vector(force_at_point.point) - body.center_of_mass();
+        let lever = native_vector(force_at_point.point) - native.bodies[handle].center_of_mass();
         let torque = force.torque + lever.perp_dot(native_vector(force_at_point.force));
         if !linear_force.is_finite() || !torque.is_finite() {
             return Err(PhysicsError2d::InvalidForce);
         }
-        if body.locked_axes() != axes {
-            body.set_locked_axes(axes, true);
+        if native.bodies[handle].locked_axes() != axes {
+            native.bodies[handle].set_locked_axes(axes, true);
         }
         if velocity != current_velocity {
-            body.set_linvel(native_vector(velocity.linear), true);
-            body.set_angvel(velocity.angular, true);
+            native.bodies[handle].set_linvel(native_vector(velocity.linear), true);
+            native.bodies[handle].set_angvel(velocity.angular, true);
         }
-        if body.linear_damping() != damping.linear {
-            body.set_linear_damping(damping.linear);
+        if native.bodies[handle].linear_damping() != damping.linear {
+            native.bodies[handle].set_linear_damping(damping.linear);
         }
-        if body.angular_damping() != damping.angular {
-            body.set_angular_damping(damping.angular);
+        if native.bodies[handle].angular_damping() != damping.angular {
+            native.bodies[handle].set_angular_damping(damping.angular);
         }
-        if body.gravity_scale() != gravity_scale {
-            body.set_gravity_scale(gravity_scale, true);
+        if native.bodies[handle].gravity_scale() != gravity_scale {
+            native.bodies[handle].set_gravity_scale(gravity_scale, true);
         }
-        if body.user_force() != linear_force {
-            body.reset_forces(true);
-            body.add_force(linear_force, true);
+        if native.bodies[handle].user_force() != linear_force {
+            native.bodies[handle].reset_forces(true);
+            native.bodies[handle].add_force(linear_force, true);
         }
-        if body.user_torque() != torque {
-            body.reset_torques(true);
-            body.add_torque(torque, true);
+        if native.bodies[handle].user_torque() != torque {
+            native.bodies[handle].reset_torques(true);
+            native.bodies[handle].add_torque(torque, true);
         }
-        if body.mass() <= 0.0 {
+        if native.bodies[handle].mass() <= 0.0 {
             return Ok(ConsumedImpulses::default());
         }
         if let Some(impulse) = impulse_at_point {
             let point = native_vector(impulse.point);
             let vector = native_vector(impulse.impulse);
-            let lever = point - body.center_of_mass();
+            let lever = point - native.bodies[handle].center_of_mass();
             if !lever.perp_dot(vector).is_finite() {
                 return Err(PhysicsError2d::InvalidImpulse);
             }
-            body.apply_impulse_at_point(vector, point, true);
+            native.bodies[handle].apply_impulse_at_point(vector, point, true);
         }
         if let Some(impulse) = impulse {
-            body.apply_impulse(native_vector(impulse.impulse), true);
-            body.apply_torque_impulse(impulse.torque_impulse, true);
+            native.bodies[handle].apply_impulse(native_vector(impulse.impulse), true);
+            native.bodies[handle].apply_torque_impulse(impulse.torque_impulse, true);
         }
         Ok(ConsumedImpulses {
             center: impulse.is_some(),

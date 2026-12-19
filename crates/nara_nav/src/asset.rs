@@ -307,8 +307,12 @@ impl NavMesh3dAsset {
         &self.topology.opposite[triangle as usize]
     }
 
+    pub(crate) fn component(&self, triangle: u32) -> usize {
+        self.topology.components[triangle as usize]
+    }
+
     pub(crate) fn same_component(&self, first: u32, second: u32) -> bool {
-        self.topology.components[first as usize] == self.topology.components[second as usize]
+        self.component(first) == self.component(second)
     }
 
     pub(crate) fn edge(&self, id: usize) -> [u32; 2] {

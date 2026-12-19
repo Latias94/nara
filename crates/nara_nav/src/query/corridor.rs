@@ -15,6 +15,9 @@ use super::{
 #[cfg_attr(feature = "rollback", derive(Clone))]
 pub(super) struct OffMeshLinks {
     pub(super) policies: HashMap<OffMeshLinkId, crate::OffMeshLinkPolicy>,
+    // Count endpoints by connected component, including closed links. A zero
+    // count proves no added shortcut can be reached from that component.
+    endpoints: HashMap<usize, usize>,
     outgoing: HashMap<u32, Vec<DirectedLink>>,
     pub(super) entries: HashMap<OffMeshLinkId, ResolvedLink>,
     budget: LinkBudget<3>,
@@ -41,15 +44,22 @@ impl OffMeshLinks {
         self.presented_keys.contains_key(&declaration_key(link))
     }
 
+    pub(super) fn touches(&self, component: usize) -> bool {
+        self.endpoints.contains_key(&component)
+    }
+
     pub(super) fn add_link(
         &mut self,
         link: ResolvedLink,
-        source_to_local: DVec3,
+        asset: &NavMesh3dAsset,
     ) -> Result<OffMeshLinkId, NavQueryError> {
         let id = OffMeshLinkId::allocate()?;
         self.budget.insert(link.key(), link.incident_faces())?;
-        let key = declaration_key(link.local_declaration(source_to_local));
+        let key = declaration_key(link.local_declaration(asset.source_to_local()));
         *self.presented_keys.entry(key).or_default() += 1;
+        for face in link.incident_faces() {
+            *self.endpoints.entry(asset.component(face)).or_default() += 1;
+        }
         self.entries.insert(id, link);
         self.outgoing
             .entry(link.start.triangle)
@@ -64,13 +74,13 @@ impl OffMeshLinks {
         Ok(id)
     }
 
-    pub(super) fn remove_link(&mut self, id: OffMeshLinkId, source_to_local: DVec3) -> bool {
+    pub(super) fn remove_link(&mut self, id: OffMeshLinkId, asset: &NavMesh3dAsset) -> bool {
         let Some(link) = self.entries.remove(&id) else {
             return false;
         };
         self.policies.remove(&id);
         self.budget.remove(link.key(), link.incident_faces());
-        let key = declaration_key(link.local_declaration(source_to_local));
+        let key = declaration_key(link.local_declaration(asset.source_to_local()));
         if let std::collections::hash_map::Entry::Occupied(mut count) =
             self.presented_keys.entry(key)
         {
@@ -80,6 +90,15 @@ impl OffMeshLinks {
             }
         }
         for triangle in link.incident_faces() {
+            let component = asset.component(triangle);
+            let count = self
+                .endpoints
+                .get_mut(&component)
+                .expect("registered endpoint");
+            *count -= 1;
+            if *count == 0 {
+                self.endpoints.remove(&component);
+            }
             if let Some(links) = self.outgoing.get_mut(&triangle) {
                 links.retain(|key| key.id != id);
                 if links.is_empty() {

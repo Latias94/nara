@@ -281,7 +281,8 @@ impl NavMesh3dQuery {
             let policies = &mut surface.links.policies;
             if policy == OffMeshLinkPolicy::Open {
                 policies.remove(&id);
-                self.revision = Arc::new(());
+                self.removal_ancestors.clear();
+                self.removal_revision = RemovalRevision::default();
             } else {
                 policies.insert(id, policy);
             }
@@ -357,8 +358,9 @@ impl NavMesh3dQuery {
             max_snap_distance,
         }
         .resolve(surface.asset.surface_index(), self.source_to_local)?;
-        let id = surface.links.add_link(link, self.source_to_local)?;
-        self.revision = Arc::new(());
+        let id = surface.links.add_link(link, &surface.asset)?;
+        // Start a new deletion lineage. Filter and area revisions stay independent
+        // so steering can distinguish unreachable links from global changes.
         self.removal_ancestors.clear();
         self.removal_revision = RemovalRevision::default();
         Ok(id)
@@ -369,7 +371,7 @@ impl NavMesh3dQuery {
         let removed = self
             .surface
             .as_mut()
-            .is_some_and(|surface| surface.links.remove_link(id, self.source_to_local));
+            .is_some_and(|surface| surface.links.remove_link(id, &surface.asset));
         if removed {
             // Deleting an edge cannot improve another route. Check only remaining handles.
             self.removal_ancestors
@@ -513,6 +515,16 @@ impl NavMesh3dQuery {
         &self.removal_revision
     }
 
+    pub(crate) fn isolated_route(&self, path: &NavPath3d) -> bool {
+        self.surface.as_ref().is_some_and(|surface| {
+            surface.owns_path(path)
+                && path.links.is_empty()
+                && path
+                    .first_face()
+                    .is_some_and(|face| !surface.links.touches(surface.asset.component(face)))
+        })
+    }
+
     pub(crate) fn only_removed_since(&self, previous: &RemovalRevision) -> bool {
         self.removal_ancestors
             .get(previous.depth)
@@ -640,7 +652,7 @@ impl SurfaceQuery {
     fn new(asset: Arc<NavMesh3dAsset>) -> Result<Self, NavQueryError> {
         let mut links = OffMeshLinks::default();
         for &link in asset.resolved_links() {
-            links.add_link(link, asset.source_to_local())?;
+            links.add_link(link, &asset)?;
         }
         Ok(Self {
             areas: asset.triangle_areas().to_vec(),

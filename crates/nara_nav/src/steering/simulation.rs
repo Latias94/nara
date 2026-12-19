@@ -64,6 +64,8 @@ pub struct NavSteeringState3d {
 #[derive(Default)]
 pub(crate) struct SteeringScratch {
     current: HashMap<Entity, Vec3>,
+    carves: Vec<(Entity, Carve)>,
+    carved: Vec<bool>,
     poses: PoseCache,
     entities: Vec<(crate::repath::Priority, (EntityOrderKey, Entity))>,
     crowd: Crowd,
@@ -108,6 +110,8 @@ pub(crate) fn update(
     let NavSteeringState3d { previous, budget } = &mut *state;
     let SteeringScratch {
         current,
+        carves,
+        carved,
         poses: cache,
         entities,
         crowd,
@@ -145,7 +149,7 @@ pub(crate) fn update(
     {
         let poses = transforms.p0();
         cache.clear();
-        let mut carves = Vec::new();
+        carves.clear();
         let source_to_local = nav.source_to_local();
         for (entity, obstacle) in &obstacles {
             if !obstacle.enabled {
@@ -204,7 +208,7 @@ pub(crate) fn update(
         carves.sort_unstable_by_key(|(entity, _)| order(*entity));
         if nav
             .bypass_change_detection()
-            .set_carves(carves.into_iter().map(|(_, carve)| carve).collect())
+            .update_carves(carves.iter().map(|&(_, carve)| carve), carved)
         {
             nav.set_changed();
         }
