@@ -71,6 +71,7 @@ impl<'a> GraphBindings<'a> {
         let split = keys_start + node.reads.len();
         ViewPassResources {
             pass: self.pass(node),
+            buffers: &[],
             reads: &self.plan.declaration.view_keys[keys_start..split],
             writes: &self.plan.declaration.view_keys[split..split + node.writes.len()],
         }
@@ -81,6 +82,7 @@ impl<'a> GraphBindings<'a> {
 #[derive(Clone, Copy)]
 pub struct ViewPassResources<'a> {
     pass: GraphPass<'a>,
+    pub(super) buffers: &'a [(GraphResourceKey, crate::gpu::ComputeBuffer)],
     reads: &'a [GraphResourceKey],
     writes: &'a [GraphResourceKey],
 }
@@ -106,6 +108,19 @@ impl<'a> ViewPassResources<'a> {
                 WgpuRenderError::Validation(format!("view step did not declare write {key:?}"))
             })?;
         self.pass.write(index)
+    }
+
+    /// Returns a storage buffer imported by the feature pipeline and declared by this step.
+    pub fn storage(self, key: GraphResourceKey) -> Result<&'a wgpu::Buffer, WgpuRenderError> {
+        self.buffers
+            .iter()
+            .find(|(k, _)| *k == key && (self.has_read(key) || self.has_write(key)))
+            .map(|(_, buffer)| buffer.buffer())
+            .ok_or_else(|| {
+                WgpuRenderError::Validation(format!(
+                    "view step did not declare storage buffer {key:?}"
+                ))
+            })
     }
 
     pub fn has_read(self, key: GraphResourceKey) -> bool {

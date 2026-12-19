@@ -1,10 +1,9 @@
 use super::*;
+use crate::gpu::frame_graph::FrameNode;
 use crate::graph::{CompiledRenderGraph, PassId};
 
-fn declare_test_graph(
-    bloom: Option<(BloomMode, f32)>,
-) -> RenderGraph<PooledTextureDescriptor, FrameNode> {
-    let mut graph = RenderGraph::new();
+fn declare_test_graph(bloom: Option<(BloomMode, f32)>) -> FrameGraph {
+    let mut graph = FrameGraph::default();
     let scene = graph.import("test.scene");
     let output = graph.import("test.output");
     let extent = Extent2d::new(17, 9).unwrap();
@@ -13,7 +12,7 @@ fn declare_test_graph(
 }
 
 fn declare_test_composite(
-    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    graph: &mut FrameGraph,
     scene: ResourceId,
     output: ResourceId,
     extent: Extent2d,
@@ -149,7 +148,7 @@ fn mip_bloom_graph_uses_one_compatible_slot_across_depths() {
 fn post_process_waits_for_a_final_view_without_a_color_write() {
     let extent = Extent2d::new(17, 9).unwrap();
     for bloom in [None, Some((BloomMode::Classic, 8.0))] {
-        let mut graph = RenderGraph::new();
+        let mut graph = FrameGraph::default();
         let scene = graph.import("test.scene");
         let output = graph.import("test.output");
         let signal = graph.transient(
@@ -161,6 +160,7 @@ fn post_process_waits_for_a_final_view_without_a_color_write() {
             pipeline: crate::ViewPipelineId::RENDER_3D,
             step: crate::gpu::ViewStepId::new("view_0"),
             keys_start: 0,
+            kind: crate::gpu::RenderGraphPassKind::View,
             scene,
         };
         let finish_view = FrameNode::View {
@@ -168,6 +168,7 @@ fn post_process_waits_for_a_final_view_without_a_color_write() {
             pipeline: crate::ViewPipelineId::RENDER_3D,
             step: crate::gpu::ViewStepId::new("view_1"),
             keys_start: 0,
+            kind: crate::gpu::RenderGraphPassKind::View,
             scene,
         };
         let last = graph.add_pass(PassId("test.finish"), finish_view, &[signal], &[], &[]);

@@ -124,3 +124,63 @@ impl ImageBindings {
         })
     }
 }
+
+#[test]
+fn stock_material_controls_only_use_reserved_lanes_and_flags() {
+    use crate::{StandardMaterial3d, material::surface::pack_surface};
+    let stock = MaterialImages::default().surface_data(&crate::Material3dDescriptor::default());
+    let defaults = StandardMaterial3d::default();
+    let unchanged = pack_surface(stock, defaults.key());
+    assert_eq!(bytemuck::bytes_of(&stock), bytemuck::bytes_of(&unchanged));
+    assert_eq!(
+        StandardMaterial3d {
+            detail_uv_scale: 8.0,
+            triplanar_sharpness: 4.0,
+            ..defaults
+        }
+        .key(),
+        defaults.key()
+    );
+    let controls = StandardMaterial3d {
+        detail_uv_scale: 8.0,
+        detail_albedo_strength: 0.25,
+        detail_roughness_strength: 0.5,
+        detail_normal_strength: 0.75,
+        triplanar_scale: 2.0,
+        triplanar_sharpness: 6.0,
+    };
+    let packed = pack_surface(stock, controls.key());
+    let before: &[[u32; 4]] = bytemuck::cast_slice(std::slice::from_ref(&stock));
+    let after: &[[u32; 4]] = bytemuck::cast_slice(std::slice::from_ref(&packed));
+    assert_eq!(after[5][3], before[5][3] | 48);
+    for (index, row) in after.iter().enumerate() {
+        assert_eq!(&row[..3], &before[index][..3]);
+        if !(10..16).contains(&index) && index != 5 {
+            assert_eq!(row, &before[index]);
+        }
+    }
+    assert_eq!(
+        after[10..16]
+            .iter()
+            .map(|r| f32::from_bits(r[3]))
+            .collect::<Vec<_>>(),
+        [8.0, 0.25, 0.5, 0.75, 2.0, 6.0]
+    );
+    let invalid = StandardMaterial3d {
+        detail_uv_scale: f32::NAN,
+        triplanar_scale: -1.0,
+        ..controls
+    };
+    assert_eq!(invalid.key(), defaults.key());
+    for (detail_uv_scale, triplanar_scale, flags) in [(0.0, 1.0, 32), (1.0, 0.0, 16)] {
+        let key = StandardMaterial3d {
+            detail_uv_scale,
+            triplanar_scale,
+            ..controls
+        }
+        .key();
+        let data = pack_surface(stock, key);
+        let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&data));
+        assert_eq!(words[23] & 48, flags);
+    }
+}

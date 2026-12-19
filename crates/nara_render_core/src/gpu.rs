@@ -89,8 +89,10 @@ pub use diagnostics::{RenderDiagnostics, RenderFrameDiagnostics};
 pub use error::WgpuRenderError;
 pub use frame_buffer::FrameRingBuffer;
 pub use frame_graph::{
-    GraphPass, GraphResourceKey, GraphTexture, GraphTextureHandle, ViewGraph, ViewPassResources,
-    ViewStepId,
+    ComputeFeatureSpec, DepthUsage, FEATURE_DEPTH, FeaturePipeline, FullscreenEffectSpec,
+    GeometryFeatureSpec, GraphPass, GraphResourceKey, GraphTexture, GraphTextureHandle,
+    RenderGraphEdgeInfo, RenderGraphInspection, RenderGraphPassInfo, RenderGraphPassKind,
+    RenderGraphResourceInfo, RenderPhase, ViewGraph, ViewPassResources, ViewStepId,
 };
 pub use hiz::{DepthPyramid, HizPipelines};
 pub use msaa::{MsaaPipelines, multisampled_color_descriptor};

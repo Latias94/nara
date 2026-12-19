@@ -273,7 +273,7 @@ pub(super) fn needs_scope_seed(
     !overwrites || Some(viewport) != crate::ViewportRect::from_extent(extent)
 }
 pub(super) fn append_effect(
-    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    graph: &mut FrameGraph,
     color: ResourceId,
     after: &[PassIndex],
     effect: &PlannedEffect,

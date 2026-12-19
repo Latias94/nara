@@ -112,6 +112,7 @@ impl Plugin for Render3dCorePlugin {
                 .before(RenderExtractSet::AdditionalViews),
         )?;
         app.init_resource::<ShadowConfig3d>()?;
+        app.init_resource::<crate::ShadowFilterMode>()?;
         app.init_resource::<GpuDrivenConfig>()?;
         app.init_resource::<ViewJitters3d>()?;
         app.init_resource::<crate::gpu::lighting::CookieWarnings>()?;

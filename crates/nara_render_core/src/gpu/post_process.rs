@@ -15,14 +15,14 @@ use nara_ecs::{Entity, World};
 use crate::{
     Extent2d, ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewportRect,
     WorldCanvasFrame,
-    graph::{PassId, PassIndex, RenderGraph, ResourceId},
+    graph::{PassId, PassIndex, ResourceId},
     shader::PostProcessShaderAsset,
 };
 
 pub use super::cache::BindingCache;
 use super::{
     GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, RenderTargetView,
-    WgpuRenderError, frame_graph::FrameNode, premultiplied_clear_color,
+    WgpuRenderError, frame_graph::FrameGraph, premultiplied_clear_color,
 };
 use bloom::BloomPipelines;
 use pipeline::PostProcessBindings;
@@ -300,7 +300,7 @@ impl SceneComposite {
     }
 
     pub(super) fn declare_bloom(
-        graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+        graph: &mut FrameGraph,
         scene: ResourceId,
         extent: Extent2d,
         after: &[PassIndex],

@@ -125,3 +125,31 @@ fn max_material(textures: u32, samplers: u32, wind: bool) -> String {
     }
     shader
 }
+
+#[test]
+fn pcss_and_triplanar_lower_in_both_stock_pbr_tiers_without_extra_bindings() {
+    for name in ["PBR", "PBR_LEAN"] {
+        let (_, source) = builtin::all_builtins()
+            .into_iter()
+            .find(|(id, _)| *id == name)
+            .unwrap();
+        let counts = assert_webgpu_core(name, source, false);
+        assert!(counts.iter().any(|(id, _)| id.ends_with("/fs_opaque")));
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        for function in ["pcss_radius", "projection_weights", "projected_coordinates"] {
+            assert!(
+                module
+                    .functions
+                    .iter()
+                    .any(|(_, f)| f.name.as_deref().is_some_and(|id| id.contains(function))),
+                "{name} missing {function}"
+            );
+        }
+        assert!(
+            module
+                .global_variables
+                .iter()
+                .all(|(_, var)| var.binding.as_ref().is_none_or(|b| b.group < 4))
+        );
+    }
+}

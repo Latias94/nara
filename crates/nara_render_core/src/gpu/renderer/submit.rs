@@ -513,6 +513,7 @@ impl Renderer {
                     world_instances,
                     draw_calls,
                     passes: Arc::clone(&plan.frame.pass_ids),
+                    inspection: Arc::clone(&plan.frame.inspection),
                     shared_outputs: Arc::clone(&plan.frame.shared_outputs),
                 });
             }

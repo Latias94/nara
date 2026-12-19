@@ -521,6 +521,52 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
             .id();
         let lit = render(&mut world, kind, false);
         let shadowed = render(&mut world, kind, true);
+        if matches!(kind, LightKind::Directional) {
+            world.insert_resource(crate::ShadowFilterMode::Pcss {
+                light_angular_radius: 0.06,
+                pcss_penumbra_scale: 1.5,
+            });
+            let soft = render(&mut world, kind, true);
+            capture_pixels("pcss-shadow", MsaaSamples::Off, extent, &soft);
+            let graded = |pixels: &[[u8; 4]]| {
+                interior
+                    .clone()
+                    .filter(|&i| {
+                        let red = pixels[i][0];
+                        red > 12 && red.saturating_add(12) < lit[i][0]
+                    })
+                    .count()
+            };
+            assert!(
+                graded(&soft) > graded(&shadowed),
+                "PCSS {} vs PCF {}",
+                graded(&soft),
+                graded(&shadowed)
+            );
+            world
+                .entity_mut(receiver)
+                .insert(crate::StandardMaterial3d {
+                    detail_uv_scale: 6.0,
+                    detail_albedo_strength: 0.8,
+                    detail_roughness_strength: 0.2,
+                    detail_normal_strength: 0.6,
+                    triplanar_scale: 1.0,
+                    triplanar_sharpness: 4.0,
+                });
+            let detail = render(&mut world, kind, true);
+            capture_pixels("pcss-detail", MsaaSamples::Off, extent, &detail);
+            assert!(
+                interior
+                    .clone()
+                    .filter(|&i| soft[i][0].abs_diff(detail[i][0]) > 3)
+                    .count()
+                    > 100
+            );
+            world
+                .entity_mut(receiver)
+                .remove::<crate::StandardMaterial3d>();
+            world.remove_resource::<crate::ShadowFilterMode>();
+        }
         world.entity_mut(receiver).insert(NotShadowReceiver);
         let ignores_shadows = render(&mut world, kind, true);
         world.entity_mut(receiver).remove::<NotShadowReceiver>();
@@ -1307,4 +1353,59 @@ fn csm_feature_stability_compacts_dirty_layers_and_renders_far_shadow_proxy() {
     world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
     assert!(original == render(&mut world, Some(CascadeRedraw::Settings), 4));
     renderer.check_errors().unwrap();
+}
+
+#[test]
+fn directional_filter_round_trips_through_view_padding() {
+    use crate::ShadowFilterMode;
+    use bytemuck::Zeroable;
+    let (mut world, image, view) = oblique_cascade_scene();
+    let packet = cascade_frame(
+        image,
+        view,
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        Vec3::ZERO,
+    );
+    let camera = Camera::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
+    let mut scene = Scene::default();
+    let mut data = super::ViewData::zeroed();
+    assert_eq!(ShadowFilterMode::default(), ShadowFilterMode::Pcf);
+    for (mode, expected) in [
+        (None, [0.0; 2]),
+        (
+            Some(ShadowFilterMode::Pcss {
+                light_angular_radius: 0.00465,
+                pcss_penumbra_scale: 1.5,
+            }),
+            [0.00465, 1.5],
+        ),
+        (
+            Some(ShadowFilterMode::Pcss {
+                light_angular_radius: f32::NAN,
+                pcss_penumbra_scale: 1.0,
+            }),
+            [0.0; 2],
+        ),
+        (Some(ShadowFilterMode::Pcf), [0.0; 2]),
+    ] {
+        if let Some(mode) = mode {
+            world.insert_resource(mode);
+        }
+        let cascades = fit_scene(&mut scene, &world, &packet);
+        cascades.write_view(&mut data, camera);
+        let decoded: &super::ViewData = bytemuck::from_bytes(bytemuck::bytes_of(&data));
+        assert_eq!(decoded.shadow_texel_sizes[..3], cascades.texel_sizes);
+        assert_eq!(
+            decoded.shadow_inverse_depth_spans[..3],
+            cascades.inverse_depth_spans
+        );
+        assert_eq!(
+            [
+                decoded.shadow_texel_sizes[3],
+                decoded.shadow_inverse_depth_spans[3]
+            ],
+            expected
+        );
+    }
 }

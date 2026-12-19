@@ -17,6 +17,8 @@ use nara_pbr_shader::compile_material_3d_wesl;
 use nara_render_core::shader::WeslSource;
 
 mod extension;
+pub(crate) mod surface;
+pub use surface::StandardMaterial3d;
 mod live;
 mod resources;
 pub use extension::MaterialExtension;

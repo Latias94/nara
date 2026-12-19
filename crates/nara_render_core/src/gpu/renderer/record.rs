@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::RenderGraphPassKind;
 
 impl Renderer {
     pub(super) fn record_target(
@@ -107,19 +108,35 @@ impl Renderer {
                     pipeline,
                     view,
                     step,
+                    kind,
                     keys_start,
                     scene,
                 } => {
-                    context.set_node(bindings.bind(scene)?.target, Some(views[view]), None, None);
+                    let resources = bindings.view_pass(compiled, keys_start);
+                    let active = Some(views[view]);
+                    match kind {
+                        RenderGraphPassKind::Geometry => {
+                            let key = crate::gpu::FEATURE_DEPTH;
+                            let depth = if resources.has_write(key) {
+                                Some(resources.write(key)?.target)
+                            } else if resources.has_read(key) {
+                                Some(resources.read(key)?.target)
+                            } else {
+                                None
+                            };
+                            context.set_node(pass.write(0)?.target, active, depth, None);
+                        }
+                        RenderGraphPassKind::Fullscreen => {
+                            context.set_effect_target(pass.write(0)?.target, active)
+                        }
+                        _ => context.set_node(bindings.bind(scene)?.target, active, None, None),
+                    }
                     if let Some(scoped) = pipeline_frames.get(&pipeline) {
                         context.frame = scoped;
                     }
-                    let result = self.passes.record_view(
-                        context,
-                        (pipeline, &views[view]),
-                        step,
-                        bindings.view_pass(compiled, keys_start),
-                    );
+                    let result =
+                        self.passes
+                            .record_view(context, (pipeline, &views[view]), step, resources);
                     context.frame = &packet;
                     result?;
                 }

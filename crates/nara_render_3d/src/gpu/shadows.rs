@@ -35,6 +35,7 @@ pub(super) struct Cascades {
     light_direction: Vec3,
     light_radiance: LinearRgb,
     filter: Vec3,
+    pcss: [f32; 2],
     overlap: f32,
 }
 
@@ -51,7 +52,10 @@ impl Cascades {
         let config = scene.shadow_config;
         let [x, y, z, _] = lighting.data()[light].direction_outer;
         let [depth_bias, normal_bias, softness, _] = lighting.data()[light].shadow_filter;
-        let margin = projection_margin(NORMAL_OFFSET_TEXELS * normal_bias, softness, resolution);
+        let pcss = scene.shadow_filter.parameters();
+        // Match the maximum PCSS footprint in view_lighting.wesl.
+        let radius = if pcss[0] > 0.0 { 12.0 } else { softness };
+        let margin = projection_margin(NORMAL_OFFSET_TEXELS * normal_bias, radius, resolution);
         let light_direction = Vec3::new(x, y, z);
         let up = if light_direction.y.abs() < 0.95 {
             Vec3::Y
@@ -188,6 +192,7 @@ impl Cascades {
             light_direction,
             light_radiance: lighting.data()[light].radiance.into(),
             filter: Vec3::new(depth_bias, normal_bias, softness),
+            pcss,
             overlap: config.cascade_overlap,
         })
     }
@@ -201,6 +206,8 @@ impl Cascades {
         data.shadow_splits[3] = self.overlap;
         data.shadow_texel_sizes[..CASCADE_COUNT].copy_from_slice(&self.texel_sizes);
         data.shadow_inverse_depth_spans[..CASCADE_COUNT].copy_from_slice(&self.inverse_depth_spans);
+        data.shadow_texel_sizes[3] = self.pcss[0];
+        data.shadow_inverse_depth_spans[3] = self.pcss[1];
         data.shadow_depth_axis = camera
             .depth_axis
             .extend(

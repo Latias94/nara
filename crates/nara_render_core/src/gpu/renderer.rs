@@ -255,6 +255,7 @@ struct TargetReport {
     world_instances: usize,
     draw_calls: usize,
     passes: Arc<[crate::graph::PassId]>,
+    inspection: Arc<super::RenderGraphInspection>,
     shared_outputs: Arc<[&'static str]>,
 }
 
@@ -309,6 +310,14 @@ impl RenderReport {
     /// Returns the draw commands reported by the passes of this destination.
     pub fn draw_calls(&self, target: RenderFrameTarget) -> usize {
         self.target(target).map_or(0, |report| report.draw_calls)
+    }
+
+    /// The compiled attachment lifetimes and execution order for a submitted target.
+    pub fn graph_inspection(
+        &self,
+        target: RenderFrameTarget,
+    ) -> Option<&super::RenderGraphInspection> {
+        Some(&self.target(target)?.inspection)
     }
 
     /// Ordered pass IDs from the compiled graph for this submission.
