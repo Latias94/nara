@@ -71,8 +71,14 @@ jobs:
           - bucket: character_physics_showcase
             slugs: character_physics_showcase
             cache_key: gallery-showcases-3d
+          - bucket: lantern_citadel_3d
+            slugs: lantern_citadel_3d
+            cache_key: gallery-showcases-3d
+          - bucket: tideport
+            slugs: tideport
+            cache_key: gallery-showcases-3d
           - bucket: core-examples
-            slugs: first_game platformer_demo neon_swarm_2d pbr_demo game_ui
+            slugs: first_game platformer_demo neon_swarm_2d rollback_arena_2d pbr_demo game_ui
             cache_key: gallery-showcases-core
           - bucket: reference-games
             slugs: night_relay relay_vault
