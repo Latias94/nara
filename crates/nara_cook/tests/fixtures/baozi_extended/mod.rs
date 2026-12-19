@@ -175,7 +175,7 @@ path = "src/main.rs"
         &root,
         &output,
         nara_cook::delivery::ExportOptions {
-            target: ExportTarget::Host,
+            target: Some(ExportTarget::Host),
             ..Default::default()
         },
         ProjectTrust::Trusted,

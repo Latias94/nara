@@ -30,3 +30,11 @@ pub use nara_cook::{
 pub use starter::{
     DESKTOP_FEATURE, StarterError, StarterTemplate, create_project, create_project_with_template,
 };
+
+#[cfg(feature = "delivery")]
+pub use nara_cook::{
+    delivery::{ExportOptions, ExportTarget, export_project_for_target as export_project},
+    project::resolve_export_profile,
+};
+#[cfg(feature = "delivery")]
+pub use nara_manifest::ResolvedExportProfile;

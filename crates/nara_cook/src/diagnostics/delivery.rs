@@ -19,6 +19,9 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::Dependency { chain, source } => {
                 return Self::from(source.as_ref()).with_dependency_chain(chain);
             }
+            Delivery::ExportProfile(_) | Delivery::ImportTargetLimit => {
+                ("export_profile", "manifest")
+            }
             Delivery::MissingDeliveryProfile => ("missing_profile", "manifest"),
             Delivery::UntrustedProject => ("untrusted_project", "export"),
             Delivery::Interrupted => ("interrupted", "cook"),

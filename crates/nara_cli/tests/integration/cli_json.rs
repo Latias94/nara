@@ -1187,7 +1187,7 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     project(
         root,
         &format!(
-            "[delivery]\nassets = ['{RAW}']\nfeatures = ['desktop']\nextra_files = ['deploy/runtime', 'guest.dll']\n"
+            "[delivery]\nassets = ['{RAW}']\nfeatures = ['desktop']\nextra_files = ['deploy/runtime', 'guest.dll']\n[delivery.presets.release]\ntarget='host'\nfeatures=['publish']\nfeature_tags=['hd']\ntexture_profile='bc7'\naudio_profile='pcm'\n"
         ),
     );
     fs::create_dir_all(root.join("deploy/runtime/data")).unwrap();
@@ -1204,7 +1204,7 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     let manifest = fs::read_to_string(&cargo).unwrap();
     fs::write(
         cargo,
-        format!("{manifest}\n[features]\ndesktop = ['nested']\nnested = []\n"),
+        format!("{manifest}\n[features]\ndesktop = []\npublish = ['nested']\nnested = []\n"),
     )
     .unwrap();
     fs::write(
@@ -1245,13 +1245,28 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     assert!(String::from_utf8_lossy(&cooked.stderr).contains("schema exporter log"));
     let lockfile = fs::read(root.join("Cargo.lock")).unwrap();
 
-    let exported = run(&["export", ".", "--trusted", "--out", "dist", "--json"]);
+    let exported = run(&[
+        "export",
+        ".",
+        "--preset",
+        "release",
+        "--trusted",
+        "--out",
+        "dist",
+        "--json",
+    ]);
     let report = payload(&exported, true);
     assert_eq!(report["ok"], true);
+    let inspected = run(&["inspect", "export-profile", "--preset=release", "--json"]);
+    assert!(inspected.status.success());
+    assert_eq!(
+        report["export_profile"],
+        serde_json::from_slice::<Value>(&inspected.stdout).unwrap()
+    );
     assert_eq!(report["build"]["lockfile_policy"], "locked");
     assert_eq!(
         report["build"]["features"],
-        serde_json::json!(["desktop", "nested"])
+        serde_json::json!(["nested", "publish"])
     );
     assert_eq!(
         report["build"]["lockfile_blake3"],
@@ -1339,4 +1354,66 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
                 diagnostic["code"] == "nara.build.compiler_error" && diagnostic["line"] == 1
             })
     );
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn inspect_export_profile_matches_library_and_reports_invalid_selections() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    project(
+        root,
+        r#"[delivery]
+default_preset = "site"
+[delivery.presets.site]
+target = "web"
+features = ["gpu", "web"]
+feature_tags = ["low", "gpu.etc2"]
+texture_profile = "etc2"
+audio_profile = "opus"
+max_segment_mib = 4
+[delivery.presets.phone]
+target = "android"
+"#,
+    );
+    let expected =
+        nara_project::workflow::resolve_export_profile(root, Some("site"), None).unwrap();
+    let run = |args: &[&str]| {
+        cli(root)
+            .env("CARGO", root.join("no-cargo"))
+            .args(["inspect", "export-profile", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [&[][..], &["--preset=site", "--target", "web"]] {
+        let output = run(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+    }
+    for (arg, message) in [
+        ("--preset=missing", "unknown export preset"),
+        ("--preset=phone", "unsupported export target"),
+        ("--target=host", "conflicting"),
+    ] {
+        let report = payload(&run(&[arg]), false);
+        assert_eq!(
+            report["diagnostics"][0]["code"],
+            "nara.delivery.export_profile"
+        );
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message)
+        );
+    }
+    assert!(!root.join(".nara").exists());
 }

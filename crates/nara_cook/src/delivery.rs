@@ -40,7 +40,10 @@ use thiserror::Error;
 
 use self::assets::Cooker;
 use self::freshness::{CookInputs, CookReceipt};
-use nara_manifest::{BitmaskLabelError, DeliveryAsset, ProjectDelivery, ProjectManifest};
+use nara_manifest::{
+    BitmaskLabelError, DeliveryAsset, ManifestError, ProjectDelivery, ProjectManifest,
+    ResolvedExportProfile, TargetProfileId,
+};
 
 use crate::{
     baked_scene::{BakeDependencies, DeliveryScene, SceneFreshness, StaleBakedScene},
@@ -220,9 +223,11 @@ pub enum ExportTarget {
     Web,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExportOptions {
-    pub target: ExportTarget,
+    /// None lets the selected preset supply the platform.
+    pub target: Option<ExportTarget>,
+    pub preset: Option<String>,
     /// Reimport every source without reading or updating the incremental import cache.
     pub force: bool,
     pub lockfile: LockfilePolicy,
@@ -239,17 +244,74 @@ impl ExportTarget {
         }
     }
 
-    fn features(self, profile: &ProjectDelivery) -> &[String] {
-        match self {
-            Self::Host => &profile.features,
+    fn id(self) -> TargetProfileId {
+        TargetProfileId::new(match self {
+            Self::Host => "host",
             #[cfg(feature = "web-export")]
-            Self::Web => profile.web_features.as_deref().unwrap_or(&profile.features),
+            Self::Web => "web",
+        })
+        .expect("static target slug")
+    }
+}
+
+pub(crate) struct ExportPlan {
+    pub(crate) profile: ResolvedExportProfile,
+    target: ExportTarget,
+    import_target: String,
+}
+
+impl ExportPlan {
+    pub(crate) fn resolve(
+        delivery: &ProjectDelivery,
+        preset: Option<&str>,
+        explicit: Option<ExportTarget>,
+    ) -> Result<Self, DeliveryError> {
+        let profile = delivery.resolve_export_profile(preset, explicit.map(ExportTarget::id))?;
+        let target = match profile.target.as_str() {
+            "host" => ExportTarget::Host,
+            #[cfg(feature = "web-export")]
+            "web" => ExportTarget::Web,
+            other => return Err(ManifestError::UnsupportedTarget(other.into()).into()),
+        };
+        let mut import_target = target.platform();
+        // The importer protocol and cache share this key. Preserve plain platform
+        // keys for base exports. JSON escaping keeps arbitrary tag lists distinct.
+        if !profile.feature_tags.is_empty()
+            || profile.texture_profile.is_some()
+            || profile.audio_profile.is_some()
+        {
+            import_target.push('#');
+            let settings = serde_json::json!({
+                "audio_profile": profile.audio_profile,
+                "feature_tags": profile.feature_tags,
+                "texture_profile": profile.texture_profile,
+            });
+            import_target.push_str(&settings.to_string());
+            if import_target.len() > 256 {
+                return Err(DeliveryError::ImportTargetLimit);
+            }
         }
+        Ok(Self {
+            profile,
+            target,
+            import_target,
+        })
+    }
+
+    fn limits(&self, mut limits: CookPackLimits) -> CookPackLimits {
+        if self.profile.target.as_str() == "web"
+            && let Some(mib) = self.profile.max_segment_mib
+        {
+            limits.max_pack_bytes = limits.max_pack_bytes.min((mib as usize) << 20);
+        }
+        limits
     }
 }
 
 #[derive(Debug)]
 pub struct DeliveryReport {
+    /// The manifest selection used by both schema discovery and the game build.
+    pub export_profile: Option<ResolvedExportProfile>,
     /// Primary asset entry point. Cook and host export report `game.npak`. Web export reports `assets.manifest`.
     pub archive: PathBuf,
     /// JSON description of logical render pipelines for the delivered products.
@@ -307,6 +369,10 @@ pub struct PrecompressedWasm {
 
 #[derive(Debug, Error)]
 pub enum DeliveryError {
+    #[error(transparent)]
+    ExportProfile(#[from] ManifestError),
+    #[error("export profile exceeds the importer target limit of 256 bytes")]
+    ImportTargetLimit,
     #[error(transparent)]
     AssetBuildManifest(#[from] AssetBuildManifestError),
     #[cfg(feature = "3d")]
@@ -674,7 +740,7 @@ pub fn cook_capture_archive(
     let manifest = session.manifest();
     let mut cooker = prepare(
         &session,
-        ExportTarget::Host,
+        None,
         CookPolicy {
             trust,
             limits: CookPackLimits::default(),
@@ -726,7 +792,7 @@ fn cook_with_policy(
         .delivery
         .as_ref()
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
-    let mut cooker = prepare(&session, ExportTarget::Host, policy, &mut stop, &mut emit)?;
+    let mut cooker = prepare(&session, None, policy, &mut stop, &mut emit)?;
     let roots = cooker.resolve_roots(profile, &mut stop)?;
     let mut inputs = CookInputs::default();
     let pack = cooker.build_pack_with_inputs(
@@ -827,7 +893,8 @@ fn export_with_policy(
 ) -> Result<DeliveryReport, DeliveryError> {
     let trust = policy.trust;
     let ExportOptions {
-        target,
+        preset,
+        target: explicit,
         force,
         lockfile,
     } = options;
@@ -848,16 +915,25 @@ fn export_with_policy(
     let output = parent.join(name);
     let project = project.canonicalize()?;
     check_export_stop(&mut stop)?;
-    let session =
-        AuthoringSession::with_policy(&project, read_manifest_config(&project)?, importers, trust)?;
+    let config = read_manifest_config(&project)?;
+    let plan = ExportPlan::resolve(
+        config
+            .delivery
+            .as_ref()
+            .ok_or(DeliveryError::MissingDeliveryProfile)?,
+        preset.as_deref(),
+        explicit,
+    )?;
+    let session = AuthoringSession::with_policy(&project, config, importers, trust)?;
     let manifest = session.manifest();
     let profile = manifest
         .delivery
         .as_ref()
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
+    let target = plan.target;
     let package = CargoPackage::read(&project)?;
     let binary = package.default_binary();
-    let features = build_features(&package, binary, target.features(profile));
+    let features = build_features(&package, binary, &plan.profile.features);
     let request = BuildRequest {
         features: &features,
         lockfile,
@@ -898,7 +974,7 @@ fn export_with_policy(
         .transpose()?;
     let mut cooker = prepare(
         &session,
-        target,
+        Some(&plan),
         CookPolicy {
             lockfile,
             use_import_cache: !force,
@@ -1047,8 +1123,8 @@ fn lockfile_hash(path: &Path) -> Result<blake3::Hash, DeliveryError> {
 
 fn prepare(
     session: &AuthoringSession,
-    target: ExportTarget,
-    policy: CookPolicy,
+    export: Option<&ExportPlan>,
+    mut policy: CookPolicy,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<Cooker, DeliveryError> {
@@ -1059,22 +1135,29 @@ fn prepare(
         .delivery
         .as_ref()
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
+    // Editor Cook and capture always use the local host configuration.
+    let (target, features) = if let Some(plan) = export {
+        policy.limits = plan.limits(policy.limits);
+        (plan.target, &plan.profile.features)
+    } else {
+        (ExportTarget::Host, &profile.features)
+    };
     let project_schemas =
         if profile.scenes.is_empty() && profile.assets.is_empty() && profile.boot_assets.is_empty()
         {
             ComponentSchemaCatalog::default()
         } else {
-            load_schemas(project, profile, target, policy, stop, emit)?
+            load_schemas(project, features, target, policy, stop, emit)?
         };
     if !manifest.bitmasks.is_empty() {
         manifest.validate_bitmasks(&scene_schemas(&project_schemas)?)?;
     }
-    Cooker::open(session, target, policy, project_schemas)
+    Cooker::open(session, export, policy, project_schemas)
 }
 
 fn load_schemas(
     project: &Path,
-    profile: &ProjectDelivery,
+    selected_features: &[String],
     target: ExportTarget,
     policy: CookPolicy,
     stop: &mut impl FnMut() -> bool,
@@ -1091,7 +1174,7 @@ fn load_schemas(
     }
     let package = CargoPackage::read(project)?;
     let game = package.default_binary();
-    let mut features = build_features(&package, game, target.features(profile));
+    let mut features = build_features(&package, game, selected_features);
     features.extend(
         package
             .required_features(SCHEMA_BINARY)

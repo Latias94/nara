@@ -20,7 +20,7 @@ use serde::Serialize;
 #[cfg(feature = "delivery")]
 use nara_bake_lighting::bake_project_lighting;
 #[cfg(feature = "delivery")]
-use nara_cook::delivery::{DeliveryError, DeliveryReport, cook_project, export_project_for_target};
+use nara_cook::delivery::{DeliveryError, DeliveryReport, cook_project};
 use nara_cook::{
     baked_scene::DeliveryScene,
     cargo::{BuildDiagnostic, BuildError, BuildEvent, BuildRequest, build_interruptible},
@@ -38,6 +38,8 @@ use nara_cook::{
 };
 #[cfg(feature = "delivery")]
 use nara_project::workflow::shot::capture_project;
+#[cfg(feature = "delivery")]
+use nara_project::workflow::{export_project, resolve_export_profile};
 use nara_project::{
     play::PlayProcess,
     workflow::{
@@ -123,7 +125,8 @@ Delivery:
     --aov <3d.depth|3d.normal|entity_id> and --probe <zfight|missing_mat|luma_hist> (repeatable),
     --default-light, --require-gi, --color-conversion, --backend, --compare, --channel-tolerance,
     --max-channel-diff, --max-mean-abs-error, --max-outlier-ratio.
-  nara export [project] [--target <host|web>] --out <new directory> --trusted [--force] [--unlocked] [--json]
+  nara inspect export-profile [project] [--preset <name>] [--target <host|web>] [--json]
+  nara export [project] [--preset <name>] [--target <host|web>] --out <new directory> --trusted [--force] [--unlocked] [--json]
 
 Cook uses the last compatible Schema cache unless --trusted refreshes it.
 Cook writes .nara/game.npak, .nara/assets.manifest, and .nara/packs/.
@@ -178,6 +181,14 @@ pub(super) fn run() -> ExitCode {
 }
 
 fn cli_failure(error: &(dyn Error + 'static)) -> (FailureKind, Vec<Diagnostic>) {
+    #[cfg(feature = "delivery")]
+    if let Some(error) = error.downcast_ref::<DeliveryError>() {
+        let diagnostics = vec![Diagnostic::from(error)];
+        return (
+            FailureKind::from_diagnostics(&diagnostics).unwrap_or(FailureKind::Domain),
+            diagnostics,
+        );
+    }
     let diagnostics = if let Some(error) = error.downcast_ref::<InspectError>() {
         error.diagnostics().to_vec()
     } else if let Some(error) = error.downcast_ref::<ProjectCheckError>() {
@@ -507,7 +518,7 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             json,
         } => {
             return deliver(json, |stop, emit| {
-                export_project_for_target(
+                export_project(
                     &project,
                     &output,
                     options,
@@ -666,6 +677,29 @@ fn show_inspection(
     json: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let failure = match target {
+        #[cfg(feature = "delivery")]
+        InspectTarget::ExportProfile(options) => {
+            let profile =
+                resolve_export_profile(project, options.preset.as_deref(), options.target)?;
+            if json {
+                write_json(&profile)?;
+            } else {
+                writeln!(
+                    io::stdout().lock(),
+                    "Preset {}\nTarget {}\nCargo features [{}]\nFeature tags [{}]\nTexture profile {}\nAudio profile {}\nSegment limit {}",
+                    profile.preset.as_deref().unwrap_or("(base)"),
+                    profile.target.as_str(),
+                    profile.features.join(", "),
+                    profile.feature_tags.join(", "),
+                    profile.texture_profile.as_deref().unwrap_or("(default)"),
+                    profile.audio_profile.as_deref().unwrap_or("(default)"),
+                    profile
+                        .max_segment_mib
+                        .map_or_else(|| "(none)".to_owned(), |n| format!("{n} MiB"))
+                )?;
+            }
+            None
+        }
         InspectTarget::Project => {
             let report = inspect_project(project)?;
             let failure = print_inspection(&report, json, &report.diagnostics, || {
@@ -942,6 +976,8 @@ fn show_delivery_to(
             web_wasm: Option<&'a nara_cook::delivery::WebWasmReport>,
             #[serde(skip_serializing_if = "Option::is_none")]
             build: Option<&'a nara_cook::delivery::ExportBuildReport>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            export_profile: Option<&'a nara_project::workflow::ResolvedExportProfile>,
             bytes: u64,
             assets: usize,
             cache_hits: usize,
@@ -962,6 +998,7 @@ fn show_delivery_to(
                 executable: report.executable.as_deref().map(Path::to_string_lossy),
                 web_wasm: report.web_wasm.as_ref(),
                 build: report.build.as_ref(),
+                export_profile: report.export_profile.as_ref(),
                 bytes: report.bytes,
                 assets: report.assets,
                 cache_hits: report.cache_hits,
@@ -1240,6 +1277,7 @@ mod tests {
             executable: None,
             web_wasm: None,
             build: None,
+            export_profile: None,
             bytes: 0,
             assets: 0,
             cache_hits: 0,

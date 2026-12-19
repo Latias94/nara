@@ -567,3 +567,24 @@ fn project_inspection_rejects_symlinked_manifest_and_schema_cache() {
         report.diagnostics
     );
 }
+
+#[cfg(feature = "delivery")]
+#[test]
+fn export_profile_inspection_reads_only_the_manifest() {
+    use nara_project::workflow::{ExportTarget, resolve_export_profile};
+    let root = tempfile::tempdir().unwrap();
+    let text = "[project]\nname='Test'\nversion='1.0.0'\n[delivery]\ndefault_preset='fast'\n[delivery.presets.fast]\ntarget='host'\nfeatures=['fast']\naudio_profile='pcm'";
+    fs::write(root.path().join("nara.toml"), text).unwrap();
+    let expected = nara_manifest::ProjectManifest::parse_toml(text)
+        .unwrap()
+        .delivery
+        .unwrap()
+        .resolve_export_profile(Some("fast"), None)
+        .unwrap();
+    assert_eq!(
+        resolve_export_profile(root.path(), None, Some(ExportTarget::Host)).unwrap(),
+        expected
+    );
+    assert!(resolve_export_profile(root.path(), Some("absent"), None).is_err());
+    assert!(!root.path().join(".nara").exists());
+}

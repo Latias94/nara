@@ -59,6 +59,7 @@ delivery = [
     "dep:nara_bake_lighting",
     "nara_cook/2d",
     "nara_cook/3d",
+    "nara_cook/web-export",
     "nara_asset/cook",
     "dep:nara_nav",
     "nara_render_data/cooked",

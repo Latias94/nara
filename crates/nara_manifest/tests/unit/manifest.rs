@@ -357,3 +357,82 @@ fn snapshot_play_requires_explicit_project_opt_in() {
     }
     assert!(ProjectManifest::parse_toml(&format!("{project}[editor]\nplay = 'auto'\n")).is_err());
 }
+
+#[test]
+fn export_profiles_resolve_defaults_overrides_and_invalid_inputs() {
+    use crate::{ManifestError as Error, TargetProfileId};
+    let mut d: ProjectDelivery = toml::from_str(
+        r#"
+        features = ["base"]
+        web_features = ["browser"]
+        [presets.site]
+        target = "wasm32-unknown-unknown"
+        features = ["web", "fast", "fast"]
+        feature_tags = ["mobile", "gpu.astc"]
+        texture_profile = "astc"
+        audio_profile = "opus"
+        max_segment_mib = 8
+        [presets.local]
+        target = "host"
+        [presets.phone]
+        target = "android"
+    "#,
+    )
+    .unwrap();
+    let target = |s| Some(TargetProfileId::new(s).unwrap());
+    assert_eq!(
+        d.resolve_export_profile(None, None).unwrap().features,
+        ["base"]
+    );
+    assert_eq!(
+        d.resolve_export_profile(None, target("web"))
+            .unwrap()
+            .features,
+        ["browser"]
+    );
+    d.default_preset = Some("site".into());
+    let site = d.resolve_export_profile(None, None).unwrap();
+    assert_eq!(
+        site,
+        d.resolve_export_profile(Some("site"), target("web"))
+            .unwrap()
+    );
+    assert_eq!(site.features, ["fast", "web"]);
+    assert_eq!(site.feature_tags, ["gpu.astc", "mobile"]);
+    assert_eq!(site.max_segment_mib, Some(8));
+    assert!(
+        d.resolve_export_profile(Some("local"), None)
+            .unwrap()
+            .features
+            .is_empty()
+    );
+    assert!(matches!(
+        d.resolve_export_profile(None, target("host")),
+        Err(Error::TargetConflict { .. })
+    ));
+    assert!(matches!(
+        d.resolve_export_profile(Some("phone"), None),
+        Err(Error::UnsupportedTarget(_))
+    ));
+    assert!(matches!(
+        d.resolve_export_profile(Some("missing"), None),
+        Err(Error::UnknownPreset(_))
+    ));
+    for limit in [0, u32::MAX] {
+        d.presets.get_mut("site").unwrap().max_segment_mib = Some(limit);
+        assert_eq!(
+            d.resolve_export_profile(None, None),
+            Err(Error::InvalidSegmentLimit(limit))
+        );
+    }
+    d.presets.get_mut("local").unwrap().audio_profile = Some("oops".into());
+    assert!(matches!(
+        d.resolve_export_profile(Some("local"), None),
+        Err(Error::UnknownAudioProfile(_))
+    ));
+    d.presets.get_mut("local").unwrap().texture_profile = Some("oops".into());
+    assert!(matches!(
+        d.resolve_export_profile(Some("local"), None),
+        Err(Error::UnknownTextureProfile(_))
+    ));
+}

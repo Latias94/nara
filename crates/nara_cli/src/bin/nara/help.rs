@@ -37,7 +37,8 @@ Example: nara check --json
 ",
         "inspect" => "Read project, asset, scene, spatial, and component data.
 
-Usage: nara inspect [project | --project <dir>] [--scene <path|uuid> | --asset <path|uuid> | --schema-example <type>] [--json]
+Usage: nara inspect export-profile [project | --project <dir>] [--preset <name>] [--target <host|web>] [--json]
+       nara inspect [project | --project <dir>] [--scene <path|uuid> | --asset <path|uuid> | --schema-example <type>] [--json]
        nara inspect [project | --project <dir>] [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
 
 With no selector, returns project metadata and the asset inventory. Spatial reports use JSON.
@@ -102,9 +103,14 @@ Example: nara cook --trusted
         #[cfg(feature = "delivery")]
         "export" => "Build a release executable or static WebGPU site in a new output directory.
 
-Usage: nara export [project | --project <dir>] --out <directory> --trusted [--target <host|web>] [--force] [--unlocked] [--json]
+Usage: nara export [project | --project <dir>] --out <directory> --trusted [--preset <name>] [--target <host|web>] [--force] [--unlocked] [--json]
 
-The target defaults to host. Builds use the delivery features with Cargo defaults disabled.
+Select a named preset or use delivery.default_preset. An explicit target must agree with the preset.
+Without a preset, the target defaults to host. Cargo defaults are disabled.
+Preset features replace the base list. Web packs accept max_segment_mib from 1 to 512.
+Texture profiles accept default, rgba8, bc, bc7, etc2 or astc. Audio profiles accept default,
+pcm, vorbis or opus and require matching clips. Feature tags reach project importers.
+Inspect the selection with nara inspect export-profile --preset <name> --json.
 Export uses Cargo --locked. --unlocked permits Cargo to update the lockfile.
 --force reimports all sources without using the incremental import cache.
 Example: nara export --target web --out dist-web --trusted --force

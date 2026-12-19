@@ -2,17 +2,6 @@ use super::*;
 use nara_asset::model::{AlphaMode, Material3dAsset, Material3dDescriptor};
 use nara_render_3d::{GtaoSettings, SsilSettings, TaaSettings};
 
-// One binary16 spacing at the expected magnitude, including the subnormal interval.
-#[track_caller]
-pub(super) fn assert_half(actual: f32, expected: f32) {
-    let exponent = ((expected.abs().to_bits() >> 23) as i32 - 127).max(-14);
-    let ulp = 2.0_f32.powi(exponent - 10);
-    assert!(
-        (actual - expected).abs() <= ulp,
-        "{actual} vs {expected} (ULP {ulp})"
-    );
-}
-
 #[test]
 #[ignore = "requires native Vulkan"]
 fn opaque_mrt_preserves_mesh_and_late_layer_pixels_with_temporal_lighting() {

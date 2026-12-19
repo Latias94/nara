@@ -28,28 +28,16 @@ fn nm3s_archive(bytes: &[u8]) -> (RuntimeAssetSource, AssetId) {
     )
 }
 
-#[cfg(feature = "shader-reflect")]
 #[test]
 fn runtime_loads_nm3s_without_wesl() {
-    let shader = Material3dShaderAsset::from_compiled(
-        nara_pbr_shader::compile_material_3d(
-            "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
-            None,
-            nara_pbr_shader::Material3dOptions::default(),
-        )
-        .unwrap(),
-    );
-    let (source, id) = nm3s_archive(&shader.encode_cooked().unwrap());
+    let bytes = include_bytes!("../fixtures/tint.nm3s");
+    let (source, id) = nm3s_archive(bytes);
     let loaded = prepare_asset(&source, id, &Material3dShaderLoader).unwrap();
-    assert_eq!(
-        loaded.value().compiled().digest(),
-        shader.compiled().digest()
-    );
+    assert_eq!(loaded.value().encode_cooked().unwrap(), bytes);
 }
 
-#[cfg(not(feature = "shader-reflect"))]
 #[test]
-fn runtime_requires_reflection_to_load_nm3s() {
+fn runtime_rejects_truncated_nm3s() {
     let (archive, id) = nm3s_archive(b"NM3S");
     let Err(nara_asset::AssetLoadError::Decode { source, .. }) =
         prepare_asset(&archive, id, &Material3dShaderLoader)
@@ -58,8 +46,6 @@ fn runtime_requires_reflection_to_load_nm3s() {
     };
     assert!(matches!(
         source.downcast_ref::<Material3dShaderAssetError>(),
-        Some(Material3dShaderAssetError::Shader(
-            ShaderCompileError::RequiresShaderReflect,
-        )),
+        Some(Material3dShaderAssetError::Format),
     ));
 }

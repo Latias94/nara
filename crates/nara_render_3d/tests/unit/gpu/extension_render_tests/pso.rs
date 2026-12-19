@@ -37,9 +37,10 @@ impl Drop for TestTempDir {
 }
 
 use nara_asset::{AssetProductRef, Assets, allocate_anonymous_handle, model::MeshTopology};
+#[cfg(feature = "shader-reflect")]
+use nara_pbr_shader::compile_material_3d;
 use nara_pbr_shader::{
     PSO_MANIFEST_COOKED, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
-    compile_material_3d,
 };
 use nara_render_core::gpu::{PersistentPipelineCache, RenderViewPass};
 
@@ -1689,5 +1690,48 @@ fn set_pso_manifest_with_shaders_resolves_matching_digest_only() {
     assert_eq!(
         pass.startup_prewarm.as_ref().unwrap().shader_counts(),
         (0, 1)
+    );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn material_shader_prewarm_compiles_resident_nm3s_once() {
+    use nara_asset::{NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource};
+    let bytes = include_bytes!("../../../fixtures/tint.nm3s");
+    let shader = Material3dShaderAsset::from_cooked(bytes).unwrap();
+    let reference =
+        AssetProductRef::primary("77777777-0000-4000-a000-000000000001".parse().unwrap());
+    let row = PsoManifestEntry {
+        custom_shader: Some(reference),
+        shader_digest: Some(shader.compiled().digest()),
+        passes: PsoPassMask::MESH,
+        ..stock()
+    };
+    let source = RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, Default::default())
+        .with_product_overrides(
+            [(reference, NpakEntryKind::Material3dShader, bytes.to_vec())],
+            None,
+        );
+    let gpu = request_gpu();
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest(PsoManifest::new([row]).unwrap(), &source);
+    pass.startup_prewarm.as_ref().unwrap().plan(
+        wgpu::TextureFormat::Rgba16Float,
+        MsaaSamples::Off,
+        Default::default(),
+        row.into(),
+    );
+    pass.prewarm_startup(&gpu).unwrap();
+    assert_eq!(
+        pass.startup_prewarm.as_ref().unwrap().shader_counts(),
+        (1, 0)
+    );
+    let compiled = pass.gpu.as_ref().unwrap().pipelines.creations.get();
+    // This demand selects one stock fallback and one custom mesh pipeline.
+    assert_eq!(compiled, 2);
+    pass.prewarm_startup(&gpu).unwrap();
+    assert_eq!(
+        pass.gpu.as_ref().unwrap().pipelines.creations.get(),
+        compiled
     );
 }

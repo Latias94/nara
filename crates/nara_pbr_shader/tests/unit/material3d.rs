@@ -217,7 +217,7 @@ fn wesl_lighting_hooks_and_parameter_layout_round_trip_cooked_abi_v1() {
     let encoded = Material3dShaderAsset::from_compiled(compiled)
         .encode_cooked()
         .unwrap();
-    assert_eq!(&encoded[..12], b"NM3S\x01\0\0\0\x01\0\0\0");
+    assert_eq!(&encoded[..12], b"NM3S\x02\0\0\0\x01\0\0\0");
     let decoded = Material3dShaderAsset::from_cooked(&encoded).unwrap();
     assert!(hooks.direct_light_custom && hooks.indirect_light_custom);
     assert_eq!(decoded.compiled().hooks(), hooks);

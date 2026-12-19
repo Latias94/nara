@@ -12,9 +12,7 @@ use nara_core::{AssetId, vfs::DirAssetSource};
 use nara_manifest::ProjectDelivery;
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId};
 
-use super::{
-    CookPolicy, DeliveryError, DeliveryReport, ExportTarget, PSO_MANIFEST, PSO_MANIFEST_COOKED,
-};
+use super::{CookPolicy, DeliveryError, DeliveryReport, PSO_MANIFEST, PSO_MANIFEST_COOKED};
 use crate::{
     baked_scene::{BakeValidation, DeliveryScene, SceneFiles, SceneFreshness},
     diagnostics::{Diagnostic, DiagnosticSeverity},
@@ -49,6 +47,7 @@ pub(super) struct Cooker {
     cache: Option<ImportCache>,
     importers: std::sync::Arc<ImporterRegistry>,
     platform: String,
+    export_profile: Option<nara_manifest::ResolvedExportProfile>,
     cache_hits: usize,
     cache_misses: usize,
     scan_errors: Vec<AssetScanError>,
@@ -68,7 +67,7 @@ pub(super) struct DeliveryRoots {
 impl Cooker {
     pub(super) fn open(
         session: &crate::project::AuthoringSession,
-        target: ExportTarget,
+        export: Option<&super::ExportPlan>,
         policy: CookPolicy,
         project_schemas: ComponentSchemaCatalog,
     ) -> Result<Self, DeliveryError> {
@@ -94,7 +93,8 @@ impl Cooker {
             catalog,
             cache,
             importers,
-            platform: target.platform(),
+            platform: export.map_or_else(host_platform, |plan| plan.import_target.clone()),
+            export_profile: export.map(|plan| plan.profile.clone()),
             cache_hits: 0,
             cache_misses: 0,
             scan_errors,
@@ -122,6 +122,7 @@ impl Cooker {
             cache: None,
             importers: index.importers.clone(),
             platform: host_platform(),
+            export_profile: None,
             cache_hits: 0,
             cache_misses: 0,
             scan_errors: Vec::new(),
@@ -374,6 +375,7 @@ impl Cooker {
             segmented: None,
             executable,
             web_wasm: None,
+            export_profile: self.export_profile,
             build: None,
             assets,
             bytes,

@@ -153,7 +153,7 @@ fn cooking_can_use_the_cache_and_export_requires_build_trust() {
     assert!(parse(["export", ".", "--out", "dist"].map(Into::into)).is_err());
     assert!(matches!(
         parse(["export", ".", "--trusted", "--out", "dist", "--json"].map(Into::into)).unwrap(),
-        Command::Export { output, options: ExportOptions { target: ExportTarget::Host, force: false, lockfile: LockfilePolicy::Locked }, json: true, .. }
+        Command::Export { output, options: ExportOptions { target: None, preset: None, force: false, lockfile: LockfilePolicy::Locked }, json: true, .. }
             if output.to_str() == Some("dist")
     ));
     assert!(matches!(
@@ -190,7 +190,7 @@ fn export_accepts_only_host_or_web_as_an_explicit_target() {
         parse_target("host").unwrap(),
         Command::Export {
             options: ExportOptions {
-                target: ExportTarget::Host,
+                target: Some(ExportTarget::Host),
                 ..
             },
             ..
@@ -200,7 +200,7 @@ fn export_accepts_only_host_or_web_as_an_explicit_target() {
         parse_target("web").unwrap(),
         Command::Export {
             options: ExportOptions {
-                target: ExportTarget::Web,
+                target: Some(ExportTarget::Web),
                 ..
             },
             ..
@@ -366,4 +366,51 @@ fn inline_project_values_preserve_native_non_unicode_units() {
         parse(["check".into(), argument]).unwrap(),
         Command::Check { project, .. } if project.as_os_str() == expected.as_os_str()
     ));
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn export_and_inspect_parse_named_presets() {
+    let Command::Export { options, .. } =
+        parse(["export", "--trusted", "--out=dist", "--preset=site"].map(Into::into)).unwrap()
+    else {
+        panic!("expected export")
+    };
+    assert_eq!(options.preset.as_deref(), Some("site"));
+    assert_eq!(options.target, None);
+    let Command::Inspect {
+        target: InspectTarget::ExportProfile(options),
+        json,
+        ..
+    } = parse(
+        [
+            "inspect",
+            "export-profile",
+            "--preset",
+            "site",
+            "--target=web",
+            "--json",
+        ]
+        .map(Into::into),
+    )
+    .unwrap()
+    else {
+        panic!("expected profile inspection")
+    };
+    assert!(json);
+    assert_eq!(options.target, Some(ExportTarget::Web));
+    assert_eq!(options.preset.as_deref(), Some("site"));
+    for args in [
+        vec!["inspect", "export-profile", "--preset"],
+        vec!["inspect", "export-profile", "--preset=a", "--preset=b"],
+        vec![
+            "export",
+            "--out=dist",
+            "--trusted",
+            "--preset=a",
+            "--preset=b",
+        ],
+    ] {
+        assert!(parse(args.into_iter().map(Into::into)).is_err());
+    }
 }

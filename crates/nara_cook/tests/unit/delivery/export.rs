@@ -12,7 +12,7 @@ fn export_guards_destination_and_trust_before_running_cargo() {
             temp.path(),
             &output,
             crate::delivery::ExportOptions {
-                target,
+                target: Some(target),
                 ..Default::default()
             },
             trust,
@@ -42,7 +42,7 @@ fn export_guards_destination_and_trust_before_running_cargo() {
             &cancelled,
             crate::delivery::ExportOptions {
                 #[cfg(feature = "web-export")]
-                target: ExportTarget::Web,
+                target: Some(ExportTarget::Web),
                 ..Default::default()
             },
             ProjectTrust::Trusted,
@@ -137,7 +137,7 @@ fn web_export_rejects_invalid_static_configuration_before_running_tools() {
             project,
             &output,
             crate::delivery::ExportOptions {
-                target: ExportTarget::Web,
+                target: Some(ExportTarget::Web),
                 ..Default::default()
             },
             ProjectTrust::Trusted,
@@ -235,8 +235,13 @@ fn web_feature_overrides_preserve_binary_requirements_and_can_be_empty() {
                 .unwrap()
                 .delivery
                 .unwrap();
-        let features =
-            |target: ExportTarget| build_features(&package, "game", target.features(&profile));
+        let features = |target: ExportTarget| {
+            let plan = ExportPlan::resolve(&profile, None, Some(target)).unwrap();
+            build_features(&package, "game", &plan.profile.features)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(features(ExportTarget::Host), ["native", "runtime"]);
         assert_eq!(features(ExportTarget::Web), expected);
     }

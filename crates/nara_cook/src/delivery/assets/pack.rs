@@ -20,7 +20,7 @@ use crate::delivery::{check_stop, freshness::CookInputs};
 use crate::{diagnostics::Diagnostic, source::InspectionMode};
 
 pub const DEFAULT_COOK_TOTAL_BYTES: usize = 4usize.saturating_mul(1024 * 1024 * 1024);
-pub const DEFAULT_MAX_PACK_BYTES: usize = 512 * 1024 * 1024;
+pub const DEFAULT_MAX_PACK_BYTES: usize = (nara_manifest::DEFAULT_SEGMENT_MIB as usize) << 20;
 
 /// Uncompressed product budgets. Each delivery segment (or standalone export)
 /// includes its generated boot index. The local aggregate archive used by Cook
@@ -524,7 +524,6 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::delivery::ExportTarget;
     use crate::process::ProjectTrust;
     use crate::project::AuthoringSession;
     use nara_reflect::ComponentSchemaCatalog;
@@ -552,7 +551,7 @@ mod tests {
         .unwrap();
         let mut cooker = Cooker::open(
             &AuthoringSession::open(project.path()).unwrap(),
-            ExportTarget::Host,
+            None,
             ProjectTrust::Untrusted.into(),
             ComponentSchemaCatalog::default(),
         )
@@ -626,7 +625,7 @@ mod tests {
         .unwrap();
         let cooker = Cooker::open(
             &AuthoringSession::open(project.path()).unwrap(),
-            ExportTarget::Host,
+            None,
             ProjectTrust::Untrusted.into(),
             ComponentSchemaCatalog::default(),
         )
