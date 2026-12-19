@@ -212,6 +212,10 @@ fn rollback_arena_2d_schedules_have_no_ambiguities() {
     install_systems(&mut app, RenderTarget::PrimaryWindow).unwrap();
     for stage in [Update, FixedUpdate] {
         let report = app.inspect_schedule(stage).unwrap();
-        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+        assert_eq!(
+            report.health,
+            nara::app::ScheduleHealth::Clean,
+            "{report:#?}"
+        );
     }
 }

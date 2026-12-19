@@ -1671,6 +1671,10 @@ fn painterly_world_schedules_have_no_ambiguities() {
     install_systems(&mut app, SceneMotion::Interactive).unwrap();
     for stage in [Update, FixedUpdate] {
         let report = app.inspect_schedule(stage).unwrap();
-        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+        assert_eq!(
+            report.health,
+            nara::app::ScheduleHealth::Clean,
+            "{report:#?}"
+        );
     }
 }

@@ -169,8 +169,14 @@ impl ConsolePanel {
             let bar = &bars[index];
             [
                 ("height_px", UiValue::F64(f64::from(bar.height_px))),
-                ("warning", UiValue::Bool(bar.severity == ProfilerSeverity::Warn)),
-                ("over", UiValue::Bool(bar.severity == ProfilerSeverity::Over)),
+                (
+                    "warning",
+                    UiValue::Bool(bar.severity == ProfilerSeverity::Warn),
+                ),
+                (
+                    "over",
+                    UiValue::Bool(bar.severity == ProfilerSeverity::Over),
+                ),
             ]
         });
     }

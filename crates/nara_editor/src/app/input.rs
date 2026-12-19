@@ -81,7 +81,11 @@ impl EditorApp {
 
         if id == ANIMATION
             && !response.suppressed
-            && let Some(wheel @ InputEvent::Wheel { point, modifiers, .. }) = event
+            && let Some(
+                wheel @ InputEvent::Wheel {
+                    point, modifiers, ..
+                },
+            ) = event
             && (modifiers.ctrl || modifiers.meta)
             && let Some([_, dy]) = wheel.scroll_delta()
             && dy != 0.

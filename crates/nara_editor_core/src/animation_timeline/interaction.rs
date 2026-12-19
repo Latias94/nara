@@ -119,8 +119,13 @@ impl AnimationTimelineSession {
         let Ok((track, ids)) = self.handles(index) else {
             return false;
         };
-        ids.get(key)
-            .is_some_and(|&id| self.workspace.session().selection.keys.contains(&(track, id)))
+        ids.get(key).is_some_and(|&id| {
+            self.workspace
+                .session()
+                .selection
+                .keys
+                .contains(&(track, id))
+        })
     }
 
     pub fn clear_key_selection(&mut self) {
@@ -161,10 +166,11 @@ impl AnimationTimelineSession {
             };
             if let Ok(i) = curve.times().binary_search(&at) {
                 let id = curve.dense_to_key()[i];
-                self.workspace
-                    .session_mut()
-                    .selection
-                    .select_key(track, id, SelectionIntent::Extend);
+                self.workspace.session_mut().selection.select_key(
+                    track,
+                    id,
+                    SelectionIntent::Extend,
+                );
             }
         }
     }
@@ -180,9 +186,10 @@ impl AnimationTimelineSession {
             return Err(Error::EmptySelection);
         }
         let (label, delta) = match edit {
-            KeySelectionEdit::Nudge { grid, forward } => {
-                ("Nudge keys", if forward { grid.step() } else { -grid.step() })
-            }
+            KeySelectionEdit::Nudge { grid, forward } => (
+                "Nudge keys",
+                if forward { grid.step() } else { -grid.step() },
+            ),
             KeySelectionEdit::Duplicate(grid) => ("Duplicate keys", grid.step()),
             KeySelectionEdit::Delete => ("Delete keys", 0),
         };

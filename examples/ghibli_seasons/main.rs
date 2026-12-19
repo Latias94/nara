@@ -714,6 +714,10 @@ fn ghibli_seasons_schedules_have_no_ambiguities() {
     install_systems(&mut app, true, true).unwrap();
     for stage in [Update, FixedUpdate] {
         let report = app.inspect_schedule(stage).unwrap();
-        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+        assert_eq!(
+            report.health,
+            nara::app::ScheduleHealth::Clean,
+            "{report:#?}"
+        );
     }
 }

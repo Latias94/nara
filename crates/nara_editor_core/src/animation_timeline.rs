@@ -1232,7 +1232,9 @@ mod tests {
             assert_eq!(keys[1].value, keys[2].value);
             assert!(editor.key_selected(index, 2));
         }
-        editor.apply(EditSelection(KeySelectionEdit::Delete)).unwrap();
+        editor
+            .apply(EditSelection(KeySelectionEdit::Delete))
+            .unwrap();
         assert_eq!(editor.clip(), &nudged);
         assert!(editor.undo().unwrap());
         assert_eq!(editor.clip(), &duplicated);
@@ -1247,7 +1249,9 @@ mod tests {
     #[test]
     fn failed_batch_keeps_sub_millisecond_handles_and_redo() {
         let mut editor = session();
-        editor.select_key(0, ns_to_tick(2).as_i64() as u64, false).unwrap();
+        editor
+            .select_key(0, ns_to_tick(2).as_i64() as u64, false)
+            .unwrap();
         editor.select_key(2, 0, true).unwrap();
         editor.apply(upsert(4.)).unwrap();
         editor.undo().unwrap();

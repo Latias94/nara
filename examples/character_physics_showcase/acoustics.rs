@@ -469,13 +469,19 @@ fn idle_frames_never_start_a_voice() -> DemoResult {
     }
     arena.audio.toggle_mute(app.world_mut()?);
     app.update_with_delta(crate::STEP)?;
-    let voice = app.world().get::<AudioPlayback>(arena.audio.emitter).unwrap();
+    let voice = app
+        .world()
+        .get::<AudioPlayback>(arena.audio.emitter)
+        .unwrap();
     assert!(voice.is_playing());
     arena.audio.toggle_mute(app.world_mut()?);
     for _ in 0..4 {
         app.update_with_delta(crate::STEP)?;
     }
-    let voice = app.world().get::<AudioPlayback>(arena.audio.emitter).unwrap();
+    let voice = app
+        .world()
+        .get::<AudioPlayback>(arena.audio.emitter)
+        .unwrap();
     assert!(!voice.is_playing());
     assert_eq!(voice.effective_gain(), None);
     Ok(())

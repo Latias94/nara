@@ -197,8 +197,18 @@ impl InspectorPanel {
         crate::panels::set_i64(store, "nara.timeline.drag_kind", Self::KEY_DRAG_KIND);
         animation::AnimationInspector::seed(store);
         for field in [
-            "playing", "loop", "ready", "add", "remove", "cycle", "dirty", "multi", "solo",
-            "selection", "single", "head_visible",
+            "playing",
+            "loop",
+            "ready",
+            "add",
+            "remove",
+            "cycle",
+            "dirty",
+            "multi",
+            "solo",
+            "selection",
+            "single",
+            "head_visible",
         ] {
             set_bool(store, &format!("nara.timeline.{field}"), false);
         }
@@ -405,8 +415,16 @@ impl InspectorPanel {
         set_bool(store, "nara.timeline.multi", t.multi);
         set_bool(store, "nara.timeline.solo", t.solo);
         set_bool(store, "nara.timeline.selection", selection > 0);
-        set_bool(store, "nara.timeline.single", selection <= 1 && t.selected.is_some());
-        set_bool(store, "nara.timeline.remove", selection > 0 || t.selected.is_some());
+        set_bool(
+            store,
+            "nara.timeline.single",
+            selection <= 1 && t.selected.is_some(),
+        );
+        set_bool(
+            store,
+            "nara.timeline.remove",
+            selection > 0 || t.selected.is_some(),
+        );
         set_str(
             store,
             "nara.timeline.grid",
@@ -439,7 +457,10 @@ impl InspectorPanel {
             crate::panels::sync_indexed_rows(store, "nara.timeline.ticks", divisions + 1, |i| {
                 let x = i as f64 * t.width() / divisions as f64;
                 let time = t.view.fraction(x) * t.duration;
-                [("x", UiValue::F64(x)), ("label", format!("{time:.0}").into())]
+                [
+                    ("x", UiValue::F64(x)),
+                    ("label", format!("{time:.0}").into()),
+                ]
             });
             t.ruler = Some((t.view, t.duration));
         }
@@ -493,11 +514,13 @@ impl InspectorPanel {
             }
             "in" | "out" => {
                 let anchor = t.x(t.cursor) as f32;
-                t.view.zoom_at(anchor, if action == "in" { 1.25 } else { 0.8 })?;
+                t.view
+                    .zoom_at(anchor, if action == "in" { 1.25 } else { 0.8 })?;
                 return Ok(());
             }
             "pan_left" | "pan_right" => {
-                t.view.pan(if action == "pan_left" { -120. } else { 120. })?;
+                t.view
+                    .pan(if action == "pan_left" { -120. } else { 120. })?;
                 return Ok(());
             }
             "fit" => {
@@ -865,7 +888,10 @@ fn timeline_selection_survives_solo_zoom_snap_and_history() {
     let moved = editor.clip().clone();
     for (i, j) in [(0usize, 1usize), (1, 0)] {
         let time = moved.tracks()[i].keyframes()[j].time;
-        assert_eq!(tick(time).as_i64(), id + ns_to_tick(1_000_000_000).as_i64() / 24);
+        assert_eq!(
+            tick(time).as_i64(),
+            id + ns_to_tick(1_000_000_000).as_i64() / 24
+        );
     }
     panel.timeline_command("undo", &mut store, &mut ws);
     assert_eq!(panel.animation.editor.as_ref().unwrap().clip(), &original);

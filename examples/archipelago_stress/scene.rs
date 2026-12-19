@@ -1981,6 +1981,10 @@ fn archipelago_stress_schedules_have_no_ambiguities() {
     install_systems(&mut app, true).unwrap();
     for stage in [PreUpdate, Update, FixedUpdate, PostUpdate] {
         let report = app.inspect_schedule(stage).unwrap();
-        assert_eq!(report.health, nara::app::ScheduleHealth::Clean, "{report:#?}");
+        assert_eq!(
+            report.health,
+            nara::app::ScheduleHealth::Clean,
+            "{report:#?}"
+        );
     }
 }
