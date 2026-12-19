@@ -1,0 +1,230 @@
+use super::*;
+use std::fmt::Write;
+
+/// The operation recorded by a compiled pass. Arbitrary RenderViewPass steps are opaque.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderGraphPassKind {
+    Clear,
+    View,
+    Geometry,
+    Compute,
+    Fullscreen,
+    PostProcess,
+    Blit,
+    Overlay,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RenderGraphPassInfo {
+    pub name: &'static str,
+    pub kind: RenderGraphPassKind,
+    pub reads: Vec<&'static str>,
+    pub writes: Vec<&'static str>,
+}
+
+/// One logical attachment across all its versions. Pass indices are zero-based and inclusive.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RenderGraphResourceInfo {
+    pub name: &'static str,
+    pub first_pass: usize,
+    pub last_pass: usize,
+    /// Imported attachments have no pool slot. Disjoint lifetimes may share a slot.
+    pub alias_group: Option<usize>,
+}
+
+/// A producer-to-reader dependency, indexed into the pass and resource tables.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RenderGraphEdgeInfo {
+    pub from: usize,
+    pub to: usize,
+    pub resource: usize,
+}
+
+/// Immutable snapshot of one compiled destination. Only referenced resources are included.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RenderGraphInspection {
+    pub passes: Vec<RenderGraphPassInfo>,
+    pub resources: Vec<RenderGraphResourceInfo>,
+    pub edges: Vec<RenderGraphEdgeInfo>,
+    pub physical_slot_count: usize,
+}
+
+impl RenderGraphInspection {
+    pub fn to_summary_text(&self) -> String {
+        let transient = self
+            .resources
+            .iter()
+            .filter(|r| r.alias_group.is_some())
+            .count();
+        let mut text = format!(
+            "{} passes, {transient} transients, {} physical slots\n",
+            self.passes.len(),
+            self.physical_slot_count
+        );
+        for (i, p) in self.passes.iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "{i} {:?} {} reads {:?} writes {:?}",
+                p.kind, p.name, p.reads, p.writes
+            );
+        }
+        for (i, r) in self.resources.iter().enumerate() {
+            let _ = write!(
+                text,
+                "r{i} {} [{}..={}] ",
+                r.name, r.first_pass, r.last_pass
+            );
+            if let Some(slot) = r.alias_group {
+                let _ = writeln!(text, "slot {slot}");
+            } else {
+                text.push_str("imported\n");
+            }
+        }
+        text
+    }
+
+    pub fn to_mermaid(&self) -> String {
+        fn quote(label: &str) -> String {
+            label
+                .replace('#', "#35;")
+                .replace('"', "#quot;")
+                .replace(['\r', '\n'], " ")
+                .replace('<', "#60;")
+                .replace('>', "#62;")
+                .replace('|', "#124;")
+        }
+        let mut text = String::from("flowchart LR\n");
+        for (i, p) in self.passes.iter().enumerate() {
+            let _ = writeln!(text, "  p{i}[\"{} ({:?})\"]", quote(p.name), p.kind);
+        }
+        for edge in &self.edges {
+            let _ = writeln!(
+                text,
+                "  p{} -->|\"{}\"| p{}",
+                edge.from,
+                quote(self.resources[edge.resource].name),
+                edge.to
+            );
+        }
+        text
+    }
+}
+
+// ResourceId is opaque outside nara_render_frame. Retain the declaration names and
+// roots here, leaving scheduling, hazard checks and physical allocation to RenderGraph.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct FrameGraph {
+    graph: RenderGraph<PooledTextureDescriptor, FrameNode>,
+    names: HashMap<ResourceId, (ResourceId, &'static str)>,
+}
+
+impl std::ops::Deref for FrameGraph {
+    type Target = RenderGraph<PooledTextureDescriptor, FrameNode>;
+    fn deref(&self) -> &Self::Target {
+        &self.graph
+    }
+}
+
+impl FrameGraph {
+    pub(in crate::gpu) fn import(&mut self, name: &'static str) -> ResourceId {
+        let id = self.graph.import(name);
+        self.names.insert(id, (id, name));
+        id
+    }
+
+    pub(super) fn import_read_only(&mut self, name: &'static str) -> ResourceId {
+        let id = self.graph.import_read_only(name);
+        self.names.insert(id, (id, name));
+        id
+    }
+
+    pub(in crate::gpu) fn transient(
+        &mut self,
+        name: &'static str,
+        desc: PooledTextureDescriptor,
+    ) -> ResourceId {
+        let id = self.graph.transient(name, desc);
+        self.names.insert(id, (id, name));
+        id
+    }
+
+    pub(in crate::gpu) fn next_version(&mut self, old: ResourceId) -> ResourceId {
+        let id = self.graph.next_version(old);
+        if let Some(&entry) = self.names.get(&old) {
+            self.names.insert(id, entry);
+        }
+        id
+    }
+
+    pub(in crate::gpu) fn add_pass(
+        &mut self,
+        id: PassId,
+        node: FrameNode,
+        reads: &[ResourceId],
+        writes: &[ResourceId],
+        after: &[PassIndex],
+    ) -> PassIndex {
+        self.graph.add_pass(id, node, reads, writes, after)
+    }
+
+    pub(super) fn inspect(
+        &self,
+        compiled: &CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
+    ) -> RenderGraphInspection {
+        use RenderGraphPassKind as Kind;
+        let mut indices = HashMap::new();
+        let mut producers = HashMap::new();
+        let mut resources = Vec::new();
+        let mut edges = Vec::new();
+        let mut passes = Vec::with_capacity(compiled.passes().len());
+        for (i, pass) in compiled.passes().iter().enumerate() {
+            let kind = match pass.node {
+                FrameNode::Clear(_) | FrameNode::ClearTransparent => Kind::Clear,
+                FrameNode::View { kind, .. } => kind,
+                FrameNode::ViewOverlay { .. } | FrameNode::Overlay(_) => Kind::Overlay,
+                FrameNode::PostProcess { .. } => Kind::PostProcess,
+                FrameNode::Effect { .. } => Kind::Fullscreen,
+                FrameNode::BlitScene => Kind::Blit,
+            };
+            let mut bindings = |ids: &[ResourceId], write: bool| {
+                ids.iter()
+                    .map(|id| {
+                        let (root, name) = self.names[id];
+                        let index = *indices.entry(root).or_insert_with(|| {
+                            resources.push(RenderGraphResourceInfo {
+                                name,
+                                first_pass: i,
+                                last_pass: i,
+                                alias_group: compiled.slot(root),
+                            });
+                            resources.len() - 1
+                        });
+                        resources[index].last_pass = i;
+                        if write {
+                            producers.insert(*id, i);
+                        } else if let Some(&from) = producers.get(id) {
+                            edges.push(RenderGraphEdgeInfo {
+                                from,
+                                to: i,
+                                resource: index,
+                            });
+                        }
+                        name
+                    })
+                    .collect()
+            };
+            passes.push(RenderGraphPassInfo {
+                name: pass.id.0,
+                kind,
+                reads: bindings(&pass.reads, false),
+                writes: bindings(&pass.writes, true),
+            });
+        }
+        RenderGraphInspection {
+            passes,
+            resources,
+            edges,
+            physical_slot_count: compiled.slot_descriptors().len(),
+        }
+    }
+}

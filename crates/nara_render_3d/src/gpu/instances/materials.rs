@@ -48,6 +48,7 @@ impl MaterialRoute {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct MaterialKey {
+    surface: [u32; 6],
     base: Option<usize>,
     shader: Option<ShaderKey>,
 }
@@ -61,6 +62,7 @@ struct ShaderKey {
 }
 
 pub(super) struct MaterialInputs<'a> {
+    surface: [u32; 6],
     base: Option<&'a Arc<Material3dAsset>>,
     shader: Option<&'a Material3d>,
 }
@@ -70,7 +72,16 @@ impl<'a> MaterialInputs<'a> {
         base: Option<&'a Arc<Material3dAsset>>,
         shader: Option<&'a Material3d>,
     ) -> Self {
-        Self { base, shader }
+        Self {
+            base,
+            shader,
+            surface: [0; 6],
+        }
+    }
+
+    pub(super) fn with_surface(mut self, controls: Option<&crate::StandardMaterial3d>) -> Self {
+        self.surface = controls.copied().unwrap_or_default().key();
+        self
     }
 
     fn base_key(&self) -> Option<usize> {
@@ -80,6 +91,7 @@ impl<'a> MaterialInputs<'a> {
     pub(super) fn key(&self) -> MaterialKey {
         MaterialKey {
             base: self.base_key(),
+            surface: self.surface,
             shader: self.shader.map(|shader| ShaderKey {
                 generation: shader.material_gen(),
                 digest: shader.digest(),
@@ -163,7 +175,8 @@ impl MaterialTable {
         let source = inputs.base.cloned();
         let descriptor = source.as_deref().unwrap_or(&self.default).descriptor();
         let images = MaterialImages::capture(world, descriptor, inputs.shader.is_some());
-        let surface = images.surface_data(descriptor);
+        let surface =
+            crate::material::surface::pack_surface(images.surface_data(descriptor), key.surface);
         let custom = inputs.shader.cloned().map(|mut material| {
             material.capture_textures(world);
             material
@@ -261,7 +274,10 @@ impl MaterialTable {
                 .images
                 .refresh(world, desc, material.custom.is_some());
             if material.image_delta != 0 {
-                self.surfaces[slot] = material.images.surface_data(desc);
+                self.surfaces[slot] = crate::material::surface::pack_surface(
+                    material.images.surface_data(desc),
+                    material.key.surface,
+                );
                 changed = true;
             }
         }

@@ -2,9 +2,10 @@ use crate::{
     Extent2d,
     gpu::{
         GraphTexture, PooledTextureDescriptor, RasterPipeline, RenderPassContext, RenderTargetView,
-        WgpuRenderError, begin_raster_pass, color_attachment, frame_graph::FrameNode,
+        WgpuRenderError, begin_raster_pass, color_attachment,
+        frame_graph::{FrameGraph, FrameNode},
     },
-    graph::{PassId, PassIndex, RenderGraph, ResourceId},
+    graph::{PassId, PassIndex, ResourceId},
 };
 
 use super::{
@@ -15,7 +16,7 @@ use super::{
 const MAX_MIPS: u32 = 6;
 
 pub(super) fn declare(
-    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    graph: &mut FrameGraph,
     scene: ResourceId,
     extent: Extent2d,
     after: &[PassIndex],
@@ -98,7 +99,7 @@ pub(super) fn declare(
 }
 
 fn add_pass(
-    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    graph: &mut FrameGraph,
     label: &'static str,
     step: BloomStep,
     source: ResourceId,

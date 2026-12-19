@@ -113,6 +113,7 @@ pub(super) struct StaticMeshes {
     origin: Option<WorldOriginOffset3d>,
     lightmaps: bool,
     material: Column<StandardMaterial>,
+    surface: Column<crate::StandardMaterial3d>,
     shader: Column<Material3d>,
     instance: Column<MaterialInstanceData3d>,
     layers: Column<RenderLayers>,
@@ -200,6 +201,7 @@ impl StaticMeshes {
                 && self.lightmaps == lightmaps
                 && self.origin == origin
                 && collect_changes(&mut self.material, world, since, now, cache)
+                && collect_changes(&mut self.surface, world, since, now, cache)
                 && Self::collect_values(&mut self.instance, cache, world, |_, value, order| {
                     value.0.to_array().map(f32::to_bits) != table.appearances[table.order[order]].custom
                 }, since, now)

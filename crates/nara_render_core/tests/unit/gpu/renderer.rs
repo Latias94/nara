@@ -487,3 +487,182 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn feature_pipeline_records_sorted_callbacks_and_distinct_fullscreen_targets() {
+    use crate::gpu::{
+        ComputeFeatureSpec, DepthUsage, FEATURE_DEPTH, FeaturePipeline, FullscreenEffectSpec,
+        GeometryFeatureSpec, GraphResourceKey, RenderGraphPassKind, RenderPhase::*,
+    };
+    use std::cell::RefCell;
+    let mut renderer = gpu();
+    let extent = Extent2d::new(16, 16).unwrap();
+    let mut world = World::new();
+    let pipeline = crate::ViewPipelineId::new("test.features");
+    let camera = world.spawn(pipeline).id();
+    let packet = window_camera_packet(extent, None, Color::BLACK, camera);
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(crate::ExtractedView {
+        target: RenderTarget::Image(image.image()),
+        ..packet.views()[0]
+    });
+    let mut features = FeaturePipeline::default();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let aux = GraphResourceKey::new("test", "storage");
+    let counter = GraphResourceKey::new("test", "counter");
+    let buffer = crate::gpu::ComputeBuffer::new(
+        renderer.context(),
+        "nara_feature_counter",
+        4,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    )
+    .unwrap();
+    features.storage(counter, buffer.clone()).unwrap();
+    assert!(features.storage(counter, buffer.clone()).is_err());
+    let device = renderer.context().device();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("nara_feature_test"),
+        source: wgpu::ShaderSource::Wgsl(
+            "
+            @group(0) @binding(0) var<storage, read_write> counter: u32;
+            @group(0) @binding(1) var image: texture_storage_2d<rgba8unorm, write>;
+            @compute @workgroup_size(1) fn main() {
+                counter += 1u;
+                textureStore(image, vec2i(0), vec4f(1.0));
+            }"
+            .into(),
+        ),
+    });
+    let dispatch = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("nara_feature_test"),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let color = GraphResourceKey::SCENE_COLOR;
+    let log = events.clone();
+    features
+        .fullscreen(
+            FullscreenEffectSpec::after("grade", Transparent)
+                .depth()
+                .aux(aux),
+            move |ctx, r| {
+                log.borrow_mut().push("grade");
+                assert!(r.has_read(FEATURE_DEPTH) && r.has_read(aux));
+                assert_ne!(r.read(color)?.allocation_id, r.write(color)?.allocation_id);
+                assert_eq!(ctx.target.view, r.write(color)?.target.view);
+                ctx.clear(Color::BLACK);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let log = events.clone();
+    features
+        .geometry(
+            GeometryFeatureSpec::new("draw", Opaque)
+                .depth(DepthUsage::Write)
+                .read(counter)
+                .read(aux),
+            move |ctx, r| {
+                log.borrow_mut().push("draw");
+                assert_eq!(
+                    r.write(FEATURE_DEPTH)?.target.format,
+                    wgpu::TextureFormat::Depth32Float
+                );
+                assert!(r.has_read(aux));
+                assert_eq!(
+                    ctx.view_depth().unwrap().view,
+                    r.write(FEATURE_DEPTH)?.target.view
+                );
+                assert_eq!(r.storage(counter)?.size(), 4);
+                ctx.clear(Color::BLACK);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let log = events.clone();
+    features
+        .compute(
+            ComputeFeatureSpec::before("seed", Opaque)
+                .read(counter)
+                .write_buffer(counter)
+                .write(aux, wgpu::TextureFormat::Rgba8Unorm),
+            move |ctx, r| {
+                log.borrow_mut().push("seed");
+                let group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nara_feature_test"),
+                    layout: &dispatch.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: r.storage(counter)?.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(r.write(aux)?.target.view),
+                        },
+                    ],
+                });
+                crate::gpu::dispatch_compute(
+                    ctx.encoder,
+                    Some("nara_feature_test"),
+                    &dispatch,
+                    &group,
+                    [1; 3],
+                );
+                assert!(
+                    r.write(aux)?
+                        .target
+                        .view
+                        .texture()
+                        .usage()
+                        .contains(wgpu::TextureUsages::STORAGE_BINDING)
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+    renderer
+        .passes_mut()
+        .register_view_pass(pipeline, features)
+        .unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for frame in 1..=2 {
+        let packet = crate::build_image_render_frame_packet(source, frame, &views, image)
+            .unwrap()
+            .unwrap();
+        let target = packet.target();
+        let (_, report) = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap();
+        assert_eq!(events.take(), ["seed", "draw", "grade"]);
+        let bytes = crate::gpu::readback_compute_buffer(
+            renderer.context(),
+            &buffer,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(bytes, (frame as u32).to_le_bytes());
+        renderer.check_errors().unwrap();
+        let info = report.graph_inspection(target).unwrap();
+        assert_eq!(info.passes.len(), report.pass_count(target));
+        let kinds: Vec<_> = info
+            .passes
+            .iter()
+            .filter(|p| ["seed", "draw", "grade"].contains(&p.name))
+            .map(|p| p.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                RenderGraphPassKind::Compute,
+                RenderGraphPassKind::Geometry,
+                RenderGraphPassKind::Fullscreen
+            ]
+        );
+    }
+}

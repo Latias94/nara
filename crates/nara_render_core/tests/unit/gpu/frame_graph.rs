@@ -82,7 +82,7 @@ fn target_effects_resolve_camera_boundaries_and_composed_output() {
 fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
     let extent = Extent2d::new(16, 16).unwrap();
     let color = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
-    let mut graph = RenderGraph::new();
+    let mut graph = FrameGraph::default();
     let scene = graph.transient("test.scene", color);
     let output = graph.import("test.output");
     let view = graph.add_pass(
@@ -99,6 +99,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
             pipeline: crate::ViewPipelineId::RENDER_3D,
             step: crate::gpu::ViewStepId::new("view_0"),
             keys_start: 0,
+            kind: crate::gpu::RenderGraphPassKind::View,
             scene,
         },
         &[],
@@ -243,7 +244,7 @@ fn scoped_effect_seeds_only_partial_or_preserving_views() {
     let extent = Extent2d::new(64, 32).unwrap();
     for (width, overwrites, seeds) in [(64, true, 0), (32, true, 2), (64, false, 2)] {
         let viewport = crate::ViewportRect::new(0, 0, width, 32).unwrap();
-        let mut graph = RenderGraph::new();
+        let mut graph = FrameGraph::default();
         let mut color = graph.import("scene");
         for (index, id) in ["test.a", "test.b"].into_iter().enumerate() {
             let effect = PlannedEffect {
@@ -268,4 +269,83 @@ fn scoped_effect_seeds_only_partial_or_preserving_views() {
             seeds
         );
     }
+}
+
+#[test]
+fn inspection_follows_compilation_versions_aliases_and_quoted_labels() {
+    let mut graph = FrameGraph::default();
+    let desc =
+        PooledTextureDescriptor::target(Extent2d::new(16, 16).unwrap(), SceneComposite::FORMAT);
+    let a = graph.transient("first|map", desc);
+    let next = graph.next_version(a);
+    let b = graph.transient("second", desc);
+    let out = graph.import("output");
+    let consumer = graph.add_pass(
+        PassId("consume"),
+        FrameNode::BlitScene,
+        &[next],
+        &[out],
+        &[],
+    );
+    graph.add_pass(
+        PassId("reuse"),
+        FrameNode::Clear(None),
+        &[],
+        &[b],
+        &[consumer],
+    );
+    graph.add_pass(PassId("update"), FrameNode::Overlay(0), &[a], &[next], &[]);
+    graph.add_pass(PassId("seed \"A\""), FrameNode::Clear(None), &[], &[a], &[]);
+    let info = graph.inspect(&graph.compile().unwrap());
+    assert_eq!(
+        info.passes.iter().map(|p| p.name).collect::<Vec<_>>(),
+        ["seed \"A\"", "update", "consume", "reuse"]
+    );
+    assert_eq!(info.passes[1].kind, RenderGraphPassKind::Overlay);
+    assert_eq!(info.passes[1].reads, ["first|map"]);
+    assert_eq!(info.passes[1].writes, ["first|map"]);
+    assert_eq!(info.resources.len(), 3);
+    assert_eq!(info.physical_slot_count, 1);
+    assert_eq!(
+        info.resources[0],
+        RenderGraphResourceInfo {
+            name: "first|map",
+            first_pass: 0,
+            last_pass: 2,
+            alias_group: Some(0)
+        }
+    );
+    assert_eq!(info.resources[1].alias_group, None);
+    assert_eq!(
+        info.resources[2],
+        RenderGraphResourceInfo {
+            name: "second",
+            first_pass: 3,
+            last_pass: 3,
+            alias_group: Some(0)
+        }
+    );
+    assert_eq!(
+        info.edges,
+        [
+            RenderGraphEdgeInfo {
+                from: 0,
+                to: 1,
+                resource: 0
+            },
+            RenderGraphEdgeInfo {
+                from: 1,
+                to: 2,
+                resource: 0
+            }
+        ]
+    );
+    let diagram = info.to_mermaid();
+    assert!(diagram.starts_with("flowchart LR\n  p0[\"seed #quot;A#quot; (Clear)\"]\n"));
+    assert!(diagram.contains("p1 -->|\"first#124;map\"| p2"));
+    assert!(
+        info.to_summary_text()
+            .contains("2 transients, 1 physical slots")
+    );
+    assert!(info.to_summary_text().contains("second [3..=3] slot 0"));
 }

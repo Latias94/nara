@@ -15,9 +15,39 @@ fn transform_uv(uv: vec3f, rows: UvRows) -> vec2f {
     return vec2f(dot(rows.u.xyz, uv), dot(rows.v.xyz, uv));
 }
 
-fn base_color(input: Varyings, surface: SurfaceData, g: MaterialGradients) -> vec4f {
-    let coord = material_coordinates(input, surface, g, 0u);
-    var sampled = sample_material(base_image, base_sampler, coord);
+// The unused w lanes of UV rows 0..2 carry the six stock surface controls.
+const DETAIL: u32 = 16u;
+const TRIPLANAR: u32 = 32u;
+
+fn projection_weights(n: vec3f, sharpness: f32) -> vec3f {
+    let w = pow(abs(n), vec3f(sharpness));
+    return w / dot(w, vec3f(1.0));
+}
+
+// Cyclic bases project onto YZ, ZX and XY. Transform position and gradients
+// together so sampler addressing, per-map transforms and mip selection still apply.
+fn projected_coordinates(input: Varyings, g: MaterialGradients, rows: UvRows, axis: u32, scale: f32) -> TextureCoordinates {
+    let u = (axis + 1u) % 3u;
+    let v = (axis + 2u) % 3u;
+    return TextureCoordinates(
+        transform_uv(vec3f(vec2f(input.world[u], input.world[v]) * scale, 1.0), rows),
+        transform_uv(vec3f(vec2f(g.dx[u], g.dx[v]) * scale, 0.0), rows),
+        transform_uv(vec3f(vec2f(g.dy[u], g.dy[v]) * scale, 0.0), rows),
+        g.lod_bias, g.lod_scale);
+}
+
+fn base_color(input: Varyings, surface: SurfaceData, g: MaterialGradients, n: vec3f) -> vec4f {
+    var sampled = vec4f(0.0);
+    if (surface.flags.w & TRIPLANAR) != 0u {
+        let projection = surface.uv_transform[2];
+        let weights = projection_weights(n, projection.v.w);
+        for (var axis = 0u; axis < 3u; axis += 1u) {
+            let coord = projected_coordinates(input, g, surface.uv_transform[0], axis, projection.u.w);
+            sampled += weights[axis] * sample_material(base_image, base_sampler, coord);
+        }
+    } else {
+        sampled = sample_material(base_image, base_sampler, material_coordinates(input, surface, g, 0u));
+    }
     if (surface.flags.w & BASE_COLOR_PREMULTIPLIED) != 0u {
         var straight = vec3f(0.0);
         if sampled.a > 0.0 {
@@ -116,6 +146,27 @@ fn mapped_normal(input: Varyings, surface: SurfaceData, g: MaterialGradients, fr
     if (surface.flags.z & bit) == 0u {
         return n;
     }
+    if (surface.flags.w & TRIPLANAR) != 0u {
+        let projection = surface.uv_transform[2];
+        let weights = projection_weights(n, projection.v.w);
+        let rows = surface.uv_transform[slot];
+        var perturbation = vec3f(0.0);
+        for (var axis = 0u; axis < 3u; axis += 1u) {
+            let coord = projected_coordinates(input, g, rows, axis, projection.u.w);
+            let tex = sample_material(map, filter_sampler, coord).xyz * 2.0 - 1.0;
+            let z = select(tex.z, sqrt(max(0.0, 1.0 - dot(tex.xy, tex.xy))),
+                (surface.flags.z & (bit << 16u)) != 0u);
+            let xy = unit(vec3f(rows.u.xy, 0.0), vec3f(0.0)).xy * tex.x
+                + unit(vec3f(rows.v.xy, 0.0), vec3f(0.0)).xy * tex.y;
+            var gradient = vec3f(0.0);
+            gradient[(axis + 1u) % 3u] = xy.x;
+            gradient[(axis + 2u) % 3u] = xy.y;
+            perturbation += gradient * (weights[axis] / max(z, 0.1));
+        }
+        // Project the blended slopes into the actual tangent plane. A flat map
+        // preserves the surface normal on both sides of every projection seam.
+        return unit(n + normal_scale * (perturbation - n * dot(n, perturbation)), n);
+    }
     let coord = material_coordinates(input, surface, g, slot);
     var texture_normal = sample_material(map, filter_sampler, coord).xyz * 2.0 - 1.0;
     if (surface.flags.z & (bit << 16u)) != 0u {
@@ -169,15 +220,44 @@ fn coverage_value(value: f32, fallback: f32) -> f32 {
 }
 
 fn material_surface(input: Varyings, raw_uv: vec4f, stock: SurfaceData, g: MaterialGradients, front: bool) -> SurfaceOverrideOutput {
-    let base = base_color(input, stock, g);
     let geometric = geometric_normal(g);
     let facing = facing_normal(input, front, geometric);
-    @if(PBR_LIT) let normal = mapped_normal(input, stock, g, front, facing, 2u, stock.surface.z, normal_image, normal_sampler);
+    var base = base_color(input, stock, g, facing);
+    @if(PBR_LIT) var normal = mapped_normal(input, stock, g, front, facing, 2u, stock.surface.z, normal_image, normal_sampler);
     @if(!PBR_LIT) let normal = facing;
     @if(PBR_LIT) let metal_rough = sample_material(metal_rough_image, metal_rough_sampler, material_coordinates(input, stock, g, 1u)).bg;
     @if(!PBR_LIT) let metal_rough = vec2f(1.0);
     let metal = clamp(stock.surface.x * metal_rough.x, 0.0, 1.0);
-    let rough = clamp(stock.surface.y * metal_rough.y, 0.045, 1.0);
+    var rough = clamp(stock.surface.y * metal_rough.y, 0.045, 1.0);
+    if (stock.flags.w & DETAIL) != 0u {
+        let detail = stock.uv_transform[0];
+        let strengths = stock.uv_transform[1];
+        let coord = material_coordinates(input, stock, g, 0u);
+        var p = vec3f(coord.uv, 0.0);
+        var footprint = max(length(coord.dx), length(coord.dy));
+        let projected = (stock.flags.w & TRIPLANAR) != 0u;
+        if projected {
+            let scale = stock.uv_transform[2].u.w;
+            p = input.world * scale;
+            footprint = max(length(g.dx), length(g.dy)) * scale;
+        }
+        // Band-limit the micro-height field as the pattern approaches Nyquist.
+        let fade = 1.0 - smoothstep(0.2, 0.5, footprint * detail.u.w);
+        let phase = p * (6.2831853 * detail.u.w);
+        let wave = sin(phase);
+        let height = fade * (wave.x + wave.y + wave.z) / 3.0;
+        base = vec4f(base.rgb * (1.0 + height * detail.v.w), base.a);
+        rough = clamp(rough + height * strengths.u.w, 0.045, 1.0);
+        @if(PBR_LIT) if strengths.v.w > 0.0 {
+            var gradient = cos(phase);
+            if !projected {
+                let frame = tangent_frame(input, stock, g, front, facing, 0u, coord);
+                gradient = frame * vec3f(gradient.xy, 0.0);
+            }
+            let slope = gradient - normal * dot(normal, gradient);
+            normal = unit(normal - slope * (fade * strengths.v.w / 3.0), normal);
+        }
+    }
     @if(PBR_LIT) let occlusion = sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, stock, g, 3u)).r;
     @if(!PBR_LIT) let occlusion = 1.0;
     let ao = mix(1.0, occlusion, stock.surface.w);

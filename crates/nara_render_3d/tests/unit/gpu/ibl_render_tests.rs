@@ -939,6 +939,38 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
             [0, 0, 255, 255],
         ]
     );
+    // With a +Z normal the projection is XY, independent of UV1. The masked
+    // texel must be discarded by both depth and color passes.
+    world.entity_mut(quad).insert(crate::StandardMaterial3d {
+        triplanar_scale: 0.5,
+        ..Default::default()
+    });
+    let mut projected = unlit.clone();
+    projected.base_color_texture.as_mut().unwrap().uv_transform = UvTransform2d {
+        offset: Vec2::splat(0.5),
+        ..UvTransform2d::IDENTITY
+    };
+    let (projected, _) = render(&mut world, projected);
+    assert_eq!(
+        [projected[9], projected[14], projected[49], projected[54]],
+        [
+            [0, 0, 255, 255],
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+            [0, 255, 0, 255]
+        ]
+    );
+    let flat = render(&mut world, Material3dDescriptor::default()).0;
+    let mapped = render(
+        &mut world,
+        Material3dDescriptor {
+            normal_texture: Some(coat_normal.clone()),
+            ..Default::default()
+        },
+    )
+    .0;
+    assert!(mapped[36][0].saturating_add(12) < flat[36][0]);
+    world.entity_mut(quad).remove::<crate::StandardMaterial3d>();
     world.get_mut::<DirectionalLight>(sun).unwrap().intensity = 0.0;
     assert_eq!(render(&mut world, unlit).0, pixels);
     world.get_mut::<DirectionalLight>(sun).unwrap().intensity = 1.0;

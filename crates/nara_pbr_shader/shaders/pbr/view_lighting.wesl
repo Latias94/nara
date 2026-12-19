@@ -59,6 +59,37 @@ struct DirectionalCascades {
     bias_radius: vec4f,
 }
 
+// Orthographic reverse Z stores the nearest blocker at the largest depth.
+// Use linear distance from the light plane for the penumbra ratio. A negative
+// radius denotes an empty search, distinct from a contact shadow of radius zero.
+fn pcss_radius(map: texture_depth_2d_array, cascade: u32, uv: vec2f, extent: vec2f,
+    receiver_z: f32, slope: vec2f, rotation: f32, depth_per_texel: f32, angle: f32, scale: f32,
+) -> f32 {
+    let receiver = 1.0 - receiver_z;
+    let light_size = tan(angle) * scale * receiver / max(depth_per_texel, 1e-8);
+    let limit = min(12.0, extent.x * 0.125);
+    let search = min(max(light_size, 1.0), limit);
+    let center = uv * extent;
+    var sum = 0.0;
+    var count = 0u;
+    for (var tap = 0u; tap < 16u; tap += 1u) {
+        // Include the center to retain narrow contact shadows even for a wide search.
+        let delta = select(shadow_sample_offset(tap, 16u, rotation, search), vec2f(0.0), tap == 0u);
+        let pixel = floor(center + delta);
+        if all(pixel >= vec2f(0.0)) && all(pixel < extent) {
+            let z = textureLoad(map, vec2i(pixel), i32(cascade), 0);
+            let plane = dot(pixel + vec2f(0.5) - center, slope);
+            if z > max(0.0, receiver_z + plane) {
+                sum += 1.0 - z;
+                count += 1u;
+            }
+        }
+    }
+    if count == 0u { return -1.0; }
+    let blocker = max(sum / f32(count), 1e-5);
+    return clamp((receiver - blocker) / blocker * light_size, 0.0, limit);
+}
+
 fn sample_cascade(
     map: texture_depth_2d_array, compare: sampler_comparison, csm: DirectionalCascades,
     cascade: u32, world: vec3f, offset_normal: vec3f, rotation: f32,
@@ -77,9 +108,15 @@ fn sample_cascade(
     let depth_per_texel = texel * csm.inverse_depth_spans[cascade];
     let slope = receiver_plane_slope(world_to_clip, clip.w, ndc, extent, world_dx, world_dy, 4.0 * depth_per_texel);
     let bias = 0.1 * csm.bias_radius.x * depth_per_texel + comparison_footprint_bias(slope);
+    var radius = csm.bias_radius.z;
+    if csm.texel_sizes.w > 0.0 && csm.inverse_depth_spans.w > 0.0 && taps > 1u {
+        radius = pcss_radius(map, cascade, uv, extent, min(ndc.z + bias, 1.0), slope,
+            rotation, depth_per_texel, csm.texel_sizes.w, csm.inverse_depth_spans.w);
+        if radius < 0.0 { return 1.0; }
+    }
     var visibility = 0.0;
     for (var tap = 0u; tap < taps; tap += 1u) {
-        let offset = select(vec2f(0.0), shadow_sample_offset(tap, taps, rotation, csm.bias_radius.z), taps > 1u);
+        let offset = select(vec2f(0.0), shadow_sample_offset(tap, taps, rotation, radius), taps > 1u);
         let sample_uv = uv + offset / extent;
         let depth = clamp(ndc.z + bias + dot(offset, slope), 0.0, 1.0);
         visibility += textureSampleCompareLevel(map, compare, sample_uv, i32(cascade), depth);

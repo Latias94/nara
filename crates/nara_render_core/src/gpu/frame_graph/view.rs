@@ -219,6 +219,17 @@ impl ViewGraph<'_> {
         reads: &[GraphTextureHandle],
         writes: &[GraphTextureHandle],
     ) {
+        self.add_typed_pass(id, step, RenderGraphPassKind::View, reads, writes);
+    }
+
+    pub(super) fn add_typed_pass(
+        &mut self,
+        id: PassId,
+        step: ViewStepId,
+        kind: RenderGraphPassKind,
+        reads: &[GraphTextureHandle],
+        writes: &[GraphTextureHandle],
+    ) {
         let keys_start = self.keys.len();
         for handles in [reads, writes] {
             self.invalid_bindings |= handles.iter().enumerate().any(|(index, handle)| {
@@ -234,6 +245,7 @@ impl ViewGraph<'_> {
                 view: self.view,
                 pipeline: self.pipeline,
                 step,
+                kind,
                 keys_start,
                 scene: self.scene,
             },
@@ -242,7 +254,13 @@ impl ViewGraph<'_> {
         );
     }
 
-    fn append(&mut self, id: PassId, node: FrameNode, reads: &[ResourceId], writes: &[ResourceId]) {
+    pub(super) fn append(
+        &mut self,
+        id: PassId,
+        node: FrameNode,
+        reads: &[ResourceId],
+        writes: &[ResourceId],
+    ) {
         for entry in &mut *self.shared_transients {
             if let Some(resource) = writes
                 .iter()

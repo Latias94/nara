@@ -21,6 +21,17 @@ use super::{
 };
 
 mod bindings;
+mod features;
+pub use features::{
+    ComputeFeatureSpec, DepthUsage, FEATURE_DEPTH, FeaturePipeline, FullscreenEffectSpec,
+    GeometryFeatureSpec, RenderPhase,
+};
+mod inspection;
+pub(super) use inspection::FrameGraph;
+pub use inspection::{
+    RenderGraphEdgeInfo, RenderGraphInspection, RenderGraphPassInfo, RenderGraphPassKind,
+    RenderGraphResourceInfo,
+};
 mod effects;
 mod view;
 mod views;
@@ -39,6 +50,7 @@ pub(super) enum FrameNode {
         view: usize,
         pipeline: ViewPipelineId,
         step: ViewStepId,
+        kind: RenderGraphPassKind,
         keys_start: usize,
         scene: ResourceId,
     },
@@ -62,7 +74,7 @@ pub(super) enum FrameNode {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct FrameDeclaration {
-    graph: RenderGraph<PooledTextureDescriptor, FrameNode>,
+    graph: FrameGraph,
     scene: ResourceId,
     output: ResourceId,
     shared_transients: Vec<SharedTransient>,
@@ -74,6 +86,7 @@ pub(super) struct FrameDeclaration {
 pub(super) struct FramePlan {
     pub declaration: FrameDeclaration,
     pub graph: CompiledRenderGraph<PooledTextureDescriptor, FrameNode>,
+    pub inspection: Arc<RenderGraphInspection>,
     pub pass_ids: Arc<[PassId]>,
     pub shared_outputs: Arc<[&'static str]>,
 }
@@ -257,6 +270,7 @@ impl FrameDeclaration {
             .graph
             .compile_with_reuse(PooledTextureDescriptor::can_alias)?;
         Ok(FramePlan {
+            inspection: Arc::new(self.graph.inspect(&graph)),
             shared_outputs: self
                 .shared_transients
                 .iter()
@@ -271,7 +285,7 @@ impl FrameDeclaration {
 }
 
 struct DeclaredViews {
-    graph: RenderGraph<PooledTextureDescriptor, FrameNode>,
+    graph: FrameGraph,
     shared_transients: Vec<SharedTransient>,
     view_keys: Vec<GraphResourceKey>,
     submission_textures: Vec<(GraphResourceKey, ResourceId)>,
@@ -309,7 +323,7 @@ pub(super) struct EffectCandidate {
 }
 
 struct PostChain<'a> {
-    graph: &'a mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    graph: &'a mut FrameGraph,
     extent: Extent2d,
     view: Option<usize>,
     color: ResourceId,
@@ -343,7 +357,7 @@ impl GraphTextureHandle {
 
 /// Declares one view's graph nodes and the final attachments passed to its overlays.
 pub struct ViewGraph<'a> {
-    graph: &'a mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    graph: &'a mut FrameGraph,
     shared_transients: &'a mut Vec<SharedTransient>,
     shared_consumers: &'a [&'static str],
     target_consumers: &'a [&'static str],
@@ -387,7 +401,7 @@ fn history_group(
 }
 
 fn append_overlay_scratch(
-    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    graph: &mut FrameGraph,
     writes: &mut Vec<ResourceId>,
     descriptors: &[PooledTextureDescriptor],
 ) {

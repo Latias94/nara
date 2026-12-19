@@ -22,7 +22,7 @@ pub(super) fn declare_views(
     } else {
         target_format
     };
-    let mut graph = RenderGraph::new();
+    let mut graph = FrameGraph::default();
     let mut shared_transients = Vec::new();
     let mut view_keys = Vec::new();
     let mut submission_textures = Vec::new();
@@ -220,7 +220,7 @@ struct ViewDescription<'a> {
 }
 
 fn declare_one_view(
-    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    graph: &mut FrameGraph,
     shared_transients: &mut Vec<SharedTransient>,
     view_keys: &mut Vec<GraphResourceKey>,
     pipeline_view_counts: &mut HashMap<ViewPipelineId, usize>,

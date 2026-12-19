@@ -585,7 +585,7 @@ impl InstanceTable {
         let shader = self
             .live_materials
             .resolve(world, entity.get::<Material3d>());
-        let material = MaterialInputs::new(base.as_ref(), shader);
+        let material = MaterialInputs::new(base.as_ref(), shader).with_surface(entity.get());
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
         let route = MaterialRoute::new(&material, self.last_good.get(&entity.id()).copied());
@@ -864,7 +864,8 @@ impl InstanceTable {
                 let shader = self
                     .live_materials
                     .resolve(world, entity.get::<Material3d>());
-                let inputs = MaterialInputs::new(material.as_ref(), shader);
+                let inputs =
+                    MaterialInputs::new(material.as_ref(), shader).with_surface(entity.get());
                 draw.material = self.materials.acquire(world, inputs)?;
                 last_multi = draw.multi.map(|_| (draw.entity, draw.material));
             }

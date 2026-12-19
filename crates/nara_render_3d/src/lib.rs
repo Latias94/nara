@@ -124,7 +124,7 @@ pub use lod::{LodGroup3d, LodLevel3d, LodSettings3d, LodState, ShadowLodPolicy};
 pub use material::{
     MATERIAL_3D_HOOK_ABI_VERSION, Material3d, Material3dOptions, Material3dResourceLayout,
     Material3dShaderAsset, MaterialBindingError, MaterialBindings, MaterialBuildError,
-    MaterialExtension, MaterialLayoutTier, ShaderCompileError,
+    MaterialExtension, MaterialLayoutTier, ShaderCompileError, StandardMaterial3d,
 };
 #[cfg(feature = "wgpu")]
 pub use model_scene::{
@@ -164,7 +164,9 @@ pub use render_feature::{
     ViewBlackboard, ViewMetadata,
 };
 #[cfg(feature = "wgpu")]
-pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
+pub use shadow::{
+    NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d, ShadowFilterMode,
+};
 #[cfg(feature = "wgpu")]
 pub use sky::{
     AtmosphericSky3d, DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight,
@@ -193,9 +195,9 @@ pub mod prelude {
         RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
         RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
         RenderQualityTier, SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d,
-        ShadowLodPolicy, ShadowStability, SkinnedMesh, Skybox, SpotLight, TemporalJitter3d,
-        TextureRef, ViewBlackboard, ViewFrameContext3d, ViewMetadata, ViewTemporalContext,
-        WindField3d, geometry, set_weight_by_name,
+        ShadowFilterMode, ShadowLodPolicy, ShadowStability, SkinnedMesh, Skybox, SpotLight,
+        StandardMaterial3d, TemporalJitter3d, TextureRef, ViewBlackboard, ViewFrameContext3d,
+        ViewMetadata, ViewTemporalContext, WindField3d, geometry, set_weight_by_name,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{
