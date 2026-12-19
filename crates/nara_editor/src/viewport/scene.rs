@@ -65,6 +65,7 @@ pub(crate) struct PreviewScene {
     target: Handle<RenderImage2d>,
     projection: Option<(ViewportCamera2D, Extent2d)>,
     document: Option<SceneDocument>,
+    hidden: std::collections::BTreeSet<EntityUuid>,
     asset_root: Option<PathBuf>,
     entities: HashMap<EntityUuid, Entity>,
     tilesets: HashMap<AssetId, (Handle<TileSet>, TileSet)>,
@@ -92,6 +93,7 @@ impl PreviewScene {
             SpriteRenderPlugin,
             Render3dCorePlugin,
         ))?;
+        super::gpu::enable_pass_profiling(&mut app)?;
         let target = RenderImage2d::allocate_handle()?;
         let camera = app
             .world_mut()?
@@ -112,6 +114,7 @@ impl PreviewScene {
             target,
             projection: None,
             document: None,
+            hidden: Default::default(),
             asset_root: None,
             entities: HashMap::new(),
             tilesets: HashMap::new(),
@@ -138,6 +141,14 @@ impl PreviewScene {
         Ok(())
     }
 
+    pub(super) fn sync_hidden(&mut self, hidden: &std::collections::BTreeSet<EntityUuid>) -> bool {
+        if &self.hidden == hidden {
+            return false;
+        }
+        self.hidden.clone_from(hidden);
+        self.document = None;
+        true
+    }
     pub(crate) fn install_document(
         &mut self,
         document: &SceneDocument,
@@ -155,6 +166,11 @@ impl PreviewScene {
             .map(SceneRow::read)
             .collect::<Result<Vec<_>, _>>()?;
 
+        for row in &mut rows {
+            if self.hidden.contains(&row.id) {
+                row.visibility = Visibility::Hidden;
+            }
+        }
         let mut images = HashMap::new();
         let mut materials = HashMap::new();
         let mut pending = Vec::new();
@@ -330,6 +346,9 @@ impl PreviewScene {
                 return self.install_document(document, Some(assets));
             };
             let mut row = SceneRow::read(&document.entities[index])?;
+            if self.hidden.contains(id) {
+                row.visibility = Visibility::Hidden;
+            }
             if let Some(map) = &row.map {
                 let Some((handle, _)) = self.tilesets.get(&map.tileset) else {
                     return self.install_document(document, Some(assets));

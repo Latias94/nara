@@ -7,7 +7,7 @@ use nara_editor::{
 use nara_project::workflow::ProjectTrust;
 
 #[test]
-fn registered_window_chrome_survives_five_pane_workspace_restore() {
+fn registered_window_chrome_survives_six_pane_workspace_restore() {
     with_workbench_stack(|| {
         let mut text = editor_text_cache(false);
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -49,7 +49,11 @@ fn registered_window_chrome_survives_five_pane_workspace_restore() {
         );
         let bytes = host.snapshot_workspace().unwrap();
         let (dock, _, _) = docking::validate_document_json(&bytes).unwrap();
-        assert_eq!(dock.all_items().len(), 5);
+        assert_eq!(dock.all_items().len(), docking::ALL_PANES.len());
+        assert_eq!(
+            host.dock_tabs_node(docking::ANIMATION),
+            host.dock_tabs_node(docking::ASSETS)
+        );
         host.restore_dockspace_document(&bytes, docking::pane_id_for_key)
             .unwrap();
         assert_eq!(host.snapshot_workspace().unwrap(), bytes);

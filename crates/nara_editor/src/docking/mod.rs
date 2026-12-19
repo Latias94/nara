@@ -23,6 +23,7 @@ pub const SCENE: SurfaceId = SurfaceId::ROOT;
 pub const HIERARCHY: SurfaceId = SurfaceId(2);
 pub const INSPECTOR: SurfaceId = SurfaceId(3);
 pub const ASSETS: SurfaceId = SurfaceId(4);
+pub const ANIMATION: SurfaceId = SurfaceId(8);
 pub const CONSOLE: SurfaceId = SurfaceId(5);
 
 pub const HEADER: SurfaceId = SurfaceId(6);
@@ -64,12 +65,13 @@ pub(crate) fn chrome_metrics() -> DockMetrics {
     metrics
 }
 
-pub const ALL_PANES: [(SurfaceId, &str, &str); 5] = [
+pub const ALL_PANES: [(SurfaceId, &str, &str); 6] = [
     (SCENE, "scene", "Scene View"),
     (HIERARCHY, "hierarchy", "Hierarchy"),
     (INSPECTOR, "inspector", "Inspector"),
     (ASSETS, "assets", "Assets"),
     (CONSOLE, "console", "Console"),
+    (ANIMATION, "animation", "Animation"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,13 +81,14 @@ pub struct PaneItems {
     pub inspector: ItemId,
     pub assets: ItemId,
     pub console: ItemId,
+    pub animation: ItemId,
 }
 
 impl PaneItems {
     fn from_keys<E>(
         mut lookup: impl FnMut(&str) -> std::result::Result<ItemId, E>,
     ) -> std::result::Result<Self, E> {
-        let [scene, hierarchy, inspector, assets, console] =
+        let [scene, hierarchy, inspector, assets, console, animation] =
             ALL_PANES.map(|(_, key, _)| lookup(key));
         Ok(Self {
             scene: scene?,
@@ -93,6 +96,7 @@ impl PaneItems {
             inspector: inspector?,
             assets: assets?,
             console: console?,
+            animation: animation?,
         })
     }
 
@@ -103,6 +107,7 @@ impl PaneItems {
             INSPECTOR => Some(self.inspector),
             ASSETS => Some(self.assets),
             CONSOLE => Some(self.console),
+            ANIMATION => Some(self.animation),
             _ => None,
         }
     }
@@ -123,6 +128,7 @@ pub(crate) fn configure_layout(config: &mut dockspace::LayoutConfig) {
 }
 
 pub(crate) fn tab_decoration(key: &str, dirty: bool) -> DockTabDecoration {
+    let key = if key == "animation" { "timeline" } else { key };
     DockTabDecoration::default()
         .with_icon(crate::icons::dock_icon(&format!("nara.{key}")))
         .with_dirty(dirty)
@@ -161,10 +167,39 @@ pub fn save_layout_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     layout_file::write(path, bytes)
 }
 
-/// Validates a persisted `DockDocument` JSON snapshot against Nara's five editor panes.
+/// Validates a persisted `DockDocument` JSON snapshot against Nara's six editor panes.
 pub fn validate_document_json(json: &[u8]) -> Result<(Dockspace, ItemKeyMap, PaneItems)> {
     let text = std::str::from_utf8(json).context("Editor layout is not valid UTF-8")?;
-    let document = DockDocument::from_json(text).context("Invalid editor layout JSON")?;
+    use dockspace::persistence::{SavedNode, SavedTab};
+    let mut document = DockDocument::from_json(text).context("Invalid editor layout JSON")?;
+    // Preserve the selected tab, split ratios and floating panes of five-pane saves.
+    let contains = |node: &SavedNode, key: &str| match node {
+        SavedNode::Pane { item } => item.as_str() == key,
+        SavedNode::Tabs { tabs, .. } => tabs
+            .iter()
+            .any(|tab| matches!(tab,SavedTab::Item(item) if item.as_str()==key)),
+        _ => false,
+    };
+    let animation = ExternalKey::from("animation");
+    if !document.hidden_keys.contains(&animation)
+        && !document
+            .nodes
+            .iter()
+            .any(|node| contains(node, "animation"))
+        && let Some(node) = document.nodes.iter_mut().find(|n| contains(n, "assets"))
+    {
+        match node {
+            SavedNode::Tabs { tabs, .. } => tabs.push(SavedTab::Item(animation)),
+            SavedNode::Pane { item } => {
+                *node = SavedNode::Tabs {
+                    tabs: vec![SavedTab::Item(item.clone()), SavedTab::Item(animation)],
+                    selected: 0,
+                    central: false,
+                }
+            }
+            _ => {}
+        }
+    }
     let mut keys = ItemKeyMap::new();
     let (layout, report) =
         document.into_layout_with_policy(&mut keys, UnknownKeyPolicy::KeepVisible, |key| {
@@ -229,8 +264,9 @@ fn load_workspace(
     saved_layout: Option<&[u8]>,
 ) -> Result<(PaneItems, Option<String>)> {
     if let Some(bytes) = saved_layout {
-        match validate_document_json(bytes).and_then(|(_, _, items)| {
-            host.restore_dockspace_document(bytes, pane_id_for_key)
+        match validate_document_json(bytes).and_then(|(dock, keys, items)| {
+            let restored = dock.save_document(&keys, None)?.to_json_bytes()?;
+            host.restore_dockspace_document(&restored, pane_id_for_key)
                 .map_err(|error| anyhow::anyhow!("Could not restore dockspace layout: {error}"))?;
             Ok(items)
         }) {
@@ -260,6 +296,7 @@ pub fn install_default_layout(host: &mut HostSession) -> Result<PaneItems> {
             (items.inspector, INSPECTOR),
             (items.assets, ASSETS),
             (items.console, CONSOLE),
+            (items.animation, ANIMATION),
         ],
     )?;
     Ok(items)
@@ -279,7 +316,10 @@ pub(crate) fn default_layout() -> Result<(DockLayout, ItemKeyMap, PaneItems)> {
         Axis::Vertical,
         [
             (upper, 0.72),
-            (DockNode::tabs([items.assets, items.console]), 0.28),
+            (
+                DockNode::tabs([items.assets, items.console, items.animation]),
+                0.28,
+            ),
         ],
     )?;
     let root_node = DockNode::split(
@@ -346,6 +386,7 @@ mod tests {
             bounds(items.inspector),
         );
         assert_eq!(bottom, bounds(items.console));
+        assert_eq!(bottom, bounds(items.animation));
         let near = |a: f64, b: f64| assert!((a - b).abs() < 0.01, "{a} vs {b}");
         near(left.x(), 6.);
         near(left.x(), bottom.x());
@@ -396,8 +437,15 @@ mod tests {
             .to_json_pretty()
             .unwrap();
         let (restored, _, restored_items) = validate_document_json(json.as_bytes()).unwrap();
-        assert_eq!(restored.all_items().len(), 5);
+        assert_eq!(restored.all_items().len(), ALL_PANES.len());
         assert!(restored.item_location(restored_items.inspector).is_some());
+        assert_eq!(
+            restored
+                .item_location(restored_items.animation)
+                .unwrap()
+                .node,
+            restored.item_location(restored_items.assets).unwrap().node
+        );
     }
 
     #[test]

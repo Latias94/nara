@@ -315,6 +315,7 @@ pub struct EditorViewport {
     last_revision: Option<PreviewStamp>,
     last_extent: Option<Extent2d>,
     last_selection: Vec<EntityUuid>,
+    filter_revision: u64,
     picks: Vec<PickCandidate2D>,
     drag: Option<ActiveDrag>,
     stats: ViewportStats,
@@ -365,6 +366,7 @@ impl EditorViewport {
             last_revision: None,
             last_extent: None,
             last_selection: Vec::new(),
+            filter_revision: 0,
             picks: Vec::new(),
             drag: None,
             stats: ViewportStats::default(),
@@ -372,6 +374,11 @@ impl EditorViewport {
         })
     }
 
+    pub(crate) fn sample_gpu(&mut self, sample: &mut nara_editor_core::ProfilerFrameSample) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.sample_gpu(sample);
+        }
+    }
     pub fn stats(&self) -> ViewportStats {
         self.stats
     }
@@ -482,6 +489,21 @@ impl EditorViewport {
     pub fn sync_workspace(&mut self, ws: &Workspace) {
         let revision = ws.preview_revision();
         let session = ws.session();
+        if self.filter_revision != session.selection().filter_revision() {
+            self.filter_revision = session.selection().filter_revision();
+            self.dirty = true;
+        }
+        if self.scene.sync_hidden(session.selection().hidden()) {
+            if let Err(error) = self
+                .scene
+                .install_document(session.preview_scene(), Some(ws.preview_assets()))
+            {
+                self.last_error = Some(error.to_string());
+                self.last_revision = None;
+                return;
+            }
+            self.finish_sync(revision, ws.preview_assets());
+        }
         if let Some(previous) = self.last_revision
             && previous != revision
             && previous.document.id == revision.document.id
@@ -706,6 +728,8 @@ impl EditorViewport {
             OverlayFrame::default()
         } else {
             self.scene.collect_picks(&mut self.picks);
+            self.picks
+                .retain(|candidate| session.selection().selectable(candidate.entity()));
             self.build_overlay(session)
         };
         let extraction = self.scene.extraction();
@@ -730,6 +754,7 @@ impl EditorViewport {
                 self.stats.texture_cache = rendered.texture_cache;
                 self.stats.extraction = rendered.extraction;
                 self.stats.residency = rendered.residency;
+                gpu.retain_report(input.packet().frame_index(), rendered.report);
                 if imported {
                     self.stats.image_imports += 1;
                 } else {

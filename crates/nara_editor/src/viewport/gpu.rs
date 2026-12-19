@@ -137,7 +137,9 @@ pub fn create_shared_gpu() -> Result<(SharedGpuConfig, wgpu::Instance)> {
                     required_limits.max_non_sampler_bindings.min(65_536);
             }
             // Both passes target WebGPU core. Wireframe is shader-based, including on software adapters.
-            (wgpu::Features::empty(), required_limits)
+            let timestamps =
+                wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+            (adapter.features() & timestamps, required_limits)
         },
         wgpu::MemoryHints::Performance,
     )
@@ -168,11 +170,44 @@ pub struct RenderedFrame {
     pub residency: Option<GpuResidencySnapshot>,
 }
 
+// The standalone graph omits timestamp-support. Feature-unified builds supply the
+// inherent renderer method, which takes precedence over this empty observation.
+#[allow(dead_code)]
+trait OptionalPassTrace {
+    fn latest_gpu_trace_spans(
+        &self,
+        _: &nara_app::profiling::ChromeTraceRecorder,
+    ) -> Vec<nara_app::profiling::GpuTraceSpan> {
+        Vec::new()
+    }
+}
+impl OptionalPassTrace for Renderer {}
+
+// The inner import resolves the renderer's config when compiled in. Otherwise
+// this private type has no registered resource and the lookup is a no-op.
+#[allow(dead_code)]
+#[derive(nara_ecs::Resource)]
+struct GpuProfilerConfig {
+    pass_profiling: bool,
+}
+pub(super) fn enable_pass_profiling(app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+    use nara_render_core::gpu::*;
+    init_telemetry_resources(app)?;
+    if let Some(mut config) = app.world_mut()?.get_resource_mut::<GpuProfilerConfig>() {
+        config.pass_profiling = true;
+    }
+    Ok(())
+}
+
 /// Owns the device-bound Nara `Renderer` attached to `fret-host`'s `SharedGpuContext`.
 /// Dropped cleanly on `purge_gpu_resources` and rebuilt on `on_gpu_recovered`.
 pub struct ViewportGpu {
     gpu: GpuContext,
     renderer: Renderer,
+    timestamps: bool,
+    trace: nara_app::profiling::ChromeTraceRecorder,
+    // Match delayed timestamp readbacks to their original submission tickets.
+    reports: std::collections::VecDeque<(u64, RenderReport)>,
     overlay: OverlayState,
     overlay_3d: OverlayState3d,
     pub(super) spatial_overlay_active: bool,
@@ -205,12 +240,58 @@ impl ViewportGpu {
             spatial_overlay_active: false,
             gpu,
             renderer,
+            timestamps: false,
+            trace: nara_app::profiling::ChromeTraceRecorder::new(0),
+            reports: Default::default(),
             overlay,
             registered_texture: false,
             last_output: None,
         })
     }
 
+    pub(super) fn retain_report(&mut self, frame_index: u64, report: RenderReport) {
+        if self.timestamps {
+            // Limit retention even if a driver stops delivering readbacks.
+            if self.reports.len() >= 8 {
+                self.reports.pop_front();
+            }
+            self.reports.push_back((frame_index, report));
+        }
+    }
+
+    pub(super) fn sample_gpu(&mut self, sample: &mut nara_editor_core::ProfilerFrameSample) {
+        sample.gpu_timestamps_supported = self.timestamps;
+        if !self.timestamps {
+            return;
+        }
+        let spans = self.renderer.latest_gpu_trace_spans(&self.trace);
+        let Some(frame) = spans.first().map(|s| s.frame_index) else {
+            return;
+        };
+        let Some(index) = self.reports.iter().position(|(id, _)| *id == frame) else {
+            return;
+        };
+        let mut budget = nara_app::profiling::RuntimeBudgetSnapshot {
+            frame_index: frame,
+            ..Default::default()
+        };
+        if !matches!(
+            self.renderer
+                .populate_gpu_budget(&mut budget, &self.reports[index].1),
+            nara_render_core::gpu::GpuTimingState::Collected
+        ) {
+            return;
+        }
+        self.reports.drain(..=index);
+        sample.gpu_ms = budget.gpu_frame_ms.map(|ms| ms as f32);
+        sample.gpu_passes = spans
+            .into_iter()
+            .map(|span| nara_editor_core::GpuPassTimingSample {
+                label: span.label,
+                gpu_ms: span.duration_us as f32 / 1000.,
+            })
+            .collect();
+    }
     pub(super) fn update_spatial_overlay(
         &mut self,
         frame: Option<nara_editor_gizmo::OverlayFrame3d>,
@@ -238,6 +319,12 @@ impl ViewportGpu {
                 other => other.into(),
             })?;
 
+        use nara_render_core::gpu::GpuTimingState;
+        self.timestamps = matches!(
+            self.renderer
+                .populate_gpu_budget(&mut Default::default(), &report),
+            GpuTimingState::Pending | GpuTimingState::Collected
+        );
         let owner = Arc::new(output.clone());
         let texture = owner.native_texture().ok_or(ViewportError::InvalidOutput)?;
         if texture.format() != WgpuImageOutput::FORMAT

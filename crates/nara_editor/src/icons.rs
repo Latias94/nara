@@ -2,6 +2,26 @@ use fret_data::DataStore;
 use fret_render::Icon;
 
 const ICONS: &[(&str, &[u8])] = &[
+    ("nara.eye", include_bytes!("../assets/icons/eye.svg")),
+    (
+        "nara.eye_off",
+        include_bytes!("../assets/icons/eye_off.svg"),
+    ),
+    ("nara.lock", include_bytes!("../assets/icons/lock.svg")),
+    ("nara.unlock", include_bytes!("../assets/icons/unlock.svg")),
+    ("nara.link", include_bytes!("../assets/icons/link.svg")),
+    (
+        "nara.timeline",
+        include_bytes!("../assets/icons/timeline.svg"),
+    ),
+    (
+        "nara.grid_view",
+        include_bytes!("../assets/icons/grid_view.svg"),
+    ),
+    (
+        "nara.list_view",
+        include_bytes!("../assets/icons/list_view.svg"),
+    ),
     ("nara.select", include_bytes!("../assets/icons/select.svg")),
     ("nara.move", include_bytes!("../assets/icons/move.svg")),
     ("nara.rotate", include_bytes!("../assets/icons/rotate.svg")),

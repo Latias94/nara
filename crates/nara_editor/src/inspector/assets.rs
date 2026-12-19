@@ -187,3 +187,99 @@ impl InspectorPanel {
             .map(|cmd| EditorCommand::Batch(vec![EditorCommand::DeclareAsset(asset), cmd])))
     }
 }
+
+impl InspectorPanel {
+    pub(crate) fn locate_reference(
+        &self,
+        row: &str,
+        ws: &mut Workspace,
+    ) -> Option<crate::docking::SurfaceId> {
+        let field = self.fields.get(row)?;
+        self.current_selection(ws.session())?;
+        let value = field.expected.first()?.as_ref()?;
+        if !field.expected.iter().all(|v| v.as_ref() == Some(value)) {
+            return None;
+        }
+        if let ComponentValue::EntityReference(id) = value {
+            let state = ws.session().selection();
+            if !state.selectable(*id) {
+                ws.warn("Show and unlock the referenced entity first");
+                return None;
+            }
+            let entities = &ws.session().preview_scene().entities;
+            let mut current = Some(*id);
+            let mut parents = Vec::new();
+            while let Some(entity) = current {
+                let index = entities.binary_search_by_key(&entity, |row| row.id).ok()?;
+                current = entities[index].parent;
+                if let Some(parent) = current {
+                    parents.push(parent);
+                }
+            }
+            for parent in parents {
+                if ws.hierarchy.is_collapsed(parent) {
+                    ws.hierarchy.toggle(parent);
+                }
+            }
+            ws.outliner_lens = crate::workspace::OutlinerLensKind::Spatial;
+            ws.select([*id]);
+            return Some(crate::docking::HIERARCHY);
+        }
+        let id = match value {
+            ComponentValue::AssetReference(id) => *id,
+            other => nara_asset::AssetProductRef::decode(other.into(), "asset")
+                .ok()?
+                .source_id(),
+        };
+        ws.selected_asset = Some(ws.project.asset_hint(id)?);
+        Some(crate::docking::ASSETS)
+    }
+    pub(crate) fn clear_reference(&mut self, row: &str, ws: &mut Workspace) -> bool {
+        let Some(bound) = self.fields.get(row) else {
+            return false;
+        };
+        if !bound.optional() || bound.read_only || self.current_selection(ws.session()).is_none() {
+            return false;
+        }
+        if bound.kind == FieldWidgetKind::Asset {
+            return self.assign_asset(row, None, ws);
+        }
+        self.assign_entity(row, None, ws)
+    }
+    pub(crate) fn assign_entity(
+        &self,
+        row: &str,
+        entity: Option<EntityUuid>,
+        ws: &mut Workspace,
+    ) -> bool {
+        let Some(bound) = self.fields.get(row) else {
+            return false;
+        };
+        if bound.kind != FieldWidgetKind::Entity
+            || bound.read_only
+            || self.current_selection(ws.session()).is_none()
+        {
+            return false;
+        }
+        if let Some(id) = entity
+            && (!ws.session().selection().selectable(id)
+                || ws
+                    .session()
+                    .preview_scene()
+                    .entities
+                    .binary_search_by_key(&id, |e| e.id)
+                    .is_err())
+        {
+            return false;
+        }
+        let value = entity.map_or(ComponentValue::Null, ComponentValue::EntityReference);
+        match bound.target.command(ws.session(), &bound.expected, value) {
+            Ok(Some(command)) => ws.apply(command),
+            Ok(None) => false,
+            Err(e) => {
+                ws.warn(e);
+                false
+            }
+        }
+    }
+}

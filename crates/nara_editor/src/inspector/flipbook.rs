@@ -6,11 +6,11 @@ use super::{InspectorPanel, Workspace, list, obj, set_bool, set_str, set_value};
 
 #[derive(Default)]
 pub(super) struct FlipbookInspector {
-    editor: Option<FlipbookEditorSession>,
+    pub(super) editor: Option<FlipbookEditorSession>,
     selection: Option<VfsPath>,
     revision: u64,
-    refresh: bool,
-    error: String,
+    pub(super) refresh: bool,
+    pub(super) error: String,
 }
 
 impl FlipbookInspector {
@@ -31,11 +31,7 @@ impl FlipbookInspector {
             .is_some_and(FlipbookEditorSession::is_dirty)
     }
 
-    pub(super) fn sync(&mut self, store: &mut DataStore, ws: &Workspace, show: bool) {
-        if !show {
-            set_bool(store, "nara.flipbook.visible", false);
-            return;
-        }
+    pub(super) fn load(&mut self, ws: &Workspace) {
         if (self.selection != ws.selected_asset || self.revision != ws.asset_scan_revision)
             && !self.dirty()
         {
@@ -44,7 +40,13 @@ impl FlipbookInspector {
             self.refresh = true;
             self.error.clear();
             self.editor = self.selection.as_ref().and_then(|path| {
-                if !path.as_str().ends_with(".flipbook.ron") {
+                if !matches!(
+                    nara_asset::classify_authoring_filename(path.as_str()),
+                    Some(nara_asset::SuffixClassification::Importer {
+                        importer: nara_asset::SPRITE_ANIMATION_IMPORTER,
+                        ..
+                    })
+                ) {
                     return None;
                 }
                 let source = join_native_path(ws.project.asset_directory(), path.as_str());
@@ -57,6 +59,13 @@ impl FlipbookInspector {
                 }
             });
         }
+    }
+    pub(super) fn sync(&mut self, store: &mut DataStore, ws: &Workspace, show: bool) {
+        if !show {
+            set_bool(store, "nara.flipbook.visible", false);
+            return;
+        }
+        self.load(ws);
         let visible = self.editor.is_some();
         set_bool(store, "nara.flipbook.visible", visible);
         if !visible || !std::mem::take(&mut self.refresh) {

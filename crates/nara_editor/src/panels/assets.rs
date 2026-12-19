@@ -22,6 +22,10 @@ pub struct AssetsPanel {
     folder_key_to_path: HashMap<u64, String>,
     current_folder: String,
     last_folder: String,
+    sort: &'static str,
+    descending: bool,
+    resort: bool,
+    pub(crate) reveal: bool,
     folders: BTreeMap<String, usize>,
     last_scan_revision: u64,
     last_thumbnail_revision: u64,
@@ -32,7 +36,49 @@ pub struct AssetsPanel {
 }
 
 impl AssetsPanel {
+    fn sync_sorted(&self, store: &mut DataStore) {
+        let column = if self.sort.is_empty() {
+            "label"
+        } else {
+            self.sort
+        };
+        set_str(store, "nara.assets.sort", column);
+        set_bool(store, "nara.assets.descending", self.descending);
+        let Some(tiles) = store
+            .find_path("nara.assets.tiles")
+            .and_then(|p| store.get(p))
+            .and_then(UiValue::as_list)
+        else {
+            return;
+        };
+        let mut sorted = tiles.to_vec();
+        let column = if column == "label" { "name" } else { column };
+        sorted.sort_by_cached_key(|row| {
+            row.as_object()
+                .and_then(|obj| obj.get(column))
+                .and_then(UiValue::as_str)
+                .unwrap_or_default()
+                .to_lowercase()
+        });
+        if self.descending {
+            sorted.reverse();
+        }
+        set_value(store, "nara.assets.sorted", list(sorted));
+    }
+    pub fn sort_by(&mut self, column: &str) {
+        let Some(column) = ["label", "kind", "dimensions", "path"]
+            .into_iter()
+            .find(|key| *key == column)
+        else {
+            return;
+        };
+        self.descending = self.sort == column && !self.descending;
+        self.sort = column;
+        self.resort = true;
+    }
     pub fn seed(store: &mut DataStore) {
+        set_str(store, "nara.assets.sort", "label");
+        set_bool(store, "nara.assets.descending", false);
         set_str(store, "nara.assets.operation", "");
         set_str(store, "nara.assets.filename", "");
         set_str(store, "nara.assets.query", "");
@@ -45,6 +91,7 @@ impl AssetsPanel {
         set_str(store, "nara.assets.delivery_summary", "");
         set_i64(store, "nara.assets.drag_kind", ASSET_DRAG_KIND);
         set_value(store, "nara.assets.tiles", list([]));
+        set_value(store, "nara.assets.sorted", list([]));
         set_value(store, "nara.assets.folders", list([]));
         set_str(store, "nara.assets.selected_label", "");
         set_bool(store, "nara.assets.can_open_selected", false);
@@ -223,6 +270,18 @@ impl AssetsPanel {
         force: bool,
         mode: ViewportMode,
     ) {
+        if std::mem::take(&mut self.reveal) {
+            self.current_folder.clear();
+            set_str(
+                store,
+                "nara.assets.query",
+                workspace
+                    .selected_asset
+                    .as_ref()
+                    .map_or("", VfsPath::as_str),
+            );
+            set_str(store, "nara.assets.type_filter", "all");
+        }
         let query = get_str(store, "nara.assets.query")
             .unwrap_or("")
             .trim()
@@ -244,6 +303,7 @@ impl AssetsPanel {
             || self.last_folder != self.current_folder
             || atlases_changed;
         if !force
+            && !self.resort
             && !new_view
             && self.last_mode == Some(mode)
             && self.last_selected == workspace.selected_asset
@@ -348,7 +408,8 @@ impl AssetsPanel {
                 continue;
             }
             self.key_to_path.insert(key, entry.path.clone());
-            let can_open = matches!(kind, AssetKind::Scene | AssetKind::Prefab);
+            let can_open =
+                matches!(kind, AssetKind::Scene | AssetKind::Prefab) || is_animation(&entry.path);
             let can_place = match mode {
                 ViewportMode::TwoD => {
                     kind == AssetKind::Image && crate::viewport::assets::supports_image(path_str)
@@ -388,6 +449,7 @@ impl AssetsPanel {
                 ("dimensions", dimensions.into()),
                 ("id", UiValue::U64(key)),
                 ("label", tile_caption(file_label).into()),
+                ("name", file_label.into()),
                 ("kind", kind_label.into()),
                 (
                     "icon",
@@ -406,7 +468,9 @@ impl AssetsPanel {
         }
 
         self.thumbnails.submit();
+        self.resort = false;
         set_value(store, "nara.assets.tiles", list(tiles));
+        self.sync_sorted(store);
         set_str(store, "nara.assets.selected_label", selected_label);
         set_bool(store, "nara.assets.can_open_selected", can_open_selected);
         set_bool(store, "nara.assets.can_place_selected", can_place_selected);
@@ -489,6 +553,9 @@ fn tile_caption(name: &str) -> String {
     name.to_owned()
 }
 
+pub(crate) fn is_animation(path: &VfsPath) -> bool {
+    matches!(file_label(path.as_str()), "Anim" | "Flipbook")
+}
 fn file_label(path: &str) -> &'static str {
     use nara_asset::*;
     let Some(SuffixClassification::Importer { importer, .. }) = classify_authoring_filename(path)
@@ -617,4 +684,31 @@ fn folder_navigation_includes_empty_directories_counts_and_combined_filters() {
             .and_then(UiValue::as_str)
             == Some("NewFolder")
     }));
+}
+
+#[cfg(test)]
+#[test]
+fn list_sort_preserves_grid_order_and_drag_identity() {
+    let mut store = DataStore::new();
+    AssetsPanel::seed(&mut store);
+    let rows = list(
+        [("Zebra", 1u64), ("Apple", 2)]
+            .map(|(label, key)| obj([("name", label.into()), ("id", UiValue::U64(key))])),
+    );
+    set_value(&mut store, "nara.assets.tiles", rows.clone());
+    let mut panel = AssetsPanel::default();
+    for key in [2u64, 1] {
+        panel.sort_by("label");
+        panel.sync_sorted(&mut store);
+        let sorted = store
+            .get(store.find_path("nara.assets.sorted").unwrap())
+            .unwrap()
+            .as_list()
+            .unwrap();
+        assert_eq!(sorted[0].as_object().unwrap()["id"].as_u64(), Some(key));
+        assert_eq!(
+            store.get(store.find_path("nara.assets.tiles").unwrap()),
+            Some(&rows)
+        );
+    }
 }

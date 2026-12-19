@@ -8,7 +8,7 @@ pub(crate) fn format_vram_metric(
     let residency = residency?;
     const MB: u64 = 1024 * 1024;
     Some(format!(
-        "VRAM {} / {} MB",
+        "GPU {} / {} MB (resv)",
         residency.active_bytes / MB,
         residency.reserved_bytes / MB
     ))
@@ -26,16 +26,35 @@ impl EditorApp {
                 snapshot.reserved_bytes as f32 / MB,
             )
         });
-        self.console_panel.profiler.push(ProfilerFrameSample {
-            cpu_ms: started.elapsed().as_secs_f32() * 1000.0,
-            gpu_ms: None,
+        let mut sample = ProfilerFrameSample {
+            cpu_work_ms: started.elapsed().as_secs_f32() * 1000.0,
+            source: nara_editor_core::ProfilerSource::EditorViewport,
             entities: ws.session().preview_scene().entities.len(),
             draw_calls: stats.draw_calls,
             uploaded_bytes: stats.last_work.total_uploaded_bytes,
             vram_used_mb: used,
             vram_budget_mb: reserved,
             gpu_recoveries: stats.gpu_recoveries,
-        });
+            ..Default::default()
+        };
+        self.viewport.sample_gpu(&mut sample);
+        self.console_panel.pending = Some(sample);
+    }
+    pub(super) fn presented_viewport(&mut self) {
+        self.viewport.presented();
+        let panel = &mut self.console_panel;
+        if let Some(mut sample) = panel.pending.take()
+            && !panel.profiler.is_paused()
+        {
+            let now = Instant::now();
+            if let Some(previous) = panel.presented.replace(now)
+                && !panel.profiler.is_empty()
+            {
+                sample.present_interval_ms =
+                    Some(now.duration_since(previous).as_secs_f32() * 1000.);
+            }
+            panel.profiler.push(sample);
+        }
     }
 
     pub(super) fn sync_shared_bindings(&self, store: &mut DataStore) {
@@ -154,10 +173,30 @@ impl EditorApp {
             );
             let frames = self.viewport.stats().rendered_frames;
             let vram = format_vram_metric(self.viewport.residency_snapshot());
+            let summary = self.console_panel.profiler.summary();
+            let fps = summary
+                .measured_fps
+                .map_or_else(|| "—".into(), |fps| format!("{fps:.0}"));
+            let present = summary
+                .avg_present_ms
+                .map_or_else(|| "—".into(), |ms| format!("{ms:.1}"));
+            set_str(store, "nara.status.source", summary.source.label());
+            let cpu = if summary.sample_count == 0 {
+                "—".into()
+            } else {
+                format!("{:.1}", summary.avg_cpu_ms)
+            };
+            let gpu = if !summary.gpu_timestamps_supported {
+                "GPU: N/A (unsupported)".to_owned()
+            } else if summary.gpu_passes.is_empty() {
+                "GPU: pending".to_owned()
+            } else {
+                format!("GPU: {} passes", summary.gpu_passes.len())
+            };
             let metric = format!(
-                "{} · {entities} entities · Frame {frames}{}",
-                self.viewport.camera_summary(),
-                vram.map_or_else(String::new, |value| format!(" · {value}"))
+                "Present {present} ms · {fps} FPS · CPU Work {cpu} ms{} · {gpu} · {} · {entities} entities · Frame {frames}",
+                vram.map_or_else(String::new, |value| format!(" · {value}")),
+                self.viewport.camera_summary()
             );
             set_str(store, "nara.status.metric", metric);
         }
@@ -487,6 +526,12 @@ impl EditorApp {
                     self.assets_panel.poll_thumbnails(&mut ui.store, ws);
                     self.assets_panel.upload_thumbnails(gpu);
                 }
+                ANIMATION => self.inspector_panel.sync_timeline(
+                    &mut ui.store,
+                    ws,
+                    input.delta_seconds,
+                    force,
+                ),
                 CONSOLE => self
                     .console_panel
                     .sync(&mut ui.store, ws, self.console_floating, force),
@@ -494,11 +539,12 @@ impl EditorApp {
             }
         }
 
-        let redraw = if id == SCENE
-            && (self.viewport.has_requested_frames()
-                || self.viewport.flying()
-                || self.pending_dialog.is_some()
-                || self.verify.as_ref().is_some_and(|v| !v.finished()))
+        let redraw = if (id == ANIMATION && self.inspector_panel.timeline_playing())
+            || id == SCENE
+                && (self.viewport.has_requested_frames()
+                    || self.viewport.flying()
+                    || self.pending_dialog.is_some()
+                    || self.verify.as_ref().is_some_and(|v| !v.finished()))
         {
             RedrawPolicy::Continuous
         } else {
@@ -522,21 +568,21 @@ mod tests {
                 active_bytes: 1024 * 1024 + 1023,
                 reserved_bytes: 2 * 1024 * 1024 - 1
             })),
-            Some("VRAM 1 / 1 MB".to_owned())
+            Some("GPU 1 / 1 MB (resv)".to_owned())
         );
         assert_eq!(
             format_vram_metric(Some(GpuResidencySnapshot {
                 active_bytes: 0,
                 reserved_bytes: 0
             })),
-            Some("VRAM 0 / 0 MB".to_owned())
+            Some("GPU 0 / 0 MB (resv)".to_owned())
         );
         assert_eq!(
             format_vram_metric(Some(GpuResidencySnapshot {
                 active_bytes: 142 * 1024 * 1024,
                 reserved_bytes: 256 * 1024 * 1024,
             })),
-            Some("VRAM 142 / 256 MB".to_owned())
+            Some("GPU 142 / 256 MB (resv)".to_owned())
         );
     }
 }

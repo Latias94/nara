@@ -69,6 +69,7 @@ actions! {
     CMD_FLOAT_INSPECTOR: FloatInspector = 18, "View", "Float / Dock Inspector", "", [], "";
     CMD_FLOAT_CONSOLE: FloatConsole = 19, "View", "Float / Dock Console", "", [], "";
     CMD_TAB_REMOTE: TabRemote = 62, "View", "Remote Scene Tree", "", [], "";
+    CMD_TAB_ANIMATION: TabAnimation = 90, "View", "Animation", "", [], "";
     CMD_TAB_CONSOLE: TabConsole = 58, "View", "Show Console", "", [], "";
     CMD_TAB_PROFILER: TabProfiler = 59, "View", "Show Profiler", "", [], "";
     CMD_PROFILER_PAUSE: ProfilerPause = 60, "View", "Pause / Resume Profiler", "", [], "";

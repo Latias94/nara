@@ -51,19 +51,19 @@ export theme nara_dark for StudioTokens {
     }
     axis {
         x {
-            base = #E89797
-            ink = #E89797
-            fill = #E8979733
+            base = #e05a5a
+            ink = #e05a5a
+            fill = #e05a5a33
         }
         y {
-            base = #A2D09C
-            ink = #A2D09C
-            fill = #A2D09C33
+            base = #48b878
+            ink = #48b878
+            fill = #48b87833
         }
         z {
-            base = #96BAED
-            ink = #96BAED
-            fill = #96BAED33
+            base = #4c90e0
+            ink = #4c90e0
+            fill = #4c90e033
         }
         w {
             base = #E4BF7B
@@ -145,19 +145,19 @@ export theme nara_play for StudioTokens {
     }
     axis {
         x {
-            base = #E89797
-            ink = #E89797
-            fill = #E8979733
+            base = #e05a5a
+            ink = #e05a5a
+            fill = #e05a5a33
         }
         y {
-            base = #A2D09C
-            ink = #A2D09C
-            fill = #A2D09C33
+            base = #48b878
+            ink = #48b878
+            fill = #48b87833
         }
         z {
-            base = #96BAED
-            ink = #96BAED
-            fill = #96BAED33
+            base = #4c90e0
+            ink = #4c90e0
+            fill = #4c90e033
         }
         w {
             base = #E4BF7B

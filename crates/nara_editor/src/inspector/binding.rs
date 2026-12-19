@@ -65,11 +65,6 @@ impl InspectorPanel {
         self.last_property_query = property_query.clone();
 
         set_bool(store, "nara.inspector.pinned", self.pinned);
-        set_str(
-            store,
-            "nara.inspector.floating_label",
-            if floating { "Dock" } else { "Float" },
-        );
 
         let selection = Rc::new(Selection::for_entities(session, active_selection));
         if self.selection_snapshot.as_ref() != Some(&selection) {
@@ -208,6 +203,10 @@ impl InspectorPanel {
                 ),
                 ("id", section_key.as_str().into()),
                 ("role", "section".into()),
+                ("scale", UiValue::Bool(false)),
+                ("linked", UiValue::Bool(false)),
+                ("optional", UiValue::Bool(false)),
+                ("short_name", "".into()),
                 ("label", title.into()),
                 ("subtitle", namespace.into()),
                 ("kind", if shape_2d { "collider2d" } else { "" }.into()),
@@ -293,7 +292,8 @@ impl InspectorPanel {
                                 .all(|v| !matches!(v, None | Some(ComponentValue::Null)))
                                 || matches!(
                                     **value,
-                                    ComponentValueShape::AssetRef { .. }
+                                    ComponentValueShape::EntityRef
+                                        | ComponentValueShape::AssetRef { .. }
                                         | ComponentValueShape::AssetProductRef { .. }
                                         | ComponentValueShape::StableAssetRef { .. }
                                 ) =>
@@ -385,7 +385,10 @@ impl InspectorPanel {
                             key,
                             version,
                             field: Rc::new(field.schema.clone()),
-                            shape: if widget_kind == FieldWidgetKind::Asset {
+                            shape: if matches!(
+                                widget_kind,
+                                FieldWidgetKind::Asset | FieldWidgetKind::Entity
+                            ) {
                                 declared_shape
                             } else {
                                 shape
@@ -435,6 +438,7 @@ impl InspectorPanel {
                         FieldWidgetKind::Color => "color",
                         FieldWidgetKind::Enum => "enum",
                         FieldWidgetKind::Asset => "asset",
+                        FieldWidgetKind::Entity => "entity",
                         FieldWidgetKind::Text => "text",
                     };
 
@@ -445,6 +449,25 @@ impl InspectorPanel {
                         ),
                         ("id", row_id.as_str().into()),
                         ("role", "field".into()),
+                        (
+                            "scale",
+                            UiValue::Bool(field_path.eq_ignore_ascii_case("scale")),
+                        ),
+                        (
+                            "linked",
+                            UiValue::Bool(self.linked_scales.contains(&row_id)),
+                        ),
+                        (
+                            "optional",
+                            UiValue::Bool(matches!(
+                                declared_shape,
+                                ComponentValueShape::Optional { .. }
+                            )),
+                        ),
+                        (
+                            "short_name",
+                            displayed_text.rsplit('/').next().unwrap_or_default().into(),
+                        ),
                         ("label", label.into()),
                         ("subtitle", "".into()),
                         ("kind", kind_str.into()),

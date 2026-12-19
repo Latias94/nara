@@ -3,9 +3,32 @@ use std::collections::VecDeque;
 
 const CAPACITY: usize = 240;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuPassTimingSample {
+    pub label: String,
+    pub gpu_ms: f32,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProfilerSource {
+    #[default]
+    EditorViewport,
+    PlayProcess,
+}
+impl ProfilerSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EditorViewport => "Editor Viewport",
+            Self::PlayProcess => "Play Process",
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfilerFrameSample {
-    pub cpu_ms: f32,
+    pub source: ProfilerSource,
+    pub cpu_work_ms: f32,
+    pub present_interval_ms: Option<f32>,
+    pub gpu_timestamps_supported: bool,
+    pub gpu_passes: Vec<GpuPassTimingSample>,
     pub gpu_ms: Option<f32>,
     pub entities: usize,
     pub draw_calls: usize,
@@ -15,16 +38,22 @@ pub struct ProfilerFrameSample {
     pub gpu_recoveries: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfilerSummary {
     pub sample_count: usize,
+    pub source: ProfilerSource,
+    pub avg_present_ms: Option<f32>,
+    pub p95_present_ms: Option<f32>,
+    pub measured_fps: Option<f32>,
+    pub gpu_timestamps_supported: bool,
+    pub gpu_passes: Vec<GpuPassTimingSample>,
     pub avg_cpu_ms: f32,
     pub p50_cpu_ms: f32,
     pub p95_cpu_ms: f32,
     pub p99_cpu_ms: f32,
     pub max_cpu_ms: f32,
     /// Throughput implied by CPU work, excluding idle time between redraws.
-    pub fps_estimate: f32,
+    pub cpu_headroom_fps: f32,
     pub avg_gpu_ms: Option<f32>,
     pub p95_gpu_ms: Option<f32>,
     pub latest_entities: usize,
@@ -96,8 +125,25 @@ impl ProfilerHistory {
         if self.paused {
             return;
         }
-        sample.cpu_ms = nonnegative(sample.cpu_ms);
-        sample.gpu_ms = sample.gpu_ms.map(nonnegative);
+        sample.cpu_work_ms = nonnegative(sample.cpu_work_ms);
+        if self
+            .frames
+            .back()
+            .is_some_and(|last| last.source != sample.source)
+        {
+            self.clear();
+        }
+        sample.present_interval_ms = sample
+            .present_interval_ms
+            .filter(|ms| *ms > 0.0 && *ms <= 500.0);
+        if !sample.gpu_timestamps_supported {
+            sample.gpu_ms = None;
+            sample.gpu_passes.clear();
+        }
+        sample.gpu_ms = sample.gpu_ms.filter(|ms| ms.is_finite() && *ms >= 0.0);
+        sample
+            .gpu_passes
+            .retain(|pass| pass.gpu_ms.is_finite() && pass.gpu_ms >= 0.0);
         sample.vram_used_mb = nonnegative(sample.vram_used_mb);
         sample.vram_budget_mb = nonnegative(sample.vram_budget_mb);
         if self.len() == CAPACITY {
@@ -111,19 +157,40 @@ impl ProfilerHistory {
         let Some(last) = self.frames.back() else {
             return ProfilerSummary::default();
         };
-        let mut cpu: Vec<_> = self.frames.iter().map(|s| s.cpu_ms).collect();
-        let mut gpu: Vec<_> = self.frames.iter().filter_map(|s| s.gpu_ms).collect();
+        let mut cpu: Vec<_> = self.frames.iter().map(|s| s.cpu_work_ms).collect();
+        let mut present: Vec<_> = self
+            .frames
+            .iter()
+            .filter_map(|s| s.present_interval_ms)
+            .collect();
+        present.sort_unstable_by(f32::total_cmp);
+        let avg_present_ms = (!present.is_empty()).then(|| mean(&present));
+        let mut timed = self
+            .frames
+            .iter()
+            .rev()
+            .take_while(|s| s.gpu_timestamps_supported);
+        let mut gpu: Vec<_> = timed.clone().filter_map(|s| s.gpu_ms).collect();
         cpu.sort_unstable_by(f32::total_cmp);
         gpu.sort_unstable_by(f32::total_cmp);
         let avg_cpu_ms = mean(&cpu);
         ProfilerSummary {
             sample_count: cpu.len(),
+            source: last.source,
+            avg_present_ms,
+            p95_present_ms: (!present.is_empty()).then(|| percentile(&present, 95)),
+            measured_fps: avg_present_ms.map(|ms| ratio(1000.0, ms)),
+            gpu_timestamps_supported: last.gpu_timestamps_supported,
+            gpu_passes: timed
+                .find(|s| !s.gpu_passes.is_empty())
+                .map(|s| s.gpu_passes.clone())
+                .unwrap_or_default(),
             avg_cpu_ms,
             p50_cpu_ms: percentile(&cpu, 50),
             p95_cpu_ms: percentile(&cpu, 95),
             p99_cpu_ms: percentile(&cpu, 99),
             max_cpu_ms: cpu[cpu.len() - 1],
-            fps_estimate: ratio(1000.0, avg_cpu_ms),
+            cpu_headroom_fps: ratio(1000.0, avg_cpu_ms),
             avg_gpu_ms: (!gpu.is_empty()).then(|| mean(&gpu)),
             p95_gpu_ms: (!gpu.is_empty()).then(|| percentile(&gpu, 95)),
             latest_entities: last.entities,
@@ -148,7 +215,7 @@ impl ProfilerHistory {
             .iter()
             .skip(self.len().saturating_sub(max_bars))
             .map(|sample| {
-                let cpu_ms = sample.cpu_ms;
+                let cpu_ms = sample.cpu_work_ms;
                 let height = (cpu_ms / budget * 0.5).min(1.0);
                 let severity = if cpu_ms <= budget * 0.75 {
                     ProfilerSeverity::Ok
@@ -197,7 +264,7 @@ mod tests {
 
     fn sample(cpu_ms: f32) -> ProfilerFrameSample {
         ProfilerFrameSample {
-            cpu_ms,
+            cpu_work_ms: cpu_ms,
             ..Default::default()
         }
     }
@@ -232,6 +299,7 @@ mod tests {
         let mut history = ProfilerHistory::default();
         for i in (1..=100).rev() {
             history.push(ProfilerFrameSample {
+                gpu_timestamps_supported: true,
                 gpu_ms: (i % 5 == 0).then_some(i as f32),
                 ..sample(i as f32)
             });
@@ -240,7 +308,7 @@ mod tests {
         assert_eq!(stats.p50_cpu_ms, 50.0);
         assert_eq!(stats.p95_cpu_ms, 95.0);
         assert_eq!(stats.p99_cpu_ms, 99.0);
-        assert_eq!(stats.fps_estimate, 1000.0 / 50.5);
+        assert_eq!(stats.cpu_headroom_fps, 1000.0 / 50.5);
         assert_eq!(stats.avg_gpu_ms, Some(52.5));
         assert_eq!(stats.p95_gpu_ms, Some(95.0));
     }
@@ -260,8 +328,7 @@ mod tests {
             history.summary(),
             ProfilerSummary {
                 sample_count: 1,
-                avg_gpu_ms: Some(0.0),
-                p95_gpu_ms: Some(0.0),
+
                 ..Default::default()
             }
         );
@@ -280,5 +347,50 @@ mod tests {
         assert_eq!(bars[2].severity, ProfilerSeverity::Over);
         assert_eq!(bars[2].height_px, 48);
         assert!(history.bars(0, 16.0).is_empty());
+    }
+
+    #[test]
+    fn presentation_excludes_idle_and_is_independent_of_cpu() {
+        let mut h = ProfilerHistory::default();
+        for ms in [0., 10., 30., 501., f32::NAN] {
+            h.push(ProfilerFrameSample {
+                present_interval_ms: Some(ms),
+                ..sample(2.)
+            });
+        }
+        let s = h.summary();
+        assert_eq!(s.measured_fps, Some(50.));
+        assert_eq!(s.cpu_headroom_fps, 500.);
+        assert_eq!(s.p95_present_ms, Some(30.));
+        h.push(ProfilerFrameSample {
+            source: ProfilerSource::PlayProcess,
+            ..sample(4.)
+        });
+        assert_eq!(h.summary().measured_fps, None);
+    }
+    #[test]
+    fn gpu_pass_order_and_capability_loss() {
+        let mut h = ProfilerHistory::default();
+        let passes: Vec<_> = ["sky", "mesh", "post"]
+            .map(|label| GpuPassTimingSample {
+                label: label.into(),
+                gpu_ms: 1.,
+            })
+            .into();
+        h.push(ProfilerFrameSample {
+            gpu_timestamps_supported: true,
+            gpu_passes: passes.clone(),
+            gpu_ms: Some(3.),
+            ..sample(2.)
+        });
+        assert_eq!(h.summary().gpu_passes, passes);
+        h.push(ProfilerFrameSample {
+            gpu_ms: Some(9.),
+            ..sample(2.)
+        });
+        let s = h.summary();
+        assert_eq!(s.avg_gpu_ms, None);
+        assert_eq!(s.p95_gpu_ms, None);
+        assert!(s.gpu_passes.is_empty());
     }
 }

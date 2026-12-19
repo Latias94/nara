@@ -11,11 +11,11 @@ use crate::panels::get_str;
 
 #[derive(Default)]
 pub(super) struct AnimationInspector {
-    editor: Option<AnimationTimelineSession>,
+    pub(super) editor: Option<AnimationTimelineSession>,
     selection: Option<VfsPath>,
     revision: u64,
-    error: String,
-    refresh: bool,
+    pub(super) error: String,
+    pub(super) refresh: bool,
 }
 
 impl AnimationInspector {
@@ -46,11 +46,7 @@ impl AnimationInspector {
             .is_some_and(AnimationTimelineSession::is_dirty)
     }
 
-    pub(super) fn sync(&mut self, store: &mut DataStore, ws: &Workspace, show: bool) {
-        if !show {
-            set_bool(store, "nara.anim.visible", false);
-            return;
-        }
+    pub(super) fn load(&mut self, ws: &Workspace) {
         if (self.selection != ws.selected_asset || self.revision != ws.asset_scan_revision)
             && !self.dirty()
         {
@@ -59,8 +55,6 @@ impl AnimationInspector {
             self.error.clear();
             self.editor = None;
             self.refresh = true;
-            set_str(store, "nara.anim.time_input", "");
-            set_str(store, "nara.anim.value_input", "");
             if let Some(path) = &self.selection
                 && matches!(
                     classify_authoring_filename(path.as_str()),
@@ -70,13 +64,25 @@ impl AnimationInspector {
                     })
                 )
             {
-                set_str(store, "nara.anim.path", path.as_str());
                 let disk = join_native_path(ws.project.asset_directory(), path.as_str());
                 match AnimationTimelineSession::open(disk) {
                     Ok(editor) => self.editor = Some(editor),
                     Err(error) => self.error = error.to_string(),
                 }
             }
+        }
+    }
+    pub(super) fn sync(&mut self, store: &mut DataStore, ws: &Workspace, show: bool) {
+        if !show {
+            set_bool(store, "nara.anim.visible", false);
+            return;
+        }
+        self.load(ws);
+        let path = self.selection.as_ref().map_or("", VfsPath::as_str);
+        if get_str(store, "nara.anim.path") != Some(path) {
+            set_str(store, "nara.anim.path", path);
+            set_str(store, "nara.anim.time_input", "");
+            set_str(store, "nara.anim.value_input", "");
         }
         set_bool(
             store,
@@ -171,7 +177,7 @@ impl AnimationInspector {
 
 impl InspectorPanel {
     pub fn animation_pending(&self) -> bool {
-        self.animation.dirty()
+        self.animation.dirty() || self.flipbook.dirty()
     }
 
     pub fn edit_animation(
@@ -181,6 +187,7 @@ impl InspectorPanel {
         store: &mut DataStore,
         ws: &mut Workspace,
     ) -> bool {
+        self.transport.playing = false;
         let state = &mut self.animation;
         let Some(editor) = &mut state.editor else {
             return false;

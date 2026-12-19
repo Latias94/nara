@@ -92,6 +92,7 @@ impl EditorViewport {
         let candidates = if spatial {
             self.scene
                 .visible_3d()
+                .filter(|(id, _, _)| session.selection().selectable(*id))
                 .filter_map(|(id, marker, world)| PickCandidate3D::new(id, marker.bounds, world))
                 .collect()
         } else {
