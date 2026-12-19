@@ -66,7 +66,7 @@ impl UiDocument {
                 )
                 .map_err(bundle_error)?
             }
-            #[cfg(feature = "fret-source")]
+            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
             DocumentMount::Source(mount) => Self::mount_source(
                 state,
                 Arc::clone(mount.module()),
@@ -131,7 +131,7 @@ impl UiDocument {
             DocumentMount::Bundle { mount, .. } => controls
                 .flush_bundle(tree, data, mount)
                 .map_err(bundle_error)?,
-            #[cfg(feature = "fret-source")]
+            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
             DocumentMount::Source(mount) => controls.flush(tree, data, mount)?,
         }
         candidate.inner.clock = self.inner.clock;
@@ -154,7 +154,7 @@ impl UiDocument {
     pub(super) fn live_environment(&self) -> Option<SurfaceEnvironment> {
         let surface = match self.inner.mount() {
             DocumentMount::Bundle { mount, .. } => self.inner.tree.interaction_root(mount.root()),
-            #[cfg(feature = "fret-source")]
+            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
             DocumentMount::Source(mount) => mount.presenting_surface(),
         };
         let token = |name| {

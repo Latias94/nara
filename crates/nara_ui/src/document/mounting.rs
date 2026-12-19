@@ -14,7 +14,7 @@ use fret_data::{
     BlueprintError, DataStore, PathPrivacy, SurfaceEnvironment,
     runtime::{BundleError, BundleMaterialBinding, BundleMountOptions, FretBundle},
 };
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 use fret_data::{
     UiBlueprint,
     patch::{CompiledModule, EnvironmentScope, MountOptions},
@@ -143,7 +143,7 @@ impl BundleProgram {
 
 impl UiDocument {
     /// Compiles and mounts an inline source blueprint for development.
-    #[cfg(feature = "fret-source")]
+    #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
     pub fn new(blueprint: UiBlueprint, template: &str) -> Result<Self, BlueprintError> {
         Self::mount_source(
             DocumentState::new(),
@@ -261,7 +261,7 @@ impl UiDocument {
         ))
     }
 
-    #[cfg(feature = "fret-source")]
+    #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
     pub(super) fn mount_source(
         mut state: DocumentState,
         program: Arc<CompiledModule>,
@@ -344,7 +344,7 @@ impl UiDocument {
     }
 
     /// Applies a validated source blueprint, retaining state for surviving nodes.
-    #[cfg(feature = "fret-source")]
+    #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
     pub fn patch(&mut self, blueprint: UiBlueprint) -> Result<(), BlueprintError> {
         let inner = &mut self.inner;
         let Some(DocumentMount::Source(mount)) = inner.mount.as_mut() else {
@@ -473,7 +473,7 @@ impl UiDocument {
                         .filter(|name| program.bindings.actions.contains(name)),
                 );
             }
-            #[cfg(feature = "fret-source")]
+            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
             DocumentMount::Source(mount) => {
                 contract.paths.extend(
                     mount

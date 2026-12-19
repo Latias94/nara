@@ -730,7 +730,7 @@ fn text(value: impl Into<Arc<str>>) -> UiValue {
     UiValue::Str(value.into())
 }
 
-#[cfg(all(test, feature = "fret-source"))]
+#[cfg(all(test, any(feature = "fret-source", feature = "fret-authoring")))]
 #[test]
 fn debug_hud_bundle_matches_its_source() {
     let source = include_str!("debug_hud.fret").replace("\r\n", "\n");

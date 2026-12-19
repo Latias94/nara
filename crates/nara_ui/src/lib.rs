@@ -43,7 +43,11 @@ mod ui_overlay;
 #[cfg(feature = "runtime")]
 mod world_ui;
 
-#[cfg(all(test, feature = "fret-source"))]
+#[cfg(all(
+    test,
+    feature = "runtime",
+    any(feature = "fret-source", feature = "fret-authoring")
+))]
 #[path = "../tests/support/document.rs"]
 pub(crate) mod test_support;
 

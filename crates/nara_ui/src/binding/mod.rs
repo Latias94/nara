@@ -51,6 +51,6 @@ pub trait UiBindable {
     }
 }
 
-#[cfg(all(test, feature = "fret-source"))]
+#[cfg(all(test, any(feature = "fret-source", feature = "fret-authoring")))]
 #[path = "../../tests/unit/binding.rs"]
 mod tests;

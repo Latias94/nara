@@ -230,7 +230,7 @@ impl UiDocument {
                 runtime.set_frame_metrics(input);
                 runtime.flush_with_bundles([], [&mut **mount], |_, _, _, _| {})?;
             }
-            #[cfg(feature = "fret-source")]
+            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
             DocumentMount::Source(mount) => {
                 if metrics_changed {
                     runtime.refresh_for_input(input, [&mut **mount])?;
@@ -267,7 +267,7 @@ impl UiDocument {
                 DocumentMount::Bundle { mount, .. } => {
                     runtime.flush_with_bundles([], [&mut **mount], |_, _, _, _| {})
                 }
-                #[cfg(feature = "fret-source")]
+                #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
                 DocumentMount::Source(mount) => runtime.flush([&mut **mount]),
             },
             |(), _| Ok(None),

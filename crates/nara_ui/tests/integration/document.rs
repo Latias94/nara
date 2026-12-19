@@ -1,23 +1,23 @@
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 use std::sync::Arc;
 
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 use fret_core::{
     ChangeSource, EditMode, EditPhase, NavDirection, PointerButton, PointerId, Utf16Range,
     text::Blob,
 };
 use fret_core::{InputEvent, KeyCode, KeyStroke, layout::ViewportMetrics};
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 use fret_data::BlueprintError;
 use fret_data::{UiAction, UiValue};
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 use nara_ui::parse_blueprint;
 use nara_ui::{FretHostBindings, UiAssetError, UiDocument};
 
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 #[path = "../support/document.rs"]
 mod support;
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 use support::{CALLSIGN_FONT, SOURCE, blueprint, center, metrics};
 
 const CONTROL_RELOAD: &[u8] = include_bytes!("../fixtures/control_reload.fretb");
@@ -309,7 +309,7 @@ fn explicit_binary_host_bindings_require_declared_keys() {
     }
 }
 
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 #[test]
 fn container_feedback_keeps_source_and_binary_hit_regions_and_hover_in_sync()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -379,7 +379,7 @@ export component Hud() {
     Ok(())
 }
 
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 #[test]
 fn unclaimed_secondary_click_keeps_mouse_hover() -> Result<(), BlueprintError> {
     let mut document = UiDocument::new(blueprint(SOURCE)?, "Hud")?;
@@ -417,7 +417,7 @@ fn unclaimed_secondary_click_keeps_mouse_hover() -> Result<(), BlueprintError> {
     Ok(())
 }
 
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 #[test]
 fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
 -> Result<(), BlueprintError> {
@@ -506,7 +506,7 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
     Ok(())
 }
 
-#[cfg(all(feature = "a11y", feature = "fret-source"))]
+#[cfg(all(feature = "a11y", any(feature = "fret-source", feature = "fret-authoring")))]
 #[test]
 fn accesskit_projects_and_activates_a_base_button() -> Result<(), BlueprintError> {
     use fret_a11y::{
@@ -552,7 +552,7 @@ fn accesskit_projects_and_activates_a_base_button() -> Result<(), BlueprintError
     Ok(())
 }
 
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 #[test]
 fn patch_leaves_live_nodes_in_place_when_control_settlement_fails() -> Result<(), BlueprintError> {
     let source = r#"@fret(1)
@@ -611,7 +611,7 @@ export component Hud() {
     Ok(())
 }
 
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 #[test]
 fn queued_actions_survive_control_output_settlement_failure() -> Result<(), BlueprintError> {
     let source = r#"@fret(1)
@@ -664,7 +664,7 @@ export component Hud() {
     Ok(())
 }
 
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 #[test]
 fn prepare_advances_running_motion_and_keeps_the_finished_list() -> Result<(), BlueprintError> {
     let source = r#"@fret(1)

@@ -42,7 +42,10 @@ pub(crate) struct CommitOrigins {
 }
 
 impl CommitOrigins {
-    #[cfg(any(feature = "wgpu", all(test, feature = "fret-source")))]
+    #[cfg(any(
+        feature = "wgpu",
+        all(test, any(feature = "fret-source", feature = "fret-authoring"))
+    ))]
     pub(crate) fn record(&mut self, message: MessageId<UiActionEvent>, generation: u64) {
         self.entries.insert(message, generation);
     }

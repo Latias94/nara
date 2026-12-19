@@ -570,7 +570,7 @@ pub(super) fn flush_live_edits(world: &mut World) {
     });
 }
 
-#[cfg(all(test, feature = "fret-source"))]
+#[cfg(all(test, any(feature = "fret-source", feature = "fret-authoring")))]
 impl LiveEdits {
     pub(super) fn retired_entry_count(&self, ui: UiId) -> usize {
         self.retired

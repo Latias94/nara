@@ -95,7 +95,7 @@ fn builtin_fira_is_installed_only_once_across_all_registration_paths() {
     }
 }
 
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 #[test]
 fn overlapping_font_fallback_and_measurement_match_live_and_detached() {
     use crate::test_support::metrics;

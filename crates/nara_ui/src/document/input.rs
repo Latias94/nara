@@ -210,7 +210,7 @@ impl UiDocument {
             DocumentMount::Bundle { mount, .. } => {
                 runtime.publish_with_bundles([], [&mut **mount], |_, _, _, _| {})
             }
-            #[cfg(feature = "fret-source")]
+            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
             DocumentMount::Source(mount) => runtime.publish([&mut **mount], |_, _, _, _| {}),
         }
     }

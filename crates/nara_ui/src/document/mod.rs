@@ -8,7 +8,7 @@ use fret_core::{
     paint::PaintCache,
     text::{Blob, TextLayoutCache},
 };
-#[cfg(feature = "fret-source")]
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 use fret_data::patch::MountedBlueprint;
 use fret_data::{
     DataStore,
@@ -48,7 +48,7 @@ enum DocumentMount {
         program: BundleProgram,
         mount: Box<MountedBundle>,
     },
-    #[cfg(feature = "fret-source")]
+    #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
     Source(Box<MountedBlueprint>),
 }
 
@@ -56,7 +56,7 @@ impl DocumentMount {
     fn root(&self) -> NodeId {
         match self {
             Self::Bundle { mount, .. } => mount.root(),
-            #[cfg(feature = "fret-source")]
+            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
             Self::Source(mount) => mount.root(),
         }
     }
@@ -151,7 +151,7 @@ impl UiDocument {
     }
 }
 
-#[cfg(all(test, feature = "fret-source"))]
+#[cfg(all(test, any(feature = "fret-source", feature = "fret-authoring")))]
 #[path = "../../tests/unit/document.rs"]
 mod tests;
 
