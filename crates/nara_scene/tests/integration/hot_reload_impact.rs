@@ -283,3 +283,100 @@ fn additive_only_reloads_follow_the_replacement_and_leave_unregistered_siblings_
         );
     }
 }
+
+#[test]
+fn a_queued_reload_keeps_surviving_consumers_without_targeting_the_new_main() {
+    let (mut app, scene) = setup();
+    let world = app.world_mut().unwrap();
+    let outgoing = switch_scene_sync(world, scene).unwrap();
+    let survivor = additive(world, scene);
+    world
+        .resource_mut::<SceneHotReloadCoordinator>()
+        .set_policy(survivor, RebuildInstance);
+    let candidate = SceneAsset::from_cooked(scene_bytes("new")).unwrap();
+    let event = publish(world, scene, candidate);
+    world.trigger(event);
+    let incoming = switch_scene_sync(world, scene).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(manager.main_instance(), Some(incoming));
+    assert!(manager.state(outgoing).is_none());
+    assert!(manager.state(survivor).is_none());
+    let plan = world
+        .resource::<SceneHotReloadCoordinator>()
+        .last_plan(scene)
+        .unwrap();
+    assert_eq!(
+        plan.decisions,
+        [Apply {
+            instance: survivor,
+            policy: RebuildInstance,
+        }]
+    );
+    let (replacement, _) = manager
+        .ready_instances()
+        .find(|&(id, _)| id != incoming)
+        .unwrap();
+    assert_eq!(
+        world.get::<Name>(root(world, replacement)).unwrap().as_str(),
+        "new"
+    );
+}
+
+#[test]
+fn preserver_checks_the_prepared_candidate_in_preview_and_apply() {
+    struct NeedsRoot;
+
+    impl HotReloadStatePreserver for NeedsRoot {
+        fn validate(
+            &self,
+            _: &World,
+            _: SceneInstanceId,
+            candidate: &SceneAsset,
+            _: u64,
+        ) -> Result<(), HotReloadRejection> {
+            let scene = nara_scene::cooked::CookedScene::parse(candidate.bytes()).unwrap();
+            if scene.entity_count() == 0 {
+                return Err(HotReloadRejection("missing root".into()));
+            }
+            Ok(())
+        }
+
+        fn capture(&self, _: &World, _: SceneInstanceId) -> HotReloadRestore {
+            panic!("a rejected candidate cannot capture state")
+        }
+    }
+
+    let (mut app, scene) = setup();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(SceneHotReloadPlugin::default().with_candidate(|_, _, _| {
+        let empty = SceneDocument::new("681a78dc-b6ab-4f3a-8eb6-4742d2ced237".parse().unwrap());
+        let cooked = cook_flattened_scene(&empty, &ComponentSchemaCatalog::default()).unwrap();
+        Ok(SceneAsset::from_cooked(cooked.bytes).unwrap())
+    }));
+    let instance = switch_scene_sync(world, scene).unwrap();
+    world
+        .resource_mut::<SceneHotReloadCoordinator>()
+        .set_preserver(instance, NeedsRoot);
+    let candidate = SceneAsset::from_cooked(scene_bytes("new")).unwrap();
+    let event = publish(world, scene, candidate.clone());
+    let preview = world
+        .resource::<SceneHotReloadCoordinator>()
+        .plan_hot_reload_impact(world, scene, event.version.raw(), &candidate);
+    assert_eq!(
+        preview.decisions,
+        [Rejected {
+            instance,
+            reason: "missing root".into(),
+        }]
+    );
+    world.trigger(event);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let coordinator = app.world().resource::<SceneHotReloadCoordinator>();
+    assert_eq!(coordinator.last_plan(scene), Some(&preview));
+    assert_eq!(
+        app.world().resource::<SceneManager>().main_instance(),
+        Some(instance)
+    );
+}

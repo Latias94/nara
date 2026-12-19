@@ -242,8 +242,19 @@ fn restore<T: Component + Clone + PartialEq>(
     phase: FixedRestorePhase,
     saved: &Option<T>,
 ) {
+    restore_with(row, phase, saved, T::eq);
+}
+
+fn restore_with<T: Component + Clone>(
+    row: &mut EntityWorldMut<'_>,
+    phase: FixedRestorePhase,
+    saved: &Option<T>,
+    equal: impl Fn(&T, &T) -> bool,
+) {
     match (phase, saved) {
-        (FixedRestorePhase::Write, Some(value)) if row.get::<T>() != Some(value) => {
+        (FixedRestorePhase::Write, Some(value))
+            if row.get::<T>().is_none_or(|current| !equal(current, value)) =>
+        {
             row.insert(value.clone());
         }
         (FixedRestorePhase::Prune, None) if row.contains::<T>() => {
@@ -299,7 +310,7 @@ impl Inputs {
         marker::<AudioListener2d>(row, phase, self.listener2);
         marker::<AudioListener3d>(row, phase, self.listener3);
         if player {
-            restore(row, phase, &self.player);
+            restore_with(row, phase, &self.player, AudioPlayer::same_fixed_state);
             restore(row, phase, &self.spatial2);
             restore(row, phase, &self.spatial3);
             restore(row, phase, &self.cone);

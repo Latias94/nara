@@ -921,6 +921,7 @@ impl PendingStep {
 impl nara_app::FixedCheckpoint for TimelinePlayer {
     const KEY: &'static str = "nara.timeline.v1";
     fn same_fixed_state(&self, saved: &Self) -> bool {
+        let seek = |seek: Seek| ((seek.time + 0.0).to_bits(), seek.fire_events);
         self.clock == saved.clock
             && self.timeline == saved.timeline
             && self.state == saved.state
@@ -930,7 +931,7 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
             && self.sampling == saved.sampling
             && self.revision == saved.revision
             && self.cursor == saved.cursor
-            && self.seek == saved.seek
+            && self.seek.map(seek) == saved.seek.map(seek)
             && self.error.as_ref().map(ToString::to_string)
                 == saved.error.as_ref().map(ToString::to_string)
     }

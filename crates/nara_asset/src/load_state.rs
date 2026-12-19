@@ -67,6 +67,8 @@ pub struct AssetState {
     // The latest attempt can fail or defer independently of the last publication.
     load_state: LoadState,
     published_slot: Option<AssetSlotRevision>,
+    #[cfg(feature = "runtime")]
+    pub(crate) published_source_generation: u64,
     dependencies: Vec<crate::AssetProductRef>,
     #[cfg(feature = "runtime")]
     removed_at: u64,
@@ -120,6 +122,8 @@ impl AssetState {
 #[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
 pub struct AssetStates {
     states: HashMap<AssetHandleId, AssetState>,
+    #[cfg(feature = "runtime")]
+    source_generation: u64,
 }
 
 impl AssetStates {
@@ -207,6 +211,7 @@ impl AssetStates {
             version: AssetVersion::ZERO,
             load_state: LoadState::Loading,
             published_slot: None,
+            published_source_generation: 0,
             dependencies: Vec::new(),
             removed_at: 0,
         });
@@ -230,8 +235,10 @@ impl AssetStates {
     #[cfg(feature = "runtime")]
     pub(crate) fn reset_source_outcomes(
         &mut self,
+        generation: u64,
         mut is_resident: impl FnMut(AssetHandleId) -> bool,
     ) -> Vec<AssetHandleId> {
+        self.source_generation = generation;
         let mut deferred = Vec::new();
         for (&id, state) in &mut self.states {
             if state.deferred_product().is_some() {
@@ -288,6 +295,8 @@ impl AssetStates {
                 version,
                 load_state: LoadState::Loaded,
                 published_slot: Some(slot),
+                #[cfg(feature = "runtime")]
+                published_source_generation: self.source_generation,
                 dependencies: Vec::new(),
                 #[cfg(feature = "runtime")]
                 removed_at,
@@ -302,19 +311,13 @@ impl AssetStates {
         version: AssetVersion,
         slot: AssetSlotRevision,
     ) {
-        let (dependencies, removed_at) = self.state(id).map_or((Vec::new(), 0), |state| {
-            (state.dependencies.clone(), state.removed_at)
-        });
-        self.states.insert(
-            id,
-            AssetState {
-                version,
-                load_state: LoadState::Loaded,
-                published_slot: Some(slot),
-                dependencies,
-                removed_at,
-            },
-        );
+        if let Some(state) = self.state_mut(id) {
+            state.version = version;
+            state.load_state = LoadState::Loaded;
+            state.published_slot = Some(slot);
+        } else {
+            self.set_loaded(id, version, slot);
+        }
     }
 
     pub(crate) fn set_removed(
@@ -355,6 +358,8 @@ impl AssetStates {
                 version,
                 load_state: LoadState::Removed,
                 published_slot: None,
+                #[cfg(feature = "runtime")]
+                published_source_generation: 0,
                 dependencies: Vec::new(),
                 #[cfg(feature = "runtime")]
                 removed_at,

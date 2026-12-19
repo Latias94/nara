@@ -42,7 +42,7 @@ pub type ProjectReloadCommit =
 pub struct ProjectReloadConsumer {
     pub id: u64,
     pub sources: BTreeSet<AssetId>,
-    /// Hold edits while the consumer is being replaced. If it retires, discard those edits.
+    /// Hold edits during replacement and discard them if all original consumers retire.
     pub defer: bool,
 }
 

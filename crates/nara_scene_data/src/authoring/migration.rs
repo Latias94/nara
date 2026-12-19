@@ -4,10 +4,11 @@ mod registry;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nara_core::AssetId;
+use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentSchema, ComponentSchemaCatalog,
-    ComponentTypeId, ComponentValue, SchemaChangeKind, SchemaDiff, validate_component_value,
+    ComponentTypeId, ComponentValue, SchemaChangeKind, SchemaDiff, same_representation,
+    validate_component_value,
 };
 use thiserror::Error;
 
@@ -129,6 +130,7 @@ impl MigrationPlan {
             registry,
             edits: Vec::new(),
             blocked: Vec::new(),
+            path_versions: BTreeMap::new(),
         };
         let mut candidate = documents.clone();
         for document in candidate
@@ -158,13 +160,7 @@ impl MigrationPlan {
                     .push(MigrationBlockedItem { location, error }),
             }
         }
-        for edit in &preview.edits {
-            if edit.old_path.is_some() {
-                candidate
-                    .path_versions
-                    .insert(edit.component.clone(), edit.to_version);
-            }
-        }
+        candidate.path_versions.extend(preview.path_versions);
         Self {
             original: documents.clone(),
             candidate,
@@ -224,6 +220,7 @@ struct Preview<'a> {
     registry: &'a MigrationRegistry,
     edits: Vec<MigrationEdit>,
     blocked: Vec<MigrationBlockedItem>,
+    path_versions: BTreeMap<ComponentTypeId, u32>,
 }
 
 struct OverrideReplacement {
@@ -244,9 +241,10 @@ impl Preview<'_> {
             });
             return;
         }
-        let assets = &document.assets;
-        let rows = if let Some(variant) = &mut document.variant {
-            let mut aliases = assets.clone();
+        let mut aliases;
+        let (rows, assets) = if let Some(variant) = &mut document.variant {
+            aliases = document.assets.clone();
+            let mut root = None;
             let mut base = Some(variant.base_prefab);
             let mut visited = BTreeSet::new();
             while let Some(asset) = base
@@ -259,11 +257,23 @@ impl Preview<'_> {
                         .or_insert_with(|| record.clone());
                 }
                 base = parent.variant.as_ref().map(|layer| layer.base_prefab);
+                if base.is_none() {
+                    let mut roots = parent.entities.iter().filter(|row| row.parent.is_none());
+                    root = roots
+                        .next()
+                        .filter(|_| roots.next().is_none())
+                        .map(|row| row.id);
+                }
             }
-            self.overrides(&format!("{id} variant"), &mut variant.overrides, &aliases);
-            &mut variant.added_children
+            self.overrides(
+                &format!("{id} variant"),
+                &mut variant.overrides,
+                &aliases,
+                root,
+            );
+            (&mut variant.added_children, &aliases)
         } else {
-            &mut document.entities
+            (&mut document.entities, &document.assets)
         };
         for row in rows {
             let location = format!("{id} entity {}", row.id);
@@ -271,7 +281,7 @@ impl Preview<'_> {
             if let Some(instance) = &mut row.prefab {
                 let location = format!("{location} instance");
                 self.components(&location, &mut instance.added_components, assets);
-                self.overrides(&location, &mut instance.overrides, assets);
+                self.overrides(&location, &mut instance.overrides, assets, None);
             }
         }
     }
@@ -326,18 +336,18 @@ impl Preview<'_> {
         if stored == new.version
             && let Some(value) = record.value()
         {
-            validate_component_value(new, value)?;
             if let Some(old) = source
                 && old.postcard_schema_hash() != new.postcard_schema_hash()
             {
                 let materialized = old.with_defaults(value.clone())?;
-                if materialized != *value {
+                if !same_representation(&materialized, value) {
                     return Ok(Some(SceneComponent::known(
                         stored,
                         new.with_defaults(materialized)?,
                     )));
                 }
             }
+            validate_component_value(new, value)?;
             return Ok(None);
         }
         let chain = self.registry.resolve(id, from, to)?;
@@ -356,7 +366,7 @@ impl Preview<'_> {
     }
 
     fn destination(
-        &self,
+        &mut self,
         id: &ComponentTypeId,
         path: &ComponentFieldPath,
         mut value: Option<&mut ComponentValue>,
@@ -382,6 +392,9 @@ impl Preview<'_> {
                 path: path.clone(),
             });
         }
+        if from != to {
+            self.path_versions.insert(id.clone(), to);
+        }
         Ok((target, from, to))
     }
 
@@ -390,6 +403,7 @@ impl Preview<'_> {
         scope: &str,
         overrides: &mut BTreeMap<String, RawRon>,
         assets: &Assets,
+        root: Option<EntityUuid>,
     ) {
         let mut replacements = BTreeMap::new();
         let mut paths = BTreeSet::new();
@@ -407,9 +421,18 @@ impl Preview<'_> {
                     } else {
                         replacement.target.canonical_key(self.new)
                     };
-                    if !paths.insert(replacement.target.clone())
-                        || replacements.contains_key(&target)
+                    let mut address = replacement.target.clone();
+                    if let Some(root) = root
+                        && address.child_path().is_empty()
                     {
+                        address = PrefabOverridePath::new(
+                            [root],
+                            address.component().clone(),
+                            address.field().clone(),
+                        )
+                        .expect("one root segment on a validated override path");
+                    }
+                    if !paths.insert(address) || replacements.contains_key(&target) {
                         self.blocked.push(MigrationBlockedItem {
                             location,
                             error: MigrationError::OverrideCollision(target),
@@ -455,7 +478,7 @@ impl Preview<'_> {
     }
 
     fn replacement(
-        &self,
+        &mut self,
         key: &str,
         raw: &RawRon,
         assets: &Assets,
@@ -491,7 +514,7 @@ impl Preview<'_> {
         let (field, from, to) = self.destination(id, path.field(), Some(&mut value))?;
         let target = PrefabOverridePath::new(path.child_path().iter().copied(), id.clone(), field)?;
         let replacement = if decode_override_value(&target, raw, self.new, assets)
-            .is_ok_and(|current| current == value)
+            .is_ok_and(|current| same_representation(&current, &value))
         {
             raw.clone()
         } else {

@@ -1,7 +1,7 @@
 use nara_reflect::{
     ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchema,
     ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
-    ComponentValueKind,
+    ComponentValueKind, ComponentValueShape,
 };
 use nara_scene_data::{
     PrefabConflictReason, PrefabOverrideOutcome, PrefabThreeWayConflict,
@@ -40,6 +40,7 @@ fn edit(id: u128) -> PrefabOverride {
         component: health(),
         path: Some(ComponentFieldPath::from_fields(["hp"])),
         value: ComponentValue::U64(40),
+        shape: Some(ComponentValueKind::U64.into()),
     }
 }
 
@@ -182,4 +183,68 @@ fn removed_targets_and_changed_shapes_retain_the_override() {
         );
         assert_eq!(conflict.override_value, Some(ComponentValue::U64(40)));
     }
+}
+
+#[test]
+fn optional_overrides_accept_both_presence_transitions() {
+    let shape = ComponentValueShape::optional(
+        ComponentValueShape::scalar(ComponentValueKind::U64)
+            .with_numeric_domain(nara_reflect::ComponentNumericDomain::U32),
+    );
+    let field = ComponentFieldSchema::required(
+        ComponentFieldId::new("hp"),
+        "hp",
+        ComponentFieldPath::from_fields(["hp"]),
+        shape,
+    );
+    let schema =
+        ComponentSchema::new(health(), "Health", ComponentSchemaVersion::ONE).with_fields([field]);
+    let schemas = ComponentSchemaCatalog::from_components([schema]).unwrap();
+    for (initial, raw) in [
+        (ComponentValue::Null, "Some(42)"),
+        (ComponentValue::U64(42), "None"),
+    ] {
+        let mut doc = base();
+        doc.entities[0].components.insert(
+            health(),
+            SceneComponent::known(
+                ComponentSchemaVersion::ONE,
+                ComponentValue::map([("hp", initial)]),
+            ),
+        );
+        let overrides = [("probe.Health.hp".into(), RawRon::from_ron(raw).unwrap())].into();
+        let edits = PrefabOverride::decode_all(&doc, &overrides, &schemas, &doc.assets).unwrap();
+        let report = reconcile_prefab_overrides(&doc, &doc, &edits);
+        assert_eq!(report.preserved().count(), 1, "{report}");
+    }
+}
+
+#[test]
+fn signed_zero_is_a_real_override_and_a_real_base_edit() {
+    let snapshot = |zero| {
+        let mut doc = base();
+        doc.entities[0].components.insert(
+            health(),
+            SceneComponent::known(
+                ComponentSchemaVersion::ONE,
+                ComponentValue::map([("hp", ComponentValue::f64(zero).unwrap())]),
+            ),
+        );
+        doc
+    };
+    let mut change = edit(1);
+    change.shape = Some(ComponentValueKind::F64.into());
+    change.value = ComponentValue::f64(-0.0).unwrap();
+    let old = snapshot(0.0);
+    let edits = std::slice::from_ref(&change);
+    assert_eq!(
+        reconcile_prefab_overrides(&old, &old, edits).preserved().count(),
+        1
+    );
+    change.value = ComponentValue::f64(1.0).unwrap();
+    let report = reconcile_prefab_overrides(&old, &snapshot(-0.0), &[change]);
+    assert_eq!(
+        report.conflicts().next().unwrap().reason,
+        PrefabConflictReason::BaseAndOverrideBothModified
+    );
 }

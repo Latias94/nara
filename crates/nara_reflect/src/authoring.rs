@@ -119,14 +119,19 @@ pub trait Schema: Send + Sync + Sized + 'static {
         field: &ComponentFieldSchema,
         staged: &mut Option<ComponentValue>,
     ) -> Result<PreparedFieldWrite<T>, ComponentCodecError> {
-        let Some((fields, encoded)) =
+        let Some(encoded) =
             stage_native_field(native, T::HAS_NESTED_OPTION, path, value, field, staged)?
         else {
             return Ok(None);
         };
         let id = field.id().as_str();
         let prepared = T::prepare_update_path(&encoded, path.segments(), id)?;
-        fields.insert(id.to_owned(), encoded);
+        if field.path().is_empty() {
+            // Transparent records and top-level enums encode the field as the root value.
+            *staged = Some(encoded);
+        } else if let Some(ComponentValue::Map(fields)) = staged {
+            fields.insert(id.to_owned(), encoded);
+        }
         Ok(Some(prepared))
     }
 
@@ -180,30 +185,32 @@ type PreparedFieldWrite<T> = Option<PreparedValueWrite<T>>;
 #[doc(hidden)]
 pub type PreparedValueWrite<T> = Box<dyn FnOnce(&mut T)>;
 
-type StagedField<'a> = (&'a mut BTreeMap<String, ComponentValue>, ComponentValue);
-
 // Commit to the candidate only after the native codec has prepared its write.
 #[inline(never)]
-fn stage_native_field<'a>(
+fn stage_native_field(
     native: &dyn crate::descriptors::EncodeField,
     nested: bool,
     path: &ComponentFieldPath,
     value: ComponentValue,
     field: &ComponentFieldSchema,
-    staged: &'a mut Option<ComponentValue>,
-) -> Result<Option<StagedField<'a>>, ComponentCodecError> {
+    staged: &mut Option<ComponentValue>,
+) -> Result<Option<ComponentValue>, ComponentCodecError> {
     ensure_editable(field, field.path())?;
     check_optional_nesting(nested)?;
     field.shape().path_kind(path.segments())?;
-    let ComponentValue::Map(fields) =
-        staged.get_or_insert_with(|| ComponentValue::Map(BTreeMap::new()))
-    else {
-        return Err(ComponentCodecError::Message(
-            "invalid staged field values".into(),
-        ));
+    let previous = if field.path().is_empty() {
+        staged.as_ref()
+    } else {
+        let ComponentValue::Map(fields) =
+            staged.get_or_insert_with(|| ComponentValue::Map(BTreeMap::new()))
+        else {
+            return Err(ComponentCodecError::Message(
+                "invalid staged field values".into(),
+            ));
+        };
+        fields.get(field.id().as_str())
     };
-    let id = field.id().as_str();
-    let mut encoded = match fields.get(id) {
+    let mut encoded = match previous {
         Some(value) => value.clone(),
         None => native.encode_field()?,
     };
@@ -211,7 +218,7 @@ fn stage_native_field<'a>(
         return Ok(None);
     }
     validate_field_value(field, &encoded)?;
-    Ok(Some((fields, encoded)))
+    Ok(Some(encoded))
 }
 
 fn stage_path(
@@ -226,7 +233,9 @@ fn stage_path(
     Ok(true)
 }
 
-fn same_representation(left: &ComponentValue, right: &ComponentValue) -> bool {
+/// Compares recursive authored values using the exact bit pattern of every float.
+#[must_use]
+pub fn same_representation(left: &ComponentValue, right: &ComponentValue) -> bool {
     use ComponentValue as Value;
 
     // Keep write elision consistent with the bit patterns used in schema fingerprints.

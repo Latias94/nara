@@ -516,3 +516,32 @@ fn idle_and_finished_players_skip_zone_scans_and_send_updates() {
     playback.prepare(&player, settings, &clips, None, &mixer, tick());
     assert_eq!(scans.get(), 1);
 }
+
+#[test]
+fn restoring_identical_nan_audio_settings_preserves_the_player_tick() {
+    use nara_ecs::bevy_ecs::change_detection::DetectChanges;
+
+    let mut app = nara_app::App::new();
+    app.add_plugin(crate::AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = allocate_anonymous_handle().unwrap();
+    world
+        .resource_mut::<Assets<AudioClip>>()
+        .insert(clip, impulse());
+    let mut player = AudioPlayer::new(clip).with_virtualization(VoiceVirtualization::Virtualize);
+    player.volume = f32::NAN;
+    player.pitch = f32::NAN;
+    let owner = world.spawn(player).id();
+    let tick = |world: &World| {
+        world
+            .entity(owner)
+            .get_ref::<AudioPlayer>()
+            .unwrap()
+            .last_changed()
+    };
+    let saved = app.capture_fixed_timeline().unwrap();
+    let before = tick(app.world());
+    app.world_mut().unwrap().increment_change_tick();
+    app.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(tick(app.world()), before);
+}

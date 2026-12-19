@@ -16,6 +16,19 @@ struct Fixture {
     stamp: LiveSampleStamp,
 }
 
+fn single_entity_scene(entity: nara_core::EntityUuid) -> SceneAsset {
+    let mut bytes = b"NSCN\x01\x00\x00\x00".to_vec();
+    bytes.extend(1_u32.to_le_bytes());
+    bytes.extend(0_u32.to_le_bytes());
+    bytes.extend(&blake3::hash(b"nara.nscn.schema-set.v1\0").as_bytes()[..16]);
+    bytes.extend(0_u32.to_le_bytes());
+    bytes.extend(0_u32.to_le_bytes());
+    bytes.extend(entity.as_uuid().into_bytes());
+    bytes.extend((-1_i32).to_le_bytes());
+    bytes.extend([0; 8]);
+    SceneAsset::from_cooked(bytes).unwrap()
+}
+
 impl Fixture {
     fn new(receipt_limits: LiveReceiptLimits) -> Self {
         let mut app = App::new();
@@ -23,16 +36,7 @@ impl Fixture {
             .unwrap();
         let entity: nara_core::EntityUuid = "b77b1875-a263-4fd1-b493-c73b4c69104a".parse().unwrap();
         let asset = "9f3ee4cf-9ec6-4b17-b32d-daa4b8d42a5b".parse().unwrap();
-        let mut bytes = b"NSCN\x01\x00\x00\x00".to_vec();
-        bytes.extend(1_u32.to_le_bytes());
-        bytes.extend(0_u32.to_le_bytes());
-        bytes.extend(&blake3::hash(b"nara.nscn.schema-set.v1\0").as_bytes()[..16]);
-        bytes.extend(0_u32.to_le_bytes());
-        bytes.extend(0_u32.to_le_bytes());
-        bytes.extend(entity.as_uuid().into_bytes());
-        bytes.extend((-1_i32).to_le_bytes());
-        bytes.extend([0; 8]);
-        let cooked = SceneAsset::from_cooked(bytes).unwrap();
+        let cooked = single_entity_scene(entity);
         let world = app.world_mut().unwrap();
         let instance = switch_scene_asset_sync(world, asset, &cooked).unwrap();
         let target = LiveEntityAddress { instance, entity };
@@ -165,6 +169,7 @@ fn discovers_grants_actions_caps_and_the_current_stamp_on_json() {
     let LiveBridgeResponse::Capabilities(capabilities) = decode_json(&reply).unwrap() else {
         panic!("expected capabilities");
     };
+    assert_eq!(LIVE_BRIDGE_PROTOCOL_VERSION, 2);
     assert_eq!(capabilities.protocol_version, LIVE_BRIDGE_PROTOCOL_VERSION);
     assert!(capabilities.supports_field_versions);
     assert!(capabilities.supports_atomic_multi_field_write);
@@ -641,6 +646,14 @@ fn reopening_live_does_not_replace_the_batch_session_or_limits() {
     }
 }
 
+fn empty_scene() -> SceneAsset {
+    let mut bytes = b"NSCN\x01\x00\x00\x00".to_vec();
+    bytes.extend([0; 8]);
+    bytes.extend(&blake3::hash(b"nara.nscn.schema-set.v1\0").as_bytes()[..16]);
+    bytes.extend([0; 16]);
+    SceneAsset::from_cooked(bytes).unwrap()
+}
+
 #[test]
 fn ready_can_precede_activation_and_the_startup_instance_never_rebinds() {
     let mut fixture = Fixture::new(LiveReceiptLimits::default());
@@ -663,11 +676,7 @@ fn ready_can_precede_activation_and_the_startup_instance_never_rebinds() {
     };
     assert_eq!(before.startup_document, Some(document));
     assert_eq!(before.main_scene, None);
-    let mut bytes = b"NSCN\x01\x00\x00\x00".to_vec();
-    bytes.extend([0; 8]);
-    bytes.extend(&blake3::hash(b"nara.nscn.schema-set.v1\0").as_bytes()[..16]);
-    bytes.extend([0; 16]);
-    let cooked = SceneAsset::from_cooked(bytes).unwrap();
+    let cooked = empty_scene();
     let world = fixture.app.world_mut().unwrap();
     let first = switch_scene_asset_sync(world, asset, &cooked).unwrap();
     let other = "0aebdde3-4f46-459e-be27-08f888b94f8e".parse().unwrap();
@@ -706,8 +715,8 @@ fn signed_zero_guards_are_bit_exact_in_both_directions() {
         assert_eq!(fixture.position().to_bits(), actual.to_bits());
     }
     let packed = |value| ComponentValue::List(vec![ComponentValue::PackedF32(vec![value])]);
-    assert!(!same_value(&packed(0.0), &packed(-0.0)));
-    assert!(!same_value(&packed(-0.0), &packed(0.0)));
+    assert!(!same_representation(&packed(0.0), &packed(-0.0)));
+    assert!(!same_representation(&packed(-0.0), &packed(0.0)));
 }
 
 #[cfg(feature = "postcard")]
@@ -835,4 +844,150 @@ fn json_and_postcard_share_the_same_reliable_digest_and_receipt() {
         binary_reply
     );
     assert_eq!(fixture.position(), 6.0);
+}
+
+#[test]
+fn removing_and_reinserting_a_component_invalidates_child_guards() {
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Transform2d>(RuntimeComponentPermissions::full())
+        .unwrap();
+    fixture.app.world_mut().unwrap().insert_resource(caps);
+    let (_, version) = fixture.field("translation.x");
+    let target = fixture.target;
+    let component = ComponentTypeId::new(Transform2d::COMPONENT_ID);
+    let write = |operation| FencedWrite {
+        operation,
+        expected_value: None,
+        expected_field_version: None,
+    };
+    let remove = write(RuntimeOp::RemoveComponent {
+        target,
+        component: component.clone(),
+    });
+    let insert = write(RuntimeOp::InsertComponent {
+        target,
+        component,
+        value: Transform2d::from_xy(1.0, 20.0).encode_component().unwrap(),
+    });
+    let batch = fixture.batch(1, fixture.stamp.into(), vec![remove, insert]);
+    assert_eq!(fixture.receipt(batch).committed_prefix, 2);
+    assert_eq!(fixture.field("translation.x").1, version + 2);
+    let mut stale = fixture.write(4.0, None);
+    stale.expected_field_version = Some(version);
+    let batch = fixture.atomic(2, vec![stale]);
+    assert_eq!(
+        fixture.receipt(batch).failed_op.unwrap().error,
+        LiveWriteError::StaleFieldVersion
+    );
+}
+
+#[test]
+fn atomic_transparent_root_write_validates_and_advances_its_version() {
+    use crate::RegisterSceneComponent;
+
+    #[derive(nara_ecs::Component, Schema)]
+    #[schema(crate = "nara_reflect", id = "probe.Health", version = 1, transparent)]
+    struct Health(u32);
+
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    fixture.app.register_scene_component::<Health>().unwrap();
+    fixture
+        .app
+        .register_runtime_access::<Health>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    let world = fixture.app.world_mut().unwrap();
+    let target = fixture.target;
+    let entity = resolve(world, target).unwrap();
+    world.entity_mut(entity).insert(Health(5));
+    let write = |value| FencedWrite {
+        operation: RuntimeOp::WriteField {
+            target,
+            component: ComponentTypeId::new(Health::COMPONENT_ID),
+            path: ComponentFieldPath::empty(),
+            value: ComponentValue::U64(value),
+        },
+        expected_value: None,
+        expected_field_version: Some(0),
+    };
+    let first = fixture.atomic(1, vec![write(8)]);
+    assert_eq!(fixture.receipt(first).committed_prefix, 1);
+    let stale = fixture.batch(2, fixture.stamp.into(), vec![write(9)]);
+    assert_eq!(
+        fixture.receipt(stale).failed_op.unwrap().error,
+        LiveWriteError::StaleFieldVersion
+    );
+    assert_eq!(fixture.app.world().get::<Health>(entity).unwrap().0, 8);
+}
+
+#[test]
+fn retiring_an_instance_discards_only_its_field_versions() {
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let first = fixture.batch(1, fixture.stamp.into(), vec![fixture.write(2.0, None)]);
+    assert_eq!(fixture.receipt(first).committed_prefix, 1);
+    let world = fixture.app.world_mut().unwrap();
+    let other = "0aebdde3-4f46-459e-be27-08f888b94f8e".parse().unwrap();
+    let cooked = single_entity_scene(fixture.target.entity);
+    let additive = crate::instantiate_scene_asset_sync(world, other, &cooked, Default::default())
+        .unwrap()
+        .instance;
+    fixture.target.instance = additive;
+    let entity = resolve(world, fixture.target).unwrap();
+    world.entity_mut(entity).insert(Transform2d::IDENTITY);
+    let second = fixture.atomic(2, vec![fixture.write(3.0, None)]);
+    assert_eq!(fixture.receipt(second).committed_prefix, 1);
+    let world = fixture.app.world_mut().unwrap();
+    assert_eq!(world.resource::<FieldVersions>().0.len(), 2);
+    switch_scene_asset_sync(world, other, &empty_scene()).unwrap();
+    assert_eq!(world.resource::<FieldVersions>().0.len(), 1);
+    assert_eq!(fixture.field("translation.x").1, 1);
+}
+
+#[test]
+fn atomic_enum_root_replacement_invalidates_an_existing_variant_field() {
+    use crate::RegisterSceneComponent;
+
+    #[derive(nara_ecs::Component, Schema)]
+    #[schema(crate = "nara_reflect", id = "probe.State", version = 1)]
+    enum State {
+        #[schema(discriminant = 1)]
+        Active { hp: u32 },
+        #[schema(discriminant = 2)]
+        Sleeping,
+    }
+
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    fixture.app.register_scene_component::<State>().unwrap();
+    fixture
+        .app
+        .register_runtime_access::<State>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    let world = fixture.app.world_mut().unwrap();
+    let target = fixture.target;
+    let entity = resolve(world, target).unwrap();
+    world.entity_mut(entity).insert(State::Active { hp: 1 });
+    let write = |path, value| FencedWrite {
+        operation: RuntimeOp::WriteField {
+            target,
+            component: ComponentTypeId::new(State::COMPONENT_ID),
+            path,
+            value,
+        },
+        expected_value: None,
+        expected_field_version: Some(0),
+    };
+    let updated = State::Active { hp: 2 }.encode_component().unwrap();
+    let root = write(ComponentFieldPath::empty(), updated);
+    let batch = fixture.atomic(1, vec![root]);
+    assert_eq!(fixture.receipt(batch).committed_prefix, 1);
+    let child = write("#Active.hp".parse().unwrap(), ComponentValue::U64(3));
+    let batch = fixture.atomic(2, vec![child]);
+    assert_eq!(
+        fixture.receipt(batch).failed_op.unwrap().error,
+        LiveWriteError::StaleFieldVersion
+    );
+    assert!(matches!(
+        fixture.app.world().get::<State>(entity),
+        Some(State::Active { hp: 2 })
+    ));
 }

@@ -752,7 +752,7 @@ fn json_pages_and_transforms_use_the_canonical_request_and_response_fields() {
     let world = fixture.world();
     world.entity_mut(first_entity).insert(Transform2d::IDENTITY);
     let mut request = json!({
-        "protocol_version": 1,
+        "protocol_version": RUNTIME_BRIDGE_PROTOCOL_VERSION,
         "session": session,
         "operations": [
             {"list_entities": { "required_components": [], "limit": 1 }},

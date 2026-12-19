@@ -163,3 +163,25 @@ fn constraints_and_wire_order_are_not_display_edits() {
     assert!(changed.requires_binary_recook());
     assert!(changed.has_same_version_default_drift());
 }
+
+#[test]
+fn enum_payload_signed_zero_drift_survives_a_simultaneous_constraint_change() {
+    let schema = |zero, required| {
+        let mut member = ComponentShapeMember::new("amount", Kind::F64);
+        member.default_value = Some(ComponentValue::f64(zero).unwrap());
+        let shape = Shape::enum_variants([ComponentEnumVariant {
+            name: "Active".into(),
+            discriminant: 0,
+            payload: Some(Shape::record_members([member])),
+        }]);
+        let mut state = field("state", shape);
+        state.required = required;
+        health(25).with_fields([state])
+    };
+    let changes = diff(schema(0.0, true), schema(-0.0, false));
+    assert!(changes.same_version_default_drifts().any(|change| matches!(
+        change,
+        Change::SameVersionDefaultDrift { field_path, postcard_hash_changed: true, .. }
+            if field_path == "state#Active.amount"
+    )));
+}

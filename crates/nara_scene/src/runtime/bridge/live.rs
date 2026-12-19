@@ -10,6 +10,7 @@ use nara_ecs::{Messages, Resource, bevy_ecs::message::MessageCursor};
 use nara_reflect::{
     RuntimeAccessError::*,
     runtime_wire::{decode_json_seed, encode_json_to_writer},
+    same_representation,
 };
 use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use thiserror::Error;
@@ -27,7 +28,7 @@ use super::{
     resolve, revision, wire,
 };
 
-pub const LIVE_BRIDGE_PROTOCOL_VERSION: u32 = 1;
+pub const LIVE_BRIDGE_PROTOCOL_VERSION: u32 = 2;
 const MAX_CALLERS: usize = 64;
 // Postcard stores numbers in binary and strings without JSON escaping.
 const MAX_CANONICAL_BYTES: usize = 16 * MAX_RUNTIME_BRIDGE_REQUEST_BYTES;
@@ -440,6 +441,12 @@ struct FieldVersionKey {
 #[derive(Default, Resource)]
 struct FieldVersions(BTreeMap<FieldVersionKey, u64>);
 
+pub(crate) fn retire_instance(world: &mut World, instance: SceneInstanceId) {
+    if let Some(mut versions) = world.get_resource_mut::<FieldVersions>() {
+        versions.0.retain(|key, _| key.target.instance != instance);
+    }
+}
+
 impl FieldVersionKey {
     fn version(&self, world: &World) -> u64 {
         let versions = &world.resource::<FieldVersions>().0;
@@ -454,7 +461,7 @@ impl FieldVersionKey {
                     && key.path.segments().starts_with(segments)
             })
             .fold(0_u64, |sum, (_, count)| sum.saturating_add(*count));
-        for depth in 1..segments.len() {
+        for depth in 0..segments.len() {
             let parent = Self {
                 target: self.target,
                 component: self.component.clone(),
@@ -477,7 +484,7 @@ impl FieldVersionKey {
             return Err(LiveWriteError::StaleFieldVersion);
         }
         if let Some(expected) = expected_value
-            && !same_value(
+            && !same_representation(
                 &read_field(world, self.target, &self.component, &self.path)?,
                 expected,
             )
@@ -972,38 +979,6 @@ fn apply_write(
         }),
         _ => true,
     })
-}
-
-fn same_value(left: &ComponentValue, right: &ComponentValue) -> bool {
-    match (left, right) {
-        (ComponentValue::F64(left), ComponentValue::F64(right)) => {
-            left.get().to_bits() == right.get().to_bits()
-        }
-        (ComponentValue::PackedF32(left), ComponentValue::PackedF32(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| left.to_bits() == right.to_bits())
-        }
-        (ComponentValue::List(left), ComponentValue::List(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| same_value(left, right))
-        }
-        (ComponentValue::Map(left), ComponentValue::Map(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|((left_key, left), (right_key, right))| {
-                        left_key == right_key && same_value(left, right)
-                    })
-        }
-        _ => left == right,
-    }
 }
 
 pub fn execute_live_bridge_json(

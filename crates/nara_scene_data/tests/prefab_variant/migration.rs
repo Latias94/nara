@@ -251,3 +251,179 @@ fn colliding_destination_keys_never_replace_an_existing_override() {
         2
     );
 }
+
+fn float_catalog(version: u32) -> ComponentSchemaCatalog {
+    let field = ComponentFieldSchema::required(
+        ComponentFieldId::new("hp"),
+        "hp",
+        ComponentFieldPath::from_fields(["hp"]),
+        ComponentValueKind::F64,
+    );
+    let schema = ComponentSchema::new(health(), "Health", ComponentSchemaVersion(version))
+        .with_fields([field]);
+    ComponentSchemaCatalog::from_components([schema]).unwrap()
+}
+
+#[test]
+fn signed_zero_edit_invalidates_a_migration_preview() {
+    let catalog = float_catalog(1);
+    let mut docs = MigrationDocumentSet {
+        documents: vec![base()],
+        ..Default::default()
+    };
+    let record = |zero| {
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([("hp", ComponentValue::f64(zero).unwrap())]),
+        )
+    };
+    docs.documents[0].entities[0]
+        .components
+        .insert(health(), record(0.0));
+    let plan = MigrationPlan::preview(&docs, &catalog, &catalog, &MigrationRegistry::new());
+    docs.documents[0].entities[0]
+        .components
+        .insert(health(), record(-0.0));
+    assert!(matches!(
+        plan.apply(&mut docs),
+        Err(MigrationError::StalePlan)
+    ));
+}
+
+#[test]
+fn override_transform_keeps_the_sign_of_zero() {
+    let mut docs = sources();
+    docs.prefabs.remove(&asset(1));
+    docs.prefabs
+        .get_mut(&asset(2))
+        .unwrap()
+        .variant
+        .as_mut()
+        .unwrap()
+        .overrides
+        .insert("probe.Health.hp".into(), RawRon::from_ron("0.0").unwrap());
+    let mut registry = MigrationRegistry::new();
+    registry
+        .register(health(), 1, 2, copy_value)
+        .with_field_transform("hp".parse().unwrap(), "hp".parse().unwrap(), |_, _| {
+            Ok(ComponentValue::f64(-0.0).unwrap())
+        });
+    let plan = MigrationPlan::preview(&docs, &float_catalog(1), &float_catalog(2), &registry);
+    plan.apply(&mut docs).unwrap();
+    let layer = docs.prefabs[&asset(2)].variant.as_ref().unwrap();
+    let value = layer.overrides["probe.Health.hp"].as_ron();
+    assert_eq!(value.parse::<f64>().unwrap().to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn unchanged_paths_still_advance_past_the_migration_step() {
+    let mut docs = sources();
+    docs.prefabs.remove(&asset(1));
+    let old = catalog(1, "hp", 25);
+    let new = catalog(2, "hp", 25);
+    let mut registry = MigrationRegistry::new();
+    registry.register(health(), 1, 2, copy_value);
+    for track_only in [false, true] {
+        let mut input = docs.clone();
+        if track_only {
+            input.prefabs.clear();
+        } else {
+            input.animation_tracks.clear();
+        }
+        let plan = MigrationPlan::preview(&input, &old, &new, &registry);
+        plan.apply(&mut input).unwrap();
+        assert_eq!(input.path_versions[&health()], 2);
+        let again = MigrationPlan::preview(&input, &old, &new, &MigrationRegistry::new());
+        assert!(again.blocked_items().is_empty());
+    }
+}
+
+#[test]
+fn removing_a_default_materializes_sparse_known_values_before_validation() {
+    let old = catalog(1, "hp", 25);
+    let mut schema = old.components()[0].clone();
+    schema.fields[0].default_value = None;
+    let new = ComponentSchemaCatalog::from_components([schema]).unwrap();
+    let mut source = base();
+    source.entities[0].components.insert(
+        health(),
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::Map(Default::default()),
+        ),
+    );
+    let mut docs = MigrationDocumentSet {
+        documents: vec![source],
+        ..Default::default()
+    };
+    let plan = MigrationPlan::preview(&docs, &old, &new, &MigrationRegistry::new());
+    plan.apply(&mut docs).unwrap();
+    let value = docs.documents[0].entities[0].components[&health()]
+        .value()
+        .unwrap();
+    assert_eq!(value.get("hp"), Some(&ComponentValue::U64(25)));
+}
+
+#[test]
+fn variant_added_instance_can_use_inherited_asset_aliases() {
+    let field = ComponentFieldSchema::required(
+        ComponentFieldId::new("icon"),
+        "icon",
+        ComponentFieldPath::from_fields(["icon"]),
+        ComponentValueKind::AssetRef,
+    );
+    let schema =
+        ComponentSchema::new(health(), "Health", ComponentSchemaVersion::ONE).with_fields([field]);
+    let catalog = ComponentSchemaCatalog::from_components([schema]).unwrap();
+    let mut parent = base();
+    parent.assets.insert(
+        "icon".into(),
+        nara_scene_data::authoring::SceneAssetRecord {
+            id: asset(4),
+            hint: nara_core::vfs::VfsPath::new("icon.png").unwrap(),
+        },
+    );
+    let mut nested = PrefabInstance::new(asset(3));
+    nested.overrides.insert(
+        "probe.Health.icon".into(),
+        RawRon::from_ron(r#""@icon""#).unwrap(),
+    );
+    let mut child = SceneEntity::new(entity(5), "Mount");
+    child.parent = Some(entity(1));
+    child.prefab = Some(nested);
+    let mut variant = layer(2, 1);
+    variant.variant.as_mut().unwrap().added_children.push(child);
+    let docs = MigrationDocumentSet {
+        prefabs: [(asset(1), parent), (asset(2), variant)].into(),
+        ..Default::default()
+    };
+    let plan = MigrationPlan::preview(&docs, &catalog, &catalog, &MigrationRegistry::new());
+    assert!(
+        plan.blocked_items().is_empty(),
+        "{:?}",
+        plan.blocked_items()
+    );
+}
+
+#[test]
+fn explicit_and_implicit_variant_root_overrides_collide() {
+    let mut docs = sources();
+    let catalog = catalog(1, "hp", 25);
+    docs.prefabs
+        .get_mut(&asset(2))
+        .unwrap()
+        .variant
+        .as_mut()
+        .unwrap()
+        .overrides
+        .insert(
+            format!("child:{}/probe.Health.hp", entity(1)),
+            RawRon::from_ron("55").unwrap(),
+        );
+    let plan = MigrationPlan::preview(&docs, &catalog, &catalog, &MigrationRegistry::new());
+    assert!(
+        plan.blocked_items()
+            .iter()
+            .any(|item| matches!(item.error, MigrationError::OverrideCollision(_)))
+    );
+}
