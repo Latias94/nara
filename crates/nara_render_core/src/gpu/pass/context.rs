@@ -55,6 +55,25 @@ pub struct RenderPassContext<'a> {
 }
 
 impl<'a> RenderPassContext<'a> {
+    /// Check the actual output attachment and device before consuming a prepared overlay.
+    /// A manual CPU capture without a submission binds to the device on its first use.
+    pub fn accepts_overlay<T>(
+        &self,
+        frozen: &crate::FrozenFeatureFrame<T>,
+        packet: &RenderFramePacket,
+    ) -> bool {
+        let extent = self.target.extent;
+        let epoch = if frozen.gpu_epoch() == 0 && packet.gpu_epoch().is_none() {
+            0
+        } else {
+            self.epoch.get()
+        };
+        frozen.is_valid_for([extent.width, extent.height], epoch)
+            && packet.matches_prepared(self.frame)
+            && (frozen.presentation_stamp() == 0
+                || packet.presentation_stamp() == self.frame.presentation_stamp())
+    }
+
     pub fn new(
         gpu: &'a GpuContext,
         encoder: &'a mut wgpu::CommandEncoder,

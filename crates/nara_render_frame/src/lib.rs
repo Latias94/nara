@@ -11,6 +11,7 @@ pub mod debug_draw;
 mod error;
 #[cfg(feature = "runtime")]
 pub mod frame;
+mod frozen;
 pub mod graph;
 #[cfg(feature = "image")]
 pub mod image;
@@ -61,7 +62,7 @@ pub use canvas::{WorldCanvas, WorldCanvasFrame};
 #[cfg(feature = "debug-draw")]
 pub use debug_draw::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw2d, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers,
-    DebugDrawPlugin, DeveloperDebugGeometry,
+    DebugDrawPlugin, DebugDrawSnapshot, DeveloperDebugGeometry, FrozenDebugDrawFrame,
 };
 #[cfg(feature = "runtime")]
 pub use error::RenderFramePacketError;
@@ -72,6 +73,7 @@ pub use frame::{
     RenderPresentationStamp, RenderTargetDependency, build_image_render_frame_packet,
     build_render_frame_packet, build_render_frame_packet_with_world_canvas,
 };
+pub use frozen::{FrozenFeatureFrame, FrozenTargetOutcome, TargetInvalidationReason};
 pub use nara_asset::RenderImage2d;
 pub use nara_core::{Color, Extent2d, RenderLayerMask, ViewportRect};
 pub use prepare::{

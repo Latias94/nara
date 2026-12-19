@@ -21,6 +21,19 @@ fn project(bytes: &[u8]) -> tempfile::TempDir {
     directory
 }
 
+#[cfg(feature = "hot-reload")]
+impl RuntimeAssetSource {
+    pub(crate) fn project_import(
+        &self,
+        reference: AssetProductRef,
+    ) -> Result<Option<Arc<super::ProjectImport>>, crate::AssetLoadError> {
+        match &self.import_project {
+            Some(project) => project.imported(reference, &project.database()),
+            None => Ok(None),
+        }
+    }
+}
+
 #[test]
 fn loading_releases_the_slot_mutex_and_dropping_the_leader_allows_a_retry() {
     let slot = super::ImportSlot::default();

@@ -59,7 +59,7 @@ mod reflections;
 mod scene;
 pub use scene::ViewVisibility;
 mod selection;
-pub use selection::SelectionMask3dPass;
+pub use selection::{SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d};
 mod schedule;
 mod shadow_pass;
 mod shadows;

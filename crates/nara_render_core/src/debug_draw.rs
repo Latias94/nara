@@ -12,7 +12,7 @@ use nara_app::{App, Plugin, PluginDeclaration, PluginError};
 
 pub use nara_render_frame::debug_draw::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw2d, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers,
-    DebugLines, DeveloperDebugGeometry, Line,
+    DebugDrawSnapshot, DebugLines, DeveloperDebugGeometry, FrozenDebugDrawFrame, Line,
 };
 #[cfg(feature = "wgpu")]
 pub use pass::DebugDrawPass;

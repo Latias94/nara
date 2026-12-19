@@ -193,7 +193,16 @@ fn attached_lines_use_each_views_entity_transform() {
         pixels,
         [[-0.75, 0.0], [-0.75, 0.5], [0.75, 0.0], [0.75, 0.5]]
     );
+    let frozen = super::DebugDrawSnapshot::extract(&world, &frame, 9);
     world.despawn(entity);
+    pass.prepare_frozen(frozen);
+    assert_eq!(
+        pass.vertices
+            .iter()
+            .map(|vertex| vertex.position)
+            .collect::<Vec<_>>(),
+        pixels
+    );
     pass.prepare(&world, &frame);
     assert!(pass.vertices.is_empty());
 }

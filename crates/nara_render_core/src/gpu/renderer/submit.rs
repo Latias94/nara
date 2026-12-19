@@ -208,7 +208,8 @@ impl Renderer {
                     submission_id,
                     crate::frame::PresentationEpoch::new(Arc::downgrade(
                         context.unavailable_signal(),
-                    )),
+                    ))
+                    .with_gpu_epoch(context.epoch().nonzero()),
                 );
                 (frame, target)
             })

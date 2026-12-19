@@ -99,7 +99,7 @@ pub use debug_draw::DebugDrawPass;
 #[cfg(feature = "debug-draw")]
 pub use debug_draw::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw2d, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers,
-    DebugDrawPlugin, DeveloperDebugGeometry,
+    DebugDrawPlugin, DebugDrawSnapshot, DeveloperDebugGeometry, FrozenDebugDrawFrame,
 };
 #[cfg(feature = "wgpu")]
 pub use frame::RenderFramePacketExt;
@@ -123,9 +123,10 @@ pub use nara_render_frame::{
     viewport_physical_to_clip,
 };
 pub use nara_render_frame::{
-    DisplayMapping2d, DisplayRect, DisplaySampling, DisplayScale, Extent2d, RenderImage2d,
-    RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
-    RenderViewId, ViewportRect,
+    DisplayMapping2d, DisplayRect, DisplaySampling, DisplayScale, Extent2d, FrozenFeatureFrame,
+    FrozenTargetOutcome, RenderImage2d, RenderResourceContentHash, RenderResourceKey,
+    RenderResourceKind, RenderResourceSnapshot, RenderViewId, TargetInvalidationReason,
+    ViewportRect,
 };
 #[cfg(feature = "runtime")]
 pub use runtime::{ClearColor, RENDER_PLUGIN_DECLARATION, RENDER_PLUGIN_ID, RenderPlugin, plugin};

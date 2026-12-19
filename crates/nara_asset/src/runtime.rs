@@ -14,13 +14,6 @@ use nara_ecs::{
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 
-#[cfg(all(
-    test,
-    feature = "authoring",
-    feature = "hot-reload",
-    any(unix, windows)
-))]
-use crate::LoadState;
 use crate::{
     ASSET_PLUGIN_ID, Asset, AssetDependencyEdge, AssetError, AssetEventKind, AssetEvents,
     AssetHandleId, AssetPathError, AssetProductRef, AssetServer, AssetSlotRevision,
@@ -36,13 +29,6 @@ mod project_reload;
 use loader::{LoadOutcome, RegisteredLoader};
 pub use loader::{prepare_asset, prepare_asset_product};
 use pending::{already_settled, load_sync};
-#[cfg(all(
-    test,
-    feature = "authoring",
-    feature = "hot-reload",
-    any(unix, windows)
-))]
-use project_reload::refresh_project_import;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub use project_reload::{
     AssetReloaded, ProjectReloadBatch, ProjectReloadCommit, ProjectReloadConsumer,

@@ -415,17 +415,6 @@ impl RuntimeAssetSource {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn project_import(
-        &self,
-        reference: AssetProductRef,
-    ) -> Result<Option<Arc<ProjectImport>>, AssetLoadError> {
-        match &self.import_project {
-            Some(project) => project.imported(reference, &project.database()),
-            None => Ok(None),
-        }
-    }
-
     pub(crate) fn project_read(
         &self,
         reference: AssetProductRef,
