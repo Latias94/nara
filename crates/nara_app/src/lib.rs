@@ -100,6 +100,10 @@ pub mod prelude {
     pub use crate::clocks::{
         ClockGroupId, HitstopTimer, SimulationClock, SimulationClocks, advance_simulation_clocks,
     };
+    #[cfg(feature = "tasks")]
+    pub use crate::tasks::{
+        CancellationToken, CompletedTask, ScopedTaskQueue, TaskId, TaskPoolKind,
+    };
     pub use crate::{
         App, AppExit, AppExitRequests, ComputedStates, CoreStage,
         CoreStage::{First, FixedUpdate, Last, PostUpdate, PreUpdate, Update},
