@@ -64,12 +64,20 @@ impl ContactGeometry {
 impl PhysicsWorld2d {
     /// Returns active solid contacts and sensor overlaps in identity order.
     pub fn contacts_with(&self, entity: Entity) -> Vec<ContactPair<Vec2>> {
+        let mut contacts = Vec::new();
+        self.contacts_with_into(entity, &mut contacts);
+        contacts
+    }
+
+    /// Reuse caller-owned storage for repeated contact queries in identity order.
+    pub fn contacts_with_into(&self, entity: Entity, contacts: &mut Vec<ContactPair<Vec2>>) {
+        contacts.clear();
         let Some(collider) = self
             .bodies
             .get(&entity)
             .and_then(|body| body.collider.as_ref())
         else {
-            return Vec::new();
+            return;
         };
         let handle = collider.handle;
         let solids = self
@@ -90,7 +98,7 @@ impl PhysicsWorld2d {
                 let geometry = ContactGeometry::read(&self.native.colliders, first, second, None);
                 self.contact_pair(first, second, true, geometry)
             });
-        let mut contacts: Vec<_> = solids.chain(sensors).collect();
+        contacts.extend(solids.chain(sensors));
         contacts.sort_unstable_by_key(|pair| {
             (
                 self.body_order_key(pair.a),
@@ -98,7 +106,6 @@ impl PhysicsWorld2d {
                 pair.is_sensor,
             )
         });
-        contacts
     }
 
     fn contact_pair(

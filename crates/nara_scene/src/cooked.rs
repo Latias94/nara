@@ -348,6 +348,26 @@ impl PreparedScene<'_> {
     }
 
     #[cfg(feature = "runtime")]
+    pub(crate) fn override_component<T: Component>(
+        &mut self,
+        slot: usize,
+        component: T,
+    ) -> Result<(), T> {
+        let Some(rows) = self
+            .columns
+            .iter_mut()
+            .find_map(|column| column.typed_rows_mut::<T>())
+        else {
+            return Err(component);
+        };
+        match rows.binary_search_by_key(&slot, |row| row.0) {
+            Ok(index) => rows[index].1 = component,
+            Err(index) => rows.insert(index, (slot, component)),
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "runtime")]
     pub(crate) fn map_root_components<T: nara_ecs::Component + nara_reflect::Schema>(
         &mut self,
         mut map: impl FnMut(Option<T>) -> T,

@@ -16,6 +16,50 @@ pub trait States: Clone + Debug + Eq + Hash + Send + Sync + 'static {}
 
 impl<S: Clone + Debug + Eq + Hash + Send + Sync + 'static> States for S {}
 
+/// Required inputs to a derived state. Use `State<S>` for one value or a tuple
+/// of state types for multiple values. Missing inputs deactivate the result.
+pub trait StateSet {
+    type Values;
+    fn sources() -> Vec<TypeId>;
+    fn read(world: &World) -> Option<Self::Values>;
+}
+
+impl<S: States> StateSet for State<S> {
+    type Values = S;
+    fn sources() -> Vec<TypeId> {
+        vec![TypeId::of::<S>()]
+    }
+    fn read(world: &World) -> Option<S> {
+        Some(world.get_resource::<Self>()?.0.clone())
+    }
+}
+
+macro_rules! state_set {
+    ($($s:ident),+) => {
+        impl<$($s: States),+> StateSet for ($($s,)+) {
+            type Values = Self;
+            fn sources() -> Vec<TypeId> { vec![$(TypeId::of::<$s>()),+] }
+            fn read(world: &World) -> Option<Self> { Some(($(State::<$s>::read(world)?,)+)) }
+        }
+    };
+}
+state_set!(A);
+state_set!(A, B);
+state_set!(A, B, C);
+state_set!(A, B, C, D);
+
+/// A mutable state scoped to its sources. The initial value is used only on entry.
+pub trait SubStates: States {
+    type SourceStates: StateSet;
+    fn should_exist(sources: <Self::SourceStates as StateSet>::Values) -> Option<Self>;
+}
+
+/// A read-only state. Its driver never installs or consumes a NextState resource.
+pub trait ComputedStates: States {
+    type SourceStates: StateSet;
+    fn compute(sources: <Self::SourceStates as StateSet>::Values) -> Option<Self>;
+}
+
 /// Despawn this entity and its linked descendants after a successful OnExit schedule.
 #[derive(Component, Clone, Debug, PartialEq, Eq)]
 pub struct DespawnOnExit<S: States>(pub S);
@@ -105,7 +149,7 @@ pub(crate) enum StateCadence {
 }
 
 trait PendingTransition {
-    fn apply(self: Box<Self>, app: &mut App) -> Result<(), AppRunError>;
+    fn apply(self: Box<Self>, app: &mut App) -> Result<bool, AppRunError>;
     fn restore(self: Box<Self>, world: &mut World);
 }
 
@@ -116,6 +160,9 @@ pub(crate) struct StateDriver {
     state_type: TypeId,
     cadence: StateCadence,
     schedule_types: [TypeId; 2],
+    sources: Vec<usize>,
+    changed: bool,
+    derive: Option<DeriveState>,
     enter_initial: fn(&mut App) -> Result<(), AppRunError>,
     snapshot_pending: fn(&mut World) -> Option<Box<dyn PendingTransition>>,
 }
@@ -148,7 +195,11 @@ impl App {
     /// An existing state keeps its value, queued change, and cadence.
     pub fn init_state<S: States + Default>(&mut self) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        if !self.world.contains_resource::<State<S>>() {
+        if !self
+            .state_drivers
+            .iter()
+            .any(|d| d.state_type == TypeId::of::<S>())
+        {
             self.install_state(S::default(), StateCadence::Frame)?;
         }
         Ok(self)
@@ -157,7 +208,11 @@ impl App {
     /// Installs `S::default()` at fixed cadence if this state type is uninitialized.
     pub fn init_fixed_state<S: States + Default>(&mut self) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        if !self.world.contains_resource::<State<S>>() {
+        if !self
+            .state_drivers
+            .iter()
+            .any(|d| d.state_type == TypeId::of::<S>())
+        {
             self.install_state(S::default(), StateCadence::Fixed)?;
         }
         Ok(self)
@@ -193,58 +248,197 @@ impl App {
             .iter()
             .find(|driver| driver.state_type == state_type)
         {
+            if driver.derive.is_some() {
+                return Err(invalid_registration::<S>("cannot replace a derived state"));
+            }
             if driver.cadence != cadence {
                 return Err(PluginError::StateCadenceConflict {
                     state: type_name::<S>(),
                 });
             }
         } else {
-            let driver = StateDriver {
-                checkpoint: (cadence == StateCadence::Fixed)
-                    .then_some(crate::fixed_checkpoint::capture_state::<S>),
-                state_type,
-                cadence,
-                schedule_types: [TypeId::of::<OnEnter<S>>(), TypeId::of::<OnExit<S>>()],
-                enter_initial: enter_initial::<S>,
-                snapshot_pending: snapshot_pending::<S>,
-            };
-            for (label, execution) in &mut self.schedule_execution {
-                if driver.owns_schedule_type((**label).type_id()) {
-                    execution.mark_lifecycle();
-                }
-            }
-            self.state_drivers.push(driver);
+            self.register_driver::<S>(cadence, Vec::new(), None, true);
         }
         self.world.insert_resource(State(initial));
         self.world.insert_resource(NextState::<S>::default());
         Ok(())
     }
 
+    /// Register after all sources. Sub-state requests use fixed ticks if any source is fixed.
+    pub fn add_sub_state<S: SubStates>(&mut self) -> Result<&mut Self, PluginError> {
+        self.register_derived::<S, S::SourceStates>(
+            |app| {
+                let initial = S::SourceStates::read(&app.world).and_then(S::should_exist);
+                if initial.is_some() && app.world.contains_resource::<State<S>>() {
+                    return Ok(false);
+                }
+                publish(app, initial, true)
+            },
+            true,
+        )
+    }
+
+    /// Register after all sources. Recompute once per boundary with changed inputs.
+    pub fn add_computed_state<S: ComputedStates>(&mut self) -> Result<&mut Self, PluginError> {
+        self.register_derived::<S, S::SourceStates>(
+            |app| {
+                let value = S::SourceStates::read(&app.world).and_then(S::compute);
+                publish(app, value, false)
+            },
+            false,
+        )
+    }
+
+    fn register_derived<S: States, T: StateSet>(
+        &mut self,
+        derive: DeriveState,
+        mutable: bool,
+    ) -> Result<&mut Self, PluginError> {
+        self.check_configuration()?;
+        if self
+            .state_drivers
+            .iter()
+            .any(|d| d.state_type == TypeId::of::<S>())
+        {
+            return Err(invalid_registration::<S>("state already registered"));
+        }
+        let mut sources = Vec::new();
+        let mut cadence = StateCadence::Frame;
+        for source in T::sources() {
+            let index = self
+                .state_drivers
+                .iter()
+                .position(|d| d.state_type == source)
+                .ok_or_else(|| invalid_registration::<S>("register all source states first"))?;
+            if self.state_drivers[index].cadence == StateCadence::Fixed {
+                cadence = StateCadence::Fixed;
+            }
+            sources.push(index);
+        }
+        self.world.remove_resource::<NextState<S>>();
+        self.register_driver::<S>(cadence, sources, Some(derive), mutable);
+        Ok(self)
+    }
+
+    fn register_driver<S: States>(
+        &mut self,
+        cadence: StateCadence,
+        sources: Vec<usize>,
+        derive: Option<DeriveState>,
+        mutable: bool,
+    ) {
+        let driver = StateDriver {
+            checkpoint: (cadence == StateCadence::Fixed)
+                .then_some(crate::fixed_checkpoint::capture_state::<S>),
+            state_type: TypeId::of::<S>(),
+            cadence,
+            sources,
+            derive,
+            changed: false,
+            schedule_types: [TypeId::of::<OnEnter<S>>(), TypeId::of::<OnExit<S>>()],
+            enter_initial: enter_initial::<S>,
+            snapshot_pending: if mutable {
+                snapshot_pending::<S>
+            } else {
+                |_| None
+            },
+        };
+        for (label, execution) in &mut self.schedule_execution {
+            if driver.owns_schedule_type((**label).type_id()) {
+                execution.mark_lifecycle();
+            }
+        }
+        self.state_drivers.push(driver);
+    }
+
     pub(crate) fn enter_initial_states(&mut self) -> Result<(), AppRunError> {
         for index in 0..self.state_drivers.len() {
-            (self.state_drivers[index].enter_initial)(self)?;
+            if let Some(derive) = self.state_drivers[index].derive {
+                derive(self)?;
+            } else {
+                (self.state_drivers[index].enter_initial)(self)?;
+            }
         }
         Ok(())
     }
 
     pub(crate) fn transition_states(&mut self, cadence: StateCadence) -> Result<(), AppRunError> {
-        let pending: Vec<_> = self
-            .state_drivers
-            .iter()
-            .filter(|driver| driver.cadence == cadence)
-            .filter_map(|driver| (driver.snapshot_pending)(&mut self.world))
-            .collect();
-        let mut pending = pending.into_iter();
-        while let Some(change) = pending.next() {
-            if let Err(error) = change.apply(self) {
-                for unattempted in pending {
-                    unattempted.restore(&mut self.world);
+        // Snapshot only real requests. Lifecycle hooks cannot enqueue work for this pass.
+        let mut pending = Vec::new();
+        for (index, driver) in self.state_drivers.iter_mut().enumerate().rev() {
+            driver.changed = false;
+            if driver.cadence == cadence
+                && let Some(change) = (driver.snapshot_pending)(&mut self.world)
+            {
+                pending.push((index, change));
+            }
+        }
+        for index in 0..self.state_drivers.len() {
+            let driver = &self.state_drivers[index];
+            let refresh = driver.derive.filter(|_| {
+                driver
+                    .sources
+                    .iter()
+                    .any(|&i| self.state_drivers[i].changed)
+            });
+            let result = if let Some(derive) = refresh {
+                derive(self)
+            } else {
+                Ok(false)
+            };
+            let result = result.and_then(|changed| {
+                if pending.last().is_some_and(|(i, _)| *i == index) {
+                    let (_, change) = pending.pop().unwrap();
+                    // An exiting sub-state discards its old session's request.
+                    if !changed {
+                        return change.apply(self);
+                    }
                 }
-                return Err(error);
+                Ok(changed)
+            });
+            match result {
+                Ok(changed) => self.state_drivers[index].changed = changed,
+                Err(error) => {
+                    for (_, change) in pending {
+                        change.restore(&mut self.world);
+                    }
+                    return Err(error);
+                }
             }
         }
         Ok(())
     }
+}
+
+type DeriveState = fn(&mut App) -> Result<bool, AppRunError>;
+
+fn invalid_registration<S>(reason: &'static str) -> PluginError {
+    PluginError::InvalidStateRegistration {
+        state: type_name::<S>(),
+        reason,
+    }
+}
+
+fn publish<S: States>(app: &mut App, next: Option<S>, mutable: bool) -> Result<bool, AppRunError> {
+    let current = app.world.get_resource::<State<S>>().map(State::get);
+    if current == next.as_ref() {
+        return Ok(false);
+    }
+    if let Some(previous) = current.cloned() {
+        app.frame_schedule(OnExit(previous.clone()))?;
+        despawn_matching::<DespawnOnExit<S>>(&mut app.world, |tag| tag.0 == previous);
+    }
+    if let Some(value) = next {
+        if mutable {
+            app.world.init_resource::<NextState<S>>();
+        }
+        app.world.insert_resource(State(value.clone()));
+        enter_state(app, value)?;
+    } else {
+        app.world.remove_resource::<State<S>>();
+        app.world.remove_resource::<NextState<S>>();
+    }
+    Ok(true)
 }
 
 fn enter_initial<S: States>(app: &mut App) -> Result<(), AppRunError> {
@@ -267,22 +461,21 @@ fn snapshot_pending<S: States>(world: &mut World) -> Option<Box<dyn PendingTrans
 }
 
 impl<S: States> PendingTransition for StateChange<S> {
-    fn apply(self: Box<Self>, app: &mut App) -> Result<(), AppRunError> {
-        let Some(current) = app.world.get_resource::<State<S>>() else {
+    fn apply(self: Box<Self>, app: &mut App) -> Result<bool, AppRunError> {
+        if !app.world.contains_resource::<State<S>>() {
             self.restore(&mut app.world);
-            return Ok(());
-        };
-        if current.0 == self.0 {
-            return Ok(());
+            return Ok(false);
         }
-        let previous = current.0.clone();
-        if let Err(error) = app.frame_schedule(OnExit(previous.clone())) {
+        let result = publish(app, Some(self.0.clone()), true);
+        if result.is_err()
+            && app
+                .world
+                .get_resource::<State<S>>()
+                .is_some_and(|current| current.0 != self.0)
+        {
             self.restore(&mut app.world);
-            return Err(error);
         }
-        despawn_matching::<DespawnOnExit<S>>(&mut app.world, |tag| tag.0 == previous);
-        app.world.insert_resource(State(self.0.clone()));
-        enter_state(app, self.0)
+        result
     }
 
     fn restore(self: Box<Self>, world: &mut World) {
@@ -416,3 +609,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod derived_tests;

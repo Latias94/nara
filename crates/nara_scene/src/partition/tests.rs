@@ -489,3 +489,137 @@ fn runtime_budget_changes_apply_without_comparing_cells_in_either_schedule() {
         }
     }
 }
+
+#[test]
+fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
+    let mut app = app();
+    let mut grid = grid_with_cell(0);
+    grid.cell_size = 10.;
+    grid.load_radius = 1.;
+    grid.unload_radius = 2.;
+    let scene = grid.cells[0].scene;
+    let product = AssetProductRef::primary(scene);
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+        &[scene],
+    )))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(grid);
+    world.insert_resource(PartitionResidencyBudget(AssetResidencyPolicy {
+        bytes: Some((0, 0)),
+        grace_frames: 1,
+        ..Default::default()
+    }));
+    let handle = load_asset_sync::<SceneAsset>(world, scene).unwrap();
+    let bytes = world
+        .resource::<Assets<SceneAsset>>()
+        .get(handle)
+        .unwrap()
+        .bytes()
+        .len();
+    let [a, b] = [1., 500.].map(|x| {
+        world
+            .spawn((
+                StreamingSource3d::default(),
+                Transform3d::from_xyz(x, 1., 1.),
+            ))
+            .id()
+    });
+    let advance = |app: &mut App, n| {
+        for _ in 0..n {
+            app.update_with_delta(Duration::ZERO).unwrap();
+        }
+    };
+    let teleport = |app: &mut App, e, x| {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(e)
+            .unwrap()
+            .translation
+            .x = x
+    };
+    let state = |app: &App| {
+        app.world()
+            .resource::<WorldPartitionState>()
+            .residency_stats()
+    };
+    let instance = |app: &App| {
+        app.world()
+            .resource::<WorldPartitionState>()
+            .instance(scene)
+    };
+    let mut previous = None;
+    for cycle in 1..=3 {
+        teleport(&mut app, a, 1.);
+        for _ in 0..32 {
+            advance(&mut app, 1);
+            if instance(&app).is_some_and(|i| {
+                app.world().resource::<SceneManager>().state(i) == Some(&SceneLoadState::Ready)
+            }) {
+                break;
+            }
+        }
+        let current = instance(&app).unwrap();
+        assert_ne!(Some(current), previous);
+        previous = Some(current);
+        assert_eq!(
+            app.world().resource::<SceneManager>().state(current),
+            Some(&SceneLoadState::Ready)
+        );
+        assert_eq!(
+            app.world()
+                .resource::<AssetServer>()
+                .get_product_handle::<SceneAsset>(product),
+            Some(handle)
+        );
+        assert_eq!(state(&app).pinned_count, 1);
+        teleport(&mut app, b, 1.);
+        advance(&mut app, 1);
+        teleport(&mut app, a, 500.);
+        advance(&mut app, 3);
+        assert_eq!(instance(&app), Some(current));
+        let lease = app.world().resource::<AssetServer>().acquire_lease(product);
+        teleport(&mut app, b, -500.);
+        advance(&mut app, 4);
+        assert!(instance(&app).is_none());
+        assert!(
+            app.world()
+                .resource::<SceneManager>()
+                .state(current)
+                .is_none()
+        );
+        assert_eq!(state(&app).resident_bytes, bytes);
+        drop(lease);
+        advance(&mut app, 1);
+        assert_eq!(state(&app).resident_bytes, bytes);
+        advance(&mut app, 1);
+        assert_eq!(
+            state(&app),
+            PartitionResidencyStats {
+                evicted_partitions: cycle,
+                evicted_bytes: cycle * bytes as u64,
+                resident_bytes: 0,
+                peak_resident_bytes: bytes,
+                pinned_count: 0
+            }
+        );
+        assert!(
+            !app.world()
+                .resource::<Assets<SceneAsset>>()
+                .contains(handle)
+        );
+        assert_eq!(
+            app.world()
+                .resource::<AssetServer>()
+                .leases()
+                .lease_count(product),
+            0
+        );
+        assert_eq!(
+            app.world()
+                .resource::<WorldPartitionState>()
+                .preload_count(),
+            0
+        );
+    }
+}

@@ -22,7 +22,9 @@ use super::{
     spawn::{is_published_snapshot, offset_roots, require_plugin, validate_parent},
 };
 
+mod builder;
 pub use crate::prefab_identity::{PrefabMember, PrefabOrigin};
+pub use builder::PrefabSpawnBuilder;
 
 /// How a prefab root behaves when a scene or prefab owning one of its ancestors unloads.
 #[derive(Component, Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +106,15 @@ pub fn instantiate_prefab_sync(
     options: PrefabInstantiateOptions,
 ) -> Result<PrefabSpawnOutcome, SceneError> {
     let (asset, pin) = load_prefab(world, prefab_id, options.parent)?;
-    instantiate_prefab_asset(world, prefab_id, &asset, options, pin, &mut None)
+    instantiate_prefab_asset(
+        world,
+        prefab_id,
+        &asset,
+        options,
+        pin,
+        &mut None,
+        Default::default(),
+    )
 }
 
 fn load_prefab(
@@ -140,7 +150,15 @@ pub fn instantiate_prefab_asset_sync(
     let pin = world
         .resource::<AssetServer>()
         .acquire_lease(AssetProductRef::primary(prefab_id));
-    instantiate_prefab_asset(world, prefab_id, asset, options, pin, &mut None)
+    instantiate_prefab_asset(
+        world,
+        prefab_id,
+        asset,
+        options,
+        pin,
+        &mut None,
+        Default::default(),
+    )
 }
 
 fn instantiate_prefab_asset(
@@ -150,6 +168,7 @@ fn instantiate_prefab_asset(
     options: PrefabInstantiateOptions,
     pin: AssetLease,
     attempted: &mut Option<SceneInstanceId>,
+    mut overrides: builder::Overrides,
 ) -> Result<PrefabSpawnOutcome, SceneError> {
     require_plugin(world)?;
     let prefab = CookedPrefab::parse(asset.bytes())?;
@@ -162,6 +181,19 @@ fn instantiate_prefab_asset(
         .prepare_with_policy(&registry, root_uuid, options.unknown_components)?
         .into_parts();
     offset_roots(&mut prepared, options.transform_2d, options.transform_3d);
+    let inserts = overrides.prepare(&mut prepared, prefab.root_slot() as usize)?;
+    let row = prepared.row(root_uuid).expect("prepared prefab root");
+    if (overrides.transform_2d
+        && row
+            .get::<Transform2d>()
+            .is_none_or(|t| !t.affine().is_finite() || !t.z.is_finite()))
+        || (overrides.transform_3d
+            && row
+                .get::<Transform3d>()
+                .is_none_or(|t| !t.rotation.is_normalized() || !t.affine().is_finite()))
+    {
+        return Err(SceneError::InvalidPrefabOverride("invalid transform"));
+    }
     world
         .resource::<SceneRegistry>()
         .validate_asset_references(
@@ -242,6 +274,9 @@ fn instantiate_prefab_asset(
         prepared,
         &mut dependencies,
         |world, spawned| {
+            for insert in inserts {
+                insert(world, spawned[root_slot]);
+            }
             world.insert_batch([(
                 spawned[root_slot],
                 (origin.clone(), options.parent_unload_policy),
@@ -266,9 +301,15 @@ fn instantiate_prefab_asset(
                 && world.get::<PrefabMember>(root).is_none()
                 && world.get::<PrefabParentUnloadPolicy>(root)
                     == Some(&options.parent_unload_policy)
-                && (options.transform_2d.is_none()
+                && overrides.components.iter().all(|&ty| {
+                    world
+                        .components()
+                        .get_id(ty)
+                        .is_some_and(|id| world.entity(root).contains_id(id))
+                })
+                && ((!overrides.transform_2d && options.transform_2d.is_none())
                     || world.get::<Transform2d>(root) == expected_transform_2d.as_ref())
-                && (options.transform_3d.is_none()
+                && ((!overrides.transform_3d && options.transform_3d.is_none())
                     || world.get::<Transform3d>(root) == expected_transform_3d.as_ref())
                 && members.iter().all(|(uuid, member)| {
                     let entity = entities[uuid];
@@ -316,7 +357,15 @@ impl PrefabCommandsExt for Commands<'_, '_> {
         self.queue(move |world: &mut World| {
             let mut attempted = None;
             let result = load_prefab(world, prefab_id, options.parent).and_then(|(asset, pin)| {
-                instantiate_prefab_asset(world, prefab_id, &asset, options, pin, &mut attempted)
+                instantiate_prefab_asset(
+                    world,
+                    prefab_id,
+                    &asset,
+                    options,
+                    pin,
+                    &mut attempted,
+                    Default::default(),
+                )
             });
             if let Err(error) = result
                 && world.contains_resource::<Messages<SceneEvent>>()

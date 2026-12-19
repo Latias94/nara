@@ -12,7 +12,8 @@ use nara_core::AssetId;
 
 pub use crate::cooked::SegmentBudgetConfig;
 use crate::{
-    AssetLeaseRegistry, AssetLoadError, AssetProductRef, NpakEntryKind,
+    AssetLeaseRegistry, AssetLoadError, AssetProductRef, AssetResidencyPolicy, AssetResidencyStats,
+    AssetResidencyTracker, NpakEntryKind,
     cooked::{
         AssetBuildManifest, AssetSegmentDescriptor, NpakEntry, SegmentId, decode_staged,
         segment_budget::ResidentProduct, staged_decode_workspace, staged_entries,
@@ -395,6 +396,7 @@ impl SegmentSink {
             let flight = storage.inflight.remove(&self.segment).unwrap();
             let result = verified.map(|resident| {
                 storage.resident.insert(self.segment, resident);
+                storage.touch(self.segment);
                 storage.residency_generation = storage.residency_generation.wrapping_add(1);
             });
             (flight, result)
@@ -524,8 +526,19 @@ struct ResidentSegment {
 struct Storage {
     inflight: BTreeMap<SegmentId, Flight>,
     resident: BTreeMap<SegmentId, ResidentSegment>,
+    residency: AssetResidencyTracker<SegmentId>,
+    frame: u64,
     residency_generation: u64,
     leases: Vec<Weak<AssetLeaseRegistry>>,
+}
+
+impl Storage {
+    fn touch(&mut self, id: SegmentId) {
+        if let Some(segment) = self.resident.get(&id) {
+            self.residency
+                .touch(id, self.frame, segment._output.bytes, id == SegmentId::BOOT);
+        }
+    }
 }
 
 struct Inner {
@@ -668,46 +681,80 @@ impl SegmentedAssetBackend {
         if id == SegmentId::BOOT {
             return false;
         }
-        let removed = {
-            let mut storage = self
-                .0
-                .storage
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !storage.resident.contains_key(&id) {
-                return false;
-            }
-            storage.leases.retain(|mount| mount.strong_count() != 0);
-            let mut registries: Vec<_> = storage.leases.iter().filter_map(Weak::upgrade).collect();
-            // Mounts may overlap while replacing an overlay. Lock each distinct registry once
-            // in pointer order and hold the guards through removal.
-            registries.sort_unstable_by_key(|mount| Arc::as_ptr(&mount.0));
-            registries.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
-            let counts: Vec<_> = registries
-                .iter()
-                .map(|registry| registry.0.read().unwrap_or_else(PoisonError::into_inner))
-                .collect();
-            if self
-                .0
-                .members
-                .get(&id)
-                .into_iter()
-                .flatten()
-                .any(|reference| {
-                    counts
-                        .iter()
-                        .any(|registry| registry.contains_key(reference))
-                })
-            {
+        self.with_segment_pins(|storage, pinned| {
+            if pinned(id) {
                 return false;
             }
             let removed = storage.resident.remove(&id);
             if removed.is_some() {
+                storage.residency.remove(id);
                 storage.residency_generation = storage.residency_generation.wrapping_add(1);
             }
-            removed
+            removed.is_some()
+        })
+    }
+
+    /// End a streaming frame and advance the clock for subsequent loads and reads.
+    /// Boot and every segment containing a leased product stay resident. This soft
+    /// budget is independent of the hard reservation limit checked during decoding.
+    pub fn maintain_residency(&self, policy: AssetResidencyPolicy) -> AssetResidencyStats {
+        self.with_segment_pins(|storage, pinned| {
+            let Storage {
+                resident,
+                residency,
+                frame,
+                residency_generation,
+                ..
+            } = storage;
+            for &id in resident.keys() {
+                residency.set_pinned(id, pinned(id));
+            }
+            let Ok(()) = residency.evict_with(*frame, policy, |id| {
+                let removed = resident.remove(&id).is_some();
+                if removed {
+                    *residency_generation = residency_generation.wrapping_add(1);
+                }
+                Ok::<_, std::convert::Infallible>(removed)
+            });
+            *frame = frame.saturating_add(1);
+            residency.stats()
+        })
+    }
+
+    fn with_segment_pins<R>(
+        &self,
+        apply: impl FnOnce(&mut Storage, &dyn Fn(SegmentId) -> bool) -> R,
+    ) -> R {
+        let mut storage = self
+            .0
+            .storage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        storage.leases.retain(|mount| mount.strong_count() != 0);
+        let mut registries: Vec<_> = storage.leases.iter().filter_map(Weak::upgrade).collect();
+        // Mounts may overlap while replacing an overlay. Lock each distinct registry once
+        // in pointer order and hold the guards through removal.
+        registries.sort_unstable_by_key(|mount| Arc::as_ptr(&mount.0));
+        registries.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
+        let counts: Vec<_> = registries
+            .iter()
+            .map(|registry| registry.0.read().unwrap_or_else(PoisonError::into_inner))
+            .collect();
+        let pinned = |id| {
+            id == SegmentId::BOOT
+                || self
+                    .0
+                    .members
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .any(|reference| {
+                        counts
+                            .iter()
+                            .any(|registry| registry.contains_key(reference))
+                    })
         };
-        removed.is_some()
+        apply(&mut storage, &pinned)
     }
 
     pub async fn request_segment(
@@ -748,6 +795,7 @@ impl SegmentedAssetBackend {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if storage.resident.contains_key(&id) {
+                storage.touch(id);
                 return Ok(());
             }
             if let Some(flight) = storage.inflight.get_mut(&id) {
@@ -883,11 +931,12 @@ impl SegmentedAssetBackend {
         let Some(product) = self.manifest().index().get(&reference) else {
             return Err(AssetLoadError::NotFound { reference });
         };
-        let storage = self
+        let mut storage = self
             .0
             .storage
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        storage.touch(product.segment);
         let resident = storage
             .resident
             .get(&product.segment)

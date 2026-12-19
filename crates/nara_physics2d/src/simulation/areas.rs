@@ -24,24 +24,39 @@ pub(super) type AreaInputs<'w, 's> = Query<'w, 's, (Entity, &'static PhysicsArea
 #[derive(Default, Clone)]
 pub(super) struct AreaState {
     overlaps: AreaOverlaps,
-    applied: BTreeMap<Entity, BodyForces>,
+    applied: Vec<(Entity, BodyForces)>,
     restore: Vec<(RigidBodyHandle, BodyForces)>,
     pub(super) moved_colliders: Vec<ColliderHandle>,
     pub(super) errors: BTreeMap<Entity, PhysicsError2d>,
 }
 
-pub(super) struct ActiveArea<'a> {
+pub(super) struct ActiveArea {
     entity: Entity,
     collider: ColliderHandle,
-    settings: &'a PhysicsArea2d,
+    settings: PhysicsArea2d,
 }
 
-type BodyAreas<'a> = BTreeMap<(BodyOrder, Entity), (Aabb, ColliderHandle, Vec<&'a ActiveArea<'a>>)>;
+struct AreaHit {
+    order: BodyOrder,
+    body: Entity,
+    collider: ColliderHandle,
+    area: usize,
+}
+
+// Keep transient query results out of checkpoints. Area indices refer only to
+// this tick's priority-sorted input and never outlive that sample.
+#[derive(Default)]
+pub(crate) struct AreaScratch {
+    pub(super) active: Vec<ActiveArea>,
+    hits: Vec<AreaHit>,
+    applied: Vec<(Entity, BodyForces)>,
+    exited: Vec<(BodyOrder, Entity)>,
+}
 
 impl PhysicsWorld2d {
-    pub(super) fn active_areas<'a>(&mut self, inputs: &'a AreaInputs) -> Vec<ActiveArea<'a>> {
+    pub(super) fn active_areas(&mut self, inputs: &AreaInputs, areas: &mut Vec<ActiveArea>) {
         self.areas.errors.clear();
-        let mut areas = Vec::new();
+        areas.clear();
         for (entity, settings) in inputs.iter() {
             if !settings.is_valid() {
                 self.areas
@@ -65,7 +80,7 @@ impl PhysicsWorld2d {
                 areas.push(ActiveArea {
                     entity,
                     collider: collider.handle,
-                    settings,
+                    settings: *settings,
                 });
             }
         }
@@ -75,29 +90,41 @@ impl PhysicsWorld2d {
                 self.body_order_key(area.entity),
             )
         });
-        areas
     }
 
     pub(super) fn apply_areas(
         &mut self,
-        active: &[ActiveArea<'_>],
+        scratch: &mut AreaScratch,
         messages: &mut Messages<PhysicsAreaEvent2d>,
     ) {
+        let AreaScratch {
+            active,
+            hits,
+            applied,
+            exited,
+        } = scratch;
         if active.is_empty() {
             self.areas.moved_colliders.clear();
         } else {
             self.areas.refresh_query_bounds(&mut self.native);
         }
-        let mut overlapping = BodyAreas::new();
-        self.sample_areas(active, messages, Some(&mut overlapping));
-        let mut applied = BTreeMap::new();
-        for ((_, entity), (bounds, collider, areas)) in overlapping {
+        hits.clear();
+        self.sample_areas(active, messages, Some(hits));
+        // Group by body without losing the priority order of overlapping areas.
+        hits.sort_unstable_by_key(|hit| (hit.order, hit.body, hit.area));
+        applied.clear();
+        for group in hits.chunk_by(|a, b| a.body == b.body) {
+            let entity = group[0].body;
             let entry = &self.bodies[&entity];
-            let collider = &self.native.colliders[collider];
+            let collider = &self.native.colliders[group[0].collider];
+            let bounds = collider
+                .shape()
+                .compute_aabb(&collider_pose(&self.native.bodies, collider));
+            let areas = group.iter().map(|hit| &active[hit.area]);
             let body = &self.native.bodies[entry.handle];
             let authored = BodyForces::read(body);
             let Some(effect) =
-                resolve_effects(&self.native, body, collider, bounds, &areas, authored)
+                resolve_effects(&self.native, body, collider, bounds, areas, authored)
             else {
                 self.areas
                     .errors
@@ -106,49 +133,60 @@ impl PhysicsWorld2d {
             };
             if effect != authored {
                 let body = &mut self.native.bodies[entry.handle];
-                if self.areas.applied.get(&entity) != Some(&effect) && body.is_sleeping() {
+                if body.is_sleeping()
+                    && !self
+                        .areas
+                        .applied
+                        .binary_search_by_key(&entity, |&(id, _)| id)
+                        .is_ok_and(|index| self.areas.applied[index].1 == effect)
+                {
                     body.wake_up(true);
                 }
                 effect.write(body);
                 self.areas.restore.push((entry.handle, authored));
-                applied.insert(entity, effect);
+                applied.push((entity, effect));
             }
         }
-        let mut exited: Vec<_> = self
-            .areas
-            .applied
-            .keys()
-            .filter(|entity| !applied.contains_key(entity))
-            .filter_map(|entity| self.bodies.get(entity))
-            .collect();
-        exited.sort_unstable_by_key(|entry| entry.order);
-        for entry in exited {
+        applied.sort_unstable_by_key(|&(entity, _)| entity);
+        exited.clear();
+        for &(entity, _) in &self.areas.applied {
+            if applied
+                .binary_search_by_key(&entity, |&(id, _)| id)
+                .is_err()
+                && let Some(entry) = self.bodies.get(&entity)
+            {
+                exited.push((entry.order, entity));
+            }
+        }
+        exited.sort_unstable();
+        for &(_, entity) in exited.iter() {
+            let entry = &self.bodies[&entity];
             let body = &mut self.native.bodies[entry.handle];
             if !entry.parked && body.is_dynamic() && body.is_sleeping() {
                 body.wake_up(true);
             }
         }
-        self.areas.applied = applied;
+        std::mem::swap(&mut self.areas.applied, applied);
     }
 
     pub(super) fn finish_areas(
         &mut self,
-        active: &[ActiveArea<'_>],
+        active: &[ActiveArea],
         messages: &mut Messages<PhysicsAreaEvent2d>,
     ) {
         self.sample_areas(active, messages, None);
     }
 
-    fn sample_areas<'a>(
+    fn sample_areas(
         &mut self,
-        areas: &'a [ActiveArea<'a>],
+        areas: &[ActiveArea],
         messages: &mut Messages<PhysicsAreaEvent2d>,
-        mut forces: Option<&mut BodyAreas<'a>>,
+        mut forces: Option<&mut Vec<AreaHit>>,
     ) {
         let queries = self
             .native
             .query_pipeline_with_filter(QueryFilter::only_dynamic());
-        for area in areas {
+        for (index, area) in areas.iter().enumerate() {
             let sensor = &self.native.colliders[area.collider];
             if !sensor.is_enabled() {
                 continue;
@@ -177,13 +215,12 @@ impl PhysicsWorld2d {
                 let body = Entity::from_bits(collider.user_data as u64);
                 self.areas.overlaps.sample(area.entity, body);
                 if let Some(overlapping) = forces.as_deref_mut() {
-                    overlapping
-                        .entry((self.body_order_key(body), body))
-                        .or_insert_with(|| {
-                            (collider.shape().compute_aabb(&pose), handle, Vec::new())
-                        })
-                        .2
-                        .push(area);
+                    overlapping.push(AreaHit {
+                        order: self.body_order_key(body),
+                        body,
+                        collider: handle,
+                        area: index,
+                    });
                 }
             }
         }
@@ -272,12 +309,12 @@ impl BodyForces {
     }
 }
 
-fn resolve_effects(
+fn resolve_effects<'a>(
     native: &PhysicsWorld,
     body: &RigidBody,
     body_collider: &Collider,
     body_bounds: Aabb,
-    areas: &[&ActiveArea<'_>],
+    areas: impl Iterator<Item = &'a ActiveArea>,
     authored: BodyForces,
 ) -> Option<BodyForces> {
     let mut gravity = AreaProperty::default();
@@ -383,9 +420,9 @@ impl AreaState {
             out.u64(b);
         }
         let mut applied: Vec<_> = self.applied.iter().collect();
-        applied.sort_unstable_by_key(|&(&e, _)| out.order(e));
+        applied.sort_unstable_by_key(|entry| out.order(entry.0));
         out.len_prefix(applied.len());
-        for (&e, v) in applied {
+        for &(e, v) in applied {
             out.entity(e);
             out.floats([v.gravity_scale, v.linear_damping, v.angular_damping]);
             out.floats(v.force.to_array());

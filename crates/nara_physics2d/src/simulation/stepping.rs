@@ -22,6 +22,7 @@ type StepQueries<'w, 's> = (
 );
 type StepScratch<'w, 's> = (
     Local<'s, RapierEvents>,
+    Local<'s, areas::AreaScratch>,
     Local<'s, Vec<Entity>>,
     Local<'s, Vec<RigidBodyHandle>>,
     Local<'s, RejectionWarnings>,
@@ -44,7 +45,7 @@ pub(crate) fn step_physics(
     joints: Query<(Entity, &Joint2d, Option<&EntityIdentity>)>,
     mut messages: PhysicsMessages2d<'_>,
     mut commands: Commands,
-    (mut events, mut ordered, mut parked, mut warnings, entities): StepScratch,
+    (mut events, mut areas, mut ordered, mut parked, mut warnings, entities): StepScratch,
 ) {
     let physics = &mut *physics;
     let changes = edits.collect(physics, &bodies, settings.is_changed());
@@ -115,12 +116,12 @@ pub(crate) fn step_physics(
 
     physics.synchronize_joints(&joints, &mut ordered);
     let dt = time.delta().as_secs_f32();
-    let passes: BTreeMap<_, _> = drop_throughs
-        .iter()
-        .filter(|(_, pass)| pass.requested())
-        .collect();
     if physics.one_way.has_surfaces() {
-        ordered.extend(passes.keys().copied());
+        ordered.extend(
+            drop_throughs
+                .iter()
+                .filter_map(|(entity, pass)| pass.requested().then_some(entity)),
+        );
         ordered.sort_unstable_by_key(|&entity| physics.body_order_key(entity));
         for entity in ordered.drain(..) {
             if let Some(handle) = physics.body_handle(entity) {
@@ -131,9 +132,15 @@ pub(crate) fn step_physics(
             }
         }
     }
-    let areas = physics.active_areas(&area_inputs);
-    physics.apply_areas(&areas, &mut messages.areas);
-    physics.step_native(dt, &passes, events.handler());
+    physics.active_areas(&area_inputs, &mut areas.active);
+    physics.apply_areas(&mut areas, &mut messages.areas);
+    // The query already indexes entities. Borrow it until Rapier returns instead
+    // of rebuilding a pass-through map from the same data each tick.
+    physics.step_native(
+        dt,
+        &|body| drop_throughs.get(body).ok().map(|(_, pass)| pass),
+        events.handler(),
+    );
     // Removing a contact wakes both parents in Rapier, including the disabled endpoint.
     for handle in parked.drain(..) {
         if !physics.native.bodies[handle].is_sleeping() {
@@ -141,8 +148,8 @@ pub(crate) fn step_physics(
         }
     }
     physics.areas.restore_authored(&mut physics.native);
-    if !areas.is_empty() {
-        physics.finish_areas(&areas, &mut messages.areas);
+    if !areas.active.is_empty() {
+        physics.finish_areas(&areas.active, &mut messages.areas);
     }
     let passages = physics.one_way.finish_step(&physics.native, entities);
     for (entity, mut pass) in &mut drop_throughs {

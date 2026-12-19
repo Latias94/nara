@@ -85,8 +85,8 @@ pub use runtime::{
 };
 pub use scaled_time::ScaledTimeRemainder;
 pub use states::{
-    DespawnOnEnter, DespawnOnExit, NextState, OnEnter, OnExit, State, StateTransition, States,
-    in_state,
+    ComputedStates, DespawnOnEnter, DespawnOnExit, NextState, OnEnter, OnExit, State, StateSet,
+    StateTransition, States, SubStates, in_state,
 };
 pub use time::{
     FixedCatchUpPolicy, FixedClockSnapshot, FixedTime, FixedTimeError, FrameExecutionStart,
@@ -101,14 +101,14 @@ pub mod prelude {
         ClockGroupId, HitstopTimer, SimulationClock, SimulationClocks, advance_simulation_clocks,
     };
     pub use crate::{
-        App, AppExit, AppExitRequests, CoreStage,
+        App, AppExit, AppExitRequests, ComputedStates, CoreStage,
         CoreStage::{First, FixedUpdate, Last, PostUpdate, PreUpdate, Update},
         DespawnOnEnter, DespawnOnExit, FixedMessage, FixedPreStep, FixedSimSet, FixedTime,
         FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, RealTime, RollbackCompatibility,
         RollbackCompatibilityReport, ScheduleAmbiguity, ScheduleAmbiguityPolicy, SimClock,
         StartupStage,
         StartupStage::Scene as Startup,
-        State, StateTransition, States, VirtualTime, in_state,
+        State, StateSet, StateTransition, States, SubStates, VirtualTime, in_state,
     };
 }
 

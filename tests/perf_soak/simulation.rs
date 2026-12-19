@@ -106,10 +106,64 @@ fn physics2d() {
     for _ in 0..20 {
         step(&mut app);
     }
-    // Rapier contact graph and BVH work for 250 moving pairs, including debug checks.
-    steady("physics2d", 100, 600, 1800, || step(&mut app));
+    // Rapier 0.36 debug graph validation clones two buffers and grows three
+    // from 4 to 256 entries. The remaining allocation is in the native step.
+    let (allocs, reallocs) = if cfg!(debug_assertions) {
+        (600, 1800)
+    } else {
+        (100, 0)
+    };
+    steady("physics2d", 100, allocs, reallocs, || step(&mut app));
     let physics = app.world().resource::<PhysicsWorld2d>();
-    assert!(ids.iter().all(|&id| physics.contacts_with(id).len() == 1));
+    let mut contacts = Vec::with_capacity(1);
+    steady("physics2d contacts", 100, 0, 0, || {
+        for &id in &ids {
+            physics.contacts_with_into(id, &mut contacts);
+            assert_eq!(contacts.len(), 1);
+        }
+    });
+    assert_eq!(contacts, physics.contacts_with(*ids.last().unwrap()));
+    // Exercise the per-body area lists and drop-through requests on moving bodies.
+    let world = app.world_mut().unwrap();
+    let area = world
+        .spawn((
+            RigidBody2d::Static,
+            nara_physics2d::PhysicsArea2d {
+                linear_damping: Some(0.01),
+                ..Default::default()
+            },
+            Collider2d::rect(Vec2::new(2600., 20.)),
+            Transform2d::from_xy(1250., 0.),
+        ))
+        .id();
+    for &id in ids.iter().skip(1).step_by(2) {
+        world
+            .entity_mut(id)
+            .insert(nara_physics2d::OneWayPassThrough2d {
+                remaining_seconds: 10.,
+                ..Default::default()
+            });
+    }
+    for _ in 0..10 {
+        step(&mut app);
+    }
+    // Restoring authored forces marks 250 native bodies modified. Rapier
+    // consumes the modified handle list at the start of each step.
+    steady(
+        "physics2d area",
+        20,
+        allocs / 5 + 20,
+        reallocs / 5 + 120,
+        || step(&mut app),
+    );
+    assert_eq!(
+        app.world()
+            .resource::<PhysicsWorld2d>()
+            .contacts_with(area)
+            .len(),
+        250
+    );
+    app.world_mut().unwrap().despawn(area);
     clear(&mut app, &ids, baseline);
     let mut cycle = || {
         let ids = populate(&mut app);

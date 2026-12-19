@@ -1765,3 +1765,113 @@ fn register_builtin_scene_component_does_not_pollute_reflection_on_native_id_con
         "failed native registration must not leave a bogus schema in ComponentRegistry"
     );
 }
+
+#[test]
+fn builder_publishes_final_root_overrides_before_ready() {
+    use nara_core::Quat;
+    use nara_scene::prelude::PrefabSpawnBuilder;
+    #[derive(Component)]
+    struct Score(u32);
+    #[derive(Resource, Default)]
+    struct Seen(bool);
+    let mut app = app(nested_source(cook_nested(&nested_prefabs())));
+    let world = app.world_mut().unwrap();
+    let parent = world.spawn_empty().id();
+    world.init_resource::<Seen>();
+    world.add_observer(
+        move |event: On<PrefabReady>,
+              roots: Query<(&Name, &ChildOf, &Transform2d, &Transform3d, &Score)>,
+              mut seen: ResMut<Seen>| {
+            let (name, child, t2, t3, score) = roots.get(event.entity).unwrap();
+            assert_eq!(child.parent(), parent);
+            assert_eq!(name.as_str(), "Overridden");
+            assert_eq!(score.0, 42);
+            assert_eq!(t2.translation, Vec2::new(5., 6.));
+            assert_eq!(t2.rotation, 0.3);
+            assert_eq!(t3.translation, Vec3::Y);
+            assert_eq!(t3.rotation, Quat::from_rotation_x(0.2));
+            assert_eq!(t3.scale, Vec3::splat(3.));
+            seen.0 = true;
+        },
+    );
+    let outcome = PrefabSpawnBuilder::new(asset(PREFAB))
+        .with_parent(parent)
+        .with_name("Overridden")
+        .with_transform_2d(Transform2d::from_xy(5., 6.))
+        .with_rotation_2d(0.3)
+        .with_transform_3d(Transform3d::IDENTITY)
+        .with_translation(Vec3::Y)
+        .with_rotation(Quat::from_rotation_x(0.2))
+        .with_scale(Vec3::splat(3.))
+        .with_component(Score(42))
+        .spawn(world)
+        .unwrap();
+    assert!(world.resource::<Seen>().0);
+    assert_eq!(
+        world.resource::<SceneManager>().state(outcome.instance),
+        Some(&nara_scene::SceneLoadState::Ready)
+    );
+}
+
+#[test]
+fn builder_rejects_invalid_overrides_and_missing_parent_before_publication() {
+    use nara_scene::PrefabSpawnBuilder;
+    let cooked = cook_nested(&nested_prefabs());
+    let mut app = app(nested_source(cooked));
+    let world = app.world_mut().unwrap();
+    let parent = world.spawn_empty().id();
+    world.despawn(parent);
+    let id = asset(PREFAB);
+    let baseline = world.entity_count();
+    assert!(
+        PrefabSpawnBuilder::new(id)
+            .with_parent(parent)
+            .spawn(world)
+            .is_err()
+    );
+    for builder in [
+        PrefabSpawnBuilder::new(id).with_translation(Vec3::NAN),
+        PrefabSpawnBuilder::new(id).with_component(ChildOf(parent)),
+    ] {
+        assert!(matches!(
+            builder.spawn(world),
+            Err(SceneError::InvalidPrefabOverride(_))
+        ));
+    }
+    assert_eq!(world.entity_count(), baseline);
+    assert_eq!(
+        world.resource::<SceneManager>().ready_instances().count(),
+        0
+    );
+    assert!(
+        world
+            .resource::<nara_asset::AssetServer>()
+            .leases()
+            .leased_products()
+            .is_empty()
+    );
+}
+
+#[test]
+fn builder_replaces_authored_components_in_a_supplied_snapshot() {
+    let mut root = row(1, "Original", None);
+    root.set(&Target(entity(2))).unwrap();
+    root.set(&Transform2d::from_xy(1., 2.)).unwrap();
+    let cooked = cook_single(
+        document(3, vec![root, row(2, "Child", Some(1))]),
+        &catalog(),
+    );
+    let prefab = PrefabAsset::from_cooked(cooked.bytes).unwrap();
+    let mut app = app(cooked_source([]));
+    let world = app.world_mut().unwrap();
+    let spawned = nara_scene::PrefabSpawnBuilder::from_asset(asset(PREFAB), &prefab)
+        .with_component(Target(entity(55)))
+        .with_scale_2d(Vec2::new(2., 3.))
+        .spawn(world)
+        .unwrap();
+    assert_eq!(world.get::<Target>(spawned.root), Some(&Target(entity(55))));
+    let pose = world.get::<Transform2d>(spawned.root).unwrap();
+    assert_eq!(pose.translation, Vec2::new(1., 2.));
+    assert_eq!(pose.scale, Vec2::new(2., 3.));
+    assert!(!world.entity(spawned.root).contains::<Transform3d>());
+}

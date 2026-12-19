@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use nara_app::{
     App, CoreStage, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
 };
-use nara_asset::{AssetServer, AssetStates};
+use nara_asset::{
+    AssetProductRef, AssetResidencyPolicy, AssetResidencyTracker, AssetServer, AssetSlotRevision,
+    AssetStates, Assets,
+};
 use nara_core::{AssetId, Mat3};
 use nara_ecs::{
     DetectChanges, Entity, IntoScheduleConfigs, Query, Ref, Res, ResMut, Resource,
@@ -11,7 +14,7 @@ use nara_ecs::{
 };
 
 use crate::{
-    SCENE_PLUGIN_ID, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
+    SCENE_PLUGIN_ID, SceneAsset, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
     ScenePreloadId, SceneUpdateSet, WorldOriginRebaseSet,
     runtime::SceneRetryStamp,
     spatial::{
@@ -44,11 +47,13 @@ impl Plugin for WorldPartitionPlugin {
             .init_resource::<WorldPartitionState>()?
             .add_systems(
                 CoreStage::PostUpdate,
-                stream_chunks.after(WorldOriginRebaseSet),
+                (stream_chunks, maintain_residency)
+                    .chain()
+                    .after(WorldOriginRebaseSet),
             )?
             .add_systems(
                 CoreStage::TaskUpdate,
-                (propagate_spatial_3d, stream_chunks)
+                (propagate_spatial_3d, stream_chunks, maintain_residency)
                     .chain()
                     .after(SceneUpdateSet)
                     .run_if(|time: Res<FixedTime>| time.is_exact_frame()),
@@ -102,10 +107,32 @@ pub struct WorldPartitionBudget {
     pub max_activations_per_frame: Option<usize>,
 }
 
+/// Opt in to reclaiming cached partition scene products after unload. The byte
+/// cost is the cooked scene payload. Shared dependencies retain their own leases.
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct PartitionResidencyBudget(pub AssetResidencyPolicy);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PartitionResidencyStats {
+    pub evicted_partitions: u64,
+    pub evicted_bytes: u64,
+    pub resident_bytes: usize,
+    pub peak_resident_bytes: usize,
+    pub pinned_count: usize,
+}
+
+#[derive(Default)]
+struct PartitionCache {
+    tracker: AssetResidencyTracker<AssetProductRef>,
+    revisions: BTreeMap<AssetId, Option<AssetSlotRevision>>,
+    owner: Option<WorldId>,
+}
+
 /// Runtime residency requests owned by the partition. Instances remain owned by `SceneManager`.
 #[derive(Default, Resource)]
 pub struct WorldPartitionState {
     chunks: BTreeMap<AssetId, Chunk>,
+    cache: PartitionCache,
     // PostUpdate and exact TaskUpdate use the same grid revisions, index, and demand.
     world_id: Option<WorldId>,
     last_grid_tick: Option<Tick>,
@@ -120,6 +147,18 @@ pub struct WorldPartitionState {
 }
 
 impl WorldPartitionState {
+    #[must_use]
+    pub fn residency_stats(&self) -> PartitionResidencyStats {
+        let stats = self.cache.tracker.stats();
+        PartitionResidencyStats {
+            evicted_partitions: stats.evicted_count,
+            evicted_bytes: stats.evicted_bytes,
+            resident_bytes: stats.resident_bytes,
+            peak_resident_bytes: stats.peak_resident_bytes,
+            pinned_count: stats.pinned_count,
+        }
+    }
+
     /// Cancels preloads and queues partition instances for unload at the next scene update.
     /// Pass the owning scene manager before replacing this resource or moving it to another world.
     /// The next streaming update evaluates demand again and can request the same chunks.
@@ -127,7 +166,12 @@ impl WorldPartitionState {
         for chunk in self.chunks.values() {
             chunk.release(manager);
         }
-        *self = Self::default();
+        // Keep the tracked products until their leases are released by SceneManager.
+        *self = Self {
+            cache: std::mem::take(&mut self.cache),
+            frame: self.frame,
+            ..Default::default()
+        };
     }
 
     #[must_use]
@@ -169,6 +213,7 @@ type GridInputs<'w, 's> = (
     Res<'w, WorldPartitionGrid>,
     Query<'w, 's, (Entity, Ref<'static, WorldPartitionGridSource>)>,
     Option<Res<'w, WorldPartitionBudget>>,
+    Option<Res<'w, PartitionResidencyBudget>>,
 );
 
 type Volumes<'w, 's> = Query<
@@ -279,7 +324,7 @@ impl CachedDemand {
 }
 
 fn stream_chunks(
-    (world_id, grid, authored, budget): GridInputs,
+    (world_id, grid, authored, budget, residency): GridInputs,
     origin: Res<WorldOriginOffset3d>,
     sources: Query<(Entity, &StreamingSource3d, &GlobalTransform3d)>,
     volumes: Volumes,
@@ -291,6 +336,12 @@ fn stream_chunks(
         if state.world_id.is_some() {
             // Residency handles belong to the previous world's scene manager.
             state.chunks.clear();
+        }
+        if state.cache.owner != Some(world_id) {
+            state.cache = PartitionCache {
+                owner: Some(world_id),
+                ..Default::default()
+            };
             state.frame = 0;
         }
         state.world_id = Some(world_id);
@@ -301,6 +352,7 @@ fn stream_chunks(
     }
     let WorldPartitionState {
         chunks,
+        cache,
         last_grid_tick,
         last_authored,
         index,
@@ -380,6 +432,12 @@ fn stream_chunks(
     }
 
     // Scene progress and retry inputs can change while the streaming inputs are stationary.
+    // Remember a preload even if its bytes arrived on the same frame as a teleport.
+    if residency.is_some() {
+        for &scene in chunks.keys() {
+            cache.revisions.entry(scene).or_default();
+        }
+    }
     let previous_chunks = chunks.len();
     let mut preloads = 0;
     chunks.retain(|scene, chunk| {
@@ -468,6 +526,61 @@ fn stream_chunks(
             }
         }
     }
+}
+
+fn maintain_residency(
+    world: &mut nara_ecs::World,
+) -> Result<(), nara_ecs::bevy_ecs::error::BevyError> {
+    let Some(&PartitionResidencyBudget(policy)) = world.get_resource::<PartitionResidencyBudget>()
+    else {
+        return Ok(());
+    };
+    world.resource_scope(|world, mut state: nara_ecs::Mut<WorldPartitionState>| {
+        let WorldPartitionState {
+            cache,
+            chunks,
+            demand,
+            frame,
+            ..
+        } = &mut *state;
+        let frame = *frame;
+        let server = world.resource::<AssetServer>();
+        let assets = world.resource::<Assets<SceneAsset>>();
+        for &scene in chunks.keys() {
+            cache.revisions.entry(scene).or_default();
+        }
+        cache.revisions.retain(|&scene, revision| {
+            let key = AssetProductRef::primary(scene);
+            let Some(handle) = server.get_product_handle::<SceneAsset>(key) else {
+                cache.tracker.remove(key);
+                return false;
+            };
+            let Some(asset) = assets.get(handle) else {
+                cache.tracker.remove(key);
+                // A cancelled preload may still publish a shared in-flight load.
+                return world
+                    .resource::<AssetStates>()
+                    .state(handle.id())
+                    .is_some_and(|state| {
+                        matches!(state.load_state(), nara_asset::LoadState::Loading)
+                    });
+            };
+            let current = assets.slot_revision(handle);
+            let desired = demand.desired.contains_key(&scene);
+            let pinned = desired || server.leases().is_leased(key);
+            if pinned || *revision != Some(current) {
+                cache.tracker.touch(key, frame, asset.bytes().len(), pinned);
+                *revision = Some(current);
+            } else {
+                cache.tracker.set_pinned(key, false);
+            }
+            true
+        });
+        cache
+            .tracker
+            .evict_assets::<SceneAsset>(world, frame, policy)
+            .map_err(nara_ecs::bevy_ecs::error::BevyError::error)
+    })
 }
 
 fn overlaps_volume(
