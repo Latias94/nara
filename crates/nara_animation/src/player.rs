@@ -62,8 +62,9 @@ pub use schema::validate_schema_keyframe;
 pub(super) use staging::{CommitProperty, commit_properties};
 
 const ID: PluginId = PluginId::new("nara.property-animation");
-const DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(ID, PluginCategory::Runtime).requires_plugins(&[ASSET_PLUGIN_ID]);
+const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime)
+    .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
+    .requires_plugins(&[ASSET_PLUGIN_ID]);
 
 /// Property animation, graph sampling, and tweens for the fixed and frame schedules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]

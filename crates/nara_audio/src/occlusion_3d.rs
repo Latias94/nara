@@ -34,6 +34,7 @@ impl Plugin for AudioOcclusion3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(AUDIO_OCCLUSION_3D_PLUGIN_ID, PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
                 .requires_plugins(&[AUDIO_PLUGIN_ID, PHYSICS_3D_PLUGIN_ID, SPATIAL_3D_PLUGIN_ID]);
         &DECLARATION
     }

@@ -62,7 +62,10 @@ impl LiveBridgePlugin {
 impl Plugin for LiveBridgePlugin {
     fn declaration() -> &'static PluginDeclaration {
         static DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(PluginId::new("nara.live-bridge"), PluginCategory::Runtime);
+            PluginDeclaration::new(PluginId::new("nara.live-bridge"), PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Incompatible {
+                    reason: "live bridge commands mutate the world outside recorded input",
+                });
         &DECLARATION
     }
 

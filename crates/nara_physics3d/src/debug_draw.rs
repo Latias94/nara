@@ -341,6 +341,7 @@ impl Plugin for PhysicsDebugDraw3dPlugin {
             PluginId::new("nara.physics3d.debug-draw"),
             PluginCategory::Render,
         )
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
         .requires_plugins(&[DEBUG_DRAW_PLUGIN_ID]);
         &DECLARATION
     }

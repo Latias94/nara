@@ -51,6 +51,18 @@ impl AudioPlayback {
 
 impl FixedCheckpoint for AudioPlayer {
     const KEY: &'static str = "nara.audio.clip";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.clip == saved.clip
+            && self.bus == saved.bus
+            && (self.volume + 0.0).to_bits() == (saved.volume + 0.0).to_bits()
+            && (self.pitch + 0.0).to_bits() == (saved.pitch + 0.0).to_bits()
+            && self.looping == saved.looping
+            && self.virtualization == saved.virtualization
+            && self.autoplay == saved.autoplay
+            && self.despawn_on_finish == saved.despawn_on_finish
+            && self.priority == saved.priority
+            && self.clock_mode == saved.clock_mode
+    }
 
     fn fixed_in_world(&self, world: &World, owner: Entity) -> bool {
         self.clock_mode == AudioClockMode::Gameplay

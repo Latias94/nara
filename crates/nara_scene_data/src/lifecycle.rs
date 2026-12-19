@@ -100,6 +100,9 @@ impl DespawnAfter {
 
 impl nara_app::FixedCheckpoint for DespawnAfter {
     const KEY: &'static str = "nara.despawn-after.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self == saved
+    }
     fn fixed(&self) -> bool {
         self.uses_fixed_time()
     }

@@ -43,7 +43,7 @@ pub(super) type Cancellation = (TweenId, SimClock);
 #[derive(Resource, Clone, Default)]
 pub(super) struct DiscardedTweens(pub(super) Vec<(Entity, Cancellation)>);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct TweenLife {
     pub id: Option<TweenId>,
     pub ended: bool,

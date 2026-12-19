@@ -6,6 +6,9 @@ use nara_physics::PhysicsBodySample;
 // with the fixed timeline so the first reconciliation keeps the saved native handles.
 impl nara_app::FixedCheckpoint for PhysicsDisablePolicy2d {
     const KEY: &'static str = "nara.physics-disable-policy-2d.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self == saved
+    }
 
     fn encode(&self, _: &nara_ecs::World, _: Entity, out: &mut FixedBytes<'_>) {
         out.flag(*self == Self::Sleep);

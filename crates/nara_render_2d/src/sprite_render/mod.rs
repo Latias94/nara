@@ -69,6 +69,7 @@ const SPRITE_RENDER_PLUGIN_REQUIREMENTS: &[nara_app::PluginId] = &[
 ];
 pub const SPRITE_RENDER_PLUGIN_DECLARATION: nara_app::PluginDeclaration =
     nara_app::PluginDeclaration::new(SPRITE_RENDER_PLUGIN_ID, nara_app::PluginCategory::Render)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
         .requires_plugins(SPRITE_RENDER_PLUGIN_REQUIREMENTS);
 
 impl Plugin for SpriteRenderPlugin {

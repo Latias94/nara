@@ -45,7 +45,8 @@ pub struct InputPlugin;
 
 pub const INPUT_PLUGIN_ID: nara_app::PluginId = nara_app::PluginId::new("nara.input");
 pub const INPUT_PLUGIN_DECLARATION: nara_app::PluginDeclaration =
-    nara_app::PluginDeclaration::new(INPUT_PLUGIN_ID, nara_app::PluginCategory::Input);
+    nara_app::PluginDeclaration::new(INPUT_PLUGIN_ID, nara_app::PluginCategory::Input)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
 
 impl Plugin for InputPlugin {
     fn declaration() -> &'static nara_app::PluginDeclaration {

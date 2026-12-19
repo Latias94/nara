@@ -155,6 +155,7 @@ impl Plugin for Nav3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(PluginId::new("nara.nav.3d"), PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
                 .requires_plugins(&[nara_asset::ASSET_PLUGIN_ID]);
         &DECLARATION
     }
@@ -273,6 +274,7 @@ impl Plugin for Nav2dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(PluginId::new("nara.nav.2d"), PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
                 .requires_plugins(&[nara_asset::ASSET_PLUGIN_ID]);
         &DECLARATION
     }

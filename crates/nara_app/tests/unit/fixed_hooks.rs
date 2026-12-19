@@ -9,6 +9,9 @@ struct Conflict;
 static CAPTURES: AtomicUsize = AtomicUsize::new(0);
 impl FixedCheckpoint for Original {
     const KEY: &'static str = "test.original";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.0 == saved.0
+    }
     fn fixed(&self) -> bool {
         true
     }
@@ -22,6 +25,9 @@ impl FixedCheckpoint for Original {
 }
 impl FixedCheckpoint for Conflict {
     const KEY: &'static str = Original::KEY;
+    fn same_fixed_state(&self, _saved: &Self) -> bool {
+        true
+    }
     fn fixed(&self) -> bool {
         true
     }
@@ -105,6 +111,9 @@ struct Requiring(u8);
 
 impl FixedCheckpoint for Required {
     const KEY: &'static str = "test.A";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.0 == saved.0
+    }
 
     fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
         out.tag(self.0);
@@ -113,6 +122,9 @@ impl FixedCheckpoint for Required {
 
 impl FixedCheckpoint for Requiring {
     const KEY: &'static str = "test.Z";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.0 == saved.0
+    }
 
     fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
         out.tag(self.0);

@@ -185,3 +185,159 @@ fn required_soft_and_optional_edges_can_form_a_cycle() {
     ));
     trace.assert_lifecycle(app, &[]);
 }
+
+#[test]
+fn planning_defers_factories_and_reports_order_and_reuse() {
+    let trace = Trace::default();
+    let mut app = App::new();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory = || {
+        let trace = trace.clone();
+        let calls = calls.clone();
+        PluginDefinition::infallible(PluginDefinitionId::new("test.source", 1), [], move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            trace.plugin::<0>()
+        })
+    };
+    let plan = app
+        .plan_plugins((trace.plugin::<1>(), factory(), factory()))
+        .unwrap();
+    assert!(trace.0.lock().unwrap().is_empty());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(plan.report().reused_definitions, [SOURCE]);
+    assert_eq!(
+        plan.report()
+            .ordered_plugins
+            .iter()
+            .map(|p| (p.id, p.already_installed))
+            .collect::<Vec<_>>(),
+        [(SOURCE, false), (ORDERED, false)]
+    );
+    app.install_plan(plan).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let reuse = app.plan_plugins(factory()).unwrap();
+    assert!(
+        reuse
+            .report()
+            .ordered_plugins
+            .iter()
+            .all(|p| p.already_installed)
+    );
+    assert_eq!(reuse.report().reused_definitions, [SOURCE]);
+    app.install_plan(reuse).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    trace.assert_lifecycle(app, &[SOURCE, ORDERED]);
+}
+
+#[test]
+fn plan_includes_transitively_skipped_bridges_and_rejects_stale_batches() {
+    let trace = Trace::default();
+    let mut app = App::new();
+    let plan = app
+        .plan_plugins((
+            trace.plugin::<3>(),
+            trace.plugin::<2>(),
+            trace.plugin::<1>(),
+        ))
+        .unwrap();
+    assert_eq!(
+        plan.report().skipped_optional,
+        [
+            SkippedOptionalPlugin {
+                plugin_id: FOLLOWER,
+                missing_prerequisites: vec![OPTIONAL]
+            },
+            SkippedOptionalPlugin {
+                plugin_id: OPTIONAL,
+                missing_prerequisites: vec![SOURCE]
+            },
+        ]
+    );
+    assert!(plan.report().to_string().contains("test.optional"));
+    assert!(matches!(
+        App::new().install_plan(plan),
+        Err(PluginError::StalePlan)
+    ));
+    let plan = app.plan_plugins(trace.plugin::<1>()).unwrap();
+    app.init_schedule(crate::CoreStage::Update).unwrap();
+    assert!(matches!(
+        app.install_plan(plan),
+        Err(PluginError::StalePlan)
+    ));
+    let plan = app.plan_plugins(trace.plugin::<1>()).unwrap();
+    app.add_plugin(trace.plugin::<0>()).unwrap();
+    assert!(matches!(
+        app.install_plan(plan),
+        Err(PluginError::StalePlan)
+    ));
+    trace.assert_lifecycle(app, &[SOURCE]);
+}
+
+#[test]
+fn installation_preserves_preflight_visibility_and_reverse_shutdown_on_failure() {
+    #[derive(Resource)]
+    struct Built;
+    impl PluginPreflightResource for Built {}
+    struct First(Trace);
+    impl Plugin for First {
+        fn declaration() -> &'static PluginDeclaration {
+            &DECLARATIONS[0]
+        }
+        fn build(&self, app: &mut App) -> Result<(), PluginError> {
+            app.insert_resource(Built)?;
+            self.0.plugin::<0>().build(app)
+        }
+        fn shutdown(&self, context: &mut PluginShutdownContext<'_>) -> Result<(), PluginError> {
+            self.0.plugin::<0>().shutdown(context)
+        }
+    }
+    struct Fails(Trace);
+    impl Plugin for Fails {
+        fn declaration() -> &'static PluginDeclaration {
+            &DECLARATIONS[1]
+        }
+        fn preflight(&self, context: &PluginPreflightContext<'_>) -> Result<(), PluginError> {
+            assert!(context.get_structural_resource::<Built>().is_some());
+            self.0.plugin::<1>().preflight(context)
+        }
+        fn build(&self, app: &mut App) -> Result<(), PluginError> {
+            self.0.plugin::<1>().build(app)?;
+            Err(PluginError::SetupFailed {
+                plugin: ORDERED,
+                message: "expected failure".into(),
+            })
+        }
+        fn shutdown(&self, context: &mut PluginShutdownContext<'_>) -> Result<(), PluginError> {
+            self.0.plugin::<1>().shutdown(context)
+        }
+    }
+    for explicit in [false, true] {
+        let trace = Trace::default();
+        let mut app = App::new();
+        let plugins = (Fails(trace.clone()), First(trace.clone()));
+        let result = if explicit {
+            let plan = app.plan_plugins(plugins).unwrap();
+            app.install_plan(plan)
+        } else {
+            app.add_plugins(plugins).map_err(PluginError::from)
+        };
+        assert!(matches!(
+            result,
+            Err(PluginError::SetupFailed {
+                plugin: ORDERED,
+                ..
+            })
+        ));
+        assert_eq!(
+            *trace.0.lock().unwrap(),
+            [
+                (SOURCE, PluginHook::Build),
+                (ORDERED, PluginHook::Preflight),
+                (ORDERED, PluginHook::Build),
+                (ORDERED, PluginHook::Shutdown),
+                (SOURCE, PluginHook::Shutdown),
+            ]
+        );
+    }
+}

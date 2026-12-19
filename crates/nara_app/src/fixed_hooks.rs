@@ -38,6 +38,10 @@ pub trait FixedCheckpoint: Component<Mutability = Mutable> + Clone {
     }
     fn related(&self, _world: &World, _owner: Entity, _entities: &mut Vec<Entity>) {}
     fn encode(&self, world: &World, owner: Entity, out: &mut FixedBytes<'_>);
+    /// Compare the fields owned by fixed simulation. Equal values retain their change ticks.
+    /// Keep this projection in sync with restore and normalize signed zero as in FixedBytes.
+    fn same_fixed_state(&self, saved: &Self) -> bool;
+
     /// Merge only simulation-owned state for components shared with presentation clocks.
     fn restore(&mut self, saved: &Self) {
         self.clone_from(saved);
@@ -282,8 +286,12 @@ fn capture_components<T: FixedCheckpoint>(
         match phase {
             FixedRestorePhase::Write => {
                 for (&entity, saved) in &rows {
-                    if let Some(mut current) = world.get_mut::<T>(entity) {
-                        current.restore(saved);
+                    if let Some(current) = world.get::<T>(entity) {
+                        if !current.same_fixed_state(saved)
+                            && let Some(mut current) = world.get_mut::<T>(entity)
+                        {
+                            current.restore(saved);
+                        }
                     } else if let Ok(mut row) = world.get_entity_mut(entity)
                         && let Some(restored) = saved.restore_missing()
                     {
@@ -371,6 +379,7 @@ impl App {
                 T::encode_shared(world, out);
             },
         });
+        self.bump_configuration();
         Ok(self)
     }
     pub fn fixed_checkpoint_entities(&self, entities: &mut Vec<Entity>) {

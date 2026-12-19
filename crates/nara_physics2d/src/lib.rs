@@ -147,7 +147,8 @@ pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
     nara_physics::PhysicsProvenance::rapier("rapier2d", rapier2d::VERSION, "dim2");
 const _: () = assert!(rapier2d::math::SIMD_WIDTH == 4);
 const PHYSICS_2D_DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(PHYSICS_2D_PLUGIN_ID, PluginCategory::Runtime);
+    PluginDeclaration::new(PHYSICS_2D_PLUGIN_ID, PluginCategory::Runtime)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
 
 /// System sets for preparing and stepping 2D physics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]

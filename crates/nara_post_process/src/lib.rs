@@ -30,7 +30,8 @@ pub use nara_render_core::gpu::post_process::{
 pub const POST_PROCESS_PLUGIN_ID: PluginId = PluginId::new("nara.post_process");
 
 const POST_PROCESS_PLUGIN_DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(POST_PROCESS_PLUGIN_ID, PluginCategory::Render);
+    PluginDeclaration::new(POST_PROCESS_PLUGIN_ID, PluginCategory::Render)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly);
 
 const CUSTOM_STAGES: [PostProcessStage; 5] = [
     PostProcessStage::BeforeTransparent,

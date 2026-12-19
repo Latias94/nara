@@ -54,6 +54,7 @@ use web::{Backend, DeviceId};
 pub const GAMEPAD_PLUGIN_ID: PluginId = PluginId::new("nara.gamepad");
 const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(GAMEPAD_PLUGIN_ID, PluginCategory::Input)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
         .requires_plugins(&[INPUT_PLUGIN_ID]);
 const MAX_DEVICES: usize = 64;
 const PRIMARY_ROUTE: GamepadRoute = GamepadRoute::new(InputWindowId::PRIMARY, InputSeatId::PRIMARY);

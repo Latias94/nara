@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{NetError, NetTick, replication::encode_value};
-use nara_app::{App, AppFrameOutcome, FixedCheckpointRequirement, FixedTimelineSnapshot, States};
+use nara_app::{App, AppFrameOutcome, FixedTimelineSnapshot, States};
 use nara_core::DeterministicRng;
 use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::component::ComponentId};
 use nara_input::{
@@ -16,7 +16,8 @@ use nara_reflect::Schema;
 use nara_scene_data::spatial::WorldOriginOffset3d;
 
 use super::{
-    CanonicalDigest, RollbackLocal, RollbackTracked,
+    CanonicalDigest, RollbackAdmissionPolicy, RollbackLocal, RollbackPlan, RollbackPlanAudit,
+    RollbackTracked,
     digest::entity_order,
     input_queue::next_tick,
     scope::{EntityScope, ScopeSource},
@@ -125,7 +126,7 @@ pub struct RollbackWorldRunner {
     components: HashSet<TypeId>,
     tracked_components: HashMap<TypeId, ResolveComponent>,
     scope_sources: Vec<ScopeSource>,
-    checkpoint_resources: HashSet<TypeId>,
+    plan: RollbackPlan,
 }
 
 impl RollbackWorldRunner {
@@ -135,9 +136,20 @@ impl RollbackWorldRunner {
         Self::new_with(app, |_| Ok(()))
     }
 
+    /// Checks installed plugin declarations before startup can run side effects.
+    pub fn new_with_policy(app: App, policy: RollbackAdmissionPolicy) -> Result<Self, NetError> {
+        policy.check(&app)?;
+        Self::new(app)
+    }
+
+    /// Inspect current requirements against the hooks actually installed on this runner.
+    pub fn audit_rollback_plan(&self) -> RollbackPlanAudit {
+        self.plan.audit(&self.app)
+    }
+
     /// Registers game-owned fixed systems' state after startup and before checking requirements.
     /// Use [`Self::register_resource`] or [`Self::register_resource_checkpoint`] for resources
-    /// that declare a [`FixedCheckpointRequirement`].
+    /// that declare a [`nara_app::FixedCheckpointRequirement`].
     pub fn new_with(
         mut app: App,
         configure: impl FnOnce(&mut Self) -> Result<(), NetError>,
@@ -165,7 +177,7 @@ impl RollbackWorldRunner {
             components: HashSet::new(),
             tracked_components: HashMap::new(),
             scope_sources: Vec::new(),
-            checkpoint_resources: HashSet::new(),
+            plan: RollbackPlan::default(),
         };
         runner.register_component_capture::<RollbackTracked>(PartialEq::eq);
         spatial::register(&mut runner);
@@ -174,12 +186,14 @@ impl RollbackWorldRunner {
         #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
         super::navigation::register(&mut runner)?;
         // Reserve built-in resources so a duplicate registration cannot override restoration.
-        runner.checkpoint_resources.extend([
+        for id in [
             TypeId::of::<RollbackRng>(),
             TypeId::of::<ActionBuffer>(),
             TypeId::of::<FixedActionState>(),
             TypeId::of::<WorldOriginOffset3d>(),
-        ]);
+        ] {
+            runner.support_checkpoint_resource_id(id);
+        }
         configure(&mut runner)?;
         runner.validate_checkpoint_resources()?;
         Ok(runner)
@@ -272,6 +286,7 @@ impl RollbackWorldRunner {
             Ok(())
         })?;
         self.register_resource_capture::<R>();
+        self.plan.register_digest::<R>();
         Ok(self)
     }
 
@@ -286,7 +301,7 @@ impl RollbackWorldRunner {
         encode: fn(&R, &mut CanonicalDigest) -> Result<(), NetError>,
     ) -> Result<&mut Self, NetError> {
         let resource = TypeId::of::<R>();
-        if self.checkpoint_resources.contains(&resource) {
+        if self.plan.captures.contains(&resource) {
             return Err(NetError::InvalidConfig(
                 "resource already has rollback capture",
             ));
@@ -345,6 +360,9 @@ impl RollbackWorldRunner {
         Ok(NetTick(self.app.capture_fixed_clock()?.time().tick()))
     }
 
+    /// Captures the app's fixed timeline plus the runner's RNG, input snapshot and
+    /// buffer, world origin, scoped entities, spatial data and registered state.
+    /// Keep checkpoint entities alive until the checkpoint leaves the rollback window.
     pub fn capture_checkpoint(&self) -> Result<RollbackCheckpoint, NetError> {
         self.validate_checkpoint_resources()?;
         let world = self.app.world();
@@ -365,6 +383,8 @@ impl RollbackWorldRunner {
         })
     }
 
+    /// Validates retained entities and restores the full runner checkpoint, including
+    /// the fixed timeline. Host presentation and system-local cursors keep advancing.
     pub fn restore_checkpoint(&mut self, checkpoint: &RollbackCheckpoint) -> Result<(), NetError> {
         let world = self.app.world();
         checkpoint.validate_entities(world)?;
@@ -654,7 +674,7 @@ impl RollbackWorldRunner {
     }
 
     pub(super) fn register_resource_capture<R: Resource + Clone + PartialEq>(&mut self) {
-        if self.checkpoint_resources.insert(TypeId::of::<R>()) {
+        if self.plan.captures.insert(TypeId::of::<R>()) {
             self.add_capture(|world, _| {
                 let value = world.get_resource::<R>().cloned();
                 SavedWorld::custom(Vec::new(), move |world| {
@@ -670,21 +690,15 @@ impl RollbackWorldRunner {
     }
 
     pub(super) fn support_checkpoint_resource_id(&mut self, resource: TypeId) {
-        self.checkpoint_resources.insert(resource);
+        self.plan.captures.insert(resource);
+        self.plan.digests.insert(resource);
     }
 
     fn validate_checkpoint_resources(&self) -> Result<(), NetError> {
         let world = self.app.world();
-        for (id, entity) in world.resource_entities().iter() {
-            if !world
-                .components()
-                .get_info(id)
-                .and_then(|info| info.type_id())
-                .is_some_and(|id| self.checkpoint_resources.contains(&id))
-                && let Some(requirement) = world.get::<FixedCheckpointRequirement>(entity)
-                && world.contains_resource_by_id(id)
-            {
-                return Err(NetError::UnsupportedRollbackResource(requirement.0));
+        for (resource, name) in super::plan::requirements(world) {
+            if !resource.is_some_and(|id| self.plan.captures.contains(&id)) {
+                return Err(NetError::UnsupportedRollbackResource(name));
             }
         }
         #[cfg(feature = "nav-3d")]

@@ -141,10 +141,10 @@ fn migrate(
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Snapshot(BTreeMap<usize, CommittedField>);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct CommittedField {
     value: Value,
     velocity: [f64; 4],
@@ -245,14 +245,14 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct DeadBlend {
     duration: Duration,
     elapsed: Duration,
     offsets: BTreeMap<usize, Offset>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Offset {
     outgoing: CommittedField,
     destination: Value,

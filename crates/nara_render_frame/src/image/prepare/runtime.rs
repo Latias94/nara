@@ -22,7 +22,8 @@ pub struct ImagePreparePlugin;
 pub const IMAGE_PREPARE_PLUGIN_ID: nara_app::PluginId =
     nara_app::PluginId::new("nara.image.prepare");
 pub const IMAGE_PREPARE_PLUGIN_DECLARATION: nara_app::PluginDeclaration =
-    nara_app::PluginDeclaration::new(IMAGE_PREPARE_PLUGIN_ID, nara_app::PluginCategory::Render);
+    nara_app::PluginDeclaration::new(IMAGE_PREPARE_PLUGIN_ID, nara_app::PluginCategory::Render)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly);
 
 impl Plugin for ImagePreparePlugin {
     fn declaration() -> &'static nara_app::PluginDeclaration {

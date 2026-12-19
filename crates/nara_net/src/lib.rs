@@ -29,8 +29,8 @@ pub use protocol::{
 pub mod prelude {
     #[cfg(feature = "rollback")]
     pub use crate::rollback::{
-        RollbackConfig, RollbackDriver, RollbackLocal, RollbackSession, RollbackTracked,
-        RollbackWorldRunner,
+        RollbackAdmissionPolicy, RollbackConfig, RollbackDriver, RollbackLocal, RollbackPlan,
+        RollbackPlanAudit, RollbackSession, RollbackTracked, RollbackWorldRunner,
     };
     pub use crate::transport::{NetChannel, NetTransport, TransportPacket};
     #[cfg(not(target_family = "wasm"))]

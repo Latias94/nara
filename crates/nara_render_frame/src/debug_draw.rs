@@ -52,7 +52,8 @@ pub struct DebugDrawPlugin;
 impl Plugin for DebugDrawPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(DEBUG_DRAW_PLUGIN_ID, PluginCategory::Render);
+            PluginDeclaration::new(DEBUG_DRAW_PLUGIN_ID, PluginCategory::Render)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly);
         &DECLARATION
     }
 

@@ -19,6 +19,9 @@ use super::{
 
 impl FixedCheckpoint for AnimationRetargetClock {
     const KEY: &'static str = "nara.retarget-clock.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self == saved
+    }
 
     fn fixed(&self) -> bool {
         self.0 == SimClock::Fixed
@@ -31,6 +34,9 @@ impl FixedCheckpoint for AnimationRetargetClock {
 
 impl FixedCheckpoint for AnimationRetarget3d {
     const KEY: &'static str = "nara.retarget.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self == saved
+    }
 
     fn fixed_in_world(&self, world: &World, owner: Entity) -> bool {
         effective_clock(world, owner, None) == SimClock::Fixed

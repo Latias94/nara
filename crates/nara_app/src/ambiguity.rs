@@ -34,6 +34,34 @@ pub struct ScheduleAmbiguity {
     pub conflicts: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ScheduleInspectionError {
+    #[error("missing schedule {schedule}")]
+    MissingSchedule { schedule: String },
+    #[error("failed to build {schedule}: {message}")]
+    BuildFailed { schedule: String, message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleHealth {
+    Clean,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleSystemInfo {
+    pub key: SystemKey,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleReport {
+    pub schedule: String,
+    pub health: ScheduleHealth,
+    pub systems: Vec<ScheduleSystemInfo>,
+    pub ambiguities: Vec<ScheduleAmbiguity>,
+}
+
 #[derive(Default)]
 pub(super) struct AmbiguitySettings {
     default: ScheduleAmbiguityPolicy,
@@ -104,7 +132,7 @@ impl App {
         schedule: impl ScheduleLabel,
         policy: ScheduleAmbiguityPolicy,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         apply_policy(self.schedule_entry(schedule.intern()), policy);
         Ok(self)
     }
@@ -114,7 +142,7 @@ impl App {
         &mut self,
         policy: ScheduleAmbiguityPolicy,
     ) -> Result<&mut Self, PluginError> {
-        self.check_configuration()?;
+        self.begin_configuration_edit()?;
         self.ambiguity.default = policy;
         for (_, schedule) in self.schedules_mut().iter_mut() {
             apply_policy(schedule, policy);
@@ -122,17 +150,17 @@ impl App {
         Ok(self)
     }
 
-    /// Builds the graph without running scheduled systems, even under the Ignore policy.
-    /// Missing schedules and graphs that fail before conflict analysis produce no reports.
-    pub fn check_schedule_ambiguities_in(
+    /// Builds a schedule without running it. An elevated ambiguity still has a
+    /// usable conflict graph, even when the execution policy rejects that graph.
+    pub fn inspect_schedule(
         &mut self,
         schedule: impl ScheduleLabel,
-    ) -> Vec<ScheduleAmbiguity> {
+    ) -> Result<ScheduleReport, ScheduleInspectionError> {
         let label = schedule.intern();
-        let Some(schedule) = self.get_schedule(label) else {
-            return Vec::new();
+        let missing = || ScheduleInspectionError::MissingSchedule {
+            schedule: format!("{label:?}"),
         };
-        if schedule.is_changed() {
+        if self.get_schedule(label).ok_or_else(missing)?.is_changed() {
             self.prepare_schedule(label);
         }
         self.world
@@ -141,24 +169,61 @@ impl App {
                 match schedule.initialize(world) {
                     Ok(_)
                     | Err(ScheduleBuildError::Elevated(ScheduleBuildWarning::Ambiguity(_))) => {
-                        self.ambiguity.reports(world, schedule)
+                        let systems = self.ambiguity.systems(schedule);
+                        let ambiguities = self.ambiguity.reports(world, schedule, &systems);
+                        Ok(ScheduleReport {
+                            schedule: format!("{label:?}"),
+                            health: if ambiguities.is_empty() {
+                                ScheduleHealth::Clean
+                            } else {
+                                ScheduleHealth::Ambiguous
+                            },
+                            systems,
+                            ambiguities,
+                        })
                     }
-                    Err(_) => Vec::new(),
+                    Err(error) => Err(ScheduleInspectionError::BuildFailed {
+                        schedule: format!("{label:?}"),
+                        message: self.ambiguity.build_error(&error, world, schedule),
+                    }),
                 }
             })
+            .map_err(|_| missing())?
+    }
+
+    /// Returns one result per installed schedule, ordered by label, retaining build failures.
+    pub fn inspect_all_schedules(
+        &mut self,
+    ) -> Vec<Result<ScheduleReport, ScheduleInspectionError>> {
+        let mut labels: Vec<_> = self
+            .schedules_mut()
+            .iter()
+            .map(|(_, s)| s.label())
+            .collect();
+        labels.sort_by_cached_key(|label| format!("{label:?}"));
+        labels
+            .into_iter()
+            .map(|label| self.inspect_schedule(label))
+            .collect()
+    }
+
+    /// Missing schedules and failed builds contribute no conflicts.
+    pub fn check_schedule_ambiguities_in(
+        &mut self,
+        schedule: impl ScheduleLabel,
+    ) -> Vec<ScheduleAmbiguity> {
+        self.inspect_schedule(schedule)
+            .map(|r| r.ambiguities)
             .unwrap_or_default()
     }
 
     /// Returns all current conflicts, sorted by schedule, system pair and component names.
     pub fn check_schedule_ambiguities(&mut self) -> Vec<ScheduleAmbiguity> {
-        let labels: Vec<_> = self
-            .schedules_mut()
-            .iter()
-            .map(|(_, schedule)| schedule.label())
-            .collect();
-        let mut reports: Vec<_> = labels
+        let mut reports: Vec<_> = self
+            .inspect_all_schedules()
             .into_iter()
-            .flat_map(|label| self.check_schedule_ambiguities_in(label))
+            .flatten()
+            .flat_map(|r| r.ambiguities)
             .collect();
         reports.sort_unstable();
         reports
@@ -260,7 +325,7 @@ impl AmbiguitySettings {
             let mut message = String::from(
                 "Systems with conflicting access have no defined order. Add before, after or chain to order them.",
             );
-            for report in self.reports(world, schedule) {
+            for report in self.reports(world, schedule, &self.systems(schedule)) {
                 let access = if report.conflicts.is_empty() {
                     "World".into()
                 } else {
@@ -277,31 +342,55 @@ impl AmbiguitySettings {
         error.to_string(schedule.graph(), world)
     }
 
-    fn reports(&self, world: &World, schedule: &Schedule) -> Vec<ScheduleAmbiguity> {
+    fn systems(&self, schedule: &Schedule) -> Vec<ScheduleSystemInfo> {
+        // Successful builds move systems into the executor. Elevated warnings
+        // leave them in the graph.
+        let label = schedule.label();
+        schedule
+            .systems()
+            .into_iter()
+            .flatten()
+            .chain(
+                schedule
+                    .graph()
+                    .systems
+                    .iter()
+                    .map(|(key, system, _)| (key, system)),
+            )
+            .map(|(key, system)| ScheduleSystemInfo {
+                key,
+                name: if bevy_names_available() {
+                    system.name().to_string()
+                } else {
+                    self.registrations
+                        .get(&(label, key))
+                        .map(|r| r.system.to_owned())
+                        .unwrap_or_else(|| format!("{key:?}"))
+                },
+            })
+            .collect()
+    }
+
+    fn reports(
+        &self,
+        world: &World,
+        schedule: &Schedule,
+        systems: &[ScheduleSystemInfo],
+    ) -> Vec<ScheduleAmbiguity> {
         let graph = schedule.graph();
         if graph.conflicting_systems().is_empty() {
             return Vec::new();
         }
         let label = schedule.label();
         let registration = |key| self.registrations.get(&(label, key));
-        // Successful builds move the systems into the executor. Elevated warnings leave
-        // them in the graph, so graph.get_node_name alone cannot handle both cases.
-        let names: HashMap<_, _> = if bevy_names_available() {
-            schedule
-                .systems()
-                .into_iter()
-                .flatten()
-                .chain(graph.systems.iter().map(|(key, system, _)| (key, system)))
-                .map(|(key, system)| (key, system.name()))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        let names: HashMap<_, _> = systems
+            .iter()
+            .map(|system| (system.key, &system.name))
+            .collect();
         let name = |key| {
             names
                 .get(&key)
-                .map(ToString::to_string)
-                .or_else(|| registration(key).map(|r| r.system.to_string()))
+                .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("{key:?}"))
         };
         let mut reports = Vec::new();

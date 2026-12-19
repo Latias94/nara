@@ -14,7 +14,8 @@ use super::{Sprite, SpriteAnchor, TextureRegion};
 mod tests;
 
 const ID: PluginId = PluginId::new("nara.sprite-property-animation");
-const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime);
+const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime)
+    .with_rollback_compatibility(nara_app::RollbackCompatibility::Deterministic);
 
 /// Registers typed `nara.Sprite` properties for animation players, graphs, and tweens.
 /// Use Bool for `flip_x` and `flip_y`, I64 in the i32 range for `layer` and `sort_key`,

@@ -235,6 +235,9 @@ impl Plugin for Ragdoll3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(RAGDOLL_3D_PLUGIN_ID, PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Incompatible {
+                    reason: "ragdoll bodies require a custom solver checkpoint",
+                })
                 .requires_plugins(&[PHYSICS_3D_PLUGIN_ID]);
         &DECLARATION
     }

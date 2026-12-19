@@ -57,7 +57,8 @@ pub fn plugin(world_canvas: Option<WorldCanvas>) -> PluginDefinition {
 
 pub const RENDER_PLUGIN_ID: PluginId = PluginId::new("nara.render");
 pub const RENDER_PLUGIN_DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(RENDER_PLUGIN_ID, PluginCategory::Render);
+    PluginDeclaration::new(RENDER_PLUGIN_ID, PluginCategory::Render)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly);
 
 impl Plugin for RenderPlugin {
     fn declaration() -> &'static PluginDeclaration {

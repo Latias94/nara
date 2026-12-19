@@ -81,6 +81,7 @@ impl Plugin for PosePostProcessPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(POSE_POST_PROCESS_PLUGIN_ID, PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable)
                 .requires_plugins(&[SPATIAL_3D_PLUGIN_ID]);
         &DECLARATION
     }

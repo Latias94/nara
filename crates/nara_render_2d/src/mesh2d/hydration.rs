@@ -29,6 +29,7 @@ impl Plugin for Mesh2dSourceHydrationPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(MESH_2D_SOURCE_HYDRATION_PLUGIN_ID, PluginCategory::Runtime)
+                .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
                 .requires_plugins(&[MESH_2D_PLUGIN_ID, IMAGE_PLUGIN_ID]);
         &DECLARATION
     }

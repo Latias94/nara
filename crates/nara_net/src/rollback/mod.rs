@@ -11,6 +11,7 @@ mod input_queue;
 mod navigation;
 #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
 mod physics;
+mod plan;
 mod scope;
 mod session;
 mod spatial;
@@ -21,6 +22,7 @@ pub use wire::{ROLLBACK_WIRE_VERSION, RollbackDriver};
 pub use config::RollbackConfig;
 pub use digest::{CanonicalDigest, DesyncReport, SyncDigestRecord};
 pub use input_queue::{RollbackInput, RollbackInputQueue};
+pub use plan::{RollbackAdmissionPolicy, RollbackPlan, RollbackPlanAudit};
 pub use scope::{RollbackLocal, RollbackTracked};
 pub use session::RollbackSession;
 pub use world::{RollbackCheckpoint, RollbackRng, RollbackWorldRunner};

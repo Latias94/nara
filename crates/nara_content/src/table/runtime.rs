@@ -360,6 +360,7 @@ impl Registration {
 pub const DATA_TABLE_PLUGIN_ID: PluginId = PluginId::new("nara.data-table");
 const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(DATA_TABLE_PLUGIN_ID, PluginCategory::Asset)
+        .with_rollback_compatibility(nara_app::RollbackCompatibility::Deterministic)
         .requires_plugins(&[ASSET_PLUGIN_ID]);
 
 /// Installs table loading and post-publication registry synchronization.

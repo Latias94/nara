@@ -5,6 +5,7 @@ impl App {
         &mut self,
         runner: impl FnOnce(App) -> Result<AppExit, AppRunError> + 'static,
     ) -> &mut Self {
+        self.bump_configuration();
         self.runner = Some(Box::new(runner));
         self
     }
@@ -175,6 +176,7 @@ impl App {
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         let generation = RuntimeGeneration::allocate()?;
+        self.bump_configuration();
         self.generation = Some(generation);
         self.world.insert_resource(generation);
         {

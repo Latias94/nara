@@ -145,6 +145,7 @@ pub struct FixedSimulation(());
 impl App {
     /// Runs after a successful fixed schedule and message commit, including each tick in a batch.
     pub fn on_fixed_commit(&mut self, commit: fn(&mut World)) {
+        self.bump_configuration();
         self.fixed_commits.push(commit);
     }
 
@@ -239,6 +240,9 @@ impl App {
         Ok(self)
     }
 
+    /// Captures this world's fixed clock, fixed states, rollback message logs and
+    /// registered FixedCheckpoint groups. For a network checkpoint including inputs,
+    /// RNG, spatial state and game registrations use nara_net's RollbackWorldRunner.
     pub fn capture_fixed_timeline(&self) -> Result<FixedTimelineSnapshot, FixedCheckpointError> {
         self.check_rollback_message_buffers()?;
         Ok(FixedTimelineSnapshot {
@@ -259,6 +263,8 @@ impl App {
         })
     }
 
+    /// Restores only the scope of [Self::capture_fixed_timeline] in the original world.
+    /// Entity lifetimes and other game state belong to the caller or network runner.
     /// Rewinds the fixed timeline and discards messages from the abandoned execution. Pending
     /// messages are published with fresh, monotonic IDs. Rollback gameplay reads the restored
     /// [`FixedEventLog`] by tick. The system-local cursors of ordinary `MessageReader`s keep

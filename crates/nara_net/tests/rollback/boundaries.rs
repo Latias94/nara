@@ -79,29 +79,7 @@ fn change_observer() -> RollbackSession {
 fn unchanged_registered_components_resources_and_states_do_not_trigger_replay_changes() {
     let mut lockstep = change_observer();
     let mut delayed = change_observer();
-    for tick in 1..=3 {
-        let input = if tick == 2 {
-            held(REMOTE, "corrected")
-        } else {
-            RecordedActions::default()
-        };
-        lockstep.submit_input(REMOTE, NetTick(tick), input).unwrap();
-        if tick != 2 {
-            delayed
-                .submit_input(REMOTE, NetTick(tick), RecordedActions::default())
-                .unwrap();
-        }
-        for session in [&mut lockstep, &mut delayed] {
-            submit_neutral(session, tick);
-            session.advance().unwrap();
-        }
-    }
-    assert_eq!(
-        delayed
-            .submit_input(REMOTE, NetTick(2), held(REMOTE, "corrected"))
-            .unwrap(),
-        Some(NetTick(2))
-    );
+    replay_late_input(&mut lockstep, &mut delayed);
     assert_eq!(
         lockstep.app().world().resource::<ObservedChanges>().0,
         [1, 1, 1]
@@ -519,6 +497,7 @@ fn custom_required_resource_registers_its_checkpoint_before_startup_validation()
         Ok(())
     })
     .unwrap();
+    assert!(runner.audit_rollback_plan().is_ready());
     let checkpoint = runner.capture_checkpoint().unwrap();
     runner.step(STEP, RecordedActions::default()).unwrap();
     assert_eq!(runner.app().world().resource::<CustomFixedSolver>().0, 12);
@@ -534,6 +513,9 @@ struct FixedEncodingFailure(bool);
 
 impl nara_app::FixedCheckpoint for FixedEncodingFailure {
     const KEY: &'static str = "test.encoding-failure";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.0 == saved.0
+    }
 
     fn encode(&self, _: &nara_ecs::World, _: nara_ecs::Entity, out: &mut nara_app::FixedBytes<'_>) {
         if self.0 {
@@ -626,4 +608,219 @@ fn rejected_digest_does_not_commit_playback_stop() {
             .resource::<FixedInputReplay>()
             .buffer_clear_pending()
     );
+}
+
+fn replay_late_input(lockstep: &mut RollbackSession, delayed: &mut RollbackSession) {
+    for tick in 1..=3 {
+        let input = if tick == 2 {
+            held(REMOTE, "corrected")
+        } else {
+            RecordedActions::default()
+        };
+        lockstep.submit_input(REMOTE, NetTick(tick), input).unwrap();
+        if tick != 2 {
+            delayed
+                .submit_input(REMOTE, NetTick(tick), RecordedActions::default())
+                .unwrap();
+        }
+        for session in [&mut *lockstep, &mut *delayed] {
+            submit_neutral(session, tick);
+            session.advance().unwrap();
+        }
+    }
+    assert_eq!(
+        delayed
+            .submit_input(REMOTE, NetTick(2), held(REMOTE, "corrected"))
+            .unwrap(),
+        Some(NetTick(2))
+    );
+}
+
+#[derive(Component, Clone, Debug, PartialEq, Eq, Schema)]
+#[schema(id = "test.Counter", version = 1)]
+struct Counter {
+    value: u64,
+}
+
+impl nara_app::FixedCheckpoint for Counter {
+    const KEY: &'static str = "test.counter.fixed";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self.value == saved.value
+    }
+    fn encode(&self, _: &nara_ecs::World, _: nara_ecs::Entity, out: &mut nara_app::FixedBytes<'_>) {
+        out.u64(self.value);
+    }
+}
+
+#[derive(Resource, Clone, Default, PartialEq)]
+struct Seen(u64);
+
+fn counter_runner(fixed: bool) -> (RollbackWorldRunner, nara_ecs::Entity) {
+    let mut app = app_with_input();
+    let owner = app.world_mut().unwrap().spawn(Counter { value: 42 }).id();
+    app.init_resource::<Seen>()
+        .unwrap()
+        .add_systems(
+            CoreStage::FixedUpdate,
+            |changed: Query<(), Changed<Counter>>, mut seen: ResMut<Seen>| {
+                seen.0 += changed.iter().count() as u64;
+            },
+        )
+        .unwrap();
+    if fixed {
+        app.register_fixed_checkpoint::<Counter>().unwrap();
+    }
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    if !fixed {
+        runner.register_component::<Counter>().unwrap();
+    }
+    runner
+        .register_resource::<Seen>("test.seen", |seen, digest| {
+            digest.push_u64(seen.0);
+            Ok(())
+        })
+        .unwrap();
+    (runner, owner)
+}
+
+#[test]
+fn equal_counter_replay_preserves_changed_and_confirmed_digest_for_both_registrations() {
+    for fixed in [false, true] {
+        let peer = || RollbackSession::new(config(), counter_runner(fixed).0).unwrap();
+        let mut on_time = peer();
+        let mut delayed = peer();
+        replay_late_input(&mut on_time, &mut delayed);
+        for peer in [&on_time, &delayed] {
+            assert_eq!(peer.app().world().resource::<Seen>().0, 1);
+        }
+        let confirmed =
+            |peer: &RollbackSession| peer.digest_record(NetTick(3)).unwrap().confirmed.unwrap();
+        assert_eq!(confirmed(&on_time), confirmed(&delayed));
+    }
+}
+
+#[test]
+fn restoring_a_different_or_missing_counter_is_a_change() {
+    for fixed in [false, true] {
+        for missing in [false, true] {
+            let (mut runner, owner) = counter_runner(fixed);
+            runner.step(STEP, RecordedActions::default()).unwrap();
+            let snapshot = runner.capture_checkpoint().unwrap();
+            let mut row = runner.app_mut().world_mut().unwrap().entity_mut(owner);
+            if missing {
+                row.remove::<Counter>();
+            } else {
+                row.get_mut::<Counter>().unwrap().value = 7;
+            }
+            // Consume the forward write before testing the restore's change tick.
+            runner.step(STEP, RecordedActions::default()).unwrap();
+            runner.restore_checkpoint(&snapshot).unwrap();
+            assert_eq!(
+                runner.app().world().get::<Counter>(owner).unwrap().value,
+                42
+            );
+            runner.step(STEP, RecordedActions::default()).unwrap();
+            assert_eq!(runner.app().world().resource::<Seen>().0, 2);
+        }
+    }
+}
+
+mod admission {
+    use super::*;
+    use nara_app::{
+        Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
+    };
+    use nara_net::rollback::{RollbackAdmissionPolicy, RollbackPlan};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const UNKNOWN: PluginId = PluginId::new("test.unknown");
+    const EXTERNAL: PluginId = PluginId::new("test.external");
+    const SAVE: PluginId = PluginId::new("test.save");
+    static DECLARATIONS: [PluginDeclaration; 3] = [
+        PluginDeclaration::new(UNKNOWN, PluginCategory::Runtime),
+        PluginDeclaration::new(EXTERNAL, PluginCategory::Runtime).with_rollback_compatibility(
+            RollbackCompatibility::Incompatible {
+                reason: "wall clock",
+            },
+        ),
+        PluginDeclaration::new(SAVE, PluginCategory::Service)
+            .with_rollback_compatibility(RollbackCompatibility::ConfirmedTickOnly),
+    ];
+    struct Example<const N: usize>;
+    impl<const N: usize> Plugin for Example<N> {
+        fn declaration() -> &'static PluginDeclaration {
+            &DECLARATIONS[N]
+        }
+        fn build(&self, _: &mut App) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn admission_rejects_before_startup_and_defaults_to_permissive() {
+        use RollbackAdmissionPolicy::*;
+        for (policy, unknown, reject) in [
+            (RejectIncompatible, false, true),
+            (Strict, false, true),
+            (Strict, true, true),
+            (RejectIncompatible, true, false),
+            (Permissive, false, false),
+        ] {
+            let starts = Arc::new(AtomicUsize::new(0));
+            let counter = starts.clone();
+            let mut app = app_with_input();
+            app.add_systems(nara_app::StartupStage::Scene, move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+            if unknown {
+                app.add_plugin(Example::<0>).unwrap();
+            } else {
+                app.add_plugin(Example::<1>).unwrap();
+            }
+            let result = if policy == Permissive {
+                RollbackWorldRunner::new(app)
+            } else {
+                RollbackWorldRunner::new_with_policy(app, policy)
+            };
+            if reject {
+                assert!(matches!(
+                    result,
+                    Err(NetError::RollbackAdmissionRejected { .. })
+                ));
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(starts.load(Ordering::SeqCst), usize::from(!reject));
+        }
+    }
+
+    #[test]
+    fn audit_covers_contracts_and_independent_resource_gaps() {
+        let mut app = app_with_input();
+        let audit = RollbackPlan::audit_app(&app);
+        assert!(audit.is_ready());
+        assert_eq!(audit.checkpointable_plugins, [nara_input::INPUT_PLUGIN_ID]);
+        app.add_plugins((Example::<0>, Example::<1>, Example::<2>))
+            .unwrap();
+        app.insert_resource(CustomFixedSolver(2))
+            .unwrap()
+            .insert_resource(UnhandledSolver)
+            .unwrap();
+        let mut plan = RollbackPlan::default();
+        plan.register_capture::<CustomFixedSolver>()
+            .register_digest::<UnhandledSolver>();
+        let audit = plan.audit(&app);
+        assert_eq!(audit.unknown_plugins, [UNKNOWN]);
+        assert_eq!(audit.incompatible_plugins, [(EXTERNAL, "wall clock")]);
+        assert_eq!(audit.confirmed_tick_only_plugins, [SAVE]);
+        assert_eq!(audit.missing_capture, ["unhandled test solver"]);
+        assert_eq!(audit.missing_digest, ["custom fixed solver"]);
+        assert!(audit.to_string().contains("wall clock"));
+        assert!(audit.has_incompatible());
+        assert!(!audit.is_ready());
+    }
 }
