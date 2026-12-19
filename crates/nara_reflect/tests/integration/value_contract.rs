@@ -738,6 +738,46 @@ fn member_writes_keep_native_runtime_state_through_staged_updates() {
 }
 
 #[test]
+fn erased_writes_support_immutable_components_and_report_missing_values() {
+    use nara_ecs::World;
+    use nara_reflect::{SchemaPropertyError, SchemaPropertyOps};
+
+    #[derive(Component, Schema)]
+    #[component(storage = "SparseSet", immutable)]
+    #[schema(id = "nara.test.FixedValue", version = 1)]
+    struct FixedValue {
+        amount: u32,
+    }
+
+    let mut world = World::new();
+    let ops = SchemaPropertyOps::of::<FixedValue>();
+    let entity = world.spawn(FixedValue { amount: 1 }).id();
+    let path = "amount".parse().unwrap();
+    ops.write_field(&mut world, entity, &path, 2_u32.into())
+        .unwrap();
+    assert_eq!(world.get::<FixedValue>(entity).unwrap().amount, 2);
+    world.entity_mut(entity).remove::<FixedValue>();
+    assert!(matches!(
+        ops.write_field(&mut world, entity, &path, 3_u32.into()),
+        Err(SchemaPropertyError::MissingComponent(
+            "nara.test.FixedValue"
+        ))
+    ));
+}
+
+#[cfg(feature = "postcard")]
+#[test]
+fn postcard_field_only_advances_the_input_after_success() {
+    use nara_reflect::__macro_support::read_postcard_field;
+    let mut bytes = &[7, 0x80][..];
+    assert_eq!(read_postcard_field::<u32>(&mut bytes, "first").unwrap(), 7);
+    assert_eq!(bytes, &[0x80]);
+    let error = read_postcard_field::<u32>(&mut bytes, "second").unwrap_err();
+    assert!(error.to_string().contains("second"));
+    assert_eq!(bytes, &[0x80]);
+}
+
+#[test]
 fn erased_writes_validate_the_complete_candidate_before_mutating_the_world() {
     use nara_ecs::World;
     use nara_reflect::SchemaPropertyOps;

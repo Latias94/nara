@@ -9,6 +9,55 @@ pub const MAX_DIAGNOSTIC_BYTES: usize = 8_192;
 const MAX_ANNOTATED_SOURCE_BYTES: usize = 65_536;
 const MAX_DIAGNOSTIC_SPANS: usize = 16;
 
+/// Removes WGSL comments and redundant whitespace without rewriting tokens.
+/// A comment separates tokens just like whitespace. Keep one newline across
+/// nonempty lines, including line breaks inside nested block comments.
+#[must_use]
+pub fn minify_wgsl(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut depth = 0usize;
+    let mut line_comment = false;
+    let mut separator = None;
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => {
+                line_comment = false;
+                separator = Some('\n');
+            }
+            _ if line_comment => {}
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                depth += 1;
+                separator.get_or_insert(' ');
+            }
+            '*' if depth > 0 && chars.peek() == Some(&'/') => {
+                chars.next();
+                depth -= 1;
+            }
+            _ if depth > 0 => {}
+            '/' if chars.peek() == Some(&'/') => line_comment = true,
+            ' ' | '\t' => {
+                separator.get_or_insert(' ');
+            }
+            _ => {
+                if let Some(space) = separator.take()
+                    && !output.is_empty()
+                {
+                    output.push(space);
+                }
+                output.push(c);
+            }
+        }
+    }
+    // Leave malformed input intact so the compiler still diagnoses it.
+    if depth != 0 {
+        source.to_owned()
+    } else {
+        output
+    }
+}
+
 /// Parses complete WGSL source and bounds the compiler diagnostic.
 pub fn parse_wgsl(source: &str) -> Result<naga::Module, String> {
     parse(source, |_| None)

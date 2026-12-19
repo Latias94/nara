@@ -158,6 +158,7 @@ pub(super) struct DrawCommand {
 /// Scope this state to one contiguous run of mesh commands in a render pass.
 #[derive(Default)]
 pub(super) struct DrawState<'a> {
+    page: Option<&'a PooledMesh>,
     pipeline: Option<&'a wgpu::RenderPipeline>,
     textures: Option<&'a wgpu::BindGroup>,
     // A cleared slot is distinct from an unknown binding at pass entry.
@@ -172,6 +173,15 @@ fn binding_changed<T: Copy + PartialEq>(bound: &mut Option<T>, next: T) -> bool 
     true
 }
 
+impl<'a> DrawState<'a> {
+    fn bind_page(&mut self, pass: &mut wgpu::RenderPass<'_>, mesh: &'a PooledMesh) {
+        if self.page.is_none_or(|bound| !bound.shares_page(mesh)) {
+            mesh.bind(pass, true);
+            self.page = Some(mesh);
+        }
+    }
+}
+
 impl DrawCommand {
     pub(super) fn draw<'a>(
         &'a self,
@@ -180,6 +190,8 @@ impl DrawCommand {
         scene: &Scene,
         instances: Range<u32>,
     ) -> usize {
+        // Direct draws bind allocation slices and use mesh-local vertex indices.
+        state.page = None;
         self.bind_pipeline(state, pass, false);
         match &self.mesh {
             CommandMesh::Pooled(mesh) => mesh.bind(pass, false),
@@ -269,11 +281,17 @@ impl DrawCommand {
     ) -> bool {
         self.bind_pipeline(state, pass, indirect.unwrap_or(false));
         if level != 0 {
+            state.page = None;
             bind_indirect_mesh(pass, &self.lods[level - 1].as_ref().unwrap().0);
         } else {
             match &self.mesh {
-                CommandMesh::Pooled(mesh) => mesh.bind(pass, indirect.is_some()),
+                CommandMesh::Pooled(mesh) if indirect.is_some() => state.bind_page(pass, mesh),
+                CommandMesh::Pooled(mesh) => {
+                    state.page = None;
+                    mesh.bind(pass, false);
+                }
                 CommandMesh::Standalone(mesh) => {
+                    state.page = None;
                     if mesh
                         .indices
                         .as_ref()
@@ -328,8 +346,11 @@ impl DrawCommand {
         self.bind_pipeline(state, pass, indirect.clear_custom_group);
         let instances = batch.instances.len() as u32;
         match &self.mesh {
-            CommandMesh::Pooled(mesh) => mesh.bind(pass, true),
-            CommandMesh::Standalone(mesh) => bind_indirect_mesh(pass, mesh),
+            CommandMesh::Pooled(mesh) => state.bind_page(pass, mesh),
+            CommandMesh::Standalone(mesh) => {
+                state.page = None;
+                bind_indirect_mesh(pass, mesh);
+            }
         }
         let submeshes =
             index_ranges(&record.scene.instances.draws[self.index].mesh.0).count() as u32;
@@ -337,6 +358,7 @@ impl DrawCommand {
         if let Some(commands) = indirect.lod_commands.get(&batch.draw) {
             for (&command, (mesh, key)) in commands.iter().flatten().zip(self.lods.iter().flatten())
             {
+                state.page = None;
                 bind_indirect_mesh(pass, mesh);
                 draws += indirect.draw(
                     pass,

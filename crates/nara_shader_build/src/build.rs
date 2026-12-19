@@ -19,7 +19,7 @@ use wesl::{
     syntax::{GlobalDeclaration, ModulePath, Statement, TranslationUnit, TypeExpression},
 };
 
-use crate::{compute, dedup, lowering, uniformity};
+use crate::{compute, dedup, lowering, uniformity, wgsl::minify_wgsl};
 
 /// Resolves package modules from mounted shader roots in search order.
 pub struct MultiRootResolver {
@@ -190,7 +190,7 @@ pub fn write_builtins_dedup<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    write_dedup(resolver, shaders, None)
+    write_dedup(resolver, shaders, None, Vec::new())
 }
 
 /// Like `write_builtins_dedup`, also emitting `*_REFLECTION` constants using the
@@ -200,13 +200,24 @@ pub fn write_builtins_dedup_with_compute_reflections<'a>(
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
     type_prefix: &str,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    write_dedup(resolver, shaders, Some(type_prefix))
+    write_dedup(resolver, shaders, Some(type_prefix), Vec::new())
+}
+
+/// Shares the catalog pool with material extensions. Fragments are validated only
+/// when combined with a material, so they stay out of the standalone test catalog.
+pub fn write_builtins_dedup_with_fragments<'a>(
+    resolver: &MultiRootResolver,
+    shaders: impl IntoIterator<Item = &'a BuiltinShader>,
+    fragments: Vec<(&'static str, String)>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    write_dedup(resolver, shaders, None, fragments)
 }
 
 fn write_dedup<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
     compute_types: Option<&str>,
+    fragments: Vec<(&'static str, String)>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let mut catalog = String::from(
         "#[cfg(test)]\n#[allow(dead_code)]\npub fn all_builtins() -> Vec<(&'static str, &'static str)> {\n    vec![\n",
@@ -226,6 +237,15 @@ fn write_dedup<'a>(
     )?;
     catalog.push_str("    ]\n}\n");
 
+    for (name, source) in fragments {
+        let index = compiled.sources.len();
+        compiled.symbols.insert(
+            name.into(),
+            format!("material extension {name}"),
+            format!("pub fn {name}() -> &'static str {{ decode({index}) }}"),
+        )?;
+        compiled.sources.push((name, minify_wgsl(&source)));
+    }
     let names: Vec<&str> = compiled.sources.iter().map(|(name, _)| *name).collect();
     let texts: Vec<&str> = compiled
         .sources
@@ -331,7 +351,7 @@ fn compile_builtins<'a>(
         declare_shader(&mut symbols, index, name, &origin)?;
         let mut compiled =
             wesl::compile(&root, &options, resolver).map_err(|error| format!("{name}: {error}"))?;
-        let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
+        let wgsl = minify_wgsl(&lowering::emit(&compiled.syntax, |_, _, _| {}));
         let (module, info) = validate_wgsl(name, &wgsl, shader.capabilities.into_naga())?;
         let compute = collect_workgroup_sizes(&mut symbols, name, &origin, &module)?;
         has_compute |= compute;
@@ -369,7 +389,7 @@ fn compile_builtins<'a>(
                     ),
                 )?;
             }
-            lowering::emit(&compiled.syntax, |_, _, _| {})
+            minify_wgsl(&lowering::emit(&compiled.syntax, |_, _, _| {}))
         };
         sources.push((name, wgsl));
     }

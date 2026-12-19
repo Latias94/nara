@@ -258,11 +258,11 @@ fn opaque_mrt_shader_variants_link_with_scene_color_wind_and_history_parameters(
             return VertexDisplacement(offset, input.world_normal, input.world_tangent);
         }
     ";
-    let normal = include_str!(concat!(env!("OUT_DIR"), "/mrt_normal.wgsl"));
-    let both = include_str!(concat!(env!("OUT_DIR"), "/mrt_both.wgsl"));
-    let glass_normal = include_str!(concat!(env!("OUT_DIR"), "/mrt_glass_normal.wgsl"));
-    let glass_both = include_str!(concat!(env!("OUT_DIR"), "/mrt_glass_both.wgsl"));
-    let velocity = include_str!(concat!(env!("OUT_DIR"), "/mrt_velocity.wgsl"));
+    let normal = crate::shader::builtin::mrt_normal();
+    let both = crate::shader::builtin::mrt_both();
+    let glass_normal = crate::shader::builtin::mrt_glass_normal();
+    let glass_both = crate::shader::builtin::mrt_glass_both();
+    let velocity = crate::shader::builtin::mrt_velocity();
     for tier in [
         MaterialLayoutTier::FullPbr,
         MaterialLayoutTier::LeanPbr,
@@ -395,7 +395,7 @@ fn lit_hooks_keep_fragment_constants_in_transparent_replay() {
         return IndirectLightingOutput(input.stock_diffuse, input.stock_specular);
     }";
     let both = format!("{direct} {indirect}");
-    let transparent = include_str!(concat!(env!("OUT_DIR"), "/transparent_material.wgsl"));
+    let transparent = crate::shader::builtin::transparent_material();
     let stock =
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }";
     let wind = "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {

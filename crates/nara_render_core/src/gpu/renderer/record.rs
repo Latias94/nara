@@ -10,6 +10,7 @@ impl Renderer {
         images: &mut Vec<(RenderImagePacket, WgpuImageOutput)>,
         recording: &mut SubmissionRecording<'_>,
     ) -> Result<(usize, usize), WgpuRenderError> {
+        nara_app::profile_scope!("nara.render.record");
         let graph = &plan.frame.graph;
         let slots = self.resources.graph_textures(
             &self.context,

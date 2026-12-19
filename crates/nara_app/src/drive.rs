@@ -318,6 +318,14 @@ impl App {
                 if stage == CoreStage::FixedUpdate {
                     status = self.run_fixed_ticks(&mut time, true)?;
                 } else if !time.paused || stage.runs_while_paused() {
+                    #[cfg(feature = "profiling")]
+                    let _phase = match stage {
+                        CoreStage::Update => tracing::info_span!("nara.runtime.update"),
+                        CoreStage::PostUpdate => tracing::info_span!("nara.runtime.post_update"),
+                        CoreStage::Extract => tracing::info_span!("nara.runtime.extract"),
+                        _ => tracing::Span::none(),
+                    }
+                    .entered();
                     self.frame_schedule(stage)?;
                     if stage == CoreStage::PreUpdate {
                         self.frame_schedule(FrameIntent)?;
@@ -374,6 +382,7 @@ impl App {
             })?;
             app.transition_states(StateCadence::Fixed)
                 .map_err(RuntimeFault::app)?;
+            crate::profile_scope!("nara.runtime.fixed_update");
             execute_runtime_schedule(&mut app.world, fixed_update)
         })
         .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;

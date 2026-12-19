@@ -72,6 +72,8 @@ impl AtlasAllocation for ScalarLayout {
 pub(super) struct ImageBindings {
     views: HashMap<Option<ImageContentHash>, wgpu::TextureView>,
     materials: HashMap<MaterialKey, MaterialBinding>,
+    // Solid-color draws share the same fallback textures and sampler layout.
+    solid: Option<(MaterialLayoutTier, wgpu::BindGroup)>,
     storage: HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
     packer: Option<ScalarPacker>,
     packed: HashMap<ScalarImages, PackedScalars>,
@@ -108,6 +110,7 @@ impl ImageBindings {
         Self {
             views: HashMap::new(),
             materials: HashMap::new(),
+            solid: None,
             storage: HashMap::new(),
             packer: None,
             packed: HashMap::new(),
@@ -121,6 +124,7 @@ impl ImageBindings {
     }
 
     pub(super) fn begin_frame(&mut self, frame: u64) {
+        self.solid = None;
         self.views.clear();
         self.pending.clear();
         self.packed
@@ -143,11 +147,13 @@ impl ImageBindings {
     }
 
     pub(super) fn abort_frame(&mut self) {
+        self.solid = None;
         self.pending.clear();
         self.prune_packed_groups();
     }
 
     pub(super) fn finish_target(&mut self, packet: &RenderFramePacket, submitted: bool) {
+        self.solid = None;
         let owner = target_encoder(packet);
         self.pending.retain(|&images, (target, entry)| {
             if *target != owner {
@@ -234,6 +240,31 @@ impl ImageBindings {
     }
 
     pub(super) fn material(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        (tier, layout): (MaterialLayoutTier, &wgpu::BindGroupLayout),
+        images: &MaterialImages,
+        frame: u64,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        // Full PBR packs additional scalar maps beyond the directly bound slots.
+        if images.slots.iter().all(|slot| {
+            slot.image.is_none()
+                && slot.target.is_none()
+                && slot.sampler == SamplerDescriptor::default()
+        }) {
+            if let Some((cached_tier, group)) = &self.solid
+                && *cached_tier == tier
+            {
+                return Ok(group.clone());
+            }
+            let group = self.resolve_material(context, (tier, layout), images, frame)?;
+            self.solid = Some((tier, group.clone()));
+            return Ok(group);
+        }
+        self.resolve_material(context, (tier, layout), images, frame)
+    }
+
+    fn resolve_material(
         &mut self,
         context: &mut RenderPassContext<'_>,
         (tier, layout): (MaterialLayoutTier, &wgpu::BindGroupLayout),

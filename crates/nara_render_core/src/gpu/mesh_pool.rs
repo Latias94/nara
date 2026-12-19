@@ -153,6 +153,12 @@ pub struct PooledMesh {
 }
 
 impl PooledMesh {
+    /// Full-page indirect draws can keep both buffers bound across allocations.
+    pub fn shares_page(&self, other: &Self) -> bool {
+        self.buffers.vertices == other.buffers.vertices
+            && self.buffers.indices == other.buffers.indices
+    }
+
     pub fn base_vertex(&self) -> i32 {
         // Page sizes are capped well below i32::MAX vertices.
         self.allocation.base_vertex as i32

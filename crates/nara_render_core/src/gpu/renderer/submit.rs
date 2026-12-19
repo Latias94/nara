@@ -100,8 +100,11 @@ impl Renderer {
             || jobs.iter().map(|(input, _)| input.packet()).collect(),
             |frame| frame.packets().iter().collect(),
         );
-        self.passes
-            .begin_frame_extraction(&self.context, world, &frames, frame.is_some());
+        {
+            nara_app::profile_scope!("nara.render.prepare");
+            self.passes
+                .begin_frame_extraction(&self.context, world, &frames, frame.is_some());
+        }
         let encoded = self.encode_submission(
             world,
             jobs,
@@ -219,6 +222,7 @@ impl Renderer {
         // Validate every graph, submission field update, and the combined lease budget before
         // acquiring any swapchain surface texture, preparing overlays, or recording commands.
         let plans = (|| {
+            nara_app::profile_scope!("nara.render.plan");
             context.callbacks().check_submission_capacity()?;
             let submission = self.passes.plan_submission(world, &frames)?;
             submission.check_updates(&mut self.resources, world.id(), context.epoch())?;
@@ -396,6 +400,7 @@ impl Renderer {
             submission_plan.prepare(&mut self.resources, context, recording.work)?;
             for pass in submission_plan.graph.passes() {
                 recording.record_pass(pass.id, |recording| {
+                    nara_app::profile_scope!("nara.render.record_submission", pass = pass.id.0);
                     self.passes.record_submission(&mut SubmissionPassContext {
                         encoder: recording.encoder,
                         gpu: context,
@@ -497,6 +502,7 @@ impl Renderer {
                     Err(error) => return Err(error),
                 };
                 if let Some(encoder) = target_encoder {
+                    nara_app::profile_scope!("nara.render.finish_target");
                     commands.push(encoder.finish());
                 }
                 self.resources.stage_target(frame.packet.temporal_target());
@@ -554,12 +560,15 @@ impl Renderer {
             let submitted_at = timing
                 .as_ref()
                 .map(|_| nara_app::profiling::TraceInstant::now());
-            let (ticket, submission, staging_maps) = context.submit_owned_with_staging(
-                owner,
-                commands,
-                retained,
-                self.resources.uploads.recording_staging(),
-            )?;
+            let (ticket, submission, staging_maps) = {
+                nara_app::profile_scope!("nara.render.queue_submit");
+                context.submit_owned_with_staging(
+                    owner,
+                    commands,
+                    retained,
+                    self.resources.uploads.recording_staging(),
+                )?
+            };
             self.resources.uploads.finish_mapped(staging_maps);
             for target in &targets {
                 if let Some(index) = target.image_output {
