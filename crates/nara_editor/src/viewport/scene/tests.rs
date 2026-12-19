@@ -72,6 +72,47 @@ fn scan(root: &Path) -> ProjectAssetDatabase {
 }
 
 #[test]
+fn visibility_patches_only_changed_entities_and_restores_authored_policy() {
+    let mut rows: Vec<_> = (1..=500)
+        .map(|i| sprite_entity(entity_id(i), 0, None))
+        .collect();
+    rows[1].set(&Visibility::Visible).unwrap();
+    rows[2].set(&Visibility::Hidden).unwrap();
+    rows[3].parent = Some(entity_id(1));
+    let document = document(rows);
+    let mut scene = PreviewScene::new().unwrap();
+    scene.set_document(&document, None).unwrap();
+    let initial = scene.full_rebuilds;
+    let entities = scene.entities.clone();
+    for (index, policy) in [
+        (1, Visibility::Inherited),
+        (2, Visibility::Visible),
+        (3, Visibility::Hidden),
+    ] {
+        let id = entity_id(index);
+        let entity = entities[&id];
+        assert!(!scene.sync_hidden(&[id].into()).unwrap());
+        assert_eq!(
+            scene.world().get::<Visibility>(entity),
+            Some(&Visibility::Hidden)
+        );
+        if index == 1 {
+            assert!(
+                !scene
+                    .world()
+                    .get::<InheritedVisibility>(entities[&entity_id(4)])
+                    .unwrap()
+                    .get()
+            );
+        }
+        assert!(!scene.sync_hidden(&Default::default()).unwrap());
+        assert_eq!(scene.world().get::<Visibility>(entity), Some(&policy));
+        assert_eq!(scene.entities, entities);
+        assert_eq!(scene.full_rebuilds, initial);
+    }
+}
+
+#[test]
 fn offscreen_scene_bounds_are_available_before_the_first_render() {
     let mut sprite = sprite_entity(entity_id(1), 0, None);
     sprite

@@ -139,6 +139,7 @@ action assets_place(RowKey) = "nara.assets.place"
 action assets_refresh() = "nara.assets.refresh"
 action assets_folder(RowKey) = "nara.assets.folder"
 action assets_breadcrumb(RowKey) = "nara.assets.breadcrumb"
+action assets_page(String) = "nara.assets.page"
 action assets_filter(String) = "nara.assets.filter"
 action assets_create(String) = "nara.assets.create"
 
@@ -480,6 +481,8 @@ extern asset_filename: String = "nara.assets.filename"
 extern assets_query: String = "nara.assets.query"
 extern assets_type_filter: String = "nara.assets.type_filter"
 extern readonly assets_breadcrumbs: List<studio::BreadcrumbItem> = "nara.assets.breadcrumbs"
+extern readonly assets_more: Bool = "nara.assets.more"
+extern readonly assets_back: Bool = "nara.assets.back"
 extern readonly assets_delivery_summary: String = "nara.assets.delivery_summary"
 extern readonly assets_drag_kind: Int = "nara.assets.drag_kind"
 extern readonly assets_tiles: List<AssetTileItem> = "nara.assets.tiles"
@@ -2167,6 +2170,23 @@ export component AssetsPane() {
                     button(skin: ToolSkin(), a11y_label: "Create Folder") {
                         on click => emit assets_create("folder")
                         text("+ Folder", selectable: false)
+                    }
+                }
+                if assets_back || assets_more {
+                    row(skin: SubBarSkin) {
+                        text(assets_delivery_summary, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
+                        if assets_back {
+                            button(key: "assets-prev", skin: ActionButtonSkin(), a11y_label: "Previous asset page") {
+                                on click => emit assets_page("back")
+                                text("Prev", selectable: false)
+                            }
+                        }
+                        if assets_more {
+                            button(key: "assets-next", skin: ActionButtonSkin(), a11y_label: "Next asset page") {
+                                on click => emit assets_page("more")
+                                text("Next", selectable: false)
+                            }
+                        }
                     }
                 }
                 AssetActions()

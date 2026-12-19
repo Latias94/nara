@@ -234,13 +234,9 @@ impl ActionDescriptor {
             CMD_REVIEW_PROPOSALS => idle && ws.documents.queued_proposals().len() > 0,
             CMD_OPEN_PREFAB_STAGE => {
                 idle && ws.session().selection().active().is_some_and(|entity| {
-                    ws.session()
-                        .document()
-                        .scene()
-                        .entities
-                        .iter()
-                        .find(|row| row.id == entity)
-                        .is_some_and(|row| row.prefab.is_some())
+                    let rows = &ws.session().document().scene().entities;
+                    rows.binary_search_by_key(&entity, |row| row.id)
+                        .is_ok_and(|index| rows[index].prefab.is_some())
                 })
             }
             CMD_EDIT_BASE_PREFAB => idle && ws.active_prefab_variant_summary().is_some(),
@@ -356,6 +352,43 @@ pub(super) fn extension_command(ws: &Workspace, key: u64) -> Option<EditorExtens
         extension_id: item.id.clone(),
         command_id: item.command_id.clone(),
     })
+}
+
+// Track the actual command predicates so a change in clipboard, paired undo,
+// prefab stage or Play control availability cannot leave a stale menu enabled.
+#[derive(PartialEq)]
+pub(super) struct MenuState {
+    disabled: [bool; ACTIONS.len()],
+    spatial: bool,
+    project_open: bool,
+    dirty: bool,
+    paused: bool,
+    recovery: bool,
+    undo: Option<String>,
+    redo: Option<String>,
+    extensions: Vec<EditorMenuExtension>,
+}
+
+impl MenuState {
+    pub(super) fn read(ws: Option<&Workspace>, drafts: bool, shading: bool, spatial: bool) -> Self {
+        let undo = ws.map(|ws| ws.documents.undo_status(ws.active_tab().id));
+        let redo = ws.map(|ws| ws.documents.redo_status(ws.active_tab().id));
+        Self {
+            disabled: std::array::from_fn(|i| match ACTIONS[i].id {
+                CMD_UNDO => undo.as_ref().is_none_or(|status| !status.available),
+                CMD_REDO => redo.as_ref().is_none_or(|status| !status.available),
+                _ => ACTIONS[i].disabled(ws, drafts, shading, spatial),
+            }),
+            spatial,
+            project_open: ws.is_some(),
+            dirty: ws.is_some_and(Workspace::has_dirty_documents),
+            paused: ws.is_some_and(|ws| ws.status == JobStatus::Paused),
+            recovery: ws.is_some_and(|ws| ws.session().has_autosave_recovery()),
+            undo: undo.and_then(|status| status.label),
+            redo: redo.and_then(|status| status.label),
+            extensions: extensions(ws).cloned().collect(),
+        }
+    }
 }
 
 pub(super) fn menu_bar_items(

@@ -24,6 +24,7 @@ pub fn platform_services(automated: bool) -> PlatformServices {
 #[derive(Default)]
 pub(super) struct EditorMenu {
     routes: Vec<(ActionId, u64)>,
+    state: Option<(MenuState, bool, fret_core::ShortcutPlatform)>,
     document: Option<nara_core::DocumentId>,
 }
 
@@ -36,6 +37,7 @@ impl EditorApp {
         if self.native_menu.document != document {
             bridge.retire_surfaces();
             self.native_menu.document = document;
+            self.native_menu.state = None;
         }
         let Some(context) = ui
             .tree
@@ -44,6 +46,29 @@ impl EditorApp {
             return changed;
         };
         let spatial = self.viewport.mode == crate::viewport::ViewportMode::ThreeD;
+        let modal = self.pending_dialog.is_some()
+            || self.pending_close.is_some()
+            || self.file_dialog.is_some()
+            || self.proposal_review.is_some();
+        let state = (
+            MenuState::read(
+                ws,
+                self.inspector_panel.has_drafts(),
+                self.viewport.can_cycle_shading_3d(),
+                spatial,
+            ),
+            modal,
+            ui.tree.shortcut_platform(),
+        );
+        // The provider can deliver activations even when nothing needs reprojecting.
+        let activations = bridge.poll_activations();
+        if activations.is_empty()
+            && self.open_menu.is_none()
+            && self.native_menu.state.as_ref() == Some(&state)
+        {
+            return changed;
+        }
+        self.native_menu.state = Some(state);
         let mut registry = MenuRegistry::new();
         let mut commands = CommandRegistry::default();
         let root = "nara.menu";
@@ -62,10 +87,6 @@ impl EditorApp {
             ));
         }
         self.native_menu.routes.clear();
-        let modal = self.pending_dialog.is_some()
-            || self.pending_close.is_some()
-            || self.file_dialog.is_some()
-            || self.proposal_review.is_some();
         for a in ACTIONS.iter().filter(|a| a.visible(spatial)) {
             let id = ui
                 .store
@@ -93,7 +114,7 @@ impl EditorApp {
             ));
         }
         let mut host_commands = Vec::new();
-        for activation in self.services.menu().poll_activations() {
+        for activation in activations {
             if let Some(&(_, key)) = self
                 .native_menu
                 .routes

@@ -169,6 +169,13 @@ pub struct EditorApp {
     trust_default: ProjectTrust,
     pub verify: Option<VerifyDriver>,
     dirty_panes: u8,
+    force_panes: u8,
+    header_menu: Option<MenuState>,
+    scene_menu: Option<MenuState>,
+    palette_query: String,
+    preset_mode: Option<crate::viewport::ViewportMode>,
+    #[cfg(test)]
+    menu_rebuilds: usize,
     workbench_capture_done: bool,
 }
 
@@ -340,6 +347,13 @@ impl EditorApp {
             trust_default: trust,
             verify: verify.map(|(cfg, outcome)| VerifyDriver::new(cfg, outcome)),
             dirty_panes: PANE_BITS_ALL,
+            force_panes: 0,
+            header_menu: None,
+            scene_menu: None,
+            palette_query: String::new(),
+            preset_mode: None,
+            #[cfg(test)]
+            menu_rebuilds: 0,
             workbench_capture_done: false,
         };
 
@@ -544,6 +558,7 @@ impl HostApp for EditorApp {
         self.services.cancel_pending();
         self.pending_dialog = None;
         self.services = services;
+        self.native_menu = Default::default();
     }
 
     fn flush_surface_mounts(

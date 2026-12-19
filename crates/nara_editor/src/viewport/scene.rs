@@ -56,9 +56,15 @@ use shaded::ShadedScene;
 mod tests;
 
 #[derive(Component)]
-struct PreviewEntity(EntityUuid);
+struct PreviewEntity {
+    id: EntityUuid,
+    // Keep the authored value next to the handle for constant-time eye toggles.
+    authored_visibility: Visibility,
+}
 
 pub(crate) struct PreviewScene {
+    #[cfg(test)]
+    pub(crate) full_rebuilds: u64,
     runtime: RuntimeInstance,
     camera: Entity,
     shaded: ShadedScene,
@@ -108,6 +114,8 @@ impl PreviewScene {
             .id();
         let shaded = ShadedScene::new(app.world_mut()?, target)?;
         Ok(Self {
+            #[cfg(test)]
+            full_rebuilds: 0,
             runtime: RuntimeInstance::start(app)?,
             camera,
             shaded,
@@ -141,19 +149,65 @@ impl PreviewScene {
         Ok(())
     }
 
-    pub(super) fn sync_hidden(&mut self, hidden: &std::collections::BTreeSet<EntityUuid>) -> bool {
-        if &self.hidden == hidden {
-            return false;
+    /// Returns true when the caller must install the incoming document.
+    pub(super) fn sync_hidden(
+        &mut self,
+        hidden: &std::collections::BTreeSet<EntityUuid>,
+    ) -> Result<bool, ViewportError> {
+        if self.hidden.is_empty() && hidden.is_empty() {
+            return Ok(false);
         }
-        self.hidden.clone_from(hidden);
-        self.document = None;
-        true
+        // Stage the delta before writing. Tab switches can introduce IDs that are
+        // not yet installed, or retire a previously hidden entity.
+        let mut changes = Vec::new();
+        for &id in self.hidden.symmetric_difference(hidden) {
+            let (Some(_), Some(&entity)) = (&self.document, self.entities.get(&id)) else {
+                self.hidden.clone_from(hidden);
+                self.document = None;
+                return Ok(true);
+            };
+            let visibility = if hidden.contains(&id) {
+                Visibility::Hidden
+            } else {
+                self.world()
+                    .get::<PreviewEntity>(entity)
+                    .expect("installed entity")
+                    .authored_visibility
+            };
+            changes.push((id, entity, visibility));
+        }
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                for &(_, entity, visibility) in &changes {
+                    if world.get::<Visibility>(entity) != Some(&visibility) {
+                        world.entity_mut(entity).insert(visibility);
+                    }
+                }
+            })
+        })?;
+        self.propagate_scene()?;
+        for (id, _, _) in changes {
+            if hidden.contains(&id) {
+                self.hidden.insert(id);
+            } else {
+                self.hidden.remove(&id);
+            }
+        }
+        Ok(false)
     }
+
     pub(crate) fn install_document(
         &mut self,
         document: &SceneDocument,
         assets: Option<&PreviewAssets>,
     ) -> Result<(), ViewportError> {
+        #[cfg(test)]
+        {
+            self.full_rebuilds += 1;
+        }
         let root = assets.and_then(|assets| assets.root.as_deref());
         let same_root = self.asset_root.as_deref() == root;
         let same_document = self.document.as_ref() == Some(document);
@@ -774,6 +828,7 @@ struct SceneRow {
     gradient: Option<nara_render_3d::ProceduralSky>,
     bounds: Option<SpatialMarker>,
     proxy: Option<(shaded::Proxy, nara_render_3d::Mesh3d)>,
+    authored_visibility: Visibility,
     visibility: Visibility,
     map: Option<TilemapSource>,
     tileset: Option<Handle<TileSet>>,
@@ -783,6 +838,7 @@ struct SceneRow {
 
 impl SceneRow {
     fn read(entity: &SceneEntity) -> Result<Self, ViewportError> {
+        let visibility = typed::<Visibility>(entity)?.unwrap_or_default();
         let directional = typed(entity)?;
         let spot = typed(entity)?;
         let point = typed(entity)?;
@@ -802,7 +858,8 @@ impl SceneRow {
                 .then(|| SpatialMarker::read(entity, directional, spot, point))
                 .transpose()?,
             transform: typed::<Transform2d>(entity)?.unwrap_or_default(),
-            visibility: typed::<Visibility>(entity)?.unwrap_or_default(),
+            authored_visibility: visibility,
+            visibility,
             map: typed(entity)?,
             tileset: None,
             sprite: typed::<SpriteSource>(entity)?,
@@ -846,7 +903,14 @@ fn apply_rows(
     for row in &rows {
         entities.entry(row.id).or_insert_with(|| {
             world
-                .spawn((PreviewEntity(row.id), row.transform, row.visibility))
+                .spawn((
+                    PreviewEntity {
+                        id: row.id,
+                        authored_visibility: row.authored_visibility,
+                    },
+                    row.transform,
+                    row.visibility,
+                ))
                 .id()
         });
     }
@@ -875,6 +939,15 @@ fn apply_rows(
         }
         if entity.get::<Transform2d>() != Some(&row.transform) {
             entity.insert(row.transform);
+        }
+        if entity
+            .get::<PreviewEntity>()
+            .is_some_and(|preview| preview.authored_visibility != row.authored_visibility)
+        {
+            entity.insert(PreviewEntity {
+                id: row.id,
+                authored_visibility: row.authored_visibility,
+            });
         }
         if entity.get::<Visibility>() != Some(&row.visibility) {
             entity.insert(row.visibility);
@@ -980,7 +1053,7 @@ fn visible_affine(world: &World, entity: Entity) -> Option<Affine2> {
 
 fn tile_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {
     let map = world.get::<TilemapSource>(entity)?;
-    let id = world.get::<PreviewEntity>(entity)?.0;
+    let id = world.get::<PreviewEntity>(entity)?.id;
     let min = Vec2::new(map.origin_x as f32, map.origin_y as f32) * map.tile_size;
     let max = min + Vec2::new(map.width as f32, map.height as f32) * map.tile_size;
     PickCandidate2D::new(
@@ -991,7 +1064,7 @@ fn tile_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {
 }
 
 fn sprite_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {
-    let id = world.get::<PreviewEntity>(entity)?.0;
+    let id = world.get::<PreviewEntity>(entity)?.id;
     let sprite = world.get::<Sprite>(entity)?;
     let center = -sprite.anchor.normalized * sprite.size;
     let half_size = sprite.size.abs() * 0.5;

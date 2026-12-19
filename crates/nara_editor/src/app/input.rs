@@ -38,6 +38,7 @@ impl EditorApp {
     ) -> Vec<HostCommand> {
         let mut commands = Vec::new();
         let mut mutated = false;
+        let mut selection_changed = false;
 
         if self.open_menu.is_some()
             && (matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape)
@@ -94,14 +95,34 @@ impl EditorApp {
             && let Some(event) = event
             && let Some(ws) = &mut self.workspace
         {
+            let revision = ws.preview_revision();
+            let gesture = ws.session().gesture_active();
+            let console = ws.console.revision();
             let (vp_changed, new_sel) =
                 self.viewport
                     .handle_input(&mut ui.tree, self.viewport_node, event, response, ws);
             if let Some(sel) = new_sel {
-                ws.select(sel);
+                selection_changed |= ws.select(sel);
             }
-            if vp_changed {
-                mutated = true;
+            let gesture_changed = gesture != ws.session().gesture_active();
+            let edited = revision != ws.preview_revision();
+            if vp_changed || edited || gesture_changed {
+                commands.push(HostCommand::Redraw(SCENE));
+            }
+            if edited || gesture_changed {
+                commands.push(HostCommand::Redraw(INSPECTOR));
+                commands.push(HostCommand::Redraw(STATUS_BAR));
+                if gesture_changed {
+                    commands.push(HostCommand::Redraw(HEADER));
+                }
+                // Transform and brush samples do not change the tree order. Refresh
+                // the snapshot and prefab counts once the gesture commits or cancels.
+                if !ws.session().gesture_active() {
+                    commands.push(HostCommand::Redraw(HIERARCHY));
+                }
+            }
+            if console != ws.console.revision() {
+                commands.push(HostCommand::Redraw(CONSOLE));
             }
         }
 
@@ -430,9 +451,11 @@ impl EditorApp {
                             mutated = true;
                         }
                         "nara.hierarchy.page" => {
-                            mutated |= self.hierarchy_panel.turn_page(
+                            if self.hierarchy_panel.turn_page(
                                 payload.as_ref().and_then(UiValue::as_str) == Some("more"),
-                            );
+                            ) {
+                                commands.push(HostCommand::Redraw(HIERARCHY));
+                            }
                         }
                         "nara.hierarchy.visibility" | "nara.hierarchy.lock" => {
                             if let Some(entity) = payload
@@ -451,7 +474,7 @@ impl EditorApp {
                                 if !state.selectable(entity) {
                                     self.inspector_panel.follow_selection();
                                 }
-                                mutated = true;
+                                selection_changed = true;
                             }
                         }
                         "nara.hierarchy.select" => {
@@ -471,7 +494,7 @@ impl EditorApp {
                                         ws.select([entity]);
                                         self.inspector_panel.follow_selection();
                                         commands.push(HostCommand::Show(INSPECTOR));
-                                        mutated = true;
+                                        selection_changed = true;
                                     }
                                 } else if mods.shift {
                                     if !ws.session().gesture_active()
@@ -483,12 +506,12 @@ impl EditorApp {
                                             nara_editor_core::SelectionMode::Range,
                                             self.hierarchy_panel.visible_order(),
                                         );
-                                        mutated = true;
+                                        selection_changed = true;
                                     }
                                 } else if mods.primary() {
-                                    mutated |= ws.toggle_select(entity);
+                                    selection_changed |= ws.toggle_select(entity);
                                 } else {
-                                    mutated |= ws.select([entity]);
+                                    selection_changed |= ws.select([entity]);
                                 }
                             }
                         }
@@ -798,19 +821,26 @@ impl EditorApp {
                         "nara.assets.folder" => {
                             if let Some(idx) = payload.as_ref().and_then(UiValue::as_u64) {
                                 self.assets_panel.set_folder_by_key(idx);
-                                mutated = true;
+                                commands.push(HostCommand::Redraw(ASSETS));
                             }
                         }
                         "nara.assets.breadcrumb" => {
                             if let Some(idx) = payload.as_ref().and_then(UiValue::as_u64) {
                                 self.assets_panel.set_folder_by_index(idx);
-                                mutated = true;
+                                commands.push(HostCommand::Redraw(ASSETS));
+                            }
+                        }
+                        "nara.assets.page" => {
+                            if self.assets_panel.turn_page(
+                                payload.as_ref().and_then(UiValue::as_str) == Some("more"),
+                            ) {
+                                commands.push(HostCommand::Redraw(ASSETS));
                             }
                         }
                         "nara.assets.filter" => {
                             if let Some(filter) = payload.as_ref().and_then(UiValue::as_str) {
                                 set_str(&mut ui.store, "nara.assets.type_filter", filter);
-                                mutated = true;
+                                commands.push(HostCommand::Redraw(ASSETS));
                             }
                         }
                         "nara.assets.create" => {
@@ -845,7 +875,7 @@ impl EditorApp {
                         "nara.assets.sort_by" => {
                             if let Some(key) = payload.as_ref().and_then(UiValue::as_str) {
                                 self.assets_panel.sort_by(key);
-                                mutated = true;
+                                commands.push(HostCommand::Redraw(ASSETS));
                             }
                         }
                         "nara.console.select" => {
@@ -999,7 +1029,14 @@ impl EditorApp {
                             self.inspector_panel
                                 .edit_draft(&mut ui.store, *path, Some(text));
                         }
-                        mutated = true;
+                        if (id == ASSETS && ui.store.find_path("nara.assets.query") == Some(*path))
+                            || (id == HIERARCHY
+                                && ui.store.find_path("nara.hierarchy.query") == Some(*path))
+                        {
+                            commands.push(HostCommand::Redraw(id));
+                        } else {
+                            mutated = true;
+                        }
                         WriteOutcome::Accepted {
                             canonical: value,
                             revision,
@@ -1038,6 +1075,12 @@ impl EditorApp {
             }
             self.dirty_panes = PANE_BITS_ALL;
             for pane in Self::all_siblings() {
+                commands.push(HostCommand::Redraw(pane));
+            }
+        } else if selection_changed {
+            // The selection and filter revisions drive the panel fast paths directly.
+            // Forcing every pane here would also restart unrelated thumbnail work.
+            for pane in [SCENE, HEADER, STATUS_BAR, HIERARCHY, INSPECTOR] {
                 commands.push(HostCommand::Redraw(pane));
             }
         }

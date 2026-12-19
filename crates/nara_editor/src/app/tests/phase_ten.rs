@@ -15,6 +15,10 @@ fn entity(index: u128) -> EntityUuid {
 }
 
 fn scale_project() -> (tempfile::TempDir, Workspace) {
+    scale_fixture(500, 200)
+}
+
+fn scale_fixture(entity_count: u128, asset_count: usize) -> (tempfile::TempDir, Workspace) {
     let project = tempfile::tempdir().unwrap();
     fs::write(
         project.path().join("nara.toml"),
@@ -45,11 +49,18 @@ fn scale_project() -> (tempfile::TempDir, Workspace) {
             }
         }
     }
+    for index in 200..asset_count {
+        fs::write(
+            project.path().join(format!("assets/item-{index}.png")),
+            &png,
+        )
+        .unwrap();
+    }
     let mut ws = Workspace::open(project.path(), ProjectTrust::Untrusted, None).unwrap();
-    assert_eq!(ws.assets.entries().len(), 200);
+    assert_eq!(ws.assets.entries().len(), asset_count);
     // Keep the unsaved scene outside the asset index, as in the New Scene workflow.
     let mut scene = SceneDocument::new("574fbb23-dd66-4b82-be33-000000001234".parse().unwrap());
-    for index in 0..500 {
+    for index in 0..entity_count {
         let mut row = SceneEntity::new(entity(index), format!("Sprite {index:03}"));
         let root = index / 50 * 50;
         if index != root {
@@ -231,4 +242,187 @@ fn scale_500_entities_200_assets_steady_sync_is_fast_and_clean() {
         elapsed < Duration::from_secs(10),
         "20 idle syncs took {elapsed:?}"
     );
+}
+
+#[test]
+fn sixty_orbit_frames_only_wake_live_surfaces() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut ui = Workbench::new(project.path());
+        ui.app
+            .assets_panel
+            .flush_thumbnails(&mut ui.assets.store, ui.app.workspace.as_ref().unwrap())
+            .unwrap();
+        assert!(!ui.app.poll_platform(&mut ui.scene));
+        ui.app.sync_chrome(HEADER, &mut ui.header.store);
+        assert_eq!(ui.app.scene_siblings(false), EditorApp::all_siblings());
+        let counts = |app: &EditorApp| {
+            (
+                app.hierarchy_panel.rebuilds,
+                app.inspector_panel.rebuilds,
+                app.assets_panel.rebuilds,
+                app.menu_rebuilds,
+            )
+        };
+        let initial = counts(&ui.app);
+        assert!(initial.3 >= 2);
+        let origin = ui.app.viewport.camera_3d.position();
+        let bounds = ui.scene.tree.bounds(ui.app.viewport_node).unwrap();
+        let mut point = [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ];
+        ui.scene.tree.set_input_modifiers(Modifiers {
+            alt: true,
+            ..Default::default()
+        });
+        ui.dispatch(InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            point,
+            button: PointerButton::Primary,
+        });
+        assert!(ui.app.viewport.dragging());
+        // Capture disables the shading command once, before steady orbit starts.
+        ui.frame();
+        let before = counts(&ui.app);
+        assert_eq!(before.3, initial.3 + 1);
+        for _ in 0..60 {
+            point[0] += 1.;
+            ui.dispatch(InputEvent::PointerMove {
+                id: PointerId::Mouse,
+                point,
+                delta: [1., 0.],
+            });
+            assert!(!ui.app.poll_platform(&mut ui.scene));
+            ui.frame();
+            // The headless workbench injects a completed render at the host scheduling boundary.
+            assert_eq!(ui.app.scene_siblings(true), [STATUS_BAR]);
+            assert_eq!(counts(&ui.app), before);
+        }
+        assert_ne!(ui.app.viewport.camera_3d.position(), origin);
+        ui.dispatch(InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            point,
+            button: PointerButton::Primary,
+        });
+        ui.app.sync_chrome(HEADER, &mut ui.header.store);
+        assert_eq!(counts(&ui.app), before);
+        ui.app.console_panel.profiler_active = true;
+        ui.app.dirty_panes |= PANE_BIT_INSPECTOR | PANE_BIT_CONSOLE;
+        assert_eq!(
+            ui.app.scene_siblings(true),
+            [STATUS_BAR, INSPECTOR, CONSOLE]
+        );
+        assert_eq!(ui.app.scene_siblings(true), [STATUS_BAR, CONSOLE]);
+        ui.app.console_panel.profiler_active = false;
+        assert_eq!(ui.app.scene_siblings(true), [STATUS_BAR]);
+    })
+    .unwrap();
+}
+
+#[test]
+fn scale_10000_entities_1000_assets_interactive_responsiveness() {
+    let (_project, mut ws) = scale_fixture(10_000, 1_000);
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_workspace(&ws);
+    assert!(viewport.last_error.is_none(), "{:?}", viewport.last_error);
+    let installs = viewport.full_rebuilds();
+    assert!(installs > 0);
+    let mut hierarchy = HierarchyPanel::default();
+    let mut assets = AssetsPanel::default();
+    let mut inspector = InspectorPanel::default();
+    let mut store = DataStore::new();
+    HierarchyPanel::seed(&mut store);
+    AssetsPanel::seed(&mut store);
+    InspectorPanel::seed(&mut store);
+    hierarchy.sync(&mut store, &ws, false);
+    inspector.sync(&mut store, &ws, false, false);
+    assert_eq!(rows(&store, "nara.hierarchy.rows").len(), 200);
+    let mut seen = BTreeSet::new();
+    loop {
+        assets.sync(&mut store, &ws, false);
+        let tiles = rows(&store, "nara.assets.tiles");
+        assert_eq!(tiles.len(), 200);
+        assert_eq!(rows(&store, "nara.assets.sorted").len(), tiles.len());
+        for tile in tiles {
+            let fields = tile.as_object().unwrap();
+            let key = fields["id"].as_u64().unwrap();
+            assert!(seen.insert(key));
+            assert_eq!(
+                Some(assets.path_for_key(key).unwrap().as_str()),
+                fields["path"].as_str()
+            );
+        }
+        if !assets.turn_page(true) {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 1_000);
+    assert!(assets.turn_page(false));
+    assets.sync(&mut store, &ws, false);
+    set_str(&mut store, "nara.hierarchy.query", "Sprite 9876");
+    set_str(&mut store, "nara.assets.query", "ITEM-999");
+    hierarchy.sync(&mut store, &ws, false);
+    assets.sync(&mut store, &ws, false);
+    assert_eq!(hierarchy.visible_order(), &[entity(9876)]);
+    let tiles = rows(&store, "nara.assets.tiles");
+    assert_eq!(tiles.len(), 1);
+    assert_eq!(
+        tiles[0].as_object().unwrap()["name"].as_str(),
+        Some("item-999.png")
+    );
+    set_str(&mut store, "nara.hierarchy.query", "");
+    set_str(&mut store, "nara.assets.query", "");
+    hierarchy.sync(&mut store, &ws, false);
+    assets.sync(&mut store, &ws, false);
+    assert_eq!(rows(&store, "nara.assets.tiles").len(), 200);
+    assert_eq!(
+        crate::panels::get_bool(&store, "nara.assets.back"),
+        Some(false)
+    );
+    let tree_builds = hierarchy.rebuilds;
+    let selected = hierarchy.visible_order()[..100].to_vec();
+    assert!(ws.select(selected.iter().copied()));
+    hierarchy.sync(&mut store, &ws, true);
+    inspector.sync(&mut store, &ws, false, false);
+    assert_eq!(
+        get_str(&store, "nara.inspector.subtitle"),
+        Some("100 entities selected")
+    );
+    let flag = |store: &DataStore, index: usize, key: &str| {
+        rows(store, "nara.hierarchy.rows")[index]
+            .as_object()
+            .unwrap()[key]
+            .as_bool()
+            .unwrap()
+    };
+    assert!((0..100).all(|i| flag(&store, i, "selected")));
+    for enabled in [true, false] {
+        let state = ws.documents.selection_mut(ws.active_tab().id).unwrap();
+        state.toggle_visibility(selected[0]);
+        state.toggle_lock(selected[1]);
+        viewport.sync_workspace(&ws);
+        assert!(viewport.last_error.is_none(), "{:?}", viewport.last_error);
+        assert_eq!(viewport.full_rebuilds(), installs);
+        hierarchy.sync(&mut store, &ws, true);
+        inspector.sync(&mut store, &ws, false, false);
+        assert_eq!(hierarchy.rebuilds, tree_builds);
+        assert_eq!(flag(&store, 0, "hidden"), enabled);
+        assert_eq!(flag(&store, 1, "locked"), enabled);
+        assert!(!flag(&store, 0, "selected") && !flag(&store, 1, "selected"));
+    }
+    assets.flush_thumbnails(&mut store, &ws).unwrap();
+    let counts = (hierarchy.rebuilds, assets.rebuilds, inspector.rebuilds);
+    for _ in 0..20 {
+        viewport.sync_workspace(&ws);
+        hierarchy.sync(&mut store, &ws, false);
+        assets.sync(&mut store, &ws, false);
+        inspector.sync(&mut store, &ws, false, false);
+        assert!(!assets.poll_thumbnails(&mut store, &ws));
+    }
+    assert_eq!(
+        (hierarchy.rebuilds, assets.rebuilds, inspector.rebuilds),
+        counts
+    );
+    assert_eq!(viewport.full_rebuilds(), installs);
 }

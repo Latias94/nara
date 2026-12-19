@@ -65,7 +65,11 @@ impl EditorApp {
         };
         let playing = ws.status.is_playing();
         set_bool(store, "nara.project.open", true);
-        set_str(store, "nara.project.name", ws.project_name());
+        set_str(
+            store,
+            "nara.project.name",
+            &ws.project.manifest().project.name,
+        );
         set_bool(
             store,
             "nara.project.trusted",
@@ -105,32 +109,46 @@ impl EditorApp {
             .is_some_and(|ws| ws.session().is_dirty() || self.inspector_panel.has_drafts())
     }
 
-    pub(super) fn sync_chrome(&self, id: SurfaceId, store: &mut DataStore) {
-        self.sync_shared_bindings(store);
-        if id == HEADER {
-            self.sync_menus(store);
-        }
-        if let Some(ws) = &self.workspace {
-            for (path, command) in [
-                ("nara.scene.can_save", CMD_SAVE),
-                ("nara.scene.can_undo", CMD_UNDO),
-                ("nara.scene.can_redo", CMD_REDO),
-            ] {
-                set_bool(
-                    store,
-                    path,
-                    action(command)
-                        .unwrap()
-                        .enabled(Some(ws), self.inspector_panel.has_drafts()),
-                );
-            }
+    pub(super) fn sync_chrome(&mut self, id: SurfaceId, store: &mut DataStore) {
+        // Status only consumes the shared Play theme. Keep its live telemetry
+        // independent of the command, project and review bindings on other panes.
+        if id == STATUS_BAR {
             set_bool(
                 store,
-                "nara.scene.dirty",
-                ws.has_dirty_documents() || self.inspector_panel.has_drafts(),
+                "nara.play.active",
+                self.workspace
+                    .as_ref()
+                    .is_some_and(|ws| ws.status.is_playing()),
             );
-            if id == HEADER {
-                return;
+        } else {
+            self.sync_shared_bindings(store);
+        }
+        if id == HEADER {
+            self.sync_menus(HEADER, store);
+        }
+        if let Some(ws) = &self.workspace {
+            if id != STATUS_BAR {
+                for (path, command) in [
+                    ("nara.scene.can_save", CMD_SAVE),
+                    ("nara.scene.can_undo", CMD_UNDO),
+                    ("nara.scene.can_redo", CMD_REDO),
+                ] {
+                    set_bool(
+                        store,
+                        path,
+                        action(command)
+                            .unwrap()
+                            .enabled(Some(ws), self.inspector_panel.has_drafts()),
+                    );
+                }
+                set_bool(
+                    store,
+                    "nara.scene.dirty",
+                    ws.has_dirty_documents() || self.inspector_panel.has_drafts(),
+                );
+                if id == HEADER {
+                    return;
+                }
             }
             set_str(store, "nara.scene.path", ws.scene_path_label());
             set_str(store, "nara.scene.mode", self.viewport.mode.label());
@@ -212,42 +230,61 @@ impl EditorApp {
         }
     }
 
-    fn sync_menus(&self, store: &mut DataStore) {
+    fn sync_menus(&mut self, id: SurfaceId, store: &mut DataStore) -> bool {
         set_value(
             store,
             "nara.menu.active",
             self.open_menu.map_or(UiValue::Null, UiValue::U64),
         );
+        let ws = self.workspace.as_ref();
+        let drafts = self.inspector_panel.has_drafts();
+        let shading = self.viewport.can_cycle_shading_3d();
+        let spatial = self.viewport.mode == crate::viewport::ViewportMode::ThreeD;
+        let state = MenuState::read(ws, drafts, shading, spatial);
+        let previous = if id == HEADER {
+            &mut self.header_menu
+        } else {
+            &mut self.scene_menu
+        };
+        if previous.as_ref() == Some(&state) {
+            return false;
+        }
+        *previous = Some(state);
+        #[cfg(test)]
+        {
+            self.menu_rebuilds += 1;
+        }
         set_value(
             store,
             "nara.scene.menus",
-            menu_bar_items(
-                self.workspace.as_ref(),
-                self.inspector_panel.has_drafts(),
-                self.viewport.can_cycle_shading_3d(),
-                self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
-            ),
+            menu_bar_items(ws, drafts, shading, spatial),
         );
+        true
     }
 
     pub(super) fn sync_scene_pane(&mut self, store: &mut DataStore) {
         self.sync_shared_bindings(store);
-        self.sync_menus(store);
+        let commands_changed = self.sync_menus(SCENE, store);
         set_bool(
             store,
             "nara.viewport.brushing",
             self.workspace.is_some() && self.viewport.brushing(),
         );
         set_bool(store, "nara.palette.open", self.palette_open);
-        let rows = palette_items(
-            &mut self.palette_index,
-            get_str(store, "nara.palette.query").unwrap_or(""),
-            self.workspace.as_ref(),
-            self.inspector_panel.has_drafts(),
-            self.viewport.can_cycle_shading_3d(),
-            self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
-        );
-        set_value(store, "nara.palette.rows", rows);
+        let query = get_str(store, "nara.palette.query").unwrap_or("");
+        if commands_changed || self.palette_query != query {
+            self.palette_query.clear();
+            self.palette_query.push_str(query);
+            let rows = palette_items(
+                &mut self.palette_index,
+                query,
+                self.workspace.as_ref(),
+                self.inspector_panel.has_drafts(),
+                self.viewport.can_cycle_shading_3d(),
+                self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
+            );
+            set_value(store, "nara.palette.rows", rows);
+        }
 
         if let Some(ws) = &self.workspace {
             let tabs: Vec<_> = ws
@@ -400,6 +437,30 @@ impl EditorApp {
         }
     }
 
+    pub(super) fn scene_siblings(&mut self, rendered: bool) -> Vec<SurfaceId> {
+        // A background tab might not run before_frame until it becomes visible.
+        // Request its wake once, retaining the force flag until it actually syncs.
+        let dirty = std::mem::take(&mut self.dirty_panes);
+        self.force_panes |= dirty & !PANE_BIT_SCENE;
+        if dirty == PANE_BITS_ALL {
+            return Self::all_siblings();
+        }
+        let mut siblings = Vec::new();
+        if rendered {
+            siblings.push(STATUS_BAR);
+        }
+        for pane in [HIERARCHY, INSPECTOR, ASSETS, CONSOLE, ANIMATION] {
+            if dirty & pane_bit(pane) != 0
+                || (!rendered && pane == ASSETS && self.assets_panel.thumbnails_ready())
+                || (rendered && pane == CONSOLE && self.console_panel.profiler_active())
+                || (rendered && pane == ANIMATION && self.inspector_panel.timeline_playing())
+            {
+                siblings.push(pane);
+            }
+        }
+        siblings
+    }
+
     pub(super) fn prepare_frame(
         &mut self,
         id: SurfaceId,
@@ -412,14 +473,13 @@ impl EditorApp {
         let has_drafts = self.inspector_panel.has_drafts();
         if id == SCENE {
             let started = Instant::now();
+            let mut rendered = false;
             if self.poll_platform(ui) {
                 self.dirty_panes = PANE_BITS_ALL;
-                siblings = Self::all_siblings();
             }
             if let Some(ws) = &mut self.workspace {
                 if ws.poll_background(has_drafts) {
                     self.dirty_panes = PANE_BITS_ALL;
-                    siblings = Self::all_siblings();
                 }
                 self.viewport.sync_workspace(ws);
             }
@@ -441,7 +501,7 @@ impl EditorApp {
                 }
                 self.viewport.tick_fly(input.delta_seconds);
                 let before = self.viewport.stats().rendered_frames;
-                let rendered = self.viewport.render_if_needed(
+                rendered = self.viewport.render_if_needed(
                     &self.instance,
                     gpu,
                     &mut ui.tree,
@@ -453,12 +513,6 @@ impl EditorApp {
                 if self.viewport.stats().rendered_frames != before {
                     self.record_viewport_frame(started);
                 }
-                if rendered {
-                    siblings = Self::all_siblings();
-                }
-            }
-            if siblings.is_empty() && self.assets_panel.thumbnails_ready() {
-                siblings.push(ASSETS);
             }
             self.sync_scene_pane(&mut ui.store);
 
@@ -497,7 +551,6 @@ impl EditorApp {
                 );
                 if mutated {
                     self.dirty_panes = PANE_BITS_ALL;
-                    siblings = Self::all_siblings();
                 }
                 if !verify_cmds.is_empty()
                     && let Some(proxy) = &self.proxy
@@ -505,50 +558,59 @@ impl EditorApp {
                     let _ = proxy.send_event(HostEvent::Commands(verify_cmds));
                 }
             }
-            self.dirty_panes &= !PANE_BIT_SCENE;
+            siblings = self.scene_siblings(rendered);
         } else if matches!(id, HEADER | STATUS_BAR) {
             self.sync_chrome(id, &mut ui.store);
-        } else if let Some(ws) = &self.workspace {
-            let bit = pane_bit(id);
-            let force = (self.dirty_panes & bit) != 0;
-            self.dirty_panes &= !bit;
+        } else {
             if id == INSPECTOR {
                 self.sync_chrome(id, &mut ui.store);
             } else {
                 self.sync_shared_bindings(&mut ui.store);
             }
-            match id {
-                HIERARCHY => {
-                    set_value(
+            if let Some(ws) = &self.workspace {
+                let bit = pane_bit(id);
+                let force = (self.dirty_panes | self.force_panes) & bit != 0;
+                self.dirty_panes &= !bit;
+                self.force_panes &= !bit;
+
+                match id {
+                    HIERARCHY => {
+                        if self.preset_mode != Some(self.viewport.mode) {
+                            self.preset_mode = Some(self.viewport.mode);
+                            set_value(
+                                &mut ui.store,
+                                "nara.hierarchy.presets",
+                                preset_items(
+                                    self.viewport.mode == crate::viewport::ViewportMode::ThreeD,
+                                ),
+                            );
+                        }
+                        self.hierarchy_panel.sync(&mut ui.store, ws, force)
+                    }
+                    INSPECTOR => {
+                        self.inspector_panel
+                            .sync(&mut ui.store, ws, self.inspector_floating, force)
+                    }
+                    ASSETS => {
+                        self.assets_panel
+                            .sync_mode(&mut ui.store, ws, force, self.viewport.mode);
+                        self.assets_panel.poll_thumbnails(&mut ui.store, ws);
+                        self.assets_panel.upload_thumbnails(gpu);
+                    }
+                    ANIMATION => self.inspector_panel.sync_timeline(
                         &mut ui.store,
-                        "nara.hierarchy.presets",
-                        preset_items(self.viewport.mode == crate::viewport::ViewportMode::ThreeD),
-                    );
-                    self.hierarchy_panel.sync(&mut ui.store, ws, force)
+                        ws,
+                        input.delta_seconds,
+                        force,
+                    ),
+                    CONSOLE => {
+                        self.console_panel
+                            .sync(&mut ui.store, ws, self.console_floating, force)
+                    }
+                    _ => {}
                 }
-                INSPECTOR => {
-                    self.inspector_panel
-                        .sync(&mut ui.store, ws, self.inspector_floating, force)
-                }
-                ASSETS => {
-                    self.assets_panel
-                        .sync_mode(&mut ui.store, ws, force, self.viewport.mode);
-                    self.assets_panel.poll_thumbnails(&mut ui.store, ws);
-                    self.assets_panel.upload_thumbnails(gpu);
-                }
-                ANIMATION => self.inspector_panel.sync_timeline(
-                    &mut ui.store,
-                    ws,
-                    input.delta_seconds,
-                    force,
-                ),
-                CONSOLE => self
-                    .console_panel
-                    .sync(&mut ui.store, ws, self.console_floating, force),
-                _ => {}
             }
         }
-
         let redraw = if (id == ANIMATION && self.inspector_panel.timeline_playing())
             || id == SCENE
                 && (self.viewport.has_requested_frames()
