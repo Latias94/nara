@@ -125,6 +125,7 @@ impl ViewDraws {
         culling: Option<CullAdmission<'_>>,
         min_screen_pixels: f32,
     ) {
+        nara_app::profile_scope!("nara.render3d.batch_build");
         #[cfg(test)]
         {
             self.rebatch_views = 0;

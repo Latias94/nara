@@ -497,13 +497,32 @@ pub fn read_postcard_field_with_budget<T: PostcardField>(
     field: &str,
     budget: &mut PostcardElementBudget,
 ) -> Result<T, ComponentCodecError> {
+    let mut value = None;
+    read_field_frame(bytes, field, budget, &mut |de, budget| {
+        value = Some(T::read(de, 0, budget)?);
+        Ok(())
+    })?;
+    Ok(value.expect("successful field reader produced a value"))
+}
+
+type FieldDeserializer<'de> = postcard::Deserializer<'de, postcard::de_flavors::Slice<'de>>;
+
+#[inline(never)]
+fn read_field_frame<'de>(
+    bytes: &mut &'de [u8],
+    field: &str,
+    budget: &mut PostcardElementBudget,
+    read: &mut dyn FnMut(
+        &mut FieldDeserializer<'de>,
+        &mut PostcardElementBudget,
+    ) -> Result<(), postcard::Error>,
+) -> Result<(), ComponentCodecError> {
     let mut deserializer = postcard::Deserializer::from_bytes(bytes);
-    let value =
-        T::read(&mut deserializer, 0, budget).map_err(|error| budget.field_error(field, error))?;
+    read(&mut deserializer, budget).map_err(|error| budget.field_error(field, error))?;
     *bytes = deserializer
         .finalize()
         .map_err(|error| binary_error(field, error))?;
-    Ok(value)
+    Ok(())
 }
 
 pub fn finish_postcard(remaining: &[u8]) -> Result<(), ComponentCodecError> {

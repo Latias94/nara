@@ -419,6 +419,7 @@ impl InstanceTable {
     }
 
     pub(super) fn sync(&mut self, world: &World, views: &LodViews) -> bool {
+        nara_app::profile_scope!("nara.render3d.instances_extract");
         let now = world.read_change_tick();
         let stamp = (world.id(), now);
         if self.synced && self.stamp == Some(stamp) {

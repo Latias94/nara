@@ -107,6 +107,7 @@ impl Gpu3dPass {
         step: ViewStepId,
         pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
+        nara_app::profile_scope!("nara.render3d.record_step", ?step);
         if step == schedule::FEATURE_SCRATCH {
             return Ok(());
         }

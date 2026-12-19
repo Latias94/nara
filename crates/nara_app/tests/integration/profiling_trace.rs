@@ -111,10 +111,20 @@ fn subscriber_records_runtime_frame_stage_system_and_command_spans() {
         )
         .unwrap();
         app.update().unwrap();
-        app.update().unwrap();
+        app.update_with_delta(nara_app::FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
     });
     let json = recorder.to_chrome_trace_json();
-    for span in ["frame", "stage", "system", "system_commands"] {
+    for span in [
+        "frame",
+        "stage",
+        "system",
+        "system_commands",
+        "nara.runtime.update",
+        "nara.runtime.extract",
+        "nara.runtime.post_update",
+        "nara.runtime.fixed_update",
+    ] {
         assert!(
             json.contains(&format!("\"name\":\"{span}\"")),
             "missing {span}: {json}"
@@ -123,6 +133,19 @@ fn subscriber_records_runtime_frame_stage_system_and_command_spans() {
     assert_eq!(json.matches(r#""name":"frame""#).count(), 2);
     assert!(json.contains("profiled_system"));
     assert!(json.contains(r#""frame":2"#), "{json}");
+}
+
+#[test]
+fn disabled_phase_does_not_evaluate_fields() {
+    let called = std::cell::Cell::new(false);
+    nara_app::profile_scope!(
+        "nara.test.disabled",
+        expensive = {
+            called.set(true);
+            1
+        }
+    );
+    assert!(!called.get());
 }
 
 #[cfg(feature = "profiling")]

@@ -19,9 +19,9 @@ const LABEL: &str = "nara_3d_reflectance";
 pub(super) fn reflectance_replay(tier: nara_pbr_shader::MaterialLayoutTier) -> &'static str {
     use nara_pbr_shader::MaterialLayoutTier::*;
     match tier {
-        FullPbr => include_str!(concat!(env!("OUT_DIR"), "/reflectance_full.wgsl")),
-        LeanPbr => include_str!(concat!(env!("OUT_DIR"), "/reflectance_lean.wgsl")),
-        UnlitCustom => include_str!(concat!(env!("OUT_DIR"), "/reflectance_unlit.wgsl")),
+        FullPbr => crate::shader::builtin::reflectance_full(),
+        LeanPbr => crate::shader::builtin::reflectance_lean(),
+        UnlitCustom => crate::shader::builtin::reflectance_unlit(),
     }
 }
 

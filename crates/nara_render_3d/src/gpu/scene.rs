@@ -326,6 +326,7 @@ impl Scene {
         outlines: bool,
         submission_views: &LodViews,
     ) {
+        nara_app::profile_scope!("nara.render3d.scene_prepare");
         self.target.clear();
         self.target.world_origin = world
             .get_resource::<WorldOriginOffset3d>()

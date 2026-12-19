@@ -180,6 +180,56 @@ fn hydrology_fingerprint_tracks_effective_freeze_only() {
 }
 
 #[test]
+fn ocean_tide_changes_metadata_but_not_relative_texels() {
+    use nara_scene::spatial::Transform3d;
+    let ocean = Water3d {
+        infinite_ocean: true,
+        ..Default::default()
+    };
+    let mut scope = HydrologyScope::default();
+    let mut rebuild = |water: &Water3d, pose: Transform3d, second: bool| {
+        let transform = GlobalTransform3d::from_transform(pose);
+        let mut bodies = vec![(Entity::PLACEHOLDER, water, &transform)];
+        if second {
+            bodies.push((Entity::PLACEHOLDER, &ocean, &GlobalTransform3d::IDENTITY));
+        }
+        scope.rebuild(
+            vec![],
+            bodies,
+            EnvironmentFrame3d::default(),
+            WorldOriginOffset3d::default(),
+        );
+        let content = scope.content.unwrap();
+        if let TextureContent::Uniform(bits) = content.fingerprint {
+            for i in 0..SIDE * SIDE {
+                assert_eq!(
+                    scope.texel(content.metadata.bounds, i),
+                    Some(bits.map(f32::from_bits))
+                );
+            }
+        }
+        content
+    };
+    let pose = Transform3d::from_translation(Vec3::Y * 4.0);
+    let low = rebuild(&ocean, Transform3d::default(), false);
+    let high = rebuild(&ocean, pose, false);
+    assert!(matches!(low.fingerprint, TextureContent::Uniform(_)));
+    assert_eq!(low.fingerprint, high.fingerprint);
+    assert_eq!(high.metadata.bounds.height_origin_y, 4.0);
+    let tilted = Transform3d {
+        rotation: nara_core::Quat::from_rotation_x(0.2),
+        ..pose
+    };
+    for content in [
+        rebuild(&ocean, tilted, false),
+        rebuild(&Water3d::default(), pose, false),
+        rebuild(&ocean, pose, true),
+    ] {
+        assert!(matches!(content.fingerprint, TextureContent::Sampled(_)));
+    }
+}
+
+#[test]
 fn ocean_bounds_snap_on_both_axes() {
     let at = |x| ocean_bounds([[x, 9.0, -x]]);
     assert_eq!(at(0.0), at(0.49));

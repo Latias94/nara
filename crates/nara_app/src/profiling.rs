@@ -11,6 +11,25 @@ use crate::{FixedTime, FrameExecutionStart};
 #[cfg(feature = "profiling")]
 use nara_ecs::bevy_ecs::schedule::InternedScheduleLabel;
 
+/// Enter a CPU phase until the end of the enclosing block. Without the app's
+/// profiling feature the span and its fields compile away in all consumers.
+#[cfg(feature = "profiling")]
+#[macro_export]
+macro_rules! profile_scope {
+    ($($fields:tt)*) => {
+        let _phase = $crate::profiling::info_span!($($fields)*).entered();
+    };
+}
+
+#[cfg(not(feature = "profiling"))]
+#[macro_export]
+macro_rules! profile_scope {
+    ($($fields:tt)*) => {};
+}
+
+#[cfg(feature = "profiling")]
+pub use tracing::info_span;
+
 mod trace;
 pub use bevy_platform::time::Instant as TraceInstant;
 pub use trace::{ChromeTraceRecorder, TraceValue};

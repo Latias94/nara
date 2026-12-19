@@ -3,10 +3,10 @@ use std::{env, error::Error, path::PathBuf};
 #[cfg(feature = "wgpu")]
 use nara_shader_build::build::{
     BuiltinCapabilities, BuiltinShader, HookMetadata, MultiRootResolver, dependency_shaders_dir,
-    write_builtins_dedup,
+    write_builtins_dedup_with_fragments,
 };
 #[cfg(feature = "wgpu")]
-use std::{fs, path::Path};
+use std::fs;
 #[cfg(feature = "wgpu")]
 use wesl::{Feature, Features, pass::condcomp, syntax::TranslationUnit};
 
@@ -78,15 +78,20 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
     let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let pbr = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders.clone(), pbr.clone(), core]);
-    let out = write_builtins_dedup(&resolver, SHADERS)?;
+    let mut fragments = Vec::new();
     let motion = ["pbr/motion_view.wesl", "pbr/motion_mesh.wesl"].map(|path| shaders.join(path));
     for (name, per_sample) in [("motion_material", false), ("motion_material_msaa", true)] {
-        write_replay(&out, name, &motion, &[("MOTION_SAMPLE", per_sample)])?;
+        add_replay(
+            &mut fragments,
+            name,
+            &motion,
+            &[("MOTION_SAMPLE", per_sample)],
+        )?;
     }
     let fog = ["pbr/froxel_lut.wesl", "pbr/surface_view.wesl"].map(|path| pbr.join(path));
     let [lut, surface] = fog;
-    write_replay(
-        &out,
+    add_replay(
+        &mut fragments,
         "transparent_material",
         &[
             lut.clone(),
@@ -95,8 +100,8 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
         ],
         &[],
     )?;
-    write_replay(
-        &out,
+    add_replay(
+        &mut fragments,
         "normal_material",
         &[
             lut.clone(),
@@ -126,8 +131,8 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
             modules.push(shaders.join("pbr/shading_normal.wesl"));
         }
         modules.push(shaders.join("pbr/opaque_mrt.wesl"));
-        write_replay(
-            &out,
+        add_replay(
+            &mut fragments,
             name,
             &modules,
             &[
@@ -149,15 +154,21 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
         ("reflectance_lean", false, true),
         ("reflectance_unlit", false, false),
     ] {
-        write_replay(&out, name, &replay, &[("PBR_FULL", full), ("PBR_LIT", lit)])?;
+        add_replay(
+            &mut fragments,
+            name,
+            &replay,
+            &[("PBR_FULL", full), ("PBR_LIT", lit)],
+        )?;
     }
+    write_builtins_dedup_with_fragments(&resolver, SHADERS, fragments)?;
     Ok(())
 }
 
 #[cfg(feature = "wgpu")]
-fn write_replay(
-    out: &Path,
-    name: &str,
+fn add_replay(
+    fragments: &mut Vec<(&'static str, String)>,
+    name: &'static str,
     modules: &[PathBuf],
     settings: &[(&str, bool)],
 ) -> Result<(), Box<dyn Error>> {
@@ -188,6 +199,6 @@ fn write_replay(
     } else if name.starts_with("mrt_") {
         wgsl = wgsl.replace("nara_surface_", "nara_motion_surface_");
     }
-    fs::write(out.join(format!("{name}.wgsl")), wgsl)?;
+    fragments.push((name, wgsl));
     Ok(())
 }

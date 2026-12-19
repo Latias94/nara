@@ -41,16 +41,24 @@ type Bodies = (
     &'static InheritedVisibility,
 );
 
+// Metadata includes the absolute water level, but the GPU texture stores
+// heights relative to that level. Track the two independently for a flat ocean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextureContent {
+    Sampled(u64),
+    Uniform([u32; 4]),
+}
+
 #[derive(Clone, Copy)]
 struct FieldContent {
     metadata: WorldHydrologyFieldMetadata,
     sources: u64,
-    fingerprint: u64,
+    fingerprint: TextureContent,
 }
 
 #[derive(Clone, Copy)]
 struct FieldVersion {
-    fingerprint: u64,
+    fingerprint: TextureContent,
     allocation: GpuAllocationId,
 }
 
@@ -83,7 +91,7 @@ struct HydrologyScope {
 }
 
 impl HydrologyScope {
-    fn reuses_committed(&self, fingerprint: u64) -> bool {
+    fn reuses_committed(&self, fingerprint: TextureContent) -> bool {
         self.confirmed.is_some_and(|version| {
             version.fingerprint == fingerprint && version.allocation.is_live()
         }) && self
@@ -335,6 +343,10 @@ impl HydrologyScope {
             self.content = last_content;
             return;
         }
+        let flat_ocean = rivers.is_empty()
+            && matches!(bodies.as_slice(), [body]
+            if body.water.infinite_ocean
+                && body.world_from_local.matrix3 == nara_core::Affine3A::IDENTITY.matrix3);
         self.field
             .rebuild(rivers.iter().map(|(_, river)| *river), bodies, environment);
         if let Some([[min_x, min_z], [max_x, max_z]]) = self.field.river_bounds() {
@@ -353,13 +365,24 @@ impl HydrologyScope {
             bounds.min_xz.map(f64::to_bits).hash(&mut hash);
             bounds.extent_xz.map(f32::to_bits).hash(&mut hash);
             bounds.height_origin_y.to_bits().hash(&mut hash);
+            // The calm query has no waves. For a single translated infinite plane,
+            // depth, flow and ice are constant too. Check both ends of the grid so
+            // out-of-range rebased coordinates still use the normal dry-texel path.
+            let fingerprint = if flat_ocean
+                && let Some(first) = self.texel(bounds, 0)
+                && self.texel(bounds, SIDE * SIDE - 1) == Some(first)
+            {
+                TextureContent::Uniform(first.map(f32::to_bits))
+            } else {
+                TextureContent::Sampled(hash.finish())
+            };
             self.content = Some(FieldContent {
                 metadata: WorldHydrologyFieldMetadata {
                     bounds,
                     render_layers: contributing_layers,
                 },
                 sources,
-                fingerprint: hash.finish(),
+                fingerprint,
             });
         }
     }
@@ -394,7 +417,6 @@ impl HydrologyScope {
         if self.reuses_committed(content.fingerprint) {
             return Ok(());
         }
-        let bounds = content.metadata.bounds;
         let previous = pass.previous(self.scope.key(KEY))?;
         let previous_id = previous.and_then(|field| field.texture.allocation_id);
         self.confirmed = [self.submitted.take(), self.confirmed]
@@ -420,7 +442,7 @@ impl HydrologyScope {
                 destination.size(),
             );
         } else {
-            self.update_texture(pass, bounds)?;
+            self.update_texture(pass, content)?;
         }
         pass.publish_write(self.scope.key(KEY), &[0])?;
         self.recorded = Some(FieldVersion {
@@ -436,37 +458,48 @@ impl HydrologyScope {
         }
     }
 
+    fn texel(&self, bounds: WorldFieldBounds3d, i: u32) -> Option<[f32; 4]> {
+        let [x, z] = [i % SIDE, i / SIDE];
+        let world = [
+            bounds.min_xz[0]
+                + (f64::from(x) + 0.5) * f64::from(bounds.extent_xz[0]) / f64::from(SIDE),
+            bounds.height_origin_y,
+            bounds.min_xz[1]
+                + (f64::from(z) + 0.5) * f64::from(bounds.extent_xz[1]) / f64::from(SIDE),
+        ];
+        let sample = self.field.sample_mean_water(world)?;
+        Some([
+            ((sample.surface_y - bounds.height_origin_y) as f32)
+                .clamp(WorldFieldShared::HYDROLOGY_MIN_VALID_HEIGHT, 65504.0),
+            sample.flow_velocity.x,
+            sample.flow_velocity.y,
+            sample.ice_thickness,
+        ])
+    }
+
     fn update_texture(
         &mut self,
         pass: &mut SubmissionPassContext<'_>,
-        bounds: WorldFieldBounds3d,
+        content: FieldContent,
     ) -> Result<(), WgpuRenderError> {
         self.texels.clear();
-        self.texels.extend((0..SIDE * SIDE).map(|i| {
-            let [x, z] = [i % SIDE, i / SIDE];
-            let world = [
-                bounds.min_xz[0]
-                    + (f64::from(x) + 0.5) * f64::from(bounds.extent_xz[0]) / f64::from(SIDE),
-                bounds.height_origin_y,
-                bounds.min_xz[1]
-                    + (f64::from(z) + 0.5) * f64::from(bounds.extent_xz[1]) / f64::from(SIDE),
-            ];
-            self.field
-                .sample_mean_water(world)
-                // Reserve the lowest finite half-float height for dry texels.
-                .map_or(
-                    [WorldFieldShared::HYDROLOGY_DRY_HEIGHT, 0.0, 0.0, 0.0],
-                    |sample| {
-                        [
-                            ((sample.surface_y - bounds.height_origin_y) as f32)
-                                .clamp(WorldFieldShared::HYDROLOGY_MIN_VALID_HEIGHT, 65504.0),
-                            sample.flow_velocity.x,
-                            sample.flow_velocity.y,
-                            sample.ice_thickness,
-                        ]
-                    },
-                )
-        }));
+        match content.fingerprint {
+            TextureContent::Uniform(bits) => self
+                .texels
+                .resize((SIDE * SIDE) as usize, bits.map(f32::from_bits)),
+            TextureContent::Sampled(_) => {
+                self.texels.reserve((SIDE * SIDE) as usize);
+                for i in 0..SIDE * SIDE {
+                    let sample = self.texel(content.metadata.bounds, i);
+                    self.texels.push(sample.unwrap_or([
+                        WorldFieldShared::HYDROLOGY_DRY_HEIGHT,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ]));
+                }
+            }
+        }
         let epoch = pass.gpu_context().epoch();
         if self
             .gpu

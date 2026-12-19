@@ -1,4 +1,9 @@
-use nara_ecs::{Component, Entity, World, bevy_ecs::component::ComponentMutability};
+use crate::authoring::PreparedValueWrite;
+use nara_ecs::{
+    Component, Entity, World,
+    bevy_ecs::{change_detection::MutUntyped, component::ComponentMutability},
+};
+use std::any::Any;
 
 use crate::{
     ComponentCodecError, ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, TypeSchema,
@@ -62,7 +67,7 @@ impl<T: Schema> SchemaPropertyValues for T {
 }
 
 // Native codecs additionally provide a snapshot and preparation against a shared schema.
-pub(crate) trait NativeValues: SchemaPropertyValues {
+pub(crate) trait NativeValues: SchemaPropertyValues + Any {
     fn encode(&self) -> Result<ComponentValue, ComponentCodecError>;
     fn check(
         &self,
@@ -136,7 +141,8 @@ enum Edits<'a> {
     Single(&'a ComponentFieldPath, ComponentValue),
     Batch(&'a [(ComponentFieldPath, ComponentValue)]),
 }
-type Write = fn(&mut World, Entity, Edits<'_>) -> Result<(), SchemaPropertyError>;
+type Write =
+    fn(SchemaPropertyOps, &mut World, Entity, Edits<'_>) -> Result<(), SchemaPropertyError>;
 
 /// Type-erased native access to the fields of a registered Schema component.
 #[derive(Clone, Copy)]
@@ -156,7 +162,18 @@ impl SchemaPropertyOps {
             read: |world, entity| world.get::<T>(entity).map(|value| value as _),
             restore: decode_restore::<T>,
             schema: T::type_schema,
-            write: write_native::<T>,
+            write: |ops, world, entity, edits| {
+                write_native(
+                    ops,
+                    world,
+                    entity,
+                    edits,
+                    &mut Writes::<T> {
+                        first: None,
+                        rest: Vec::new(),
+                    },
+                )
+            },
         }
     }
 
@@ -195,7 +212,7 @@ impl SchemaPropertyOps {
         path: &ComponentFieldPath,
         value: ComponentValue,
     ) -> Result<(), SchemaPropertyError> {
-        (self.write)(world, entity, Edits::Single(path, value))
+        (self.write)(self, world, entity, Edits::Single(path, value))
     }
 
     /// Validates the combined candidate against the live component, then commits its fields.
@@ -205,7 +222,7 @@ impl SchemaPropertyOps {
         entity: Entity,
         entries: &[(ComponentFieldPath, ComponentValue)],
     ) -> Result<(), SchemaPropertyError> {
-        (self.write)(world, entity, Edits::Batch(entries))
+        (self.write)(self, world, entity, Edits::Batch(entries))
     }
 }
 
@@ -223,52 +240,75 @@ fn decode_restore<T: Component + Schema>(
     }))
 }
 
-// Keep typed closures together. Erasing each prepared write individually
-// would add a second box and a downcast per animation field.
-fn write_native<T: Component + Schema>(
+// Keep the existing prepared closures typed. The first edit stays inline and a
+// batch shares one vector, without boxing each closure again for type erasure.
+struct Writes<T> {
+    first: Option<PreparedValueWrite<T>>,
+    rest: Vec<PreparedValueWrite<T>>,
+}
+
+trait PendingWrites {
+    fn prepare(
+        &mut self,
+        component: &dyn NativeValues,
+        edit: Edit<'_>,
+        schema: &TypeSchema,
+        staged: &mut Option<ComponentValue>,
+    ) -> Result<bool, ComponentCodecError>;
+    fn mutable(&self) -> bool;
+    /// The caller must supply the same component type used for preparation.
+    unsafe fn apply(&mut self, target: MutUntyped<'_>);
+}
+
+impl<T: Component + Schema> PendingWrites for Writes<T> {
+    fn prepare(
+        &mut self,
+        component: &dyn NativeValues,
+        edit: Edit<'_>,
+        schema: &TypeSchema,
+        staged: &mut Option<ComponentValue>,
+    ) -> Result<bool, ComponentCodecError> {
+        let component = (component as &dyn Any)
+            .downcast_ref::<T>()
+            .expect("registered schema type");
+        let Some(write) = edit.prepare(component, schema, staged)? else {
+            return Ok(false);
+        };
+        if self.first.is_none() {
+            self.first = Some(write);
+        } else {
+            self.rest.push(write);
+        }
+        Ok(true)
+    }
+
+    fn mutable(&self) -> bool {
+        T::Mutability::MUTABLE
+    }
+
+    unsafe fn apply(&mut self, target: MutUntyped<'_>) {
+        // SAFETY: the caller resolved this id from the checked native value.
+        let mut target = unsafe { target.with_type::<T>() };
+        for write in self.first.take().into_iter().chain(self.rest.drain(..)) {
+            write(&mut target);
+        }
+    }
+}
+
+#[inline(never)]
+fn write_native(
+    ops: SchemaPropertyOps,
     world: &mut World,
     entity: Entity,
     edits: Edits<'_>,
+    writes: &mut dyn PendingWrites,
 ) -> Result<(), SchemaPropertyError> {
-    let component = world
-        .get::<T>(entity)
-        .ok_or(SchemaPropertyError::MissingComponent(T::COMPONENT_ID))?;
-    // A single edit needs no allocation beyond its prepared closure.
-    let mut first = None;
-    let mut rest = Vec::new();
-    prepare_edits(component, edits, &mut |edit, schema, staged| {
-        if let Some(write) = edit.prepare(component, schema, staged)? {
-            if first.is_none() {
-                first = Some(write);
-            } else {
-                rest.push(write);
-            }
-        }
-        Ok(())
-    })?;
-    if let Some(first) = first {
-        apply_native::<T>(world, entity, move |component| {
-            first(component);
-            for write in rest {
-                write(component);
-            }
-        })?;
-    }
-    Ok(())
-}
-
-type Prepare<'a> = dyn FnMut(Edit<'_>, &TypeSchema, &mut Option<ComponentValue>) -> Result<(), ComponentCodecError>
-    + 'a;
-
-#[inline(never)]
-fn prepare_edits(
-    component: &dyn NativeValues,
-    edits: Edits<'_>,
-    prepare: &mut Prepare<'_>,
-) -> Result<(), ComponentCodecError> {
+    let missing = || SchemaPropertyError::MissingComponent(ops.component);
+    let component = (ops.read)(world, entity).ok_or_else(missing)?;
     let schema = component.schema()?;
-    match edits {
-        Edits::Single(path, value) => prepare(
+    let changed = match edits {
+        Edits::Single(path, value) => writes.prepare(
+            component,
             Edit {
                 path,
                 value,
@@ -276,11 +316,13 @@ fn prepare_edits(
             },
             &schema,
             &mut None,
-        ),
+        )?,
         Edits::Batch(entries) => {
             let mut staged = Some(component.encode()?);
+            let mut changed = false;
             for (path, value) in entries {
-                prepare(
+                changed |= writes.prepare(
+                    component,
                     Edit {
                         path,
                         value: value.clone(),
@@ -293,24 +335,26 @@ fn prepare_edits(
             if let Some(candidate) = staged.as_ref() {
                 validate_component_value(&schema, candidate)?;
             }
-            Ok(())
+            changed
         }
+    };
+    if !changed {
+        return Ok(());
     }
-}
-
-fn apply_native<T: Component + Schema>(
-    world: &mut World,
-    entity: Entity,
-    write: impl FnOnce(&mut T),
-) -> Result<(), SchemaPropertyError> {
-    let missing = || SchemaPropertyError::MissingComponent(T::COMPONENT_ID);
-    if T::Mutability::MUTABLE {
-        let mut target = world.get_entity_mut(entity).map_err(|_| missing())?;
-        // SAFETY: this branch is only used for a mutable Bevy component.
-        let mut component = unsafe { target.get_mut_assume_mutable::<T>() }.ok_or_else(missing)?;
-        write(&mut component);
-    } else if !matches!(world.modify_component(entity, write), Ok(Some(())))
-        || world.get::<T>(entity).is_none()
+    let id = world
+        .components()
+        .get_id(component.type_id())
+        .ok_or_else(missing)?;
+    let mutable = writes.mutable();
+    // SAFETY: a successful prepare checked the native value's type against T.
+    // Both access paths use its exact component id in this same world.
+    let mut apply = |target: MutUntyped<'_>| unsafe { writes.apply(target) };
+    if mutable {
+        apply(world.get_mut_by_id(entity, id).ok_or_else(missing)?);
+    } else if !matches!(
+        world.modify_component_by_id(entity, id, apply),
+        Ok(Some(()))
+    ) || world.get_by_id(entity, id).is_none()
     {
         return Err(missing());
     }

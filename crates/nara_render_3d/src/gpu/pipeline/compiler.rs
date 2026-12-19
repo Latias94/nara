@@ -393,23 +393,11 @@ impl ReplayShaders {
         }
         let mrt = pass.mrt();
         let (index, source) = match (mrt.normal, mrt.velocity) {
-            (true, false) if glass => (
-                3,
-                include_str!(concat!(env!("OUT_DIR"), "/mrt_glass_normal.wgsl")),
-            ),
-            (true, true) if glass => (
-                4,
-                include_str!(concat!(env!("OUT_DIR"), "/mrt_glass_both.wgsl")),
-            ),
-            (true, false) => (
-                0,
-                include_str!(concat!(env!("OUT_DIR"), "/mrt_normal.wgsl")),
-            ),
-            (false, true) => (
-                1,
-                include_str!(concat!(env!("OUT_DIR"), "/mrt_velocity.wgsl")),
-            ),
-            (true, true) => (2, include_str!(concat!(env!("OUT_DIR"), "/mrt_both.wgsl"))),
+            (true, false) if glass => (3, crate::shader::builtin::mrt_glass_normal()),
+            (true, true) if glass => (4, crate::shader::builtin::mrt_glass_both()),
+            (true, false) => (0, crate::shader::builtin::mrt_normal()),
+            (false, true) => (1, crate::shader::builtin::mrt_velocity()),
+            (true, true) => (2, crate::shader::builtin::mrt_both()),
             _ => unreachable!("color-only mesh has no MRT extension"),
         };
         (&mut self.mrt[index], source)
@@ -444,9 +432,7 @@ impl ReplayShaders {
             PassPipeline::SurfaceReplay(_, _, output, _) => {
                 let extension = match output {
                     SurfaceReplay::Reflectance => crate::gpu::reflectance::reflectance_replay(tier),
-                    SurfaceReplay::Normals => {
-                        include_str!(concat!(env!("OUT_DIR"), "/normal_material.wgsl"))
-                    }
+                    SurfaceReplay::Normals => crate::shader::builtin::normal_material(),
                 };
                 Some(self.surface[output as usize].get_or_insert_with(|| {
                     ReplayShader::append(device, source, "nara_surface_", extension)
@@ -457,7 +443,12 @@ impl ReplayShaders {
             }
             PassPipeline::Mesh(key, ..) if key.alpha.blend().is_some() => {
                 Some(self.transparent.get_or_insert_with(|| {
-                    ReplayShader::append(device, source, "nara_surface_", TRANSPARENT_REPLAY)
+                    ReplayShader::append(
+                        device,
+                        source,
+                        "nara_surface_",
+                        crate::shader::builtin::transparent_material(),
+                    )
                 }))
             }
             _ => None,
@@ -465,14 +456,11 @@ impl ReplayShaders {
     }
 }
 
-const TRANSPARENT_REPLAY: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/transparent_material.wgsl"));
-
 fn motion_extension(per_sample: bool) -> &'static str {
     if per_sample {
-        include_str!(concat!(env!("OUT_DIR"), "/motion_material_msaa.wgsl"))
+        crate::shader::builtin::motion_material_msaa()
     } else {
-        include_str!(concat!(env!("OUT_DIR"), "/motion_material.wgsl"))
+        crate::shader::builtin::motion_material()
     }
 }
 

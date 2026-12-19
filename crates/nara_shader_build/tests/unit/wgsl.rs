@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn minification_preserves_token_boundaries_and_line_breaks() {
+    for (input, expected) in [
+        ("", ""),
+        (" \t// /*\r\n /**/ \t", ""),
+        (
+            " \tvar<uniform>   x:\t f32;  // tail\r\n\t\n  x  ",
+            "var<uniform> x: f32;\nx",
+        ),
+        ("a/**/b/* /* // */ */c// /*", "a b c"),
+        ("a/* outer\n/* inner */end*/b", "a\nb"),
+        ("a//b\rc//d\u{2028}e", "a\nc\ne"),
+        ("a/ /**/ /b -/**/> +/**/= != ->", "a/ /b - > + = != ->"),
+        ("x/* 🐋 */β  /* */  Γ", "x β Γ"),
+        ("a /* /* */", "a /* /* */"),
+    ] {
+        let compact = minify_wgsl(input);
+        assert_eq!(compact, expected);
+        assert_eq!(minify_wgsl(&compact), compact);
+    }
+}
+
+#[test]
+fn minified_shader_validates_with_naga() {
+    let source = "@group(0) @binding(0) var<uniform> color: vec4f;
+        // entry point
+        @fragment fn/**/shade() -> @location(0) vec4f {
+            return/* outer /* nested */ */color;
+        }";
+    for text in [source, &minify_wgsl(source)] {
+        validate_wgsl(&parse_wgsl(text).unwrap(), text).unwrap();
+    }
+}
+
+#[test]
 fn derivative_filters_follow_the_operation_site() {
     const HELPER: &str = "fn slope(x: f32) -> f32 { return dpdx(x); }\n";
     const ENTRY: &str = "@fragment fn shade(@location(0) x: f32) -> @location(0) f32 {
