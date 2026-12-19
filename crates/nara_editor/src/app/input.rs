@@ -222,6 +222,20 @@ impl EditorApp {
                         mutated = true;
                     }
                     match name.as_str() {
+                        "nara.window.minimize" if id == HEADER => {
+                            commands.push(HostCommand::SetMinimized {
+                                window: HostWindowId::PRIMARY,
+                                minimized: true,
+                            });
+                        }
+                        "nara.window.maximize" if id == HEADER => {
+                            self.window_maximized = !self.window_maximized;
+                            commands.push(HostCommand::SetMaximized {
+                                window: HostWindowId::PRIMARY,
+                                maximized: self.window_maximized,
+                            });
+                        }
+                        "nara.window.close" if id == HEADER => commands.push(HostCommand::Exit),
                         "nara.menu.toggle" => {
                             let key = payload.as_ref().and_then(UiValue::as_u64);
                             self.open_menu =

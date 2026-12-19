@@ -113,7 +113,7 @@ fn async_thumbnail_worker_does_not_block_sync_and_cancels_stale_generations() {
     panel.reset_project();
     assert!(panel.thumbnail_stats().0 > generation);
     release.send(()).unwrap();
-    panel.flush_thumbnails(&mut store, &ws);
+    panel.flush_thumbnails(&mut store, &ws).unwrap();
     assert_eq!(panel.thumbnail_stats().2, 0);
     assert!(
         rows(&store, "nara.assets.tiles")
@@ -122,7 +122,7 @@ fn async_thumbnail_worker_does_not_block_sync_and_cancels_stale_generations() {
     );
 
     panel.sync(&mut store, &ws, false);
-    panel.flush_thumbnails(&mut store, &ws);
+    panel.flush_thumbnails(&mut store, &ws).unwrap();
     let (mut generation, pending, cached) = panel.thumbnail_stats();
     assert_eq!((pending, cached), (0, 128));
     // Visit both folders to exercise all 200 sources and force real LRU eviction.
@@ -136,7 +136,7 @@ fn async_thumbnail_worker_does_not_block_sync_and_cancels_stale_generations() {
             .unwrap();
         panel.set_folder_by_key(key);
         panel.sync(&mut store, &ws, false);
-        panel.flush_thumbnails(&mut store, &ws);
+        panel.flush_thumbnails(&mut store, &ws).unwrap();
         let (next, pending, cached) = panel.thumbnail_stats();
         assert!(next > generation);
         generation = next;
@@ -209,7 +209,7 @@ fn scale_500_entities_200_assets_steady_sync_is_fast_and_clean() {
     set_str(&mut store, "nara.assets.query", "");
     hierarchy.sync(&mut store, &ws, false);
     assets.sync(&mut store, &ws, false);
-    assets.flush_thumbnails(&mut store, &ws);
+    assets.flush_thumbnails(&mut store, &ws).unwrap();
     let counts = (hierarchy.rebuilds, assets.rebuilds, inspector.rebuilds);
     let stats = assets.thumbnail_stats();
     let started = Instant::now();

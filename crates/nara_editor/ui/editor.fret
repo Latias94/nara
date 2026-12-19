@@ -1,7 +1,7 @@
 @fret(1)
 import "@fret_ui/studio" as studio
 
-import { Icons, Icon } from "@fret_ui/icons"
+import { Icons, Icon, NamedIcon } from "@fret_ui/icons"
 
 import { StudioTokens as Studio } from "@fret_ui/studio/themes"
 
@@ -15,6 +15,10 @@ export {
 } from "@fret_ui/studio"
 
 // ---- Shared Actions ----
+action window_minimize() = "nara.window.minimize"
+action window_maximize() = "nara.window.maximize"
+action window_close() = "nara.window.close"
+extern readonly window_macos: Bool = "nara.window.macos"
 action editor_menu_toggle(RowKey) = "nara.menu.toggle"
 action editor_menu_command(RowKey) = "nara.menu.command"
 action editor_toolbar_command(RowKey) = "nara.toolbar.command"
@@ -78,8 +82,6 @@ action inspector_pick_asset(String) = "nara.inspector.pick_asset"
 action inspector_choose_asset(String) = "nara.inspector.choose_asset"
 action inspector_clear_asset() = "nara.inspector.clear_asset"
 action inspector_asset_drop(String) = "nara.inspector.asset_drop"
-action inspector_float_toggle() = "nara.inspector.float_toggle"
-action inspector_pin_toggle() = "nara.inspector.pin_toggle"
 action anim_change_mode() = "nara.inspector.anim.mode"
 action anim_key() = "nara.inspector.anim.key"
 action anim_tangent() = "nara.inspector.anim.tangent"
@@ -107,7 +109,6 @@ action assets_create(String) = "nara.assets.create"
 // ---- Console Actions ----
 action console_toggle(String) = "nara.console.toggle"
 action console_clear() = "nara.console.clear"
-action console_float_toggle() = "nara.console.float_toggle"
 action console_tab_console() = "nara.console.tab.console"
 action console_tab_profiler() = "nara.console.tab.profiler"
 action profiler_toggle_pause() = "nara.profiler.toggle_pause"
@@ -308,8 +309,6 @@ extern readonly prefab_stage_has_base: Bool = "nara.stage.has_base"
 extern readonly scene_mode: String = "nara.scene.mode"
 extern readonly scene_shading: String = "nara.scene.shading"
 extern readonly scene_can_shade: Bool = "nara.scene.can_shade"
-extern readonly scene_hud_badge: String = "nara.scene.hud_badge"
-extern readonly scene_hud_camera: String = "nara.scene.hud_camera"
 extern readonly status_text: String = "nara.status.text"
 extern readonly status_metric: String = "nara.status.metric"
 extern readonly palette_open: Bool = "nara.palette.open"
@@ -364,7 +363,6 @@ extern inspector_entity_name: String = "nara.inspector.entity_name"
 extern readonly inspector_empty: Bool = "nara.inspector.empty"
 extern readonly inspector_single_selected: Bool = "nara.inspector.single_selected"
 extern readonly inspector_pinned: Bool = "nara.inspector.pinned"
-extern readonly inspector_floating_label: String = "nara.inspector.floating_label"
 extern readonly inspector_draft_count: Int = "nara.inspector.draft_count"
 extern readonly inspector_name_pending: Bool = "nara.inspector.name_pending"
 extern readonly inspector_cook_notice: String = "nara.inspector.cook_notice"
@@ -431,7 +429,6 @@ extern console_warning: Bool = "nara.console.warning"
 extern console_error: Bool = "nara.console.error"
 extern console_success: Bool = "nara.console.success"
 extern console_collapse: Bool = "nara.console.collapse"
-extern readonly console_floating_label: String = "nara.console.floating_label"
 
 keymap {
     // Editor command shortcuts
@@ -442,7 +439,6 @@ skin PaneRootSkin {
     w: 100vw
     h: 100vh
     bg: $Studio.surface.panel
-    border_top_width: 0px
     color: $Studio.text.primary
     text_style: $Studio.font.body
 }
@@ -471,7 +467,7 @@ skin SubBarSkin {
 
 skin ActionButtonSkin(accent: Bool = false, danger: Bool = false) {
     w: .fit
-    h: clamp(26dp, .fit, 34dp)
+    h: clamp(24dp, .fit, 32dp)
     align_x: .center
     align_y: .center
     pad_x: 10dp
@@ -507,7 +503,7 @@ skin ActionButtonSkin(accent: Bool = false, danger: Bool = false) {
 
 skin SmallInputSkin {
     w: 1fr
-    h: clamp(26dp, .fit, 36dp)
+    h: clamp(22dp, .fit, 32dp)
     pad_x: 8dp
     bg: $Studio.surface.input
     color: $Studio.text.primary
@@ -543,6 +539,8 @@ skin TabChipSkin(active: Bool = false) {
 skin ToolSkin(active: Bool = false) {
     ...TabChipSkin(active: active)
     pad_x: 5dp
+    align_x: .center
+    when active { color: $Studio.accent.primary }
 }
 
 skin CapsuleSkin {
@@ -551,7 +549,7 @@ skin CapsuleSkin {
     gap: 2dp
     bg: $Studio.surface.input
     border: { width: 1px, color: $Studio.border.subtle }
-    radius: 5dp
+    radius: 6dp
 }
 
 skin DetailCardSkin {
@@ -586,7 +584,7 @@ skin CheckSkin(checked: Bool) {
 
 skin ListRowSkin(selected: Bool = false) {
     w: .fill
-    h: clamp(22dp, .fit, 34dp)
+    h: clamp(24dp, .fit, 32dp)
     align_y: .center
     gap: $Studio.space.xs
     pad_x: $Studio.space.sm
@@ -612,71 +610,115 @@ skin ModalCardSkin {
 }
 
 // ---- 1. Scene View & Workbench Shell Pane ----
-component ViewportTool(item: studio::ToolItem, active: Bool, ...root: Props<Layout, Paint, A11y>) wraps headless::Button {
-    row(key: "viewport-tool", skin: ToolSkin(active: active), ...root, item_key: item.id, disabled: item.disabled,
-        a11y_label: item.label, a11y_keyshortcuts: item.shortcut) as part trigger {
-        on press => emit editor_toolbar_command(item.id)
-        row(align_y: .center, gap: 4dp, hit: .none) {
-            if let key_hint = item.shortcut {
-                Icon(glyph: item.id == 101u64 ? $Icons.keyframe : (item.id == 102u64 ? $Icons.arrow_right : (item.id == 103u64 ? $Icons.refresh : (item.id == 104u64 ? $Icons.external_link : (item.id == 105u64 ? $Icons.edit : $Icons.camera)))), size: 12dp, color: null, a11y: .decorative)
-                if 100vw >= 620dp {
-                    text(item.label, font_size: $Studio.font.size_sm, selectable: false)
-                }
-                if 100vw >= 490dp {
-                    text(key_hint, font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs,
-                        color: active ? $Studio.accent.text : $Studio.text.muted, selectable: false)
-                }
+component ToolHint(item: studio::ToolItem) wraps headless::Tooltip {
+    col(w: .fit, h: .fit, delay: 450ms, warm_group: "nara-tools", trigger_wrapper: true, side: "bottom") {
+        row(w: .fit, h: .fit, hit: .passthrough) as part trigger { slot }
+        row(pad: 6dp, gap: 8dp, radius: 4dp, bg: $Studio.surface.overlay,
+            border: { width: 1px, color: $Studio.border.control }, hit: .none) as part content {
+            text(item.label, color: $Studio.text.primary, selectable: false)
+            if let shortcut = item.shortcut {
+                text(shortcut, color: $Studio.accent.text, selectable: false)
             }
         }
     }
 }
 
+component ViewportTool(item: studio::ToolItem, active: Bool, ...root: Props<Layout, Paint, A11y>) wraps headless::Button {
+    row(key: "viewport-tool", skin: ToolSkin(active: active), w: 26dp, ...root, item_key: item.id, disabled: item.disabled,
+        a11y_label: item.label, a11y_keyshortcuts: item.shortcut) as part trigger {
+        on press => emit editor_toolbar_command(item.id)
+        NamedIcon(name: item.id == 101u64 ? "nara.select" : (item.id == 102u64 ? "nara.move" :
+            (item.id == 103u64 ? "nara.rotate" : (item.id == 104u64 ? "nara.scale" :
+            (item.id == 105u64 ? "nara.brush" : "nara.frame")))),
+            size: 16dp, color: null, hit: .none, a11y: .decorative)
+    }
+}
+
 component ViewportToolbar() wraps headless::Toolbar {
-    row(skin: BarSkin, gap: 2dp, orientation: .horizontal, a11y_label: "Viewport tools") {
-        row(skin: CapsuleSkin) {
-            for item in editor_tools key item.id {
-                if item.shortcut != null {
+    row(skin: BarSkin, pad_x: 6dp, gap: 2dp, orientation: .horizontal, a11y_label: "Viewport tools") {
+        for item in editor_tools key item.id {
+            if item.shortcut != null {
+                ToolHint(item: item) {
                     ViewportTool(item: item, active: item.id == editor_active_tool) as part item
                 }
             }
         }
         spacer(1fr)
+        for item in editor_tools key item.id {
+            if item.id == 28u64 {
+                button(skin: ToolSkin(active: true), disabled: item.disabled, a11y_label: "Toggle 2D / 3D") {
+                    on click => emit editor_toolbar_command(item.id)
+                    text(scene_mode, font_weight: 600, selectable: false)
+                }
+            }
+        }
         if scene_mode == "3D" {
-            Divider()
+            button(key: "projection-toggle", skin: ToolSkin(), a11y_label: "Perspective / Orthographic") {
+                on click => emit editor_toolbar_command(29u64)
+                text(scene_projection, selectable: false)
+            }
             button(key: "space-toggle", skin: ToolSkin(), a11y_label: "World / Local") {
                 on click => emit editor_toolbar_command(30u64)
                 text(scene_space, selectable: false)
             }
-            button(key: "projection-toggle", skin: ToolSkin(), a11y_label: "Perspective / Orthographic") {
-                on click => emit editor_toolbar_command(29u64)
-                text(scene_projection, selectable: false)
+            button(skin: ToolSkin(), disabled: !scene_can_shade, a11y_label: "Cycle shading mode") {
+                on click => emit editor_toolbar_command(31u64)
+                row(align_y: .center, gap: 3dp, hit: .none) {
+                    text(scene_shading, selectable: false)
+                    Icon(glyph: $Icons.chevron_down, size: 10dp, color: null, a11y: .decorative)
+                }
             }
         }
         Divider()
         button(key: "snap-toggle", skin: ToolSkin(active: scene_snap), a11y_label: "Snap") {
             on click => emit editor_toolbar_command(32u64)
-            text("Snap", selectable: false)
+            row(align_y: .center, gap: 5dp, hit: .none) {
+                frame(w: 12dp, h: 12dp, radius: 3dp, align_x: .center, align_y: .center,
+                    bg: scene_snap ? $Studio.accent.subtle : $Studio.surface.input,
+                    border: { width: 1px, color: scene_snap ? $Studio.accent.primary : $Studio.border.strong }) {
+                    if scene_snap { Icon(glyph: $Icons.check, size: 10dp, color: null, a11y: .decorative) }
+                }
+                text("Snap", selectable: false)
+            }
         }
-        button(key: "snap-grid", skin: TabChipSkin(), pad_x: 4dp, a11y_label: "Cycle grid step") {
+        button(key: "snap-grid", skin: ToolSkin(), a11y_label: "Cycle grid step") {
             on click => emit cycle_grid()
             text(scene_mode == "3D" ? f"{snap_grid_step}m" : f"{snap_grid_step}px", selectable: false)
         }
-        button(key: "snap-angle", skin: TabChipSkin(), pad_x: 4dp, a11y_label: "Cycle rotation step") {
+        button(key: "snap-angle", skin: ToolSkin(), a11y_label: "Cycle rotation step") {
             on click => emit cycle_angle()
             text(snap_angle_deg, selectable: false)
+        }
+        Divider()
+        for item in editor_tools key item.id {
+            if item.checked != null {
+                ToolHint(item: item) {
+                    button(skin: ToolSkin(active: item.checked == true), w: 26dp, disabled: item.disabled, a11y_label: item.label) {
+                        on click => emit editor_toolbar_command(item.id)
+                        NamedIcon(name: item.id == 7u64 ? "nara.grid" : "nara.colliders", size: 15dp, color: null, a11y: .decorative)
+                    }
+                }
+            }
         }
     }
 }
 
 export component EditorHeader() {
-    row(skin: PaneRootSkin, h: 36dp, align_y: .center, pad_x: 10dp, bg: $Studio.surface.frame, border_bottom_width: 1px, border_bottom_color: $Studio.border.subtle)
+    row(skin: PaneRootSkin, h: 36dp, align_y: .center, pad_x: 0dp, bg: $Studio.surface.frame, border_bottom_width: 1px, border_bottom_color: $Studio.border.subtle)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
-        row(w: 1fr, align_y: .center, gap: 6dp) {
-            text("nara", pad_x: 7dp, pad_y: 2dp, radius: 5dp, bg: $Studio.surface.selected_secondary,
-                font_size: 15dp, font_weight: 700, color: $Studio.accent.primary, selectable: false)
+        row(w: 1fr, align_y: .center, gap: 4dp, pad_x: 8dp) {
+            if window_macos { spacer(78dp) }
+            NamedIcon(name: "nara.brand", size: 22dp, color: $Studio.accent.primary, hit: .none, a11y: .decorative)
+            if 100vw >= 1080dp {
+                text("nara", font_size: 16dp, font_weight: 700, color: $Studio.text.primary, selectable: false)
+            }
             Divider()
-            row(w: clamp(0dp, 1fr, 142dp), pad_x: 8dp, h: 22dp, align_y: .center, radius: $Studio.radius.pill, bg: $Studio.surface.section) {
-                text(project_name, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+            button(key: "project-selector", skin: ToolSkin(), w: clamp(30dp, 1fr, 154dp), bg: $Studio.surface.section, a11y_label: "Open Project") {
+                on click => emit editor_menu_command(24u64)
+                row(w: 1fr, align_y: .center, gap: 4dp, hit: .none) {
+                    text(project_name, w: 1fr, truncate: true, selectable: false)
+                    Icon(glyph: $Icons.chevron_down, size: 12dp, color: null, a11y: .decorative)
+                }
             }
             for menu in editor_menus key menu.id {
                 button(key: "menu-trigger", skin: ToolSkin(active: active_menu == menu.id), a11y_label: menu.label) {
@@ -695,15 +737,12 @@ export component EditorHeader() {
             row(skin: CapsuleSkin) {
                 button(
                     key: "play-btn",
-                    skin: ActionButtonSkin(accent: play_active || play_can_start), h: 24dp,
+                    skin: ToolSkin(active: play_active), color: play_can_start ? $Studio.accent.primary : $Studio.text.disabled,
                     disabled: !play_can_start,
                     a11y_label: "Play",
                 ) {
                     on click => emit editor_play()
-                    row(gap: 4dp, align_y: .center, hit: .none) {
-                        Icon(glyph: $Icons.play, size: 12dp, color: null, a11y: .decorative)
-                        text("Play", selectable: false)
-                    }
+                    Icon(glyph: $Icons.play, size: 15dp, color: null, a11y: .decorative)
                 }
                 button(
                     key: "pause-btn",
@@ -712,7 +751,7 @@ export component EditorHeader() {
                     a11y_label: "Pause or Resume",
                 ) {
                     on click => emit editor_pause()
-                    Icon(glyph: $Icons.pause, size: 12dp, color: null, a11y: .decorative)
+                    Icon(glyph: $Icons.pause, size: 15dp, color: null, a11y: .decorative)
                 }
                 button(
                     key: "step-btn",
@@ -721,7 +760,7 @@ export component EditorHeader() {
                     a11y_label: "Step one fixed tick",
                 ) {
                     on click => emit editor_step()
-                    Icon(glyph: $Icons.arrow_right, size: 12dp, color: null, a11y: .decorative)
+                    Icon(glyph: $Icons.arrow_right, size: 15dp, color: null, a11y: .decorative)
                 }
                 button(
                     key: "stop-btn",
@@ -730,7 +769,7 @@ export component EditorHeader() {
                     a11y_label: "Stop",
                 ) {
                     on click => emit editor_stop()
-                    Icon(glyph: $Icons.stop, size: 12dp, color: null, a11y: .decorative)
+                    Icon(glyph: $Icons.stop, size: 15dp, color: null, a11y: .decorative)
                 }
                 if live_changes_count > 0 {
                     button(
@@ -747,11 +786,11 @@ export component EditorHeader() {
                 row(align_y: .center, h: 22dp, pad_x: 8dp, gap: 6dp, radius: $Studio.radius.pill,
                     bg: play_active ? $Studio.accent.subtle : $Studio.surface.section) {
                     frame(w: 6dp, h: 6dp, radius: 3dp, bg: play_active ? $Studio.status.success : $Studio.text.muted)
-                    text(play_status_label, font_size: $Studio.font.size_sm,
+                    text(play_status_label == "Running" ? "Playing" : play_status_label, font_size: $Studio.font.size_sm,
                         color: play_active ? $Studio.accent.text : $Studio.text.secondary, selectable: false)
                 }
             }
-            if play_steps_label != "" {
+            if play_steps_label != "" && 100vw >= 1200dp {
                 text(
                     play_steps_label,
                     font_family: $Studio.font.mono,
@@ -763,9 +802,10 @@ export component EditorHeader() {
             }
         }
         row(w: 1fr, align_y: .center, align_x: .end, gap: 4dp) {
-            button(key: "save-btn", skin: ToolSkin(), disabled: !scene_can_save, a11y_label: "Save All") {
+            button(key: "save-btn", skin: ToolSkin(), disabled: !scene_can_save, a11y_label: "Save All",
+                color: !scene_can_save ? $Studio.text.disabled : (scene_dirty ? $Studio.status.warning : $Studio.text.secondary)) {
                 on click => emit editor_save()
-                text(scene_dirty ? "● Save" : "Save", selectable: false)
+                NamedIcon(name: "nara.save", size: 15dp, color: null, a11y: .decorative)
             }
             button(key: "undo-btn", skin: ToolSkin(), disabled: !scene_can_undo, a11y_label: "Undo") {
                 on click => emit editor_undo()
@@ -780,15 +820,35 @@ export component EditorHeader() {
                 Icon(glyph: $Icons.reset, size: 15dp, color: null, a11y: .decorative)
             }
             // Relative to the window, not the right-hand group.
-            button(key: "palette-open", skin: ActionButtonSkin(), w: clamp(148dp, 18vw, 220dp), h: 26dp,
-                pad_x: 7dp, bg: $Studio.surface.input, a11y_label: "Command Palette") {
+            button(key: "palette-open", skin: ActionButtonSkin(), w: 100vw >= 1140dp ? clamp(184dp, 16vw, 224dp) : 32dp, h: 24dp,
+                pad_x: 7dp, bg: $Studio.surface.input, color: $Studio.text.secondary, a11y_label: "Command Palette") {
                 on click => emit editor_palette_open()
                 row(w: 1fr, gap: 6dp, align_y: .center, hit: .none) {
-                    Icon(glyph: $Icons.search, size: 14dp, color: $Studio.text.muted, a11y: .decorative)
-                    text("Search commands", w: 1fr, max_lines: 1, truncate: true, color: $Studio.text.muted, selectable: false)
-                    text("Ctrl+K", pad_x: 4dp, radius: 3dp, bg: $Studio.surface.control, color: $Studio.text.secondary,
-                        font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs, selectable: false)
+                    Icon(glyph: $Icons.search, size: 14dp, color: null, a11y: .decorative)
+                    if 100vw >= 1140dp {
+                        text("Search commands", w: 1fr, max_lines: 1, truncate: true, selectable: false)
+                        text(window_macos ? "⌘K" : "Ctrl+K", pad_x: 4dp, radius: 3dp, bg: $Studio.surface.control,
+                            font_family: $Studio.font.mono, font_size: $Studio.font.size_2xs, selectable: false)
+                    }
                 }
+            }
+            if !window_macos {
+                row(align_y: .center, gap: 0dp) {
+                    button(key: "window-minimize", skin: ToolSkin(), w: 46dp, h: 34dp, radius: 0dp, a11y_label: "Minimize") {
+                        on click => emit window_minimize()
+                        NamedIcon(name: "nara.window_min", size: 16dp, color: null, a11y: .decorative)
+                    }
+                    button(key: "window-maximize", skin: ToolSkin(), w: 46dp, h: 34dp, radius: 0dp, a11y_label: "Maximize or restore") {
+                        on click => emit window_maximize()
+                        NamedIcon(name: "nara.window_max", size: 16dp, color: null, a11y: .decorative)
+                    }
+                    button(key: "window-close", skin: ToolSkin(), w: 46dp, h: 34dp, radius: 0dp, a11y_label: "Close") {
+                        on click => emit window_close()
+                        NamedIcon(name: "nara.window_close", size: 16dp, color: null, a11y: .decorative)
+                    }
+                }
+            } else {
+                spacer(8dp)
             }
         }
     }
@@ -798,11 +858,9 @@ export component EditorStatusBar() {
     row(skin: PaneRootSkin, h: 24dp, align_y: .center, pad_x: 10dp, gap: 8dp, bg: $Studio.surface.frame, border_top_width: 1px, border_top_color: $Studio.border.default)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         frame(w: 7dp, h: 7dp, radius: 4dp, bg: play_active ? $Studio.status.success : $Studio.accent.primary)
-        text(scene_path, w: clamp(0dp, .fit, 36%), truncate: true, font_size: $Studio.font.size_sm, selectable: true)
-        Divider()
         text(status_text, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
-        text(status_metric, font_family: $Studio.font.mono, font_size: $Studio.font.size_sm, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
-        text(scene_mode == "3D" ? f"3D · {scene_shading}" : "2D", pad_x: 8dp, radius: $Studio.radius.pill, bg: $Studio.accent.subtle, color: $Studio.accent.text, font_size: $Studio.font.size_sm, selectable: false)
+        Divider()
+        text(status_metric, w: clamp(0dp, .fit, 60%), truncate: true, font_family: $Studio.font.mono, font_size: $Studio.font.size_sm, font_numeric: .tabular, color: $Studio.text.secondary, selectable: false)
     }
 }
 
@@ -810,39 +868,15 @@ export component ScenePane() {
     stack(w: 100vw, h: 100vh)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
         col(skin: PaneRootSkin) {
-            // Document tabs & viewport tool strip
-            row(skin: SubBarSkin) {
-                scroll_view(w: 1fr, h: 26dp, axis: .x, overscroll: .contain, focusable: false) {
-                    row(w: .fit, align_y: .center, gap: 4dp, h: .fill) {
-                        for tab in editor_tabs key tab.id {
-                            button(skin: TabChipSkin(active: tab.active), a11y_label: tab.title) {
-                                on click => emit editor_switch_tab(tab.id)
-                                text(tab.dirty ? f"{tab.title} *" : tab.title, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
-                            }
-                        }
-                    }
-                }
-                row(skin: CapsuleSkin, pad: 1dp) {
-                    for item in editor_tools key item.id {
-                        if item.id == 28u64 {
-                            button(skin: TabChipSkin(active: true), disabled: item.disabled, a11y_label: "Toggle 2D / 3D") {
-                                on click => emit editor_toolbar_command(item.id)
-                                text(scene_mode, font_weight: 600, selectable: false)
-                            }
-                            if scene_mode == "3D" {
-                                button(skin: TabChipSkin(), radius: $Studio.radius.pill, disabled: !scene_can_shade, a11y_label: "Cycle shading mode") {
-                                    on click => emit editor_toolbar_command(31u64)
-                                    row(align_y: .center, gap: 4dp, hit: .none) {
-                                        Icon(glyph: $Icons.material, size: 13dp, color: null, a11y: .decorative)
-                                        text(scene_shading, selectable: false)
-                                        Icon(glyph: $Icons.refresh, size: 10dp, color: $Studio.text.secondary, a11y: .decorative)
-                                    }
+            if len(editor_tabs) > 1 || prefab_stage_active {
+                row(skin: SubBarSkin) {
+                    scroll_view(w: 1fr, h: 26dp, axis: .x, overscroll: .contain, focusable: false) {
+                        row(w: .fit, align_y: .center, gap: 4dp, h: .fill) {
+                            for tab in editor_tabs key tab.id {
+                                button(skin: TabChipSkin(active: tab.active), a11y_label: tab.title) {
+                                    on click => emit editor_switch_tab(tab.id)
+                                    text(tab.dirty ? f"{tab.title} •" : tab.title, truncate: true, font_size: $Studio.font.size_sm, selectable: false)
                                 }
-                            }
-                        } else if item.checked != null {
-                            button(skin: TabChipSkin(active: item.checked == true), disabled: item.disabled, a11y_label: item.label) {
-                                on click => emit editor_toolbar_command(item.id)
-                                text(item.label, selectable: false)
                             }
                         }
                     }
@@ -896,7 +930,7 @@ export component ScenePane() {
                 }
             }
 
-            // Live zero-copy Scene Viewport + corner telemetry pill
+            // Keep the entire viewport available to the external texture.
             stack(w: .fill, h: 1fr, bg: $Studio.surface.viewport) {
                 viewport &viewport(
                     key: "viewport",
@@ -907,36 +941,7 @@ export component ScenePane() {
                     hit: .opaque,
                     a11y_label: "Scene viewport",
                 )
-                row(
-                    anchor: .top_start,
-                    offset_x: 10dp,
-                    offset_y: 8dp,
-                    pad_x: 10dp,
-                    pad_y: 4dp,
-                    gap: 8dp,
-                    radius: 5dp,
-                    bg: #14171BD9,
-                    border: { width: 1px, color: play_active ? $Studio.accent.primary : $Studio.border.subtle },
-                    hit: .none,
-                ) {
-                    text(
-                        scene_hud_badge,
-                        font_size: $Studio.font.size_sm,
-                        font_weight: 600,
-                        color: play_active ? $Studio.accent.text : $Studio.text.primary,
-                        selectable: false,
-                    )
-                    text(
-                        scene_hud_camera,
-                        font_family: $Studio.font.mono,
-                        font_numeric: .tabular,
-                        font_size: $Studio.font.size_sm,
-                        color: $Studio.text.secondary,
-                        selectable: false,
-                    )
-                }
             }
-
         }
 
         studio::CommandPalette(open: palette_open, query <=> palette_query, commands: palette_rows) {
@@ -1359,7 +1364,7 @@ export component HierarchyPane() {
                         stack(w: .fill, h: .fit) {
                             studio::OutlinerRow(
                                 row_key: row_item.id, label: row_item.label, selected: row_item.selected,
-                                compact: false, h: 26dp, branch: row_item.has_children, expanded: !row_item.collapsed,
+                                compact: false, h: 24dp, branch: row_item.has_children, expanded: !row_item.collapsed,
                                 indent: 1dp * row_item.indent_px,
                                 glyph: row_item.icon == "camera" ? $Icons.camera : (row_item.icon == "light" ? $Icons.light : (row_item.icon == "mesh" ? $Icons.mesh : (row_item.icon == "prefab" ? $Icons.layers : (row_item.icon == "sprite" ? $Icons.texture : $Icons.keyframe)))),
                             ) {
@@ -1608,26 +1613,10 @@ component AnimationTimeline() {
 export component InspectorPane() {
     col(skin: PaneRootSkin)
         @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
-        row(skin: BarSkin) {
-            text(anim_visible ? "Animation Timeline (Dopesheet)" : (flipbook_visible ? "Flipbook" : (import_visible ? "Asset Details" : (inspector_empty ? "Scene Overview" : inspector_title))), w: 1fr, font_weight: 600, truncate: true, selectable: false)
-            button(
-                key: "inspector-pin",
-                disabled: inspector_empty,
-                skin: TabChipSkin(active: inspector_pinned),
-                a11y_label: "Pin Inspector selection",
-            ) {
-                on click => emit inspector_pin_toggle()
-                Icon(glyph: $Icons.pin, size: 12dp, color: null, a11y: .decorative)
-            }
-            button(
-                key: "inspector-float",
-                skin: ToolSkin(),
-                a11y_label: inspector_floating_label,
-            ) {
-                on click => emit inspector_float_toggle()
-                row(gap: $Studio.space.xs, align_y: .center, hit: .none) {
-                    Icon(glyph: $Icons.dock_float, size: 12dp, color: null, a11y: .decorative)
-                }
+        if inspector_pinned || (!inspector_single_selected && !inspector_empty && !import_visible && !anim_visible && !flipbook_visible) {
+            row(skin: SubBarSkin, h: 24dp) {
+                if inspector_pinned { Icon(glyph: $Icons.pin, size: 13dp, color: $Studio.accent.primary, a11y: .decorative) }
+                text(inspector_title, w: 1fr, font_weight: 600, truncate: true, selectable: false)
             }
         }
         if inspector_single_selected {
@@ -2007,7 +1996,7 @@ export component AssetsPane() {
                 scroll_view(key: "assets-folders", w: 152dp, bg: $Studio.surface.frame, border_end_width: 1px, border_end_color: $Studio.border.subtle, h: .fill, axis: .y, overscroll: .contain, focusable: false) {
                     col(w: .fill, pad: 6dp, gap: 2dp) {
                         for folder in assets_folders key folder.id {
-                            button(w: .fill, skin: ListRowSkin(selected: folder.active), h: 26dp, radius: 4dp, a11y_label: f"Open {folder.label}") {
+                            button(w: .fill, skin: ListRowSkin(selected: folder.active), h: 24dp, radius: 4dp, a11y_label: f"Open {folder.label}") {
                                 on click => emit assets_folder(folder.id)
                                 row(w: .fill, gap: 4dp, align_y: .center) {
                                     frame(w: 7dp * folder.depth, hit: .none)
@@ -2051,7 +2040,7 @@ export component AssetsPane() {
                 }
                 AssetActions()
                 scroll_view(key: "assets-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
-                    flow(w: .fill, wrap: true, pad: 8dp, gap: 8dp) {
+                    flow(w: .fill, h: .fit, wrap: true, pad: 6dp, gap: 8dp) {
                         for asset in assets_tiles key asset.id {
                             AssetCard(asset: asset)
                         }
@@ -2151,10 +2140,6 @@ export component ConsolePane() {
                     on click => emit console_clear()
                     text("Clear", selectable: false)
                 }
-            }
-            button(key: "console-float", skin: ActionButtonSkin(), a11y_label: console_floating_label) {
-                on click => emit console_float_toggle()
-                Icon(glyph: $Icons.dock_float, size: 12dp, color: null, a11y: .decorative)
             }
         }
         if console_profiler_active {

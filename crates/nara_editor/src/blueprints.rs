@@ -126,6 +126,7 @@ pub fn mount_pane_surface(
     mut store: DataStore,
     text: &mut TextLayoutCache,
 ) -> anyhow::Result<(HostedSurface, MountedBlueprint)> {
+    crate::icons::publish(&mut store)?;
     let mut tree = UiTree::new();
     let module = blueprint
         .compile(CONTROL_TAGS)

@@ -236,16 +236,24 @@ impl AssetsPanel {
             state.cache.entry_count(),
         )
     }
+}
 
-    pub(crate) fn flush_thumbnails(&mut self, store: &mut DataStore, ws: &Workspace) {
+impl AssetsPanel {
+    /// Synchronous capture barrier. Live frames only poll completed work.
+    pub(crate) fn flush_thumbnails(
+        &mut self,
+        store: &mut DataStore,
+        ws: &Workspace,
+    ) -> Result<(), std::sync::mpsc::RecvError> {
         self.poll_thumbnails(store, ws);
         while let Some(worker) = &mut self.thumbnails.worker {
-            let batch = worker.wait_for_batch();
+            let batch = worker.wait_for_batch()?;
             if batch.is_empty() {
                 break;
             }
             self.thumbnails.publish(store, batch);
         }
+        Ok(())
     }
 }
 
@@ -261,6 +269,7 @@ impl AssetsPanel {
         let thumbnails = Thumbnails {
             generation: Arc::clone(&state.generation),
             worker: state.worker.take(),
+            wake: Arc::clone(&state.wake),
             uploaded: std::mem::take(&mut state.uploaded),
             changed: true,
             ..Default::default()

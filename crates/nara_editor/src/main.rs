@@ -146,6 +146,7 @@ fn run_editor(cli: CliOptions) -> Result<()> {
         DEFAULT_WINDOW_SIZE[0],
         DEFAULT_WINDOW_SIZE[1],
     );
+    host_config.client_titlebar = true;
     host_config.min_size = Some([960, 620]);
 
     let mut host =

@@ -677,6 +677,10 @@ fn spatial_toolbar_and_status_follow_the_active_document() {
     with_workbench_stack(|| {
         let project = copy_vault_project();
         let mut editor = Workbench::new(project.path());
+        assert_eq!(
+            editor.app.pane_title(SCENE),
+            Some("vault-lighting.scene.ron")
+        );
         let path = get_str(&editor.status.store, "nara.scene.path").unwrap();
         assert!(path.ends_with("vault-lighting.scene.ron") && !path.contains('\\'));
         let tools = editor

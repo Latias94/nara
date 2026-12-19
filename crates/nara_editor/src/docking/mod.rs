@@ -10,8 +10,11 @@ use dockspace::{
 };
 use fret_dockspace::SolvedSurface;
 use fret_host::{
-    SurfaceId,
-    session::{DockChromeTheme, DockMetrics, HostSession, WindowChromeSlots},
+    ClientTitlebarConfig, DockHeaderActionVisual, DockTabDecoration, SurfaceId,
+    session::{
+        DockChromeTheme, DockMetrics, HeaderActionId, HeaderActionSlot, HostSession,
+        WindowChromeSlots,
+    },
 };
 
 pub const DOCK_SURFACE: DockSurfaceId = DockSurfaceId::const_new::<1>();
@@ -29,6 +32,7 @@ pub(crate) fn chrome_slots() -> WindowChromeSlots {
     WindowChromeSlots::default()
         .with_top(HEADER, 36.)
         .with_bottom(STATUS_BAR, 24.)
+        .with_client_titlebar(ClientTitlebarConfig::default())
 }
 
 pub(crate) fn chrome_theme() -> DockChromeTheme {
@@ -43,7 +47,13 @@ pub(crate) fn chrome_theme() -> DockChromeTheme {
     theme.inactive_tab_ink = Some(Color::from_srgb8(138, 148, 163, 255));
     theme.active_tab_indicator = Some(Color::from_srgb8(94, 200, 191, 255));
     theme.active_tab_indicator_height = 2.0;
-    theme.splitter = Some(Color::from_srgb8(48, 55, 65, 255));
+    theme.splitter = Some(Color::from_srgb8(37, 43, 52, 255));
+    theme.canvas_backdrop = Some(Color::from_srgb8(17, 20, 25, 255));
+    theme.group_corner_radius = 6.0;
+    theme.group_border = Some(Color::from_srgb8(43, 50, 61, 255));
+    theme.group_border_width = 1.0;
+    theme.dirty_indicator = Some(Color::from_srgb8(228, 191, 123, 255));
+    theme.tab_icon_size = 14.0;
     theme.focus = Color::from_srgb8(120, 224, 213, 255);
     theme
 }
@@ -104,13 +114,39 @@ pub fn pane_id_for_key(key: &str) -> Option<SurfaceId> {
         .find_map(|&(id, name, _)| (name == key).then_some(id))
 }
 
-pub fn pane_title(id: SurfaceId, dirty: bool) -> Option<&'static str> {
-    if id == SCENE && dirty {
-        return Some("Scene View *");
+pub(crate) fn configure_layout(config: &mut dockspace::LayoutConfig) {
+    config.surface_padding = dockspace::EdgeInsets::uniform(6.);
+    config.pane_gap = 6.;
+    config.splitter_thickness = 1.;
+    config.splitter_hit_extent = 8.;
+    config.tabs_chrome.header_height = chrome_metrics().header_height;
+}
+
+pub(crate) fn tab_decoration(key: &str, dirty: bool) -> DockTabDecoration {
+    DockTabDecoration::default()
+        .with_icon(crate::icons::dock_icon(&format!("nara.{key}")))
+        .with_dirty(dirty)
+}
+
+pub(crate) fn header_actions(inspector: bool) -> Vec<HeaderActionSlot> {
+    let mut slots = Vec::new();
+    if inspector {
+        slots.push(HeaderActionSlot::new(HeaderActionId::Pin, 28., 2));
     }
-    ALL_PANES
-        .iter()
-        .find_map(|&(pane, _, title)| (pane == id).then_some(title))
+    slots.push(HeaderActionSlot::new(HeaderActionId::Float, 28., 1));
+    slots
+}
+
+pub(crate) fn header_visual(action: HeaderActionId) -> DockHeaderActionVisual {
+    let (icon, label) = match action {
+        HeaderActionId::Pin => ("nara.pin", "Pin or unpin Inspector selection"),
+        HeaderActionId::Float => ("nara.float", "Float or dock panel"),
+        _ => return DockHeaderActionVisual::default(),
+    };
+    DockHeaderActionVisual::default()
+        .with_icon(crate::icons::dock_icon(icon))
+        .with_label(label)
+        .with_tooltip(label)
 }
 
 pub fn layout_path(project_dir: &Path) -> PathBuf {
@@ -144,15 +180,18 @@ pub fn validate_document_json(json: &[u8]) -> Result<(Dockspace, ItemKeyMap, Pan
         keys.id_of(&ExternalKey::from(key))
             .ok_or_else(|| anyhow::anyhow!("Editor layout is missing required pane '{key}'"))
     })?;
-    let policy = DockPolicy {
+    let dock = Dockspace::from_layout(layout, workspace_policy())?;
+    Ok((dock, keys, items))
+}
+
+pub(crate) fn workspace_policy() -> DockPolicy {
+    DockPolicy {
         allow_contained_floating: true,
         allow_multiview: true,
         auto_hide_single_floating_tab_bar: false,
         close: ClosePolicy::Confirm,
         ..DockPolicy::default()
-    };
-    let dock = Dockspace::from_layout(layout, policy)?;
-    Ok((dock, keys, items))
+    }
 }
 
 /// Installs either a restored `.nara/editor-layout.json` workspace or the default 3-column DCC layout.
@@ -163,6 +202,25 @@ pub fn install_workspace(
     let workspace = load_workspace(host, saved_layout)?;
     host.set_window_chrome_slots(chrome_slots())?;
     host.set_dock_chrome(Some(chrome_theme()), chrome_metrics())?;
+    let mut config = host
+        .dock_layout_config()
+        .context("Missing workspace")?
+        .clone();
+    configure_layout(&mut config);
+    host.set_dock_layout_config(config)?;
+    for (pane, key, _) in ALL_PANES {
+        // The session owns decorations once run starts. Reserve a stable scene slot
+        // and sample its ink from HostApp::dock_chrome_theme on each frame.
+        host.set_dock_tab_decoration(pane, tab_decoration(key, pane == SCENE))?;
+    }
+    for action in [HeaderActionId::Pin, HeaderActionId::Float] {
+        host.set_dock_header_action_visual(action, header_visual(action));
+    }
+    for pane in [CONSOLE, INSPECTOR] {
+        if let Some(node) = host.dock_tabs_node(pane) {
+            host.set_dock_header_actions(node, &[], &header_actions(pane == INSPECTOR))?;
+        }
+    }
     Ok(workspace)
 }
 
@@ -210,21 +268,23 @@ pub fn install_default_layout(host: &mut HostSession) -> Result<PaneItems> {
 pub(crate) fn default_layout() -> Result<(DockLayout, ItemKeyMap, PaneItems)> {
     let mut keys = ItemKeyMap::new();
     let items = PaneItems::from_keys(|key| Ok::<_, anyhow::Error>(keys.ensure_item(key)))?;
-    let center = DockNode::split(
+    let upper = DockNode::split(
+        Axis::Horizontal,
+        [
+            (DockNode::tabs([items.hierarchy]), 0.22),
+            (DockNode::central_tabs([items.scene]), 0.78),
+        ],
+    )?;
+    let workspace = DockNode::split(
         Axis::Vertical,
         [
-            // Leave room for a full preview card and its caption at 1280 × 800.
-            (DockNode::central_tabs([items.scene]), 0.69),
-            (DockNode::tabs([items.assets, items.console]), 0.31),
+            (upper, 0.72),
+            (DockNode::tabs([items.assets, items.console]), 0.28),
         ],
     )?;
     let root_node = DockNode::split(
         Axis::Horizontal,
-        [
-            (DockNode::tabs([items.hierarchy]), 0.20),
-            (center, 0.54),
-            (DockNode::tabs([items.inspector]), 0.26),
-        ],
+        [(workspace, 0.76), (DockNode::tabs([items.inspector]), 0.24)],
     )?;
     let layout = DockLayout::new([DockSurface::new(
         DOCK_SURFACE,
@@ -236,6 +296,14 @@ pub(crate) fn default_layout() -> Result<(DockLayout, ItemKeyMap, PaneItems)> {
 /// Returns whether a pane item is currently floating (either in a contained floating frame
 /// on the primary surface or torn out into its own native peer window).
 pub fn is_pane_floating(surface: &SolvedSurface, item: ItemId) -> bool {
+    // Inactive tabs (notably Console next to Assets) have no active pane placement.
+    if let Some(group) = surface
+        .layout()
+        .all_tabs()
+        .find(|tabs| tabs.members.iter().any(|m| m.item == Some(item)))
+    {
+        return group.is_floating;
+    }
     let Some(pane) = surface.layout().all_panes().find(|pane| pane.item == item) else {
         // Absent from primary window's solved panes means torn out to a peer native window (or hidden).
         return true;
@@ -252,7 +320,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_layout_round_trips_through_dock_document_json() {
+    fn assets_span_both_upper_panes_beside_full_height_inspector() {
+        let (layout, _, items) = default_layout().unwrap();
+        let mut dock = Dockspace::from_layout(layout, workspace_policy()).unwrap();
+        configure_layout(dock.config_mut());
+        let solved = dock
+            .solve(
+                DOCK_SURFACE,
+                dockspace::LogicalRect::new(0., 36., 1440., 840.).unwrap(),
+                dockspace::LayoutDirection::Ltr,
+                &fret_dockspace::StaticMetrics::default(),
+            )
+            .unwrap();
+        let bounds = |item| {
+            solved
+                .all_tabs()
+                .find(|group| group.members.iter().any(|member| member.item == Some(item)))
+                .unwrap()
+                .bounds
+        };
+        let (left, center, bottom, right) = (
+            bounds(items.hierarchy),
+            bounds(items.scene),
+            bounds(items.assets),
+            bounds(items.inspector),
+        );
+        assert_eq!(bottom, bounds(items.console));
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 0.01, "{a} vs {b}");
+        near(left.x(), 6.);
+        near(left.x(), bottom.x());
+        near(left.x() + left.width() + 6., center.x());
+        near(center.x() + center.width(), bottom.x() + bottom.width());
+        near(bottom.y(), center.y() + center.height() + 6.);
+        near(right.x(), bottom.x() + bottom.width() + 6.);
+        near(right.height(), 828.);
+    }
+
+    #[test]
+    fn previous_three_column_layout_round_trips_through_dock_document_json() {
         let mut keys = ItemKeyMap::new();
         let items = PaneItems::from_keys(|key| Ok::<_, anyhow::Error>(keys.ensure_item(key)))
             .expect("pane items");
