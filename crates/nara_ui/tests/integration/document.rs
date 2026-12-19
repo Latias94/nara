@@ -506,7 +506,10 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
     Ok(())
 }
 
-#[cfg(all(feature = "a11y", any(feature = "fret-source", feature = "fret-authoring")))]
+#[cfg(all(
+    feature = "a11y",
+    any(feature = "fret-source", feature = "fret-authoring")
+))]
 #[test]
 fn accesskit_projects_and_activates_a_base_button() -> Result<(), BlueprintError> {
     use fret_a11y::{
