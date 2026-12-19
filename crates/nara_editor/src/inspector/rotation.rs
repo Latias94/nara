@@ -66,7 +66,8 @@ pub(super) fn display(
     if let Some(first) = previous.first() {
         for axis in 0..3 {
             if previous.iter().all(|angles| angles[axis] == first[axis]) {
-                numbers[axis + 1] = UiValue::F64(first[axis]);
+                let value = if first[axis] == 0.0 { 0.0 } else { first[axis] };
+                numbers[axis + 1] = UiValue::F64(value);
             }
         }
     }
