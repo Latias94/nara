@@ -15,8 +15,9 @@ mod web;
 pub use crate::project::{GAME_ARCHIVE, project_archive};
 pub use assets::{CookPackLimits, DEFAULT_COOK_TOTAL_BYTES, DEFAULT_MAX_PACK_BYTES};
 pub use contracts::{
-    DeliveryImporters, ProductContract, ProductContractError, ProductContractRegistry,
-    ProductContractTarget, ProductPayloadValidator, ProductValidationOutcome,
+    DeliveryImporters, DeliveryRequirement, ProductContract, ProductContractError,
+    ProductContractRegistry, ProductContractTarget, ProductPayloadValidator,
+    ProductValidationOutcome, TargetDeliveryError, verify_target_delivery,
 };
 #[cfg(feature = "baozi-importer")]
 pub use freshness::import_bake_model;

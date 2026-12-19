@@ -5,6 +5,7 @@ pub use external_tools::external_importers;
 pub mod inspect;
 #[cfg(feature = "replay")]
 pub mod mcp;
+pub mod project_tools;
 #[cfg(feature = "replay")]
 pub mod replay;
 #[cfg(feature = "replay")]
