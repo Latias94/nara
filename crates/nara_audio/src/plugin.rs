@@ -28,6 +28,7 @@ pub struct AudioSpatialSet;
 /// Installs the shared mixer. Gameplay clip players run in fixed-step finalization.
 /// Realtime clip players continue in late frame updates (`CoreStage::Last`) while paused.
 ///
+/// Insert a [`crate::MusicDeck`] resource to run an interactive score on the realtime BGM bus.
 /// The default runs with a deterministic mock clock. [`AudioPlugin::device`] selects the
 /// default output device when available and keeps mock playback available when it cannot open.
 /// In a browser, a user gesture resumes Web Audio when autoplay is blocked.
@@ -127,6 +128,7 @@ impl Plugin for AudioPlugin {
         app.add_systems(
             CoreStage::Last,
             (
+                crate::music::start_music_deck,
                 advance_realtime_clock,
                 update_realtime_players.in_set(AudioSpatialSet),
                 update_realtime_streams,

@@ -66,6 +66,7 @@ pub mod meshlet;
 pub mod model_scene;
 mod multi_mesh_2d;
 mod multi_mesh_3d;
+mod multi_mesh_batch;
 pub mod particles;
 mod post_process3d;
 mod projection3d;
@@ -93,6 +94,7 @@ pub use canvas_group_2d::{
     BackBufferCopy2d, BackBufferSprite2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
     SpriteMask2d, SpriteMaskMode, SpriteMaskReceiver2d,
 };
+pub use dirty_revision::{DirtyRevisionStats, FullFallbackReason};
 pub use gi3d::{AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
 pub use gi3d::{GiDirtyRegion3d, GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d};
 pub use gpu_particle_playback::{
@@ -135,6 +137,7 @@ pub use multi_mesh_3d::{
     MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError,
     MultiMeshLod3d,
 };
+pub use multi_mesh_batch::{MultiMesh2dBatch, MultiMesh3dBatch, MultiMeshBatch};
 pub use nara_asset::{AlphaMode, BlendMode, RenderImage2d, TextureRef};
 pub use nara_render_settings::{
     BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,

@@ -111,6 +111,34 @@ impl MultiMesh3dInstances {
         self.revision
     }
 
+    #[must_use]
+    pub fn dirty_stats(&self) -> crate::DirtyRevisionStats {
+        self.history.dirty_stats()
+    }
+
+    /// Rebuilds all records and invalidates existing baselines, retaining diagnostics.
+    pub fn replace_all(
+        &mut self,
+        records: impl Into<Arc<[MultiMesh3dInstance]>>,
+    ) -> Result<(), MultiMesh3dInstancesError> {
+        let mut next = Self::new(records)?;
+        let resized = self.as_slice().len() != next.as_slice().len();
+        next.history.inherit_stats(self.dirty_stats(), resized);
+        *self = next;
+        Ok(())
+    }
+
+    /// Stages edits by ordinal and validates the final record at each touched slot.
+    /// Any out-of-range write or invalid final record rejects the entire transaction.
+    pub fn edit_batch(
+        &mut self,
+        edit: impl FnOnce(&mut crate::MultiMesh3dBatch<'_>),
+    ) -> Result<(), MultiMesh3dInstancesError> {
+        let staged = crate::MultiMeshBatch::stage(self.as_slice(), edit)
+            .ok_or(MultiMesh3dInstancesError::OutOfRange)?;
+        staged.commit(|ranges| self.set_ranges(ranges))
+    }
+
     pub fn set_if_changed(
         &mut self,
         index: usize,
@@ -516,6 +544,19 @@ pub struct MultiMesh3d {
 }
 
 impl MultiMesh3d {
+    #[must_use]
+    pub fn dirty_stats(&self) -> crate::DirtyRevisionStats {
+        self.instances.dirty_stats()
+    }
+
+    /// See [MultiMesh3dInstances::edit_batch].
+    pub fn edit_batch(
+        &mut self,
+        edit: impl FnOnce(&mut crate::MultiMesh3dBatch<'_>),
+    ) -> Result<(), MultiMesh3dInstancesError> {
+        self.instances.edit_batch(edit)
+    }
+
     #[must_use]
     pub fn with_visible_count(mut self, count: impl Into<Option<u32>>) -> Self {
         self.visible_count = count.into();

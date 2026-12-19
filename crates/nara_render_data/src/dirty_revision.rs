@@ -8,6 +8,35 @@ const MAX_HISTORY_LEN: usize = 512;
 const MAX_STORED_SPANS: usize = 256;
 const MAX_TOTAL_SPANS: usize = 2_048;
 
+/// Why a previously valid baseline can no longer be updated sparsely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullFallbackReason {
+    HistoryOverflow,
+    IntervalBudgetExceeded,
+    StructuralResize,
+    Reset,
+}
+
+/// Cumulative diagnostics for one instance lineage. Clones diverge on write.
+/// Counts invalidations at commit time, independently of how many renderers query them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyRevisionStats {
+    /// Nonempty edits published to the sparse history.
+    pub sparse_commits: u64,
+    /// Commits that evicted one or more baselines or replaced the entire buffer.
+    pub full_fallbacks: u64,
+    /// Total disjoint intervals published after contiguous and budget coalescing.
+    pub coalesced_intervals: u64,
+    pub last_fallback_reason: Option<FullFallbackReason>,
+}
+
+impl DirtyRevisionStats {
+    fn invalidate(&mut self, reason: FullFallbackReason) {
+        self.full_fallbacks = self.full_fallbacks.saturating_add(1);
+        self.last_fallback_reason = Some(reason);
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Edit {
     previous: u64,
@@ -35,6 +64,7 @@ impl std::ops::Deref for EditSpans {
 struct HistoryInner {
     edits: VecDeque<Edit>,
     total_spans: usize,
+    stats: DirtyRevisionStats,
 }
 
 /// Each snapshot shares its lineage until the next edit. Only IDs are retained so
@@ -44,6 +74,19 @@ struct HistoryInner {
 pub(crate) struct DirtyRevisionHistory(Arc<HistoryInner>);
 
 impl DirtyRevisionHistory {
+    pub(crate) fn dirty_stats(&self) -> DirtyRevisionStats {
+        self.0.stats
+    }
+
+    pub(crate) fn inherit_stats(&mut self, mut stats: DirtyRevisionStats, resized: bool) {
+        stats.invalidate(if resized {
+            FullFallbackReason::StructuralResize
+        } else {
+            FullFallbackReason::Reset
+        });
+        Arc::make_mut(&mut self.0).stats = stats;
+    }
+
     pub(crate) fn record_indices(
         &mut self,
         previous: u64,
@@ -80,6 +123,14 @@ impl DirtyRevisionHistory {
     fn push(&mut self, previous: u64, spans: EditSpans) {
         let added = spans.len();
         let inner = Arc::make_mut(&mut self.0);
+        let stats = &mut inner.stats;
+        stats.sparse_commits = stats.sparse_commits.saturating_add(1);
+        stats.coalesced_intervals = stats.coalesced_intervals.saturating_add(added as u64);
+        if inner.edits.len() >= MAX_HISTORY_LEN {
+            stats.invalidate(FullFallbackReason::HistoryOverflow);
+        } else if inner.total_spans + added > MAX_TOTAL_SPANS {
+            stats.invalidate(FullFallbackReason::IntervalBudgetExceeded);
+        }
         while !inner.edits.is_empty()
             && (inner.edits.len() >= MAX_HISTORY_LEN || inner.total_spans + added > MAX_TOTAL_SPANS)
         {
