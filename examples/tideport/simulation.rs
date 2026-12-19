@@ -3,7 +3,7 @@ use nara::prelude::*;
 use crate::{
     DemoResult,
     scene_visuals::TransitRoutes,
-    sim_lod::{self, ResidentRecord, ResidentState, TIER_LIVE},
+    sim_lod::{self, ResidentRecord, ResidentState, TIER_ABSTRACTED, TIER_LIVE},
     world,
 };
 
@@ -120,22 +120,19 @@ pub(crate) fn step(world: &mut World, delta: f32) {
     step_bridge(world, delta);
     update_transit(world, delta);
     update_residents(world, delta);
-    update_abstracted_schedule(world);
     world::update_weather(world, world.resource::<TideportSimulation>().sim_seconds);
     crate::scene_visuals::sync(world);
 }
 
 pub fn step_bridge(world: &mut World, delta: f32) {
-    let link = world.resource::<TideportSimulation>().bridge.link;
-    let active = world
-        .resource::<sim_lod::ResidentEntities>()
-        .entities
-        .iter()
-        .flatten()
-        .filter_map(|&entity| world.get::<NavAgent3d>(entity)?.active_off_mesh_link())
-        .filter(|crossing| crossing.id == link)
-        .count();
+    sim_lod::sync_bridge_crossings(world);
     world.resource_scope(|world, mut simulation: Mut<TideportSimulation>| {
+        // The merged roster counts live and saved crossings once per resident.
+        let active = simulation
+            .residents
+            .iter()
+            .filter(|record| record.crossing.is_some())
+            .count();
         simulation
             .bridge
             .step_and_sync(&mut world.resource_mut::<NavMesh3dQuery>(), delta, active);
@@ -196,30 +193,30 @@ pub(crate) fn update_residents(world: &mut World, delta: f32) {
         let mut stranded = 0_u32;
         let mut local_stalls = 0_u32;
         let sim_seconds = simulation.sim_seconds;
-        let bridge = simulation.bridge;
-        let entities = world.resource::<sim_lod::ResidentEntities>();
-        for (index, record) in simulation.residents.iter_mut().enumerate() {
-            let state = ResidentState::from_u8(record.state);
-            let crosses_bank = record.destination.x.signum() != record.position.x.signum();
-            let allowed = !crosses_bank
-                || bridge.policy() == OffMeshLinkPolicy::Open
-                || (bridge.policy() == OffMeshLinkPolicy::DrainOnly
-                    && entities
-                        .entities
-                        .get(index)
-                        .copied()
-                        .flatten()
-                        .and_then(|entity| world.get::<NavAgent3d>(entity))
-                        .and_then(NavAgent3d::active_off_mesh_link)
-                        .is_some_and(|crossing| crossing.id == bridge.link));
-            if record.tier == TIER_LIVE && state != ResidentState::Evacuated {
+        let policy = simulation.bridge.policy();
+        // Settle both tiers before tallying this tick's evacuation totals.
+        let abstract_delta = (simulation.lod_accumulator / 2.0).floor() * 2.0;
+        simulation.lod_accumulator -= abstract_delta;
+        for record in &mut simulation.residents {
+            let elapsed = if record.tier == TIER_ABSTRACTED {
+                abstract_delta
+            } else {
+                delta
+            };
+            if elapsed > 0.0 && ResidentState::from_u8(record.state) != ResidentState::Evacuated {
+                let destination_bank = record.destination.x.signum();
+                let needs_bridge = destination_bank != record.origin.x.signum()
+                    && destination_bank != record.position.x.signum();
+                let allowed = !needs_bridge
+                    || policy == OffMeshLinkPolicy::Open
+                    || (policy == OffMeshLinkPolicy::DrainOnly && record.crossing.is_some());
                 let before = record.route_progress;
                 if allowed {
-                    advance_resident(record, delta);
+                    advance_resident(record, elapsed);
                 } else if sim_seconds > 570.0 {
                     record.state = ResidentState::Stranded.as_u8();
                 }
-                if !crosses_bank && delta > 0. && record.route_progress <= before {
+                if !needs_bridge && record.route_progress <= before {
                     local_stalls += 1;
                 }
             }
@@ -233,25 +230,11 @@ pub(crate) fn update_residents(world: &mut World, delta: f32) {
     });
 }
 
-fn update_abstracted_schedule(world: &mut World) {
-    let mut simulation = world.resource_mut::<TideportSimulation>();
-    if simulation.lod_accumulator < 2.0 {
-        return;
-    }
-    simulation.lod_accumulator -= 2.0;
-    let open = simulation.bridge.policy() == OffMeshLinkPolicy::Open;
-    for record in &mut simulation.residents {
-        if record.tier == sim_lod::TIER_ABSTRACTED
-            && (open || record.destination.x.signum() == record.position.x.signum())
-        {
-            advance_resident(record, 2.0);
-        }
-    }
-}
-
 fn advance_resident(record: &mut ResidentRecord, delta: f32) {
     record.route_progress = (record.route_progress + delta / 180.0).min(1.0);
-    record.position = record.position.lerp(record.destination, delta / 180.0);
+    record.position = record
+        .origin
+        .lerp(record.destination, record.route_progress);
     if record.route_progress >= 1.0 {
         record.state = ResidentState::Evacuated.as_u8();
     }
@@ -263,7 +246,7 @@ fn sync_live_resident_poses(world: &mut World, records: &[ResidentRecord]) {
         let Some(&Some(entity)) = entities.entities.get(index) else {
             continue;
         };
-        if record.tier != TIER_LIVE {
+        if record.tier != TIER_LIVE || record.crossing.is_some() {
             continue;
         }
         if let Some(mut pose) = world.get_mut::<Transform3d>(entity) {

@@ -245,6 +245,209 @@ fn level() -> World {
     world
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn restored_level(source: &World) -> World {
+    let snapshot = save_state::snapshot(source.resource::<TideportSimulation>()).unwrap();
+    let mut restored = level();
+    save_state::restore_world(&mut restored, round_trip_typed_snapshot(&snapshot).unwrap())
+        .unwrap();
+    assert_eq!(
+        save_state::snapshot(restored.resource::<TideportSimulation>()).unwrap(),
+        snapshot
+    );
+    restored
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn restore_between_lod_ticks_keeps_exact_continuation() {
+    let mut a = level();
+    for _ in 0..5 {
+        simulation::step(&mut a, 0.25);
+    }
+    assert_eq!(a.resource::<TideportSimulation>().lod_accumulator, 1.25);
+    let mut b = restored_level(&a);
+    for tick in 1..=8 {
+        simulation::step(&mut a, 0.25);
+        simulation::step(&mut b, 0.25);
+        let a = a.resource::<TideportSimulation>();
+        let b = b.resource::<TideportSimulation>();
+        assert_eq!(a.lod_accumulator, b.lod_accumulator);
+        assert_eq!(a.residents, b.residents, "tick {tick} after restore");
+    }
+}
+
+#[test]
+fn evacuated_residents_reach_destination_within_tolerance() {
+    let mut world = level();
+    for _ in 0..182 * 4 {
+        simulation::step(&mut world, 0.25);
+    }
+    let sim = world.resource::<TideportSimulation>();
+    assert_eq!(sim.evacuated as usize, RESIDENT_COUNT);
+    for tier in [sim_lod::TIER_LIVE, sim_lod::TIER_ABSTRACTED] {
+        let mut count = 0;
+        for resident in sim.residents.iter().filter(|r| r.tier == tier) {
+            count += 1;
+            assert_eq!(resident.state, sim_lod::ResidentState::Evacuated.as_u8());
+            assert_eq!(
+                resident.position, resident.destination,
+                "resident {}",
+                resident.id
+            );
+        }
+        assert_eq!(count, RESIDENT_COUNT / 2);
+    }
+}
+
+const CROSSER: usize = 259;
+
+fn occupied_level() -> World {
+    let mut world = level();
+    sim_lod::reconcile_for_focus(&mut world, 2);
+    let entity = world.resource::<ResidentEntities>().entities[CROSSER].unwrap();
+    let link = world.resource::<TideportSimulation>().bridge.link;
+    let pose = world
+        .get_mut::<NavAgent3d>(entity)
+        .unwrap()
+        .resume_off_mesh_link(ActiveOffMeshLink3d {
+            id: link,
+            start: Vec3::X * crate::world::CHANNEL_RIGHT,
+            end: Vec3::X * crate::world::CHANNEL_LEFT,
+            progress: 0.5,
+            tag: 51,
+            area: NavAreaId(0),
+        })
+        .unwrap();
+    world.get_mut::<Transform3d>(entity).unwrap().translation = pose;
+    world
+        .resource_mut::<TideportSimulation>()
+        .bridge
+        .target_closed = true;
+    world
+}
+
+fn assert_draining(world: &World) {
+    let sim = world.resource::<TideportSimulation>();
+    assert_eq!(sim.bridge.policy(), OffMeshLinkPolicy::DrainOnly);
+    assert_eq!(sim.bridge.progress(), 0.05);
+    assert_eq!(
+        world
+            .resource::<NavMesh3dQuery>()
+            .off_mesh_link_policy(sim.bridge.link),
+        Some(OffMeshLinkPolicy::DrainOnly)
+    );
+    let entity = world.resource::<ResidentEntities>().entities[CROSSER].unwrap();
+    let span = sim.residents[CROSSER].crossing.unwrap();
+    assert_eq!(span.progress, 0.5);
+    assert_eq!(
+        world
+            .get::<NavAgent3d>(entity)
+            .unwrap()
+            .active_off_mesh_link(),
+        Some(span.on_bridge(sim.bridge.link))
+    );
+    assert_eq!(
+        world.get::<Transform3d>(entity).unwrap().translation,
+        span.start.midpoint(span.end)
+    );
+}
+
+fn check_drain_continuation(a: &mut World, b: &mut World) {
+    for _ in 0..40 {
+        simulation::step_bridge(a, 0.25);
+        simulation::step_bridge(b, 0.25);
+        assert_draining(a);
+        assert_draining(b);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn occupied_bridge_holds_drain_only_across_nsav_restore() {
+    let mut a = occupied_level();
+    simulation::step_bridge(&mut a, 10.0);
+    assert_draining(&a);
+    // No full simulation tick or world snapshot to mask a missed bridge sync.
+    let mut b = restored_level(&a);
+    assert_draining(&b);
+    check_drain_continuation(&mut a, &mut b);
+
+    // A file save can run after navigation but before the next bridge tick.
+    let entity = a.resource::<ResidentEntities>().entities[CROSSER].unwrap();
+    let mut agent = a.get_mut::<NavAgent3d>(entity).unwrap();
+    let mut span = agent.active_off_mesh_link().unwrap();
+    span.progress = 0.75;
+    agent.resume_off_mesh_link(span).unwrap();
+    let saved = save_state::snapshot_world(&mut a).unwrap();
+    assert_eq!(saved.residents[CROSSER].crossing.unwrap().progress, 0.75);
+}
+
+#[test]
+fn occupied_bridge_holds_drain_only_across_camera_lod_round_trip() {
+    let mut a = occupied_level();
+    let mut b = occupied_level();
+    simulation::step_bridge(&mut a, 10.0);
+    simulation::step_bridge(&mut b, 10.0);
+    let pinned = b.resource::<ResidentEntities>().entities[CROSSER];
+    for focus in [0, 2] {
+        sim_lod::reconcile_for_focus(&mut b, focus);
+        assert_eq!(b.resource::<ResidentEntities>().entities[CROSSER], pinned);
+        assert_draining(&b);
+    }
+    check_drain_continuation(&mut a, &mut b);
+
+    // Once the crossing ends the pin must expire even without another camera change.
+    sim_lod::reconcile_for_focus(&mut b, 0);
+    b.get_mut::<NavAgent3d>(pinned.unwrap()).unwrap().stop();
+    simulation::step_bridge(&mut b, 10.0);
+    assert!(b.resource::<ResidentEntities>().entities[CROSSER].is_none());
+    assert_eq!(
+        b.resource::<TideportSimulation>().bridge.policy(),
+        OffMeshLinkPolicy::Closed
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn multi_cutpoint_save_restore_determinism() {
+    fn advance(world: &mut World) {
+        let seconds = world.resource::<TideportSimulation>().sim_seconds;
+        world
+            .resource_mut::<TideportSimulation>()
+            .bridge
+            .target_closed = (538.0..572.0).contains(&seconds);
+        simulation::step(world, 0.25);
+    }
+
+    let mut a = level();
+    for (seconds, preset) in [(1.25, 1), (37.75, 4), (541.25, 1), (602.50, 4)] {
+        while a.resource::<TideportSimulation>().sim_seconds < seconds {
+            advance(&mut a);
+        }
+        a.resource_mut::<TideportSimulation>().camera_preset = preset;
+        crate::scene_visuals::update_camera(&mut a);
+        let mut b = restored_level(&a);
+        for tick in 1..=8 {
+            for world in [&mut a, &mut b] {
+                if tick == 3 {
+                    world.resource_mut::<TideportSimulation>().camera_preset = 5 - preset;
+                }
+                crate::scene_visuals::update_camera(world);
+                advance(world);
+            }
+            let a = a.resource::<TideportSimulation>();
+            let b = b.resource::<TideportSimulation>();
+            assert_eq!(a.bridge.policy(), b.bridge.policy());
+            assert_eq!(
+                save_state::snapshot(a).unwrap(),
+                save_state::snapshot(b).unwrap(),
+                "cut at {seconds}s, tick {tick}"
+            );
+        }
+    }
+}
+
 #[test]
 fn bascule_tips_meet_and_rise_symmetrically_beside_the_ferry() {
     let mut world = level();
