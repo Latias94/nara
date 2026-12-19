@@ -42,14 +42,39 @@ impl ResidentState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub struct BridgeCrossingState {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub progress: f32,
+    pub tag: u32,
+    pub area: u8,
+}
+
+impl BridgeCrossingState {
+    // Link IDs belong to the current query, never to a saved resident.
+    pub fn on_bridge(self, id: OffMeshLinkId) -> ActiveOffMeshLink3d {
+        ActiveOffMeshLink3d {
+            id,
+            start: self.start,
+            end: self.end,
+            progress: self.progress,
+            tag: self.tag,
+            area: NavAreaId(self.area),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub struct ResidentRecord {
     pub id: u32,
+    pub origin: Vec3,
     pub position: Vec3,
     pub destination: Vec3,
     pub home_bank: u8,
     pub state: u8,
     pub tier: u8,
     pub route_progress: f32,
+    pub crossing: Option<BridgeCrossingState>,
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -84,6 +109,7 @@ pub fn initial_residents() -> Vec<ResidentRecord> {
             };
             ResidentRecord {
                 id: index as u32,
+                origin: position,
                 position,
                 destination,
                 home_bank,
@@ -98,6 +124,7 @@ pub fn initial_residents() -> Vec<ResidentRecord> {
                     TIER_ABSTRACTED
                 },
                 route_progress: 0.0,
+                crossing: None,
             }
         })
         .collect()
@@ -118,17 +145,64 @@ pub fn spawn_initial_live_residents(world: &mut World) -> DemoResult {
 }
 
 pub fn spawn_live_resident(world: &mut World, record: ResidentRecord) -> Entity {
+    let mut agent = NavAgent3d::autonomous(record.destination);
+    let position = match record.crossing {
+        Some(crossing) => agent
+            .resume_off_mesh_link(
+                crossing.on_bridge(world.resource::<TideportSimulation>().bridge.link),
+            )
+            .expect("crossing validated on capture or restore"),
+        None => record.position,
+    };
     world
         .spawn((
             Name::new(format!("Resident {:03}", record.id)),
             ResidentMarker,
-            Transform3d::from_translation(record.position),
-            NavAgent3d::autonomous(record.destination),
+            Transform3d::from_translation(position),
+            agent,
         ))
         .id()
 }
 
+/// Merge by roster slot. An unspawned resident keeps its saved span, while a
+/// registered agent that landed or was explicitly despawned releases its slot.
+pub fn sync_bridge_crossings(world: &mut World) {
+    let released = world.resource_scope(|world, mut simulation: Mut<TideportSimulation>| {
+        let link = simulation.bridge.link;
+        let focus = simulation.lod_focus_bank;
+        let entities = &world.resource::<ResidentEntities>().entities;
+        let mut released = false;
+        for (record, &entity) in simulation.residents.iter_mut().zip(entities) {
+            let Some(entity) = entity else { continue };
+            let active = world
+                .get::<NavAgent3d>(entity)
+                .and_then(NavAgent3d::active_off_mesh_link)
+                .filter(|span| span.id == link);
+            released |= record.crossing.is_some()
+                && active.is_none()
+                && focus != 2
+                && focus != record.home_bank;
+            record.crossing = active.map(|span| BridgeCrossingState {
+                start: span.start,
+                end: span.end,
+                progress: span.progress,
+                tag: span.tag,
+                area: span.area.0,
+            });
+        }
+        released.then_some(focus)
+    });
+    if let Some(focus) = released {
+        apply_focus(world, focus);
+    }
+}
+
 pub fn reconcile_for_focus(world: &mut World, focus_bank: u8) {
+    sync_bridge_crossings(world);
+    apply_focus(world, focus_bank);
+}
+
+fn apply_focus(world: &mut World, focus_bank: u8) {
     let desired: Vec<(usize, bool, ResidentRecord)> = {
         let mut simulation = world.resource_mut::<TideportSimulation>();
         simulation.lod_focus_bank = focus_bank;
@@ -139,7 +213,8 @@ pub fn reconcile_for_focus(world: &mut World, focus_bank: u8) {
             .iter_mut()
             .enumerate()
             .filter_map(|(index, record)| {
-                let live = focus_bank == 2 || record.home_bank == focus_bank;
+                let live =
+                    record.crossing.is_some() || focus_bank == 2 || record.home_bank == focus_bank;
                 let changed = (record.tier == TIER_LIVE) != live;
                 if changed {
                     record.tier = if live { TIER_LIVE } else { TIER_ABSTRACTED };

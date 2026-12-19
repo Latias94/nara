@@ -13,6 +13,13 @@ const BLOCKED: Vec3 = Vec3::new(-3.05, 1.16, 0.72);
 const WALL: Vec3 = Vec3::new(-3.05, 1.20, -1.75);
 const SIGNAL_SEGMENTS: usize = 17;
 const METER_SEGMENTS: usize = 8;
+const INTERACTIVE_VOLUME: f32 = 0.25;
+
+#[derive(Resource, Clone, Copy)]
+struct AudioHud {
+    muted: Entity,
+    live: Entity,
+}
 
 #[derive(Clone, Copy)]
 #[cfg_attr(
@@ -35,6 +42,64 @@ pub(crate) struct SignalCache {
 }
 
 impl Acoustics {
+    pub(crate) fn install_controls(
+        self,
+        world: &mut World,
+        kit: &Kit,
+        camera: Entity,
+    ) -> DemoResult {
+        // Use the arena's stencil lettering in camera space on every render-3d profile.
+        let center = Vec3::new(0.0, -0.055, -0.16);
+        let panel = kit.block(
+            world,
+            Some(camera),
+            Finish::Ink,
+            center - Vec3::Z * 0.001,
+            Vec3::new(0.040, 0.006, 0.001),
+        );
+        world.entity_mut(panel).insert((
+            NotShadowCaster,
+            StandardMaterial::unlit(crate::stage::srgb(0x152331)),
+        ));
+        let mut status = |text, finish| {
+            label(
+                world,
+                Some(camera),
+                text,
+                center,
+                0.00036,
+                finish,
+                Quat::IDENTITY,
+            )
+        };
+        let hud = AudioHud {
+            muted: status("[M] AUDIO: MUTED", Finish::WhiteLight)?,
+            live: status("[M] AUDIO: LIVE", Finish::MintLight)?,
+        };
+        world.insert_resource(hud);
+        // Set the player before the first mixer update. The ray probe stays active.
+        self.set_muted(world, true);
+        Ok(())
+    }
+
+    pub(crate) fn toggle_mute(self, world: &mut World) {
+        let live = world.get::<AudioPlayer>(self.emitter).unwrap().volume > 0.0;
+        self.set_muted(world, live);
+    }
+
+    fn set_muted(self, world: &mut World, muted: bool) {
+        world.get_mut::<AudioPlayer>(self.emitter).unwrap().volume =
+            if muted { 0.0 } else { INTERACTIVE_VOLUME };
+        let hud = *world.resource::<AudioHud>();
+        for (entity, visible) in [(hud.muted, muted), (hud.live, !muted)] {
+            world.entity_mut(entity).insert(if visible {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            });
+        }
+    }
+
     pub(crate) fn toggle_listener(self, world: &mut World) {
         let mut transform = world.get_mut::<Transform3d>(self.listener).unwrap();
         transform.translation = if transform.translation == CLEAR {
@@ -348,4 +413,31 @@ fn synthesize_tone() -> DemoResult<AudioClip> {
         wave.extend(((tone * envelope * f32::from(i16::MAX)) as i16).to_le_bytes());
     }
     Ok(AudioClip::from_bytes(wave)?)
+}
+
+#[cfg(test)]
+#[test]
+fn interactive_audio_starts_silent_and_toggles_with_its_indicator() {
+    let mut world = World::new();
+    world.init_resource::<Assets<AudioClip>>();
+    let kit = Kit::new().unwrap();
+    let camera = world.spawn(Transform3d::IDENTITY).id();
+    let audio = spawn(&mut world, &kit).unwrap();
+    let volume = |world: &World| world.get::<AudioPlayer>(audio.emitter).unwrap().volume;
+    assert_eq!(volume(&world), 1.0);
+    audio.install_controls(&mut world, &kit, camera).unwrap();
+    let hud = *world.resource::<AudioHud>();
+    for expected in [0.0, INTERACTIVE_VOLUME, 0.0] {
+        assert_eq!(volume(&world), expected);
+        assert_eq!(
+            world.get::<Visibility>(hud.muted) == Some(&Visibility::Hidden),
+            expected > 0.0
+        );
+        assert_eq!(
+            world.get::<Visibility>(hud.live) == Some(&Visibility::Hidden),
+            expected == 0.0
+        );
+        assert!(world.get::<AudioOcclusionProbe3d>(audio.emitter).is_some());
+        audio.toggle_mute(&mut world);
+    }
 }

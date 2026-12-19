@@ -27,7 +27,7 @@ use crate::stage::{Kit, View};
 type DemoResult<T = ()> = Result<T, Box<dyn Error>>;
 const STEP: Duration = Duration::from_nanos(16_666_667);
 const TITLE: &str = "Kinetic Field Lab";
-const CONTROLS: &str = "1–5 Cameras  |  Arrows Orbit  |  Q/E Zoom  |  R Ragdoll  |  B Barrier  |  L Listener  |  WASD Buggy  |  Space Brake  |  V Reset buggy";
+const CONTROLS: &str = "1–5 Cameras  |  Arrows Orbit  |  Q/E Zoom  |  R Ragdoll  |  B Barrier  |  L Listener  |  M Audio  |  WASD Buggy  |  Space Brake  |  V Reset buggy";
 
 #[derive(Resource, Clone, Copy)]
 struct Arena {
@@ -57,6 +57,9 @@ fn setup(app: &mut App, target: RenderTarget, verify: bool) -> DemoResult<Arena>
     world.init_resource::<acoustics::SignalCache>();
     world.init_resource::<navigation::RouteCache>();
     world.insert_resource(stage::Orbit::new(View::Overview));
+    if !verify {
+        arena.audio.install_controls(world, &kit, camera)?;
+    }
     app.add_systems(
         FixedUpdate,
         characters::animate_dummy.in_set(FixedUpdateSet::Prepare),
@@ -111,6 +114,7 @@ fn interactive_controls(world: &mut World) {
     let ragdoll = keys.just_pressed(KeyCode::KeyR);
     let barrier = keys.just_pressed(KeyCode::KeyB);
     let listener = keys.just_pressed(KeyCode::KeyL);
+    let audio = keys.just_pressed(KeyCode::KeyM);
     let reset_car = keys.just_pressed(KeyCode::KeyV);
     let throttle = axis(KeyCode::KeyW, KeyCode::KeyS);
     let input = VehicleInput3d {
@@ -131,6 +135,9 @@ fn interactive_controls(world: &mut World) {
     }
     if listener {
         arena.audio.toggle_listener(world);
+    }
+    if audio {
+        arena.audio.toggle_mute(world);
     }
     if reset_car {
         arena.buggy.reset(world);
