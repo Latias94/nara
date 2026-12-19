@@ -1,6 +1,7 @@
 //! Incremental, source-independent game delivery for the host and web.
 
 mod assets;
+mod contracts;
 mod freshness;
 mod inspection;
 mod segments;
@@ -13,6 +14,10 @@ mod web;
 
 pub use crate::project::{GAME_ARCHIVE, project_archive};
 pub use assets::{CookPackLimits, DEFAULT_COOK_TOTAL_BYTES, DEFAULT_MAX_PACK_BYTES};
+pub use contracts::{
+    DeliveryImporters, ProductContract, ProductContractError, ProductContractRegistry,
+    ProductContractTarget, ProductPayloadValidator, ProductValidationOutcome,
+};
 #[cfg(feature = "baozi-importer")]
 pub use freshness::import_bake_model;
 pub use inspection::{PackInspectionError, inspect_manifest_metadata, inspect_pack_metadata};
@@ -705,7 +710,7 @@ pub fn cook_project_with_limits(
             limits,
             ..trust.into()
         },
-        default_importers()?,
+        default_importers()?.into(),
         stop,
         emit,
     )
@@ -715,11 +720,11 @@ pub fn cook_project_with_limits(
 pub fn cook_project_with_importers(
     project: &Path,
     trust: ProjectTrust,
-    importers: ImporterRegistry,
+    importers: impl Into<DeliveryImporters>,
     stop: impl FnMut() -> bool,
     emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
-    cook_with_policy(project, trust.into(), importers, stop, emit)
+    cook_with_policy(project, trust.into(), importers.into(), stop, emit)
 }
 
 /// Builds one capture archive without publishing delivery products or caches.
@@ -775,7 +780,7 @@ pub fn cook_capture_archive(
 fn cook_with_policy(
     project: &Path,
     policy: CookPolicy,
-    importers: ImporterRegistry,
+    importers: DeliveryImporters,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
@@ -784,7 +789,7 @@ fn cook_with_policy(
     let session = AuthoringSession::with_policy(
         &project,
         read_manifest_config(&project)?,
-        importers,
+        importers.importers,
         policy.trust,
     )?;
     let manifest = session.manifest();
@@ -793,6 +798,7 @@ fn cook_with_policy(
         .as_ref()
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
     let mut cooker = prepare(&session, None, policy, &mut stop, &mut emit)?;
+    cooker.contracts = importers.contracts;
     let roots = cooker.resolve_roots(profile, &mut stop)?;
     let mut inputs = CookInputs::default();
     let pack = cooker.build_pack_with_inputs(
@@ -843,7 +849,7 @@ pub fn export_project_for_target_with_importers(
     output: &Path,
     options: ExportOptions,
     trust: ProjectTrust,
-    importers: ImporterRegistry,
+    importers: impl Into<DeliveryImporters>,
     stop: impl FnMut() -> bool,
     emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
@@ -852,7 +858,7 @@ pub fn export_project_for_target_with_importers(
         output,
         options,
         trust.into(),
-        importers,
+        importers.into(),
         stop,
         emit,
     )
@@ -876,7 +882,7 @@ pub fn export_project_for_target_with_limits(
             limits,
             ..trust.into()
         },
-        default_importers()?,
+        default_importers()?.into(),
         stop,
         emit,
     )
@@ -887,7 +893,7 @@ fn export_with_policy(
     output: &Path,
     options: ExportOptions,
     policy: CookPolicy,
-    importers: ImporterRegistry,
+    importers: DeliveryImporters,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
@@ -924,7 +930,7 @@ fn export_with_policy(
         preset.as_deref(),
         explicit,
     )?;
-    let session = AuthoringSession::with_policy(&project, config, importers, trust)?;
+    let session = AuthoringSession::with_policy(&project, config, importers.importers, trust)?;
     let manifest = session.manifest();
     let profile = manifest
         .delivery
@@ -984,6 +990,7 @@ fn export_with_policy(
         &mut stop,
         &mut emit,
     )?;
+    cooker.contracts = importers.contracts;
     let roots = cooker.resolve_roots(profile, &mut stop)?;
     let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
     #[cfg(feature = "web-export")]

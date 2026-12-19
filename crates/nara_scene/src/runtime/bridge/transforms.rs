@@ -142,6 +142,8 @@ pub(super) fn write<Transform: PackedTransform>(
             .ok_or_else(|| RuntimeAccessError::MissingComponent(component.clone()))?;
         changed |= transform.set_if_neq(next);
     }
+    #[cfg(feature = "serde")]
+    super::live::record_transform_writes(world, targets, &component, Transform::FIELDS);
     Ok(changed)
 }
 

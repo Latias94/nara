@@ -118,11 +118,13 @@ seeded_struct!(PayloadSeed, ReliableWritePayload, PayloadField, limits, {
     Fence => fence: PhantomData::<LiveFence>,
     ExpectedRevision => expected_revision: PhantomData::<Option<u64>> => None,
     Operations => operations: WritesSeed(limits),
+    Atomicity => atomicity: PhantomData::<LiveWriteAtomicity> => LiveWriteAtomicity::Batch,
 });
 
 seeded_struct!(WriteSeed, FencedWrite, WriteField, limits, {
     Operation => operation: OperationSeed(limits.bulk_transform_cap() as usize),
     ExpectedValue => expected_value: wire::BoundedOptionComponentValue => None,
+    ExpectedFieldVersion => expected_field_version: PhantomData::<Option<u64>> => None,
 });
 
 struct WritesSeed(RuntimeBridgeLimits);

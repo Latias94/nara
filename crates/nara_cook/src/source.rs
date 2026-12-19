@@ -98,6 +98,8 @@ impl From<Cancelled> for InspectError {
 
 pub struct Inspection {
     #[cfg(feature = "delivery")]
+    pub(crate) contracts: Option<crate::ProductContractRegistry>,
+    #[cfg(feature = "delivery")]
     pub(crate) importers: std::sync::Arc<nara_asset::ImporterRegistry>,
     directory: DirAssetSource,
     scan: AssetScanReport,
@@ -134,8 +136,18 @@ impl DeliveryDependencyReport {
 }
 
 impl Inspection {
+    /// Check custom host readers during dependency inspection.
+    #[cfg(feature = "delivery")]
+    #[must_use]
+    pub fn with_product_contracts(mut self, contracts: crate::ProductContractRegistry) -> Self {
+        self.contracts = Some(contracts);
+        self
+    }
+
     pub(crate) fn from_scan(session: &AuthoringSession, scan: AssetScanReport) -> Self {
         Self {
+            #[cfg(feature = "delivery")]
+            contracts: None,
             directory: session.directory().clone(),
             asset_root: session.asset_root().clone(),
             #[cfg(feature = "delivery")]
