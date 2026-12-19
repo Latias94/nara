@@ -175,7 +175,7 @@ fn overlay_shadows_the_entire_record_and_clearing_restores_the_latest_disk_state
     assert!(graph.direct_dependents(&edited).is_empty());
     assert!(graph.opaque_documents().is_empty());
     graph.clear_all_overlays();
-    assert_eq!(graph.opaque_documents(), [scene.clone()]);
+    assert_eq!(graph.opaque_documents(), std::slice::from_ref(&scene));
     assert_eq!(graph.direct_dependents(&edited)[0].source_revision, 9);
     graph.remove_disk_document(&scene);
     assert!(graph.direct_dependents(&edited).is_empty());

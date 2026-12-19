@@ -15,7 +15,7 @@ nara_dev_protocol = { workspace = true, features = ["editor-ipc-transport"] }
 nara_manifest = { workspace = true, features = ["asset-scan"] }
 nara_reflect.workspace = true
 nara_render_data = { workspace = true, features = ["authoring"] }
-nara_scene = { workspace = true, features = ["authoring", "runtime"] }
+nara_scene = { workspace = true, features = ["authoring", "cook", "runtime"] }
 ron.workspace = true
 serde.workspace = true
 thiserror.workspace = true

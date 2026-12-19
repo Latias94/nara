@@ -63,8 +63,8 @@ mod queue {
         }
         assert!(queue.drain_ready(0).is_empty());
         assert_eq!(queue.ready_count(), 6);
-        for frame in expected.chunks_exact(2) {
-            assert_eq!(queue.drain_ready(2), frame);
+        for frame in expected.as_chunks::<2>().0 {
+            assert_eq!(queue.drain_ready(2), frame.as_slice());
         }
         assert!(queue.is_empty());
     }

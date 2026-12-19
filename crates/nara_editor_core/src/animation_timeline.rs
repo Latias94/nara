@@ -1351,7 +1351,17 @@ mod tests {
         use nara_core::Vec2;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cell-breathe.anim.ron");
-        let source = include_str!("../../../reference-game/assets/cell-breathe.anim.ron");
+        let source = r#"(
+    duration_ns: 1600000000,
+    mode: PingPong,
+    tracks: [
+        (component: "nara.Transform2d", path: "scale", keyframes: [
+            (time_ns: 0, value: Vec2((1.0, 1.0)), easing: SineInOut),
+            (time_ns: 1600000000, value: Vec2((1.22, 1.22))),
+        ]),
+    ],
+)
+"#;
         std::fs::write(&path, source).unwrap();
         let mut editor = AnimationTimelineSession::open(&path).unwrap();
         let original = editor.to_clip().unwrap();
