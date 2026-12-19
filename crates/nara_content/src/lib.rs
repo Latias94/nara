@@ -5,6 +5,11 @@ mod csv;
 pub mod loc;
 pub mod table;
 
+pub use loc::{
+    LocaleCoverageSummary, LocalizationCoverageReport, PlaceholderMismatch,
+    validate_localization_coverage,
+};
+
 #[cfg(feature = "authoring")]
 pub use csv::CsvError;
 

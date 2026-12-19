@@ -2,7 +2,12 @@
 
 mod address;
 mod expansion;
+mod reconcile;
 mod variant;
+pub use reconcile::{
+    PrefabConflictReason, PrefabOverride, PrefabOverrideOutcome, PrefabReconcileReport,
+    PrefabThreeWayConflict, reconcile_prefab_overrides,
+};
 pub use variant::{
     MAX_PREFAB_VARIANT_DEPTH, PrefabVariant, PrefabVariantError, resolve_prefab_variant_chain,
 };

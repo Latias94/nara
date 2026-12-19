@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 #[path = "prefab_variant/migration.rs"]
 mod migration;
+#[path = "prefab_variant/reconcile.rs"]
+mod reconcile;
 
 fn asset(i: u128) -> AssetId {
     AssetId::try_from_uuid(Uuid::from_u128(i)).unwrap()

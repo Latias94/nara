@@ -23,6 +23,8 @@ const POD_COLUMNS: usize = 200;
 const POD_ROWS: usize = 50;
 const PODS_PER_SIDE: usize = POD_COLUMNS * POD_ROWS;
 const PODS: usize = 2 * PODS_PER_SIDE;
+const POD_BATCHES: usize = 4;
+const PODS_PER_BATCH: usize = PODS / POD_BATCHES;
 const DECAL_COUNT: usize = 512;
 const LABELS: [&str; 4] = [
     "CAM 01  /  ORBITAL",

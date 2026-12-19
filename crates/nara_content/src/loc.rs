@@ -4,6 +4,7 @@ mod assets;
 mod catalog;
 #[cfg(feature = "cooked")]
 mod cooked;
+mod coverage;
 #[cfg(feature = "authoring")]
 mod csv;
 mod locale;
@@ -25,10 +26,14 @@ pub use catalog::{
 };
 #[cfg(feature = "cooked")]
 pub use cooked::{CookedLocalizationError, MAX_LOC_BYTES};
+pub use coverage::{
+    LocaleCoverageSummary, LocalizationCoverageReport, PlaceholderMismatch,
+    validate_localization_coverage,
+};
 #[cfg(feature = "authoring")]
 pub use csv::parse_csv_localization;
 pub use locale::{LocaleId, LocaleIdError, PluralCategory};
-pub use lookup::{LocaleAudit, Localization, LocalizationAuditReport, PlaceholderMismatch};
+pub use lookup::{FormPlaceholderMismatch, LocaleAudit, Localization, LocalizationAuditReport};
 #[cfg(feature = "authoring")]
 pub use po::parse_po_localization;
 #[cfg(feature = "runtime")]

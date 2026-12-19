@@ -36,6 +36,11 @@ pub mod spline;
 pub use animation_targets::AnimationTargetBindings;
 #[cfg(feature = "runtime")]
 pub use animation_targets::AnimationTargetScope;
+#[cfg(feature = "authoring")]
+pub use authoring::{
+    PrefabConflictReason, PrefabOverride, PrefabOverrideOutcome, PrefabReconcileReport,
+    PrefabThreeWayConflict, reconcile_prefab_overrides,
+};
 pub use easing::Easing;
 pub use entity_identity::{EntityIdentity, EntityOrderKey};
 pub use lifecycle::{DespawnAfter, RetainExpiredFixedEntities, Tags};
