@@ -199,14 +199,12 @@ impl PartitionedGridNav2d {
         if local.x >= self.chunk_width || local.y >= self.chunk_height {
             return None;
         }
-        let gx = i32::try_from(
-            i64::from(coord.x) * i64::from(self.chunk_width) + i64::from(local.x),
-        )
-        .ok()?;
-        let gy = i32::try_from(
-            i64::from(coord.y) * i64::from(self.chunk_height) + i64::from(local.y),
-        )
-        .ok()?;
+        let gx =
+            i32::try_from(i64::from(coord.x) * i64::from(self.chunk_width) + i64::from(local.x))
+                .ok()?;
+        let gy =
+            i32::try_from(i64::from(coord.y) * i64::from(self.chunk_height) + i64::from(local.y))
+                .ok()?;
         Some(GlobalGridCell::new(gx, gy))
     }
 

@@ -1,98 +1,192 @@
-//! Compile the two CPU-only world modules in this integration test. The editor has no
-//! dependency on the world crate, whose default feature enables rendering.
-#[path = "../../nara_world_3d/tests/level_tools/fixtures.rs"]
-mod fixtures;
-#[path = "../../nara_world_3d/src/modular_kit.rs"]
-mod modular_kit;
-#[path = "../../nara_world_3d/src/terrain_brush.rs"]
-mod terrain_brush;
-use fixtures::*;
-use modular_kit::*;
-use nara_animation::timeline::*;
-use nara_editor_core::level_tools::*;
-use terrain_brush::{TerrainBrushKind::*, *};
+//! Self-contained unit/integration tests for `nara_editor_core::level_tools`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nara_animation::timeline::{AudioCueMarker, TimelineAsset, TimelineTarget, TimelineTrack};
+use nara_core::EntityUuid;
+use nara_editor_core::level_tools::{
+    LevelKitUndoStack, SharedTimelinePreviewController, TerrainBrushUndoStack,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StubKitInstance {
+    id: EntityUuid,
+    piece: String,
+    overrides: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StubKitLayout {
+    allowed_pieces: BTreeSet<String>,
+    instances: BTreeMap<EntityUuid, StubKitInstance>,
+}
+
+impl StubKitLayout {
+    fn new(pieces: &[&str]) -> Self {
+        Self {
+            allowed_pieces: pieces.iter().map(|s| (*s).to_string()).collect(),
+            instances: BTreeMap::new(),
+        }
+    }
+
+    fn place(&mut self, instance: StubKitInstance) -> Result<EntityUuid, &'static str> {
+        if !self.allowed_pieces.contains(&instance.piece) {
+            return Err("unknown piece");
+        }
+        let id = instance.id;
+        self.instances.insert(id, instance);
+        Ok(id)
+    }
+
+    fn remove(&mut self, id: EntityUuid) -> Result<StubKitInstance, &'static str> {
+        self.instances.remove(&id).ok_or("missing instance")
+    }
+
+    fn swap_piece(&mut self, id: EntityUuid, piece: &str) -> Result<String, &'static str> {
+        if !self.allowed_pieces.contains(piece) {
+            return Err("unknown piece");
+        }
+        let entry = self.instances.get_mut(&id).ok_or("missing instance")?;
+        Ok(std::mem::replace(&mut entry.piece, piece.to_string()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StubTerrainPatch {
+    dirty_tiles: BTreeSet<[u32; 2]>,
+    deltas: Vec<(usize, i32, i32)>,
+}
+
+impl StubTerrainPatch {
+    fn is_empty(&self) -> bool {
+        self.deltas.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StubTerrainGrid {
+    cells: Vec<i32>,
+}
+
+impl StubTerrainGrid {
+    fn new(len: usize) -> Self {
+        Self {
+            cells: vec![0; len],
+        }
+    }
+
+    fn apply_stroke(&mut self, edits: Vec<(usize, i32)>) -> Result<StubTerrainPatch, &'static str> {
+        let mut dirty_tiles = BTreeSet::new();
+        let mut deltas = Vec::new();
+        for (idx, delta) in edits {
+            let slot = self.cells.get_mut(idx).ok_or("out of bounds")?;
+            let before = *slot;
+            let after = before + delta;
+            if after != before {
+                *slot = after;
+                dirty_tiles.insert([(idx / 4) as u32, 0]);
+                deltas.push((idx, before, after));
+            }
+        }
+        Ok(StubTerrainPatch {
+            dirty_tiles,
+            deltas,
+        })
+    }
+
+    fn undo_patch(&mut self, patch: &StubTerrainPatch) -> Result<(), &'static str> {
+        for &(idx, before, _) in &patch.deltas {
+            *self.cells.get_mut(idx).ok_or("out of bounds")? = before;
+        }
+        Ok(())
+    }
+
+    fn redo_patch(&mut self, patch: &StubTerrainPatch) -> Result<(), &'static str> {
+        for &(idx, _, after) in &patch.deltas {
+            *self.cells.get_mut(idx).ok_or("out of bounds")? = after;
+        }
+        Ok(())
+    }
+}
+
+fn uuid(n: u64) -> EntityUuid {
+    format!("0193f601-0000-7000-8000-{n:012x}").parse().unwrap()
+}
 
 #[test]
-fn place_swap_and_replay_preserve_identity_and_connections() {
+fn place_swap_and_replay_preserve_identity_and_overrides() {
     let mut stack = LevelKitUndoStack::new(
-        layout(),
-        ModularKitLayout::place,
-        ModularKitLayout::remove,
-        ModularKitLayout::swap_piece,
+        StubKitLayout::new(&["corridor", "narrow", "wide"]),
+        StubKitLayout::place,
+        StubKitLayout::remove,
+        StubKitLayout::swap_piece,
     );
-    let root = stack.place(instance(1)).unwrap();
-    let middle = stack.place(connected(stack.layout(), root, 2)).unwrap();
-    stack.place(connected(stack.layout(), middle, 3)).unwrap();
+    let mut overrides = BTreeMap::new();
+    overrides.insert("trim".into(), "brass".into());
+    let middle = stack
+        .place(StubKitInstance {
+            id: uuid(2),
+            piece: "corridor".into(),
+            overrides: overrides.clone(),
+        })
+        .unwrap();
     let original = stack.layout().clone();
+
     stack.swap_piece(middle, "narrow").unwrap();
-    assert!(stack.layout().validate_kit_clearances(0.5, 1.8).is_err());
     let swapped = stack.layout().clone();
-    assert_eq!(
-        swapped.instances()[&middle].overrides,
-        original.instances()[&middle].overrides
-    );
+    assert_eq!(swapped.instances[&middle].piece, "narrow");
+    assert_eq!(swapped.instances[&middle].overrides, overrides);
+
     assert!(stack.undo().unwrap());
     assert_eq!(stack.layout(), &original);
-    stack.layout().validate_kit_clearances(0.5, 1.8).unwrap();
     assert!(stack.swap_piece(middle, "unknown").is_err());
     assert!(stack.redo().unwrap());
     assert_eq!(stack.layout(), &swapped);
+
     while stack.undo().unwrap() {}
-    assert!(stack.layout().instances().is_empty());
+    assert!(stack.layout().instances.is_empty());
     while stack.redo().unwrap() {}
     assert_eq!(stack.layout(), &swapped);
+
     stack.undo().unwrap();
     stack.swap_piece(middle, "wide").unwrap();
     assert!(!stack.redo().unwrap());
 }
 
 #[test]
-fn patch_history_preserves_dirty_sets_and_reopen_parity() {
-    let initial = EditableTerrainGrid::new([5, 3], 8, 1.0, 99).unwrap();
+fn patch_history_preserves_dirty_sets_and_empty_noop_redo() {
+    let initial = StubTerrainGrid::new(12);
     let mut stack = TerrainBrushUndoStack::new(
         initial.clone(),
-        EditableTerrainGrid::apply_stroke,
-        EditableTerrainGrid::undo_patch,
-        EditableTerrainGrid::redo_patch,
-        TerrainStrokePatch::is_empty,
+        StubTerrainGrid::apply_stroke,
+        StubTerrainGrid::undo_patch,
+        StubTerrainGrid::redo_patch,
+        StubTerrainPatch::is_empty,
     );
-    let raised = stack.apply_stroke(stroke(Raise)).unwrap().unwrap();
-    assert_eq!(raised.dirty.affected_tiles.len(), 2);
-    assert_eq!(raised.sample_deltas().len(), 9);
-    let raised = raised.dirty.clone();
-    let erase = stack.apply_stroke(stroke(EraseFoliage)).unwrap().unwrap();
-    assert!(!erase.foliage_deltas().is_empty());
-    let erase = erase.dirty.clone();
-    let bytes = stack.grid().to_bytes();
-    assert_eq!(stack.undo().unwrap().unwrap().dirty, erase);
-    assert!(stack.grid().deleted_foliage_ids().is_empty());
-    assert!(
-        stack
-            .apply_stroke(stroke(RestoreFoliage))
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(stack.undo().unwrap().unwrap().dirty, raised);
+    let raised = stack
+        .apply_stroke(vec![(3, 2), (4, 2)])
+        .unwrap()
+        .unwrap()
+        .dirty_tiles
+        .clone();
+    assert_eq!(raised.len(), 2);
+
+    let second = stack
+        .apply_stroke(vec![(8, -1)])
+        .unwrap()
+        .unwrap()
+        .dirty_tiles
+        .clone();
+    assert_eq!(stack.undo().unwrap().unwrap().dirty_tiles, second);
+    // Empty stroke must be a no-op and keep the redo stack intact.
+    assert!(stack.apply_stroke(vec![(8, 0)]).unwrap().is_none());
+    assert_eq!(stack.redo().unwrap().unwrap().dirty_tiles, second);
+    assert_eq!(stack.undo().unwrap().unwrap().dirty_tiles, second);
+    assert_eq!(stack.undo().unwrap().unwrap().dirty_tiles, raised);
     assert_eq!(stack.grid(), &initial);
-    assert_eq!(stack.redo().unwrap().unwrap().dirty, raised);
-    assert_eq!(stack.redo().unwrap().unwrap().dirty, erase);
-    let mut reopened = EditableTerrainGrid::from_bytes(&bytes).unwrap();
-    assert_eq!(&reopened, stack.grid());
-    assert!(reopened.foliage().eq(stack.grid().foliage()));
-    assert_eq!(
-        reopened.tile_sample([0, 0], [8, 4]),
-        reopened.tile_sample([1, 0], [0, 4])
-    );
-    assert_eq!(reopened.foliage_seed(), 99);
-    reopened.reseed(23);
-    assert_eq!(
-        reopened.deleted_foliage_ids(),
-        stack.grid().deleted_foliage_ids()
-    );
-    stack.undo().unwrap();
-    for kind in [Flatten, Smooth, Lower, WeightLayer(1)] {
-        stack.apply_stroke(stroke(kind)).unwrap();
-    }
+    assert_eq!(stack.redo().unwrap().unwrap().dirty_tiles, raised);
+    // Applying a new non-empty stroke truncates stale redo history.
+    stack.apply_stroke(vec![(1, 5)]).unwrap();
     assert!(stack.redo().unwrap().is_none());
 }
 

@@ -18,7 +18,7 @@ pub(crate) enum SceneLayers {
     Saved,
     Snapshot {
         asset: AssetId,
-        initial: SceneDocument,
+        initial: Box<SceneDocument>,
         baseline: Option<Box<SceneDocument>>,
     },
 }
@@ -38,7 +38,7 @@ impl SceneLayers {
                 .map(Box::new);
             Self::Snapshot {
                 asset,
-                initial,
+                initial: Box::new(initial),
                 baseline,
             }
         } else {
@@ -59,7 +59,7 @@ impl SceneLayers {
                 baseline,
             } if *asset == active => {
                 let Some(baseline) = baseline else {
-                    return Ok(initial.clone());
+                    return Ok((**initial).clone());
                 };
                 let disk = project.read_scene(assets, active)?;
                 if disk.id != baseline.id {

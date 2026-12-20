@@ -587,13 +587,14 @@ impl PartitionChunkLedger {
         value: impl Into<String>,
     ) -> u64 {
         let record = self.entry_mut(chunk, scene);
-        let entry = record
-            .persisted_entities
-            .entry(entity)
-            .or_insert_with(|| ChunkEntityState::Mutated {
-                revision: 0,
-                state: BTreeMap::new(),
-            });
+        let entry =
+            record
+                .persisted_entities
+                .entry(entity)
+                .or_insert_with(|| ChunkEntityState::Mutated {
+                    revision: 0,
+                    state: BTreeMap::new(),
+                });
         match entry {
             ChunkEntityState::Mutated { revision, state } => {
                 *revision = revision.saturating_add(1);
@@ -790,12 +791,14 @@ pub(super) fn reconcile_world_partition_ledger(world: &mut World) -> Vec<Reconci
         return Vec::new();
     }
 
-    let ready_chunks: Vec<(
+    type ReadyChunk = (
         ChunkCoord2d,
         AssetId,
         SceneInstanceId,
         Vec<(EntityUuid, Entity)>,
-    )> = {
+    );
+
+    let ready_chunks: Vec<ReadyChunk> = {
         let state = world.resource::<WorldPartitionState>();
         let manager = world.resource::<SceneManager>();
         state
@@ -819,10 +822,8 @@ pub(super) fn reconcile_world_partition_ledger(world: &mut World) -> Vec<Reconci
             .collect()
     };
 
-    let ready_coords: BTreeSet<ChunkCoord2d> = ready_chunks
-        .iter()
-        .map(|&(coord, _, _, _)| coord)
-        .collect();
+    let ready_coords: BTreeSet<ChunkCoord2d> =
+        ready_chunks.iter().map(|&(coord, _, _, _)| coord).collect();
     let mut reports = Vec::new();
 
     world.resource_scope(|world, mut ledger: Mut<PartitionChunkLedger>| {

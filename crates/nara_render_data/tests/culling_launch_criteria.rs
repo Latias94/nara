@@ -1,6 +1,4 @@
-use nara_core::{
-    Affine3A, Mat4, Vec3, camera::rh::proj::directx::perspective_infinite_reverse,
-};
+use nara_core::{Affine3A, Mat4, Vec3, camera::rh::proj::directx::perspective_infinite_reverse};
 use nara_render_data::{
     geometry::sphere,
     meshlet::{
@@ -123,12 +121,14 @@ fn occluded_vs_open_vista_camera_paths_produce_repeatable_meshlet_metrics_and_ga
         &cluster_criteria,
     );
     assert!(!vis_decision.is_ready());
-    assert!(vis_decision.reasons().contains(
-        &LaunchGateReason::VisibilityRegression {
-            max_allowed_pixels: 0,
-            observed_pixels: 3,
-        }
-    ));
+    assert!(
+        vis_decision
+            .reasons()
+            .contains(&LaunchGateReason::VisibilityRegression {
+                max_allowed_pixels: 0,
+                observed_pixels: 3,
+            })
+    );
 
     // Non-repeatable gain (one sample drops below min gain) defers launch.
     let mut flaky_occluded = occluded_path.clone();
@@ -137,40 +137,42 @@ fn occluded_vs_open_vista_camera_paths_produce_repeatable_meshlet_metrics_and_ga
         &[flaky_occluded, open_vista_path.clone()],
         &cluster_criteria,
     );
-    assert!(flaky_decision.reasons().contains(
-        &LaunchGateReason::RepeatableGainNotDemonstrated {
-            required_samples: 4,
-            passing_samples: 3,
-        }
-    ));
+    assert!(
+        flaky_decision
+            .reasons()
+            .contains(&LaunchGateReason::RepeatableGainNotDemonstrated {
+                required_samples: 4,
+                passing_samples: 3,
+            })
+    );
 
     // Open-vista frame-time regression beyond ceiling defers launch.
     let mut slow_open = open_vista_path.clone();
     slow_open.samples[1].candidate_ms = 11.9;
-    let open_reg_decision = evaluate_cluster_cull_launch_gate(
-        &[occluded_path.clone(), slow_open],
-        &cluster_criteria,
+    let open_reg_decision =
+        evaluate_cluster_cull_launch_gate(&[occluded_path.clone(), slow_open], &cluster_criteria);
+    assert!(
+        open_reg_decision
+            .reasons()
+            .iter()
+            .any(|reason| matches!(reason, LaunchGateReason::OpenVistaRegression { .. }))
     );
-    assert!(open_reg_decision.reasons().iter().any(|reason| matches!(
-        reason,
-        LaunchGateReason::OpenVistaRegression { .. }
-    )));
 
     // Exceeding VRAM ceiling defers launch.
     let tight_vram = ClusterCullLaunchCriteria {
         max_vram_bytes: expected_vram - 1,
         ..cluster_criteria
     };
-    let vram_decision = evaluate_cluster_cull_launch_gate(
-        &[occluded_path, open_vista_path],
-        &tight_vram,
+    let vram_decision =
+        evaluate_cluster_cull_launch_gate(&[occluded_path, open_vista_path], &tight_vram);
+    assert!(
+        vram_decision
+            .reasons()
+            .contains(&LaunchGateReason::VramBudgetExceeded {
+                max_bytes: expected_vram - 1,
+                observed_bytes: expected_vram,
+            })
     );
-    assert!(vram_decision.reasons().contains(
-        &LaunchGateReason::VramBudgetExceeded {
-            max_bytes: expected_vram - 1,
-            observed_bytes: expected_vram,
-        }
-    ));
 }
 
 #[test]
@@ -212,24 +214,30 @@ fn hlod_launch_gate_requires_open_vista_draw_pressure_and_repeatable_gains() {
     });
     let small_decision = evaluate_hlod_launch_gate(&[vista_small], &criteria);
     assert!(!small_decision.is_ready());
-    assert!(small_decision.reasons().contains(
-        &LaunchGateReason::InsufficientSamples {
-            required: 3,
-            observed: 1,
-        }
-    ));
-    assert!(small_decision.reasons().contains(
-        &LaunchGateReason::DrawCountBelowThreshold {
-            min_draws: 1_500,
-            observed_draws: 320,
-        }
-    ));
-    assert!(small_decision.reasons().contains(
-        &LaunchGateReason::ShadowDrawCountBelowThreshold {
-            min_shadow_draws: 500,
-            observed_shadow_draws: 95,
-        }
-    ));
+    assert!(
+        small_decision
+            .reasons()
+            .contains(&LaunchGateReason::InsufficientSamples {
+                required: 3,
+                observed: 1,
+            })
+    );
+    assert!(
+        small_decision
+            .reasons()
+            .contains(&LaunchGateReason::DrawCountBelowThreshold {
+                min_draws: 1_500,
+                observed_draws: 320,
+            })
+    );
+    assert!(
+        small_decision
+            .reasons()
+            .contains(&LaunchGateReason::ShadowDrawCountBelowThreshold {
+                min_shadow_draws: 500,
+                observed_shadow_draws: 95,
+            })
+    );
 
     // Missing OpenVista trajectory defers HLOD; missing Occluded defers cluster culling.
     let occluded_only = CameraPathTelemetry::new("corridor", CameraPathKind::Occluded);

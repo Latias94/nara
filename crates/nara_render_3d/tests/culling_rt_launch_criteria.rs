@@ -60,7 +60,9 @@ fn render_3d_visibility_and_meshlet_telemetry_gate_occluded_and_open_vista_paths
     let occluded_bounds =
         Aabb3d::from_center_half_extents(Vec3::new(0.0, 0.0, -10.0), Vec3::splat(1.0)).unwrap();
     let cull_with_wall = vis_scene
-        .prepare(view_at(Vec3::ZERO), &mut scratch, |entity, _| entity == wall)
+        .prepare(view_at(Vec3::ZERO), &mut scratch, |entity, _| {
+            entity == wall
+        })
         .unwrap();
     assert!(!cull_with_wall.is_visible(occluded_entity, &occluded_bounds));
 
@@ -186,8 +188,8 @@ fn non_rt_adapters_and_default_device_keep_experimental_rt_disabled_and_defer_la
         max_blas_primitive_count: 1024,
         ..Default::default()
     };
-    let rt_features = wgpu::Features::EXPERIMENTAL_RAY_QUERY
-        | wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES;
+    let rt_features =
+        wgpu::Features::EXPERIMENTAL_RAY_QUERY | wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES;
 
     // Non-RT backends and adapters without inline ray queries always defer RT safely.
     for caps in [

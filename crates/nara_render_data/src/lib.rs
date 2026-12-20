@@ -167,7 +167,10 @@ pub use projection3d::Projection3d;
 pub use reflection_capture3d::{
     ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode,
 };
-pub use skeleton2d::{Bone2d, MeshSkin2d, Skeleton2d, SkeletonEntity2d, SkinWeight2d};
+pub use skeleton2d::{
+    Bone2d, MeshSkin2d, Skeleton2d, Skeleton2dError, Skeleton2dInspectionReport, Skeleton2dSocket,
+    SkeletonEntity2d, SkinWeight2d, VertexWeightIssue,
+};
 pub use surface_accumulation::{
     SurfaceAccumulation3d, SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
     SurfaceAccumulationWarmSource3d,

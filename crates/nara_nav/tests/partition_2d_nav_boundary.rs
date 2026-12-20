@@ -33,8 +33,14 @@ fn unresident_chunks_are_strictly_non_walkable_and_block_paths() {
     assert!(!nav.set_blocked(unresident_cell, false));
 
     let options = GridPathOptions::default();
-    assert!(nav.find_path_astar(start, unresident_cell, options).is_none());
-    assert!(nav.find_path_astar(unresident_cell, goal, options).is_none());
+    assert!(
+        nav.find_path_astar(start, unresident_cell, options)
+            .is_none()
+    );
+    assert!(
+        nav.find_path_astar(unresident_cell, goal, options)
+            .is_none()
+    );
     assert!(nav.find_path_astar(start, goal, options).is_none());
 
     // Mounting the middle chunk (-1, -1) stitches all three chunks seamlessly.
@@ -46,7 +52,13 @@ fn unresident_chunks_are_strictly_non_walkable_and_block_paths() {
     assert_eq!(stitched.cells.len(), 20);
     assert_eq!(stitched.total_cost, 190);
     for pair in stitched.cells.windows(2) {
-        assert_eq!(pair[0].x.abs_diff(pair[1].x).max(pair[0].y.abs_diff(pair[1].y)), 1);
+        assert_eq!(
+            pair[0]
+                .x
+                .abs_diff(pair[1].x)
+                .max(pair[0].y.abs_diff(pair[1].y)),
+            1
+        );
         assert!(nav.is_walkable(pair[1], 1));
     }
 

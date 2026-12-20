@@ -224,14 +224,29 @@ pub enum RayTracingGateReason {
     AdapterUnsupported,
     RayQueryUnsupported,
     RayTracingPipelineUnsupported,
-    BlasGeometryLimitExceeded { required: u32, limit: u32 },
-    TlasInstanceLimitExceeded { required: u32, limit: u32 },
+    BlasGeometryLimitExceeded {
+        required: u32,
+        limit: u32,
+    },
+    TlasInstanceLimitExceeded {
+        required: u32,
+        limit: u32,
+    },
     MissingOffScreenNeed,
-    InsufficientHardwareCoverage { min_percent: u32, observed_percent: u32 },
+    InsufficientHardwareCoverage {
+        min_percent: u32,
+        observed_percent: u32,
+    },
     NonRtFallbackUnverified,
     NonRtBackendsNotGreen,
-    FrameBudgetExceeded { max_cost_us: u32, observed_cost_us: u32 },
-    VramBudgetExceeded { max_bytes: u64, observed_bytes: u64 },
+    FrameBudgetExceeded {
+        max_cost_us: u32,
+        observed_cost_us: u32,
+    },
+    VramBudgetExceeded {
+        max_bytes: u64,
+        observed_bytes: u64,
+    },
     InvalidMetric,
 }
 
@@ -246,13 +261,19 @@ impl fmt::Display for RayTracingGateReason {
                 write!(f, "adapter does not support ray-tracing pipelines")
             }
             Self::BlasGeometryLimitExceeded { required, limit } => {
-                write!(f, "required {required} BLAS geometries exceed limit {limit}")
+                write!(
+                    f,
+                    "required {required} BLAS geometries exceed limit {limit}"
+                )
             }
             Self::TlasInstanceLimitExceeded { required, limit } => {
                 write!(f, "required {required} TLAS instances exceed limit {limit}")
             }
             Self::MissingOffScreenNeed => {
-                write!(f, "no explicit off-screen reflection or occlusion need demonstrated")
+                write!(
+                    f,
+                    "no explicit off-screen reflection or occlusion need demonstrated"
+                )
             }
             Self::InsufficientHardwareCoverage {
                 min_percent,
@@ -265,7 +286,10 @@ impl fmt::Display for RayTracingGateReason {
                 write!(f, "mandatory non-RT fallback parity has not been verified")
             }
             Self::NonRtBackendsNotGreen => {
-                write!(f, "non-RT backends are not confirmed green with experimental RT disabled")
+                write!(
+                    f,
+                    "non-RT backends are not confirmed green with experimental RT disabled"
+                )
             }
             Self::FrameBudgetExceeded {
                 max_cost_us,

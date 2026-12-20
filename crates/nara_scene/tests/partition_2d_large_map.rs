@@ -144,7 +144,9 @@ fn partition_ledger_binary_roundtrip_and_corruption_guards() {
         restored.entity_state(positive_chunk, beacon),
         Some(&ChunkEntityState::Mutated {
             revision: 1,
-            state: [("lit".to_owned(), "true".to_owned())].into_iter().collect(),
+            state: [("lit".to_owned(), "true".to_owned())]
+                .into_iter()
+                .collect(),
         })
     );
 
@@ -370,8 +372,8 @@ mod streaming_2d {
         );
         {
             let world = app.world_mut().unwrap();
-            let despawned = world.resource_scope(
-                |world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
+            let despawned =
+                world.resource_scope(|world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
                     let removed = ledger.despawn_and_record(
                         world,
                         specs[0].coord,
@@ -388,8 +390,7 @@ mod streaming_2d {
                     );
                     assert_eq!(revision, 1);
                     removed
-                },
-            );
+                });
             assert!(despawned);
         }
 

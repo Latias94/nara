@@ -509,7 +509,8 @@ impl CullingComparisonSample {
 
     #[must_use]
     pub const fn total_triangles(self) -> u64 {
-        self.submitted_triangles.saturating_add(self.culled_triangles)
+        self.submitted_triangles
+            .saturating_add(self.culled_triangles)
     }
 
     /// Fraction (`0.0..=1.0`) of rigid triangles culled before submission.
@@ -776,7 +777,10 @@ impl fmt::Display for LaunchGateReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::MissingRequiredPathKind { expected } => {
-                write!(f, "missing required {expected:?} camera trajectory telemetry")
+                write!(
+                    f,
+                    "missing required {expected:?} camera trajectory telemetry"
+                )
             }
             Self::InsufficientSamples { required, observed } => {
                 write!(f, "need at least {required} samples, observed {observed}")
@@ -970,8 +974,7 @@ pub fn evaluate_hlod_launch_gate(
     criteria: &HlodLaunchCriteria,
 ) -> LaunchGateDecision {
     let mut reasons = Vec::new();
-    let criteria_valid =
-        criteria.min_net_gain_ms.is_finite() && criteria.min_net_gain_ms >= 0.0;
+    let criteria_valid = criteria.min_net_gain_ms.is_finite() && criteria.min_net_gain_ms >= 0.0;
     if !criteria_valid {
         reasons.push(LaunchGateReason::InvalidTimingMeasurement);
     }
