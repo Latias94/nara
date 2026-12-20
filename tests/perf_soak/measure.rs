@@ -193,9 +193,7 @@ fn publish(path: &Path, scenarios: Vec<Scenario>) -> io::Result<()> {
         host_fingerprint: host_fingerprint()?,
         host_platform: env::consts::OS.into(),
         host_arch: env::consts::ARCH.into(),
-        git_sha: env::var("GIT_SHA")
-            .or_else(|_| env::var("GITHUB_SHA"))
-            .ok(),
+        git_sha: env::var("GIT_SHA").or_else(|_| env::var("GITHUB_SHA")).ok(),
         scenarios,
     };
     match fs::read(path) {

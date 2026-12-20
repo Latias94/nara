@@ -286,7 +286,9 @@ mod tests {
             })
         ));
         value.schema_providers[0].components.pop();
-        value.products[1].supported_targets.push(value.target.clone());
+        value.products[1]
+            .supported_targets
+            .push(value.target.clone());
         assert!(matches!(
             value.validate(),
             Err(CapabilityManifestError::DuplicateProduct { .. })

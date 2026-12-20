@@ -1052,7 +1052,13 @@ fn selection_triplanar_cutouts_match_stock_pbr_pixel_for_pixel() {
     );
     let mut texture = half_coverage_texture(&mut world);
     texture.uv_transform.offset = Vec2::new(0.25, 0.0);
-    let masked = |color| unlit(color, Some(texture.clone()), AlphaMode::Mask { cutoff: 0.34 });
+    let masked = |color| {
+        unlit(
+            color,
+            Some(texture.clone()),
+            AlphaMode::Mask { cutoff: 0.34 },
+        )
+    };
     let front = world
         .spawn((
             mesh,

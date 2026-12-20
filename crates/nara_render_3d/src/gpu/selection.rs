@@ -470,9 +470,10 @@ impl SelectionMask3dPass {
                 .copied()
                 .unwrap_or_default();
             let transform = pose.matrix();
-            let cutout = if let Some(mask) = material.as_deref().and_then(|base| {
-                Cutout::capture(world, &mut self.images, base, surface, transform)
-            }) {
+            let cutout = if let Some(mask) = material
+                .as_deref()
+                .and_then(|base| Cutout::capture(world, &mut self.images, base, surface, transform))
+            {
                 snapshot.cutouts.push(mask);
                 snapshot.cutouts.len() as u32
             } else {
