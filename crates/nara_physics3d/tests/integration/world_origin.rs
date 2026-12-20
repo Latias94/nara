@@ -532,3 +532,124 @@ fn rebase_keeps_pending_kinematic_motion_below_the_old_world_precision() {
     step(&mut app);
     assert_eq!(physics(&app).body_pose(body).unwrap().translation.x, 0.0004);
 }
+
+#[test]
+fn rebase_impact_messages_preserves_checkpoint_and_ids() {
+    use nara_app::{FixedEventLog, FixedTime};
+    use nara_physics3d::ImpactEvent3d;
+    let mut app = app(Vec3::ZERO);
+    step(&mut app);
+    let center = Vec3::X * FAR;
+    let (target, actor) = spawn_pair(&mut app, false, center, Vec3::Y);
+    app.world_mut().unwrap().entity_mut(actor).insert((
+        RigidBody3d::Dynamic,
+        Velocity3d {
+            linear: Vec3::NEG_Y * 3.0,
+            ..Default::default()
+        },
+    ));
+    step(&mut app);
+    let tick = app.world().resource::<FixedTime>().tick();
+    let log = app
+        .world()
+        .resource::<FixedEventLog<ImpactEvent3d>>()
+        .clone();
+    let original = log.at(tick)[0];
+    assert_eq!((original.a, original.b), pair(target, actor));
+    let contact = app
+        .world()
+        .resource::<FixedEventLog<ContactEvent3d>>()
+        .at(tick)[0];
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    let mut cursor = MessageCursor::default();
+    let (_, id) = cursor
+        .read_with_id(messages::<ImpactEvent3d>(&app))
+        .next()
+        .unwrap();
+    let mut expected = original;
+    let mut expected_contact = contact;
+    for delta in [center, Vec3::Z * 8192.0] {
+        rebase(&mut app, delta);
+        expected.point -= delta;
+        expected_contact.point -= delta;
+        assert_eq!(
+            read(&app, &mut MessageCursor::<ContactEvent3d>::default()),
+            [expected_contact]
+        );
+        assert_eq!(log.at(tick), &[original]);
+        assert_eq!(
+            MessageCursor::default()
+                .read_with_id(messages::<ImpactEvent3d>(&app))
+                .next()
+                .unwrap(),
+            (&expected, id)
+        );
+        assert!(read(&app, &mut cursor).is_empty());
+    }
+    app.restore_fixed_timeline(&snapshot).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<FixedEventLog<ImpactEvent3d>>()
+            .at(tick),
+        &[original]
+    );
+    assert_eq!(
+        app.world()
+            .resource::<FixedEventLog<ContactEvent3d>>()
+            .at(tick),
+        &[contact]
+    );
+}
+
+#[test]
+fn rebase_mid_crouch_retains_sub_pixel_foot_anchor_on_replay() {
+    use nara_physics3d::{CharacterMotor3d, CharacterPosture, CharacterState3d};
+    let mut app = app(Vec3::ZERO);
+    let mut posture = CharacterPosture::new(1.9, 1.1);
+    posture.crouching = true;
+    posture.speed = Some(0.5);
+    let actor = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            CharacterMotor3d::default(),
+            posture,
+            Collider3d::capsule_y(1.9 * 0.5 - 0.4, 0.4),
+            Transform3d::from_translation(Vec3::Y * 0.37),
+        ))
+        .id();
+    step(&mut app);
+    rebase(&mut app, Vec3::NEG_Y * 131072.0);
+    let world = app.world();
+    let saved = physics(&app).capture_checkpoint();
+    let components = (
+        *world.get::<Transform3d>(actor).unwrap(),
+        world.get::<Collider3d>(actor).unwrap().clone(),
+        *world.get::<CharacterPosture>(actor).unwrap(),
+        *world.get::<CharacterState3d>(actor).unwrap(),
+    );
+    let finish = |app: &mut App| {
+        for _ in 0..82 {
+            step(app);
+        }
+        physics(app).body_pose(actor).unwrap()
+    };
+    let expected = finish(&mut app);
+    let world = app.world_mut().unwrap();
+    world.entity_mut(actor).insert(components);
+    world
+        .resource_mut::<PhysicsWorld3d>()
+        .restore_checkpoint(&saved);
+    assert_eq!(finish(&mut app), expected);
+    rebase(&mut app, Vec3::Y * 131072.0);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CharacterPosture>(actor)
+        .unwrap()
+        .crouching = false;
+    for _ in 0..82 {
+        step(&mut app);
+    }
+    let height = physics(&app).body_pose(actor).unwrap().translation.y;
+    assert!((height - 0.37).abs() < 1.0e-6, "{height}");
+}

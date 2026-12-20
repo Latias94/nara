@@ -64,6 +64,8 @@ impl PhysicsWorld2d {
     fn checkpoint_copy(&self) -> Self {
         let Self {
             native,
+            posture_residuals,
+            pending_pushes,
             identity,
             #[cfg(test)]
                 synced_last_tick: _,
@@ -93,6 +95,8 @@ impl PhysicsWorld2d {
         } = self;
         Self {
             native: clone_native(native),
+            posture_residuals: posture_residuals.clone(),
+            pending_pushes: pending_pushes.clone(),
             identity: identity.clone(),
             #[cfg(test)]
             synced_last_tick: 0,
@@ -183,6 +187,7 @@ impl PhysicsWorld2d {
     /// output, ECS change ticks and scratch allocation order are process-local.
     pub fn encode_solver_state(&self, entities: &[Entity], out: &mut FixedBytes<'_>) {
         out.f32(self.native.integration_parameters.dt);
+        self.encode_pending_pushes(out);
         out.flag(self.configured);
         out.flag(self.custom_gravity);
         self.one_way.encode(&self.native.colliders, out);
@@ -226,6 +231,11 @@ impl PhysicsWorld2d {
                 pose(out, entry.pose.previous);
                 pose(out, entry.pose.current);
                 out.option(entry.pose.character_target, pose);
+                out.option(self.posture_residuals.get(&e), |out, residual| {
+                    for &axis in residual {
+                        out.f64(axis);
+                    }
+                });
                 out.flag(entry.pose.snap);
                 // Stationary nonfixed bodies implicitly commit their unchanged pose each tick.
                 out.u64(if body.is_fixed() {

@@ -15,8 +15,8 @@ use rapier2d::{
 
 use super::PhysicsWorld2d;
 use crate::scene_vector;
-use crate::{ContactForceEvent2d, events::PhysicsMessages2d};
-use nara_physics::ContactPair;
+use crate::{ContactForceEvent2d, ImpactEvent2d, events::PhysicsMessages2d};
+use nara_physics::{ContactManifold, ContactPair, ContactPoint};
 
 #[derive(Clone, Copy, Default)]
 struct ContactGeometry {
@@ -62,6 +62,52 @@ impl ContactGeometry {
 }
 
 impl PhysicsWorld2d {
+    /// Active non-sensor patches for this unordered pair at the last committed fixed step.
+    /// Reads the checkpointed solver state, including sleeping contacts.
+    pub fn contact_manifolds(&self, first: Entity, second: Entity) -> Vec<ContactManifold<Vec2>> {
+        let handle = |entity| {
+            self.bodies
+                .get(&entity)?
+                .collider
+                .as_ref()
+                .map(|c| c.handle)
+        };
+        let Some(pair) = handle(first)
+            .zip(handle(second))
+            .and_then(|(a, b)| self.native.contact_pair(a, b))
+        else {
+            return Vec::new();
+        };
+        let (a, b) = if self.body_order_key(first) <= self.body_order_key(second) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let flip = self.collider_entity(pair.collider1) != Some(a);
+        pair.solver_manifolds()
+            .iter()
+            .filter(|m| !m.data.solver_contacts.is_empty())
+            .map(|m| {
+                let normal = scene_vector(m.data.normal);
+                let points = solved_points(&self.native.colliders, pair, m)
+                    .map(|(mut p, _, _)| {
+                        if flip {
+                            std::mem::swap(&mut p.local_a, &mut p.local_b);
+                            std::mem::swap(&mut p.world_a, &mut p.world_b);
+                        }
+                        p
+                    })
+                    .collect();
+                ContactManifold {
+                    a,
+                    b,
+                    normal: if flip { -normal } else { normal },
+                    points,
+                }
+            })
+            .collect()
+    }
+
     /// Returns active solid contacts and sensor overlaps in identity order.
     pub fn contacts_with(&self, entity: Entity) -> Vec<ContactPair<Vec2>> {
         let mut contacts = Vec::new();
@@ -128,6 +174,65 @@ impl PhysicsWorld2d {
     }
 }
 
+// Use the solver's selected points (including clustered compound patches), excluding
+// discarded predictions and contacts suppressed by hooks.
+fn solved_points<'a>(
+    colliders: &'a ColliderSet,
+    pair: &RapierContactPair,
+    m: &'a rapier2d::geometry::ContactManifold,
+) -> impl Iterator<Item = (ContactPoint<Vec2>, f32, f32)> + 'a {
+    let pose_a = *colliders[pair.collider1].position();
+    let pose_b = *colliders[pair.collider2].position();
+    let part_a = m.subshape_pos1().copied().unwrap_or(Pose::IDENTITY);
+    let part_b = m.subshape_pos2().copied().unwrap_or(Pose::IDENTITY);
+    m.data.solver_contacts.iter().map(move |c| {
+        let p = &m.points[c.contact_indices()[0] as usize];
+        let local_a = part_a * p.local_p1;
+        let local_b = part_b * p.local_p2;
+        let world_a = scene_vector(pose_a * local_a);
+        let world_b = scene_vector(pose_b * local_b);
+        let distance = (world_b - world_a).dot(scene_vector(m.data.normal));
+        (
+            ContactPoint {
+                local_a: scene_vector(local_a),
+                local_b: scene_vector(local_b),
+                world_a,
+                world_b,
+                distance,
+            },
+            p.data.impulse,
+            p.data.tangent_impulse.norm(),
+        )
+    })
+}
+
+#[derive(Default)]
+struct SolvedImpact {
+    point: Vec2,
+    normal: Vec2,
+    total: f32,
+    peak: f32,
+    tangent: f32,
+}
+
+impl SolvedImpact {
+    fn read(colliders: &ColliderSet, pair: &RapierContactPair) -> Self {
+        let mut impact = Self::default();
+        for m in pair.solver_manifolds() {
+            for (p, impulse, tangent) in solved_points(colliders, pair, m) {
+                impact.total += impulse;
+                impact.tangent += tangent;
+                if impulse > impact.peak {
+                    impact.peak = impulse;
+                    impact.normal = scene_vector(m.data.normal);
+                    impact.point = p.world_a * 0.5 + p.world_b * 0.5;
+                }
+            }
+        }
+        impact
+    }
+}
+
 type Collision = (RapierCollisionEvent, ContactGeometry);
 
 // Rapier lends callbacks a shared handler, then returns exclusive access for
@@ -135,7 +240,7 @@ type Collision = (RapierCollisionEvent, ContactGeometry);
 #[derive(Default)]
 struct Collector {
     collisions: Mutex<Vec<Collision>>,
-    forces: Mutex<Vec<RapierContactForceEvent>>,
+    forces: Mutex<Vec<(RapierContactForceEvent, SolvedImpact)>>,
 }
 
 impl EventHandler for Collector {
@@ -159,13 +264,14 @@ impl EventHandler for Collector {
         &self,
         dt: f32,
         _: &RigidBodySet,
-        _: &ColliderSet,
+        colliders: &ColliderSet,
         contact_pair: &RapierContactPair,
         total_force_magnitude: f32,
     ) {
         let force =
             RapierContactForceEvent::from_contact_pair(dt, contact_pair, total_force_magnitude);
-        self.forces.lock().unwrap().push(force);
+        let impact = SolvedImpact::read(colliders, contact_pair);
+        self.forces.lock().unwrap().push((force, impact));
     }
 
     fn handle_soft_body_tear_event(&self, _: &SoftBodySet, _: &SoftBodyTearEvent) {}
@@ -175,7 +281,7 @@ impl EventHandler for Collector {
 pub(crate) struct RapierEvents {
     collector: Collector,
     contacts: Vec<(ContactPair<Vec2>, bool)>,
-    forces: Vec<(usize, ContactForceEvent2d)>,
+    forces: Vec<(usize, ContactForceEvent2d, SolvedImpact)>,
 }
 
 impl RapierEvents {
@@ -210,7 +316,7 @@ impl RapierEvents {
                 .unwrap()
                 .drain(..)
                 .enumerate()
-                .filter_map(|(index, force)| {
+                .filter_map(|(index, (force, mut impact))| {
                     let a = physics.collider_entity(force.collider1)?;
                     let b = physics.collider_entity(force.collider2)?;
                     let (a, b, sign) = if physics.body_order_key(a) <= physics.body_order_key(b) {
@@ -218,6 +324,7 @@ impl RapierEvents {
                     } else {
                         (b, a, -1.0)
                     };
+                    impact.normal *= sign;
                     Some((
                         index,
                         ContactForceEvent2d {
@@ -228,20 +335,32 @@ impl RapierEvents {
                             max_force_direction: scene_vector(force.max_force_direction) * sign,
                             max_force_magnitude: force.max_force_magnitude,
                         },
+                        impact,
                     ))
                 }),
         );
         // Keep callback order for equal pairs without stable sort scratch.
-        self.forces.sort_unstable_by_key(|(index, event)| {
+        self.forces.sort_unstable_by_key(|(index, event, _)| {
             (
                 physics.body_order_key(event.a),
                 physics.body_order_key(event.b),
                 *index,
             )
         });
-        messages
-            .forces
-            .write_batch(self.forces.drain(..).map(|(_, event)| event));
+        for (_, force, impact) in self.forces.drain(..) {
+            if impact.peak > 0.0 {
+                messages.impacts.write(ImpactEvent2d {
+                    a: force.a,
+                    b: force.b,
+                    point: impact.point,
+                    normal: impact.normal,
+                    total_normal_impulse: impact.total,
+                    max_normal_impulse: impact.peak,
+                    total_tangent_impulse: impact.tangent,
+                });
+            }
+            messages.forces.write(force);
+        }
     }
 }
 
@@ -309,12 +428,8 @@ mod tests {
                         .push((event, geometry));
                 }
                 if flags.is_empty() {
-                    events
-                        .collector
-                        .forces
-                        .get_mut()
-                        .unwrap()
-                        .push(RapierContactForceEvent {
+                    events.collector.forces.get_mut().unwrap().push((
+                        RapierContactForceEvent {
                             collider1: first,
                             collider2: second,
                             total_force: rapier2d::math::Vector::X,
@@ -322,7 +437,9 @@ mod tests {
                             max_force_direction: rapier2d::math::Vector::X,
                             max_force_magnitude: 1.0,
                             started: true,
-                        });
+                        },
+                        SolvedImpact::default(),
+                    ));
                 }
             }
             events.publish(&mut physics, &mut messages);

@@ -21,8 +21,8 @@ use web_sys::{
 use crate::AudioClockMode;
 
 use super::web_state::{
-    AudioEpoch, AudioLifecycle, CHANNELS, CHUNK_FRAMES, CHUNK_SAMPLES, Command, ContextOp,
-    ContextState, GestureAction, PCM_CHUNKS, PcmCredits, PendingTimeout,
+    AudioEpoch, AudioLifecycle, CHANNELS, CHUNK_SAMPLES, Command, ContextOp, ContextState,
+    GestureAction, PCM_CHUNKS, PcmCredits, PendingTimeout, WorkletReport,
 };
 
 const PROCESSOR: &str = "nara-pcm-sink";
@@ -58,7 +58,57 @@ struct Output {
     silent_clock: super::SilentClock,
 }
 
+pub(crate) struct WebMonitor(SendWrapper<Weak<RefCell<Output>>>);
+
+impl WebMonitor {
+    pub(super) fn snapshot(
+        &self,
+        base: crate::AudioBackendDiagnostics,
+    ) -> crate::AudioBackendDiagnostics {
+        if !self.0.valid() {
+            return base;
+        }
+        let Some(owner) = self.0.upgrade() else {
+            return base;
+        };
+        let Ok(output) = owner.try_borrow() else {
+            return base;
+        };
+        let context = output.context.as_ref();
+        let state = context.map_or(ContextState::Closed, Context::state);
+        let active = state != ContextState::Closed
+            && output.sink.as_ref().is_some_and(|sink| sink.node.is_some());
+        let latency = |name| {
+            context
+                .and_then(|c| property(c.audio.as_ref(), name))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0)
+        };
+        output.credits.snapshot(
+            base,
+            state,
+            active,
+            latency("baseLatency") + latency("outputLatency"),
+        )
+    }
+}
+
 impl WebAudioBackend {
+    pub(super) fn monitor(&self) -> WebMonitor {
+        WebMonitor(SendWrapper::new(Rc::downgrade(&self.output)))
+    }
+
+    pub(super) fn set_target(&mut self, frames: usize) -> Option<usize> {
+        if !self.output.valid() {
+            return None;
+        }
+        let mut output = self.output.try_borrow_mut().ok()?;
+        let effective = output.credits.set_target(frames);
+        output.pump(&self.output);
+        Some(effective)
+    }
+
     pub(super) fn startup_error(&self) -> Arc<OnceLock<String>> {
         Arc::clone(&self.startup_error)
     }
@@ -384,10 +434,25 @@ impl Output {
         let Some(sequence) = integer(0).map(|value| value as u64) else {
             return;
         };
-        if message.length() == 2 {
-            if let Some(offset) = integer(1).filter(|&value| value < CHUNK_FRAMES as f64) {
-                self.credits.progress(sequence, offset as usize);
+        if message.length() == 5 {
+            if let (Some(offset), Some(silent), Some(episodes), Some(fill)) =
+                (integer(1), integer(2), integer(3), integer(4))
+            {
+                self.credits.observe_report(
+                    &self.lifecycle,
+                    epoch,
+                    WorkletReport {
+                        sequence,
+                        offset: offset as usize,
+                        underrun_frames: silent as u64,
+                        underrun_count: episodes as u64,
+                        buffered_frames: fill as usize,
+                    },
+                );
             }
+            return;
+        }
+        if message.length() != 3 {
             return;
         }
         let Ok(buffer) = message.get(1).dyn_into::<Float32Array>() else {

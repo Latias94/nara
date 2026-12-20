@@ -121,3 +121,448 @@ fn motor_excludes_both_self_and_requested_collider() {
     app.step_fixed(dt).unwrap();
     assert!((app.world().get::<Transform3d>(actor).unwrap().translation.x - 3.).abs() < 1e-4);
 }
+
+fn walking_motor() -> crate::CharacterMotor3d {
+    crate::CharacterMotor3d::default()
+}
+
+#[test]
+fn crouch_preserves_feet_and_retries_standing_without_a_ceiling_hit() {
+    use crate::{CharacterMotor3d, CharacterPosture, CharacterState3d};
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider3d::Cuboid {
+            half_extents: Vec3::splat(10.0),
+        },
+        Transform3d::from_translation(Vec3::NEG_Y * 10.0),
+    ));
+    world.spawn((
+        Collider3d::Cuboid {
+            half_extents: Vec3::splat(0.7),
+        },
+        Transform3d::from_translation(Vec3::Y * 2.0),
+    ));
+    let mut posture = CharacterPosture::new(2.0, 1.0);
+    posture.speed = Some(5.0);
+    let actor = world
+        .spawn((
+            walking_motor(),
+            posture,
+            Collider3d::CapsuleY {
+                half_height: 0.75,
+                radius: 0.25,
+            },
+            Transform3d::from_translation(Vec3::Y * 1.02 - Vec3::X * 2.0),
+        ))
+        .id();
+    let step = std::time::Duration::from_millis(100);
+    app.step_fixed(step).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CharacterPosture>(actor)
+        .unwrap()
+        .crouching = true;
+    for expected in [0.77, 0.52] {
+        app.step_fixed(step).unwrap();
+        let pose = app
+            .world()
+            .resource::<PhysicsWorld3d>()
+            .body_pose(actor)
+            .unwrap();
+        assert!((pose.translation.y - expected).abs() < 0.001, "{pose:?}");
+        assert!(
+            app.world()
+                .get::<CharacterState3d>(actor)
+                .unwrap()
+                .is_grounded()
+        );
+    }
+    let drive = |app: &mut App, speed| {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<CharacterMotor3d>(actor)
+            .unwrap()
+            .velocity = Vec3::X * speed
+    };
+    drive(&mut app, 20.0);
+    app.step_fixed(step).unwrap();
+    drive(&mut app, 0.0);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CharacterPosture>(actor)
+        .unwrap()
+        .crouching = false;
+    for _ in 0..3 {
+        app.step_fixed(step).unwrap();
+        let world = app.world();
+        assert!(world.get::<CharacterPosture>(actor).unwrap().stand_blocked);
+        let state = world.get::<CharacterState3d>(actor).unwrap();
+        assert!(state.is_grounded() && !state.hit_ceiling());
+        assert!((world.get::<Transform3d>(actor).unwrap().translation.y - 0.52).abs() < 0.001);
+    }
+    drive(&mut app, 20.0);
+    app.step_fixed(step).unwrap();
+    drive(&mut app, 0.0);
+    for _ in 0..2 {
+        app.step_fixed(step).unwrap();
+    }
+    assert!(
+        !app.world()
+            .get::<CharacterPosture>(actor)
+            .unwrap()
+            .stand_blocked
+    );
+    assert!((app.world().get::<Transform3d>(actor).unwrap().translation.y - 1.02).abs() < 0.001);
+}
+
+#[test]
+fn capped_push_after_crouch_replays_from_checkpoint() {
+    use crate::{CharacterMotor3d, CharacterPosture, CharacterPush, CharacterState3d};
+    let simulate = |push: CharacterPush| {
+        let mut app = App::new();
+        app.add_plugin(Physics3dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PhysicsWorld3d>()
+            .set_gravity(Vec3::ZERO)
+            .unwrap();
+        let shape = Collider3d::Cuboid {
+            half_extents: Vec3::splat(0.5),
+        };
+        let actor = world
+            .spawn((
+                walking_motor(),
+                push,
+                CharacterPosture::new(1.0, 0.6),
+                shape.clone(),
+            ))
+            .id();
+        let block = world
+            .spawn((
+                RigidBody3d::Dynamic,
+                shape.clone(),
+                Transform3d::from_translation(Vec3::X * 1.5),
+                Velocity3d::default(),
+            ))
+            .id();
+        let step = std::time::Duration::from_millis(100);
+        app.step_fixed(step).unwrap();
+        let world = app.world_mut().unwrap();
+        let checkpoint = world.resource::<PhysicsWorld3d>().capture_checkpoint();
+        let state = *world.get::<CharacterState3d>(actor).unwrap();
+        let run = |app: &mut App| {
+            let world = app.world_mut().unwrap();
+            world.get_mut::<CharacterPosture>(actor).unwrap().crouching = true;
+            world.get_mut::<CharacterMotor3d>(actor).unwrap().velocity = Vec3::X * 10.0;
+            app.step_fixed(step).unwrap();
+            let world = app.world();
+            (
+                world.resource::<PhysicsWorld3d>().committed_bodies(),
+                *world.get::<Velocity3d>(block).unwrap(),
+                *world.get::<CharacterState3d>(actor).unwrap(),
+            )
+        };
+        let result = run(&mut app);
+        let world = app.world_mut().unwrap();
+        world.entity_mut(actor).insert((
+            walking_motor(),
+            CharacterPosture::new(1.0, 0.6),
+            shape,
+            Transform3d::default(),
+            state,
+        ));
+        world.entity_mut(block).insert((
+            Transform3d::from_translation(Vec3::X * 1.5),
+            Velocity3d::default(),
+        ));
+        world
+            .resource_mut::<PhysicsWorld3d>()
+            .restore_checkpoint(&checkpoint);
+        assert_eq!(result, run(&mut app));
+        result.1.linear.x
+    };
+    let enabled = CharacterPush::default();
+    let speed = simulate(enabled);
+    assert!(speed > 0.1 && speed <= 10.0, "{speed}");
+    assert_eq!(
+        simulate(CharacterPush {
+            push_dynamic_bodies: false,
+            ..enabled
+        }),
+        0.0
+    );
+    assert_eq!(
+        simulate(CharacterPush {
+            max_push_mass: Some(0.5),
+            ..enabled
+        }),
+        0.0
+    );
+    assert!(
+        (simulate(CharacterPush {
+            push_impulse_scale: 0.5,
+            ..enabled
+        }) - speed * 0.5)
+            .abs()
+            < 1e-4
+    );
+}
+
+#[test]
+fn standing_ignores_sensors_and_incompatible_layers() {
+    use crate::{CharacterPosture, CollisionGroups3d, Sensor3d};
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let ceiling = Collider3d::Cuboid {
+        half_extents: Vec3::splat(0.2),
+    };
+    let pose = Transform3d::from_translation(Vec3::Y * 1.1);
+    world.spawn((ceiling.clone(), pose, Sensor3d));
+    world.spawn((ceiling, pose, CollisionGroups3d::new(2, 2)));
+    let actor = world
+        .spawn((
+            walking_motor(),
+            CharacterPosture::new(2.0, 1.0),
+            CollisionGroups3d::new(1, 1),
+            Collider3d::Cuboid {
+                half_extents: Vec3::splat(0.5),
+            },
+        ))
+        .id();
+    for _ in 0..2 {
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    }
+    assert!(
+        !app.world()
+            .get::<CharacterPosture>(actor)
+            .unwrap()
+            .stand_blocked
+    );
+    assert_eq!(
+        app.world().get::<Transform3d>(actor).unwrap().translation.y,
+        0.5
+    );
+}
+
+#[test]
+fn stationary_capsule_and_smooth_large_coordinate_posture_preserve_feet() {
+    use crate::CharacterPosture;
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let dt = std::time::Duration::from_millis(10);
+    let standing = 1.9_f32;
+    let radius = 0.4_f32;
+    let half = standing * 0.5 - radius;
+    let shape = Collider3d::capsule_y(half, radius);
+    let mut posture = CharacterPosture::new(standing, 1.1);
+    posture.speed = Some(1.0);
+    let world = app.world_mut().unwrap();
+    let idle = world
+        .spawn((
+            walking_motor(),
+            shape.clone(),
+            posture,
+            Transform3d::from_translation(Vec3::Y * 0.25),
+        ))
+        .id();
+    let start = 131_072.0;
+    let actor = world
+        .spawn((
+            walking_motor(),
+            shape,
+            posture,
+            Transform3d::from_translation(Vec3::Y * start),
+        ))
+        .id();
+    app.step_fixed(dt).unwrap();
+    for crouching in [true, false, true, false] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<CharacterPosture>(actor)
+            .unwrap()
+            .crouching = crouching;
+        for _ in 0..85 {
+            app.step_fixed(dt).unwrap();
+            let world = app.world();
+            assert_eq!(world.get::<Transform3d>(idle).unwrap().translation.y, 0.25);
+            let Collider3d::CapsuleY { half_height, .. } = world.get::<Collider3d>(actor).unwrap()
+            else {
+                unreachable!()
+            };
+            let expected = (f64::from(start) + f64::from(*half_height) - f64::from(half)) as f32;
+            assert_eq!(
+                world.get::<Transform3d>(actor).unwrap().translation.y,
+                expected
+            );
+        }
+        assert_eq!(
+            app.world().get::<Transform3d>(actor).unwrap().translation.y,
+            if crouching { start - 0.4 } else { start }
+        );
+    }
+}
+
+#[test]
+fn posture_rejects_misaligned_local_y_even_without_height_change() {
+    use crate::{CharacterPosture, CharacterState3d};
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let actor = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            walking_motor(),
+            CharacterPosture::new(2.0, 1.0),
+            Collider3d::capsule_y(0.75, 0.25),
+            crate::ColliderOffset3d(crate::PhysicsPose3d::new(
+                Vec3::ZERO,
+                nara_core::Quat::from_rotation_z(0.2),
+            )),
+        ))
+        .id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(
+        app.world().get::<CharacterState3d>(actor).unwrap().movement,
+        Some(Err(crate::PhysicsError3d::InvalidCharacterPosture))
+    );
+}
+
+fn push_world() -> App {
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+    app
+}
+
+fn sweep_push(physics: &mut PhysicsWorld3d, start: Vec3, motion: Vec3) {
+    let shape = Collider3d::Sphere { radius: 0.25 };
+    let controller = crate::CharacterController3d::new(&shape, Default::default()).unwrap();
+    let pose = crate::PhysicsPose3d {
+        translation: start,
+        ..crate::PhysicsPose3d::IDENTITY
+    };
+    physics
+        .move_character_with_push(
+            &controller,
+            pose,
+            motion,
+            std::time::Duration::from_millis(100),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn platform_carry_alone_pushes_a_dynamic_body() {
+    let mut app = push_world();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        RigidBody3d::KinematicVelocity,
+        Collider3d::Cuboid {
+            half_extents: Vec3::splat(5.0),
+        },
+        Transform3d::from_translation(Vec3::NEG_Y * 5.0),
+        Velocity3d {
+            linear: Vec3::X * 10.0,
+            ..Default::default()
+        },
+    ));
+    let start = Vec3::Y * 0.27;
+    let block = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::Sphere { radius: 0.25 },
+            Transform3d::from_translation(start + Vec3::X),
+        ))
+        .id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+    sweep_push(&mut physics, start, Vec3::ZERO);
+    assert_eq!(physics.pending_pushes.len(), 1);
+    physics.apply_character_pushes();
+    let body = &physics.native.bodies[physics.body_handle(block).unwrap()];
+    let expected = 10.0 / (1.0 + body.mass());
+    assert!(
+        (body.linvel().x - expected).abs() < 0.03,
+        "{:?}",
+        body.linvel()
+    );
+}
+
+#[test]
+fn slide_then_hit_uses_projected_velocity_and_pushes_once() {
+    let mut app = push_world();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider3d::Cuboid {
+            half_extents: Vec3::splat(4.0),
+        },
+        Transform3d::from_translation(Vec3::X * 5.0),
+    ));
+    let block = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::Sphere { radius: 0.25 },
+            Transform3d::from_translation(Vec3::X * 0.45 + Vec3::Y * 1.7),
+        ))
+        .id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+    sweep_push(&mut physics, Vec3::ZERO, (Vec3::X + Vec3::Y) * 2.0);
+    assert_eq!(physics.pending_pushes.len(), 1);
+    physics.apply_character_pushes();
+    let body = &physics.native.bodies[physics.body_handle(block).unwrap()];
+    let velocity = body.linvel();
+    assert!(velocity.x < -1.0 && velocity.y > 1.0, "{velocity:?}");
+    // After sliding up the wall the incident X component is zero.
+    let expected = velocity.normalize().y * 20.0 / (1.0 + body.mass());
+    assert!(
+        (velocity.length() - expected).abs() < 0.04,
+        "{velocity:?}, {expected}"
+    );
+}
+
+#[test]
+fn spinning_obstacle_push_uses_local_witness_across_checkpoint() {
+    let mut app = push_world();
+    let block = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::Cuboid {
+                half_extents: Vec3::splat(0.5),
+            },
+            Transform3d::from_translation(Vec3::X),
+        ))
+        .id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+    sweep_push(&mut physics, Vec3::Y * 0.25, Vec3::X * 0.5);
+    let checkpoint = physics.capture_checkpoint();
+    for spin in [24.0, -24.0, 0.0] {
+        physics.restore_checkpoint(&checkpoint);
+        let handle = physics.body_handle(block).unwrap();
+        let body = &mut physics.native.bodies[handle];
+        body.set_angvel(rapier3d::math::Vector::Z * spin, true);
+        // Moving the body after the query must keep the same lever arm.
+        body.set_translation(body.translation() + rapier3d::math::Vector::Y * 2.0, true);
+        physics.apply_character_pushes();
+        let body = &physics.native.bodies[handle];
+        let expected = (5.0_f32 + 0.25 * spin).max(0.0) / (1.0 + body.mass());
+        assert!(
+            (body.linvel().x - expected).abs() < 0.05,
+            "{spin}, {:?}, {expected}",
+            body.linvel()
+        );
+        assert_eq!(body.angvel(), rapier3d::math::Vector::Z * spin);
+    }
+}

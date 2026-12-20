@@ -118,6 +118,7 @@ pub(crate) fn step_physics(
             }
         }
     }
+    physics.apply_character_pushes();
     physics.reconcile_ecs = false;
     let entries = &physics.bodies;
     physics

@@ -2,6 +2,7 @@
 
 mod area;
 mod body;
+mod character;
 mod collision_filter;
 mod contacts;
 mod interpolation;
@@ -14,8 +15,12 @@ pub use area::{
     submerged_fraction,
 };
 pub use body::{RigidBodyMode, parented_collider_rotation_2d};
+pub use character::{CharacterPosture, CharacterPush};
 pub use collision_filter::{CollisionGroups2d, CollisionGroups3d, CollisionLayerMask};
-pub use contacts::{ContactLifecycle, canonical_entity_pair, drain_contact_transitions};
+pub use contacts::{
+    ContactLifecycle, ContactManifold, ContactPoint, canonical_entity_pair,
+    drain_contact_transitions,
+};
 pub use interpolation::{collect_writeback_candidates, commit_pose, interpolation_weight};
 pub use jumping::{CoyoteTimer, JumpBuffer, JumpTimers};
 pub use provenance::PhysicsProvenance;
@@ -135,7 +140,9 @@ pub fn install_physics_schedule(app: &mut App) -> Result<(), PluginError> {
     if app.world().contains_resource::<SharedPhysicsInstalled>() {
         return Ok(());
     }
-    app.init_resource::<PhysicsInterpolationSettings>()?
+    app.register_fixed_checkpoint::<CharacterPosture>()?
+        .register_fixed_checkpoint::<CharacterPush>()?
+        .init_resource::<PhysicsInterpolationSettings>()?
         .configure_sets(
             CoreStage::FixedUpdate,
             (PhysicsStep::TwoD, PhysicsStep::ThreeD)

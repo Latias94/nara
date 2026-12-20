@@ -53,6 +53,8 @@ pub(super) fn registration_order(key: EntityOrderKey) -> (Option<u32>, EntityOrd
 #[require(nara_app::FixedCheckpointRequirement("PhysicsWorld3d (nara_net/physics-3d)"))]
 pub struct PhysicsWorld3d {
     pub(super) native: PhysicsWorld,
+    pub(super) posture_residuals: EntityHashMap<[f64; 3]>,
+    pub(super) pending_pushes: Vec<crate::character::PendingPush>,
     areas: AreaState,
     bodies: EntityHashMap<BodyEntry>,
     retired_order: EntityHashMap<EntityOrderKey>,

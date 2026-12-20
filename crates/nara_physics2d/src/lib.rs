@@ -91,13 +91,15 @@ pub use dynamics::{
     PhysicsMaterial2d, Velocity2d,
 };
 pub use events::{
-    CollisionEvent2d, ContactEvent2d, ContactForceEvent2d, PhysicsAreaEvent2d, SensorEvent2d,
+    CollisionEvent2d, ContactEvent2d, ContactForceEvent2d, ImpactEvent2d, PhysicsAreaEvent2d,
+    SensorEvent2d,
 };
 pub use joint::{Joint2d, JointKind2d};
 pub use motor::{CharacterMotor2d, CharacterMotorMode2d, CharacterMovement2d, CharacterState2d};
 pub use nara_physics::{
-    CollisionGroups2d, CollisionLayerMask, ContactPair, CoyoteTimer, JumpBuffer, JumpTimers,
-    PhysicsAreaOverrideMode, PhysicsInterpolation, PhysicsInterpolationSettings, RigidBodyMode,
+    CharacterPosture, CharacterPush, CollisionGroups2d, CollisionLayerMask, ContactManifold,
+    ContactPair, ContactPoint, CoyoteTimer, JumpBuffer, JumpTimers, PhysicsAreaOverrideMode,
+    PhysicsInterpolation, PhysicsInterpolationSettings, RigidBodyMode,
 };
 pub use one_way::{OneWayCollider2d, OneWayPassThrough2d};
 pub use platformer::{
@@ -121,11 +123,12 @@ pub use tilemap::{
 pub mod prelude {
     pub use crate::{
         Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMotorMode2d, CharacterMovement,
-        CharacterMovement2d, CharacterState2d, Collider2d, CollisionEvent2d, CollisionGroups2d,
-        CollisionLayerMask, CompoundBox2d, CompoundCollider2d, ContactEvent2d, ContactForceEvent2d,
-        ContactPair, CoyoteTimer, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
-        ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, Joint2d, JointKind2d,
-        JumpBuffer, JumpTimers, LockedAxes2d, MassProperties2d, OneWayCollider2d,
+        CharacterMovement2d, CharacterPosture, CharacterPush, CharacterState2d, Collider2d,
+        CollisionEvent2d, CollisionGroups2d, CollisionLayerMask, CompoundBox2d, CompoundCollider2d,
+        ContactEvent2d, ContactForceEvent2d, ContactManifold, ContactPair, ContactPoint,
+        CoyoteTimer, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
+        ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, ImpactEvent2d, Joint2d,
+        JointKind2d, JumpBuffer, JumpTimers, LockedAxes2d, MassProperties2d, OneWayCollider2d,
         OneWayPassThrough2d, Physics2dConfig, Physics2dPlugin, Physics2dSet, PhysicsArea2d,
         PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsDisablePolicy2d, PhysicsError2d,
         PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d,
@@ -471,6 +474,8 @@ pub enum PhysicsError2d {
     InvalidMargin,
     #[error("the character's up vector must be finite and nonzero")]
     InvalidCharacterUp,
+    #[error("posture requires a valid height range and an upright box or Y capsule")]
+    InvalidCharacterPosture,
     #[error("slope angles must be finite and in [0, pi/2] radians")]
     InvalidSlopeAngle,
     #[error(

@@ -59,6 +59,7 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
     let ongoing = physics.contacts_with(ball);
     assert_eq!(ongoing.len(), 1);
     assert_eq!((ongoing[0].a, ongoing[0].b), (solid_a, solid_b));
+    assert!(physics.contact_manifolds(actor, sensor).is_empty());
     let overlaps = physics.contacts_with(actor);
     assert_eq!(overlaps.len(), 1);
     assert!(overlaps[0].is_sensor && overlaps[0].penetration > 0.0);
@@ -374,4 +375,195 @@ fn sensor_overlap_publishes_only_sensor_edges() {
         assert!(world.resource::<Messages<ContactEvent3d>>().is_empty());
         assert!(world.resource::<Messages<ContactForceEvent3d>>().is_empty());
     }
+}
+
+#[test]
+fn falling_speed_scales_solved_impulse() {
+    use nara_physics3d::{ImpactEvent3d, Velocity3d};
+    let strike = |speed| {
+        let mut app = App::new();
+        app.add_plugin(Physics3dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PhysicsWorld3d>()
+            .enable_per_contact_friction();
+        let floor = world
+            .spawn((
+                Collider3d::Cuboid {
+                    half_extents: Vec3::splat(0.5),
+                },
+                Transform3d::from_xyz(0.0, -0.5, 0.0),
+            ))
+            .id();
+        let ball = world
+            .spawn((
+                RigidBody3d::Dynamic,
+                Collider3d::Sphere { radius: 0.5 },
+                Transform3d::from_xyz(0.0, 0.5, 0.0),
+                Velocity3d {
+                    linear: Vec3::NEG_Y * speed + Vec3::X,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        app.step_fixed(Duration::from_millis(10)).unwrap();
+        let events = app.world().resource::<Messages<ImpactEvent3d>>();
+        let event = *MessageCursor::default().read(events).next().unwrap();
+        assert_eq!((event.a, event.b), pair(floor, ball));
+        assert!(
+            event.normal.dot(if event.a == floor {
+                Vec3::Y
+            } else {
+                Vec3::NEG_Y
+            }) > 0.999
+        );
+        assert!(event.point.y.abs() < 0.05);
+        assert_eq!(event.total_normal_impulse, event.max_normal_impulse);
+        assert!(event.tangent_impulse_is_accumulated && event.total_tangent_impulse > 0.0);
+        event.total_normal_impulse
+    };
+    let slow = strike(2.0);
+    let fast = strike(6.0);
+    assert!(
+        slow > 0.0 && (2.6..3.2).contains(&(fast / slow)),
+        "{slow}, {fast}"
+    );
+}
+
+#[test]
+fn persistent_witnesses_and_solved_loads_replay_then_clear_on_separation() {
+    use nara_physics3d::{ImpactEvent3d, Velocity3d};
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let floor = world
+        .spawn((
+            Collider3d::Cuboid {
+                half_extents: Vec3::splat(0.5),
+            },
+            Transform3d::from_xyz(0.0, -0.5, 0.0),
+        ))
+        .id();
+    let ball = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::Sphere { radius: 0.5 },
+            Transform3d::from_xyz(0.0, 0.5, 0.0),
+            Velocity3d::default(),
+        ))
+        .id();
+    let step = Duration::from_millis(10);
+    for _ in 0..30 {
+        app.step_fixed(step).unwrap();
+    }
+    let world = app.world_mut().unwrap();
+    let pose = *world.get::<Transform3d>(ball).unwrap();
+    let velocity = *world.get::<Velocity3d>(ball).unwrap();
+    world.resource_mut::<Messages<ImpactEvent3d>>().clear();
+    let physics = world.resource::<PhysicsWorld3d>();
+    let checkpoint = physics.capture_checkpoint();
+    let before = physics.contact_manifolds(ball, floor);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].contact_count(), 1);
+    let normal = if before[0].a == floor {
+        Vec3::Y
+    } else {
+        Vec3::NEG_Y
+    };
+    let run = |app: &mut App| {
+        (0..6)
+            .map(|_| {
+                app.step_fixed(step).unwrap();
+                let world = app.world_mut().unwrap();
+                let physics = world.resource::<PhysicsWorld3d>();
+                let patches = physics.contact_manifolds(floor, ball);
+                assert_eq!(patches, physics.contact_manifolds(ball, floor));
+                let patch = &patches[0];
+                assert!(patch.normal.abs_diff_eq(normal, 1e-5));
+                let p = patch.points[0];
+                assert!(
+                    p.distance.abs() < 0.01
+                        && p.world_a.abs_diff_eq(before[0].points[0].world_a, 0.001)
+                );
+                assert!(
+                    (p.local_a.y.abs() - 0.5).abs() < 0.001
+                        && (p.local_b.y.abs() - 0.5).abs() < 0.001
+                );
+                let impulses: Vec<_> = world
+                    .resource_mut::<Messages<ImpactEvent3d>>()
+                    .drain()
+                    .collect();
+                assert!(!impulses.is_empty());
+                (patches, impulses)
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = run(&mut app);
+    let world = app.world_mut().unwrap();
+    world.entity_mut(ball).insert((pose, velocity));
+    world
+        .resource_mut::<PhysicsWorld3d>()
+        .restore_checkpoint(&checkpoint);
+    assert_eq!(
+        world
+            .resource::<PhysicsWorld3d>()
+            .contact_manifolds(floor, ball),
+        before
+    );
+    assert_eq!(run(&mut app), expected);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Velocity3d>(ball)
+        .unwrap()
+        .linear = Vec3::Y * 5.0;
+    for _ in 0..3 {
+        app.step_fixed(step).unwrap();
+    }
+    assert!(
+        app.world()
+            .resource::<PhysicsWorld3d>()
+            .contact_manifolds(floor, ball)
+            .is_empty()
+    );
+}
+
+#[test]
+fn resting_box_reports_multiple_witnesses_and_distinct_peak_impulse() {
+    use nara_physics3d::ImpactEvent3d;
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let floor = world
+        .spawn((
+            Collider3d::Cuboid {
+                half_extents: Vec3::splat(2.0),
+            },
+            Transform3d::from_translation(Vec3::NEG_Y * 2.0),
+        ))
+        .id();
+    let box_entity = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::Cuboid {
+                half_extents: Vec3::splat(0.5),
+            },
+            Transform3d::from_translation(Vec3::Y * 0.5),
+        ))
+        .id();
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    let world = app.world();
+    let patches = world
+        .resource::<PhysicsWorld3d>()
+        .contact_manifolds(box_entity, floor);
+    assert!(patches.iter().map(|m| m.contact_count()).sum::<usize>() >= 2);
+    let mut cursor = MessageCursor::default();
+    let impact = cursor
+        .read(world.resource::<Messages<ImpactEvent3d>>())
+        .next()
+        .unwrap();
+    assert!(
+        impact.total_normal_impulse > impact.max_normal_impulse && impact.max_normal_impulse > 0.0
+    );
+    assert!(impact.total_tangent_impulse.is_finite());
+    assert!(!impact.tangent_impulse_is_accumulated);
 }

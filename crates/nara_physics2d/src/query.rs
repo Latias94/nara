@@ -52,11 +52,13 @@ impl PhysicsQueryFilter2d {
 pub(super) struct SweepFilter {
     pub query: PhysicsQueryFilter2d,
     pub owner: Option<Entity>,
+    pub push: Option<crate::CharacterPush>,
 }
 impl From<PhysicsQueryFilter2d> for SweepFilter {
     fn from(query: PhysicsQueryFilter2d) -> Self {
         Self {
             owner: query.exclude,
+            push: None,
             query,
         }
     }
@@ -557,6 +559,9 @@ impl PhysicsWorld2d {
     ) -> Result<CharacterMovement, PhysicsError2d> {
         let (movement, path) =
             self.sweep_top_down(character, pose, displacement, delta, filter, pass)?;
+        if let Some(push) = path.push.filter(|_| !delta.is_zero()) {
+            self.push_hits(push, &path.hits);
+        }
         self.track_character_passages(character.shape.as_ref(), &path, filter, pass);
         Ok(movement)
     }
@@ -584,6 +589,8 @@ impl PhysicsWorld2d {
         let queries = self.queries(filter.query);
         let include = |_, collider: &rapier2d::prelude::Collider| filter.includes(collider);
         let queries = queries.with_filter(queries.filter.predicate(&include));
+        let mut path = CharacterPath::default();
+        path.push = filter.push;
         Ok((
             sweep_character(
                 &character.controller,
@@ -592,9 +599,9 @@ impl PhysicsWorld2d {
                 &pose,
                 displacement,
                 delta.as_secs_f32(),
-                |_| {},
+                |_, hit| path.hit(hit),
             ),
-            CharacterPath::default(),
+            path,
         ))
     }
 

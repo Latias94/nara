@@ -53,6 +53,8 @@ impl PhysicsWorld3d {
     fn checkpoint_copy(&self) -> Self {
         let Self {
             native,
+            posture_residuals,
+            pending_pushes,
             areas,
             bodies,
             retired_order,
@@ -80,6 +82,8 @@ impl PhysicsWorld3d {
         } = self;
         Self {
             native: clone_native(native),
+            posture_residuals: posture_residuals.clone(),
+            pending_pushes: pending_pushes.clone(),
             areas: areas.clone(),
             bodies: bodies.clone(),
             retired_order: retired_order.clone(),
@@ -173,6 +177,11 @@ impl PhysicsWorld3d {
     /// output, ECS change ticks and scratch allocation order are process-local.
     pub fn encode_solver_state(&self, entities: &[Entity], out: &mut FixedBytes<'_>) {
         out.f32(self.native.integration_parameters.dt);
+        self.encode_pending_pushes(out);
+        out.flag(
+            self.native.integration_parameters.friction_model
+                == rapier3d::dynamics::FrictionModel::Coulomb,
+        );
         out.flag(self.initialized);
         out.len_prefix(self.pending_rebase_contacts.len());
         for (p, started) in &self.pending_rebase_contacts {
@@ -230,6 +239,11 @@ impl PhysicsWorld3d {
                 pose(out, entry.pose.previous);
                 pose(out, entry.pose.current);
                 out.option(entry.pose.character_target, pose);
+                out.option(self.posture_residuals.get(&e), |out, residual| {
+                    for &axis in residual {
+                        out.f64(axis);
+                    }
+                });
                 out.flag(entry.pose.snap);
                 out.u64(entry.pose.tick);
                 out.option(entry.parented_position.as_ref(), |o, p| {

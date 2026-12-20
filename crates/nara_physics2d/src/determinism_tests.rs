@@ -214,3 +214,505 @@ fn motor_excludes_both_self_and_requested_collider() {
     app.step_fixed(dt).unwrap();
     assert!((app.world().get::<Transform2d>(actor).unwrap().translation.x - 3.).abs() < 1e-4);
 }
+
+fn walking_motor() -> crate::CharacterMotor2d {
+    crate::CharacterMotor2d::default().with_mode(crate::CharacterMotorMode2d::Platformer(
+        crate::PlatformerConfig::default(),
+    ))
+}
+
+#[test]
+fn crouch_preserves_feet_and_retries_standing_without_a_ceiling_hit() {
+    use crate::{CharacterMotor2d, CharacterPosture, CharacterState2d};
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::splat(10.0),
+        },
+        Transform2d::from_translation(Vec2::NEG_Y * 10.0),
+    ));
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::splat(0.7),
+        },
+        Transform2d::from_translation(Vec2::Y * 2.0),
+    ));
+    let mut posture = CharacterPosture::new(2.0, 1.0);
+    posture.speed = Some(5.0);
+    let actor = world
+        .spawn((
+            walking_motor(),
+            posture,
+            Collider2d::CapsuleY {
+                half_height: 0.75,
+                radius: 0.25,
+            },
+            Transform2d::from_translation(Vec2::Y * 1.02 - Vec2::X * 2.0),
+        ))
+        .id();
+    let step = std::time::Duration::from_millis(100);
+    app.step_fixed(step).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CharacterPosture>(actor)
+        .unwrap()
+        .crouching = true;
+    for expected in [0.77, 0.52] {
+        app.step_fixed(step).unwrap();
+        let pose = app
+            .world()
+            .resource::<PhysicsWorld2d>()
+            .body_pose(actor)
+            .unwrap();
+        assert!((pose.translation.y - expected).abs() < 0.001, "{pose:?}");
+        assert!(
+            app.world()
+                .get::<CharacterState2d>(actor)
+                .unwrap()
+                .is_grounded()
+        );
+    }
+    let drive = |app: &mut App, speed| {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<CharacterMotor2d>(actor)
+            .unwrap()
+            .velocity = Vec2::X * speed
+    };
+    drive(&mut app, 20.0);
+    app.step_fixed(step).unwrap();
+    drive(&mut app, 0.0);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CharacterPosture>(actor)
+        .unwrap()
+        .crouching = false;
+    for _ in 0..3 {
+        app.step_fixed(step).unwrap();
+        let world = app.world();
+        assert!(world.get::<CharacterPosture>(actor).unwrap().stand_blocked);
+        let state = world.get::<CharacterState2d>(actor).unwrap();
+        assert!(state.is_grounded() && !state.hit_ceiling());
+        assert!((world.get::<Transform2d>(actor).unwrap().translation.y - 0.52).abs() < 0.001);
+    }
+    drive(&mut app, 20.0);
+    app.step_fixed(step).unwrap();
+    drive(&mut app, 0.0);
+    for _ in 0..2 {
+        app.step_fixed(step).unwrap();
+    }
+    assert!(
+        !app.world()
+            .get::<CharacterPosture>(actor)
+            .unwrap()
+            .stand_blocked
+    );
+    assert!((app.world().get::<Transform2d>(actor).unwrap().translation.y - 1.02).abs() < 0.001);
+}
+
+#[test]
+fn capped_push_after_crouch_replays_from_checkpoint() {
+    use crate::{CharacterMotor2d, CharacterPosture, CharacterPush, CharacterState2d};
+    let simulate = |push: CharacterPush| {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PhysicsWorld2d>()
+            .set_gravity(Vec2::ZERO)
+            .unwrap();
+        let shape = Collider2d::Box {
+            half_extents: Vec2::splat(0.5),
+        };
+        let actor = world
+            .spawn((
+                walking_motor(),
+                push,
+                CharacterPosture::new(1.0, 0.6),
+                shape.clone(),
+            ))
+            .id();
+        let block = world
+            .spawn((
+                RigidBody2d::Dynamic,
+                shape.clone(),
+                Transform2d::from_translation(Vec2::X * 1.5),
+                Velocity2d::default(),
+            ))
+            .id();
+        let step = std::time::Duration::from_millis(100);
+        app.step_fixed(step).unwrap();
+        let world = app.world_mut().unwrap();
+        let checkpoint = world.resource::<PhysicsWorld2d>().capture_checkpoint();
+        let state = *world.get::<CharacterState2d>(actor).unwrap();
+        let run = |app: &mut App| {
+            let world = app.world_mut().unwrap();
+            world.get_mut::<CharacterPosture>(actor).unwrap().crouching = true;
+            world.get_mut::<CharacterMotor2d>(actor).unwrap().velocity = Vec2::X * 10.0;
+            app.step_fixed(step).unwrap();
+            let world = app.world();
+            (
+                world.resource::<PhysicsWorld2d>().committed_bodies(),
+                *world.get::<Velocity2d>(block).unwrap(),
+                *world.get::<CharacterState2d>(actor).unwrap(),
+            )
+        };
+        let result = run(&mut app);
+        let world = app.world_mut().unwrap();
+        world.entity_mut(actor).insert((
+            walking_motor(),
+            CharacterPosture::new(1.0, 0.6),
+            shape,
+            Transform2d::default(),
+            state,
+        ));
+        world.entity_mut(block).insert((
+            Transform2d::from_translation(Vec2::X * 1.5),
+            Velocity2d::default(),
+        ));
+        world
+            .resource_mut::<PhysicsWorld2d>()
+            .restore_checkpoint(&checkpoint);
+        assert_eq!(result, run(&mut app));
+        result.1.linear.x
+    };
+    let enabled = CharacterPush::default();
+    let speed = simulate(enabled);
+    assert!(speed > 0.1 && speed <= 10.0, "{speed}");
+    assert_eq!(
+        simulate(CharacterPush {
+            push_dynamic_bodies: false,
+            ..enabled
+        }),
+        0.0
+    );
+    assert_eq!(
+        simulate(CharacterPush {
+            max_push_mass: Some(0.5),
+            ..enabled
+        }),
+        0.0
+    );
+    assert!(
+        (simulate(CharacterPush {
+            push_impulse_scale: 0.5,
+            ..enabled
+        }) - speed * 0.5)
+            .abs()
+            < 1e-4
+    );
+}
+
+#[test]
+fn standing_ignores_sensors_and_incompatible_layers() {
+    use crate::{CharacterPosture, CollisionGroups2d, Sensor2d};
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let ceiling = Collider2d::Box {
+        half_extents: Vec2::splat(0.2),
+    };
+    let pose = Transform2d::from_translation(Vec2::Y * 1.1);
+    world.spawn((ceiling.clone(), pose, Sensor2d));
+    world.spawn((ceiling, pose, CollisionGroups2d::new(2, 2)));
+    let actor = world
+        .spawn((
+            walking_motor(),
+            CharacterPosture::new(2.0, 1.0),
+            CollisionGroups2d::new(1, 1),
+            Collider2d::Box {
+                half_extents: Vec2::splat(0.5),
+            },
+        ))
+        .id();
+    for _ in 0..2 {
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    }
+    assert!(
+        !app.world()
+            .get::<CharacterPosture>(actor)
+            .unwrap()
+            .stand_blocked
+    );
+    assert_eq!(
+        app.world().get::<Transform2d>(actor).unwrap().translation.y,
+        0.5
+    );
+}
+
+#[test]
+fn stationary_capsule_and_smooth_large_coordinate_posture_preserve_feet() {
+    use crate::CharacterPosture;
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let dt = std::time::Duration::from_millis(10);
+    let standing = 1.9_f32;
+    let radius = 0.4_f32;
+    let half = standing * 0.5 - radius;
+    let shape = Collider2d::capsule_y(half, radius);
+    let mut posture = CharacterPosture::new(standing, 1.1);
+    posture.speed = Some(1.0);
+    let world = app.world_mut().unwrap();
+    let idle = world
+        .spawn((
+            walking_motor(),
+            shape.clone(),
+            posture,
+            Transform2d::from_translation(Vec2::Y * 0.25),
+        ))
+        .id();
+    let start = 131_072.0;
+    let actor = world
+        .spawn((
+            walking_motor(),
+            shape,
+            posture,
+            Transform2d::from_translation(Vec2::Y * start),
+        ))
+        .id();
+    app.step_fixed(dt).unwrap();
+    for crouching in [true, false, true, false] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<CharacterPosture>(actor)
+            .unwrap()
+            .crouching = crouching;
+        for _ in 0..85 {
+            app.step_fixed(dt).unwrap();
+            let world = app.world();
+            assert_eq!(world.get::<Transform2d>(idle).unwrap().translation.y, 0.25);
+            let Collider2d::CapsuleY { half_height, .. } = world.get::<Collider2d>(actor).unwrap()
+            else {
+                unreachable!()
+            };
+            let expected = (f64::from(start) + f64::from(*half_height) - f64::from(half)) as f32;
+            assert_eq!(
+                world.get::<Transform2d>(actor).unwrap().translation.y,
+                expected
+            );
+        }
+        assert_eq!(
+            app.world().get::<Transform2d>(actor).unwrap().translation.y,
+            if crouching { start - 0.4 } else { start }
+        );
+    }
+}
+
+#[test]
+fn posture_rejects_misaligned_local_y_even_without_height_change() {
+    use crate::{CharacterPosture, CharacterState2d};
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let actor = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            walking_motor(),
+            CharacterPosture::new(2.0, 1.0),
+            Collider2d::capsule_y(0.75, 0.25),
+            Transform2d {
+                rotation: 0.2,
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(
+        app.world().get::<CharacterState2d>(actor).unwrap().movement,
+        Some(Err(crate::PhysicsError2d::InvalidCharacterPosture))
+    );
+}
+
+fn push_world() -> App {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld2d>()
+        .set_gravity(Vec2::ZERO)
+        .unwrap();
+    app
+}
+
+fn sweep_push(physics: &mut PhysicsWorld2d, start: Vec2, motion: Vec2) {
+    let shape = Collider2d::Circle { radius: 0.25 };
+    let controller = crate::PlatformerCharacter::new(shape, Default::default()).unwrap();
+    let pose = crate::PhysicsPose2d {
+        translation: start,
+        ..crate::PhysicsPose2d::IDENTITY
+    };
+    physics
+        .move_platformer_and_push(
+            &controller,
+            pose,
+            motion,
+            std::time::Duration::from_millis(100),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn platform_carry_alone_pushes_a_dynamic_body() {
+    let mut app = push_world();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        RigidBody2d::KinematicVelocity,
+        Collider2d::Box {
+            half_extents: Vec2::splat(5.0),
+        },
+        Transform2d::from_translation(Vec2::NEG_Y * 5.0),
+        Velocity2d {
+            linear: Vec2::X * 10.0,
+            ..Default::default()
+        },
+    ));
+    let start = Vec2::Y * 0.27;
+    let block = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::Circle { radius: 0.25 },
+            Transform2d::from_translation(start + Vec2::X),
+        ))
+        .id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    sweep_push(&mut physics, start, Vec2::ZERO);
+    assert_eq!(physics.pending_pushes.len(), 1);
+    physics.apply_character_pushes();
+    let body = &physics.native.bodies[physics.body_handle(block).unwrap()];
+    let expected = 10.0 / (1.0 + body.mass());
+    assert!(
+        (body.linvel().x - expected).abs() < 0.03,
+        "{:?}",
+        body.linvel()
+    );
+}
+
+#[test]
+fn slide_then_hit_uses_projected_velocity_and_pushes_once() {
+    let mut app = push_world();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::splat(4.0),
+        },
+        Transform2d::from_translation(Vec2::X * 5.0),
+    ));
+    let block = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::Circle { radius: 0.25 },
+            Transform2d::from_translation(Vec2::X * 0.45 + Vec2::Y * 1.7),
+        ))
+        .id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    sweep_push(&mut physics, Vec2::ZERO, (Vec2::X + Vec2::Y) * 2.0);
+    assert_eq!(physics.pending_pushes.len(), 1);
+    physics.apply_character_pushes();
+    let body = &physics.native.bodies[physics.body_handle(block).unwrap()];
+    let velocity = body.linvel();
+    assert!(velocity.x < -1.0 && velocity.y > 1.0, "{velocity:?}");
+    // After sliding up the wall the incident X component is zero.
+    let expected = velocity.normalize().y * 20.0 / (1.0 + body.mass());
+    assert!(
+        (velocity.length() - expected).abs() < 0.04,
+        "{velocity:?}, {expected}"
+    );
+}
+
+#[test]
+fn spinning_obstacle_push_uses_local_witness_across_checkpoint() {
+    let mut app = push_world();
+    let block = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::Box {
+                half_extents: Vec2::splat(0.5),
+            },
+            Transform2d::from_translation(Vec2::X),
+        ))
+        .id();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    sweep_push(&mut physics, Vec2::Y * 0.25, Vec2::X * 0.5);
+    let checkpoint = physics.capture_checkpoint();
+    for spin in [24.0, -24.0, 0.0] {
+        physics.restore_checkpoint(&checkpoint);
+        let handle = physics.body_handle(block).unwrap();
+        let body = &mut physics.native.bodies[handle];
+        body.set_angvel(spin, true);
+        // Moving the body after the query must keep the same lever arm.
+        body.set_translation(body.translation() + rapier2d::math::Vector::Y * 2.0, true);
+        physics.apply_character_pushes();
+        let body = &physics.native.bodies[handle];
+        let expected = (5.0_f32 + 0.25 * spin).max(0.0) / (1.0 + body.mass());
+        assert!(
+            (body.linvel().x - expected).abs() < 0.05,
+            "{spin}, {:?}, {expected}",
+            body.linvel()
+        );
+        assert_eq!(body.angvel(), spin);
+    }
+}
+
+#[test]
+fn standing_through_one_way_respects_facing_and_pass_requests() {
+    use crate::{CharacterPosture, OneWayCollider2d, OneWayPassThrough2d};
+    for (normal, timed, named, blocked) in [
+        (Vec2::Y, false, false, false),
+        (Vec2::NEG_Y, false, false, true),
+        (Vec2::NEG_Y, true, false, false),
+        (Vec2::NEG_Y, false, true, false),
+    ] {
+        let mut app = push_world();
+        let world = app.world_mut().unwrap();
+        let platform = world
+            .spawn((
+                Collider2d::Box {
+                    half_extents: Vec2::splat(0.15),
+                },
+                OneWayCollider2d {
+                    normal,
+                    ..Default::default()
+                },
+                Transform2d::from_xy(0.0, 1.15),
+            ))
+            .id();
+        let mut posture = CharacterPosture::new(2.0, 1.0);
+        posture.crouching = true;
+        let actor = world
+            .spawn((
+                walking_motor(),
+                posture,
+                Collider2d::Box {
+                    half_extents: Vec2::splat(0.5),
+                },
+            ))
+            .id();
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        let world = app.world_mut().unwrap();
+        world.get_mut::<CharacterPosture>(actor).unwrap().crouching = false;
+        world.entity_mut(actor).insert(OneWayPassThrough2d {
+            remaining_seconds: if timed { 1.0 } else { 0.0 },
+            ignored_platforms: if named { vec![platform] } else { vec![] },
+        });
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        let world = app.world();
+        assert_eq!(
+            world.get::<CharacterPosture>(actor).unwrap().stand_blocked,
+            blocked,
+            "{normal:?} {timed} {named}"
+        );
+        assert_eq!(
+            world.get::<Transform2d>(actor).unwrap().translation.y,
+            if blocked { 0.0 } else { 0.5 }
+        );
+    }
+}

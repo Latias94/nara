@@ -71,6 +71,21 @@ pub struct ContactEvent2d {
     pub started: bool,
 }
 
+/// Positive solved impulse for one pair and solver substep, including resting loads.
+/// Ordered by identity, then by substep within each pair. The point is the midpoint of
+/// the strongest contact and its world normal points from a to b. Impulses are in
+/// mass times scene units per second. Tangential magnitudes sum without cancellation.
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
+pub struct ImpactEvent2d {
+    pub a: Entity,
+    pub b: Entity,
+    pub point: Vec2,
+    pub normal: Vec2,
+    pub total_normal_impulse: f32,
+    pub max_normal_impulse: f32,
+    pub total_tangent_impulse: f32,
+}
+
 /// Solver forces on a fixed tick. Vectors point from `a` toward `b` in identity order.
 #[derive(Message, Clone, Copy, Debug, PartialEq)]
 pub struct ContactForceEvent2d {
@@ -96,6 +111,7 @@ pub(crate) fn install_messages(app: &mut App) -> Result<(), PluginError> {
         .add_rollback_message::<SensorEvent2d>()?
         .add_rollback_message::<ContactEvent2d>()?
         .add_rollback_message::<ContactForceEvent2d>()?
+        .add_rollback_message::<ImpactEvent2d>()?
         .add_rollback_message::<PhysicsAreaEvent2d>()?;
     Ok(())
 }
@@ -105,6 +121,7 @@ pub(crate) struct PhysicsMessages2d<'w> {
     collisions: ResMut<'w, Messages<CollisionEvent2d>>,
     sensors: ResMut<'w, Messages<SensorEvent2d>>,
     contacts: ResMut<'w, Messages<ContactEvent2d>>,
+    pub(crate) impacts: ResMut<'w, Messages<ImpactEvent2d>>,
     pub(crate) forces: ResMut<'w, Messages<ContactForceEvent2d>>,
     pub(crate) areas: ResMut<'w, Messages<PhysicsAreaEvent2d>>,
 }

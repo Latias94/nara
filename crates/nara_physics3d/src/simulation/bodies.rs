@@ -366,6 +366,7 @@ impl PhysicsWorld3d {
     }
 
     pub(super) fn retire(&mut self, entity: Entity) {
+        self.posture_residuals.remove(&entity);
         self.velocity_kinematics.remove(&entity);
         if let Some(entry) = self.bodies.remove(&entity) {
             self.retired_order.insert(entity, entry.order);

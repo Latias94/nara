@@ -73,6 +73,26 @@ pub struct ContactEvent3d {
     pub started: bool,
 }
 
+/// Positive solved impulse for one pair and solver substep, including resting loads.
+/// Ordered by identity, then by substep within each pair. The point is the midpoint of
+/// the strongest contact and its world normal points from a to b. Impulses are in
+/// mass times scene units per second. Tangential magnitudes sum without cancellation.
+/// Live messages follow the floating origin. Committed logs retain the basis at commit.
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
+pub struct ImpactEvent3d {
+    pub a: Entity,
+    pub b: Entity,
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub total_normal_impulse: f32,
+    pub max_normal_impulse: f32,
+    /// Sum of solved friction magnitudes across the pair. The default grouped solver
+    /// retains the final solver iteration only. For the full step, call
+    /// [`crate::PhysicsWorld3d::enable_per_contact_friction`] before stepping.
+    pub total_tangent_impulse: f32,
+    pub tangent_impulse_is_accumulated: bool,
+}
+
 /// Solver forces on a fixed tick. Vectors point from `a` toward `b` in identity order.
 #[derive(Message, Clone, Copy, Debug, PartialEq)]
 pub struct ContactForceEvent3d {
@@ -98,6 +118,7 @@ pub(crate) fn install_messages(app: &mut App) -> Result<(), PluginError> {
         .add_rollback_message::<SensorEvent3d>()?
         .add_rollback_message::<ContactEvent3d>()?
         .add_rollback_message::<ContactForceEvent3d>()?
+        .add_rollback_message::<ImpactEvent3d>()?
         .add_rollback_message::<PhysicsAreaEvent3d>()?;
     Ok(())
 }
@@ -107,6 +128,7 @@ pub(crate) struct PhysicsMessages3d<'w> {
     collisions: ResMut<'w, Messages<CollisionEvent3d>>,
     sensors: ResMut<'w, Messages<SensorEvent3d>>,
     contacts: ResMut<'w, Messages<ContactEvent3d>>,
+    pub(crate) impacts: ResMut<'w, Messages<ImpactEvent3d>>,
     pub(crate) forces: ResMut<'w, Messages<ContactForceEvent3d>>,
     pub(crate) areas: ResMut<'w, Messages<PhysicsAreaEvent3d>>,
 }

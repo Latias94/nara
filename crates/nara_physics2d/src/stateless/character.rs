@@ -76,7 +76,7 @@ impl StatelessTopDownCharacter {
             &pose,
             desired,
             seconds,
-            |_| {},
+            |_, _| {},
         ))
     }
 

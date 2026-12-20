@@ -698,3 +698,180 @@ fn credits_reuse_slots_and_replay_only_unacknowledged_pcm_without_remixing() {
             <= (PCM_CHUNKS * CHUNK_FRAMES) as u64
     );
 }
+
+#[test]
+fn worklet_reports_track_fill_latency_starvation_and_reject_retired_epochs() {
+    use crate::{AudioBackendDiagnostics, AudioOutput};
+    let mut life = AudioLifecycle::new();
+    let epoch = ready(&mut life);
+    let mut credits = PcmCredits::new();
+    let base = AudioBackendDiagnostics::new(AudioOutput::Device, 48_000, 1024);
+    let initial = credits.snapshot(base, ContextState::Suspended, false, 0.0);
+    assert_eq!(initial.context_state, Some(ContextState::Suspended));
+    assert_eq!(initial.target_buffer_frames, 12_288);
+    assert_eq!(initial.estimated_output_latency_ms, None);
+    credits.next(|_| {}).unwrap();
+    credits.mark_sent();
+    let report = WorkletReport {
+        sequence: 0,
+        offset: 544,
+        buffered_frames: 480,
+        ..Default::default()
+    };
+    credits.observe_report(&life, epoch, report);
+    let playing = credits.snapshot(base, ContextState::Running, true, 0.005);
+    assert!(playing.worklet_active);
+    assert_eq!(playing.buffered_frames, 480);
+    assert!((playing.estimated_output_latency_ms.unwrap() - 15.0).abs() < 1e-6);
+    assert!(credits.acknowledge(0));
+    let empty = WorkletReport {
+        sequence: 1,
+        underrun_count: 1,
+        underrun_frames: 128,
+        ..Default::default()
+    };
+    credits.observe_report(&life, epoch, empty);
+    credits.observe_report(&life, epoch, report);
+    let silent = credits.snapshot(base, ContextState::Running, true, 0.005);
+    assert_eq!(
+        (
+            silent.underrun_count,
+            silent.underrun_frames,
+            silent.buffered_frames
+        ),
+        (1, 128, 0)
+    );
+    assert_eq!(silent.estimated_output_latency_ms, Some(5.0));
+    assert!(life.failed(epoch, 100.0).is_some());
+    assert!(life.close_finished(epoch, true));
+    let Some(GestureAction::Open(next)) = life.gesture(true, 101.0, 1024, false) else {
+        panic!("expected a fresh context")
+    };
+    assert!(life.attach(next, ContextState::Running));
+    credits.begin_epoch();
+    credits.observe_report(&life, epoch, empty);
+    let fresh = credits.snapshot(base, ContextState::Running, true, 0.0);
+    assert_eq!((fresh.underrun_count, fresh.underrun_frames), (0, 0));
+    assert_eq!(credits.consumed_frames(), 1024);
+}
+
+#[test]
+fn watermark_clamps_and_drains_without_dropping_credits() {
+    let mut credits = PcmCredits::new();
+    assert_eq!(credits.set_target(usize::MAX), 12_288);
+    assert_eq!(credits.set_target(4097), 5120);
+    for _ in 0..5 {
+        credits.next(|_| {}).unwrap();
+        credits.mark_sent();
+    }
+    assert_eq!(credits.set_target(0), 4096);
+    assert!(credits.next(|_| unreachable!()).is_none());
+    assert!(credits.acknowledge(0));
+    assert!(credits.next(|_| unreachable!()).is_none());
+    assert!(credits.acknowledge(1));
+    assert_eq!(credits.next(|_| {}).unwrap().0, 5);
+    credits.begin_epoch();
+    assert_eq!(credits.target_chunks, 4);
+}
+
+#[test]
+fn mock_health_counts_rendered_frames_without_claiming_device_timing() {
+    let mut mixer = crate::AudioMixer::mock().unwrap();
+    let initial = mixer.backend_diagnostics();
+    assert_eq!(initial.output, crate::AudioOutput::Mock);
+    assert_eq!(initial.sample_rate, 48_000);
+    assert_eq!(initial.rendered_frames, 0);
+    assert_eq!(initial.context_state, None);
+    assert!(!initial.worklet_active);
+    assert_eq!(initial.estimated_output_latency_ms, None);
+    assert_eq!(mixer.set_web_target_buffer_frames(4096), None);
+    mixer.advance_mock(std::time::Duration::from_millis(10));
+    let current = mixer.backend_diagnostics();
+    assert_eq!(current.rendered_frames, 480);
+    assert_eq!(current.underrun_count, 0);
+}
+
+#[test]
+fn first_empty_report_after_mid_chunk_rebuild_preserves_replay_offset_and_credit() {
+    let mut lifecycle = AudioLifecycle::new();
+    let old = ready(&mut lifecycle);
+    let mut credits = PcmCredits::new();
+    credits.next(|_| {}).unwrap();
+    credits.mark_sent();
+    credits.progress(0, 379);
+    lifecycle.failed(old, 10.0).unwrap();
+    assert!(lifecycle.close_finished(old, true));
+    let Some(GestureAction::Open(epoch)) = lifecycle.gesture(true, 11.0, 379, false) else {
+        panic!()
+    };
+    assert!(lifecycle.attach(epoch, ContextState::Running));
+    credits.begin_epoch();
+    let empty = WorkletReport {
+        underrun_count: 1,
+        underrun_frames: 128,
+        ..Default::default()
+    };
+    credits.observe_report(&lifecycle, old, empty);
+    assert!(credits.report.is_none());
+    credits.observe_report(&lifecycle, epoch, empty);
+    assert_eq!(credits.report.unwrap().underrun_count, 1);
+    assert_eq!(credits.consumed_frames(), 379);
+    assert!(!credits.in_flight());
+    assert!(!credits.acknowledge(0));
+    assert_eq!(credits.next(|_| unreachable!()).unwrap().1, 379);
+    credits.mark_sent();
+    credits.observe_report(
+        &lifecycle,
+        epoch,
+        WorkletReport {
+            underrun_frames: 256,
+            ..empty
+        },
+    );
+    assert_eq!(credits.report.unwrap().underrun_frames, 128);
+    credits.observe_report(
+        &lifecycle,
+        epoch,
+        WorkletReport {
+            offset: 512,
+            buffered_frames: 512,
+            ..empty
+        },
+    );
+    assert_eq!(credits.consumed_frames(), 512);
+    assert!(credits.acknowledge(0));
+}
+
+#[test]
+fn retired_worklet_exposes_no_stale_counters_or_queue_latency() {
+    let mut lifecycle = AudioLifecycle::new();
+    let epoch = ready(&mut lifecycle);
+    let mut credits = PcmCredits::new();
+    credits.observe_report(
+        &lifecycle,
+        epoch,
+        WorkletReport {
+            underrun_count: 2,
+            underrun_frames: 256,
+            ..Default::default()
+        },
+    );
+    let base = crate::AudioBackendDiagnostics::new(crate::AudioOutput::Device, 48000, 0);
+    assert_eq!(
+        credits
+            .snapshot(base, ContextState::Running, true, 0.0)
+            .underrun_count,
+        2
+    );
+    lifecycle.failed(epoch, 10.0).unwrap();
+    let retired = credits.snapshot(base, ContextState::Closed, false, 0.0);
+    assert_eq!(
+        (
+            retired.underrun_count,
+            retired.underrun_frames,
+            retired.buffered_frames
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(retired.estimated_output_latency_ms, None);
+}

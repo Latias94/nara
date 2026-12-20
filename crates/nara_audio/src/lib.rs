@@ -39,6 +39,7 @@ mod stream;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod test_allocations;
 
+pub use backend::{AudioBackendDiagnostics, AudioContextState};
 #[cfg(feature = "authoring")]
 pub use clip::register_audio_importer;
 pub use clip::{
@@ -88,16 +89,17 @@ pub mod prelude {
     pub use crate::AudioOcclusion3dPlugin;
     pub use crate::AudioOcclusionProbe3d;
     pub use crate::{
-        AttenuationModel, AudioAttenuation, AudioBusId, AudioBusMeter, AudioBusSettings, AudioClip,
-        AudioClipBank, AudioClipError, AudioClipSource, AudioClockMode, AudioCodec, AudioCone3d,
-        AudioDopplerSettings, AudioError, AudioFinished, AudioListener2d, AudioListener3d,
-        AudioMixAsset, AudioMixer, AudioOcclusion, AudioOcclusion3d, AudioPlayback, AudioPlayer,
-        AudioPlugin, AudioReverbZone3d, AudioSendId, AudioStream, AudioStreamError,
-        AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback, AudioStreamPlayer,
-        AudioStreamSettings, AudioVelocity3d, AudioVoiceBudget, AudioVoiceDiagnostics,
-        BeatQuantize, BusDucking, BusEffectConfig, LookaheadLimiterSettings, MusicClock, MusicDeck,
-        MusicError, MusicStateMix, MusicStemSpec, OneShot, OneShotOptions, PlaybackState,
-        ReverbSendConfig, SpatialAudio2d, SpatialAudio3d, StreamPlayback, VoiceVirtualization,
+        AttenuationModel, AudioAttenuation, AudioBackendDiagnostics, AudioBusId, AudioBusMeter,
+        AudioBusSettings, AudioClip, AudioClipBank, AudioClipError, AudioClipSource,
+        AudioClockMode, AudioCodec, AudioCone3d, AudioContextState, AudioDopplerSettings,
+        AudioError, AudioFinished, AudioListener2d, AudioListener3d, AudioMixAsset, AudioMixer,
+        AudioOcclusion, AudioOcclusion3d, AudioPlayback, AudioPlayer, AudioPlugin,
+        AudioReverbZone3d, AudioSendId, AudioStream, AudioStreamError, AudioStreamFormat,
+        AudioStreamOptions, AudioStreamPlayback, AudioStreamPlayer, AudioStreamSettings,
+        AudioVelocity3d, AudioVoiceBudget, AudioVoiceDiagnostics, BeatQuantize, BusDucking,
+        BusEffectConfig, LookaheadLimiterSettings, MusicClock, MusicDeck, MusicError,
+        MusicStateMix, MusicStemSpec, OneShot, OneShotOptions, PlaybackState, ReverbSendConfig,
+        SpatialAudio2d, SpatialAudio3d, StreamPlayback, VoiceVirtualization,
     };
     #[cfg(feature = "authoring")]
     pub use crate::{

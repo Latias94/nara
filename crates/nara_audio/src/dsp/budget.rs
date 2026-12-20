@@ -22,6 +22,7 @@ pub(crate) struct DspBudget(Arc<BudgetState>);
 
 struct BudgetState {
     format: AtomicU64,
+    rendered_frames: AtomicU64,
     bytes: AtomicUsize,
 }
 
@@ -29,8 +30,19 @@ impl DspBudget {
     pub(crate) fn new(fixed_bytes: usize) -> Self {
         Self(Arc::new(BudgetState {
             format: AtomicU64::new(0),
+            rendered_frames: AtomicU64::new(0),
             bytes: AtomicUsize::new(fixed_bytes),
         }))
+    }
+
+    pub(super) fn record_frames(&self, frames: usize) {
+        self.0
+            .rendered_frames
+            .fetch_add(frames as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rendered_frames(&self) -> u64 {
+        self.0.rendered_frames.load(Ordering::Relaxed)
     }
 
     pub(crate) fn format(&self) -> DspFormat {

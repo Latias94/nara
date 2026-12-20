@@ -25,6 +25,56 @@ mod web_state;
 #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
 use web::WebAudioBackend as DeviceBackend;
 
+/// Browser context lifecycle. Native and mock mixers have no browser context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioContextState {
+    #[default]
+    Suspended,
+    Running,
+    Interrupted,
+    Closed,
+}
+
+/// Snapshot available from the audio mixer on every target. Queue and underrun fields
+/// are zero where no worklet is present. Native device queue timing is unavailable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioBackendDiagnostics {
+    pub output: AudioOutput,
+    pub sample_rate: u32,
+    /// Stereo frames mixed since startup, including PCM rendered ahead of playback.
+    pub rendered_frames: u64,
+    pub context_state: Option<AudioContextState>,
+    /// A worklet node is connected, including while the context is suspended.
+    pub worklet_active: bool,
+    /// Contiguous silence episodes and silent frames since this worklet was attached.
+    /// A prolonged stall reports once, then refreshes counters when PCM resumes.
+    pub underrun_count: u64,
+    pub underrun_frames: u64,
+    /// Last reported worklet ring fill, excluding in-transit chunks.
+    pub buffered_frames: usize,
+    /// High watermark for outstanding PCM, including in-transit chunks.
+    pub target_buffer_frames: usize,
+    /// Worklet fill plus available browser base and device latency estimates.
+    pub estimated_output_latency_ms: Option<f64>,
+}
+
+impl AudioBackendDiagnostics {
+    pub(super) fn new(output: AudioOutput, sample_rate: u32, rendered_frames: u64) -> Self {
+        Self {
+            output,
+            sample_rate,
+            rendered_frames,
+            context_state: None,
+            worklet_active: false,
+            underrun_count: 0,
+            underrun_frames: 0,
+            buffered_frames: 0,
+            target_buffer_frames: 0,
+            estimated_output_latency_ms: None,
+        }
+    }
+}
+
 pub(super) enum OutputBackend {
     #[cfg(all(
         feature = "device",
@@ -37,6 +87,8 @@ pub(super) enum OutputBackend {
         manager: Box<AudioManager<DeviceBackend>>,
         #[cfg(target_family = "wasm")]
         startup_error: Arc<OnceLock<String>>,
+        #[cfg(target_family = "wasm")]
+        monitor: web::WebMonitor,
     },
     Mock(Box<AudioManager<MockBackend>>),
     #[cfg(test)]
@@ -59,6 +111,8 @@ impl OutputBackend {
         Ok(Self::Device {
             #[cfg(target_family = "wasm")]
             startup_error: manager.backend_mut().startup_error(),
+            #[cfg(target_family = "wasm")]
+            monitor: manager.backend_mut().monitor(),
             manager: Box::new(manager),
         })
     }
@@ -77,6 +131,36 @@ impl OutputBackend {
             Ok(manager) => Self::Mock(Box::new(manager)),
             Err(never) => match never {},
         }
+    }
+
+    pub(super) fn diagnostics(
+        &self,
+        sample_rate: u32,
+        rendered_frames: u64,
+    ) -> AudioBackendDiagnostics {
+        let snapshot = AudioBackendDiagnostics::new(self.output(), sample_rate, rendered_frames);
+        #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+        if let Self::Device { monitor, .. } = self
+            && snapshot.output == AudioOutput::Device
+        {
+            return monitor.snapshot(snapshot);
+        }
+        snapshot
+    }
+
+    pub(super) fn set_web_target(&mut self, frames: usize) -> Option<usize> {
+        #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
+        if let Self::Device {
+            manager,
+            startup_error,
+            ..
+        } = self
+            && startup_error.get().is_none()
+        {
+            return manager.backend_mut().set_target(frames);
+        }
+        let _ = frames;
+        None
     }
 
     pub(super) fn output(&self) -> AudioOutput {

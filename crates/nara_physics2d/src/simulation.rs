@@ -157,6 +157,8 @@ fn warn_config(code: &str, message: &str) {
 #[require(nara_app::FixedCheckpointRequirement("PhysicsWorld2d (nara_net/physics-2d)"))]
 pub struct PhysicsWorld2d {
     pub(super) native: PhysicsWorld,
+    pub(super) posture_residuals: EntityHashMap<[f64; 2]>,
+    pub(super) pending_pushes: Vec<crate::character::PendingPush>,
     identity: Arc<()>,
     #[cfg(test)]
     synced_last_tick: usize,
@@ -661,6 +663,7 @@ impl PhysicsWorld2d {
     }
 
     fn retire_body(&mut self, entity: Entity) {
+        self.posture_residuals.remove(&entity);
         self.retire_character_passages(entity);
         self.velocity_kinematics.remove(&entity);
         if let Some(entry) = self.bodies.remove(&entity) {

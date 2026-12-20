@@ -210,6 +210,21 @@ impl PhysicsWorld2d {
         )
     }
 
+    /// Sweeps and queues bounded central impulses on dynamic obstacles for the next physics step.
+    pub fn move_platformer_and_push(
+        &mut self,
+        character: &PlatformerCharacter,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        delta: Duration,
+        filter: PhysicsQueryFilter2d,
+        push: crate::CharacterPush,
+    ) -> Result<PlatformerMovement, PhysicsError2d> {
+        let mut filter = crate::query::SweepFilter::from(filter);
+        filter.push = push.push_dynamic_bodies.then_some(push);
+        self.sweep_platformer_with_pass(character, pose, displacement, delta, filter, None)
+    }
+
     /// Sweeps a platformer with optional drop-through state and records its executed path.
     ///
     /// Set `filter.exclude` to the character entity and apply the returned translation once.
@@ -241,6 +256,7 @@ impl PhysicsWorld2d {
         } else {
             CharacterPath::default()
         };
+        path.push = filter.push;
         let movement = self.with_platformer_sweep(
             &character.shape,
             character.config,
@@ -256,6 +272,9 @@ impl PhysicsWorld2d {
                 )
             },
         )?;
+        if let Some(push) = path.push.filter(|_| !delta.is_zero()) {
+            self.push_hits(push, &path.hits);
+        }
         self.track_character_passages(character.shape.as_ref(), &path, filter, pass);
         Ok(movement)
     }
@@ -280,6 +299,7 @@ impl PhysicsWorld2d {
             // Keep Rapier's depenetration and moving-obstacle handling unless an actual
             // segment of that movement meets a supporting face of a one-way platform.
             let mut path = CharacterPath::from_start(pose);
+            path.push = filter.push;
             let native = sweep_character(
                 &character.controller,
                 &sweep.solids,
@@ -287,7 +307,10 @@ impl PhysicsWorld2d {
                 &pose,
                 displacement,
                 seconds,
-                |at| path.record(at),
+                |pose, hit| {
+                    path.record(pose);
+                    path.hit(hit);
+                },
             );
             path.record(Pose::from_translation(native_vector(native.translation)) * pose);
             let blocked = sweep.one_way.as_ref().is_some_and(|queries| {
@@ -309,9 +332,15 @@ impl PhysicsWorld2d {
                 return (native, path);
             }
             let mut path = CharacterPath::from_start(pose);
+            path.push = filter.push;
             let mut result = PlatformerMovement::default();
-            let (translation, _) =
-                sweep.sweep_movement(pose, native_vector(displacement), &mut result, &mut path);
+            let (translation, _) = sweep.sweep_movement(
+                pose,
+                native_vector(displacement),
+                seconds,
+                &mut result,
+                &mut path,
+            );
             (
                 CharacterMovement {
                     translation: scene_vector(translation),
@@ -319,6 +348,37 @@ impl PhysicsWorld2d {
                 },
                 path,
             )
+        })
+    }
+
+    pub(super) fn posture_blocked(
+        &self,
+        shape: &SharedShape,
+        pose: &Pose,
+        travel: Vector,
+        config: PlatformerConfig,
+        mut filter: crate::query::SweepFilter,
+        pass: Option<&OneWayPassThrough2d>,
+    ) -> bool {
+        filter.query.include_sensors = false;
+        self.with_platformer_sweep(shape, config, pose, filter, pass, |sweep| {
+            let options = cast_options(0.0, 1.0);
+            sweep
+                .solids
+                .cast_shape(pose, travel, shape.as_ref(), options)
+                .is_some()
+                || sweep.one_way.as_ref().is_some_and(|queries| {
+                    sweep
+                        .cast_support(
+                            queries,
+                            pose,
+                            travel,
+                            options,
+                            SupportCast::OneWayMovement,
+                            None,
+                        )
+                        .is_some()
+                })
         })
     }
 
@@ -429,6 +489,7 @@ enum SweepMovement {
     Landed {
         translation: Vector,
         remaining: Vector,
+        seconds_left: f32,
         hit: GroundHit,
     },
 }
@@ -457,7 +518,8 @@ impl<'a> PlatformerSweep<'a> {
         );
         let starting_ground = self.ground_hit(&pose, probe, None);
         let mut result = PlatformerMovement::default();
-        let (mut translation, landed) = self.sweep_movement(pose, desired, &mut result, path);
+        let (mut translation, landed) =
+            self.sweep_movement(pose, desired, seconds, &mut result, path);
         let desired_up = desired.dot(up);
         let moved_up = translation.dot(up);
         let taking_off = !landed && desired_up > 0.0 && moved_up > 0.0;
@@ -497,7 +559,8 @@ impl<'a> PlatformerSweep<'a> {
             let obstacles = self.without_collider(support.collider);
             // The support moves with the character during this sweep. Its old pose would block
             // descending lifts, so sweep against other obstacles and probe it in its own frame.
-            let (carried, carried_landed) = obstacles.sweep_movement(end, carry, &mut result, path);
+            let (carried, carried_landed) =
+                obstacles.sweep_movement(end, carry, seconds, &mut result, path);
             translation += carried;
             if !taking_off || carried_landed {
                 let carried_end = Pose::from_translation(carried) * end;
@@ -539,11 +602,12 @@ impl<'a> PlatformerSweep<'a> {
         &self,
         pose: Pose,
         desired: Vector,
+        seconds: f32,
         result: &mut PlatformerMovement,
         path: &mut CharacterPath,
     ) -> (Vector, bool) {
         let up = native_vector(self.config.up);
-        match self.sweep_solids(pose, desired, result, path) {
+        match self.sweep_solids(pose, desired, seconds, result, path) {
             SweepMovement::Complete {
                 translation,
                 solid_grounded,
@@ -551,6 +615,7 @@ impl<'a> PlatformerSweep<'a> {
             SweepMovement::Landed {
                 translation,
                 remaining,
+                seconds_left,
                 hit,
             } => {
                 let GroundHit {
@@ -572,7 +637,7 @@ impl<'a> PlatformerSweep<'a> {
                 let landing_pose = Pose::from_translation(translation) * pose;
                 // Solid deflection can send the slide back into one-way support.
                 let climbed = self
-                    .sweep_solids(landing_pose, climb, result, path)
+                    .sweep_solids(landing_pose, climb, seconds_left * fraction, result, path)
                     .translation();
                 let mut translation = translation + climbed;
                 if fraction < 1.0
@@ -581,7 +646,13 @@ impl<'a> PlatformerSweep<'a> {
                     let top_pose = Pose::from_translation(translation) * pose;
                     let across = lateral - climb.reject_from_normalized(outward);
                     translation += self
-                        .sweep_solids(top_pose, across, result, path)
+                        .sweep_solids(
+                            top_pose,
+                            across,
+                            seconds_left * (1.0 - fraction),
+                            result,
+                            path,
+                        )
                         .translation();
                 }
                 (translation, normal.dot(up) >= GROUND_DOT)
@@ -593,6 +664,7 @@ impl<'a> PlatformerSweep<'a> {
         &self,
         pose: Pose,
         desired: Vector,
+        seconds: f32,
         result: &mut PlatformerMovement,
         path: &mut CharacterPath,
     ) -> SweepMovement {
@@ -603,6 +675,12 @@ impl<'a> PlatformerSweep<'a> {
         let mut remaining = desired;
         let mut previous = Vector::ZERO;
         let mut solid_grounded = false;
+        let mut seconds_left = seconds;
+        let max_speed = if seconds > 0.0 {
+            desired.length() / seconds
+        } else {
+            0.0
+        };
 
         for _ in 0..MAX_SWEEP_ITERS {
             let dist = remaining.length();
@@ -625,13 +703,19 @@ impl<'a> PlatformerSweep<'a> {
             translation += allowed;
             remaining -= allowed;
             if let Some(landing) =
-                self.one_way_landing(pose, previous, translation, remaining, result)
+                self.one_way_landing(pose, previous, translation, remaining, seconds_left, result)
             {
                 path.record(Pose::from_translation(landing.translation()) * pose);
                 return landing;
             }
             previous = translation;
 
+            let speed = if seconds_left > 0.0 {
+                (dist / seconds_left).min(max_speed)
+            } else {
+                0.0
+            };
+            seconds_left *= (1.0 - hit.time_of_impact / dist).max(0.0);
             let hit_pose = Pose::from_translation(translation) * pose;
             path.record(hit_pose);
             let normal = self.refine_hit_normal(handle, &hit, &hit_pose, dir);
@@ -658,6 +742,12 @@ impl<'a> PlatformerSweep<'a> {
                 continue;
             }
 
+            path.hit(crate::character::PushHit {
+                handle,
+                normal,
+                point: hit.witness1,
+                velocity: dir * speed,
+            });
             remaining = slide_along_surface(
                 desired,
                 remaining,
@@ -669,9 +759,14 @@ impl<'a> PlatformerSweep<'a> {
             );
         }
 
-        if let Some(landing) =
-            self.one_way_landing(pose, previous, translation, Vector::ZERO, result)
-        {
+        if let Some(landing) = self.one_way_landing(
+            pose,
+            previous,
+            translation,
+            Vector::ZERO,
+            seconds_left,
+            result,
+        ) {
             path.record(Pose::from_translation(landing.translation()) * pose);
             landing
         } else {
@@ -859,6 +954,7 @@ impl<'a> PlatformerSweep<'a> {
         from: Vector,
         to: Vector,
         remaining_after_segment: Vector,
+        seconds_left: f32,
         result: &mut PlatformerMovement,
     ) -> Option<SweepMovement> {
         let queries = self.one_way.as_ref()?;
@@ -880,6 +976,11 @@ impl<'a> PlatformerSweep<'a> {
         let travelled = displacement * hit.time_of_impact;
         Some(SweepMovement::Landed {
             translation: from + travelled,
+            seconds_left: seconds_left
+                * (1.0
+                    - travelled.length()
+                        / (displacement.length() + remaining_after_segment.length()))
+                .max(0.0),
             // The rest of this segment and Rapier's remaining motion already account for solids.
             remaining: displacement - travelled + remaining_after_segment,
             hit,

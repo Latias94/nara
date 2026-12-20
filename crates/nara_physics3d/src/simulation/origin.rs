@@ -1,4 +1,4 @@
-use crate::ContactEvent3d;
+use crate::{ContactEvent3d, ImpactEvent3d};
 use nara_ecs::{Local, MessageCursor, Messages, Query, Res, ResMut};
 use nara_scene::{SpatialRoots3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 use rapier3d::prelude::{
@@ -24,7 +24,10 @@ pub(crate) fn rebase_physics(
         Query<&mut ExternalImpulseAtPoint3d>,
     ),
     mut events: Local<RapierEvents>,
-    mut messages: ResMut<Messages<ContactEvent3d>>,
+    (mut contacts, mut impacts): (
+        ResMut<Messages<ContactEvent3d>>,
+        ResMut<Messages<ImpactEvent3d>>,
+    ),
 ) {
     let delta = -event.delta;
     let native_delta = native_vector(delta);
@@ -33,6 +36,14 @@ pub(crate) fn rebase_physics(
     for (&entity, entry) in &mut physics.bodies {
         if roots.contains(entity) {
             entry.pose.translate(delta);
+            // The residual is relative to the rounded root, so compensate only
+            // the rounding introduced by the shift, never the entire origin delta.
+            if let Some(residual) = physics.posture_residuals.get_mut(&entity) {
+                let rounding = rebased.root_translation_rounding(entity, event.delta);
+                for (axis, error) in residual.iter_mut().zip(rounding.to_array()) {
+                    *axis -= f64::from(error);
+                }
+            }
         }
         let body = &mut physics.native.bodies[entry.handle];
         let authored = entry.parented_position.as_mut().map(|position| {
@@ -71,8 +82,11 @@ pub(crate) fn rebase_physics(
     for (pair, _) in &mut physics.pending_rebase_contacts {
         pair.point += delta;
     }
-    for contact in MessageCursor::default().read_mut(&mut messages) {
+    for contact in MessageCursor::default().read_mut(&mut contacts) {
         contact.point += delta;
+    }
+    for impact in MessageCursor::default().read_mut(&mut impacts) {
+        impact.point += delta;
     }
     for mut wheel in &mut wheels {
         if let Some(contact) = &mut wheel.contact {

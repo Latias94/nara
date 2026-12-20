@@ -16,13 +16,15 @@ const MAX_REBUILDS: u8 = 3;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AudioEpoch(u64);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum ContextState {
-    #[default]
-    Suspended,
-    Running,
-    Interrupted,
-    Closed,
+pub(super) use crate::AudioContextState as ContextState;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct WorkletReport {
+    pub sequence: u64,
+    pub offset: usize,
+    pub underrun_frames: u64,
+    pub underrun_count: u64,
+    pub buffered_frames: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +476,8 @@ impl AudioLifecycle {
 /// Source PCM rendered ahead of the device. A new epoch starts at the last reported frame.
 /// If delivery stalls, at most one fixed backlog can replay (12,288 source frames).
 pub(super) struct PcmCredits {
+    target_chunks: usize,
+    report: Option<WorkletReport>,
     chunks: Box<[[f32; CHUNK_SAMPLES]; PCM_CHUNKS]>,
     produced: u64,
     sent: u64,
@@ -484,6 +488,8 @@ pub(super) struct PcmCredits {
 impl PcmCredits {
     pub(super) fn new() -> Self {
         Self {
+            target_chunks: PCM_CHUNKS,
+            report: None,
             chunks: vec![[0.0; CHUNK_SAMPLES]; PCM_CHUNKS]
                 .into_boxed_slice()
                 .try_into()
@@ -509,6 +515,67 @@ impl PcmCredits {
 
     pub(super) fn begin_epoch(&mut self) {
         self.sent = self.consumed;
+        self.report = None;
+    }
+
+    pub(super) fn set_target(&mut self, frames: usize) -> usize {
+        self.target_chunks = frames.div_ceil(CHUNK_FRAMES).clamp(4, PCM_CHUNKS);
+        self.target_chunks * CHUNK_FRAMES
+    }
+
+    pub(super) fn observe_report(
+        &mut self,
+        lifecycle: &AudioLifecycle,
+        epoch: AudioEpoch,
+        report: WorkletReport,
+    ) {
+        // A drained ring reports the next sequence with zero offset, even before
+        // its first PCM credit. Such reports must never acknowledge a chunk.
+        let previous = self.report.unwrap_or_default();
+        // The replacement starts empty at offset zero even if playback resumes
+        // partway through a chunk. Accept that diagnostic once without seeking.
+        let first_empty =
+            self.report.is_none() && report.offset == 0 && report.buffered_frames == 0;
+        if !lifecycle.accepts(epoch)
+            || report.sequence != self.consumed
+            || (report.offset < self.offset && !first_empty)
+            || report.offset >= CHUNK_FRAMES
+            || (report.sequence == self.sent && report.offset != 0)
+            || report.buffered_frames > PCM_CHUNKS * CHUNK_FRAMES
+            || report.underrun_frames < previous.underrun_frames
+            || report.underrun_count < previous.underrun_count
+            || report.underrun_count > report.underrun_frames
+        {
+            return;
+        }
+        if !first_empty {
+            self.progress(report.sequence, report.offset);
+        }
+        self.report = Some(report);
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        mut snapshot: crate::AudioBackendDiagnostics,
+        context: ContextState,
+        active: bool,
+        latency_seconds: f64,
+    ) -> crate::AudioBackendDiagnostics {
+        snapshot.context_state = Some(context);
+        snapshot.worklet_active = active;
+        snapshot.target_buffer_frames = self.target_chunks * CHUNK_FRAMES;
+        if active {
+            let report = self.report.unwrap_or_default();
+            snapshot.underrun_count = report.underrun_count;
+            snapshot.underrun_frames = report.underrun_frames;
+            snapshot.buffered_frames = report.buffered_frames;
+            snapshot.estimated_output_latency_ms = Some(
+                1000.0
+                    * (latency_seconds
+                        + snapshot.buffered_frames as f64 / f64::from(snapshot.sample_rate)),
+            );
+        }
+        snapshot
     }
 
     pub(super) fn acknowledge(&mut self, sequence: u64) -> bool {
@@ -531,7 +598,7 @@ impl PcmCredits {
 
     pub(super) fn next(&mut self, render: impl FnOnce(&mut [f32])) -> Option<(u64, usize, &[f32])> {
         let sequence = self.sent;
-        if sequence - self.consumed >= PCM_CHUNKS as u64 {
+        if sequence - self.consumed >= self.target_chunks as u64 {
             return None;
         }
         let chunk = &mut self.chunks[(sequence % PCM_CHUNKS as u64) as usize];

@@ -343,6 +343,22 @@ impl AudioMixer {
         self.backend.output()
     }
 
+    /// Read device health without touching the renderer or blocking the audio callback.
+    #[must_use]
+    pub fn backend_diagnostics(&self) -> crate::AudioBackendDiagnostics {
+        let budget = self.master.effects.budget();
+        self.backend
+            .diagnostics(budget.format().sample_rate(), budget.rendered_frames())
+    }
+
+    /// Set the WebAudio high watermark in stereo frames. Rounds up to 1,024-frame chunks
+    /// and clamps to 4,096..=12,288. The default 12,288 covers three 4,096-frame quanta.
+    /// Smaller targets trade refill headroom for latency. Reductions drain without dropping
+    /// PCM. Returns the effective target, or None when unavailable (including off-owner calls).
+    pub fn set_web_target_buffer_frames(&mut self, frames: usize) -> Option<usize> {
+        self.backend.set_web_target(frames)
+    }
+
     /// Returns the device diagnostic when startup fell back to silent playback.
     #[must_use]
     pub fn device_error(&self) -> Option<&str> {

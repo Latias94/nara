@@ -236,6 +236,9 @@ impl Effect for EffectChain {
     }
 
     fn process(&mut self, input: &mut [Frame], dt: f64, info: &Info) {
+        if matches!(self.kind, ChainKind::Master) {
+            self.budget.record_frames(input.len());
+        }
         let format = self.budget.format();
         let revision = self.kind.revision();
         let active = self

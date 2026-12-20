@@ -336,21 +336,34 @@ struct CharacterPassage {
 }
 
 #[derive(Default)]
-pub(super) struct CharacterPath(Vec<Pose>);
+pub(super) struct CharacterPath {
+    poses: Vec<Pose>,
+    pub(super) push: Option<crate::CharacterPush>,
+    pub(super) hits: Vec<crate::character::PushHit>,
+}
 
 impl CharacterPath {
     pub(super) fn from_start(start: Pose) -> Self {
-        Self(vec![start])
+        Self {
+            poses: vec![start],
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn hit(&mut self, hit: crate::character::PushHit) {
+        if self.push.is_some() {
+            self.hits.push(hit);
+        }
     }
 
     pub(super) fn record(&mut self, pose: Pose) {
-        if self.0.last().is_some_and(|last| *last != pose) {
-            self.0.push(pose);
+        if self.poses.last().is_some_and(|last| *last != pose) {
+            self.poses.push(pose);
         }
     }
 
     pub(super) fn segments(&self) -> impl Iterator<Item = (&Pose, &Pose)> {
-        self.0.iter().zip(self.0.iter().skip(1))
+        self.poses.iter().zip(self.poses.iter().skip(1))
     }
 }
 
@@ -374,7 +387,8 @@ impl PhysicsWorld2d {
         filter: crate::query::SweepFilter,
         pass: Option<&OneWayPassThrough2d>,
     ) {
-        let (Some(entity), Some(start), Some(end)) = (filter.owner, path.0.first(), path.0.last())
+        let (Some(entity), Some(start), Some(end)) =
+            (filter.owner, path.poses.first(), path.poses.last())
         else {
             return;
         };

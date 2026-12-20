@@ -114,6 +114,7 @@ pub(crate) fn step_physics(
         }
     }
 
+    physics.apply_character_pushes();
     physics.synchronize_joints(&joints, &mut ordered);
     let dt = time.delta().as_secs_f32();
     if physics.one_way.has_surfaces() {

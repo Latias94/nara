@@ -212,7 +212,7 @@ impl PhysicsWorld3d {
         })
     }
 
-    /// Sweeps as in [`Self::move_character`] and applies impulses if pushing is enabled.
+    /// Sweeps as in [`Self::move_character`] and queues impulses for the next physics step if pushing is enabled.
     /// Apply the returned character displacement once. Dynamic body poses update at the fixed step.
     pub fn move_character_and_push(
         &mut self,
@@ -222,9 +222,34 @@ impl PhysicsWorld3d {
         delta: Duration,
         filter: PhysicsQueryFilter3d,
     ) -> Result<CharacterMovement3d, PhysicsError3d> {
-        self.move_character_and_push_matching(character, pose, displacement, delta, filter, |_| {
-            true
-        })
+        self.move_character_and_push_matching(
+            character,
+            pose,
+            displacement,
+            delta,
+            (filter, None),
+            |_| true,
+        )
+    }
+
+    /// Sweep with an explicit push policy, overriding the controller defaults for this step.
+    pub fn move_character_with_push(
+        &mut self,
+        character: &CharacterController3d,
+        pose: PhysicsPose3d,
+        displacement: Vec3,
+        delta: Duration,
+        filter: PhysicsQueryFilter3d,
+        push: crate::CharacterPush,
+    ) -> Result<CharacterMovement3d, PhysicsError3d> {
+        self.move_character_and_push_matching(
+            character,
+            pose,
+            displacement,
+            delta,
+            (filter, Some(push)),
+            |_| true,
+        )
     }
 
     pub(super) fn move_character_and_push_matching(
@@ -233,41 +258,34 @@ impl PhysicsWorld3d {
         pose: PhysicsPose3d,
         displacement: Vec3,
         delta: Duration,
-        filter: PhysicsQueryFilter3d,
+        (filter, settings): (PhysicsQueryFilter3d, Option<crate::CharacterPush>),
         include: impl Fn(Entity) -> bool,
     ) -> Result<CharacterMovement3d, PhysicsError3d> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
         let seconds = delta.as_secs_f32();
-        let mass = character.push_mass.filter(|_| !delta.is_zero());
-        if mass.is_some() && !(displacement / seconds).length_squared().is_finite() {
+        let push = settings
+            .or_else(|| {
+                character
+                    .push_mass
+                    .map(|character_mass| crate::CharacterPush {
+                        character_mass,
+                        ..Default::default()
+                    })
+            })
+            .filter(|p| p.push_dynamic_bodies && !delta.is_zero());
+        if push.is_some() && !(displacement / seconds).length_squared().is_finite() {
             return Err(PhysicsError3d::InvalidDisplacement);
         }
         let mut hits = Vec::new();
         let movement = self.with_queries_matching(filter, &include, |queries| {
             character.sweep(queries, pose, native_vector(displacement), seconds, |hit| {
-                if mass.is_some() {
+                if push.is_some() {
                     hits.push(hit);
                 }
             })
         })?;
-        if let Some(mass) = mass.filter(|_| !hits.is_empty()) {
-            let predicate = |_, collider: &Collider| {
-                filter.includes(collider, &include) && !collider.is_sensor()
-            };
-            let native = &mut self.native;
-            let mut queries = native.broad_phase.as_query_pipeline_mut(
-                native.narrow_phase.query_dispatcher(),
-                &mut native.bodies,
-                &mut native.colliders,
-                filter.native(&predicate),
-            );
-            character.native.solve_character_collision_impulses(
-                seconds,
-                &mut queries,
-                character.shape.as_ref(),
-                mass,
-                &hits,
-            );
+        if let Some(push) = push {
+            self.push_hits(push, &hits);
         }
         Ok(movement)
     }
@@ -322,11 +340,12 @@ impl CharacterController3d {
         pose: Pose,
         desired: Vector,
         seconds: f32,
-        mut on_hit: impl FnMut(CharacterCollision),
+        mut on_hit: impl FnMut(PushHit),
     ) -> Result<CharacterMovement3d, PhysicsError3d> {
         let up = self.native.up;
         let mut movement = CharacterMovement3d::default();
         let mut sweep_segment = |query: &QueryPipeline, pose: &Pose, desired| {
+            let mut incident = IncidentMotion::new(desired, seconds);
             // We apply support motion explicitly, including for idle characters and dynamic
             // ground bodies. A zero dt disables Rapier's implicit kinematic carry.
             self.native
@@ -350,7 +369,7 @@ impl CharacterController3d {
                         movement.wall_normal = Some(scene_vector(normal));
                         movement.wall_entity = entity;
                     }
-                    on_hit(hit);
+                    on_hit(incident.hit(&hit, normal));
                 })
         };
 
@@ -519,5 +538,169 @@ impl CharacterController3d {
             }
         }
         ground
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PushHit {
+    pub handle: rapier3d::prelude::ColliderHandle,
+    pub normal: Vector,
+    pub point: Vector,
+    pub velocity: Vector,
+}
+
+// Rapier reports the untraveled part of the current cast before sliding. Recover
+// its incoming velocity over the time left at the start of that cast. Cap tiny
+// separating nudges by the speed of this segment, especially near the end of a tick.
+struct IncidentMotion {
+    seconds: f32,
+    max_speed: f32,
+    previous: Vector,
+}
+
+impl IncidentMotion {
+    fn new(desired: Vector, seconds: f32) -> Self {
+        Self {
+            seconds,
+            max_speed: if seconds > 0.0 {
+                desired.length() / seconds
+            } else {
+                0.0
+            },
+            previous: Vector::ZERO,
+        }
+    }
+
+    fn hit(
+        &mut self,
+        collision: &rapier3d::control::CharacterCollision,
+        normal: Vector,
+    ) -> PushHit {
+        let remaining = collision.translation_remaining;
+        let distance = collision.hit.time_of_impact + remaining.length();
+        let direction = remaining
+            .try_normalize()
+            .or_else(|| (collision.translation_applied - self.previous).try_normalize())
+            .unwrap_or_default();
+        let speed = if self.seconds > 0.0 && distance > 0.0 {
+            let incoming = (distance / self.seconds).min(self.max_speed);
+            self.seconds *= remaining.length() / distance;
+            incoming
+        } else {
+            0.0
+        };
+        self.previous = collision.translation_applied;
+        PushHit {
+            handle: collision.handle,
+            normal,
+            point: collision.hit.witness1,
+            velocity: direction * speed,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PendingPush {
+    local_point: Vector,
+    handle: rapier3d::prelude::ColliderHandle,
+    direction: Vector,
+    velocity: Vector,
+    push: crate::CharacterPush,
+}
+
+impl crate::PhysicsWorld3d {
+    pub(super) fn encode_pending_pushes(&self, out: &mut nara_app::FixedBytes<'_>) {
+        out.len_prefix(self.pending_pushes.len());
+        for pending in &self.pending_pushes {
+            out.option(
+                self.native.colliders.get(pending.handle),
+                |out, collider| {
+                    out.entity(nara_ecs::Entity::from_bits(collider.user_data as u64));
+                },
+            );
+            out.floats(pending.local_point.to_array());
+            out.floats(pending.direction.to_array());
+            out.floats(pending.velocity.to_array());
+            pending.push.encode_settings(out);
+        }
+    }
+
+    pub(super) fn push_hits(&mut self, push: crate::CharacterPush, hits: &[PushHit]) {
+        let start = self.pending_pushes.len();
+        for &PushHit {
+            handle,
+            normal,
+            point,
+            velocity,
+        } in hits
+        {
+            let collider = &self.native.colliders[handle];
+            let Some(parent) = collider.parent() else {
+                continue;
+            };
+            let body = &self.native.bodies[parent];
+            if collider.is_sensor()
+                || !body.is_dynamic()
+                || !velocity.length_squared().is_finite()
+                || !point.is_finite()
+            {
+                continue;
+            }
+            let Some(direction) = (-normal).try_normalize() else {
+                continue;
+            };
+            if velocity.dot(direction) <= 0.0 {
+                continue;
+            }
+            // The first approaching hit wins across slide, step and carry segments.
+            // A later character can still push the same body in its own sweep.
+            if self.pending_pushes[start..]
+                .iter()
+                .any(|p| self.native.colliders[p.handle].parent() == Some(parent))
+            {
+                continue;
+            }
+            let local_point = body.position().inverse_transform_point(point);
+            self.pending_pushes.push(PendingPush {
+                handle,
+                local_point,
+                direction,
+                velocity,
+                push,
+            });
+        }
+    }
+
+    // ECS velocity reconciliation (including the first tick after rollback) precedes
+    // every push. Generational handles reject obstacles retired during synchronization.
+    pub(super) fn apply_character_pushes(&mut self) {
+        for PendingPush {
+            local_point,
+            handle,
+            direction,
+            velocity,
+            push,
+        } in self.pending_pushes.drain(..)
+        {
+            let Some(collider) = self.native.colliders.get(handle) else {
+                continue;
+            };
+            if collider.is_sensor() || !collider.is_enabled() {
+                continue;
+            }
+            let Some(parent) = collider.parent() else {
+                continue;
+            };
+            let body = &mut self.native.bodies[parent];
+            if !body.is_dynamic() || !body.is_enabled() {
+                continue;
+            }
+            let point = *body.position() * local_point;
+            let closing = (velocity - body.velocity_at_point(point)).dot(direction);
+            let impulse = push.impulse(body.mass(), closing);
+            if impulse > 0.0 {
+                body.apply_impulse(direction * impulse, true);
+            }
+        }
     }
 }

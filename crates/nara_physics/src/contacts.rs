@@ -2,6 +2,34 @@ use crate::ContactPair;
 use nara_ecs::Entity;
 use std::collections::HashMap;
 
+/// Witnesses at the committed pose, in collider-local and world coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactPoint<V> {
+    pub local_a: V,
+    pub local_b: V,
+    pub world_a: V,
+    pub world_b: V,
+    /// Signed distance along the normal. Negative for penetration.
+    pub distance: f32,
+}
+
+/// One active solid contact patch in identity order. A pair can have multiple patches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContactManifold<V> {
+    pub a: Entity,
+    pub b: Entity,
+    /// World-space normal from a to b.
+    pub normal: V,
+    pub points: Vec<ContactPoint<V>>,
+}
+
+impl<V> ContactManifold<V> {
+    #[must_use]
+    pub fn contact_count(&self) -> usize {
+        self.points.len()
+    }
+}
+
 /// Undirected lookup key. Published geometry retains its authored identity order.
 #[must_use]
 pub fn canonical_entity_pair(a: Entity, b: Entity) -> (Entity, Entity) {

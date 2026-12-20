@@ -61,13 +61,15 @@ pub use dynamics::{
     Sleeping3d, StepForce3d, Velocity3d,
 };
 pub use events::{
-    CollisionEvent3d, ContactEvent3d, ContactForceEvent3d, PhysicsAreaEvent3d, SensorEvent3d,
+    CollisionEvent3d, ContactEvent3d, ContactForceEvent3d, ImpactEvent3d, PhysicsAreaEvent3d,
+    SensorEvent3d,
 };
 pub use joint::{Joint3d, JointKind3d, JointMotor3d};
 pub use motor::{CharacterMotor3d, CharacterState3d};
 pub use nara_physics::{
-    CollisionGroups3d, CollisionLayerMask, ContactPair, CoyoteTimer, JumpBuffer, JumpTimers,
-    PhysicsAreaOverrideMode, PhysicsInterpolation, PhysicsInterpolationSettings, RigidBodyMode,
+    CharacterPosture, CharacterPush, CollisionGroups3d, CollisionLayerMask, ContactManifold,
+    ContactPair, ContactPoint, CoyoteTimer, JumpBuffer, JumpTimers, PhysicsAreaOverrideMode,
+    PhysicsInterpolation, PhysicsInterpolationSettings, RigidBodyMode,
 };
 pub use nara_scene::components::{RigidBody3d, Sensor3d};
 pub use query::{PhysicsQueryFilter3d, PointProjection3d, PreparedShape3d, RayHit3d, ShapeHit3d};
@@ -86,18 +88,19 @@ pub mod prelude {
     };
     pub use crate::{
         Buoyancy3d, Ccd3d, CharacterAutostep3d, CharacterConfig3d, CharacterController3d,
-        CharacterMotor3d, CharacterMovement3d, CharacterState3d, Collider3d, ColliderGeometry3d,
-        ColliderMass3d, ColliderMesh3d, ColliderOffset3d, CollisionEvent3d, CollisionGroups3d,
-        CollisionLayerMask, CompoundCollider3d, CompoundColliderGeometry3d, ContactEvent3d,
-        ContactForceEvent3d, ContactPair, CoyoteTimer, Damping3d, Dominance3d, ExternalForce3d,
+        CharacterMotor3d, CharacterMovement3d, CharacterPosture, CharacterPush, CharacterState3d,
+        Collider3d, ColliderGeometry3d, ColliderMass3d, ColliderMesh3d, ColliderOffset3d,
+        CollisionEvent3d, CollisionGroups3d, CollisionLayerMask, CompoundCollider3d,
+        CompoundColliderGeometry3d, ContactEvent3d, ContactForceEvent3d, ContactManifold,
+        ContactPair, ContactPoint, CoyoteTimer, Damping3d, Dominance3d, ExternalForce3d,
         ExternalForceAtPoint3d, ExternalImpulse3d, ExternalImpulseAtPoint3d, GravityScale3d,
-        Joint3d, JointKind3d, JointMotor3d, JumpBuffer, JumpTimers, LockedAxes3d, MassProperties3d,
-        ModelColliderFailure3d, ModelColliderProvider, Physics3dPlugin, Physics3dSet,
-        PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode, PhysicsBodyOwner3d,
-        PhysicsError3d, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial3d,
-        PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d, PointProjection3d,
-        PreparedShape3d, RayHit3d, RaycastVehicle3d, RigidBody3d, RigidBodyMode, Sensor3d,
-        SensorEvent3d, ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d,
+        ImpactEvent3d, Joint3d, JointKind3d, JointMotor3d, JumpBuffer, JumpTimers, LockedAxes3d,
+        MassProperties3d, ModelColliderFailure3d, ModelColliderProvider, Physics3dPlugin,
+        Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
+        PhysicsBodyOwner3d, PhysicsError3d, PhysicsInterpolation, PhysicsInterpolationSettings,
+        PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
+        PointProjection3d, PreparedShape3d, RayHit3d, RaycastVehicle3d, RigidBody3d, RigidBodyMode,
+        Sensor3d, SensorEvent3d, ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d,
         VehicleWheel3d, VehicleWheelState3d, Velocity3d,
     };
     #[cfg(feature = "debug-draw")]
@@ -430,6 +433,8 @@ pub enum PhysicsError3d {
     InvalidMargin,
     #[error("the character's up vector must be finite and nonzero")]
     InvalidCharacterUp,
+    #[error("posture requires a valid height range and an upright box or Y capsule")]
+    InvalidCharacterPosture,
     #[error("slope angles must be finite and in [0, pi/2] radians")]
     InvalidSlopeAngle,
     #[error(

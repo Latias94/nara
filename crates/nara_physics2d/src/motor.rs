@@ -1,3 +1,4 @@
+use crate::{CharacterPosture, CharacterPush};
 use nara_app::FixedTime;
 use nara_core::Vec2;
 use nara_ecs::{
@@ -32,6 +33,7 @@ impl Default for CharacterMotorMode2d {
 /// [`TopDownCharacter`] or [`PlatformerCharacter`] supplies its sweep settings and can also
 /// drive an entity without a collider. Set the velocity before the character motor stage.
 /// Gravity, jumps, and velocity policy belong to the game.
+/// Attach [`CharacterPosture`] for foot-anchored resizing and [`CharacterPush`] for bounded pushing.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 #[require(RigidBody2d = RigidBody2d::KinematicPosition, CharacterState2d)]
 pub struct CharacterMotor2d {
@@ -81,6 +83,12 @@ impl CharacterState2d {
         matches!(self.movement, Some(Ok(CharacterMovement2d::Platformer(movement))) if movement.grounded)
     }
 
+    /// Reports a downward-facing movement collision independently of posture clearance.
+    #[must_use]
+    pub fn hit_ceiling(&self) -> bool {
+        matches!(self.movement, Some(Ok(CharacterMovement2d::Platformer(movement))) if movement.hit_ceiling)
+    }
+
     #[must_use]
     pub fn on_wall(&self) -> bool {
         self.wall_normal().is_some()
@@ -105,14 +113,16 @@ impl CharacterState2d {
 #[query_data(mutable)]
 pub(super) struct MotorInput {
     motor: &'static CharacterMotor2d,
+    posture: Option<&'static mut CharacterPosture>,
+    push: Option<&'static CharacterPush>,
     result: &'static mut CharacterState2d,
     transform: &'static mut Transform2d,
     kind: Option<&'static RigidBody2d>,
     groups: Option<&'static CollisionGroups2d>,
     parented: Has<ChildOf>,
-    collider: Option<&'static Collider2d>,
-    platformer: Option<&'static PlatformerCharacter>,
-    top_down: Option<&'static TopDownCharacter>,
+    collider: Option<&'static mut Collider2d>,
+    platformer: Option<&'static mut PlatformerCharacter>,
+    top_down: Option<&'static mut TopDownCharacter>,
     pass: Option<&'static OneWayPassThrough2d>,
 }
 
@@ -161,6 +171,9 @@ pub(super) fn drive_characters(
 ) {
     warnings.0.retain(|entity| entities.contains(*entity));
     derived.retain(|&entity, _| entities.contains(entity));
+    physics
+        .posture_residuals
+        .retain(|&entity, _| entities.contains(entity));
     ordered.extend(
         entities
             .iter()
@@ -172,38 +185,47 @@ pub(super) fn drive_characters(
             warnings.report(entity, "character", PhysicsError2d::InvalidCharacterBody);
             continue;
         };
-        let base = PhysicsPose2d::from_transform(&input.transform);
+        let mut base = PhysicsPose2d::from_transform(&input.transform);
         let filter = crate::query::SweepFilter {
             owner: Some(entity),
+            push: input.push.copied().filter(|p| p.push_dynamic_bodies),
             query: PhysicsQueryFilter2d {
                 groups: input.motor.filter.groups.or(input.groups.copied()),
                 ..input.motor.filter
             },
         };
         let displacement = input.motor.velocity * time.delta().as_secs_f32();
-        let movement =
-            controller(&input, &mut derived, entity).and_then(|controller| match controller {
-                Sweep::Platformer(controller) => physics
-                    .sweep_platformer_with_pass(
-                        controller,
-                        base,
-                        displacement,
-                        time.delta(),
-                        filter,
-                        input.pass,
-                    )
-                    .map(CharacterMovement2d::Platformer),
-                Sweep::TopDown(controller) => physics
-                    .sweep_top_down_with_pass(
-                        controller,
-                        base,
-                        displacement,
-                        time.delta(),
-                        filter,
-                        input.pass,
-                    )
-                    .map(CharacterMovement2d::TopDown),
-            });
+        let movement = adjust_posture(
+            &mut input,
+            &mut physics,
+            entity,
+            &mut base,
+            time.delta().as_secs_f32(),
+            filter,
+        )
+        .and_then(|()| controller(&input, &mut derived, entity))
+        .and_then(|controller| match controller {
+            Sweep::Platformer(controller) => physics
+                .sweep_platformer_with_pass(
+                    controller,
+                    base,
+                    displacement,
+                    time.delta(),
+                    filter,
+                    input.pass,
+                )
+                .map(CharacterMovement2d::Platformer),
+            Sweep::TopDown(controller) => physics
+                .sweep_top_down_with_pass(
+                    controller,
+                    base,
+                    displacement,
+                    time.delta(),
+                    filter,
+                    input.pass,
+                )
+                .map(CharacterMovement2d::TopDown),
+        });
         match movement {
             Ok(movement) => {
                 warnings.0.remove(&entity);
@@ -239,21 +261,16 @@ fn controller<'a>(
     {
         return Err(PhysicsError2d::InvalidCharacterBody);
     }
-    let Some(collider) = input.collider else {
+    let Some(collider) = input.collider.as_deref() else {
         derived.remove(&entity);
         return input
             .platformer
+            .as_deref()
             .map(Sweep::Platformer)
-            .or_else(|| input.top_down.map(Sweep::TopDown))
+            .or_else(|| input.top_down.as_deref().map(Sweep::TopDown))
             .ok_or(PhysicsError2d::MissingCharacterCollider);
     };
-    let mode = match (input.platformer, input.top_down) {
-        (Some(controller), _) => CharacterMotorMode2d::Platformer(controller.config),
-        (_, Some(controller)) => CharacterMotorMode2d::TopDown {
-            margin: controller.margin,
-        },
-        _ => input.motor.mode,
-    };
+    let mode = motor_mode(input);
     let cached = derived
         .entry(entity)
         .or_insert_with(|| DerivedController::new(collider, mode));
@@ -264,4 +281,133 @@ fn controller<'a>(
         MotorController::Platformer(controller) => Ok(Sweep::Platformer(controller)),
         MotorController::TopDown(controller) => Ok(Sweep::TopDown(controller)),
     }
+}
+
+fn motor_mode(input: &MotorInputItem<'_, '_>) -> CharacterMotorMode2d {
+    match (input.platformer.as_deref(), input.top_down.as_deref()) {
+        (Some(controller), _) => CharacterMotorMode2d::Platformer(controller.config),
+        (_, Some(controller)) => CharacterMotorMode2d::TopDown {
+            margin: controller.margin,
+        },
+        _ => input.motor.mode,
+    }
+}
+
+// Sweeping the current shape by the full height difference covers precisely the volume
+// added above the feet for local-Y boxes and capsules. Check the whole request before
+// starting a gradual rise, then repeat against each newly committed world.
+fn adjust_posture(
+    input: &mut MotorInputItem<'_, '_>,
+    physics: &mut PhysicsWorld2d,
+    entity: Entity,
+    base: &mut PhysicsPose2d,
+    seconds: f32,
+    filter: crate::query::SweepFilter,
+) -> Result<(), PhysicsError2d> {
+    let config = match motor_mode(input) {
+        CharacterMotorMode2d::Platformer(config) => config,
+        CharacterMotorMode2d::TopDown { margin } => PlatformerConfig {
+            margin,
+            ..Default::default()
+        },
+    };
+    let Some(posture) = input.posture.as_deref_mut() else {
+        physics.posture_residuals.remove(&entity);
+        return Ok(());
+    };
+    if input.parented || input.kind != Some(&RigidBody2d::KinematicPosition) {
+        return Err(PhysicsError2d::InvalidCharacterBody);
+    }
+    if input.platformer.is_some() && input.top_down.is_some() {
+        return Err(PhysicsError2d::InvalidCharacterBody);
+    }
+    let collider = input
+        .collider
+        .as_deref()
+        .or_else(|| input.platformer.as_deref().map(|c| c.definition().0))
+        .or_else(|| input.top_down.as_deref().map(|c| c.definition().0))
+        .ok_or(PhysicsError2d::MissingCharacterCollider)?;
+    let origin = *base;
+    let up = crate::scene_vector(origin.native()?.rotation * rapier2d::math::Vector::Y);
+    let expected = (config.up / config.up.abs().max_element())
+        .try_normalize()
+        .ok_or(PhysicsError2d::InvalidCharacterUp)?;
+    if (up - expected).length_squared() > 1.0e-8 {
+        return Err(PhysicsError2d::InvalidCharacterPosture);
+    }
+    let (half, radius) = match collider {
+        Collider2d::Box { half_extents } => (half_extents.y, 0.0),
+        Collider2d::CapsuleY {
+            half_height,
+            radius,
+        } => (*half_height, *radius),
+        _ => return Err(PhysicsError2d::InvalidCharacterPosture),
+    };
+    let next = posture
+        .next_height(2.0 * (half + radius), 2.0 * radius, seconds)
+        .ok_or(PhysicsError2d::InvalidCharacterPosture)?;
+    // Subtract the cap radius before comparing. A requested full height may not
+    // survive conversion to a capsule and back, even when its shape is unchanged.
+    let next_half = next * 0.5 - radius;
+    if next_half == half {
+        posture.stand_blocked = false;
+        return Ok(());
+    }
+    if next_half > half {
+        let shape = collider.native_shape()?;
+        let travel = up * (2.0 * (posture.standing_height * 0.5 - radius - half));
+        let pose = crate::query::validate_sweep(&shape, origin, travel)?;
+        let blocked = physics.body_handle(entity).is_none()
+            || physics.posture_blocked(
+                &shape,
+                &pose,
+                crate::native_vector(travel),
+                config,
+                filter,
+                input.pass,
+            );
+        posture.stand_blocked = blocked;
+        if blocked {
+            return Ok(());
+        }
+    }
+    let mut resized = collider.clone();
+    match &mut resized {
+        Collider2d::Box { half_extents } => half_extents.y = next_half,
+        Collider2d::CapsuleY { half_height, .. } => *half_height = next_half,
+        _ => unreachable!(),
+    }
+    // Accumulate only the sub-ULP part of each resize. Ordinary movement and
+    // platform carry remain authoritative in the published transform.
+    let mut residual = physics
+        .posture_residuals
+        .get(&entity)
+        .copied()
+        .unwrap_or_default();
+    let mut center = base.translation;
+    let rise = f64::from(next_half) - f64::from(half);
+    for (axis, error) in residual.iter_mut().enumerate() {
+        let exact = f64::from(center[axis]) + *error + f64::from(up[axis]) * rise;
+        center[axis] = exact as f32;
+        *error = exact - f64::from(center[axis]);
+    }
+    let new_base = PhysicsPose2d::new(center, base.rotation);
+    let native = new_base.native()?;
+    if let Some(collider) = input.collider.as_deref_mut() {
+        resized.native_shape()?;
+        *collider = resized;
+    } else if let Some(controller) = input.platformer.as_deref_mut() {
+        *controller = PlatformerCharacter::new(resized, controller.config)?;
+    } else if let Some(controller) = input.top_down.as_deref_mut() {
+        *controller = TopDownCharacter::new(resized, controller.margin)?;
+    }
+    physics.posture_residuals.insert(entity, residual);
+    // A height edit must not become a kinematic velocity or launch nearby bodies.
+    if let Some(handle) = physics.body_handle(entity) {
+        physics.native.bodies[handle].set_position(native, true);
+    }
+    posture.stand_blocked = false;
+    *base = new_base;
+    base.write_transform(&mut input.transform);
+    Ok(())
 }

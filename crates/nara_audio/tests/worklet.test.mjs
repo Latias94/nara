@@ -26,7 +26,7 @@ function harness(capacity = 4, chunkFrames = 4, first = 17) {
             postMessage(message, transfer) {
                 assert.ok(rendering);
                 if (transfer === undefined) {
-                    assert.equal(message.length, 2);
+                    assert.equal(message.length, 5);
                     assert.equal(message, progressMessage ??= message);
                     progress.push(structuredClone(message));
                     return;
@@ -95,7 +95,7 @@ test("worklet zero-fills underruns and recycles bounded stereo chunks by sequenc
     assert.equal(sink.count, 4);
     assert.deepEqual(quantum(3), [[17, 17, 17], [-17, -17, -17]]);
     assert.equal(returned.length, 0);
-    assert.deepEqual(progress, [[17, 3]]);
+    assert.deepEqual(progress, [[17, 0, 3, 1, 0], [17, 3, 3, 1, 13]]);
     assert.deepEqual(quantum(5), [[17, 18, 18, 18, 18], [-17, -18, -18, -18, -18]]);
     assert.deepEqual(returned.map(([sequence]) => sequence), [17, 18]);
     assert.equal(returned[0][2], 3);
@@ -113,7 +113,7 @@ test("resuming a chunk starts at the last consumed frame", () => {
     const { receive, quantum, returned, progress } = harness();
     receive(17, new Float32Array([1, -1, 2, -2, 3, -3, 4, -4]), 2);
     assert.deepEqual(quantum(1), [[3], [-3]]);
-    assert.deepEqual(progress, [[17, 3]]);
+    assert.deepEqual(progress, [[17, 3, 0, 0, 1]]);
     assert.deepEqual(quantum(1), [[4], [-4]]);
     assert.equal(returned[0][0], 17);
 });
@@ -156,4 +156,33 @@ test("render loop only indexes existing arrays and posts preallocated messages",
         "slot.message, slot.transfer",
         "this.progress",
     ]);
+});
+
+test("starvation reports are bounded until another PCM credit arrives", () => {
+    const { receive, quantum, progress } = harness();
+    receive(17, new Float32Array(8));
+    quantum(4);
+    quantum(3);
+    for (let i = 0; i < 100; i++) quantum(4);
+    assert.deepEqual(progress, [[18, 0, 0, 0, 0], [18, 0, 3, 1, 0]]);
+    receive(18, new Float32Array(8));
+    quantum(5);
+    assert.deepEqual(progress.at(-1), [19, 0, 404, 2, 0]);
+});
+
+test("reports have private initialized storage before the first quantum", () => {
+    const first = harness();
+    const second = harness();
+    assert.ok(source.includes("this.progress = new Array(5)"));
+    const report = first.sink.progress;
+    assert.deepEqual([...report], [0, 0, 0, 0, 0]);
+    first.quantum(128);
+    assert.equal(report, first.sink.progress);
+    assert.deepEqual([...second.sink.progress], [0, 0, 0, 0, 0]);
+});
+
+test("Wasm target setter guards SendWrapper access before borrowing output", () => {
+    const bridge = readFileSync(new URL("../src/backend/web.rs", import.meta.url), "utf8");
+    const setter = bridge.split("fn set_target(")[1].split("fn startup_error(")[0];
+    assert.match(setter, /if !self[.]output[.]valid[(][)] [{]\s*return None;\s*[}]\s*let mut output = self[.]output[.]try_borrow_mut/);
 });
