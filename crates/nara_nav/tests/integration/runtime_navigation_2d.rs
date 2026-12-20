@@ -7,7 +7,7 @@ use nara_asset::{
     reload_asset_product_sync,
     source::{MemoryAssetSource, asset_product_path},
 };
-use nara_core::{AssetId, Vec2};
+use nara_core::{Affine2, AssetId, Vec2};
 use nara_ecs::{Entity, Mut};
 use nara_nav::{
     MotionMode, Nav2dPlugin, NavAgent2d, NavAreaId, NavAreaMask, NavMesh2dAsset, NavMesh2dQuery,
@@ -745,4 +745,889 @@ fn unrelated_area_closure_accepts_a_rounded_projected_endpoint() {
         app.step_fixed(Duration::from_millis(16)).unwrap();
         assert!(position(&app, entity).x > before.x);
     }
+}
+
+fn bridge_spec() -> OffMeshLink2d {
+    OffMeshLink2d {
+        start: Vec2::splat(0.5),
+        end: Vec2::new(4.5, 0.5),
+        bidirectional: true,
+        max_snap_distance: 0.,
+        cost_multiplier: 1.,
+        tag: 91,
+        area: NavAreaId(3),
+    }
+}
+
+#[test]
+fn runtime_bridge_updates_connectivity_and_rejects_stale_handles() {
+    let mut nav = query(grid(5, 1, |x, _| x == 0 || x == 4));
+    let spec = bridge_spec();
+    let filter = NavQueryFilter::default();
+    let path = |q: &NavMesh2dQuery| q.find_path(spec.start, spec.end, &filter);
+    assert!(path(&nav).is_none());
+    let before = nav.topology_version();
+    let id = nav.add_off_mesh_link(spec).unwrap();
+    assert!(nav.topology_version() > before);
+    let route = path(&nav).unwrap();
+    let version = nav.topology_version();
+    assert_eq!(
+        nav.add_off_mesh_link(spec),
+        Err(nara_nav::NavQueryError::DuplicateLink)
+    );
+    assert_eq!(nav.topology_version(), version);
+    let mut blocked = filter.clone();
+    blocked.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    assert!(nav.find_path(spec.start, spec.end, &blocked).is_none());
+    assert!(nav.remove_off_mesh_link(id));
+    assert!(!nav.is_path_current(&route));
+    assert!(!nav.remove_off_mesh_link(id));
+    assert!(path(&nav).is_none());
+    let other = nav.add_off_mesh_link(spec).unwrap();
+    assert_ne!(id, other);
+    let mut agent = NavAgent2d::default();
+    agent.follow_path(route);
+    assert_eq!(agent.advance_with_query(&nav, spec.start, 10.), spec.start);
+}
+
+#[test]
+fn moving_carves_repair_only_intersecting_routes_and_restore_direct_motion() {
+    use nara_nav::NavStepMetrics2d;
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let floor = NavMesh2dAsset::new(
+        vec![
+            Vec2::ZERO,
+            Vec2::new(12., 0.),
+            Vec2::new(12., 8.),
+            Vec2::new(0., 8.),
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    app.insert_resource(query(floor)).unwrap();
+    let [near, far] = [2., 6.].map(|y| {
+        app.world_mut()
+            .unwrap()
+            .spawn((
+                Transform2d::from_xy(1., y),
+                NavAgent2d::autonomous(Vec2::new(11., y))
+                    .with_radius(0.)
+                    .with_speed(1.)
+                    .with_acceleration(0.)
+                    .with_max_snap_distance(0.01),
+            ))
+            .id()
+    });
+    let step = Duration::from_millis(50);
+    let tick = |app: &mut App| {
+        app.step_fixed(step).unwrap();
+        app.world()
+            .resource::<NavStepMetrics2d>()
+            .searches_performed
+    };
+    let remaining = |app: &App, id| {
+        app.world()
+            .get::<NavAgent2d>(id)
+            .unwrap()
+            .remaining()
+            .to_vec()
+    };
+    let nav = |app: &App| app.world().resource::<NavMesh2dQuery>().topology_version();
+    assert_eq!(tick(&mut app), 2);
+    let direct = remaining(&app, far);
+    let routes = [2., 6.].map(|y| {
+        app.world()
+            .resource::<NavMesh2dQuery>()
+            .find_path(
+                Vec2::new(1., y),
+                Vec2::new(11., y),
+                &NavQueryFilter::default(),
+            )
+            .unwrap()
+    });
+    let obstacle = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::from_xy(6., 2.),
+            NavObstacle2d::rectangle(Vec2::ONE)
+                .with_avoid(false)
+                .with_carve(true),
+        ))
+        .id();
+    assert_eq!(tick(&mut app), 1);
+    let q = app.world().resource::<NavMesh2dQuery>();
+    assert!(!q.is_path_current(&routes[0]));
+    assert!(q.is_path_current(&routes[1]));
+    assert!(!q.contains_point(Vec2::new(6., 2.), q.filter()));
+    assert!(remaining(&app, near).len() > 1);
+    assert_eq!(remaining(&app, far), direct);
+    let version = nav(&app);
+    assert_eq!(tick(&mut app), 0);
+    assert_eq!(nav(&app), version);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform2d>(obstacle)
+        .unwrap()
+        .translation
+        .y = 6.;
+    assert_eq!(tick(&mut app), 2);
+    assert_eq!(remaining(&app, near).len(), 1);
+    assert!(remaining(&app, far).len() > 1);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<NavObstacle2d>(obstacle)
+        .unwrap()
+        .enabled = false;
+    assert_eq!(tick(&mut app), 1);
+    assert_eq!(remaining(&app, far), direct);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<NavObstacle2d>(obstacle)
+        .unwrap()
+        .enabled = true;
+    assert_eq!(tick(&mut app), 1);
+    app.world_mut().unwrap().despawn(obstacle);
+    assert_eq!(tick(&mut app), 1);
+    assert_eq!(remaining(&app, far), direct);
+}
+
+#[test]
+fn jump_progress_is_explicit_even_when_the_pose_projects_beyond_the_endpoint() {
+    use nara_nav::{NavQueryError, NavTraversalKind, OffMeshLinkPolicy};
+    let mut nav = query(grid(5, 1, |x, _| x == 0 || x == 4));
+    let spec = bridge_spec();
+    let id = nav.add_off_mesh_link(spec).unwrap();
+    assert!(nav.set_off_mesh_link_kind(id, NavTraversalKind::Jump));
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    app.insert_resource(nav).unwrap();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::from_translation(spec.start),
+            NavAgent2d::autonomous(spec.end).with_radius(0.),
+        ))
+        .id();
+    let step = Duration::from_millis(50);
+    app.step_fixed(step).unwrap();
+    let submit = |app: &mut App, progress, pose| {
+        app.world_mut()
+            .unwrap()
+            .resource_scope(|world, nav: Mut<NavMesh2dQuery>| {
+                let result = world
+                    .get_mut::<NavAgent2d>(entity)
+                    .unwrap()
+                    .submit_traversal_progress(&nav, id, progress, pose)?;
+                world.get_mut::<Transform2d>(entity).unwrap().translation = result;
+                Ok::<_, NavQueryError>(result)
+            })
+    };
+    let agent = |app: &App| app.world().get::<NavAgent2d>(entity).unwrap().clone();
+    assert_eq!(agent(&app).traversal_request().unwrap().progress, 0.);
+    assert!(agent(&app).active_off_mesh_link().is_none());
+    let apex = Vec2::new(5., 8.);
+    assert_eq!(submit(&mut app, 0.4, apex), Ok(apex));
+    app.step_fixed(step).unwrap();
+    assert_eq!(position(&app, entity), apex);
+    assert_eq!(agent(&app).velocity(), Vec2::ZERO);
+    let snapshot = agent(&app).off_mesh_link_snapshot().unwrap();
+    assert_eq!(snapshot.link.progress, 0.4);
+    assert_eq!(snapshot.position, apex.as_dvec2());
+    assert_eq!(snapshot.traversal_kind, NavTraversalKind::Jump);
+    let mut deferred = NavAgent2d::default();
+    assert_eq!(deferred.resume_off_mesh_link_snapshot(snapshot), Ok(apex));
+    assert_eq!(
+        deferred.traversal_request(),
+        agent(&app).traversal_request()
+    );
+    assert_eq!(
+        deferred.submit_traversal_progress(app.world().resource(), id, 1., apex),
+        Ok(spec.end)
+    );
+    let mut restored = NavAgent2d::default();
+    assert_eq!(
+        restored.resume_off_mesh_link_snapshot_on_query(app.world().resource(), snapshot),
+        Ok(apex)
+    );
+    assert_eq!(restored.cancel_traversal(), Some(spec.start));
+    assert!(restored.traversal_request().is_none());
+    assert_eq!(
+        submit(&mut app, f32::NAN, apex),
+        Err(NavQueryError::InvalidLinkProgress)
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NavMesh2dQuery>()
+        .set_off_mesh_link_policy(id, OffMeshLinkPolicy::Closed);
+    assert_eq!(
+        submit(&mut app, 1., apex),
+        Err(NavQueryError::LinkUnavailable)
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NavMesh2dQuery>()
+        .set_off_mesh_link_policy(id, OffMeshLinkPolicy::DrainOnly);
+    assert_eq!(submit(&mut app, 1., apex), Ok(spec.end));
+    app.step_fixed(step).unwrap();
+    assert!(agent(&app).is_finished());
+}
+
+#[cfg(feature = "rollback")]
+#[test]
+fn replay_restores_carved_areas_costs_and_dynamic_link_state() {
+    use nara_input::replay::CanonicalDigest;
+    use nara_nav::{NavLinkAnchor, NavTraversalKind, rollback::NavCheckpoint2d};
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let mut costs = [1.; 64];
+    costs[2] = 3.;
+    let mesh = grid(12, 6, |_, _| true)
+        .with_navigation(vec![NavAreaId(2); 144], costs, vec![])
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let anchor = world.spawn(Transform2d::from_xy(4.5, 0.5)).id();
+    let obstacle = world
+        .spawn((
+            Transform2d::from_xy(6., 3.),
+            NavObstacle2d::circle(0.75)
+                .with_padding(0.25)
+                .with_carve(true),
+        ))
+        .id();
+    let mut nav = query(mesh);
+    let spec = bridge_spec();
+    let id = nav.add_off_mesh_link(spec).unwrap();
+    nav.set_off_mesh_link_kind(id, NavTraversalKind::Ladder);
+    nav.set_off_mesh_link_anchors(
+        id,
+        NavLinkAnchor::World(spec.start),
+        NavLinkAnchor::EntityLocal {
+            entity: anchor,
+            offset: Vec2::ZERO,
+        },
+    );
+    world.insert_resource(nav);
+    let step = Duration::from_millis(50);
+    app.step_fixed(step).unwrap();
+    let path = |app: &App| {
+        let q = app.world().resource::<NavMesh2dQuery>();
+        q.find_path(Vec2::new(1., 3.), Vec2::new(11., 3.), q.filter())
+            .unwrap()
+    };
+    let digest = |app: &App| {
+        let mut d = CanonicalDigest::new("carved");
+        NavCheckpoint2d::write_digest(app.world(), |e| Some(u64::from(e == anchor)), &mut d)
+            .unwrap();
+        d.finish()
+    };
+    let q = app.world().resource::<NavMesh2dQuery>();
+    let expected = path(&app);
+    assert!(expected.points().len() > 2);
+    assert!(
+        q.mesh()
+            .unwrap()
+            .triangle_areas()
+            .iter()
+            .all(|&a| a == NavAreaId(2))
+    );
+    assert_eq!(q.mesh().unwrap().area_cost(NavAreaId(2)), Some(3.));
+    assert!(!q.contains_point(Vec2::new(6., 3.9), q.filter()));
+    let mut filter = NavQueryFilter::default();
+    filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    assert!(q.find_path(spec.start, spec.end, &filter).is_none());
+    let saved = NavCheckpoint2d::capture(app.world(), |_| true);
+    let before = digest(&app);
+    let version = q.topology_version();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<NavMesh2dQuery>()
+        .remove_off_mesh_link(id);
+    *world.get_mut::<NavObstacle2d>(obstacle).unwrap() =
+        NavObstacle2d::polygon(&[Vec2::new(-1., -1.), Vec2::new(1., -1.), Vec2::Y])
+            .unwrap()
+            .with_carve(true);
+    app.step_fixed(step).unwrap();
+    assert_ne!(before, digest(&app));
+    assert_ne!(expected, path(&app));
+    assert!(
+        !app.world()
+            .resource::<NavMesh2dQuery>()
+            .contains_point(Vec2::new(6., 3.), &NavQueryFilter::default())
+    );
+    saved.restore(app.world_mut().unwrap());
+    assert_eq!(digest(&app), before);
+    assert_eq!(path(&app), expected);
+    let q = app.world().resource::<NavMesh2dQuery>();
+    assert_eq!(q.topology_version(), version);
+    assert_eq!(q.off_mesh_link_kind(id), Some(NavTraversalKind::Ladder));
+}
+
+#[test]
+fn resident_refresh_keeps_runtime_and_authored_handles_and_gates() {
+    use nara_nav::{NavTraversalKind, OffMeshLinkPolicy};
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let asset = "0193a100-1111-7000-8000-000000000001"
+        .parse::<AssetId>()
+        .unwrap();
+    let spec = bridge_spec();
+    let contents = |height| {
+        grid(5, height, |x, _| x == 0 || x == 4)
+            .with_navigation(
+                vec![NavAreaId(0); height as usize * 4],
+                [1.; 64],
+                vec![spec],
+            )
+            .unwrap()
+            .encode_cooked()
+    };
+    set_meshes(&mut app, [(asset, contents(1))]);
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<NavMesh2dAsset>(world, asset).unwrap();
+    world.resource_mut::<NavMesh2dQuery>().bind_handle(handle);
+    let tick = Duration::from_millis(50);
+    app.step_fixed(tick).unwrap();
+    let mut nav = app.world_mut().unwrap().resource_mut::<NavMesh2dQuery>();
+    let authored = nav.off_mesh_link_ids()[0];
+    let runtime = nav
+        .add_off_mesh_link(OffMeshLink2d { tag: 92, ..spec })
+        .unwrap();
+    nav.set_off_mesh_link_kind(runtime, NavTraversalKind::Jump);
+    nav.set_off_mesh_link_policy(authored, OffMeshLinkPolicy::Closed);
+    let before = nav.topology_version();
+    set_meshes(&mut app, [(asset, contents(2))]);
+    reload_asset_product_sync::<NavMesh2dAsset>(
+        app.world_mut().unwrap(),
+        AssetProductRef::primary(asset),
+    )
+    .unwrap();
+    app.step_fixed(tick).unwrap();
+    let nav = app.world().resource::<NavMesh2dQuery>();
+    assert!(nav.topology_version() > before);
+    assert_eq!(nav.off_mesh_link_ids(), [authored, runtime]);
+    assert_eq!(
+        nav.off_mesh_link_policy(authored),
+        Some(OffMeshLinkPolicy::Closed)
+    );
+    assert_eq!(
+        nav.off_mesh_link_kind(runtime),
+        Some(NavTraversalKind::Jump)
+    );
+    assert_eq!(
+        nav.find_path(spec.start, spec.end, nav.filter())
+            .unwrap()
+            .links()[0]
+            .id,
+        runtime
+    );
+}
+
+#[test]
+fn standalone_carves_cover_docks_without_snapping_across_the_cut() {
+    let mut nav = query(grid(5, 1, |x, _| x == 0 || x == 4));
+    let spec = OffMeshLink2d {
+        max_snap_distance: 1.,
+        ..bridge_spec()
+    };
+    let id = nav.add_off_mesh_link(spec).unwrap();
+    let wall = NavObstacle2d::rectangle(Vec2::new(0.1, 1.))
+        .with_carve(true)
+        .with_padding(0.1);
+    let pose = Affine2::from_translation(spec.end);
+    assert!(nav.update_obstacles([(&wall, pose)]));
+    assert!(!nav.update_obstacles([(&wall, pose)]));
+    assert!(!nav.contains_point(spec.end - Vec2::X * 0.15, nav.filter()));
+    assert!(
+        nav.find_path(spec.start, spec.end + Vec2::X * 0.4, nav.filter())
+            .is_none()
+    );
+    assert!(nav.update_obstacles([]));
+    assert_eq!(
+        nav.find_path(spec.start, spec.end, nav.filter())
+            .unwrap()
+            .links()[0]
+            .id,
+        id
+    );
+}
+
+#[test]
+fn queued_agent_boards_only_after_a_runtime_bridge_opens_and_retreats_on_removal() {
+    use nara_nav::{NavTraversalKind, OffMeshLinkPolicy};
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    app.insert_resource(query(grid(5, 1, |x, _| x == 0 || x == 4)))
+        .unwrap();
+    let spec = bridge_spec();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::from_translation(spec.start),
+            NavAgent2d::autonomous(spec.end)
+                .with_max_snap_distance(0.01)
+                .with_radius(0.)
+                .with_speed(2.)
+                .with_acceleration(0.)
+                .with_arrival_distance(0.01),
+        ))
+        .id();
+    let agent = |app: &App| app.world().get::<NavAgent2d>(entity).unwrap().clone();
+    let step = Duration::from_millis(50);
+    app.step_fixed(step).unwrap();
+    assert!(agent(&app).is_partial());
+    let mut nav = app.world_mut().unwrap().resource_mut::<NavMesh2dQuery>();
+    let id = nav.add_off_mesh_link(spec).unwrap();
+    nav.set_off_mesh_link_kind(id, NavTraversalKind::MovingPlatform);
+    nav.set_off_mesh_link_policy(id, OffMeshLinkPolicy::DrainOnly);
+    app.step_fixed(step).unwrap();
+    assert!(agent(&app).traversal_request().is_none());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NavMesh2dQuery>()
+        .set_off_mesh_link_policy(id, OffMeshLinkPolicy::Open);
+    for _ in 0..10 {
+        app.step_fixed(step).unwrap();
+        if agent(&app).traversal_request().is_some() {
+            break;
+        }
+    }
+    assert_eq!(agent(&app).traversal_request().unwrap().progress, 0.);
+    let mid = spec.start.lerp(spec.end, 0.5);
+    let world = app.world_mut().unwrap();
+    world.resource_scope(|world, mut nav: Mut<NavMesh2dQuery>| {
+        let mut rider = world.get_mut::<NavAgent2d>(entity).unwrap();
+        nav.set_off_mesh_link_policy(id, OffMeshLinkPolicy::DrainOnly);
+        assert_eq!(
+            rider.submit_traversal_progress(&nav, id, 0.5, mid),
+            Err(nara_nav::NavQueryError::LinkUnavailable)
+        );
+        nav.set_off_mesh_link_policy(id, OffMeshLinkPolicy::Open);
+        rider.submit_traversal_progress(&nav, id, 0.5, mid).unwrap();
+        world.get_mut::<Transform2d>(entity).unwrap().translation = mid;
+        assert!(nav.remove_off_mesh_link(id));
+    });
+    app.step_fixed(step).unwrap();
+    assert!(agent(&app).traversal_request().is_none());
+    assert!(position(&app, entity).x < mid.x);
+    assert!(agent(&app).is_partial());
+}
+
+#[test]
+fn agent_reaches_goal_around_a_circle_inside_a_single_cooked_face() {
+    let mesh = NavMesh2dAsset::new(
+        vec![Vec2::ZERO, Vec2::X * 24., Vec2::Y * 24.],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    app.insert_resource(query(mesh)).unwrap();
+    let world = app.world_mut().unwrap();
+    let center = Vec2::new(6., 3.);
+    world.spawn((
+        Transform2d::from_translation(center),
+        NavObstacle2d::circle(1.).with_carve(true).with_avoid(false),
+    ));
+    let goal = Vec2::new(11., 3.);
+    let id = world
+        .spawn((
+            Transform2d::from_xy(1., 3.),
+            NavAgent2d::autonomous(goal)
+                .with_radius(0.)
+                .with_speed(5.)
+                .with_acceleration(0.)
+                .with_arrival_distance(0.001),
+        ))
+        .id();
+    for _ in 0..120 {
+        app.step_fixed(Duration::from_millis(50)).unwrap();
+        assert!(position(&app, id).distance(center) >= 0.999);
+        if app.world().get::<NavAgent2d>(id).unwrap().is_finished() {
+            break;
+        }
+    }
+    assert!(
+        position(&app, id).distance(goal) < 0.001,
+        "{:?}",
+        app.world().get::<NavAgent2d>(id)
+    );
+}
+
+#[test]
+fn manual_advance_rechecks_carved_ground_after_committed_landing() {
+    let mut nav = query(grid(9, 1, |x, _| x == 0 || x >= 4));
+    let spec = bridge_spec();
+    nav.add_off_mesh_link(spec).unwrap();
+    let goal = Vec2::new(8.5, 0.5);
+    let mut agent = NavAgent2d::default();
+    agent.follow_path(nav.find_path(spec.start, goal, nav.filter()).unwrap());
+    let mid = agent.advance_with_query(&nav, spec.start, 2.);
+    assert!(agent.active_off_mesh_link().is_some());
+    let wall = NavObstacle2d::rectangle(Vec2::new(0.2, 1.)).with_carve(true);
+    nav.update_obstacles([(&wall, Affine2::from_translation(Vec2::new(6., 0.5)))]);
+    assert_eq!(agent.advance_with_query(&nav, mid, 20.), spec.end);
+    assert_eq!(agent.path_status(), nara_nav::NavPathStatus::Invalidated);
+    assert_eq!(agent.advance_with_query(&nav, spec.end, 20.), spec.end);
+    nav.update_obstacles([]);
+    assert_eq!(agent.advance_with_query(&nav, spec.end, 20.), goal);
+}
+
+#[test]
+fn dynamic_linear_advance_uses_live_exit_and_keeps_only_matching_remainders() {
+    use nara_nav::NavLinkAnchor::World;
+    for shift in [Vec2::ZERO, Vec2::Y] {
+        let mut nav = query(grid(8, 2, |x, _| x == 0 || x >= 4));
+        let spec = bridge_spec();
+        let id = nav.add_off_mesh_link(spec).unwrap();
+        nav.set_off_mesh_link_anchors(id, World(spec.start), World(spec.end));
+        nav.update_link_anchors(|_, _| None);
+        let goal = Vec2::new(7.5, 0.5);
+        let mut agent = NavAgent2d::default();
+        agent.follow_path(nav.find_path(spec.start, goal, nav.filter()).unwrap());
+        let mid = agent.advance_with_query(&nav, spec.start, 1.);
+        nav.set_off_mesh_link_anchors(id, World(spec.start), World(spec.end + shift));
+        nav.update_link_anchors(|_, _| None);
+        let exit = agent.advance_with_query(&nav, mid, 20.);
+        if shift == Vec2::ZERO {
+            assert_eq!(exit, goal);
+            assert_eq!(agent.path_status(), nara_nav::NavPathStatus::Arrived);
+        } else {
+            assert_eq!(exit, spec.end + shift);
+            assert_eq!(agent.path_status(), nara_nav::NavPathStatus::Invalidated);
+        }
+    }
+}
+
+#[test]
+fn explicit_external_cancel_recovers_original_launch_after_closure_or_despawn() {
+    use nara_nav::{NavLinkAnchor, NavTraversalKind, OffMeshLinkPolicy};
+    for despawn in [false, true] {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+        let spec = bridge_spec();
+        let platform = app
+            .world_mut()
+            .unwrap()
+            .spawn(Transform2d::from_translation(spec.start))
+            .id();
+        let mut nav = query(grid(5, 2, |x, _| x == 0 || x == 4));
+        let id = nav.add_off_mesh_link(spec).unwrap();
+        nav.set_off_mesh_link_kind(id, NavTraversalKind::MovingPlatform);
+        nav.set_off_mesh_link_anchors(
+            id,
+            NavLinkAnchor::EntityLocal {
+                entity: platform,
+                offset: Vec2::ZERO,
+            },
+            NavLinkAnchor::World(spec.end),
+        );
+        nav.update_link_anchors(|_, _| Some(spec.start));
+        let mut agent = NavAgent2d::default().with_motion_mode(MotionMode::Transform);
+        agent.follow_path(nav.find_path(spec.start, spec.end, nav.filter()).unwrap());
+        assert_eq!(agent.advance_with_query(&nav, spec.start, 2.), spec.start);
+        let pose = Vec2::new(2., 3.);
+        agent
+            .submit_traversal_progress(&nav, id, 0.5, pose)
+            .unwrap();
+        app.insert_resource(nav).unwrap();
+        let rider = app
+            .world_mut()
+            .unwrap()
+            .spawn((Transform2d::from_translation(pose), agent))
+            .id();
+        let step = Duration::from_millis(50);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform2d>(platform)
+            .unwrap()
+            .translation += Vec2::Y;
+        app.step_fixed(step).unwrap();
+        assert_eq!(
+            app.world()
+                .get::<NavAgent2d>(rider)
+                .unwrap()
+                .traversal_request()
+                .unwrap()
+                .start,
+            spec.start + Vec2::Y
+        );
+        if despawn {
+            app.world_mut().unwrap().despawn(platform);
+        } else {
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<NavMesh2dQuery>()
+                .set_off_mesh_link_policy(id, OffMeshLinkPolicy::Closed);
+        }
+        app.step_fixed(step).unwrap();
+        let mut agent = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<NavAgent2d>(rider)
+            .unwrap();
+        assert_eq!(agent.path_status(), nara_nav::NavPathStatus::Invalidated);
+        assert_eq!(agent.cancel_traversal(), Some(spec.start));
+        assert_eq!(agent.cancel_traversal(), None);
+    }
+}
+
+#[test]
+fn polygon_rejects_intersections_overlaps_and_reversals_but_allows_concavity() {
+    use nara_nav::NavPolygon2d;
+    for points in [
+        vec![[0., 0.], [2., 2.], [0., 2.], [2., 0.]],
+        vec![[0., 0.], [2., 0.], [1., 0.], [1., 1.]],
+        vec![[0., 0.], [4., 0.], [4., 2.], [1., 0.], [3., 0.], [0., 2.]],
+    ] {
+        assert!(
+            NavPolygon2d::new(&points.into_iter().map(Vec2::from_array).collect::<Vec<_>>())
+                .is_none()
+        );
+    }
+    let mut valid = [Vec2::ZERO, Vec2::X, Vec2::splat(0.25), Vec2::Y];
+    assert!(NavPolygon2d::new(&valid).is_some());
+    valid.reverse();
+    assert!(NavPolygon2d::new(&valid).is_some());
+}
+
+#[test]
+fn registration_checks_live_docks_and_carved_faces_before_publication() {
+    use nara_nav::{NavLinkAnchor::World, NavQueryError};
+    let mut nav = query(grid(5, 2, |x, _| x == 0 || x == 4));
+    let spec = bridge_spec();
+    let moved = OffMeshLink2d {
+        start: spec.start + Vec2::Y,
+        end: spec.end + Vec2::Y,
+        ..spec
+    };
+    let id = nav.add_off_mesh_link(spec).unwrap();
+    nav.set_off_mesh_link_anchors(id, World(moved.start), World(moved.end));
+    nav.update_link_anchors(|_, _| None);
+    let version = nav.topology_version();
+    assert_eq!(
+        nav.add_off_mesh_link(moved),
+        Err(NavQueryError::DuplicateLink)
+    );
+    assert_eq!(nav.topology_version(), version);
+    assert_eq!(nav.off_mesh_link_ids(), [id]);
+    let wall = NavObstacle2d::rectangle(Vec2::splat(0.25)).with_carve(true);
+    nav.update_obstacles([(&wall, Affine2::from_translation(spec.end))]);
+    assert_eq!(
+        nav.add_off_mesh_link(spec),
+        Err(NavQueryError::InvalidLinkEndpoints)
+    );
+    nav.update_obstacles([]);
+    let other = nav.add_off_mesh_link(spec).unwrap();
+    assert_eq!(
+        nav.find_path(spec.start, spec.end, nav.filter())
+            .unwrap()
+            .links()[0]
+            .id,
+        other
+    );
+}
+
+const LARGE_X: f32 = 16_777_216.;
+
+fn distant_floor() -> NavMesh2dQuery {
+    query(
+        NavMesh2dAsset::new(
+            vec![
+                Vec2::new(LARGE_X, 0.),
+                Vec2::new(LARGE_X + 32., 0.),
+                Vec2::new(LARGE_X + 32., 12.),
+                Vec2::new(LARGE_X, 12.),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn distant_polygon_cuts_preserve_portals_in_both_windings() {
+    let mut ring = [
+        Vec2::new(-4., -2.),
+        Vec2::new(4., -1.),
+        Vec2::new(2., 3.),
+        Vec2::new(-4., 2.),
+    ];
+    let carve = |ring: &[Vec2]| {
+        let mut nav = distant_floor();
+        let shape = NavObstacle2d::polygon(ring).unwrap().with_carve(true);
+        let center = Vec2::new(LARGE_X + 16., 6.);
+        nav.update_obstacles([(&shape, Affine2::from_translation(center))]);
+        let mesh = nav.mesh().unwrap();
+        assert!(!nav.contains_point(center, nav.filter()));
+        assert!((0..mesh.triangles().len()).all(|i| mesh.component_id(i as u32) == Some(0)));
+        let path = nav
+            .find_path(center - Vec2::X * 12., center + Vec2::X * 12., nav.filter())
+            .unwrap();
+        assert!(path.points().len() > 2);
+        (mesh.clone(), path.points().to_vec())
+    };
+    let forward = carve(&ring);
+    ring.reverse();
+    assert_eq!(forward, carve(&ring));
+}
+
+#[test]
+fn large_x_never_hides_a_short_y_wall_or_disconnected_bank() {
+    let mut nav = distant_floor();
+    let center = Vec2::new(LARGE_X + 16., 6.);
+    let start = center - Vec2::Y * 0.5;
+    let end = center + Vec2::Y * 0.5;
+    let path = nav.find_path(start, end, nav.filter()).unwrap();
+    let wall = NavObstacle2d::rectangle(Vec2::new(20., 0.125)).with_carve(true);
+    nav.update_obstacles([(&wall, Affine2::from_translation(center))]);
+    assert!(nav.contains_point(start, nav.filter()) && nav.contains_point(end, nav.filter()));
+    assert!(nav.find_path(start, end, nav.filter()).is_none());
+    assert!(!nav.is_path_current(&path));
+    let mut agent = NavAgent2d::default();
+    agent.follow_path(path);
+    assert_eq!(agent.advance_with_query(&nav, start, 3.), start);
+}
+
+#[cfg(feature = "rollback")]
+#[test]
+fn agent_digest_distinguishes_covered_deleted_and_foreign_link_paths() {
+    use nara_input::replay::CanonicalDigest;
+    let make = || query(grid(5, 1, |x, _| x == 0 || x == 4));
+    let spec = bridge_spec();
+    let mut nav = make();
+    let id = nav.add_off_mesh_link(spec).unwrap();
+    let mut agent = NavAgent2d::default();
+    agent.follow_path(nav.find_path(spec.start, spec.end, nav.filter()).unwrap());
+    let digest = |nav: &NavMesh2dQuery| {
+        let mut digest = CanonicalDigest::new("test.link");
+        agent
+            .write_checkpoint_digest(Some(nav), &mut digest)
+            .unwrap();
+        digest.finish()
+    };
+    let original = digest(&nav);
+    let obstacle = NavObstacle2d::rectangle(Vec2::splat(0.2)).with_carve(true);
+    nav.update_obstacles([(&obstacle, Affine2::from_translation(spec.end))]);
+    let covered = digest(&nav);
+    assert_ne!(covered, original);
+    nav.remove_off_mesh_link(id);
+    let deleted = digest(&nav);
+    assert_ne!(covered, deleted);
+    assert_ne!(deleted, digest(&make()));
+}
+
+#[test]
+fn unrelated_carves_preserve_weighted_detour_and_search_budget() {
+    use nara_nav::NavStepMetrics2d;
+    let mut costs = [1.; 64];
+    costs[1] = 100.;
+    let mut areas = vec![NavAreaId(0); 80];
+    areas[6..14].fill(NavAreaId(1));
+    let floor = grid(10, 4, |_, _| true)
+        .with_navigation(areas, costs, vec![])
+        .unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    app.insert_resource(query(floor)).unwrap();
+    let start = Vec2::splat(0.5);
+    let goal = Vec2::new(9.5, 0.5);
+    let id = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::from_translation(start),
+            NavAgent2d::autonomous(goal).with_speed(0.),
+        ))
+        .id();
+    let step = Duration::from_millis(50);
+    app.step_fixed(step).unwrap();
+    let nav = app.world().resource::<NavMesh2dQuery>();
+    assert_eq!(
+        nav.raycast_outcome(start, goal, nav.filter()),
+        NavRaycastOutcome2d::Clear
+    );
+    let before = app
+        .world()
+        .get::<NavAgent2d>(id)
+        .unwrap()
+        .remaining()
+        .to_vec();
+    assert!(before.len() > 1);
+    let obstacle = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::from_xy(5., 3.5),
+            NavObstacle2d::rectangle(Vec2::splat(0.25)).with_carve(true),
+        ))
+        .id();
+    for enabled in [true, false] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<NavObstacle2d>(obstacle)
+            .unwrap()
+            .enabled = enabled;
+        app.step_fixed(step).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<NavStepMetrics2d>()
+                .searches_performed,
+            0
+        );
+        assert_eq!(
+            app.world().get::<NavAgent2d>(id).unwrap().remaining(),
+            before
+        );
+    }
+}
+
+#[test]
+fn fixed_linear_lands_and_walks_the_rest_of_an_explicit_path() {
+    use nara_nav::{NavLinkAnchor::World, NavPathStatus, OffMeshLinkPolicy};
+    let mut nav = query(grid(8, 1, |x, _| x == 0 || x >= 4));
+    let spec = bridge_spec();
+    let id = nav.add_off_mesh_link(spec).unwrap();
+    nav.set_off_mesh_link_anchors(id, World(spec.start), World(spec.end));
+    nav.update_link_anchors(|_, _| None);
+    let goal = Vec2::new(7.5, 0.5);
+    let mut agent = NavAgent2d::default()
+        .with_motion_mode(MotionMode::Transform)
+        .with_radius(0.)
+        .with_speed(10.)
+        .with_acceleration(0.)
+        .with_arrival_distance(0.001);
+    agent.follow_path(nav.find_path(spec.start, goal, nav.filter()).unwrap());
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    app.insert_resource(nav).unwrap();
+    let rider = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform2d::from_translation(spec.start), agent))
+        .id();
+    let step = Duration::from_millis(50);
+    app.step_fixed(step).unwrap();
+    assert!(
+        app.world()
+            .get::<NavAgent2d>(rider)
+            .unwrap()
+            .active_off_mesh_link()
+            .is_some()
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NavMesh2dQuery>()
+        .set_off_mesh_link_policy(id, OffMeshLinkPolicy::DrainOnly);
+    for _ in 0..20 {
+        app.step_fixed(step).unwrap();
+    }
+    assert_eq!(position(&app, rider), goal);
+    assert_eq!(
+        app.world().get::<NavAgent2d>(rider).unwrap().path_status(),
+        NavPathStatus::Arrived
+    );
 }

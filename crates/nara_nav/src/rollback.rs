@@ -16,6 +16,40 @@ use crate::{
     origin::ObstacleOrigins,
 };
 
+pub(crate) fn write_motion<V: Copy>(
+    digest: &mut CanonicalDigest,
+    motion: Option<&crate::traversal::LinkMotion<V>>,
+    ordinal: &impl Fn(Entity) -> Option<u64>,
+    vector: impl Fn(&mut CanonicalDigest, V) -> DigestResult,
+) -> DigestResult {
+    let motion = motion.copied().unwrap_or_default();
+    digest.push_u64(motion.revision);
+    digest.push_bool(motion.ready);
+    digest.push_u8(motion.kind as u8);
+    if let Some(anchors) = motion.anchors {
+        digest.push_bool(true);
+        for anchor in anchors {
+            match anchor {
+                crate::NavLinkAnchor::World(p) => {
+                    digest.push_bool(false);
+                    vector(digest, p)?;
+                }
+                crate::NavLinkAnchor::EntityLocal { entity, offset } => {
+                    digest.push_bool(true);
+                    digest.push_u64(ordinal(entity).unwrap_or(u64::MAX));
+                    vector(digest, offset)?;
+                }
+            }
+        }
+    } else {
+        digest.push_bool(false);
+    }
+    optional(digest, motion.last, |digest, [a, b]| {
+        vector(digest, a)?;
+        vector(digest, b)
+    })
+}
+
 pub(crate) type DigestResult = Result<(), CanonicalDigestError>;
 
 #[derive(Resource)]
@@ -99,7 +133,7 @@ impl NavCheckpoint2d {
         optional(
             digest,
             world.get_resource::<NavMesh2dQuery>(),
-            |digest, query| query.write_digest(digest),
+            |digest, query| query.write_digest(digest, &ordinal),
         )?;
         optional(
             digest,
@@ -206,7 +240,7 @@ impl NavCheckpoint3d {
         optional(
             digest,
             world.get_resource::<NavMesh3dQuery>(),
-            |digest, query| query.write_digest(digest),
+            |digest, query| query.write_digest(digest, &ordinal),
         )?;
         optional(
             digest,

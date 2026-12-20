@@ -473,7 +473,8 @@ impl TiledNavMesh3d {
             .iter()
             .filter(|link| link.start_index + 1 >= next)
             .all(|link| {
-                filter.area_mask.contains(link.area)
+                self.off_mesh_link_revision(link.id) == Some(link.revision)
+                    && filter.area_mask.contains(link.area)
                     && self
                         .off_mesh_link_policy(link.id)
                         .is_some_and(|policy| policy.permits(false))
@@ -865,6 +866,8 @@ impl TiledNavMesh3d {
                     section.clear();
                     links.push(NavPathLink3d {
                         id: key.id,
+                        reverse: key.reverse,
+                        revision: self.off_mesh_link_revision(key.id).unwrap(),
                         tag: spec.tag,
                         area: spec.area,
                         start_index: points.len() - 1,

@@ -91,7 +91,7 @@ pub(crate) fn update(
         Query<&EntityIdentity>,
     ),
     mut nav: ResMut<NavMesh3dQuery>,
-    tiled: Option<Res<TiledNavMesh3d>>,
+    mut tiled: Option<ResMut<TiledNavMesh3d>>,
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent3d), With<Transform3d>>,
     obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
@@ -135,6 +135,26 @@ pub(crate) fn update(
     motions.clear();
     staged.clear();
     let mut shapes = Vec::new();
+    {
+        let poses = transforms.p0();
+        cache.clear();
+        let mut resolve = |entity, offset| {
+            poses.get(entity).ok()?.0?;
+            let pose = cache.agent_pose(entity, &poses)?;
+            Some(pose.affine.transform_point3(offset))
+        };
+        if nav
+            .bypass_change_detection()
+            .update_link_anchors(&mut resolve)
+        {
+            nav.set_changed();
+        }
+        if let Some(grid) = &mut tiled
+            && grid.bypass_change_detection().update_link_anchors(resolve)
+        {
+            grid.set_changed();
+        }
+    }
     let tiled = tiled.as_deref().filter(|grid| grid.tile_count() != 0);
     let mut filter = tiled
         .map_or_else(|| nav.filter(), TiledNavMesh3d::filter)

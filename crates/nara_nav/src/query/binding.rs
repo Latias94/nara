@@ -57,6 +57,7 @@ impl NavMesh3dQuery {
             candidate.filter = self.filter.clone();
             candidate.set_source_to_local(self.source_to_local);
             if let Some(surface) = &self.surface {
+                candidate.restore_links(self);
                 candidate.set_carves(surface.carves.clone());
             }
             candidate.binding = self.binding.take();

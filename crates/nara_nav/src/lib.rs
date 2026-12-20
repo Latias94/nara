@@ -13,7 +13,6 @@ pub mod bake;
 #[cfg(all(feature = "3d", feature = "debug-draw"))]
 pub mod debug_draw;
 mod filter;
-#[cfg(feature = "3d")]
 mod gate;
 #[cfg(feature = "2d")]
 mod grid2d;
@@ -35,7 +34,9 @@ mod repath;
 pub mod rollback;
 mod search;
 mod traversal;
-pub use traversal::{ActiveOffMeshLink, OffMeshLinkSnapshot};
+pub use traversal::{
+    ActiveOffMeshLink, NavLinkAnchor, NavTraversalKind, NavTraversalRequest, OffMeshLinkSnapshot,
+};
 #[cfg(feature = "3d")]
 mod steering;
 #[cfg(feature = "2d")]
@@ -59,7 +60,6 @@ pub use filter::{
     NavAreaId, NavAreaMask, NavQueryError, NavQueryFilter, NavReachability, OffMeshLinkId,
     OffMeshLinkPolicy,
 };
-#[cfg(feature = "3d")]
 pub use gate::{OffMeshLinkController3d, OffMeshLinkGateTransition};
 #[cfg(feature = "2d")]
 pub use grid2d::{
@@ -80,7 +80,8 @@ pub use steering::{
 };
 #[cfg(feature = "2d")]
 pub use steering2d::{
-    ActiveOffMeshLink2d, Nav2dUpdateSet, NavAgent2d, NavObstacle2d, NavSteeringState2d,
+    ActiveOffMeshLink2d, Nav2dUpdateSet, NavAgent2d, NavObstacle2d, NavObstacleShape2d,
+    NavPolygon2d, NavSteeringState2d,
 };
 #[cfg(feature = "3d")]
 pub use tiled::{
@@ -106,22 +107,23 @@ pub mod prelude {
     #[cfg(feature = "2d")]
     pub use crate::{
         ActiveOffMeshLink2d, Nav2dPlugin, Nav2dUpdateSet, NavAgent2d, NavMesh2dAsset,
-        NavMesh2dQuery, NavObstacle2d, NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d,
-        NavRaycastOutcome2d, NavStepMetrics2d, OffMeshLink2d,
+        NavMesh2dQuery, NavObstacle2d, NavObstacleShape2d, NavPath2d, NavPath2dResult,
+        NavPathLink2d, NavPolygon2d, NavRaycastHit2d, NavRaycastOutcome2d, NavStepMetrics2d,
+        OffMeshLink2d,
     };
     #[cfg(feature = "3d")]
     pub use crate::{
         ActiveOffMeshLink3d, DirtyNavTiles, Nav3dPlugin, Nav3dUpdateSet, NavAgent3d,
         NavMesh3dAsset, NavMesh3dQuery, NavMeshTile3d, NavObstacle3d, NavObstacleShape3d,
         NavPath3d, NavPath3dResult, NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
-        NavStepMetrics3d, NavTileBaker, NavTileConfig, NavTileCoord, OffMeshLink3d,
-        OffMeshLinkController3d, OffMeshLinkGateTransition, TiledNavMesh3d, TiledNavMesh3dPlugin,
-        TiledNavMeshBakeSettings,
+        NavStepMetrics3d, NavTileBaker, NavTileConfig, NavTileCoord, OffMeshLink3d, TiledNavMesh3d,
+        TiledNavMesh3dPlugin, TiledNavMeshBakeSettings,
     };
     pub use crate::{
-        MotionMode, NavAreaId, NavAreaMask, NavMeshError, NavPathStatus, NavQueryError,
-        NavQueryFilter, NavReachability, NavRepathConfig, OffMeshLinkId, OffMeshLinkPolicy,
-        OffMeshLinkSnapshot,
+        MotionMode, NavAreaId, NavAreaMask, NavLinkAnchor, NavMeshError, NavPathStatus,
+        NavQueryError, NavQueryFilter, NavReachability, NavRepathConfig, NavTraversalKind,
+        NavTraversalRequest, OffMeshLinkController3d, OffMeshLinkGateTransition, OffMeshLinkId,
+        OffMeshLinkPolicy, OffMeshLinkSnapshot,
     };
     #[cfg(feature = "bake-3d")]
     pub use crate::{

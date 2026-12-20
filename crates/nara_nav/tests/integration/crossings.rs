@@ -944,6 +944,8 @@ fn resume_accepts_oblique_waypoint_entry_residual_and_rejects_excess_drift() {
     let start = Vec3::new(-14., 0., 0.);
     let end = Vec3::new(14., 0., 0.);
     let make = |progress, position| OffMeshLinkSnapshot {
+        launch: start.as_dvec3(),
+        traversal_kind: nara_nav::NavTraversalKind::Linear,
         link: ActiveOffMeshLink3d {
             id: run.bridges[0],
             start,

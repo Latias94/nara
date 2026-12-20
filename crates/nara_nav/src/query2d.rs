@@ -5,7 +5,10 @@ use nara_asset::{AssetProductRef, AssetServer, Assets, Handle};
 use nara_core::Vec2;
 use nara_ecs::{DetectChangesMut, Res, ResMut, Resource};
 
-use crate::OffMeshLinkPolicy;
+use crate::{NavQueryError, OffMeshLink2d, OffMeshLinkPolicy};
+use std::collections::BTreeMap;
+mod carve;
+mod links;
 use crate::{
     NavBinding, NavBindingTarget, NavMesh2dAsset, NavMeshError, NavQueryFilter, NavReachability,
     OffMeshLinkId,
@@ -23,17 +26,31 @@ use surface::{Projection, Triangle, walkable};
 #[derive(Clone, Debug)]
 pub struct NavPath2d {
     points: Vec<Vec2>,
+    precise: Vec<DVec2>,
     links: Vec<NavPathLink2d>,
     generation: Arc<()>,
+    carve_revision: Arc<()>,
 }
 
 impl PartialEq for NavPath2d {
     fn eq(&self, other: &Self) -> bool {
-        self.points == other.points && self.links == other.links
+        self.precise == other.precise && self.links == other.links
     }
 }
 
 impl NavPath2d {
+    pub(crate) fn waypoint(&self, index: usize) -> Option<DVec2> {
+        self.precise.get(index).copied()
+    }
+
+    pub(crate) fn belongs_to(&self, nav: &NavMesh2dQuery) -> bool {
+        Arc::ptr_eq(&self.generation, &nav.generation)
+    }
+
+    pub(crate) fn carve_changed(&self, nav: &NavMesh2dQuery) -> bool {
+        !Arc::ptr_eq(&self.carve_revision, &nav.carve_revision)
+    }
+
     pub(crate) fn active_link(&self, next: usize) -> Option<&NavPathLink2d> {
         let index = self
             .links
@@ -59,6 +76,8 @@ pub struct NavPathLink2d {
     pub area: crate::NavAreaId,
     /// Index of the entry waypoint. The exit is the next waypoint.
     pub start_index: usize,
+    pub reverse: bool,
+    pub revision: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,11 +92,18 @@ pub struct NavPath2dResult {
 #[cfg_attr(feature = "rollback", derive(Clone))]
 pub struct NavMesh2dQuery {
     mesh: Option<Arc<NavMesh2dAsset>>,
-    links: Arc<HashMap<OffMeshLinkId, usize>>,
+    base: Option<Arc<NavMesh2dAsset>>,
+    rings: Vec<Vec<DVec2>>,
+    declarations: BTreeMap<OffMeshLinkId, OffMeshLink2d>,
+    motions: crate::traversal::Motions<DVec2>,
+    links: Arc<BTreeMap<OffMeshLinkId, ResolvedLink2d>>,
+    topology: u64,
+    publication: Arc<()>,
     outgoing: Arc<HashMap<u32, Vec<DirectedLink>>>,
     policies: HashMap<OffMeshLinkId, OffMeshLinkPolicy>,
     link_bound: f64,
     generation: Arc<()>,
+    carve_revision: Arc<()>,
     filter: NavQueryFilter,
     filter_revision: Arc<()>,
     binding: Option<NavBinding<NavMesh2dAsset>>,
@@ -93,19 +119,19 @@ impl NavMesh2dQuery {
         filter: &NavQueryFilter,
     ) -> Option<crate::traversal::Binding<DVec2>> {
         let mesh = self.mesh()?;
-        let entry = |id: &OffMeshLinkId| {
-            self.links
-                .get(id)
-                .map(|&index| &mesh.resolved_links()[index])
-        };
+        let entry = |id: &OffMeshLinkId| self.links.get(id);
         let ids = self.links.keys();
         let matches = |id: &OffMeshLinkId| {
             entry(id).is_some_and(|link| {
                 let declaration = link.declaration;
                 let point = |p: DVec2| p.as_vec2();
+                let [start, end] = self
+                    .in_transit(*id)
+                    .map(|points| points.map(DVec2::as_vec2))
+                    .unwrap_or_else(|| [point(link.start.position), point(link.end.position)]);
                 saved.matches(
-                    point(link.start.position),
-                    point(link.end.position),
+                    start,
+                    end,
                     declaration.bidirectional,
                     declaration.tag,
                     declaration.area,
@@ -114,9 +140,11 @@ impl NavMesh2dQuery {
         };
         let id = saved.resolve_id(bound, entry(&saved.id).is_some(), ids.copied(), matches)?;
         let link = entry(&id)?;
-        let point = |p: DVec2| p.as_vec2().as_dvec2();
-        let mut anchors = [point(link.start.position), point(link.end.position)];
-        if anchors[0].as_vec2() != saved.start {
+        let mut anchors = self
+            .in_transit(id)
+            .unwrap_or([link.start.position, link.end.position]);
+        let reverse = anchors[0].as_vec2() != saved.start;
+        if reverse {
             anchors.reverse();
         }
         let allowed = filter.area_mask.contains(saved.area)
@@ -128,6 +156,7 @@ impl NavMesh2dQuery {
             });
         Some(crate::traversal::Binding {
             id,
+            reverse,
             anchors,
             allowed,
         })
@@ -137,15 +166,13 @@ impl NavMesh2dQuery {
     /// declarations with fresh handles before restoring policy and agent records.
     #[must_use]
     pub fn off_mesh_link_ids(&self) -> Vec<OffMeshLinkId> {
-        let mut ids: Vec<_> = self.links.keys().copied().collect();
-        ids.sort_unstable();
-        ids
+        self.declarations.keys().copied().collect()
     }
 
     /// Current policy for this query's handle, including links unavailable to planning.
     #[must_use]
     pub fn off_mesh_link_policy(&self, id: OffMeshLinkId) -> Option<OffMeshLinkPolicy> {
-        self.links
+        self.declarations
             .contains_key(&id)
             .then(|| self.policies.get(&id).copied().unwrap_or_default())
     }
@@ -160,6 +187,7 @@ impl NavMesh2dQuery {
             return false;
         };
         if old != policy {
+            self.bump();
             let policies = &mut self.policies;
             if policy == OffMeshLinkPolicy::Open {
                 policies.remove(&id);
@@ -179,30 +207,12 @@ impl NavMesh2dQuery {
             link_bound: 1.0,
             ..Self::default()
         };
-        let mut links = HashMap::new();
-        let mut outgoing = HashMap::<_, Vec<_>>::new();
-        for (index, link) in mesh.resolved_links().iter().enumerate() {
-            let id = OffMeshLinkId::allocate()?;
-            nav.link_bound = nav
-                .link_bound
-                .min(f64::from(link.declaration.cost_multiplier));
-            links.insert(id, index);
-            let mut add_direction = |anchor: &LinkAnchor2d, reverse| {
-                for &face in anchor.faces.iter() {
-                    outgoing
-                        .entry(face)
-                        .or_default()
-                        .push(DirectedLink { id, reverse });
-                }
-            };
-            add_direction(&link.start, false);
-            if link.declaration.bidirectional {
-                add_direction(&link.end, true);
-            }
+        for spec in mesh.resolved_links().iter().map(|link| link.declaration) {
+            nav.declarations.insert(OffMeshLinkId::allocate()?, spec);
         }
-        nav.links = Arc::new(links);
-        nav.outgoing = Arc::new(outgoing);
+        nav.base = Some(mesh.clone());
         nav.mesh = Some(mesh);
+        nav.reindex();
         Ok(nav)
     }
 
@@ -274,6 +284,7 @@ impl NavMesh2dQuery {
         };
         let (changed, candidate) = binding.poll(server, assets, Self::new);
         if let Some(mut candidate) = candidate {
+            candidate.restore_links(self);
             candidate.binding = self.binding.take();
             candidate.filter = std::mem::take(&mut self.filter);
             candidate.filter_revision = Arc::clone(&self.filter_revision);
@@ -317,7 +328,7 @@ impl NavMesh2dQuery {
         goal: Vec2,
         filter: &NavQueryFilter,
     ) -> NavReachability<NavPath2d> {
-        if self.mesh.is_none() {
+        if self.base.is_none() {
             return NavReachability::Unknown;
         }
         match self.find_path_with_options(start, goal, f32::INFINITY, filter, true) {
@@ -344,7 +355,7 @@ impl NavMesh2dQuery {
         if !goal.is_finite() {
             return None;
         }
-        let project = |point| project_endpoint(mesh, point, max_snap_distance, filter);
+        let project = |point| self.project_endpoint(point, max_snap_distance, filter);
         let start = project(start)?;
         let end = project(goal);
         if !allow_partial {
@@ -361,7 +372,7 @@ impl NavMesh2dQuery {
         let lower_bound = filter.minimum_cost(mesh.costs()) * self.link_bound;
         let estimate = |position: DVec2| lower_bound * position.distance(estimate_end);
         let midpoint = |edge| {
-            let [a, b] = mesh.edge(edge).map(Vec2::as_dvec2);
+            let [a, b] = mesh.edge(edge);
             (a + b) * 0.5
         };
         let mut queue = SearchQueue::default();
@@ -390,7 +401,7 @@ impl NavMesh2dQuery {
                     (midpoint(edge), &single)
                 }
                 ArrivalId::Link(key) => {
-                    let (_, _, to) = self.crossing(mesh, key);
+                    let (_, _, to) = self.crossing(key);
                     (to.position, &to.faces)
                 }
             };
@@ -430,10 +441,12 @@ impl NavMesh2dQuery {
                     }
                 }
                 for &key in self.outgoing.get(&triangle).into_iter().flatten() {
-                    if self.policies.contains_key(&key.id) {
+                    if self.policies.contains_key(&key.id)
+                        || self.motions.get(&key.id).is_some_and(|m| !m.ready)
+                    {
                         continue;
                     }
-                    let (link, from, to) = self.crossing(mesh, key);
+                    let (link, from, to) = self.crossing(key);
                     let area = link.declaration.area;
                     if filter.area_mask.contains(area) {
                         let crossing = from.position.distance(to.position)
@@ -459,20 +472,23 @@ impl NavMesh2dQuery {
     #[must_use]
     pub fn is_path_current(&self, path: &NavPath2d) -> bool {
         Arc::ptr_eq(&self.generation, &path.generation)
+            && path.links.iter().all(|m| self.link_current(m))
+            && (!path.carve_changed(self)
+                || self.remaining_is_open(path, 0, DVec2::ZERO, &NavQueryFilter::default()))
     }
 
     pub(crate) fn remaining_links_open(&self, path: &NavPath2d, next: usize, active: bool) -> bool {
-        self.policies.is_empty()
-            || path
-                .links
-                .iter()
-                // A later restriction can be repaired safely after the current landing.
-                .filter(|m| m.start_index + 1 >= next && (!active || m.start_index + 1 == next))
-                .all(|m| {
-                    self.policies
+        path.links
+            .iter()
+            // A later restriction can be repaired safely after the current landing.
+            .filter(|m| m.start_index + 1 >= next && (!active || m.start_index + 1 == next))
+            .all(|m| {
+                self.link_current(m)
+                    && self
+                        .policies
                         .get(&m.id)
                         .is_none_or(|policy| policy.permits(active && m.start_index + 1 == next))
-                })
+            })
     }
 
     pub(crate) fn remaining_is_open(
@@ -482,31 +498,29 @@ impl NavMesh2dQuery {
         position: DVec2,
         filter: &NavQueryFilter,
     ) -> bool {
-        let Some(mesh) = self.mesh().filter(|_| self.is_path_current(path)) else {
+        let Some(mesh) = self
+            .mesh()
+            .filter(|_| Arc::ptr_eq(&self.generation, &path.generation))
+        else {
             return false;
         };
 
         if next >= path.points.len() {
             return true;
         }
-        if next == 0
-            && surface::published_projection(mesh, path.points[0].as_dvec2(), filter).is_none()
-        {
+        if next == 0 && surface::published_projection(mesh, path.precise[0], filter).is_none() {
             return false;
         }
-        let mut position = if next == 0 {
-            path.points[0].as_dvec2()
-        } else {
-            position
-        };
-        for (index, &waypoint) in path.points.iter().enumerate().skip(next.max(1)) {
-            let waypoint = waypoint.as_dvec2();
+        let mut position = if next == 0 { path.precise[0] } else { position };
+        for (index, &waypoint) in path.precise.iter().enumerate().skip(next.max(1)) {
             let open = match path
                 .links
                 .binary_search_by_key(&(index - 1), |link| link.start_index)
             {
                 Ok(link) => {
-                    let link = &mesh.resolved_links()[self.links[&path.links[link].id]];
+                    let Some(link) = self.links.get(&path.links[link].id) else {
+                        return false;
+                    };
                     filter.area_mask.contains(link.declaration.area)
                         && [&link.start, &link.end].into_iter().all(|anchor| {
                             anchor
@@ -535,16 +549,34 @@ impl NavMesh2dQuery {
         snap: f32,
         filter: &NavQueryFilter,
     ) -> bool {
-        self.mesh()
-            .is_some_and(|mesh| project_endpoint(mesh, point, snap, filter).is_some())
+        self.project_endpoint(point, snap, filter).is_some()
     }
 
-    fn crossing<'a>(
+    fn project_endpoint(
         &self,
-        mesh: &'a NavMesh2dAsset,
-        key: DirectedLink,
-    ) -> (&'a ResolvedLink2d, &'a LinkAnchor2d, &'a LinkAnchor2d) {
-        let link = &mesh.resolved_links()[self.links[&key.id]];
+        point: Vec2,
+        snap: f32,
+        filter: &NavQueryFilter,
+    ) -> Option<Projection> {
+        let mesh = self.mesh()?;
+        let hit = project_endpoint(mesh, point, snap, filter)?;
+        // A carved target is excluded, even when the snap radius reaches the opposite bank.
+        if !self.rings.is_empty()
+            && hit.position.as_vec2() != point
+            && self
+                .base
+                .as_ref()?
+                .surface_index()
+                .containing(point, |_| true)
+                .is_some()
+        {
+            return None;
+        }
+        Some(hit)
+    }
+
+    fn crossing(&self, key: DirectedLink) -> (&ResolvedLink2d, &LinkAnchor2d, &LinkAnchor2d) {
+        let link = &self.links[&key.id];
         if key.reverse {
             (link, &link.end, &link.start)
         } else {
@@ -560,32 +592,37 @@ impl NavMesh2dQuery {
         end: DVec2,
     ) -> NavPath2d {
         let mut path = NavPath2d {
-            points: vec![start.as_vec2()],
+            points: Vec::new(),
+            precise: vec![start],
             links: Vec::new(),
             generation: Arc::clone(&self.generation),
+            carve_revision: self.carve_revision.clone(),
         };
         let mut portals = Vec::new();
         let mut section_start = start;
         for entry in route {
             match entry {
-                ArrivalId::Portal(edge) => portals.push(mesh.edge(edge).map(Vec2::as_dvec2)),
+                ArrivalId::Portal(edge) => portals.push(mesh.edge(edge)),
                 ArrivalId::Link(key) => {
-                    let (link, from, to) = self.crossing(mesh, key);
-                    funnel::append(&mut path.points, &portals, section_start, from.position);
+                    let (link, from, to) = self.crossing(key);
+                    funnel::append(&mut path.precise, &portals, section_start, from.position);
                     path.links.push(NavPathLink2d {
                         id: key.id,
+                        reverse: key.reverse,
+                        revision: self.off_mesh_link_revision(key.id).unwrap(),
                         tag: link.declaration.tag,
                         area: link.declaration.area,
-                        start_index: path.points.len() - 1,
+                        start_index: path.precise.len() - 1,
                     });
-                    path.points.push(to.position.as_vec2());
+                    path.precise.push(to.position);
                     section_start = to.position;
                     portals.clear();
                 }
                 ArrivalId::Start | ArrivalId::Goal => {}
             }
         }
-        funnel::append(&mut path.points, &portals, section_start, end);
+        funnel::append(&mut path.precise, &portals, section_start, end);
+        path.points = path.precise.iter().map(|p| p.as_vec2()).collect();
         path
     }
 }

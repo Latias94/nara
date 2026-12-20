@@ -32,6 +32,7 @@ impl NavMesh3dQuery {
     pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
         self.surface.as_ref().map(|s| &s.links.policies)
             == other.surface.as_ref().map(|s| &s.links.policies)
+            && self.motions == other.motions
             && self.binding == other.binding
             && self.source_to_local == other.source_to_local
             && Arc::ptr_eq(&self.revision, &other.revision)
@@ -40,7 +41,11 @@ impl NavMesh3dQuery {
             && self.surface.as_ref().map(|s| &s.carves) == other.surface.as_ref().map(|s| &s.carves)
     }
 
-    pub(crate) fn write_digest(&self, digest: &mut CanonicalDigest) -> DigestResult {
+    pub(crate) fn write_digest(
+        &self,
+        digest: &mut CanonicalDigest,
+        ordinal: &impl Fn(nara_ecs::Entity) -> Option<u64>,
+    ) -> DigestResult {
         dvec3(digest, self.source_to_local)?;
         self.filter.write_digest(digest)?;
         optional(digest, self.surface.as_ref(), |digest, surface| {
@@ -59,6 +64,7 @@ impl NavMesh3dQuery {
             links.sort_unstable_by_key(|row| *row.0);
             digest.push_u64(links.len() as u64);
             for (id, link) in links {
+                crate::rollback::write_motion(digest, self.motions.get(id), ordinal, dvec3)?;
                 digest.push_u8(surface.links.policies.get(id).copied().unwrap_or_default() as u8);
                 let declaration = link.declaration.link;
                 digest.push_u32(declaration.tag);
@@ -113,6 +119,8 @@ impl NavPath3d {
         digest.push_u64(self.links.len() as u64);
         for link in &self.links {
             digest.push_u64(link.start_index as u64);
+            digest.push_u64(link.revision);
+            digest.push_bool(link.reverse);
             digest.push_u32(link.tag);
             digest.push_u8(link.area.0);
             let index = surface.and_then(|surface| {
