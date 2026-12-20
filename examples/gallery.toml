@@ -213,14 +213,14 @@ description = "Watch the same duel side by side. Add 160 ms of lag, force a sudd
 run = "cargo run --release --locked --example rollback_arena_2d --no-default-features --features desktop-winit,render-2d,physics-2d,net-rollback,debug-hud,audio-device"
 features = ["desktop-winit", "render-2d", "physics-2d", "net-rollback", "debug-hud", "audio-device"]
 primary_capture = "rollback_arena_sync.png"
-secondary_captures = ["rollback_arena_jitter.png"]
+secondary_captures = ["rollback_arena_jitter.png", "baseline_0ms.png", "lag_prediction.png", "lag_prediction_correction.png", "diagnostics_view.png"]
 capture_size = [1280, 720]
 automated = true
 web_export = true
 web_kind = "example"
 web_features = ["desktop-winit", "render-2d", "physics-2d", "net-rollback", "debug-hud", "audio-device"]
 web_group = "examples-2d"
-controls = "WASD Move · Space Fire · J Latency (0/80/120/160ms) · L Lag Spike · G Ghosts · C Auto/WASD · F3 Debug HUD"
+controls = "1 No Lag · 2 160ms Lag · 3 Sudden Turn · 4 Slow Mo · R Reset · C Auto/WASD · D Diagnostics · J/L/G Advanced"
 source = "examples/rollback_arena_2d/main.rs"
 
 [[example]]
