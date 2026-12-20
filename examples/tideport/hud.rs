@@ -18,7 +18,8 @@ pub struct TideportHud {
     pub residents: String,
     pub lod: String,
     pub lod_legend: String,
-    pub camera_focus: String,
+    pub camera_title: String,
+    pub camera_subtitle: String,
     pub time_scale: String,
     pub music: String,
     pub controls: String,
@@ -44,8 +45,8 @@ pub fn install(app: &mut App, target: RenderTarget) -> DemoResult {
                 "tideport.bridge_toggle",
                 "tideport.camera_overview",
                 "tideport.camera_bridge",
-                "tideport.camera_train",
-                "tideport.camera_resident",
+                "tideport.camera_quay",
+                "tideport.camera_vessels",
                 "tideport.speed_down",
                 "tideport.speed_up",
             ]
@@ -105,7 +106,9 @@ fn refresh(
         simulation.local_bank_stalls
     );
     hud.lod_legend = "Sim-LOD Legend: Orange = Live (ECS+Nav) · Blue = Abstract".into();
-    hud.camera_focus = camera_focus_caption(simulation.camera_preset).into();
+    let (title, subtitle) = camera_tour_copy(simulation.camera_preset);
+    hud.camera_title = title.into();
+    hud.camera_subtitle = subtitle.into();
     hud.time_scale = format!("{:.0}x", simulation.time_scale);
     let (phase, _) = crate::music::score_state_for(simulation.sim_seconds).mix();
     #[cfg(feature = "audio")]
@@ -124,12 +127,24 @@ fn refresh(
     hud.controls = controls.into();
 }
 
-fn camera_focus_caption(preset: u8) -> &'static str {
+pub fn camera_tour_copy(preset: u8) -> (&'static str, &'static str) {
     match preset {
-        2 => "Cam 2: Bridge Interlock — Press Space to yield Train vs Ferry",
-        3 => "Cam 3: Last Train — Coastal viaduct & drawbridge tracking",
-        4 => "Cam 4: East Bank Sim-LOD — Watch East crowd promote Blue -> Orange",
-        _ => "Cam 1: Overview — West Live (Orange) vs East Abstract (Blue)",
+        2 => (
+            "Cam 2 · Drawbridge & Nav Flow",
+            "Bridge walkway corridor, crossing gates & dry-quay queues · [Space] raise/lower bridge",
+        ),
+        3 => (
+            "Cam 3 · Shoreline & Reflection Quay",
+            "CoastalHarbor water, planar reflection, seawall foam & tide gauge · [+/-] advance tide",
+        ),
+        4 => (
+            "Cam 4 · Harbor Vessels & Current",
+            "Buoyant moored boats & buoys driven by WaterSurfaceSampler3d · [+/-] storm swell",
+        ),
+        _ => (
+            "Cam 1 · Harbor Overview",
+            "Town quay, canal, drawbridge, lighthouse & evacuation · [Space] bridge · [+/-] speed",
+        ),
     }
 }
 
@@ -162,8 +177,8 @@ fn apply_actions(
             }
             Some("tideport.camera_overview") => simulation.camera_preset = 1,
             Some("tideport.camera_bridge") => simulation.camera_preset = 2,
-            Some("tideport.camera_train") => simulation.camera_preset = 3,
-            Some("tideport.camera_resident") => simulation.camera_preset = 4,
+            Some("tideport.camera_quay") => simulation.camera_preset = 3,
+            Some("tideport.camera_vessels") => simulation.camera_preset = 4,
             Some("tideport.speed_down") => {
                 simulation.time_scale = (simulation.time_scale * 0.5).max(1.0);
             }

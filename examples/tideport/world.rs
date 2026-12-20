@@ -6,24 +6,76 @@ use crate::DemoResult;
 
 pub const CHANNEL_LEFT: f32 = -18.0;
 pub const CHANNEL_RIGHT: f32 = 18.0;
+pub const NAV_SEAWALL_X: f32 = 18.8;
 pub const SEA_LEVEL: f32 = -1.0;
-pub const LAND: f32 = 2.60;
+pub const LAND: f32 = 2.80;
 pub const LOWER_PIER_Y: f32 = 0.65;
-pub const BRIDGE_Y: f32 = 3.25;
+pub const BRIDGE_Y: f32 = 3.45;
 pub const BRIDGE_DECK_TOP: f32 = BRIDGE_Y + 0.325;
 pub const RAIL_SPLINE_Y: f32 = BRIDGE_Y + 0.65;
 pub const MAX_TIDE_RISE: f32 = 2.25;
-pub const BASE_WAVE_AMPLITUDE: f32 = 0.18;
-pub const STORM_WAVE_AMPLITUDE_GAIN: f32 = 0.38;
+pub const BASE_WAVE_AMPLITUDE: f32 = 0.16;
+pub const STORM_WAVE_AMPLITUDE_GAIN: f32 = 0.34;
+#[cfg(test)]
+pub const DRY_QUAY_CLEARANCE_MIN: f32 = 0.75;
 
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct TideportWorld {
     pub water: Entity,
+    pub reflection_rig: Entity,
     pub rain: Entity,
     pub clouds: Entity,
     pub sky: Entity,
     pub wind: Entity,
     pub camera: Entity,
+}
+
+/// Conservative peak storm water crest elevation (peak tide + peak wave crest).
+#[cfg(test)]
+pub fn max_water_crest_y() -> f32 {
+    water_level(1.0) + wave_amplitude(1.0)
+}
+
+/// Authoritative elevations for every dry quay, plaza, station, and bridge surface.
+#[cfg(test)]
+pub fn dry_land_elevations() -> &'static [(&'static str, f32)] {
+    &[
+        ("island_plateau", LAND),
+        ("quay_promenade", LAND),
+        ("staging_plaza", LAND + 0.02),
+        ("station_platform", LAND + 0.96),
+        ("bridge_abutment", BRIDGE_Y),
+        ("bridge_deck_top", BRIDGE_DECK_TOP),
+        ("rail_spline", RAIL_SPLINE_Y),
+    ]
+}
+
+/// Returns `true` when `(x, z)` lies inside the walkable dry-island footprint
+/// (strictly behind the `±18.8 m` seawall inner setback and outside open water coves).
+#[cfg(test)]
+pub fn is_on_dry_land(x: f32, z: f32) -> bool {
+    let ax = x.abs();
+    let az = z.abs();
+    if ax > 72.0 + 1e-3 || az > 30.0 + 1e-3 {
+        return false;
+    }
+    let min_x = if az <= 23.0 {
+        NAV_SEAWALL_X
+    } else {
+        NAV_SEAWALL_X + (34.0 - NAV_SEAWALL_X) * ((az - 23.0) / 7.0)
+    };
+    ax >= min_x - 1e-3
+}
+
+/// Builds a unified [`WaterSurfaceSampler3d`] matching Tideport's live harbor water,
+/// tide surge elevation, and southward storm-driven channel current.
+pub fn harbor_water_sampler(water: &Water3d, phase: f32) -> WaterSurfaceSampler3d {
+    let phase = phase.clamp(0.0, 1.0);
+    let current_speed = 0.45 + 1.35 * phase;
+    WaterSurfaceSampler3d::from_water(*water)
+        .with_base_height(SEA_LEVEL)
+        .with_tide_offset(water_level(phase) - SEA_LEVEL)
+        .with_current(Vec3::new(0.12 * current_speed, 0.0, current_speed))
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -60,24 +112,45 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
             },
         ))
         .id();
+    let mut harbor_water = WaterPreset3d::CoastalHarbor.water();
+    harbor_water.wave_amplitude = BASE_WAVE_AMPLITUDE;
+    let mut reflection_rig = WaterPlanarReflectionRig3d::create(
+        world,
+        Vec3::new(0.0, SEA_LEVEL, 0.0),
+        Vec3::Y,
+        Extent2d::new(512, 288).ok_or("invalid Tideport reflection extent")?,
+    )?
+    .with_refresh_policy(PlanarReflectionRefreshPolicy::EveryNFrames(2));
+    let water_reflection = reflection_rig.bind_water(&mut harbor_water);
     let water = world
         .spawn((
             Name::new("Tideport sea"),
             Transform3d::from_translation(Vec3::new(0.0, SEA_LEVEL, 0.0)),
-            Water3d {
-                size: Vec2::new(240.0, 150.0),
-                subdivisions: 96,
-                infinite_ocean: true,
-                use_world_wind: true,
-                deep_color: Color::rgb(0.012, 0.115, 0.16),
-                shallow_color: Color::rgb(0.08, 0.52, 0.39),
-                wave_amplitude: BASE_WAVE_AMPLITUDE,
-                wave_frequency: 0.72,
-                roughness: 0.24,
-                ..Default::default()
-            },
+            harbor_water,
+            water_reflection,
         ))
         .id();
+    let reflection_rig = world
+        .spawn((Name::new("Tideport harbor reflection rig"), reflection_rig))
+        .id();
+    // Recessed exclusion volumes inside each dry island guarantee zero interior water bleed
+    // while keeping shoreline contact foam crisp along the ±18 m vertical seawall faces.
+    for side in [-1.0_f32, 1.0] {
+        world.spawn((
+            Name::new(if side < 0.0 {
+                "West island water exclusion"
+            } else {
+                "East island water exclusion"
+            }),
+            Transform3d::from_translation(Vec3::new(side * 52.0, 0.0, 0.0)),
+            WaterExclusion3d {
+                shape: WaterExclusionShape3d::Box {
+                    half_extents: Vec3::new(33.2, 6.0, 23.2),
+                },
+                ..Default::default()
+            },
+        ));
+    }
     let clouds = world
         .spawn((
             Name::new("Typhoon cloud deck"),
@@ -185,6 +258,7 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
     let handles = TideportWorld {
         rain: spawn_rain(world)?,
         water,
+        reflection_rig,
         clouds,
         sky,
         wind,
@@ -195,18 +269,33 @@ pub fn spawn_world(world: &mut World, target: RenderTarget) -> DemoResult<Tidepo
 }
 
 pub fn install_navigation(world: &mut World) -> DemoResult {
+    // Walkable dry-island convex footprints strictly inset behind the ±18.0 m seawalls
+    // and clear of the open north/south harbor coves.
     let nav = NavMesh3dAsset::new(
         vec![
-            Vec3::new(-82.0, 0.0, -46.0),
-            Vec3::new(CHANNEL_LEFT, 0.0, -46.0),
-            Vec3::new(CHANNEL_LEFT, 0.0, 46.0),
-            Vec3::new(-82.0, 0.0, 46.0),
-            Vec3::new(CHANNEL_RIGHT, 0.0, -46.0),
-            Vec3::new(82.0, 0.0, -46.0),
-            Vec3::new(82.0, 0.0, 46.0),
-            Vec3::new(CHANNEL_RIGHT, 0.0, 46.0),
+            Vec3::new(-72.0, 0.0, -30.0),
+            Vec3::new(-34.0, 0.0, -30.0),
+            Vec3::new(-NAV_SEAWALL_X, 0.0, -23.0),
+            Vec3::new(-NAV_SEAWALL_X, 0.0, 23.0),
+            Vec3::new(-34.0, 0.0, 30.0),
+            Vec3::new(-72.0, 0.0, 30.0),
+            Vec3::new(NAV_SEAWALL_X, 0.0, -23.0),
+            Vec3::new(34.0, 0.0, -30.0),
+            Vec3::new(72.0, 0.0, -30.0),
+            Vec3::new(72.0, 0.0, 30.0),
+            Vec3::new(34.0, 0.0, 30.0),
+            Vec3::new(NAV_SEAWALL_X, 0.0, 23.0),
         ],
-        vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]],
+        vec![
+            [0, 1, 2],
+            [0, 2, 3],
+            [0, 3, 4],
+            [0, 4, 5],
+            [6, 7, 8],
+            [6, 8, 9],
+            [6, 9, 10],
+            [6, 10, 11],
+        ],
     )?;
     let mut nav_query = NavMesh3dQuery::new(Arc::new(nav))?;
     let bridge_link = nav_query.add_off_mesh_link(
@@ -391,7 +480,7 @@ fn island(model: &mut Model, stonework: &mut Stonework, side: f32) {
     };
     let at = |x, y, z| Vec3::new(x * side, y, z);
     // Overlapping headlands break up the outline beyond the straight inner quay.
-    // Stone cliffs rise from below low water (-2.2 m) up to the LAND = 2.60 m plateau.
+    // Stone cliffs rise from below low water (-2.4 m) up to the LAND = 2.80 m plateau.
     for (x, z, w, d, h) in [
         (53.0, 0.0, 70.0, 76.0, 0.0),
         (60.0, -24.0, 49.0, 49.0, 0.16),
@@ -400,9 +489,12 @@ fn island(model: &mut Model, stonework: &mut Stonework, side: f32) {
         (105.0, -41.0, 12.0, 14.0, 0.6),
         (86.0, 38.0, 15.0, 11.0, 0.28),
     ] {
+        let cliff_bottom = -2.4_f32;
+        let cliff_top = LAND - 0.30 + h;
+        let cliff_height = cliff_top - cliff_bottom;
         stonework.cliffs.push(piece(
-            at(x, h * 0.5, z),
-            Vec3::new(w, 4.4 + h, d),
+            at(x, cliff_bottom + cliff_height * 0.5, z),
+            Vec3::new(w, cliff_height, d),
             stone,
             Quat::IDENTITY,
         ));
@@ -412,18 +504,45 @@ fn island(model: &mut Model, stonework: &mut Stonework, side: f32) {
             grass * (1.0 - h * 0.11),
         );
     }
+    let wall_bottom = -2.4_f32;
+    let wall_height = LAND - wall_bottom;
     stonework.foundations.push(piece(
-        at(28.0, 0.2, 0.0),
-        Vec3::new(20.0, 4.8, 48.0),
+        at(28.0, wall_bottom + wall_height * 0.5, 0.0),
+        Vec3::new(20.0, wall_height, 48.0),
         stone,
         Quat::IDENTITY,
     ));
+    // Dark wet-stone intertidal plinth band along the vertical seawall face (-1.4..+1.7 m).
+    model.block(
+        at(17.97, 0.15, 0.0),
+        Vec3::new(0.14, 3.10, 47.8),
+        stone * 0.58,
+    );
+    // Crisp cut-granite coping band framing the upper seawall edge flush with LAND.
+    model.block(
+        at(18.18, LAND - 0.08, 0.0),
+        Vec3::new(0.56, 0.18, 48.1),
+        CREAM * 0.78,
+    );
+    // Vertical timber fender pilings along the seawall face for depth and reflections.
+    for z_pile in [-22.2_f32, -13.4, -8.4, -5.2, 5.2, 8.4, 13.4, 22.2] {
+        model.round(
+            at(17.76, 0.52, z_pile),
+            Vec3::new(0.38, 5.05, 0.38),
+            WOOD * 0.48,
+        );
+        model.round(
+            at(17.76, 3.10, z_pile),
+            Vec3::new(0.42, 0.12, 0.42),
+            CREAM * 0.90,
+        );
+    }
     model.block(
         at(30.2, LAND - 0.14, 0.0),
         Vec3::new(16.6, 0.30, 47.0),
         grass,
     );
-    // Stone quay promenade slabs along the channel edge (flush at LAND = 2.60 m).
+    // Stone quay promenade slabs along the channel edge (flush at LAND = 2.80 m).
     for i in -8..8 {
         model.block(
             at(19.9, LAND - 0.19, 3.0 * i as f32 + 1.5),
@@ -431,8 +550,8 @@ fn island(model: &mut Model, stonework: &mut Stonework, side: f32) {
             STEEL * 0.72,
         );
     }
-    // Stone seawall parapet (top at 2.95 m) with limestone coping & safety bollards,
-    // leaving openings for the bridge corridor (|z| < 4.5) and tidal pier stairs (z = ±17).
+    // Stone seawall parapet (top at LAND + 0.58 m) with limestone coping & safety bollards,
+    // leaving openings for the bridge corridor (|z| < 4.6) and tidal pier stairs (z = ±17).
     for (z_start, z_end) in [
         (-23.8_f32, -19.2_f32),
         (-14.8, -4.6),
@@ -442,59 +561,104 @@ fn island(model: &mut Model, stonework: &mut Stonework, side: f32) {
         let len = z_end - z_start;
         let z_mid = (z_start + z_end) * 0.5;
         model.block(
-            at(18.28, 2.58, z_mid),
-            Vec3::new(0.56, 0.66, len),
+            at(18.28, LAND + 0.24, z_mid),
+            Vec3::new(0.56, 0.62, len),
             stone * 1.45,
         );
         model.block(
-            at(18.28, 2.93, z_mid),
+            at(18.28, LAND + 0.58, z_mid),
             Vec3::new(0.66, 0.08, len + 0.08),
             CREAM * 0.86,
         );
         let bollard_count = (len / 4.2).floor().max(1.0) as usize;
         for b in 0..=bollard_count {
             let z_b = z_start + 0.5 + (len - 1.0) * (b as f32 / bollard_count as f32);
-            model.round(at(18.28, 3.10, z_b), Vec3::new(0.30, 0.30, 0.30), INK);
-            model.round(at(18.28, 3.27, z_b), Vec3::new(0.36, 0.07, 0.36), CREAM);
+            model.round(
+                at(18.28, LAND + 0.76, z_b),
+                Vec3::new(0.30, 0.30, 0.30),
+                INK,
+            );
+            model.round(
+                at(18.28, LAND + 0.93, z_b),
+                Vec3::new(0.36, 0.07, 0.36),
+                CREAM,
+            );
         }
     }
-    // Painted tide-level gauge boards on the vertical seawall face (+0.0 m / +0.5 m / +1.0 m).
-    for z_gauge in [-11.5_f32, -7.2, 7.2, 11.5] {
-        model.block(at(17.96, 0.55, z_gauge), Vec3::new(0.10, 3.3, 1.05), INK);
+    // High-contrast painted tide gauge boards on the vertical seawall face (-1.0 / 0.0 / +0.65 / +1.25 m).
+    for z_gauge in [-10.2_f32, 10.2] {
+        model.block(at(17.88, 0.65, z_gauge), Vec3::new(0.14, 3.9, 1.24), INK);
+        model.block(
+            at(17.85, LAND - 0.14, z_gauge),
+            Vec3::new(0.18, 0.22, 1.32),
+            CREAM,
+        );
         for (mark_y, stripe_color) in [
+            (SEA_LEVEL, Vec3::new(0.92, 0.96, 0.98)),
             (0.0, CREAM),
-            (0.5, AMBER),
-            (1.0, RED),
-            (1.5, Vec3::new(0.95, 0.25, 0.22)),
+            (LOWER_PIER_Y, AMBER),
+            (water_level(1.0), RED),
+            (2.0, Vec3::new(0.24, 0.78, 0.58)),
         ] {
             model.block(
-                at(17.90, mark_y, z_gauge),
-                Vec3::new(0.08, 0.14, 0.92),
+                at(17.80, mark_y, z_gauge),
+                Vec3::new(0.10, 0.18, 1.08),
                 stripe_color,
             );
         }
     }
-    // Paved bridge approach staging plazas (x = ±21..±26, z = ±1.5..±5.5) where residents queue.
+    // Dedicated freestanding channel tide-gauge piling with low/mid/high/surge marks & beacon cap.
+    {
+        let gx = 14.2_f32;
+        let gz = 9.6_f32;
+        model.round(at(gx, 0.45, gz), Vec3::new(0.62, 5.5, 0.62), INK);
+        model.block(at(gx, 0.65, gz), Vec3::new(0.72, 3.8, 0.24), INK);
+        for (mark_y, stripe_color) in [
+            (SEA_LEVEL, Vec3::new(0.92, 0.96, 0.98)),
+            (0.0, CREAM),
+            (LOWER_PIER_Y, AMBER),
+            (water_level(1.0), RED),
+            (2.10, Vec3::new(0.24, 0.78, 0.58)),
+        ] {
+            model.block(
+                at(gx, mark_y, gz),
+                Vec3::new(0.84, 0.19, 0.34),
+                stripe_color,
+            );
+        }
+        model.round(at(gx, 3.24, gz), Vec3::new(0.84, 0.16, 0.84), CREAM);
+        model.window(at(gx, 3.55, gz), Vec3::new(0.42, 0.48, 0.42));
+        model.round(at(gx, 3.86, gz), Vec3::new(0.76, 0.12, 0.76), RED);
+    }
+    // Paved bridge approach staging plazas (|x| = 23.3..29.1, |z| = 1.2..5.6) behind the crossing gates.
     for z_sign in [-1.0_f32, 1.0] {
         model.block(
-            at(23.6, LAND + 0.02, z_sign * 3.6),
-            Vec3::new(5.6, 0.08, 4.2),
+            at(26.2, LAND + 0.02, z_sign * 3.4),
+            Vec3::new(5.8, 0.08, 4.4),
             Vec3::new(0.56, 0.50, 0.42),
         );
-        // Sloped concrete pedestrian approach ramp connecting LAND (2.60) to bridge deck (3.575).
+        // Sloped concrete pedestrian approach ramp connecting dry quay (x = 22.8, LAND) to bridge deck (x = 18.0, BRIDGE_DECK_TOP).
         let ramp_rise = BRIDGE_DECK_TOP - LAND;
-        let ramp_run = 4.6_f32;
+        let ramp_run = 4.8_f32;
         let ramp_len = ramp_rise.hypot(ramp_run);
         let ramp_angle = (ramp_rise / ramp_run).atan();
+        let ramp_rot = Quat::from_rotation_z(-side * ramp_angle);
         model.rotated(
-            at(20.3, (LAND + BRIDGE_DECK_TOP) * 0.5 - 0.12, z_sign * 1.92),
+            at(20.4, (LAND + BRIDGE_DECK_TOP) * 0.5 - 0.12, z_sign * 1.92),
             Vec3::new(ramp_len, 0.24, 1.18),
             STEEL * 0.88,
-            Quat::from_rotation_z(-side * ramp_angle),
+            ramp_rot,
+        );
+        // Outer ramp safety handrail keeping the pedestrian ramp corridor visually crisp.
+        model.rotated(
+            at(20.4, (LAND + BRIDGE_DECK_TOP) * 0.5 + 0.48, z_sign * 2.46),
+            Vec3::new(ramp_len, 0.10, 0.08),
+            RED,
+            ramp_rot,
         );
     }
     // Lower wooden tidal boat piers (deck top at LOWER_PIER_Y = 0.65 m) with stone steps
-    // descending from the dry upper seawall so the storm surge visibly floods the lower piers.
+    // cleanly framed inside the seawall openings (|z| = 14.8..19.2).
     for z in [-17.0_f32, 17.0] {
         for i in 0..20 {
             model.block(
@@ -505,18 +669,19 @@ fn island(model: &mut Model, stonework: &mut Stonework, side: f32) {
         }
         for x in [10.4, 14.5, 17.6] {
             for dz in [-1.8, 1.8] {
-                model.round(at(x, -0.6, z + dz), Vec3::new(0.48, 3.9, 0.48), WOOD * 0.4);
-                model.round(at(x, 1.38, z + dz), Vec3::new(0.5, 0.20, 0.5), CREAM);
+                model.round(at(x, -0.5, z + dz), Vec3::new(0.48, 4.1, 0.48), WOOD * 0.4);
+                model.round(at(x, 1.58, z + dz), Vec3::new(0.5, 0.20, 0.5), CREAM);
             }
         }
-        // Stone foreshore staircase descending from upper seawall (LAND = 2.60) to pier (0.65).
+        // Stone foreshore staircase descending along X inside the seawall opening to the pier.
         for step in 0..6 {
             let t = step as f32 / 5.0;
             let step_top = LAND - t * (LAND - LOWER_PIER_Y);
-            let step_z = z - z.signum() * (2.2 + (5 - step) as f32 * 0.46);
+            let step_x = 18.7 - t * 2.3;
+            let step_z = z - z.signum() * 1.05;
             model.block(
-                at(18.05, step_top - 0.16, step_z),
-                Vec3::new(1.5, 0.32, 0.52),
+                at(step_x, step_top - 0.18, step_z),
+                Vec3::new(0.54, 0.36, 1.55),
                 stone * 1.55,
             );
         }
@@ -557,9 +722,10 @@ fn island(model: &mut Model, stonework: &mut Stonework, side: f32) {
             model.round(p + Vec3::Y * 3.35, Vec3::new(0.9, 0.15, 0.9), INK);
         }
     }
+    let rail_embankment_h = (BRIDGE_DECK_TOP - LAND) + 0.36;
     stonework.foundations.push(piece(
-        at(49.0, 2.98, 0.0),
-        Vec3::new(62.0, 1.19, 5.0),
+        at(49.0, BRIDGE_DECK_TOP - rail_embankment_h * 0.5, 0.0),
+        Vec3::new(62.0, rail_embankment_h, 5.0),
         stone,
         Quat::IDENTITY,
     ));
@@ -923,29 +1089,39 @@ pub fn update_weather(world: &mut World, seconds: f32) {
     if raining && let Some(mut rain) = world.get_mut::<Transform3d>(handles.rain) {
         rain.translation = Vec3::new(0.45, -1.0, 0.0) * (seconds * 18.0 % 7.0);
     }
+    let level = water_level(phase);
     if let Some(mut pose) = world.get_mut::<Transform3d>(handles.water) {
-        pose.translation.y = water_level(phase);
+        pose.translation.y = level;
+    }
+    if let Some(mut rig) = world.get_mut::<WaterPlanarReflectionRig3d>(handles.reflection_rig) {
+        rig.plane_origin.y = level;
     }
     if let Some(mut water) = world.get_mut::<Water3d>(handles.water) {
         water.wave_amplitude = wave_amplitude(phase);
-        water.deep_color = Color::rgb(0.012, 0.115 - 0.085 * phase, 0.16 - 0.08 * phase);
-        water.wave_frequency = 0.72 + 0.55 * phase;
+        water.deep_color = Color::rgb(0.010, 0.095 - 0.068 * phase, 0.145 - 0.072 * phase);
+        water.shallow_color = Color::rgb(
+            0.075 - 0.025 * phase,
+            0.48 - 0.14 * phase,
+            0.39 - 0.09 * phase,
+        );
+        water.wave_frequency = 0.78 + 0.42 * phase;
+        water.roughness = 0.14 + 0.10 * phase;
     }
     if let Some(mut wind) = world.get_mut::<WorldWind3d>(handles.wind) {
         wind.speed = 7.0 + 27.0 * phase;
         wind.gust_strength = 0.18 + 0.74 * phase;
     }
     if let Some(mut clouds) = world.get_mut::<VolumetricClouds3d>(handles.clouds) {
-        clouds.coverage = 0.34 + 0.60 * phase;
-        clouds.density = 0.012 + 0.030 * phase;
+        clouds.coverage = 0.34 + 0.56 * phase;
+        clouds.density = 0.012 + 0.028 * phase;
     }
     if let Some(mut sky) = world.get_mut::<AtmosphericSky3d>(handles.sky) {
         // The storm develops over twelve minutes. Update the lighting probe inputs
         // once per simulated second while wind, waves and clouds move continuously.
         let phase = (seconds.floor() / 720.0).clamp(0.0, 1.0);
-        sky.sun_intensity = 8.0 - 5.8 * phase;
-        sky.turbidity = 1.0 + 4.5 * phase;
-        sky.horizon_haze = 0.28 + 0.52 * phase;
-        sky.cirrus_coverage = 0.28 + 0.68 * phase;
+        sky.sun_intensity = 8.4 - 5.2 * phase;
+        sky.turbidity = 1.0 + 4.2 * phase;
+        sky.horizon_haze = 0.18 + 0.44 * phase;
+        sky.cirrus_coverage = 0.24 + 0.64 * phase;
     }
 }

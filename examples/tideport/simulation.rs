@@ -17,8 +17,12 @@ pub const FERRY_WAITING: u8 = 0;
 pub const FERRY_SAILING: u8 = 1;
 pub const FERRY_ARRIVED: u8 = 2;
 
-pub const BRIDGE_ENTRY_X: f32 = 20.5;
-pub const BRIDGE_WALKWAY_Z: f32 = 1.85;
+pub const BRIDGE_ENTRY_X: f32 = 23.0;
+pub const BRIDGE_WALKWAY_Z: f32 = 1.92;
+#[cfg(test)]
+pub const BRIDGE_WALKWAY_MIN_Z: f32 = 1.55;
+#[cfg(test)]
+pub const BRIDGE_WALKWAY_MAX_Z: f32 = 2.28;
 
 #[derive(Resource, Clone, Debug)]
 pub struct TideportSimulation {
@@ -259,8 +263,8 @@ pub(crate) fn update_residents(world: &mut World, delta: f32) {
                                 record.state = ResidentState::CrossingBridge.as_u8();
                             }
                         } else if record.route_progress < route.queue_progress {
-                            // Segment 1: walk freely to this bank's staggered bridge approach
-                            // plaza (x = ±21..±26, z = ±1.8..±5.2) even while the bridge is raised.
+                            // Segment 1: walk freely to this bank's dry bridge staging
+                            // plaza (|x| = 24.0..28.6, |z| = 1.85..4.87) even while raised.
                             advance_resident(record, elapsed, route.queue_progress);
                         } else if sim_seconds > 570.0 {
                             record.state = ResidentState::Stranded.as_u8();
@@ -297,9 +301,9 @@ impl CrossBankRoute {
         let slot = (record.id / 7) as usize;
         let col = (slot % 5) as f32;
         let row = ((slot / 5) % 3) as f32;
-        let queue_x = start_sign * (21.1 + col * 1.15);
-        let queue_z = -start_sign * (1.85 + row * 1.55 + ((slot % 2) as f32) * 0.25);
-        let lateral = ((slot % 3) as f32 - 1.0) * 0.20;
+        let queue_x = start_sign * (24.0 + col * 1.15);
+        let queue_z = -start_sign * (1.85 + row * 1.40 + ((slot % 2) as f32) * 0.22);
+        let lateral = ((slot % 3) as f32 - 1.0) * 0.14;
         let z_lane = -start_sign * BRIDGE_WALKWAY_Z + lateral;
 
         let waypoints = [

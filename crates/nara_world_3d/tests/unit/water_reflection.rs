@@ -515,3 +515,265 @@ fn automatic_reflection_follows_pond_visibility_and_external_consumers() {
     world.entity_mut(owner).insert(AlwaysRenderPlanarReflection);
     assert_eq!(count(&mut world, away), 2);
 }
+
+fn view_at(camera: Entity, eye: Vec3, look_at: Vec3, fov_y: f32) -> ExtractedView {
+    let viewport = ViewportRect::from_extent(extent()).unwrap();
+    let pose = nara_scene::spatial::Transform3d::from_translation(eye)
+        .try_looking_at(look_at, Vec3::Y)
+        .unwrap()
+        .affine()
+        .into();
+    let mapping = Projection3d::Perspective {
+        fov_y,
+        near: 0.1,
+        far: None,
+    }
+    .view_mapping(pose, viewport)
+    .unwrap();
+    ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        RenderTarget::PrimaryWindow,
+        viewport,
+        mapping,
+        0,
+        None,
+    )
+}
+
+fn extract_with_mock_publish(
+    world: &mut World,
+    view: ExtractedView,
+    image: Handle<RenderImage2d>,
+    publish_extent: Option<Extent2d>,
+) -> usize {
+    let mut views = AdditionalViews::default();
+    views.extend(ViewDimension::ThreeD, [view]);
+    world.insert_resource(views);
+    extract_planar_reflections(world);
+    let count = world
+        .resource::<AdditionalViews>()
+        .views(ViewDimension::ThreeD)
+        .unwrap()
+        .len();
+    if count == 2
+        && let Some(extent) = publish_extent
+        && let Some(reflections) = world.get_resource::<WaterPlanarReflections>()
+    {
+        reflections
+            .history_handle()
+            .lock()
+            .unwrap()
+            .insert_mock_live(image, extent);
+    }
+    count
+}
+
+#[test]
+fn refresh_policy_defaults_to_every_frame_and_clamps_zero_safely() {
+    assert_eq!(
+        PlanarReflectionRefreshPolicy::default(),
+        PlanarReflectionRefreshPolicy::EveryFrame
+    );
+    assert_eq!(
+        PlanarReflectionRefreshPolicy::EveryFrame.effective_interval(),
+        1
+    );
+    assert_eq!(
+        PlanarReflectionRefreshPolicy::EveryNFrames(0).effective_interval(),
+        1
+    );
+    assert_eq!(
+        PlanarReflectionRefreshPolicy::EveryNFrames(1).effective_interval(),
+        1
+    );
+    assert_eq!(
+        PlanarReflectionRefreshPolicy::EveryNFrames(3).effective_interval(),
+        3
+    );
+
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    let main = primary_view(camera);
+
+    for policy in [
+        PlanarReflectionRefreshPolicy::EveryFrame,
+        PlanarReflectionRefreshPolicy::EveryNFrames(0),
+        PlanarReflectionRefreshPolicy::EveryNFrames(1),
+    ] {
+        let mut rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
+            .unwrap()
+            .with_refresh_policy(policy);
+        assert_eq!(rig.refresh_policy(), policy);
+        let mut water = Water3d::default();
+        let binding = rig.bind_water(&mut water);
+        let water_entity = world
+            .spawn((
+                water,
+                binding,
+                GlobalTransform3d::IDENTITY,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let image = rig.target.image();
+        let owner = world.spawn(rig).id();
+        let counts: Vec<_> = (0..4)
+            .map(|_| extract_with_mock_publish(&mut world, main, image, Some(extent())))
+            .collect();
+        assert_eq!(counts, vec![2, 2, 2, 2], "policy {policy:?}");
+        world.despawn(owner);
+        world.despawn(water_entity);
+        extract_planar_reflections(&mut world);
+    }
+}
+
+#[test]
+fn every_n_frames_reuses_live_history_and_never_skips_when_history_is_missing() {
+    for interval in [2_u32, 3_u32] {
+        let mut world = World::new();
+        let camera = world.spawn(Camera3d::default()).id();
+        let main = primary_view(camera);
+        let mut rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
+            .unwrap()
+            .with_refresh_policy(PlanarReflectionRefreshPolicy::EveryNFrames(interval));
+        let mut water = Water3d::default();
+        let binding = rig.bind_water(&mut water);
+        world.spawn((
+            water,
+            binding,
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        let image = rig.target.image();
+        world.spawn(rig);
+
+        // Missing history must force an immediate refresh on every frame until published.
+        assert_eq!(extract_with_mock_publish(&mut world, main, image, None), 2);
+        assert_eq!(extract_with_mock_publish(&mut world, main, image, None), 2);
+
+        // Publish on refresh frame 0, then verify exact cadence over two full periods.
+        let mut observed = Vec::new();
+        for _ in 0..(interval as usize * 2 + 1) {
+            observed.push(extract_with_mock_publish(
+                &mut world,
+                main,
+                image,
+                Some(extent()),
+            ));
+            // On skipped frames the reflection resource still holds a live reusable entry.
+            assert!(
+                world
+                    .resource::<WaterPlanarReflections>()
+                    .0
+                    .contains_key(&image)
+            );
+        }
+        let expected: Vec<usize> = (0..(interval as usize * 2 + 1))
+            .map(|frame| if frame % interval as usize == 0 { 2 } else { 1 })
+            .collect();
+        assert_eq!(observed, expected, "interval {interval}");
+    }
+}
+
+#[test]
+fn every_n_frames_forces_immediate_refresh_on_plane_resize_camera_jump_cut_and_history_loss() {
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    let main = view_at(camera, Vec3::new(0.0, 3.0, 6.0), Vec3::ZERO, 0.7);
+    let mut rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
+        .unwrap()
+        .with_refresh_policy(PlanarReflectionRefreshPolicy::EveryNFrames(4));
+    let mut water = Water3d::default();
+    let binding = rig.bind_water(&mut water);
+    world.spawn((
+        water,
+        binding,
+        GlobalTransform3d::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    let image = rig.target.image();
+    let owner = world.spawn(rig).id();
+
+    // Frame 0 refreshes, frame 1 reuses history.
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(extent())),
+        2
+    );
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(extent())),
+        1
+    );
+
+    // 1) Reflection plane height shift forces immediate refresh.
+    world
+        .get_mut::<WaterPlanarReflectionRig3d>(owner)
+        .unwrap()
+        .plane_origin
+        .y = 0.25;
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(extent())),
+        2
+    );
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(extent())),
+        1
+    );
+
+    // 2) Target extent resize forces immediate refresh (old history extent mismatches).
+    let resized = Extent2d::new(128, 64).unwrap();
+    {
+        let mut rig = world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap();
+        rig.target = RenderImagePacket::new(image, resized)
+            .unwrap()
+            .with_hdr()
+            .with_post_process_mode(PostProcessMode::Disabled);
+    }
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(resized)),
+        2
+    );
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(resized)),
+        1
+    );
+
+    // 3) Large camera jump (> 1.5 m) forces immediate refresh.
+    let mut jumped = view_at(
+        camera,
+        Vec3::new(4.0, 3.0, 6.0),
+        Vec3::new(4.0, 0.0, 0.0),
+        0.7,
+    );
+    jumped.id = main.id;
+    assert_eq!(
+        extract_with_mock_publish(&mut world, jumped, image, Some(resized)),
+        2
+    );
+    assert_eq!(
+        extract_with_mock_publish(&mut world, jumped, image, Some(resized)),
+        1
+    );
+
+    // 4) Explicit CameraCut3d forces immediate refresh even with identical pose.
+    world.entity_mut(camera).insert(CameraCut3d::default());
+    assert_eq!(
+        extract_with_mock_publish(&mut world, jumped, image, Some(resized)),
+        2
+    );
+    assert_eq!(
+        extract_with_mock_publish(&mut world, jumped, image, Some(resized)),
+        1
+    );
+
+    // 5) Missing/cleared history (e.g. device reset) forces immediate refresh.
+    world
+        .resource::<WaterPlanarReflections>()
+        .history_handle()
+        .lock()
+        .unwrap()
+        .clear();
+    assert_eq!(
+        extract_with_mock_publish(&mut world, jumped, image, Some(resized)),
+        2
+    );
+}

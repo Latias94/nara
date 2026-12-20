@@ -5,12 +5,30 @@ use nara::prelude::*;
 use crate::{
     DemoResult,
     sim_lod::{RESIDENT_COUNT, ResidentRecord, TIER_LIVE},
-    simulation::{TideportSimulation, resident_heading},
+    simulation::{BRIDGE_ENTRY_X, TideportSimulation, resident_heading},
     world::{
         AMBER, BRIDGE_DECK_TOP, BRIDGE_Y, CHANNEL_LEFT, CHANNEL_RIGHT, CREAM, INK, LAND, Model,
-        RAIL_SPLINE_Y, RED, STEEL, TideportCamera, TideportWorld, water_level,
+        RAIL_SPLINE_Y, RED, STEEL, TideportCamera, TideportWorld, harbor_water_sampler,
     },
 };
+
+#[derive(Clone, Copy, Debug)]
+pub struct MooredBoatSpec {
+    pub entity: Entity,
+    pub anchor_xz: Vec2,
+    pub yaw: f32,
+    pub half_length: f32,
+    pub half_beam: f32,
+    pub draft: f32,
+    pub phase_seed: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChannelBuoySpec {
+    pub entity: Entity,
+    pub anchor_xz: Vec2,
+    pub phase_seed: f32,
+}
 
 #[derive(Resource, Clone)]
 pub struct TransitRoutes {
@@ -26,6 +44,8 @@ pub struct SceneVisuals {
     pub gate_beacons: [Entity; 4],
     pub train: [Entity; 3],
     pub ferry: Entity,
+    pub moored_boats: [MooredBoatSpec; 3],
+    pub channel_buoys: [ChannelBuoySpec; 4],
     pub residents: Entity,
     pub resident_heads: Entity,
     pub resident_packs: Entity,
@@ -91,15 +111,15 @@ fn towers(world: &mut World) -> DemoResult<[[Entity; 2]; 2]> {
     for (bank, x) in [CHANNEL_LEFT, CHANNEL_RIGHT].into_iter().enumerate() {
         for (lane, z) in [-3.6, 3.6].into_iter().enumerate() {
             let at = |y| Vec3::new(x + x.signum() * 1.4, y, z);
-            towers.block(at(6.35), Vec3::new(1.9, 8.3, 1.9), RED);
-            for h in [3.35, 9.25] {
+            towers.block(at(6.55), Vec3::new(1.9, 8.5, 1.9), RED);
+            for h in [BRIDGE_Y + 0.10, 9.45] {
                 towers.block(at(h), Vec3::new(2.45, 0.7, 2.45), CREAM);
             }
-            towers.block(at(10.75), Vec3::new(3.1, 1.45, 2.6), INK);
-            towers.block(at(11.55), Vec3::new(3.2, 0.22, 2.7), STEEL);
+            towers.block(at(10.95), Vec3::new(3.1, 1.45, 2.6), INK);
+            towers.block(at(11.75), Vec3::new(3.2, 0.22, 2.7), STEEL);
             signals[bank][lane] = world
                 .spawn((
-                    Transform3d::from_translation(at(12.36)),
+                    Transform3d::from_translation(at(12.56)),
                     Mesh3d::from_mesh(lens.clone()),
                     StandardMaterial::default(),
                 ))
@@ -124,10 +144,10 @@ fn crossing_gates(world: &mut World) -> DemoResult<([Entity; 4], [Entity; 4])> {
     let mut beacons = [Entity::PLACEHOLDER; 4];
     let beacon_mesh = geometry::sphere(0.24, 10, 8)?;
     let placements = [
-        (-19.5_f32, -2.62_f32),
-        (-19.5_f32, 2.62_f32),
-        (19.5_f32, -2.62_f32),
-        (19.5_f32, 2.62_f32),
+        (-BRIDGE_ENTRY_X, -2.68_f32),
+        (-BRIDGE_ENTRY_X, 2.68_f32),
+        (BRIDGE_ENTRY_X, -2.68_f32),
+        (BRIDGE_ENTRY_X, 2.68_f32),
     ];
     for (idx, (x, z)) in placements.into_iter().enumerate() {
         let base = Vec3::new(x, LAND, z);
@@ -387,6 +407,103 @@ fn passenger_ferry(world: &mut World) -> DemoResult<Entity> {
     ship.spawn(world, "Passenger ferry")
 }
 
+fn moored_harbor_boat(
+    world: &mut World,
+    hull_color: Vec3,
+    cabin_roof: Vec3,
+    name: &str,
+) -> DemoResult<Entity> {
+    let mut boat = Model::default();
+    // Tapered hull with dark keel, painted freeboard, and cream gunwale trim.
+    for (y, h, len, width, color) in [
+        (0.05, 0.42, 4.9, 1.92, INK),
+        (0.42, 0.46, 5.2, 2.12, hull_color),
+        (0.70, 0.14, 5.4, 2.24, CREAM),
+    ] {
+        boat.block(Vec3::Y * y, Vec3::new(len - width, h, width), color);
+        for sign in [-1.0_f32, 1.0] {
+            boat.round(
+                Vec3::new(sign * (len - width) * 0.5, y, 0.0),
+                Vec3::new(width, h, width),
+                color,
+            );
+        }
+    }
+    // Recessed wooden deck + cozy maritime wheelhouse with warm cabin windows.
+    boat.block(
+        Vec3::new(0.0, 0.64, 0.0),
+        Vec3::new(3.6, 0.12, 1.80),
+        STEEL * 0.65,
+    );
+    boat.block(
+        Vec3::new(-0.45, 1.32, 0.0),
+        Vec3::new(1.85, 1.24, 1.48),
+        CREAM,
+    );
+    boat.block(
+        Vec3::new(-0.45, 2.00, 0.0),
+        Vec3::new(2.08, 0.16, 1.66),
+        cabin_roof,
+    );
+    boat.window(Vec3::new(0.49, 1.44, 0.0), Vec3::new(0.08, 0.52, 1.08));
+    for side in [-1.0_f32, 1.0] {
+        boat.window(
+            Vec3::new(-0.45, 1.44, side * 0.76),
+            Vec3::new(1.18, 0.46, 0.08),
+        );
+    }
+    // Short mast, crossbar, warm masthead lantern, and bow bollard.
+    boat.round(Vec3::new(0.15, 2.82, 0.0), Vec3::new(0.10, 1.65, 0.10), INK);
+    boat.block(
+        Vec3::new(0.15, 3.25, 0.0),
+        Vec3::new(0.08, 0.08, 1.15),
+        CREAM,
+    );
+    boat.window(Vec3::new(0.15, 3.66, 0.0), Vec3::splat(0.22));
+    boat.round(
+        Vec3::new(1.95, 0.88, 0.0),
+        Vec3::new(0.22, 0.24, 0.22),
+        AMBER,
+    );
+    boat.spawn(world, name)
+}
+
+fn channel_marker_buoy(world: &mut World, body_color: Vec3, name: &str) -> DemoResult<Entity> {
+    let mut buoy = Model::default();
+    buoy.round(Vec3::new(0.0, 0.06, 0.0), Vec3::new(1.18, 0.52, 1.18), INK);
+    buoy.round(
+        Vec3::new(0.0, 0.44, 0.0),
+        Vec3::new(1.06, 0.56, 1.06),
+        body_color,
+    );
+    buoy.round(
+        Vec3::new(0.0, 0.74, 0.0),
+        Vec3::new(1.12, 0.12, 1.12),
+        CREAM,
+    );
+    // Tapered daymark tower & warm marine beacon.
+    for (dx, dz) in [
+        (-0.22_f32, -0.22_f32),
+        (0.22, -0.22),
+        (-0.22, 0.22),
+        (0.22, 0.22),
+    ] {
+        buoy.block(
+            Vec3::new(dx, 1.24, dz),
+            Vec3::new(0.08, 0.96, 0.08),
+            body_color,
+        );
+    }
+    buoy.round(Vec3::new(0.0, 1.74, 0.0), Vec3::new(0.56, 0.12, 0.56), INK);
+    buoy.window(Vec3::new(0.0, 1.98, 0.0), Vec3::new(0.32, 0.36, 0.32));
+    buoy.round(
+        Vec3::new(0.0, 2.22, 0.0),
+        Vec3::new(0.46, 0.10, 0.46),
+        body_color,
+    );
+    buoy.spawn(world, name)
+}
+
 pub fn install_routes(world: &mut World) -> DemoResult {
     let train = Spline3d::try_catmull_rom(
         [
@@ -418,6 +535,63 @@ pub fn spawn(world: &mut World, _: &TideportWorld) -> DemoResult {
         train_car(world, false)?,
     ];
     let ferry = passenger_ferry(world)?;
+    let moored_boats = [
+        MooredBoatSpec {
+            entity: moored_harbor_boat(world, RED, INK, "West quay fishing boat")?,
+            anchor_xz: Vec2::new(-11.2, 12.6),
+            yaw: 0.28,
+            half_length: 2.6,
+            half_beam: 1.05,
+            draft: 0.16,
+            phase_seed: 0.0,
+        },
+        MooredBoatSpec {
+            entity: moored_harbor_boat(
+                world,
+                Vec3::new(0.14, 0.38, 0.56),
+                RED,
+                "East quay harbor launch",
+            )?,
+            anchor_xz: Vec2::new(11.6, 12.2),
+            yaw: -2.82,
+            half_length: 2.8,
+            half_beam: 1.12,
+            draft: 0.16,
+            phase_seed: 1.7,
+        },
+        MooredBoatSpec {
+            entity: moored_harbor_boat(world, AMBER, INK, "North quay harbor tender")?,
+            anchor_xz: Vec2::new(11.8, -11.4),
+            yaw: 1.92,
+            half_length: 2.4,
+            half_beam: 0.98,
+            draft: 0.15,
+            phase_seed: 3.1,
+        },
+    ];
+    let starboard_green = Vec3::new(0.08, 0.54, 0.34);
+    let channel_buoys = [
+        ChannelBuoySpec {
+            entity: channel_marker_buoy(world, RED, "South port channel buoy")?,
+            anchor_xz: Vec2::new(-8.2, 19.0),
+            phase_seed: 0.5,
+        },
+        ChannelBuoySpec {
+            entity: channel_marker_buoy(world, starboard_green, "South starboard channel buoy")?,
+            anchor_xz: Vec2::new(8.2, 19.0),
+            phase_seed: 2.1,
+        },
+        ChannelBuoySpec {
+            entity: channel_marker_buoy(world, RED, "North port channel buoy")?,
+            anchor_xz: Vec2::new(-8.2, -16.5),
+            phase_seed: 3.8,
+        },
+        ChannelBuoySpec {
+            entity: channel_marker_buoy(world, starboard_green, "North starboard channel buoy")?,
+            anchor_xz: Vec2::new(8.2, -16.5),
+            phase_seed: 5.2,
+        },
+    ];
 
     // Stylized 3-part instanced resident silhouettes (raincoat torso, hooded head, emergency pack).
     let torso_mesh = geometry::lathe(
@@ -464,6 +638,8 @@ pub fn spawn(world: &mut World, _: &TideportWorld) -> DemoResult {
         gate_beacons,
         train,
         ferry,
+        moored_boats,
+        channel_buoys,
         residents,
         resident_heads,
         resident_packs,
@@ -546,15 +722,73 @@ pub fn sync(world: &mut World) {
                 train.rotation = rotation;
             }
         }
+        let harbor_water = world
+            .get_resource::<TideportWorld>()
+            .and_then(|world_handles| world.get::<Water3d>(world_handles.water))
+            .copied()
+            .unwrap_or_else(|| WaterPreset3d::CoastalHarbor.water());
+        let sampler = harbor_water_sampler(&harbor_water, state.tide_height);
         if let Some(mut ferry) = world.get_mut::<Transform3d>(handles.ferry) {
-            let wave_phase = state.sim_seconds * (1.0 + state.tide_height * 0.35);
-            ferry.translation = ferry_pose.0
-                + Vec3::Y
-                    * (water_level(state.tide_height)
-                        + (0.14 + 0.20 * state.tide_height) * wave_phase.sin());
-            ferry.rotation = ferry_pose.1
-                * Quat::from_rotation_z(0.035 * wave_phase.cos())
-                * Quat::from_rotation_x(0.025 * wave_phase.sin());
+            let ferry_fwd = ferry_pose.1 * Vec3::X;
+            let ferry_yaw = (-ferry_fwd.z).atan2(ferry_fwd.x);
+            let ferry_xz = Vec2::new(ferry_pose.0.x, ferry_pose.0.z);
+            let sample = sampler
+                .sample_hull_plane(ferry_xz, state.sim_seconds, 7.2, 2.8, ferry_yaw)
+                .unwrap_or_else(|| sampler.sample_or_flat(ferry_pose.0, state.sim_seconds));
+            let up = Vec3::Y.lerp(sample.normal, 0.65).normalize_or(Vec3::Y);
+            ferry.translation = Vec3::new(ferry_pose.0.x, sample.height, ferry_pose.0.z);
+            ferry.rotation = Quat::from_rotation_arc(Vec3::Y, up) * ferry_pose.1;
+        }
+        for boat in handles.moored_boats {
+            let sample = sampler
+                .sample_hull_plane(
+                    boat.anchor_xz,
+                    state.sim_seconds,
+                    boat.half_length,
+                    boat.half_beam,
+                    boat.yaw,
+                )
+                .unwrap_or_else(|| {
+                    sampler.sample_or_flat(
+                        Vec3::new(boat.anchor_xz.x, 0.0, boat.anchor_xz.y),
+                        state.sim_seconds,
+                    )
+                });
+            let current_push = Vec2::new(sample.flow_velocity.x, sample.flow_velocity.z)
+                .clamp_length_max(2.5)
+                * 0.22;
+            let sway_phase = state.sim_seconds * 0.85 + boat.phase_seed;
+            let surge = current_push + Vec2::new(sway_phase.cos() * 0.14, sway_phase.sin() * 0.18);
+            let up = Vec3::Y.lerp(sample.normal, 0.85).normalize_or(Vec3::Y);
+            if let Some(mut pose) = world.get_mut::<Transform3d>(boat.entity) {
+                pose.translation = Vec3::new(
+                    boat.anchor_xz.x + surge.x,
+                    sample.height - boat.draft,
+                    boat.anchor_xz.y + surge.y,
+                );
+                pose.rotation = Quat::from_rotation_arc(Vec3::Y, up)
+                    * Quat::from_rotation_y(boat.yaw + sway_phase.sin() * 0.045);
+            }
+        }
+        for buoy in handles.channel_buoys {
+            let sample = sampler.sample_or_flat(
+                Vec3::new(buoy.anchor_xz.x, 0.0, buoy.anchor_xz.y),
+                state.sim_seconds,
+            );
+            let push = Vec2::new(sample.flow_velocity.x, sample.flow_velocity.z)
+                .clamp_length_max(2.5)
+                * 0.14;
+            let sway = state.sim_seconds * 1.15 + buoy.phase_seed;
+            let up = Vec3::Y.lerp(sample.normal, 0.90).normalize_or(Vec3::Y);
+            if let Some(mut pose) = world.get_mut::<Transform3d>(buoy.entity) {
+                pose.translation = Vec3::new(
+                    buoy.anchor_xz.x + push.x + sway.cos() * 0.06,
+                    sample.height - 0.10,
+                    buoy.anchor_xz.y + push.y + sway.sin() * 0.06,
+                );
+                pose.rotation =
+                    Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(sway * 0.25);
+            }
         }
         if let Some(mut multi) = world.get_mut::<MultiMesh3d>(handles.residents) {
             multi
@@ -577,12 +811,13 @@ pub fn sync(world: &mut World) {
     });
 }
 
-fn resident_ground_y(x: f32) -> f32 {
-    let ax = x.abs();
+fn resident_ground_y(pos: Vec3) -> f32 {
+    let ax = pos.x.abs();
+    let az = pos.z.abs();
     if ax <= 18.0 {
         BRIDGE_DECK_TOP
-    } else if ax < 22.6 {
-        let t = ((22.6 - ax) / (22.6 - 18.0)).clamp(0.0, 1.0);
+    } else if ax < BRIDGE_ENTRY_X && az <= 2.65 {
+        let t = ((BRIDGE_ENTRY_X - ax) / (BRIDGE_ENTRY_X - 18.0)).clamp(0.0, 1.0);
         LAND + (BRIDGE_DECK_TOP - LAND) * t
     } else {
         LAND
@@ -601,7 +836,7 @@ fn resident_pose(resident: &ResidentRecord) -> (Vec3, Quat) {
     };
     let foot = Vec3::new(
         resident.position.x,
-        resident_ground_y(resident.position.x) + bob,
+        resident_ground_y(resident.position) + bob,
         resident.position.z,
     );
     (foot, Quat::from_rotation_y(yaw))
@@ -663,8 +898,6 @@ pub fn update_camera(world: &mut World) {
     } else if requested_preset == 1 && world.resource::<TideportSimulation>().lod_focus_bank != 0 {
         crate::sim_lod::reconcile_for_focus(world, 0);
     }
-    let state = world.resource::<TideportSimulation>();
-    let routes = world.resource::<TransitRoutes>();
     let Some((preset, yaw, pitch)) = world
         .get::<TideportCamera>(handles.camera)
         .map(|camera| (camera.preset, camera.yaw, camera.pitch))
@@ -672,20 +905,19 @@ pub fn update_camera(world: &mut World) {
         return;
     };
     let (position, subject) = match preset {
-        2 => (Vec3::new(24.0, 18.0, 42.0), Vec3::new(0.0, 5.5, 0.0)),
-        3 => {
-            let (position, rotation) = state.train.sample_pose(&routes.train, Vec3::Y);
-            let subject = position + Vec3::Y * 2.2;
-            (
-                subject - rotation * Vec3::X * 14.0 + rotation * Vec3::Z * 9.5 + Vec3::Y * 6.5,
-                subject,
-            )
-        }
-        4 => (Vec3::new(34.0, 15.0, 24.0), Vec3::new(46.0, 3.5, 0.0)),
+        // 2: Drawbridge & Nav Flow — framing deck walkway, crossing gates, ramps, and crowd flow.
+        2 => (Vec3::new(-34.0, 14.5, 22.0), Vec3::new(-6.0, 4.2, 0.5)),
+        // 3: Shoreline & Reflection Quay — low quay angle highlighting CoastalHarbor water,
+        // planar reflection, seawall contact foam, and painted tide gauge pilings.
+        3 => (Vec3::new(16.4, 4.9, 24.4), Vec3::new(4.5, 2.3, -1.5)),
+        // 4: Harbor Vessels & Current — buoyant moored boats & channel buoys driven by
+        // WaterSurfaceSampler3d bobbing and pitching with tide and harbor current.
+        4 => (Vec3::new(-2.8, 6.6, 26.8), Vec3::new(4.2, 1.4, 11.8)),
+        // 1: Harbor Overview — elevated vista of town quays, canal, drawbridge, lighthouse, and flow.
         _ => {
             let orbit = Quat::from_rotation_y(yaw);
-            let offset = orbit * Vec3::new(0.0, 82.0 + pitch * 10.0, 108.0);
-            (offset + Vec3::Y * 7.0, Vec3::new(0.0, 5.5, 0.0))
+            let offset = orbit * Vec3::new(0.0, 74.0 + pitch * 12.0, 98.0);
+            (offset + Vec3::Y * 7.0, Vec3::new(0.0, 4.0, -2.0))
         }
     };
     if let Some(pose) = Transform3d::from_translation(position).try_looking_at(subject, Vec3::Y)
