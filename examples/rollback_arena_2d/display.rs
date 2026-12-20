@@ -16,50 +16,67 @@ const ORIGIN: Vec2 = Vec2::new(0., 28.);
 const SCALE: f32 = 49.;
 const EDGE: Vec2 = Vec2::new(arena::LIMIT.x * SCALE, arena::LIMIT.y * SCALE);
 
+const LEFT: Vec2 = Vec2::new(-306., 14.);
+const RIGHT: Vec2 = Vec2::new(306., 14.);
+const STROKE: Color = Color::rgb(0.052, 0.095, 0.18);
+const CAPACITY: usize = 24576;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudAction {
+    NoLag,
+    AddLag,
+    Turn,
+    Slow,
+    Reset,
+    ToggleControl,
+    Diagnostics,
     CycleLag,
     LagSpike,
     ToggleGhosts,
-    ToggleControl,
 }
+use HudAction::*;
 
 #[derive(Clone, Copy)]
 struct ButtonRect {
     action: HudAction,
     center: Vec2,
-    size: Vec2,
+    width: f32,
 }
-
-const HUD_BUTTONS: [ButtonRect; 4] = [
-    ButtonRect {
-        action: HudAction::CycleLag,
-        center: Vec2::new(-478., -341.),
-        size: Vec2::new(224., 26.),
-    },
-    ButtonRect {
-        action: HudAction::LagSpike,
-        center: Vec2::new(-246., -341.),
-        size: Vec2::new(216., 26.),
-    },
-    ButtonRect {
-        action: HudAction::ToggleGhosts,
-        center: Vec2::new(-22., -341.),
-        size: Vec2::new(208., 26.),
-    },
-    ButtonRect {
-        action: HudAction::ToggleControl,
-        center: Vec2::new(206., -341.),
-        size: Vec2::new(224., 26.),
-    },
+impl ButtonRect {
+    const fn new(action: HudAction, x: f32, y: f32, width: f32) -> Self {
+        Self {
+            action,
+            center: Vec2::new(x, y),
+            width,
+        }
+    }
+    fn height(self) -> f32 {
+        if self.center.y > 200. { 48. } else { 36. }
+    }
+}
+const BUTTONS: [ButtonRect; 7] = [
+    ButtonRect::new(NoLag, -460., 218., 280.),
+    ButtonRect::new(AddLag, -160., 218., 292.),
+    ButtonRect::new(Turn, 150., 218., 304.),
+    ButtonRect::new(Slow, 458., 218., 284.),
+    ButtonRect::new(Reset, -535., -307., 130.),
+    ButtonRect::new(ToggleControl, -334., -307., 244.),
+    ButtonRect::new(Diagnostics, 464., -307., 272.),
 ];
-
-pub fn hit_test_button(world_pos: Vec2) -> Option<HudAction> {
-    HUD_BUTTONS.iter().find_map(|button| {
-        let half = button.size * 0.5;
-        ((world_pos.x - button.center.x).abs() <= half.x
-            && (world_pos.y - button.center.y).abs() <= half.y)
-            .then_some(button.action)
+const ADVANCED: [ButtonRect; 3] = [
+    ButtonRect::new(CycleLag, 112., -82., 180.),
+    ButtonRect::new(LagSpike, 306., -82., 184.),
+    ButtonRect::new(ToggleGhosts, 500., -82., 180.),
+];
+fn buttons(diagnostics: bool) -> impl Iterator<Item = ButtonRect> {
+    BUTTONS
+        .into_iter()
+        .chain(ADVANCED.into_iter().filter(move |_| diagnostics))
+}
+pub fn hit_test_button(pos: Vec2, diagnostics: bool) -> Option<HudAction> {
+    buttons(diagnostics).find_map(|button| {
+        let d = (pos - button.center).abs();
+        (d.x <= button.width * 0.5 && d.y <= button.height() * 0.5).then_some(button.action)
     })
 }
 
@@ -106,106 +123,15 @@ impl Canvas {
             cursor += stride;
         }
     }
-    fn ghost_ship(&mut self, auth: Vec2, pred: Vec2, angle: f32, distance_world: f32) {
-        // Dotted connecting vector between Peer B predicted ship and Peer A true position.
-        self.dashed_line(pred, auth, 5., 5., 2., GHOST.with_alpha(0.58));
-        // Dashed translucent cyan-white authoritative ghost ring.
+    fn ghost(&mut self, center: Vec2, target: Vec2, color: Color) {
+        self.dashed_line(center, target, 4., 5., 3., color);
         for k in 0..8 {
-            let start = k as f32 * TAU / 8.;
-            self.arc(auth, 44., start, TAU / 15., 2.6, GHOST.with_alpha(0.62));
+            self.arc(center, 38., k as f32 * TAU / 8., TAU / 14., 3., color);
         }
-        self.arc(auth, 21., 0., TAU, 1.5, GHOST.with_alpha(0.32));
-        // Wireframe fighter silhouette at Peer A's authoritative pose.
-        let dir = Vec2::from_angle(angle);
-        let pt = |x, y| auth + dir.rotate(Vec2::new(x, y));
-        let wire = GHOST.with_alpha(0.78);
-        let nose = pt(32., 0.);
-        let wing_l = pt(-23., 23.);
-        let wing_r = pt(-23., -23.);
-        let tail = pt(-13., 0.);
-        self.line(nose, wing_l, 2.4, wire);
-        self.line(wing_l, tail, 2.4, wire);
-        self.line(tail, wing_r, 2.4, wire);
-        self.line(wing_r, nose, 2.4, wire);
-        self.line(tail, pt(22., 0.), 1.6, WHITE.with_alpha(0.45));
-        if distance_world > 0.32 {
-            self.text(
-                auth.x - 16.,
-                auth.y + 54.,
-                1.35,
-                GHOST.with_alpha(0.88),
-                "TRUE",
-            );
-        }
-    }
-    fn rewind_snap(&mut self, from: Vec2, to: Vec2, age: f32, rewind_depth: u64) {
-        let fade = (1. - age / 36.).clamp(0., 1.);
-        if fade <= 0.01 {
-            return;
-        }
-        let delta = to - from;
-        let len = delta.length();
-        // Bright amber/gold snap trail from mispredicted position to corrected ship.
-        self.line(from, to, 7.2 * fade, GOLD.with_alpha(0.40 * fade));
-        self.line(from, to, 2.8 * fade, Color::rgba(1.95, 1.25, 0.38, fade));
-        if len > 12. {
-            let dir = delta / len;
-            let perp = Vec2::new(-dir.y, dir.x);
-            let tip = to - dir * 10.;
-            self.line(
-                tip,
-                tip - dir * 10. + perp * 6.,
-                2.6 * fade,
-                GOLD.with_alpha(fade),
-            );
-            self.line(
-                tip,
-                tip - dir * 10. - perp * 6.,
-                2.6 * fade,
-                GOLD.with_alpha(fade),
-            );
-        }
-        // Pulsing target ring & crosshair at the mispredicted spot.
-        self.arc(
-            from,
-            18. + age * 1.15,
-            0.,
-            TAU,
-            2.6 * fade,
-            GOLD.with_alpha(0.76 * fade),
-        );
-        for k in 0..6 {
-            let start = k as f32 * TAU / 6. + age * 0.08;
-            self.arc(
-                from,
-                13.,
-                start,
-                TAU / 12.,
-                2.2 * fade,
-                GOLD.with_alpha(0.92 * fade),
-            );
-        }
-        self.line(
-            from - Vec2::X * 7.,
-            from + Vec2::X * 7.,
-            1.8 * fade,
-            WHITE.with_alpha(0.85 * fade),
-        );
-        self.line(
-            from - Vec2::Y * 7.,
-            from + Vec2::Y * 7.,
-            1.8 * fade,
-            WHITE.with_alpha(0.85 * fade),
-        );
-        if len > 16. {
-            let label = format!("SNAP -{rewind_depth}T");
-            self.text(
-                from.x - (label.len() as f32 * 4.0),
-                from.y - 26.,
-                1.35,
-                GOLD.with_alpha(fade),
-                &label,
-            );
+        for side in [-1., 1.] {
+            let wing = center + Vec2::new(19., 19. * side);
+            self.line(wing, center - Vec2::X * 26., 2.6, color);
+            self.line(wing, center + Vec2::X * 8., 2.6, color);
         }
     }
     fn button(
@@ -216,30 +142,45 @@ impl Canvas {
         hovered: bool,
         active: bool,
     ) {
+        let p = rect.center;
+        let h = rect.height();
         let border = if hovered {
             WHITE
         } else if active {
             accent
         } else {
-            accent.with_alpha(0.70)
+            STROKE
         };
-        let fill = if hovered { PANEL_HOVER } else { PANEL };
-        self.rect(rect.center, rect.size.x, rect.size.y, border);
-        self.rect(rect.center, rect.size.x - 3.5, rect.size.y - 3.5, fill);
+        self.rect(p, rect.width, h, border);
         self.rect(
-            Vec2::new(rect.center.x - rect.size.x * 0.5 + 7., rect.center.y),
-            4.,
-            rect.size.y - 10.,
-            accent,
+            p,
+            rect.width - 4.,
+            h - 4.,
+            if hovered {
+                PANEL_HOVER
+            } else if active {
+                accent
+            } else {
+                PANEL
+            },
         );
-        let scale = 1.7;
-        let width = (label.chars().count() as f32 * 6. - 1.) * scale;
-        let x = rect.center.x - width * 0.5 + 4.;
+        let color = if hovered {
+            WHITE
+        } else if active {
+            INK
+        } else {
+            accent
+        };
+        let scale = if h > 40. { 2. } else { 1.8 };
+        let scale = f32::min(scale, (rect.width - 24.) / (label.len() as f32 * 6.));
+        self.centered(p.x, p.y, scale, color, label);
+    }
+    fn centered(&mut self, x: f32, y: f32, s: f32, color: Color, label: &str) {
         self.text(
-            x,
-            rect.center.y,
-            scale,
-            if hovered { WHITE } else { accent },
+            x - (label.chars().count() as f32 * 6. - 1.) * s * 0.5,
+            y,
+            s,
+            color,
             label,
         );
     }
@@ -425,185 +366,335 @@ impl Canvas {
         }
     }
 
-    fn hud(&mut self, duel: &Match, hovered: Option<HudAction>) {
-        let game = duel.game();
-        for (i, color) in TEAM.into_iter().enumerate() {
-            let x = if i == 0 { -590. } else { 340. };
-            self.text(x, 321., 3., color, ["PEER A", "PEER B"][i]);
-            self.text(
-                x + 128.,
-                321.,
-                5.,
-                WHITE,
-                &format!("{:02}", duel.delivered[i]),
-            );
-            self.text(
-                x,
-                289.,
-                2.,
-                DIM,
-                if i == 0 { "LOCKSTEP" } else { "PREDICTION" },
-            );
-            self.text(
-                x + 128.,
-                289.,
-                2.,
-                MINT,
-                &format!(
-                    "{:08X}",
-                    u32::from_be_bytes(duel.digests[i][..4].try_into().unwrap())
-                ),
-            );
+    fn place(&mut self, start: usize, center: Vec2) {
+        for quad in &mut self.0[start..] {
+            quad.translation = center + (quad.translation - ORIGIN) * 0.5;
+            quad.scale *= 0.5;
         }
-        self.text(-222., 321., 5., WHITE, "ROLLBACK ARENA");
-        self.text(
-            -166.,
-            287.,
-            2.,
-            MINT,
-            &format!("100% HASH MATCH · TICK {:05}", duel.confirmed),
-        );
+    }
 
-        // Row 1: Plain-English live explanation banner.
-        let banner_accent = if duel.lag_ms == 0 { MINT } else { GOLD };
-        self.rect(Vec2::new(0., -231.), 1180., 22., PANEL);
-        self.rect(Vec2::new(-588., -231.), 5., 22., banner_accent);
-        let banner = if duel.lag_ms == 0 {
-            "SYNCED 0MS: LOCKSTEP & PREDICTION MATCH FRAME-FOR-FRAME | 100% HASH MATCH, 0 DUP SFX"
-                .to_string()
-        } else if let Some((_, _, depth)) = duel.pre_rewind_ships {
-            format!(
-                "SIMULATED {}MS LAG: REWIND -{}T (GOLD SNAP = MISPREDICTION FIXED) | 100% HASH MATCH, 0 DUP SFX",
-                duel.lag_ms, depth
-            )
+    fn arena(&mut self, center: Vec2, game: &arena::Combat, prediction: Option<&Match>) {
+        let start = self.0.len();
+        let project = |p: Vec2| ORIGIN + p * SCALE;
+        for p in &game.pulses {
+            let pos = project(p.pos);
+            let dir = p.velocity.normalize_or_zero();
+            for i in 0..6 {
+                let tip = pos - dir * i as f32 * 6.;
+                let fade = 1. - i as f32 / 6.;
+                self.line(
+                    tip,
+                    tip - dir * 7.,
+                    fade * 10.,
+                    TEAM[p.seat].with_alpha(fade),
+                );
+            }
+            self.line(pos + dir * 3., pos - dir * 14., 4., WHITE);
+        }
+        if let Some(duel) = prediction.filter(|d| d.show_ghosts) {
+            let predicted = project(game.ships[1]);
+            let actual = project(duel.reference().ships[1]);
+            if predicted.distance(actual) > 8. {
+                self.ghost(actual, predicted, GHOST.with_alpha(0.85));
+            }
+            if let Some(c) = duel.correction {
+                let age = (game.tick - c.received) as f32;
+                let fade = 1. - age / 32.;
+                if fade > 0. && c.before.distance(c.after) > 0.08 {
+                    self.ghost(project(c.before), project(c.after), GOLD.with_alpha(fade));
+                    self.arc(
+                        project(c.after),
+                        57. + age,
+                        0.,
+                        TAU,
+                        5.,
+                        GOLD.with_alpha(fade),
+                    );
+                }
+            }
+        }
+        for seat in 0..2 {
+            let pos = game.ships[seat];
+            let angle = (game.ships[1 - seat] - pos).to_angle();
+            let age = game.hit_at[seat].map_or(100., |at| (game.tick - at) as f32);
+            self.ship(project(pos), angle, seat, game.tick as f32 / 60., age);
+        }
+        // Keep particles inside their own frame even when a hit lands at the rail.
+        // Preserve painter order so engine plumes never cover the cockpit.
+        self.0
+            .extract_if(start.., |q| {
+                (q.translation - ORIGIN).abs().cmpgt(EDGE).any()
+            })
+            .for_each(drop);
+        self.place(start, center);
+    }
+
+    fn diagnostics(&mut self, duel: &Match) {
+        let tick = duel.game().tick;
+        self.rect(RIGHT, 588., 234., PANEL);
+        self.text(28., 108., 1.8, DIM, "CONFIRMED HASHES");
+        if duel.confirmed > 0 {
+            for (i, digest) in duel.digests.iter().enumerate() {
+                let hash = u32::from_be_bytes(digest[..4].try_into().unwrap());
+                self.text(
+                    245. + i as f32 * 180.,
+                    108.,
+                    2.,
+                    if duel.desynced() { TEAM[1] } else { MINT },
+                    &format!("{hash:08X}"),
+                );
+            }
         } else {
-            format!(
-                "SIMULATED {}MS LAG: CYAN GHOST = TRUE POS, GOLD = REWIND SNAP | 100% HASH MATCH, 0 DUP SFX",
-                duel.lag_ms
-            )
-        };
-        self.text(-576., -231., 1.65, WHITE, &banner);
-
-        // Row 2: Compact readable telemetry (no cryptic generic syntax).
-        let lag = if duel.lag_ms == 0 { MINT } else { GOLD };
-        self.text(
-            -588.,
-            -258.,
-            1.85,
-            lag,
-            &format!("LAG {:03} MS", duel.lag_ms),
+            self.text(245., 108., 1.8, DIM, "WAITING FOR CONFIRMATION");
+        }
+        let replay = duel.last_replay.map_or_else(
+            || "NO REPLAY YET".to_string(),
+            |(from, end)| format!("CHECKPOINT {}   REPLAY {}-{}", from - 1, from, end),
         );
+        self.text(28., 77., 1.8, WHITE, &replay);
         self.text(
-            -422.,
-            -258.,
-            1.85,
-            WHITE,
-            &format!("REWINDS {:04}", duel.rewinds),
-        );
-        self.text(
-            -208.,
-            -258.,
-            1.85,
+            28.,
+            48.,
+            1.7,
             DIM,
-            &format!("CHECKPOINT {}/{}", duel.reference().changed, game.changed),
+            &format!(
+                "CHANGED PILOTS {} / {}    CONFIRMED SFX {}",
+                duel.reference().changed,
+                duel.game().changed,
+                duel.delivered.iter().sum::<u64>()
+            ),
         );
-        self.text(
-            188.,
-            -258.,
-            1.85,
-            MINT,
-            &format!("1 SFX/HIT · {} DUPLICATES", duel.duplicates),
-        );
-
-        // Row 3: Live 84-tick confirmed vs predicted timeline & golden rewind arcs.
-        let x = |ago: u64| 582. - ago as f32 * 14.;
-        for ago in 0..84 {
-            let predicted = ago < game.tick - duel.confirmed;
-            let y = if ago.is_multiple_of(6) { 16. } else { 9. };
+        let x = |ago: u64| 580. - ago as f32 * 9.;
+        for ago in 0..tick.min(62) {
+            let color = if tick - ago > duel.confirmed {
+                GOLD
+            } else {
+                TEAM[0]
+            };
             self.rect(
-                Vec2::new(x(ago), -301.),
-                10.,
-                y,
-                if predicted { GOLD } else { TEAM[0] },
+                Vec2::new(x(ago), -14.),
+                6.,
+                if ago % 6 == 0 { 16. } else { 9. },
+                color,
             );
         }
-        let mut next_end = game.tick;
-        for &(start, end) in duel.arcs.iter().rev() {
-            if start + 83 < game.tick || end > next_end {
+        for &(start, end) in &duel.arcs {
+            if tick - start >= 62 {
                 continue;
             }
-            next_end = end.saturating_sub(9);
-            let a = x(game.tick - start);
-            let b = x(game.tick - end);
-            let point = |i: f32| Vec2::new(a + (b - a) * i, -293. + 22. * (i * PI).sin());
+            let a = x(tick - start);
+            let b = x(tick - end);
+            let point = |i: f32| Vec2::new(a + (b - a) * i, -4. + 28. * (i * PI).sin());
             for i in 0..14 {
                 self.line(point(i as f32 / 14.), point((i + 1) as f32 / 14.), 2., GOLD);
             }
-            self.line(point(0.), point(0.) + Vec2::new(10., 0.), 2.8, GOLD);
-            self.line(point(0.), point(0.) + Vec2::new(2., 9.), 2.8, GOLD);
+            self.line(point(0.), point(0.) + Vec2::new(10., 2.), 2., GOLD);
         }
-        self.text(-588., -318., 1.35, TEAM[0], "BLUE = CONFIRMED");
-        self.text(-424., -318., 1.35, GOLD, "GOLD = PREDICTED / REWIND ARC");
-        self.text(
-            16.,
-            -318.,
-            1.35,
-            GHOST,
-            "CYAN WIREFRAME = PEER A AUTHORITATIVE GHOST",
-        );
+        self.text(28., -41., 1.7, TEAM[0], "CONFIRMED");
+        self.text(180., -41., 1.7, GOLD, "PREDICTED / REWIND ARC");
+        self.text(450., -41., 1.7, DIM, &format!("TICK {tick}"));
+    }
 
-        // Row 4: Interactive clickable control bar + WASD/Space legend.
-        let lag_label = format!("[J] LAG: {}MS", duel.lag_ms);
-        let spike_label = if duel.burst > 0 {
-            format!("[L] SPIKE +{}T!", duel.burst)
+    fn metrics(&mut self, duel: &Match) {
+        let n = duel.confirmed;
+        let k = duel.in_flight();
+        let ms = (k * 1000 + 30) / 60;
+        let good = if n == 0 {
+            DIM
+        } else if duel.desynced() {
+            TEAM[1]
         } else {
-            "[L] LAG SPIKE".to_string()
+            MINT
         };
-        let ghost_label = if duel.show_ghosts {
-            "[G] GHOSTS: ON"
+        self.rect(Vec2::new(0., -222.), 1200., 88., PANEL);
+        let values = [
+            (
+                "CONFIRMED FRAMES",
+                if n == 0 {
+                    "WAITING".into()
+                } else {
+                    n.to_string()
+                },
+                WHITE,
+            ),
+            (
+                "STATE MATCH",
+                if n == 0 {
+                    "--".into()
+                } else {
+                    format!("{} / {n}", duel.matching())
+                },
+                good,
+            ),
+            (
+                "IN-FLIGHT DELAY",
+                format!("{k} TICKS ({ms} MS)"),
+                if k > 0 { GOLD } else { WHITE },
+            ),
+            ("CORRECTIONS", duel.rewinds.to_string(), WHITE),
+            (
+                "DUPLICATE SFX",
+                duel.duplicates.to_string(),
+                if duel.duplicates > 0 { TEAM[1] } else { good },
+            ),
+        ];
+        for (i, (label, value, color)) in values.into_iter().enumerate() {
+            let x = -480. + i as f32 * 240.;
+            if i > 0 {
+                self.rect(Vec2::new(x - 120., -222.), 2., 48., STROKE);
+            }
+            self.centered(x, -204., 1.8, DIM, label);
+            let scale = (212. / (value.len() as f32 * 6.)).min(3.);
+            self.centered(x, -239., scale, color, &value);
+        }
+    }
+
+    fn hud(&mut self, duel: &Match, controls: &Controls) {
+        let lag = duel.lag_ms;
+        let pending = duel.forced_turn.is_some_and(|t| t > duel.confirmed);
+        let diverged = duel.game().ships[1].distance(duel.reference().ships[1]) > 8. / SCALE;
+        for x in [-598., -579.] {
+            for side in [-1., 1.] {
+                self.line(
+                    Vec2::new(x, 318.),
+                    Vec2::new(x + 15., 318. + side * 15.),
+                    6.,
+                    MINT,
+                );
+            }
+        }
+        self.text(-543., 318., 5., WHITE, "ROLLBACK ARENA");
+        self.text(64., 318., 2., DIM, "SAME MATCH");
+        self.text(230., 318., 2., TEAM[0], "BLUE / YOU");
+        self.text(404., 318., 2., TEAM[1], "RED / OPPONENT");
+        const GOAL: &str = "Instant local controls, even when remote input arrives late — rewind & replay fixes mispredictions with zero duplicate SFX.";
+        self.text(-600., 273., 1.6, DIM, GOAL);
+        if controls.diagnostics {
+            self.text(-600., 160., 2.4, WHITE, "YOUR PREDICTION");
+            self.text(-350., 160., 1.9, GHOST, "· REFERENCE OVERLAY");
+            self.text(12., 160., 2.4, WHITE, "DIAGNOSTICS");
+            self.text(245., 160., 1.9, DIM, &format!("· REMOTE DELAYED {lag} MS"));
+            self.diagnostics(duel);
         } else {
-            "[G] GHOSTS: OFF"
-        };
-        let ctrl_label = if duel.is_manual() {
-            "[C] CTRL: WASD"
+            self.text(-600., 160., 2.4, WHITE, "REFERENCE");
+            self.text(-440., 160., 1.9, MINT, "· ALL INPUTS KNOWN");
+            self.text(12., 160., 2.4, WHITE, "YOUR PREDICTION");
+            self.text(
+                248.,
+                160.,
+                1.9,
+                if lag > 0 { GOLD } else { MINT },
+                &format!("· REMOTE DELAYED {lag} MS"),
+            );
+        }
+        let (hint, color) = if duel.desynced() {
+            ("STATE MISMATCH · [R] RESET", TEAM[1])
+        } else if duel.confirmed == 0 {
+            ("WAITING FOR CONFIRMATION", DIM)
+        } else if pending || diverged {
+            ("RED TURNED · WAITING FOR INPUT", GOLD)
+        } else if controls.diagnostics {
+            ("[J] CHANGE DELAY · [L] HOLD 4 TICKS", GHOST)
+        } else if lag == 0 && duel.in_flight() == 0 {
+            ("BOTH VIEWS AGREE · TRY [2] TO ADD LAG", MINT)
+        } else if duel.forced_turn.is_none() {
+            ("PRESS [3] TO TURN THE RED SHIP", GOLD)
         } else {
-            "[C] CTRL: AUTO"
+            (
+                if controls.slow {
+                    "PRESS [3] TO TURN AGAIN IN SLOW MOTION"
+                } else {
+                    "TRY [4] THEN [3] TO WATCH IN SLOW MOTION"
+                },
+                GHOST,
+            )
         };
-        self.button(
-            HUD_BUTTONS[0],
-            &lag_label,
-            lag,
-            hovered == Some(HudAction::CycleLag),
-            duel.lag_ms > 0,
+        self.text(-600., -143., 2., color, hint);
+        if diverged && duel.show_ghosts {
+            self.text(12., -143., 1.8, GHOST, "DOTTED SHIP = REFERENCE POSITION");
+        } else if let Some((from, end)) = duel.last_replay {
+            self.text(
+                12.,
+                -143.,
+                1.8,
+                GOLD,
+                &format!(
+                    "LATE INPUT ARRIVED -> REWOUND {} TICKS & REPLAYED",
+                    end + 1 - from
+                ),
+            );
+        } else {
+            self.text(
+                12.,
+                -143.,
+                1.8,
+                DIM,
+                if controls.diagnostics {
+                    "[G] SHOW OR HIDE REFERENCE & CORRECTION"
+                } else {
+                    "YOUR BLUE SHIP RESPONDS IN BOTH VIEWS"
+                },
+            );
+        }
+        self.metrics(duel);
+        for button in buttons(controls.diagnostics) {
+            let (label, accent, active) = match button.action {
+                NoLag => ("[1] NO LAG (0 MS)", MINT, lag == 0),
+                AddLag => ("[2] ADD 160 MS LAG", GOLD, lag == 160),
+                Turn => ("[3] FORCE SUDDEN TURN", WHITE, pending),
+                Slow => ("[4] SLOW MOTION (0.25X)", GHOST, controls.slow),
+                Reset => ("[R] RESET", WHITE, false),
+                ToggleControl => (
+                    if duel.is_manual() {
+                        "[C] CONTROL / WASD"
+                    } else {
+                        "[C] CONTROL / AUTO"
+                    },
+                    TEAM[0],
+                    duel.is_manual(),
+                ),
+                Diagnostics => (
+                    if duel.is_manual() {
+                        "[SHIFT+D] DIAGNOSTICS"
+                    } else {
+                        "[D] DIAGNOSTICS"
+                    },
+                    GHOST,
+                    controls.diagnostics,
+                ),
+                CycleLag => ("[J] CYCLE LAG", WHITE, false),
+                LagSpike => ("[L] LAG SPIKE", GOLD, duel.burst > 0),
+                ToggleGhosts => ("[G] GHOSTS", GHOST, duel.show_ghosts),
+            };
+            self.button(
+                button,
+                label,
+                accent,
+                controls.hovered == Some(button.action),
+                active,
+            );
+        }
+        self.centered(
+            58.,
+            -307.,
+            1.8,
+            DIM,
+            if duel.is_manual() {
+                "WASD MOVE · SPACE FIRE"
+            } else {
+                "PRESS [C] FOR WASD · SPACE TO FIRE"
+            },
         );
-        self.button(
-            HUD_BUTTONS[1],
-            &spike_label,
-            GOLD,
-            hovered == Some(HudAction::LagSpike),
-            duel.burst > 0,
-        );
-        self.button(
-            HUD_BUTTONS[2],
-            ghost_label,
-            if duel.show_ghosts { GHOST } else { DIM },
-            hovered == Some(HudAction::ToggleGhosts),
-            duel.show_ghosts,
-        );
-        self.button(
-            HUD_BUTTONS[3],
-            ctrl_label,
-            if duel.is_manual() { MINT } else { TEAM[0] },
-            hovered == Some(HudAction::ToggleControl),
-            duel.is_manual(),
-        );
-        self.text(336., -341., 1.75, DIM, "WASD MOVE  SPACE FIRE");
     }
 }
 
 pub fn install(world: &mut World) -> DemoResult {
     let mut city = Canvas::default();
-    city.skyline();
+    for center in [LEFT, RIGHT] {
+        let start = city.0.len();
+        city.skyline();
+        city.place(start, center);
+    }
     let batch = |quads| -> DemoResult<MultiMesh2d> {
         Ok(MultiMesh2d::default()
             .with_instances(MultiMesh2dInstances::new(quads)?)
@@ -613,12 +704,26 @@ pub fn install(world: &mut World) -> DemoResult {
     world.spawn(batch(city.0)?);
     world.spawn((
         Foreground,
-        batch(vec![Quad::default(); 16384])?.with_layer(2),
+        batch(vec![Quad::default(); CAPACITY])?.with_layer(2),
     ));
     Ok(())
 }
 #[derive(Component)]
 pub struct Foreground;
+
+impl Canvas {
+    fn compose(&mut self, duel: &Match, controls: &Controls) {
+        self.0.clear();
+        if controls.diagnostics {
+            self.arena(LEFT, duel.game(), Some(duel));
+            self.rect(RIGHT, 612., 250., INK);
+        } else {
+            self.arena(LEFT, duel.reference(), None);
+            self.arena(RIGHT, duel.game(), Some(duel));
+        }
+        self.hud(duel, controls);
+    }
+}
 
 pub(crate) fn draw(
     duel: NonSend<Match>,
@@ -626,78 +731,7 @@ pub(crate) fn draw(
     mut mesh: Single<&mut MultiMesh2d, With<Foreground>>,
     mut canvas: Local<Canvas>,
 ) -> SystemResult {
-    let game = duel.game();
-    let reference = duel.reference();
-    canvas.0.clear();
-    for p in &game.pulses {
-        let center = ORIGIN + p.pos * SCALE;
-        let dir = p.velocity.normalize_or_zero();
-        let color = TEAM[p.seat];
-        for i in 0..8 {
-            let tip = center - dir * i as f32 * 6.;
-            let fade = 1. - i as f32 / 8.;
-            canvas.line(
-                tip,
-                tip - dir * 7.,
-                fade * 10.,
-                color.with_alpha(fade * 0.85),
-            );
-        }
-        canvas.line(center + dir * 3., center - dir * 14., 4., WHITE);
-    }
-    // Draw Peer A authoritative ghost silhouettes & golden rewind snap trails behind Peer B ships.
-    if duel.show_ghosts {
-        if duel.lag_ms > 0 {
-            for seat in 0..2 {
-                let pred = game.ships[seat];
-                let auth = reference.ships[seat];
-                let dist = pred.distance(auth);
-                if dist > 0.08 {
-                    let auth_angle = (reference.ships[1 - seat] - auth).to_angle();
-                    canvas.ghost_ship(
-                        ORIGIN + auth * SCALE,
-                        ORIGIN + pred * SCALE,
-                        auth_angle,
-                        dist,
-                    );
-                }
-            }
-        }
-        if let Some((pre_ships, rewind_tick, rewind_depth)) = duel.pre_rewind_ships {
-            let age = game.tick.saturating_sub(rewind_tick) as f32;
-            for seat in 0..2 {
-                let pre = pre_ships[seat];
-                let cur = game.ships[seat];
-                if pre.distance(cur) > 0.06 {
-                    canvas.rewind_snap(
-                        ORIGIN + pre * SCALE,
-                        ORIGIN + cur * SCALE,
-                        age,
-                        rewind_depth,
-                    );
-                }
-            }
-        }
-    }
-    for seat in 0..2 {
-        let pos = game.ships[seat];
-        let angle = (game.ships[1 - seat] - pos).to_angle();
-        let age = game.hit_at[seat].map_or(100., |at| (game.tick - at) as f32);
-        canvas.ship(
-            ORIGIN + pos * SCALE,
-            angle,
-            seat,
-            game.tick as f32 / 60.,
-            age,
-        );
-    }
-    // Keep sparks and ricochet trails inside the illuminated rail, even at a corner.
-    canvas.rect(Vec2::new(0., 316.), 1280., 90., INK);
-    canvas.rect(Vec2::new(0., -288.), 1280., 146., INK);
-    for side in [-1., 1.] {
-        canvas.rect(Vec2::new(side * 623., 28.), 36., 486., INK);
-    }
-    canvas.hud(&duel, controls.hovered);
+    canvas.compose(&duel, &controls);
     mesh.instances.set_range(0, &canvas.0)?;
     mesh.visible_count = Some(canvas.0.len() as u32);
     Ok(())
@@ -748,7 +782,7 @@ fn glyph(c: char) -> [u8; 5] {
         '>' => [0, 65, 34, 20, 8],
         '=' => [20; 5],
         ':' => [0, 0, 20, 0, 0],
-        '-' => [8, 8, 8, 8, 8],
+        '-' | '—' => [8, 8, 8, 8, 8],
         '+' => [8, 8, 62, 8, 8],
         '.' => [0, 0, 96, 0, 0],
         ',' => [0, 64, 96, 0, 0],
@@ -761,5 +795,51 @@ fn glyph(c: char) -> [u8; 5] {
         '!' => [0, 0, 95, 0, 0],
         '·' => [0, 0, 8, 0, 0],
         _ => [0; 5],
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn visible_buttons_hit_only_their_own_targets() {
+    for diagnostics in [false, true] {
+        for button in buttons(diagnostics) {
+            assert_eq!(
+                hit_test_button(button.center, diagnostics),
+                Some(button.action)
+            );
+        }
+        assert_eq!(hit_test_button(Vec2::ZERO, diagnostics), None);
+    }
+    for button in ADVANCED {
+        assert_eq!(hit_test_button(button.center, false), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hud_fits_both_presentations_before_and_after_confirmation() {
+    let mut duel = Match::new().unwrap();
+    let mut canvas = Canvas::default();
+    for tick in 0..65 {
+        if tick == 20 {
+            duel.force_turn();
+        }
+        for diagnostics in [false, true] {
+            canvas.compose(
+                &duel,
+                &Controls {
+                    diagnostics,
+                    ..Default::default()
+                },
+            );
+            assert!(canvas.0.len() <= CAPACITY);
+            assert!(
+                canvas
+                    .0
+                    .iter()
+                    .all(|q| q.translation.x.abs() <= 610. && q.translation.y.abs() < 350.)
+            );
+        }
+        duel.advance(Vec2::ZERO, false).unwrap();
     }
 }
