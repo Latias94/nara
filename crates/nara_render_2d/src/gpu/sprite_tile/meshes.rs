@@ -12,7 +12,10 @@ use nara_scene::spatial::GlobalTransform2d;
 
 use crate::{
     camera::{CameraLayers2d, parallax::ParallaxScratch},
-    mesh2d::extract::{ExtractedMesh2d, ExtractedMeshes2d},
+    mesh2d::{
+        Mesh2dMaterialExtension,
+        extract::{ExtractedMesh2d, ExtractedMeshes2d},
+    },
     sprite::{PainterOrder, SiblingIndices, Sprite, sanitize_normal_scale},
     sprite_render::{
         NormalMapState, PreparedTexture2d,
@@ -144,6 +147,16 @@ impl GeometryQueue {
 
     pub(super) fn for_view(&self, index: usize) -> &[QueuedGeometry] {
         self.views.get(index).map_or(&[], |view| &view.draws)
+    }
+
+    pub(super) fn custom_meshes(&self, view: usize) -> impl Iterator<Item = &ExtractedMesh2d> {
+        self.for_view(view).iter().filter_map(|draw| {
+            let Geometry::Mesh { source, .. } = draw.geometry else {
+                return None;
+            };
+            let mesh = &self.mesh_sources[source];
+            (mesh.palette.is_none() && mesh.material.is_some()).then_some(mesh)
+        })
     }
 
     pub(super) fn layers(&self, index: usize) -> RenderLayers {
@@ -404,7 +417,14 @@ impl GeometryQueue {
     ) -> Result<(), WgpuRenderError> {
         for draw in self.views.iter_mut().flat_map(|view| &mut view.draws) {
             let uniform = match &draw.geometry {
-                Geometry::Mesh { .. } => continue,
+                Geometry::Mesh { source, .. } => {
+                    let mesh = &self.mesh_sources[*source];
+                    let Some(material) = mesh.material.as_ref().filter(|_| mesh.palette.is_none())
+                    else {
+                        continue;
+                    };
+                    material.binding().uniform_bytes()
+                }
                 Geometry::MultiMesh { uniform, .. } => bytemuck::bytes_of(uniform),
                 Geometry::Particles { uniform, .. } => bytemuck::bytes_of(uniform),
             };
@@ -457,7 +477,7 @@ impl GeometryQueue {
                 let draw = native.prepare_mesh(
                     ctx,
                     &self.mesh_sources[source],
-                    transforms,
+                    (transforms, uniforms.zip(draw.uniform_offset)),
                     *mesh_instance,
                     index,
                     lighting,
@@ -601,6 +621,13 @@ impl MeshInstance {
         }
         let mut min = mesh.geometry.bounds_min().as_dvec2();
         let mut max = mesh.geometry.bounds_max().as_dvec2();
+        if mesh.palette.is_none()
+            && let Some(Mesh2dMaterialExtension::VertexDisplacement { max_offset }) =
+                mesh.material.as_ref().map(|material| material.extension())
+        {
+            min -= max_offset.as_dvec2();
+            max += max_offset.as_dvec2();
+        }
         if let Some(palette) = &mesh.palette {
             let mut deformed_min = Vec2::splat(f32::INFINITY).as_dvec2();
             let mut deformed_max = -deformed_min;

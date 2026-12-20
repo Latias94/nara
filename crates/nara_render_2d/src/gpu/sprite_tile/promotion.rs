@@ -423,7 +423,7 @@ impl NativeScene {
         };
         let pipelines = match self
             .pipelines
-            .custom(raster, generation, self.frame, epoch, waker)
+            .custom(raster, generation, self.frame, epoch, waker, false)
         {
             Ok(pipelines) => {
                 if pipelines.is_some() {

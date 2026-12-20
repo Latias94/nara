@@ -191,6 +191,39 @@ impl MaterialShaderArtifact {
         &self.user_source
     }
 
+    #[cfg(all(feature = "sprites", feature = "shader-reflect"))]
+    pub(crate) fn validate_mesh_vertex(&self) -> Result<(), ShaderCompileError> {
+        let source = Self::mesh_vertex_source(self.source());
+        if source.len() > MAX_SHADER_SOURCE_BYTES {
+            return Err(ShaderCompileError::SourceLimit("mesh vertex entry".into()));
+        }
+        compile_wgsl(&source)?;
+        Ok(())
+    }
+
+    // Extend only the assembled program for this PSO. Keep the cooked sprite ABI intact.
+    #[cfg(any(
+        all(feature = "sprites", feature = "shader-reflect"),
+        all(feature = "sprite-render", feature = "wgpu")
+    ))]
+    pub(crate) fn mesh_vertex_source(source: &str) -> String {
+        const ENTRY: &str = r"
+struct NaraMeshOutput {
+    @builtin(position) position: vec4f,
+    @location(0) color: vec4f,
+    @location(1) uv: vec2f,
+};
+@vertex
+fn vs_mesh(@location(0) position: vec2f, @location(1) uv: vec2f,
+           @location(2) color: vec4f, @location(3) x: vec2f, @location(4) y: vec2f,
+           @location(5) origin: vec2f, @location(6) tint: vec4f) -> NaraMeshOutput {
+    let p = position + mesh_vertex_displace(position, uv);
+    return NaraMeshOutput(vec4f(x * p.x + y * p.y + origin, 0.0, 1.0), color * tint, uv);
+}
+";
+        [source, ENTRY].concat()
+    }
+
     #[cfg(all(feature = "wgpu", feature = "sprite-render"))]
     pub(crate) fn normal_shader_source(&self) -> &str {
         &self.normal_source

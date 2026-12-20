@@ -64,13 +64,29 @@ impl SpriteTilePass {
         lighting: &ViewLighting,
     ) {
         let candidates = &self.custom_batches[graph.pipeline_view_index()];
-        if candidates.is_empty() {
+        let mut meshes = self
+            .auxiliary
+            .custom_meshes(graph.pipeline_view_index())
+            .peekable();
+        if candidates.is_empty() && meshes.peek().is_none() {
             return;
         }
         let mut scene = self.native.borrow_mut();
         let submission = self.frame;
         let Some(native) = scene.as_mut() else { return };
         let target = lighting.draw_target(graph.format());
+        for mesh in meshes {
+            if let Some(material) = &mesh.material {
+                native.pipelines.stage_custom(
+                    &native.gpu,
+                    &native.textures.layout,
+                    mesh.pipeline_key(graph.format(), lighting),
+                    material.binding().generation(),
+                    submission,
+                    || false,
+                );
+            }
+        }
         for &index in candidates {
             let batch = &self.sprites.as_slice()[index];
             if let Some(material) = &batch.material_extension {
@@ -199,6 +215,21 @@ impl SpriteTilePass {
             native.tile_projection,
             alignment,
         )?;
+        if native.pipelines.view_layout.is_some() {
+            for (index, (geometry, view)) in geometry.views.iter_mut().zip(views).enumerate() {
+                if geometry.uniform_offset.is_none()
+                    && self.auxiliary.custom_meshes(index).next().is_some()
+                {
+                    geometry.uniform_offset = Some(append_view_uniform(
+                        uniform_bytes,
+                        alignment as usize,
+                        view,
+                        (packet.captured_time(), self.globals),
+                        Vec2::ZERO,
+                    )?);
+                }
+            }
+        }
         self.auxiliary
             .pack_uniforms(uniform_bytes, alignment as usize)?;
         self.canvas

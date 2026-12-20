@@ -1,10 +1,12 @@
 //! World-space editor overlays for a Nara render target.
 
 mod geometry;
+pub mod overlay2d;
 pub mod overlay3d;
 mod pipeline;
 pub(crate) mod shader;
 
+pub use overlay2d::{Skeleton2dOverlayConfig, Skeleton2dOverlayVertex, emit_skeleton2d_overlay};
 pub use overlay3d::{
     BoneOverlay3d, CharacterClearanceOverlay3d, ClearanceBlockKind3d, ColliderOverlay3d,
     DepthMode3d, DoorwayCalloutOverlay3d, EditorOverlay3dPass, GizmoVisual3d, JointOverlay3d,

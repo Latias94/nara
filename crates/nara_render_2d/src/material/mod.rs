@@ -39,6 +39,8 @@ pub use nara_render_core::material::{
     MaterialParameterLayout, MaterialParameterValue, MaterialParameterValues, MaterialParameters,
     MaterialUniformField, Vec2, Vec3, Vec4,
 };
+#[cfg(feature = "shader-wesl")]
+pub use nara_render_core::shader::WeslSource;
 pub use nara_render_data::{AlphaMode, BlendMode};
 #[cfg(any(feature = "sprite-render", feature = "sprite-source-hydration"))]
 pub(crate) use runtime_loader::register_sprite_material_loader;

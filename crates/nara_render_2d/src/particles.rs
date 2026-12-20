@@ -31,6 +31,12 @@ use crate::{
     sprite::TextureRegion,
 };
 
+mod preview;
+pub use preview::{
+    Particle2dLimits, Particle2dPreview, Particle2dPreviewBudgetReport, Particle2dTier,
+    evaluate_particle2d_budget,
+};
+
 pub use nara_render_data::{
     EmissionShape2d, ParticleClock2d, ParticleColorRamp2d, ParticleColorStop2d, ParticleEmitter2d,
     ParticleEmitterConfig, ParticleEmitterError, ParticleRange2d, ParticleSizeRamp2d,

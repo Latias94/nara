@@ -2,6 +2,7 @@
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, Handle};
+pub use nara_core::Affine2;
 use nara_core::Color;
 use nara_ecs::Component;
 use nara_scene::spatial::{GlobalTransform2d, Transform2d};
@@ -12,9 +13,18 @@ pub use nara_render_data::mesh2d::{
 use nara_render_data::{AlphaMode, TextureRef};
 pub use nara_render_data::{Bone2d, MeshSkin2d, Skeleton2d, SkeletonEntity2d, SkinWeight2d};
 
+mod cached;
+pub use cached::{
+    CacheStats, CachedPolygon2d, CachedPolyline2d, CachedShape2d, PolylineJoin2d, PolylineStyle2d,
+};
+
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub(crate) mod extract;
 pub(crate) mod geometry_hit;
+mod material;
+pub use material::{
+    Mesh2dMaterial, Mesh2dMaterialError, Mesh2dMaterialExtension, WebGpuFallbackPolicy,
+};
 #[cfg(feature = "image-runtime")]
 pub(crate) mod hydration;
 pub use geometry_hit::mesh_contains_point;
@@ -40,6 +50,17 @@ pub struct Mesh2d {
 }
 
 impl Mesh2d {
+    /// Register procedural geometry once. For later revisions, replace the asset at
+    /// the returned mesh handle so entity bindings and picking stay in sync.
+    pub fn from_geometry(
+        assets: &mut nara_asset::Assets<Mesh2dAsset>,
+        geometry: Mesh2dAsset,
+    ) -> Result<Self, nara_asset::AssetError> {
+        let handle = nara_asset::allocate_anonymous_handle()?;
+        assets.insert(handle, geometry);
+        Ok(Self::new(handle))
+    }
+
     #[must_use]
     pub const fn new(mesh: Handle<Mesh2dAsset>) -> Self {
         Self {
@@ -50,6 +71,12 @@ impl Mesh2d {
             layer: 0,
             z_order: 0.0,
         }
+    }
+
+    /// Spawn this bundle to attach the material without changing the shared mesh asset.
+    #[must_use]
+    pub fn into_material_bundle(self, material: Mesh2dMaterial) -> (Self, Mesh2dMaterial) {
+        (self, material)
     }
 
     #[must_use]
