@@ -1,5 +1,7 @@
 use std::{collections::BTreeMap, ops::Range};
 
+use nara_core::AssetId;
+
 use super::distance_to_box2;
 use crate::spatial::{WorldPartitionBounds3d, WorldPartitionCell, WorldPartitionGrid};
 
@@ -14,6 +16,7 @@ pub(super) struct PartitionIndex {
     regular: RegularCells,
     explicit: Vec<BoundedCell>,
     explicit_root: Option<BoundsNode>,
+    scene_coords: BTreeMap<AssetId, [i32; 3]>,
 }
 
 impl PartitionIndex {
@@ -46,6 +49,7 @@ impl PartitionIndex {
             ..Self::default()
         };
         for (row, cell) in grid.cells.iter().enumerate() {
+            index.scene_coords.entry(cell.scene).or_insert(cell.coord);
             if let Some(bounds) = cell.bounds {
                 index.explicit.push((bounds, row));
             } else {
@@ -65,6 +69,10 @@ impl PartitionIndex {
             index.explicit_root = Some(BoundsNode::build(&mut index.explicit, 0));
         }
         index
+    }
+
+    pub(super) fn coord_of(&self, scene: AssetId) -> Option<[i32; 3]> {
+        self.scene_coords.get(&scene).copied()
     }
 
     pub(super) fn visit_in_radius(

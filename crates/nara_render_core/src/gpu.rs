@@ -30,7 +30,9 @@ mod pipeline_cache;
 pub mod post_process;
 mod ray_tracing;
 pub use ray_tracing::{
-    BlasGeometryDesc, RayTracingCapabilities, RayTracingDescriptorError, TlasInstanceDesc,
+    BlasGeometryDesc, RayTracingCapabilities, RayTracingDescriptorError, RayTracingGateReason,
+    RayTracingLaunchCriteria, RayTracingLaunchDecision, RayTracingUseCase,
+    RayTracingWorkloadEvidence, TlasInstanceDesc, evaluate_rt_launch_gate,
 };
 mod readback;
 mod renderer;

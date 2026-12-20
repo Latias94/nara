@@ -11,7 +11,12 @@ use std::{
 
 use glam::{IVec2, Vec2};
 
+mod partition;
 mod search;
+pub use partition::{
+    GlobalGridCell, NavChunkCoord2d, PartitionedGridNav2d, PartitionedGridNavError,
+    PartitionedGridPath2d,
+};
 pub use search::{GridPath2d, GridPathOptions};
 
 const DEFAULT_COST: u16 = 10;
