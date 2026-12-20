@@ -1,8 +1,8 @@
 //! Delivery capabilities shared by project tools, Cook, and export targets.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::TargetProfileId;
+use crate::{TargetProfileId, is_valid_plugin_id};
 use serde::{Deserialize, Serialize};
 
 /// A capability's consumer in the project lifecycle.
@@ -73,7 +73,92 @@ pub struct TargetCapabilityManifest {
     pub tools: Vec<ToolDescriptor>,
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CapabilityManifestError {
+    #[error("invalid or incomplete capability descriptor")]
+    InvalidDescriptor,
+    #[error("duplicate {role:?} reader for {component_id}@{version}")]
+    DuplicateComponent {
+        role: TargetRole,
+        component_id: String,
+        version: u32,
+    },
+    #[error("duplicate reader for product '{kind}' on target '{target}'")]
+    DuplicateProduct { target: String, kind: String },
+}
+
 impl TargetCapabilityManifest {
+    /// Validate all advertised roles and targets before selecting a reader.
+    pub fn validate(&self) -> Result<(), CapabilityManifestError> {
+        use CapabilityManifestError::InvalidDescriptor;
+
+        if self.source.trim().is_empty() || self.host.trim().is_empty() {
+            return Err(InvalidDescriptor);
+        }
+        let mut providers = BTreeSet::new();
+        let mut components = BTreeMap::new();
+        for provider in &self.schema_providers {
+            if !is_valid_plugin_id(&provider.owner) {
+                return Err(InvalidDescriptor);
+            }
+            providers.insert(&provider.owner);
+            for component in &provider.components {
+                if !is_valid_plugin_id(&component.component_id)
+                    || component.version == 0
+                    || component.supported_roles.is_empty()
+                {
+                    return Err(InvalidDescriptor);
+                }
+                for &role in &component.supported_roles {
+                    let key = (role, component.component_id.as_str(), component.version);
+                    *components.entry(key).or_insert(0usize) += 1;
+                }
+            }
+        }
+        let mut products = BTreeMap::new();
+        for product in &self.products {
+            if !is_valid_plugin_id(&product.kind)
+                || product.reader_version == 0
+                || product.writer_version == 0
+                || product.supported_targets.is_empty()
+            {
+                return Err(InvalidDescriptor);
+            }
+            for target in &product.supported_targets {
+                let key = (target.as_str(), product.kind.as_str());
+                *products.entry(key).or_insert(0usize) += 1;
+            }
+        }
+        let mut tools = BTreeSet::new();
+        for tool in &self.tools {
+            if !is_valid_plugin_id(&tool.owner)
+                || !is_valid_plugin_id(&tool.tool_id)
+                || !tools.insert((&tool.owner, &tool.tool_id))
+            {
+                return Err(InvalidDescriptor);
+            }
+        }
+
+        // Report the same conflicting key even if several providers are reordered.
+        if let Some(((role, id, version), _)) = components.into_iter().find(|(_, n)| *n > 1) {
+            return Err(CapabilityManifestError::DuplicateComponent {
+                role,
+                component_id: id.into(),
+                version,
+            });
+        }
+        if let Some(((target, kind), _)) = products.into_iter().find(|(_, n)| *n > 1) {
+            return Err(CapabilityManifestError::DuplicateProduct {
+                target: target.into(),
+                kind: kind.into(),
+            });
+        }
+        if providers.len() != self.schema_providers.len() {
+            return Err(InvalidDescriptor);
+        }
+        Ok(())
+    }
+
     pub fn runtime_components(&self) -> impl Iterator<Item = &ComponentCapability> {
         self.schema_providers
             .iter()
@@ -172,6 +257,40 @@ mod tests {
                 cook_config_fingerprint: None,
             }],
         }
+    }
+
+    #[test]
+    fn reader_keys_are_scoped_to_roles_and_targets() {
+        let mut value = manifest();
+        let mut editor = value.schema_providers[0].components[0].clone();
+        editor.supported_roles = [TargetRole::EditorUi].into();
+        editor.layout_fingerprint = [8; 32];
+        value.schema_providers[0].components.push(editor);
+        let mut desktop = value.products[0].clone();
+        desktop.supported_targets = vec![TargetProfileId::new("desktop").unwrap()];
+        desktop.reader_version += 1;
+        value.products.push(desktop);
+        value.validate().unwrap();
+
+        value.schema_providers[0].components[1]
+            .supported_roles
+            .insert(TargetRole::Runtime);
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let decoded: TargetCapabilityManifest = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(
+            decoded.validate(),
+            Err(CapabilityManifestError::DuplicateComponent {
+                role: TargetRole::Runtime,
+                version: 1,
+                ..
+            })
+        ));
+        value.schema_providers[0].components.pop();
+        value.products[1].supported_targets.push(value.target.clone());
+        assert!(matches!(
+            value.validate(),
+            Err(CapabilityManifestError::DuplicateProduct { .. })
+        ));
     }
 
     #[test]

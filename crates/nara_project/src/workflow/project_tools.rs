@@ -265,7 +265,8 @@ impl ProjectToolSession {
         if self.worker()?.pending.is_some() {
             return Err(ProjectToolsError::Busy);
         }
-        self.run(|worker| worker.begin(request))
+        let prepared = self.worker()?.prepare(request)?;
+        self.run(|worker| worker.begin(prepared))
     }
 
     pub fn finish(&mut self, fence: RequestFence) -> Result<ToolReply> {
@@ -275,10 +276,7 @@ impl ProjectToolSession {
 
     pub fn cancel(&mut self, original: RequestFence) -> Result<()> {
         self.worker()?.check(original)?;
-        self.run(|worker| {
-            worker.pending = None;
-            worker.notify(ToolRequest::Cancel { original })
-        })
+        self.run(|worker| worker.cancel(original))
     }
 
     pub fn status(&mut self, original: RequestFence) -> Result<ToolRequestStatus> {

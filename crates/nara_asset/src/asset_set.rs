@@ -170,6 +170,7 @@ pub struct AssetSetLease {
     pins: AssetLease,
     versions: Vec<Option<AssetVersion>>,
     mount: u64,
+    removal_epoch: u64,
 }
 
 struct Member {
@@ -350,10 +351,10 @@ impl Subscription {
             let mut members = lease.pins.products().iter().zip(&lease.versions);
             members.any(|(&product, version)| {
                 version.is_some()
-                    && server
-                        .product_handle_id(product)
-                        .and_then(|id| states.published_slot_revision(id))
-                        .is_none()
+                    && server.product_handle_id(product).is_none_or(|id| {
+                        !states.request_is_current(id, lease.removal_epoch)
+                            || states.published_slot_revision(id).is_none()
+                    })
             })
         }) {
             self.lease = None;
@@ -365,7 +366,8 @@ impl Subscription {
         let mut versions = Vec::new();
         let mut candidate = None;
         let old = self.lease.as_ref();
-        if self.request.source_generation.is_some_and(|g| g != mount) {
+        let mount_matches = self.request.source_generation.is_none_or(|g| g == mount);
+        if !mount_matches {
             for &root in &self.request.roots {
                 status.block(vec![root], Reason::Pending);
             }
@@ -394,7 +396,7 @@ impl Subscription {
         let mut previous = None;
         if !status.failed.is_empty() {
             status.latest_attempt = AssetSetAttempt::Failed;
-        } else if status.pending.is_empty() {
+        } else if mount_matches && status.pending.is_empty() {
             let changed =
                 old.is_none_or(|lease| lease.mount != mount || lease.versions != versions);
             if changed || candidate.is_some() {
@@ -409,6 +411,7 @@ impl Subscription {
                     pins,
                     versions,
                     mount,
+                    removal_epoch: AssetStates::removal_epoch(),
                 });
                 status.usable_revision = Some(generation);
             }
