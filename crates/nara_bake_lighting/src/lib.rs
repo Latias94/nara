@@ -45,8 +45,8 @@ mod tiles;
 mod trace;
 
 pub use environment::UnbakedEnvironment;
-pub use preflight::{LightmapUvPreflightReport, LightmapUvRebakeReason, preflight_lightmap_uvs};
 pub use nara_cook::baked_scene::BakeLightingMode;
+pub use preflight::{LightmapUvPreflightReport, LightmapUvRebakeReason, preflight_lightmap_uvs};
 
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]

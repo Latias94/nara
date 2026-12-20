@@ -365,7 +365,8 @@ mod plugin {
 
     use super::{
         Pick2dPolicy, PickLocked2d, PickTileLayer2d, Pickable2d, PointerPick2d, PointerPickEvent2d,
-        PresentedSpritePicks2d, RayPick2d, RayPickHit2d, hit_order_with_policy, mask_contains_point,
+        PresentedSpritePicks2d, RayPick2d, RayPickHit2d, hit_order_with_policy,
+        mask_contains_point,
         mesh::{self, MeshPickItem},
     };
     use crate::{
@@ -620,7 +621,12 @@ mod plugin {
                 if depth > max_depth {
                     break;
                 }
-                cursor = self.hierarchy.parents.get(current).ok().map(ChildOf::parent);
+                cursor = self
+                    .hierarchy
+                    .parents
+                    .get(current)
+                    .ok()
+                    .map(ChildOf::parent);
             }
             true
         }
@@ -996,7 +1002,11 @@ fn hit_order_with_policy(
     global: &GlobalTransform2d,
     world_position: Vec2,
     placement: Option<parallax::ParallaxPlacement>,
-    inherited_parent: Option<(&Sprite, &GlobalTransform2d, Option<parallax::ParallaxPlacement>)>,
+    inherited_parent: Option<(
+        &Sprite,
+        &GlobalTransform2d,
+        Option<parallax::ParallaxPlacement>,
+    )>,
     images: Option<&Assets<ImageAsset>>,
     server: Option<&AssetServer>,
     policy: Pick2dPolicy,
@@ -1034,9 +1044,9 @@ fn hit_order_with_policy(
             layer: parent_sprite.layer,
             z: parent_global.z(),
             sort_key: sprite.sort_key,
-            sort_y: parent_sprite
-                .y_sort_anchor
-                .map_or(0.0, |anchor| (parent_affine.matrix2 * anchor).y + parent_origin.y),
+            sort_y: parent_sprite.y_sort_anchor.map_or(0.0, |anchor| {
+                (parent_affine.matrix2 * anchor).y + parent_origin.y
+            }),
         });
     }
     Some(PainterOrder {
@@ -1090,15 +1100,23 @@ fn sprite_alpha_passes(
     let size = half_size * 2.0;
     let u_local = ((relative.x + half_size.x) / size.x).clamp(0.0, 1.0);
     let v_local = ((half_size.y - relative.y) / size.y).clamp(0.0, 1.0);
-    let u_norm = if sprite.flip_x { 1.0 - u_local } else { u_local };
-    let v_norm = if sprite.flip_y { 1.0 - v_local } else { v_local };
+    let u_norm = if sprite.flip_x {
+        1.0 - u_local
+    } else {
+        u_local
+    };
+    let v_norm = if sprite.flip_y {
+        1.0 - v_local
+    } else {
+        v_local
+    };
     let region = sprite.texture_region.unwrap_or(TextureRegion::FULL);
     let u = (region.min.x + u_norm * region.size.x).clamp(0.0, 1.0);
     let v = (region.min.y + v_norm * region.size.y).clamp(0.0, 1.0);
-    let px = ((u * extent.width as f32).floor() as i64).clamp(0, i64::from(extent.width) - 1)
-        as usize;
-    let py = ((v * extent.height as f32).floor() as i64).clamp(0, i64::from(extent.height) - 1)
-        as usize;
+    let px =
+        ((u * extent.width as f32).floor() as i64).clamp(0, i64::from(extent.width) - 1) as usize;
+    let py =
+        ((v * extent.height as f32).floor() as i64).clamp(0, i64::from(extent.height) - 1) as usize;
     let texel_alpha = f32::from(pixels[(py * extent.width as usize + px) * 4 + 3]) / 255.0;
     let effective_alpha = texel_alpha * sprite.material.tint.a.clamp(0.0, 1.0);
     effective_alpha >= threshold

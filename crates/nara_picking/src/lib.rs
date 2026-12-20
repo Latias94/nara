@@ -54,14 +54,14 @@ pub mod prelude {
         RayPick3d, RayPick3dPlugin, RayPickHit3d, RayPickQuery3d, clear_mesh_bvh_cache,
         mesh_bvh_cache_stats, prepare_mesh_bvh, set_mesh_bvh_cache_budget_bytes,
     };
-    #[cfg(any(feature = "2d", feature = "3d"))]
-    pub use crate::{PickPointer, PickingPlugin, PointerPick, PointerPickEvent};
     #[cfg(feature = "2d")]
     pub use crate::{
         Pick2dPolicy, PickLocked2d, PickTileLayer2d, Pickable2d, PointerPick2d, PointerPickEvent2d,
         RAY_PICK_2D_PLUGIN_ID, RayPick2d, RayPick2dPlugin, RayPickHit2d, RayPickQuery2d, pick_2d,
         pick_2d_with_policy, pick_mesh_2d, pick_mesh_pointer_2d,
     };
+    #[cfg(any(feature = "2d", feature = "3d"))]
+    pub use crate::{PickPointer, PickingPlugin, PointerPick, PointerPickEvent};
 }
 
 #[cfg(all(test, any(feature = "2d", feature = "3d")))]

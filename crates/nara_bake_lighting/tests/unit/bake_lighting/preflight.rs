@@ -28,12 +28,18 @@ fn second_channel_density_padding_and_missing_channel() {
     let report = preflight_lightmap_uvs(&mesh, source, 16, 3);
     assert!(report.ready, "{report:?}");
     assert_eq!(report.uv_channel_used, LightmapUvSet::Uv1);
-    assert_eq!((report.texel_density_min, report.texel_density_max), (2., 2.));
+    assert_eq!(
+        (report.texel_density_min, report.texel_density_max),
+        (2., 2.)
+    );
     assert_eq!(report.min_chart_padding_px, 3);
     source.uv_set = LightmapUvSet::Uv0;
     let missing = preflight_lightmap_uvs(&mesh, source, 16, 0);
     assert!(!missing.ready);
-    assert_eq!(missing.rebake_reasons, [LightmapUvRebakeReason::MissingChannel]);
+    assert_eq!(
+        missing.rebake_reasons,
+        [LightmapUvRebakeReason::MissingChannel]
+    );
 }
 
 #[test]

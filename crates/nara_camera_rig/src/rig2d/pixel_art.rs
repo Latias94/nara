@@ -378,10 +378,8 @@ impl PixelArtPreset2d {
         window_size: Vec2,
         dpi_scale: f32,
     ) -> Option<nara_render_frame::DisplayMapping2d> {
-        let target = nara_render_frame::Extent2d::new(
-            self.virtual_resolution.x,
-            self.virtual_resolution.y,
-        )?;
+        let target =
+            nara_render_frame::Extent2d::new(self.virtual_resolution.x, self.virtual_resolution.y)?;
         let panel = nara_render_frame::DisplayRect {
             min: [0.0, 0.0],
             max: [window_size.x, window_size.y],

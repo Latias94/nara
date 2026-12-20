@@ -1643,9 +1643,9 @@ fn sprite_painter_order(
             layer: parent_sprite.layer,
             z: parent_global.z(),
             sort_key: sprite.sort_key,
-            sort_y: parent_sprite
-                .y_sort_anchor
-                .map_or(0.0, |anchor| parent_global.affine().transform_point2(anchor).y),
+            sort_y: parent_sprite.y_sort_anchor.map_or(0.0, |anchor| {
+                parent_global.affine().transform_point2(anchor).y
+            }),
         };
     }
     PainterOrder {

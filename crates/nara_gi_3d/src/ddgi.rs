@@ -200,8 +200,10 @@ impl RenderFeature3d for DiffuseProbes {
                     ))
                 }),
         );
-        self.influences
-            .capture(world, self.settings.values().any(ViewSettings::probes_active));
+        self.influences.capture(
+            world,
+            self.settings.values().any(ViewSettings::probes_active),
+        );
     }
 
     fn begin_frame_extraction(
@@ -297,7 +299,15 @@ impl RenderFeature3d for DiffuseProbes {
             coverage,
         );
         if !settings.probes_active() {
-            return resolve(gpu, pipelines, resources, &view, output, &[neutral; 4], fallback);
+            return resolve(
+                gpu,
+                pipelines,
+                resources,
+                &view,
+                output,
+                &[neutral; 4],
+                fallback,
+            );
         }
         let (previous, current) = match gpu.prepare_history_group(view.view.id, requests) {
             Ok(history) => (
@@ -613,7 +623,11 @@ fn update(
             .to_array(),
         sky_horizon: lighting.sky_horizon.to_vec3().extend(0.0).to_array(),
         sky_zenith: lighting.sky_zenith.to_vec3().extend(0.0).to_array(),
-        ambient: lighting.ambient_color.to_vec3().extend(mode.flag()).to_array(),
+        ambient: lighting
+            .ambient_color
+            .to_vec3()
+            .extend(mode.flag())
+            .to_array(),
     };
     let [radiance, previous_depth] = scene.unwrap_or([(&pipelines.neutral.indirect, None); 2]);
     resources.update(

@@ -475,7 +475,9 @@ impl MeshPool {
             self.device_generation = context.epoch.get();
             self.queue.get_or_insert_with(|| context.queue.clone());
             let pending = PendingBytes::charge(&self.staging, allocation.bytes());
-            context.encoder.on_submitted_work_done(move || drop(pending));
+            context
+                .encoder
+                .on_submitted_work_done(move || drop(pending));
             resident.uploaded = true;
         }
         Ok(self.resident(key))

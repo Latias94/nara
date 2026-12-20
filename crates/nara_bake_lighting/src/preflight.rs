@@ -87,7 +87,10 @@ pub fn preflight_lightmap_uvs(
     for (triangle, vertices) in mesh.draw_triangles().enumerate() {
         input::connect_chart(&mut charts, &mut edges, vertices);
         let uv = vertices.map(|i| uvs[i as usize]);
-        if !uv.iter().all(|v| v.cmpge(Vec2::ZERO).all() && v.cmple(Vec2::ONE).all()) {
+        if !uv
+            .iter()
+            .all(|v| v.cmpge(Vec2::ZERO).all() && v.cmple(Vec2::ONE).all())
+        {
             reasons.push(Reason::OutsideUnitSquare(triangle));
             continue;
         }
@@ -138,7 +141,9 @@ pub fn preflight_lightmap_uvs(
     if !pairs.is_empty() {
         reasons.push(Reason::Overlap);
         report.overlapping_triangles = pairs.into_iter().collect();
-        report.overlap_heatmap_cells.sort_unstable_by_key(|&[x, y]| (y, x));
+        report
+            .overlap_heatmap_cells
+            .sort_unstable_by_key(|&[x, y]| (y, x));
     } else {
         report.min_chart_padding_px = padding(labels, &mut charts, size);
     }

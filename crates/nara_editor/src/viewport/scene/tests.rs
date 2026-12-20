@@ -2652,7 +2652,9 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
         2.0,
     )
     .unwrap();
-    let occupied = camera.world_to_panel(WorldPoint(Vec2::new(8.0, 8.0))).unwrap();
+    let occupied = camera
+        .world_to_panel(WorldPoint(Vec2::new(8.0, 8.0)))
+        .unwrap();
     assert_eq!(
         camera.pick_with_policy(occupied, &entries, policy),
         Some(sprite_id)

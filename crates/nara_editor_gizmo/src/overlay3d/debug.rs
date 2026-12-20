@@ -578,10 +578,28 @@ pub fn joint_3d_primitives(joint: JointOverlay3d, depth: DepthMode3d) -> Vec<Ove
 
     let mut primitives = Vec::new();
     let cross_half = joint.scale * 0.22;
-    push_cross(&mut primitives, joint.anchor_a, cross_half, anchor_stroke, depth);
+    push_cross(
+        &mut primitives,
+        joint.anchor_a,
+        cross_half,
+        anchor_stroke,
+        depth,
+    );
     if joint.anchor_a != joint.anchor_b {
-        push_cross(&mut primitives, joint.anchor_b, cross_half, anchor_stroke, depth);
-        push_line(&mut primitives, joint.anchor_a, joint.anchor_b, link_stroke, depth);
+        push_cross(
+            &mut primitives,
+            joint.anchor_b,
+            cross_half,
+            anchor_stroke,
+            depth,
+        );
+        push_line(
+            &mut primitives,
+            joint.anchor_a,
+            joint.anchor_b,
+            link_stroke,
+            depth,
+        );
     }
 
     let axis_start = joint.anchor_a - axis * (joint.scale * 0.5);
@@ -617,7 +635,13 @@ pub fn joint_3d_primitives(joint: JointOverlay3d, depth: DepthMode3d) -> Vec<Ove
         };
         let start_pt = point_at(min_angle);
         let end_pt = point_at(min_angle + span);
-        push_line(&mut primitives, joint.anchor_a, start_pt, limit_stroke, depth);
+        push_line(
+            &mut primitives,
+            joint.anchor_a,
+            start_pt,
+            limit_stroke,
+            depth,
+        );
         push_line(&mut primitives, joint.anchor_a, end_pt, limit_stroke, depth);
         let segments = ((span / TAU) * RING_SEGMENTS as f32)
             .ceil()
@@ -706,8 +730,22 @@ pub fn character_clearance_3d_primitives(
         Color::rgba(primary_color.r, primary_color.g, primary_color.b, 0.65),
         1.25,
     );
-    push_ring(&mut primitives, foot_center, Vec3::Y, probe.radius, guide_stroke, depth);
-    push_ring(&mut primitives, head_center, Vec3::Y, probe.radius * 0.85, guide_stroke, depth);
+    push_ring(
+        &mut primitives,
+        foot_center,
+        Vec3::Y,
+        probe.radius,
+        guide_stroke,
+        depth,
+    );
+    push_ring(
+        &mut primitives,
+        head_center,
+        Vec3::Y,
+        probe.radius * 0.85,
+        guide_stroke,
+        depth,
+    );
 
     if !probe.clear {
         let marker = probe
@@ -1723,7 +1761,9 @@ mod tests {
         assert!(!primitives.is_empty());
         for primitive in primitives {
             match *primitive {
-                OverlayPrimitive3d::Line { from, to, stroke, .. } => {
+                OverlayPrimitive3d::Line {
+                    from, to, stroke, ..
+                } => {
                     assert!(from.is_finite() && to.is_finite() && from != to);
                     assert!(stroke.width_px.is_finite() && stroke.width_px > 0.0);
                 }
@@ -1754,7 +1794,12 @@ mod tests {
                     assert!(length.is_finite() && length > 0.0);
                     assert!(head_length.is_finite() && head_radius.is_finite());
                 }
-                OverlayPrimitive3d::BoxWire { min, max, transform, .. } => {
+                OverlayPrimitive3d::BoxWire {
+                    min,
+                    max,
+                    transform,
+                    ..
+                } => {
                     assert!(min.is_finite() && max.is_finite() && transform.is_finite());
                 }
                 _ => {}

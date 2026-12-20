@@ -72,6 +72,11 @@ impl ModelReimportDiff {
         use TopologyChange::*;
         let mut diff = Self::default();
         let mut old: BTreeMap<_, _> = previous.nodes().iter().map(|n| (n.id, n)).collect();
+        let old_lookup: BTreeMap<_, _> = previous
+            .nodes()
+            .iter()
+            .map(|n| (n.id, (parent(previous, n), n.name.as_str())))
+            .collect();
         let mut names = BTreeMap::new();
         for node in incoming.nodes() {
             let id = node.id;
@@ -79,10 +84,15 @@ impl ModelReimportDiff {
             if !node.name.is_empty()
                 && let Some(other) = names.insert((next_parent, &node.name), id)
             {
-                diff.conflicts.push(ReimportConflict::DuplicateNodeName {
-                    name: node.name.clone(),
-                    nodes: [other, id],
-                });
+                let same_entry = (next_parent, node.name.as_str());
+                let pre_existing = old_lookup.get(&other) == Some(&same_entry)
+                    && old_lookup.get(&id) == Some(&same_entry);
+                if !pre_existing {
+                    diff.conflicts.push(ReimportConflict::DuplicateNodeName {
+                        name: node.name.clone(),
+                        nodes: [other, id],
+                    });
+                }
             }
             let before = old.remove(&id);
             if let Some(before) = before {
@@ -116,9 +126,12 @@ impl ModelReimportDiff {
                 meshes.insert(p.mesh, index);
             }
             let mut seen = BTreeMap::new();
+            let primitives_changed = prior != node.primitives.as_slice();
             for (slot, p) in node.primitives.iter().enumerate() {
                 let key = ModelPrimitiveKey { node: id, slot };
-                if let Some(other) = seen.insert((p.mesh, p.material), slot) {
+                if let Some(other) = seen.insert((p.mesh, p.material), slot)
+                    && primitives_changed
+                {
                     diff.conflicts.push(ReimportConflict::DuplicatePrimitive {
                         node: id,
                         slots: [other, slot],

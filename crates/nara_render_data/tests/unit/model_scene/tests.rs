@@ -1571,3 +1571,50 @@ fn structural_refresh_remaps_external_children_and_refuses_a_missing_socket() {
     );
     assert_eq!(world.get::<ChildOf>(prop).unwrap().parent(), next);
 }
+
+#[test]
+fn preexisting_duplicate_primitives_do_not_block_unrelated_node_transform_reimport() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    let world = app.world_mut().unwrap();
+    let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let mut base_rows = world
+        .resource::<Assets<ModelAsset>>()
+        .get(model)
+        .unwrap()
+        .nodes()
+        .to_vec();
+    let dup_prim = base_rows[1].primitives[0];
+    base_rows[1].primitives = vec![dup_prim, dup_prim];
+    let baseline = ModelAsset::new(base_rows.clone()).unwrap();
+    world
+        .resource_mut::<Assets<ModelAsset>>()
+        .insert(model, baseline.clone());
+    let root = world.spawn_empty().id();
+    ModelScene3d::new(model).instantiate(world, root).unwrap();
+    let hand_id = DRAW.parse().unwrap();
+    let old_hand = world
+        .get::<ModelInstance3d>(root)
+        .unwrap()
+        .node(hand_id)
+        .unwrap();
+
+    base_rows[1].local_transform = Affine3A::from_translation(Vec3::new(0.0, 2.5, 0.0));
+    let moved = ModelAsset::new(base_rows).unwrap();
+    assert!(
+        ModelReimportDiff::between(&baseline, &moved)
+            .conflicts
+            .is_empty()
+    );
+    world
+        .resource_mut::<Assets<ModelAsset>>()
+        .insert(model, moved);
+    refresh(world);
+    assert!(world.get::<ModelSceneFailure>(root).is_none());
+    let new_hand = world
+        .get::<ModelInstance3d>(root)
+        .unwrap()
+        .node(hand_id)
+        .unwrap();
+    assert_ne!(old_hand, new_hand);
+}

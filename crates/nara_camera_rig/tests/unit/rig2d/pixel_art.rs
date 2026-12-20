@@ -192,12 +192,20 @@ fn downscale_and_invalid_inputs_behave_safely() {
 #[test]
 fn preset_coordinates_display_mapping_sampling_and_camera_height() {
     let preset = PixelArtPreset2d::new(UVec2::new(320, 180));
-    assert_eq!(preset.display_scale(), nara_render_frame::DisplayScale::IntegerFit);
+    assert_eq!(
+        preset.display_scale(),
+        nara_render_frame::DisplayScale::IntegerFit
+    );
     assert_eq!(
         preset.display_sampling(),
         nara_render_frame::DisplaySampling::Nearest
     );
     assert_eq!(preset.camera_2d().viewport_height, 180.0);
-    let mapping = preset.display_mapping(Vec2::new(1281.0, 721.0), 1.5).unwrap();
-    assert_eq!(mapping.target(), nara_render_frame::Extent2d::new(320, 180).unwrap());
+    let mapping = preset
+        .display_mapping(Vec2::new(1281.0, 721.0), 1.5)
+        .unwrap();
+    assert_eq!(
+        mapping.target(),
+        nara_render_frame::Extent2d::new(320, 180).unwrap()
+    );
 }

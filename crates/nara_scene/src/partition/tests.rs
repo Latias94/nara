@@ -686,7 +686,10 @@ fn shared_texture_survives_twenty_boundary_crossings_and_a_teleport() {
         }),
     );
     let source = world
-        .spawn((StreamingSource3d::default(), Transform3d::from_xyz(5., 5., 5.)))
+        .spawn((
+            StreamingSource3d::default(),
+            Transform3d::from_xyz(5., 5., 5.),
+        ))
         .id();
     let mut sample = |x: f32, expected: &[AssetId]| {
         app.world_mut()
@@ -704,7 +707,10 @@ fn shared_texture_survives_twenty_boundary_crossings_and_a_teleport() {
         assert!(!report.over_budget);
         let owners = report.entries.iter().find(|e| e.product_ref == product);
         assert_eq!(
-            world.resource::<AssetServer>().leases().lease_count(product),
+            world
+                .resource::<AssetServer>()
+                .leases()
+                .lease_count(product),
             usize::from(!expected.is_empty())
         );
         if expected.is_empty() {
@@ -750,7 +756,10 @@ fn disk_cpu_and_page_pressure_throttle_speculation_without_rebuilding_demand() {
     )))
     .unwrap();
     let world = app.world_mut().unwrap();
-    world.spawn((StreamingSource3d::default(), Transform3d::from_xyz(9., 1., 1.)));
+    world.spawn((
+        StreamingSource3d::default(),
+        Transform3d::from_xyz(9., 1., 1.),
+    ));
     world.insert_resource(WorldPartitionGrid {
         cell_size: 10.,
         load_radius: 2.,

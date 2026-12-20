@@ -168,10 +168,10 @@ impl PickAlphaMask2D {
         };
         let u = (self.uv_min.x + u_norm * (self.uv_max.x - self.uv_min.x)).clamp(0.0, 1.0);
         let v = (self.uv_min.y + v_norm * (self.uv_max.y - self.uv_min.y)).clamp(0.0, 1.0);
-        let px = ((u * self.width as f32).floor() as i64).clamp(0, i64::from(self.width) - 1)
-            as usize;
-        let py = ((v * self.height as f32).floor() as i64).clamp(0, i64::from(self.height) - 1)
-            as usize;
+        let px =
+            ((u * self.width as f32).floor() as i64).clamp(0, i64::from(self.width) - 1) as usize;
+        let py =
+            ((v * self.height as f32).floor() as i64).clamp(0, i64::from(self.height) - 1) as usize;
         let texel = f32::from(self.rgba8[(py * self.width as usize + px) * 4 + 3]) / 255.0;
         let tint = if self.tint_alpha.is_finite() {
             self.tint_alpha.clamp(0.0, 1.0)

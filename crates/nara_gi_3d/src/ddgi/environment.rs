@@ -45,7 +45,10 @@ impl Environment {
             || world.get::<ProceduralSky>(camera).is_some()
             || world.get::<Skybox>(camera).is_some_and(|sky| {
                 sky.procedural.is_some()
-                    || sky.image.as_ref().is_some_and(|image| image.resolve(world).is_some())
+                    || sky
+                        .image
+                        .as_ref()
+                        .is_some_and(|image| image.resolve(world).is_some())
             })
             || nara_render_3d::atmospheric_sky_for_view(world, camera).is_some();
         let mut result = Self {
@@ -53,15 +56,23 @@ impl Environment {
             ..Default::default()
         };
         let visible = |entity| {
-            world.get::<InheritedVisibility>(entity).is_none_or(|v| v.get())
-                && layers.intersects(world.get::<RenderLayers>(entity).copied().unwrap_or_default())
+            world
+                .get::<InheritedVisibility>(entity)
+                .is_none_or(|v| v.get())
+                && layers.intersects(
+                    world
+                        .get::<RenderLayers>(entity)
+                        .copied()
+                        .unwrap_or_default(),
+                )
         };
         if let Some(mut query) = world.try_query::<(Entity, &Lightmap3d)>() {
             result.baked = query
                 .iter(world)
                 .any(|(entity, map)| visible(entity) && map.intensity > 0.0);
         }
-        if let Some(mut query) = world.try_query::<(Entity, &GlobalTransform3d, &IrradianceProbe3d)>()
+        if let Some(mut query) =
+            world.try_query::<(Entity, &GlobalTransform3d, &IrradianceProbe3d)>()
         {
             for (entity, pose, probe) in query.iter(world) {
                 if !probe.enabled

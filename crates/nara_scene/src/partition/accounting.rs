@@ -41,14 +41,21 @@ impl StreamingTotals {
         add(&mut self.disk_payload_bytes, row.disk_payload_bytes);
         add(&mut self.cpu_decoded_bytes, row.cpu_decoded_bytes);
         add(&mut self.gpu_effective_bytes, row.gpu_effective_bytes);
-        add(&mut self.gpu_allocated_page_bytes, row.gpu_allocated_page_bytes);
+        add(
+            &mut self.gpu_allocated_page_bytes,
+            row.gpu_allocated_page_bytes,
+        );
         add(&mut self.gpu_staging_bytes, row.gpu_staging_bytes);
-        add(&mut self.in_flight_retirement_bytes, row.in_flight_retirement_bytes);
+        add(
+            &mut self.in_flight_retirement_bytes,
+            row.in_flight_retirement_bytes,
+        );
     }
 
     fn pressure(self, limits: [Option<u64>; 3]) -> f64 {
         // Effective bytes describe utilization of the pages already charged here.
-        let gpu = self.gpu_allocated_page_bytes
+        let gpu = self
+            .gpu_allocated_page_bytes
             .saturating_add(self.gpu_staging_bytes)
             .saturating_add(self.in_flight_retirement_bytes);
         [self.disk_payload_bytes, self.cpu_decoded_bytes, gpu]
@@ -155,7 +162,9 @@ impl Accounting {
             return None;
         }
         let active = |id: &PartitionId| {
-            chunks.get(id).is_some_and(|c| !matches!(c.phase, ChunkPhase::Backoff { .. }))
+            chunks
+                .get(id)
+                .is_some_and(|c| !matches!(c.phase, ChunkPhase::Backoff { .. }))
         };
         let mut totals = StreamingTotals::default();
         let mut charged = BTreeSet::new();
@@ -177,7 +186,11 @@ impl Accounting {
             }
         }
         let pressure = |id: &PartitionId| {
-            costs.get(id).copied().unwrap_or_default().pressure(self.limits)
+            costs
+                .get(id)
+                .copied()
+                .unwrap_or_default()
+                .pressure(self.limits)
         };
         ordered.sort_unstable_by(|(a, x), (b, y)| {
             x.order(*y)
@@ -265,7 +278,10 @@ impl Accounting {
             }
         }
         for (product, partitions) in owners {
-            let version = versions.get(&product).copied().unwrap_or(AssetVersion::ZERO);
+            let version = versions
+                .get(&product)
+                .copied()
+                .unwrap_or(AssetVersion::ZERO);
             let key = (product, version);
             // A zero-version estimate for an unpublished product follows its first
             // publication. Explicit old and new revisions remain separate charges.
@@ -276,14 +292,16 @@ impl Accounting {
                 pending.version = version;
                 rows.entry(key)
                     .and_modify(|row| {
-                        row.owner_partitions.extend_from_slice(&pending.owner_partitions);
+                        row.owner_partitions
+                            .extend_from_slice(&pending.owner_partitions);
                     })
                     .or_insert(pending);
             }
             let row = rows.entry(key).or_insert_with(|| {
-                self.catalog.get(&key).cloned().unwrap_or_else(|| {
-                    WorldPartitionState::resource_account(product, version)
-                })
+                self.catalog
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| WorldPartitionState::resource_account(product, version))
             });
             row.owner_partitions.extend(partitions);
             row.owner_partitions.sort_unstable();
@@ -325,11 +343,15 @@ fn measure_cpu(world: &nara_ecs::World, server: &AssetServer, row: &mut Resource
             + size_of_val(scene.asset_dependencies()) as u64
             + size_of_val(scene.deferred_asset_dependencies()) as u64;
     } else if let Some(handle) = server.get_product_handle::<ImageAsset>(product)
-        && let Some(image) = world.get_resource::<Assets<ImageAsset>>().and_then(|a| a.get(handle))
+        && let Some(image) = world
+            .get_resource::<Assets<ImageAsset>>()
+            .and_then(|a| a.get(handle))
     {
         row.cpu_decoded_bytes = image.mips().map(|mip| mip.bytes.len() as u64).sum();
     } else if let Some(handle) = server.get_product_handle::<MeshAsset>(product)
-        && let Some(mesh) = world.get_resource::<Assets<MeshAsset>>().and_then(|a| a.get(handle))
+        && let Some(mesh) = world
+            .get_resource::<Assets<MeshAsset>>()
+            .and_then(|a| a.get(handle))
     {
         row.cpu_decoded_bytes = mesh_bytes(mesh);
     }

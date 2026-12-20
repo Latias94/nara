@@ -194,7 +194,9 @@ fn local_scene_spatial_query_pinpoints_narrow_and_low_doorway_capsule_clearance_
     assert_eq!(low_report.block_kind, Some(ClearanceBlockKind::Headroom));
     assert_eq!(low_report.blocking_entity, Some(lintel));
     assert!((low_report.clearance_deficit - 0.25).abs() < 1e-3);
-    let lintel_contact = low_report.contact_point.expect("contact on lintel underside");
+    let lintel_contact = low_report
+        .contact_point
+        .expect("contact on lintel underside");
     assert!((lintel_contact.y - 1.65).abs() < 1e-3);
     let lintel_normal = low_report.contact_normal.expect("downward lintel normal");
     assert!(lintel_normal.y < -0.99);

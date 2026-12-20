@@ -1710,7 +1710,7 @@ fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when
         spatial::Transform3d,
     };
 
-    let (_tmp, ws) = crate::workspace::fixture();
+    let (_tmp, mut ws) = crate::workspace::fixture();
     let mut viewport = EditorViewport::new().unwrap();
     viewport.sync_workspace(&ws);
 
@@ -1763,12 +1763,20 @@ fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when
     assert!(!report.clear);
     assert_eq!(report.block_kind, Some(ClearanceBlockKind::Radius));
 
+    open_spatial_tab(&mut ws);
+    let mut marker = SceneEntity::new(
+        "91c87da8-b82a-4a5f-90d0-ab6ea3881003".parse().unwrap(),
+        "DoorwayProbeAnchor",
+    );
+    marker.set(&Transform3d::IDENTITY).unwrap();
+    assert!(ws.apply(nara_editor_core::EditorCommand::Create(marker)));
+    viewport.sync_workspace(&ws);
+    assert_eq!(viewport.mode, ViewportMode::ThreeD);
     let layout = Layout {
         origin: Vec2::ZERO,
         size: viewport.camera_3d.panel_size(),
         scale: 1.0,
     };
-    viewport.mode = ViewportMode::ThreeD;
     let snapshot = viewport.snapshot(ws.session(), layout).unwrap();
     assert!(viewport.debug_overlays_3d.is_empty());
     let baseline_3d = viewport.overlay_3d(&snapshot).primitives.len();

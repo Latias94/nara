@@ -578,9 +578,11 @@ fn extract_scene_colliders_with_frames(
     scene
         .entities
         .iter()
-        .filter_map(|row| match build_entity_collider(row, frames.get(&row.id).copied().flatten()) {
-            EntityColliderState::Resolved(collider) => Some(collider),
-            _ => None,
+        .filter_map(|row| {
+            match build_entity_collider(row, frames.get(&row.id).copied().flatten()) {
+                EntityColliderState::Resolved(collider) => Some(collider),
+                _ => None,
+            }
         })
         .collect()
 }
@@ -621,7 +623,10 @@ fn build_entity_collider(row: &SceneEntity, frame: Option<Affine3A>) -> EntityCo
     let sx = col_x.length();
     let sy = col_y.length();
     let sz = col_z.length();
-    if ![sx, sy, sz].into_iter().all(|s| s.is_finite() && s > 1.0e-6) {
+    if ![sx, sy, sz]
+        .into_iter()
+        .all(|s| s.is_finite() && s > 1.0e-6)
+    {
         return EntityColliderState::Invalid("degenerate world Transform3d scale".into());
     }
     let axes = [col_x / sx, col_y / sy, col_z / sz];

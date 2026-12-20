@@ -232,7 +232,9 @@ fn unified_2d_pick_policy_handles_draw_order_empty_tiles_alpha_masks_locks_and_z
 
     // Swapping sprite & two tilemap layer orders flips the winner deterministically.
     let camera = ViewportCamera2D::new(panel, WorldPoint(Vec2::splat(16.0)), 2.0).unwrap();
-    let occupied_cursor = camera.world_to_panel(WorldPoint(Vec2::new(8.0, 8.0))).unwrap();
+    let occupied_cursor = camera
+        .world_to_panel(WorldPoint(Vec2::new(8.0, 8.0)))
+        .unwrap();
     let empty_cursor = camera
         .world_to_panel(WorldPoint(Vec2::new(24.0, 8.0)))
         .unwrap();

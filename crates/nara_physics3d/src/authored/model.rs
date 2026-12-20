@@ -9,8 +9,8 @@ use nara_asset::{
 };
 use nara_core::EntityUuid;
 use nara_ecs::{
-    Component, Entity, Resource, World,
-    bevy_ecs::query::{Or, With},
+    Component, Entity, Local, Resource, World,
+    bevy_ecs::query::{Or, QueryState, With},
 };
 use nara_scene::{
     Name,
@@ -78,21 +78,57 @@ enum PrepareOutcome {
     Failed(String),
 }
 
-pub(crate) fn hydrate_model_mesh_colliders(world: &mut World) {
+type HydrateCandidateQuery = QueryState<
+    (Entity, Option<&'static ModelScene3dSource>),
+    Or<(
+        With<ModelScene3dSource>,
+        With<OwnedHeadlessModelColliders>,
+        With<ModelColliderFailure3d>,
+    )>,
+>;
+
+type RetireOwnedQuery = QueryState<
+    Entity,
+    Or<(
+        With<OwnedHeadlessModelColliders>,
+        With<ModelColliderFailure3d>,
+    )>,
+>;
+
+#[derive(Default)]
+pub(crate) struct HydrateModelQueryCache {
+    candidates: Option<HydrateCandidateQuery>,
+    retire: Option<RetireOwnedQuery>,
+}
+
+pub(crate) fn hydrate_model_mesh_colliders(
+    world: &mut World,
+    mut cache: Local<HydrateModelQueryCache>,
+) {
     let provider = world
         .get_resource::<ModelColliderProvider>()
         .copied()
         .unwrap_or_default();
     if provider == ModelColliderProvider::External {
-        retire_all(world);
+        retire_all(world, &mut cache.retire);
         return;
     }
 
-    let mut query = world.query_filtered::<(Entity, Option<&ModelScene3dSource>), Or<(
-        With<ModelScene3dSource>,
-        With<OwnedHeadlessModelColliders>,
-        With<ModelColliderFailure3d>,
-    )>>();
+    if world.component_id::<ModelScene3dSource>().is_none()
+        && world
+            .component_id::<OwnedHeadlessModelColliders>()
+            .is_none()
+        && world.component_id::<ModelColliderFailure3d>().is_none()
+    {
+        return;
+    }
+
+    let query = cache
+        .candidates
+        .get_or_insert_with(|| world.query_filtered());
+    if query.iter(world).next().is_none() {
+        return;
+    }
     let candidates: Vec<_> = query
         .iter(world)
         .map(|(entity, source)| (entity, source.cloned()))
@@ -370,14 +406,19 @@ fn retire(world: &mut World, root: Entity) {
     }
 }
 
-fn retire_all(world: &mut World) {
-    let owned: Vec<_> = world
-        .query_filtered::<Entity, Or<(
-            With<OwnedHeadlessModelColliders>,
-            With<ModelColliderFailure3d>,
-        )>>()
-        .iter(world)
-        .collect();
+fn retire_all(world: &mut World, cache: &mut Option<RetireOwnedQuery>) {
+    if world
+        .component_id::<OwnedHeadlessModelColliders>()
+        .is_none()
+        && world.component_id::<ModelColliderFailure3d>().is_none()
+    {
+        return;
+    }
+    let query = cache.get_or_insert_with(|| world.query_filtered());
+    if query.iter(world).next().is_none() {
+        return;
+    }
+    let owned: Vec<_> = query.iter(world).collect();
     for root in owned {
         retire(world, root);
         if let Ok(mut entity) = world.get_entity_mut(root) {
