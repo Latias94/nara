@@ -28,6 +28,7 @@ fn main() {
     writeln!(calls, "spawn").unwrap();
     eprintln!("helper stderr");
     let mut late = None;
+    let mut delayed = Vec::new();
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
         // Echo the host's opaque fence. The fixture accepts its canonical JSON encoding.
@@ -62,6 +63,24 @@ fn main() {
                 }
                 "crash" => std::process::exit(17),
                 "oversize" => println!("{}", "x".repeat(300_000)),
+                "sized" => {
+                    let query = body.split('"').nth(7).unwrap();
+                    let (label, size) = query.split_once(':').unwrap();
+                    let size: usize = size.parse().unwrap();
+                    let mut frame =
+                        format!("{head},\"body\":{{\"operation\":\"query\",\"view\":\"{label}");
+                    let suffix = "\"}}";
+                    frame.push_str(&"x".repeat(size - frame.len() - suffix.len()));
+                    frame.push_str(suffix);
+                    if label == "cancelled" {
+                        delayed.push(frame);
+                    } else {
+                        for old in delayed.drain(..) {
+                            println!("{old}");
+                        }
+                        println!("{frame}");
+                    }
+                }
                 "late" if body.contains("first") => late = Some(head.to_owned()),
                 _ => {
                     if let Some(old) = late.take() {

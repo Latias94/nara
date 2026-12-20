@@ -399,6 +399,54 @@ fn remount_requires_republication_of_every_typed_member() {
 }
 
 #[test]
+fn empty_set_waits_for_the_requested_mount() {
+    let app = app(Arc::new(AtomicU8::new(1)));
+    let world = app.world();
+    let generation = world.resource::<AssetServer>().runtime_source_generation();
+    let mut tracker = AssetSetTracker::new();
+    let future = tracker.subscribe(AssetSetRequest::new([]).with_source_generation(generation + 1));
+    let status = poll(&mut tracker, future, world);
+    assert_eq!(status.latest_attempt, AssetSetAttempt::Pending);
+    assert!(!status.is_usable());
+    assert!(tracker.lease(future).is_none());
+
+    let current = tracker.subscribe(AssetSetRequest::new([]).with_source_generation(generation));
+    assert!(poll(&mut tracker, current, world).is_up_to_date());
+    assert!(tracker.lease(current).unwrap().products.is_empty());
+}
+
+#[test]
+fn removal_and_republication_between_polls_end_the_old_lease() {
+    let stage = Arc::new(AtomicU8::new(1));
+    let mut app = app(stage.clone());
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_product_sync::<u8>(world, product(1)).unwrap();
+    load(world, 3);
+    let mut tracker = AssetSetTracker::new();
+    let set = tracker.subscribe(AssetSetRequest::new([id(1), id(3)]));
+    let first = poll(&mut tracker, set, world).usable_revision.unwrap();
+
+    let mut removal = nara_asset::AssetBatch::default();
+    removal.stage(handle, None);
+    removal.commit(world).unwrap();
+    let mut replacement = nara_asset::AssetBatch::default();
+    replacement.stage(handle, Some(2));
+    replacement.commit(world).unwrap();
+    stage.store(2, Ordering::Release);
+    assert!(reload_asset_product_sync::<u8>(world, product(3)).is_err());
+
+    let status = poll(&mut tracker, set, world);
+    assert_eq!(status.latest_attempt, AssetSetAttempt::Failed);
+    assert_eq!(status.failed, [id(3)]);
+    assert!(!status.is_usable());
+    assert!(tracker.lease(set).is_none());
+
+    stage.store(3, Ordering::Release);
+    reload_asset_product_sync::<u8>(world, product(3)).unwrap();
+    assert!(poll(&mut tracker, set, world).usable_revision.unwrap() > first);
+}
+
+#[test]
 fn explicit_removal_releases_the_lease_without_reusing_its_revision() {
     let mut app = app(Arc::new(AtomicU8::new(1)));
     let world = app.world_mut().unwrap();

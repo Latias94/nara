@@ -6,6 +6,7 @@ use nara_asset::{
     AssetProductRef, CUSTOM_TAG_BIT, ImporterRegistry, NpakEntryKind,
     convex_hull::convex_collision_kind,
 };
+use nara_manifest::{CapabilityManifestError, TargetRole};
 use thiserror::Error;
 
 pub use super::ExportTarget as ProductContractTarget;
@@ -28,6 +29,17 @@ pub enum DeliveryRequirement<'a> {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TargetDeliveryError {
+    #[error("{asset} -> target '{target}' -> {source}")]
+    DuplicateReader {
+        asset: String,
+        target: String,
+        source: CapabilityManifestError,
+    },
+    #[error("target '{target}' has an invalid capability manifest: {source}")]
+    InvalidManifest {
+        target: String,
+        source: CapabilityManifestError,
+    },
     #[error("{asset} -> {component_id}@{version} -> target '{target}' lacks reader")]
     MissingComponent {
         asset: String,
@@ -78,6 +90,44 @@ pub fn verify_target_delivery(
     requirements: &[DeliveryRequirement<'_>],
 ) -> Result<(), TargetDeliveryError> {
     let target = manifest.target.as_str();
+    manifest.validate().map_err(|source| {
+        let asset = requirements.iter().find_map(|&item| match (&source, item) {
+            (
+                CapabilityManifestError::DuplicateComponent {
+                    role: TargetRole::Runtime,
+                    component_id,
+                    version,
+                },
+                DeliveryRequirement::Component {
+                    asset,
+                    component_id: id,
+                    version: required,
+                    ..
+                },
+            ) if component_id == id && *version == required => Some(asset),
+            (
+                CapabilityManifestError::DuplicateProduct {
+                    target: profile,
+                    kind,
+                },
+                DeliveryRequirement::Product {
+                    asset, kind: id, ..
+                },
+            ) if profile == target && kind == id => Some(asset),
+            _ => None,
+        });
+        match asset {
+            Some(asset) => TargetDeliveryError::DuplicateReader {
+                asset: asset.into(),
+                target: target.into(),
+                source,
+            },
+            None => TargetDeliveryError::InvalidManifest {
+                target: target.into(),
+                source,
+            },
+        }
+    })?;
     for &requirement in requirements {
         match requirement {
             DeliveryRequirement::Component {
@@ -86,10 +136,11 @@ pub fn verify_target_delivery(
                 version,
                 layout_fingerprint,
             } => {
-                let mut candidates = manifest
+                let reader = manifest
                     .runtime_components()
-                    .filter(|c| c.component_id == component_id);
-                let Some(first) = candidates.next() else {
+                    .filter(|c| c.component_id == component_id)
+                    .min_by_key(|c| (c.version != version, c.version));
+                let Some(reader) = reader else {
                     return Err(TargetDeliveryError::MissingComponent {
                         asset: asset.into(),
                         component_id: component_id.into(),
@@ -97,18 +148,15 @@ pub fn verify_target_delivery(
                         target: target.into(),
                     });
                 };
-                let Some(reader) = std::iter::once(first)
-                    .chain(candidates)
-                    .find(|c| c.version == version)
-                else {
+                if reader.version != version {
                     return Err(TargetDeliveryError::ComponentVersion {
                         asset: asset.into(),
                         component_id: component_id.into(),
                         version,
                         target: target.into(),
-                        found: first.version,
+                        found: reader.version,
                     });
-                };
+                }
                 if reader.layout_fingerprint != layout_fingerprint {
                     return Err(TargetDeliveryError::Layout {
                         asset: asset.into(),
@@ -190,6 +238,64 @@ mod target_tests {
             target,
             tools: vec![],
         }
+    }
+
+    #[test]
+    fn component_versions_coexist_but_conflicting_layouts_fail_in_either_order() {
+        let mut manifest = web();
+        let mut other = manifest.schema_providers[0].clone();
+        other.owner = "other".into();
+        other.components[0].version = 2;
+        other.components[0].layout_fingerprint = [8; 32];
+        manifest.schema_providers.push(other);
+        verify_target_delivery(&manifest, &[SCENE]).unwrap();
+        manifest.schema_providers.reverse();
+        verify_target_delivery(&manifest, &[SCENE]).unwrap();
+
+        manifest.schema_providers[0].components[0].version = 1;
+        let error = verify_target_delivery(&manifest, &[TABLE, SCENE]).unwrap_err();
+        assert_eq!(
+            error,
+            TargetDeliveryError::DuplicateReader {
+                asset: "vault.scene".into(),
+                target: "web-wasm".into(),
+                source: CapabilityManifestError::DuplicateComponent {
+                    role: TargetRole::Runtime,
+                    component_id: "sample.loot.Entry".into(),
+                    version: 1,
+                },
+            }
+        );
+        manifest.schema_providers.reverse();
+        assert_eq!(
+            verify_target_delivery(&manifest, &[TABLE, SCENE]),
+            Err(error)
+        );
+    }
+
+    #[test]
+    fn conflicting_product_readers_fail_in_either_order() {
+        let mut manifest = web();
+        let mut other = manifest.products[0].clone();
+        other.reader_version = 1;
+        manifest.products.push(other);
+        let error = verify_target_delivery(&manifest, &[SCENE, TABLE]).unwrap_err();
+        assert_eq!(
+            error,
+            TargetDeliveryError::DuplicateReader {
+                asset: "loot.bin".into(),
+                target: "web-wasm".into(),
+                source: CapabilityManifestError::DuplicateProduct {
+                    target: "web-wasm".into(),
+                    kind: "sample.loot.table".into(),
+                },
+            }
+        );
+        manifest.products.reverse();
+        assert_eq!(
+            verify_target_delivery(&manifest, &[SCENE, TABLE]),
+            Err(error)
+        );
     }
 
     #[test]

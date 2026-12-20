@@ -5,6 +5,7 @@ use super::{
 use nara_cook::process::SupervisedProcess;
 use nara_core::fs::SafeDir;
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, Write},
     sync::mpsc::{self, SyncSender},
@@ -14,6 +15,13 @@ use std::{
 
 const POLL: Duration = Duration::from_millis(5);
 const MAX_STDERR: usize = 16 * 1024;
+const MAX_CANCELLED: usize = 8;
+
+pub(super) struct PreparedRequest {
+    fence: RequestFence,
+    request: ToolRequest,
+    bytes: Vec<u8>,
+}
 
 pub(super) struct Worker {
     process: SupervisedProcess,
@@ -22,6 +30,7 @@ pub(super) struct Worker {
     fence: RequestFence,
     timeout: Duration,
     partial: Vec<u8>,
+    cancelled: VecDeque<RequestFence>,
     stderr: Vec<u8>,
     pub(super) pending: Option<(ToolRequest, Instant)>,
 }
@@ -35,7 +44,8 @@ impl Worker {
             std::fs::TryLockError::Error(error) => Error::Io(error),
         })?;
         let executable = session.project.join(&session.executable).canonicalize()?;
-        let (input, frames) = mpsc::sync_channel::<Vec<u8>>(4);
+        // Allow a query and cancellation per tracked fence plus the active query.
+        let (input, frames) = mpsc::sync_channel::<Vec<u8>>(2 * MAX_CANCELLED + 1);
         let process = SupervisedProcess::spawn_with_stdin(
             &session.project,
             &executable,
@@ -67,33 +77,61 @@ impl Worker {
                 request_id: 0,
             },
             partial: vec![],
+            cancelled: VecDeque::new(),
             stderr: vec![],
             pending: None,
         })
     }
 
-    pub(super) fn notify(&mut self, request: ToolRequest) -> Result<()> {
-        self.send(&request)
-    }
-
-    fn send(&mut self, request: &ToolRequest) -> Result<()> {
-        self.fence.request_id += 1;
+    pub(super) fn prepare(&self, request: ToolRequest) -> Result<PreparedRequest> {
+        let fence = RequestFence {
+            request_id: self.fence.request_id + 1,
+            ..self.fence
+        };
         let mut bytes = serde_json::to_vec(&Frame {
-            fence: self.fence,
-            body: request,
+            fence,
+            body: &request,
         })?;
         if bytes.len() > MAX_FRAME_BYTES {
             return Err(Error::Budget);
         }
         bytes.push(b'\n');
-        self.input.try_send(bytes).map_err(|error| match error {
-            mpsc::TrySendError::Full(_) => Error::Budget,
-            mpsc::TrySendError::Disconnected(_) => self.exited(),
+        Ok(PreparedRequest {
+            fence,
+            request,
+            bytes,
         })
     }
 
-    pub(super) fn begin(&mut self, request: ToolRequest) -> Result<RequestFence> {
-        self.send(&request)?;
+    fn enqueue(&mut self, prepared: PreparedRequest) -> Result<ToolRequest> {
+        self.input
+            .try_send(prepared.bytes)
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => Error::Budget,
+                mpsc::TrySendError::Disconnected(_) => self.exited(),
+            })?;
+        self.fence = prepared.fence;
+        Ok(prepared.request)
+    }
+
+    pub(super) fn notify(&mut self, request: ToolRequest) -> Result<()> {
+        let prepared = self.prepare(request)?;
+        self.enqueue(prepared)?;
+        Ok(())
+    }
+
+    pub(super) fn cancel(&mut self, original: RequestFence) -> Result<()> {
+        self.notify(ToolRequest::Cancel { original })?;
+        self.pending = None;
+        if self.cancelled.len() == MAX_CANCELLED {
+            self.cancelled.pop_front();
+        }
+        self.cancelled.push_back(original);
+        Ok(())
+    }
+
+    pub(super) fn begin(&mut self, prepared: PreparedRequest) -> Result<RequestFence> {
+        let request = self.enqueue(prepared)?;
         self.pending = Some((request, Instant::now()));
         Ok(self.fence)
     }
@@ -107,7 +145,8 @@ impl Worker {
     }
 
     pub(super) fn exchange(&mut self, request: ToolRequest) -> Result<ToolReply> {
-        self.begin(request)?;
+        let prepared = self.prepare(request)?;
+        self.begin(prepared)?;
         self.receive()
     }
 
@@ -119,28 +158,38 @@ impl Worker {
 
     pub(super) fn receive(&mut self) -> Result<ToolReply> {
         let (request, start) = self.pending.take().ok_or(Error::Fenced)?;
-        let mut remaining = MAX_FRAME_BYTES * 2;
+        // Each cancelled fence admits one bounded frame. Other stale or duplicate
+        // replies share one extra frame, including its JSON-lines delimiter.
+        let mut stale_bytes = MAX_FRAME_BYTES + 1;
         while start.elapsed() < self.timeout {
             let mut reply = None;
             let exit = self
                 .process
                 .poll_raw(
                     |chunk| {
-                        remaining = remaining
-                            .checked_sub(chunk.len())
-                            .ok_or(io::ErrorKind::FileTooLarge)?;
                         for part in chunk.split_inclusive(|&b| b == b'\n') {
-                            if self.partial.len() + part.len() > MAX_FRAME_BYTES + 1 {
+                            let payload = part.strip_suffix(b"\n").unwrap_or(part);
+                            if self.partial.len() + payload.len() > MAX_FRAME_BYTES {
                                 return Err(io::ErrorKind::FileTooLarge.into());
                             }
-                            self.partial.extend_from_slice(part);
-                            if part.ends_with(b"\n") {
-                                let frame: Frame<ToolReply> = serde_json::from_slice(&self.partial)
-                                    .map_err(io::Error::other)?;
-                                self.partial.clear();
-                                if frame.fence == self.fence && reply.is_none() {
-                                    reply = Some(frame.body);
-                                }
+                            self.partial.extend_from_slice(payload);
+                            if !part.ends_with(b"\n") {
+                                continue;
+                            }
+                            let frame: Frame<ToolReply> =
+                                serde_json::from_slice(&self.partial).map_err(io::Error::other)?;
+                            let wire_bytes = self.partial.len() + 1;
+                            self.partial.clear();
+                            if frame.fence == self.fence && reply.is_none() {
+                                reply = Some(frame.body);
+                            } else if let Some(index) =
+                                self.cancelled.iter().position(|&id| id == frame.fence)
+                            {
+                                self.cancelled.remove(index);
+                            } else {
+                                stale_bytes = stale_bytes
+                                    .checked_sub(wire_bytes)
+                                    .ok_or(io::ErrorKind::FileTooLarge)?;
                             }
                         }
                         Ok(())

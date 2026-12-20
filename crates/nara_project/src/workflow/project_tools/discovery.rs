@@ -6,10 +6,9 @@ use nara_core::{
     fs::{SafeDir, single_link},
     vfs::read_stream_bounded,
 };
-use nara_manifest::{TargetCapabilityManifest, is_valid_plugin_id};
+use nara_manifest::TargetCapabilityManifest;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
     io::{self, Write},
     path::Path,
 };
@@ -43,51 +42,18 @@ impl ToolDescriptorCache {
         }
         let m = &self.manifest;
         let mut items = m.schema_providers.len() + m.tools.len() + m.products.len();
-        let mut providers = BTreeSet::new();
-        let mut components = BTreeSet::new();
-        let mut products = BTreeSet::new();
-        let mut tools = BTreeSet::new();
-        if m.source.trim().is_empty() || m.host.trim().is_empty() {
-            return Err(Error::InvalidDescriptor);
-        }
         for provider in &m.schema_providers {
-            if !is_valid_plugin_id(&provider.owner) || !providers.insert(&provider.owner) {
-                return Err(Error::InvalidDescriptor);
-            }
             for component in &provider.components {
                 items += 1 + component.supported_roles.len();
-                if !is_valid_plugin_id(&component.component_id)
-                    || component.version == 0
-                    || component.supported_roles.is_empty()
-                    || !components.insert((&component.component_id, component.version))
-                {
-                    return Err(Error::InvalidDescriptor);
-                }
             }
         }
         for product in &m.products {
             items += product.supported_targets.len();
-            if !is_valid_plugin_id(&product.kind)
-                || product.reader_version == 0
-                || product.writer_version == 0
-                || product.supported_targets.is_empty()
-                || !products.insert(&product.kind)
-            {
-                return Err(Error::InvalidDescriptor);
-            }
-        }
-        for tool in &m.tools {
-            if !is_valid_plugin_id(&tool.owner)
-                || !is_valid_plugin_id(&tool.tool_id)
-                || !tools.insert((&tool.owner, &tool.tool_id))
-            {
-                return Err(Error::InvalidDescriptor);
-            }
         }
         if items > MAX_DESCRIPTOR_ITEMS {
             return Err(Error::Budget);
         }
-        Ok(())
+        m.validate().map_err(|_| Error::InvalidDescriptor)
     }
 
     fn report(self, cached: bool) -> ToolDescribeReport {

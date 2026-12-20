@@ -123,6 +123,42 @@ fn untrusted_discovery_is_cache_only_and_fails_closed() {
 }
 
 #[test]
+fn cached_product_readers_must_be_unique_per_target() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::create_dir(root.join(".nara")).unwrap();
+    let cache = root.join(TOOL_DESCRIPTOR_CACHE_PATH);
+    let product = |target: &str, version: u32| {
+        json!({
+            "kind": "loot",
+            "writer_version": version,
+            "reader_version": version,
+            "supported_targets": [target]
+        })
+    };
+    let mut descriptor = json!({
+        "protocol_major": PROJECT_TOOLS_PROTOCOL_VERSION,
+        "project_identity": "game",
+        "manifest": {
+            "host": "desktop",
+            "target": "web-wasm",
+            "purpose": "runtime",
+            "source": "test",
+            "schema_providers": [],
+            "products": [product("desktop", 1), product("web-wasm", 2)]
+        }
+    });
+    fs::write(&cache, descriptor.to_string()).unwrap();
+    ToolDescriptorCache::read(root, "game").unwrap();
+    descriptor["manifest"]["products"][0]["supported_targets"] = json!(["web-wasm"]);
+    fs::write(&cache, descriptor.to_string()).unwrap();
+    assert!(matches!(
+        ToolDescriptorCache::read(root, "game"),
+        Err(ProjectToolsError::InvalidDescriptor)
+    ));
+}
+
+#[test]
 fn single_worker_handshake_query_validate_plan_and_status() {
     let project = Fixture::new("ok");
     let mut session = project.session();
@@ -234,6 +270,59 @@ fn cancelled_late_duplicate_and_retired_replies_are_fenced() {
     session.retire().unwrap();
     assert_eq!(project.calls().matches("cancel").count(), 1);
     assert_eq!(project.calls().matches("query").count(), 5);
+}
+
+#[test]
+fn cancelled_replies_preserve_the_active_frame_budget_including_at_the_limit() {
+    let project = Fixture::new("sized");
+    let mut session = project.session();
+    session.start(Trusted).unwrap();
+    let generation = session.active_generation().unwrap();
+    for (size, cancellations) in [(180 * 1024, 2), (MAX_FRAME_BYTES, 1)] {
+        for _ in 0..cancellations {
+            let fence = session.begin(query(&format!("cancelled:{size}"))).unwrap();
+            session.cancel(fence).unwrap();
+        }
+        let active = session.begin(query(&format!("active:{size}"))).unwrap();
+        let reply = session.finish(active).unwrap();
+        let ToolReply::Query { view } = &reply else {
+            panic!("expected query reply");
+        };
+        assert!(view.as_str().unwrap().starts_with("active"));
+        let frame = Frame {
+            fence: active,
+            body: reply,
+        };
+        assert_eq!(serde_json::to_vec(&frame).unwrap().len(), size);
+        assert_eq!(session.active_generation(), Some(generation));
+    }
+    session.retire().unwrap();
+    assert_eq!(project.calls().matches("spawn").count(), 1);
+}
+
+#[test]
+fn oversized_request_preserves_generation_and_next_request_id() {
+    let project = Fixture::new("ok");
+    let mut session = project.session();
+    session.start(Trusted).unwrap();
+    let first = session.begin(query("first")).unwrap();
+    session.finish(first).unwrap();
+    let oversized = query(&"x".repeat(MAX_FRAME_BYTES));
+    assert!(matches!(
+        session.begin(oversized),
+        Err(ProjectToolsError::Budget)
+    ));
+    assert_eq!(session.active_generation(), Some(first.generation));
+
+    let next = session.begin(query("next")).unwrap();
+    assert_eq!(next.generation, first.generation);
+    assert_eq!(next.request_id, first.request_id + 1);
+    let ToolReply::Query { view } = session.finish(next).unwrap() else {
+        panic!("expected query reply");
+    };
+    assert_eq!(view, true);
+    session.retire().unwrap();
+    assert_eq!(project.calls().matches("query").count(), 2);
 }
 
 #[test]
