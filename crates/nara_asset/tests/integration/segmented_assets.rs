@@ -621,3 +621,415 @@ fn transport_start_keeps_the_handle_while_the_first_chunk_is_copying() {
     assert_eq!(poll(request.as_mut()), Poll::Ready(Ok(())));
     assert!(dropped.load(Ordering::Acquire));
 }
+
+mod managed {
+    use super::*;
+    use nara_asset::{AssetProductRef, AssetRequestStatus, AssetRequests};
+    use std::time::{Duration, Instant};
+
+    struct Loader;
+    fn secondary() -> AssetProductRef {
+        AssetProductRef::named(key(1).source_id(), "payload").unwrap()
+    }
+    impl AssetLoader for Loader {
+        type Asset = Vec<u8>;
+        type Error = AssetLoadError;
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::Raw)
+        }
+        fn load(
+            &self,
+            bytes: &[u8],
+            context: &mut AssetLoadContext<'_>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            if bytes == b"decode" {
+                context.decode_product_dependency(secondary(), &Reject)
+            } else if context.reference() == key(1) {
+                context.read_product_dependency(secondary(), Some(NpakEntryKind::Raw))
+            } else {
+                Ok(bytes.to_owned())
+            }
+        }
+    }
+
+    fn fixture() -> (App, Manual, SegmentedAssetBackend) {
+        let manual = Manual::default();
+        let (app, backend) = with_transport(manual.clone());
+        (app, manual, backend)
+    }
+
+    fn with_transport(transport: impl SegmentTransport) -> (App, SegmentedAssetBackend) {
+        let boot = pack(key(1), BOOT_BYTES);
+        let later = pack(secondary(), LATER_BYTES);
+        let manifest = AssetBuildManifest::new(
+            descriptor(&boot),
+            vec![descriptor(&later)],
+            [
+                (key(1), product(SegmentId::BOOT)),
+                (secondary(), product(LATER)),
+            ]
+            .into(),
+        )
+        .unwrap();
+        let backend = SegmentedAssetBackend::new(manifest, transport, Default::default());
+        let mut app = App::new();
+        app.add_plugin(AssetPlugin)
+            .unwrap()
+            .register_asset_loader(Loader)
+            .unwrap()
+            .set_asset_source(RuntimeAssetSource::new(backend.clone()))
+            .unwrap();
+        (app, backend)
+    }
+
+    fn advance(app: &mut App, until: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !until() {
+            app.update().unwrap();
+            assert!(Instant::now() < deadline, "managed request stalled");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn cold_root_resumes_after_a_second_deferred_product() {
+        let (mut app, manual, backend) = fixture();
+        let ticket = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<AssetRequests>()
+            .request::<Vec<u8>>(key(1).source_id());
+        advance(&mut app, || !manual.gets.lock().unwrap().is_empty());
+        assert!(
+            matches!(ticket.status(), AssetRequestStatus::Pending(p) if p.blocking_product == key(1))
+        );
+        feed(
+            &manual,
+            &pack(key(1), BOOT_BYTES),
+            SegmentHttpResponse::Full,
+        );
+        advance(&mut app, || manual.gets.lock().unwrap().len() == 2);
+        assert!(
+            matches!(ticket.status(), AssetRequestStatus::Pending(p) if p.blocking_product == secondary())
+        );
+        feed(
+            &manual,
+            &pack(secondary(), LATER_BYTES),
+            SegmentHttpResponse::Full,
+        );
+        advance(&mut app, || {
+            !matches!(ticket.status(), AssetRequestStatus::Pending(_))
+        });
+        let AssetRequestStatus::Ready(handle) = ticket.status() else {
+            panic!("{:?}", ticket.status())
+        };
+        assert_eq!(
+            app.world()
+                .resource::<Assets<Vec<u8>>>()
+                .get(handle)
+                .unwrap(),
+            LATER_BYTES
+        );
+        assert!(!ticket.cancel());
+        assert!(!backend.evict_segment(LATER));
+        drop(ticket);
+        assert!(backend.evict_segment(LATER));
+    }
+
+    #[test]
+    fn cancellation_is_per_consumer_and_transport_failure_retains_identity() {
+        let (mut app, manual, backend) = fixture();
+        let mut requests = app.world_mut().unwrap().resource_mut::<AssetRequests>();
+        let first = requests.request_product::<Vec<u8>>(secondary());
+        let second = requests.request_product::<Vec<u8>>(secondary());
+        assert_ne!(first.id(), second.id());
+        advance(&mut app, || !manual.gets.lock().unwrap().is_empty());
+        assert!(first.cancel());
+        assert_eq!(manual.dropped.load(Ordering::Relaxed), 0);
+        assert!(second.cancel());
+        assert_eq!(backend.budget_used(SegmentMemory::Transfer), 0);
+        let retry = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<AssetRequests>()
+            .request_product::<Vec<u8>>(secondary());
+        advance(&mut app, || manual.gets.lock().unwrap().len() == 2);
+        manual.latest().1.complete(Err(SegmentError::HttpResponse));
+        app.update().unwrap();
+        assert!(matches!(first.status(), AssetRequestStatus::Cancelled));
+        let AssetRequestStatus::Failed(error) = retry.status() else {
+            panic!("expected failure")
+        };
+        assert_eq!(error.id, retry.id());
+        assert_eq!(error.product, secondary());
+        assert_eq!(error.blocking_product, secondary());
+        assert!(matches!(
+            *error.source,
+            AssetLoadError::Segment(SegmentError::HttpResponse)
+        ));
+        assert_eq!(
+            app.world()
+                .resource::<AssetServer>()
+                .leases()
+                .lease_count(secondary()),
+            0
+        );
+    }
+
+    #[test]
+    fn cancel_before_submission_does_not_claim_a_handle() {
+        let (mut app, _, _) = fixture();
+        let ticket = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<AssetRequests>()
+            .request_product::<Vec<u8>>(secondary());
+        assert!(ticket.cancel());
+        assert!(!ticket.cancel());
+        app.update().unwrap();
+        assert!(matches!(ticket.status(), AssetRequestStatus::Cancelled));
+        assert!(
+            app.world()
+                .resource::<AssetServer>()
+                .get_product_handle::<Vec<u8>>(secondary())
+                .is_none()
+        );
+    }
+
+    type Ticket = nara_asset::AssetRequest<Vec<u8>>;
+    struct Reentrant(Arc<std::sync::OnceLock<std::sync::Weak<Ticket>>>);
+
+    impl SegmentTransport for Reentrant {
+        fn get(&self, _: SegmentGet, _: SegmentSink) -> Result<Box<dyn Send + Sync>, SegmentError> {
+            let ticket = self.0.get().unwrap().upgrade().unwrap();
+            assert!(matches!(ticket.status(), AssetRequestStatus::Pending(_)));
+            assert!(ticket.cancel());
+            Ok(Box::new(CheckOnDrop(ticket)))
+        }
+    }
+
+    struct CheckOnDrop(Arc<Ticket>);
+    impl Drop for CheckOnDrop {
+        fn drop(&mut self) {
+            assert!(matches!(self.0.status(), AssetRequestStatus::Cancelled));
+        }
+    }
+
+    #[test]
+    fn transport_can_inspect_and_cancel_its_own_request() {
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let (mut app, backend) = with_transport(Reentrant(slot.clone()));
+        let ticket = Arc::new(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<AssetRequests>()
+                .request_product::<Vec<u8>>(secondary()),
+        );
+        slot.set(Arc::downgrade(&ticket)).unwrap();
+        advance(&mut app, || {
+            matches!(ticket.status(), AssetRequestStatus::Cancelled)
+        });
+        assert_eq!(backend.budget_used(SegmentMemory::Transfer), 0);
+        assert_eq!(
+            app.world()
+                .resource::<AssetServer>()
+                .leases()
+                .lease_count(secondary()),
+            0
+        );
+    }
+
+    #[test]
+    fn remount_cancels_previous_dependency_fetch_on_the_first_frame() {
+        let (mut app, manual, backend) = fixture();
+        let ticket = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<AssetRequests>()
+            .request_product::<Vec<u8>>(key(1));
+        advance(&mut app, || !manual.gets.lock().unwrap().is_empty());
+        feed(
+            &manual,
+            &pack(key(1), BOOT_BYTES),
+            SegmentHttpResponse::Full,
+        );
+        advance(&mut app, || manual.gets.lock().unwrap().len() == 2);
+        let sink = manual.latest().1;
+        let (_, next, replacement) = fixture();
+        nara_asset::set_runtime_asset_source(
+            app.world_mut().unwrap(),
+            RuntimeAssetSource::new(replacement),
+        )
+        .unwrap();
+        app.update().unwrap();
+        assert_eq!(
+            sink.response(SegmentHttpResponse::Full),
+            Err(SegmentError::Cancelled)
+        );
+        assert_eq!(backend.budget_used(SegmentMemory::Transfer), 0);
+        assert!(
+            matches!(ticket.status(), AssetRequestStatus::Pending(p) if p.blocking_product == key(1))
+        );
+        advance(&mut app, || !next.gets.lock().unwrap().is_empty());
+        assert!(ticket.cancel());
+    }
+
+    struct PanicOnce(AtomicBool, Manual);
+    impl SegmentTransport for PanicOnce {
+        fn get(
+            &self,
+            request: SegmentGet,
+            sink: SegmentSink,
+        ) -> Result<Box<dyn Send + Sync>, SegmentError> {
+            assert!(!self.0.swap(false, Ordering::Relaxed), "transport failed");
+            self.1.get(request, sink)
+        }
+    }
+
+    #[test]
+    fn transport_panic_fails_one_ticket_and_releases_the_flight_for_retry() {
+        let manual = Manual::default();
+        let (mut app, backend) = with_transport(PanicOnce(AtomicBool::new(true), manual.clone()));
+        let request = |app: &mut App| {
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<AssetRequests>()
+                .request_product::<Vec<u8>>(secondary())
+        };
+        let ticket = request(&mut app);
+        advance(&mut app, || {
+            !matches!(ticket.status(), AssetRequestStatus::Pending(_))
+        });
+        let AssetRequestStatus::Failed(error) = ticket.status() else {
+            panic!("expected failure")
+        };
+        assert_eq!(error.blocking_product, secondary());
+        assert!(
+            matches!(*error.source, AssetLoadError::LoaderPanicked { reference, .. } if reference == secondary())
+        );
+        assert_eq!(backend.budget_used(SegmentMemory::Transfer), 0);
+        let retry = request(&mut app);
+        advance(&mut app, || !manual.gets.lock().unwrap().is_empty());
+        feed(
+            &manual,
+            &pack(secondary(), LATER_BYTES),
+            SegmentHttpResponse::Full,
+        );
+        advance(&mut app, || {
+            matches!(retry.status(), AssetRequestStatus::Ready(_))
+        });
+    }
+
+    struct Reject;
+    impl AssetLoader for Reject {
+        type Asset = Vec<u8>;
+        type Error = std::io::Error;
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::Raw)
+        }
+        fn load(&self, _: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, Self::Error> {
+            Err(std::io::Error::other("invalid nested payload"))
+        }
+    }
+
+    #[test]
+    fn nested_decode_reports_the_secondary_product_and_original_decoder_error() {
+        let (mut app, _, _) = fixture();
+        let source = app
+            .world()
+            .resource::<RuntimeAssetSource>()
+            .clone()
+            .with_product_overrides(
+                [
+                    (key(1), NpakEntryKind::Raw, b"decode".to_vec()),
+                    (secondary(), NpakEntryKind::Raw, vec![0]),
+                ],
+                None,
+            );
+        nara_asset::set_runtime_asset_source(app.world_mut().unwrap(), source).unwrap();
+        let ticket = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<AssetRequests>()
+            .request_product::<Vec<u8>>(key(1));
+        advance(&mut app, || {
+            !matches!(ticket.status(), AssetRequestStatus::Pending(_))
+        });
+        let AssetRequestStatus::Failed(error) = ticket.status() else {
+            panic!("expected failure")
+        };
+        assert_eq!(error.blocking_product, secondary());
+        let AssetLoadError::Decode { reference, source } = error.source.as_ref() else {
+            panic!("{error}")
+        };
+        assert_eq!(*reference, secondary());
+        assert_eq!(
+            source.downcast_ref::<std::io::Error>().unwrap().to_string(),
+            "invalid nested payload"
+        );
+    }
+
+    struct PanickingFuture;
+
+    impl RuntimeAssetBackend for PanickingFuture {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn read_asset(
+            &self,
+            id: nara_asset::AssetId,
+            _: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            Err(AssetLoadError::NotResident {
+                reference: AssetProductRef::primary(id),
+            })
+        }
+
+        fn request<'a>(
+            &'a self,
+            _: AssetProductRef,
+            _: &'a SegmentCancellation,
+        ) -> nara_asset::RuntimeAssetRequest<'a> {
+            let mut polled = false;
+            Box::pin(std::future::poll_fn(move |_| {
+                assert!(!polled, "prefetch failed on the next frame");
+                polled = true;
+                Poll::Pending
+            }))
+        }
+    }
+
+    #[test]
+    fn a_later_prefetch_poll_panic_discards_the_future() {
+        let (mut app, _, _) = fixture();
+        nara_asset::set_runtime_asset_source(
+            app.world_mut().unwrap(),
+            RuntimeAssetSource::new(PanickingFuture),
+        )
+        .unwrap();
+        let ticket = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<AssetRequests>()
+            .request_product::<Vec<u8>>(key(1));
+        advance(&mut app, || {
+            !matches!(ticket.status(), AssetRequestStatus::Pending(_))
+        });
+        let AssetRequestStatus::Failed(error) = ticket.status() else {
+            panic!("expected failure")
+        };
+        assert_eq!(error.blocking_product, key(1));
+        assert!(
+            matches!(*error.source, AssetLoadError::LoaderPanicked { reference, .. } if reference == key(1))
+        );
+        app.update().unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<AssetServer>()
+                .leases()
+                .lease_count(key(1)),
+            0
+        );
+    }
+}

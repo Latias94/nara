@@ -22,7 +22,13 @@ use crate::{
 };
 
 mod loader;
+mod managed;
 mod pending;
+#[cfg(feature = "cooked-portable")]
+mod prefetch;
+pub use managed::*;
+#[cfg(feature = "cooked-portable")]
+pub use prefetch::AssetPrefetches;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 mod project_reload;
 
@@ -340,14 +346,22 @@ impl AssetLoaderRegistry {
 type DecodedAsset =
     Box<dyn FnOnce(&mut World, AssetVersion) -> Option<Box<dyn Asset>> + Send + Sync>;
 
+// Coalesced requests keep the strongest mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RequestMode {
+    Load,
+    RetryInitial,
+    RetryFailed,
+    Refresh,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Request {
     reference: AssetProductRef,
     handle: AssetHandleId,
     asset_type: TypeId,
     requested_at: u64,
-    retry_failed: bool,
-    refresh: bool,
+    mode: RequestMode,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -460,7 +474,9 @@ pub fn set_runtime_asset_source(
     if world.contains_resource::<AssetStates>() {
         let deferred = world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
             let generation = world.resource::<AssetServer>().runtime_source_generation();
-            states.reset_source_outcomes(generation, |id| runtime_storage_contains(world, id))
+            states.reset_source_outcomes(generation, |id| {
+                runtime_asset_slot_revision(world, id).is_some()
+            })
         });
         let mut server = world.resource_mut::<AssetServer>();
         for handle in deferred {
@@ -474,8 +490,7 @@ pub fn set_runtime_asset_source(
                         handle,
                         asset_type,
                         requested_at: AssetStates::removal_epoch(),
-                        retry_failed: false,
-                        refresh: true,
+                        mode: RequestMode::Refresh,
                     },
                 );
             }
@@ -588,25 +603,17 @@ pub fn evict_runtime_asset<T: Asset>(
 /// For source bytes, use [`RuntimeAssetSource::is_resident`].
 #[must_use]
 pub fn is_runtime_asset_resident(world: &World, id: AssetHandleId) -> bool {
-    if world
+    world
         .get_resource::<AssetStates>()
-        .and_then(|states| states.state(id))
-        .and_then(crate::AssetState::usable_version)
-        .is_none()
-    {
-        return false;
-    }
-    runtime_storage_contains(world, id)
+        .and_then(|states| states.published_slot_revision(id))
+        .is_some()
+        && runtime_asset_slot_revision(world, id).is_some()
 }
 
 /// Returns the exact current typed storage revision, including direct store mutations.
 #[must_use]
 pub fn runtime_asset_slot_revision(world: &World, id: AssetHandleId) -> Option<AssetSlotRevision> {
     loader_for_handle(world, id)?.0.slot_revision(world, id)
-}
-
-fn runtime_storage_contains(world: &World, id: AssetHandleId) -> bool {
-    loader_for_handle(world, id).is_some_and(|loader| loader.0.is_resident(world, id))
 }
 
 fn loader_for_handle(world: &World, id: AssetHandleId) -> Option<&RegisteredLoader> {
@@ -627,6 +634,7 @@ pub enum AssetLoadSet {
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     app.init_resource::<pending::PendingLoads>()?;
+    app.init_resource::<AssetRequests>()?;
     app.add_systems(
         CoreStage::TaskUpdate,
         update_loads.in_set(AssetLoadSet::Publish),
@@ -635,24 +643,24 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 }
 
 fn update_loads(world: &mut World) {
+    publish_loads(world);
+    managed::advance(world);
+}
+
+fn publish_loads(world: &mut World) {
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     pending::publish_ready(world);
     let (source, requests, registry) = {
-        {
-            let server = world.resource::<AssetServer>();
-            if server.runtime.source.is_none() || server.runtime.requests.is_empty() {
-                return;
-            }
+        let runtime = &world.resource::<AssetServer>().runtime;
+        if runtime.requests.is_empty() {
+            return;
         }
-        let mut server = world.resource_mut::<AssetServer>();
-        let Some(source) = server.runtime.source.clone() else {
+        let Some(source) = runtime.source.clone() else {
             return;
         };
-        (
-            source,
-            std::mem::take(&mut server.runtime.requests),
-            server.runtime.registry.clone(),
-        )
+        let registry = runtime.registry.clone();
+        let requests = std::mem::take(&mut world.resource_mut::<AssetServer>().runtime.requests);
+        (source, requests, registry)
     };
     for request in requests.into_values() {
         if !world
@@ -683,18 +691,29 @@ fn update_loads(world: &mut World) {
         if pending::contains(world, request.handle) {
             continue;
         }
-        let resident = loader.0.is_resident(world, request.handle);
+        let resident = loader.0.slot_revision(world, request.handle).is_some();
         world
             .resource_mut::<AssetStates>()
             .set_loading(request.handle, resident);
         #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
         pending::spawn(world, request, source.clone(), loader, registry.clone());
         #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
-        let _ = finish(
+        finish_async(
             world,
             request.handle,
             loader.0.read(request, &source, &registry),
         );
+    }
+}
+
+fn finish_async(world: &mut World, handle: AssetHandleId, outcome: LoadOutcome<DecodedAsset>) {
+    if let Err(error) = finish(world, handle, outcome)
+        && !matches!(error, AssetLoadError::NotResident { .. })
+    {
+        world
+            .resource_mut::<AssetStates>()
+            .failures
+            .insert(handle, Arc::new(error.into_inner_load()));
     }
 }
 

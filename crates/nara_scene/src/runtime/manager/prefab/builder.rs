@@ -174,7 +174,7 @@ impl<'a> PrefabSpawnBuilder<'a> {
             self.id,
             asset,
             self.options,
-            pin,
+            DependencyInput::Sync(pin),
             &mut None,
             self.overrides,
         )

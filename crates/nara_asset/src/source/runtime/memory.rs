@@ -8,7 +8,7 @@ use super::{
     AssetId, AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode,
     RuntimeAssetPayload, RuntimeAssetSource, check_read_kind,
 };
-use crate::source::{asset_product_path, read_asset};
+use crate::source::asset_product_path;
 
 impl RuntimeAssetSource {
     /// Uses the virtual UUID paths returned by [`crate::source::asset_id_path`].
@@ -56,6 +56,19 @@ struct MemoryBackend {
 }
 
 impl MemoryBackend {
+    fn check_kind(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<(), AssetLoadError> {
+        if reference.is_primary() {
+            check_read_kind(self, reference.source_id(), expected)?;
+        } else if let Some(expected) = expected {
+            self.validate_product_kind(reference, expected)?;
+        }
+        Ok(())
+    }
+
     fn index(files: &MemoryAssetSource) -> BTreeMap<AssetProductRef, bool> {
         files
             .list_dir(&nara_core::vfs::VfsPath::ROOT)
@@ -97,16 +110,8 @@ impl RuntimeAssetBackend for MemoryBackend {
         id: AssetId,
         expected: Option<NpakEntryKind>,
     ) -> Result<Vec<u8>, AssetLoadError> {
-        let reference = AssetProductRef::primary(id);
-        check_read_kind(self, id, expected)?;
-        let bytes = read_asset(&self.files, id).map_err(|source| {
-            if source.kind() == std::io::ErrorKind::NotFound {
-                AssetLoadError::NotFound { reference }
-            } else {
-                AssetLoadError::Read { id, source }
-            }
-        })?;
-        Ok(bytes)
+        self.read_product(AssetProductRef::primary(id), expected)
+            .map(|payload| payload.bytes)
     }
 
     fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
@@ -125,24 +130,13 @@ impl RuntimeAssetBackend for MemoryBackend {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<(), AssetLoadError> {
-        if reference.is_primary() {
-            check_read_kind(self, reference.source_id(), expected)?;
-        } else if let Some(expected) = expected {
-            self.validate_product_kind(reference, expected)?;
-        }
+        self.check_kind(reference, expected)?;
         match self.entries.get(&reference) {
             Some(true) => Ok(()),
-            Some(false) => {
-                let source = std::io::ErrorKind::IsADirectory.into();
-                Err(if reference.is_primary() {
-                    AssetLoadError::Read {
-                        id: reference.source_id(),
-                        source,
-                    }
-                } else {
-                    AssetLoadError::ReadProduct { reference, source }
-                })
-            }
+            Some(false) => Err(read_error(
+                reference,
+                std::io::ErrorKind::IsADirectory.into(),
+            )),
             None => Err(AssetLoadError::NotFound { reference }),
         }
     }
@@ -152,23 +146,24 @@ impl RuntimeAssetBackend for MemoryBackend {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        if reference.is_primary() {
-            let bytes = self.read_asset(reference.source_id(), expected)?;
-            return Ok(RuntimeAssetPayload::new(bytes, self.mode));
-        }
-        if let Some(expected) = expected {
-            self.validate_product_kind(reference, expected)?;
-        }
+        self.check_kind(reference, expected)?;
         let bytes = self
             .files
             .read_bytes(&asset_product_path(reference))
-            .map_err(|source| {
-                if source.kind() == std::io::ErrorKind::NotFound {
-                    AssetLoadError::NotFound { reference }
-                } else {
-                    AssetLoadError::ReadProduct { reference, source }
-                }
-            })?;
+            .map_err(|source| read_error(reference, source))?;
         Ok(RuntimeAssetPayload::new(bytes, self.mode))
+    }
+}
+
+fn read_error(reference: AssetProductRef, source: std::io::Error) -> AssetLoadError {
+    if source.kind() == std::io::ErrorKind::NotFound {
+        AssetLoadError::NotFound { reference }
+    } else if reference.is_primary() {
+        AssetLoadError::Read {
+            id: reference.source_id(),
+            source,
+        }
+    } else {
+        AssetLoadError::ReadProduct { reference, source }
     }
 }

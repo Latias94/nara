@@ -208,6 +208,8 @@ pub mod prelude {
     pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
     #[cfg(any(feature = "render-3d", feature = "camera-rig-3d"))]
     pub use crate::render3d::prelude::*;
+    #[cfg(all(feature = "scene-hot-reload", any(unix, windows)))]
+    pub use crate::scene::SceneHotReloadPlugin;
     pub use crate::{DefaultPlugins, MinimalPlugins};
     #[cfg(any(feature = "scene-cooked", feature = "animation-3d"))]
     pub use nara_animation::{
@@ -364,7 +366,8 @@ pub mod prelude {
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{
         PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
-        PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, SceneInstantiateOptions,
+        PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnFailed, PrefabSpawnOutcome,
+        PrefabSpawnRequest, PrefabSpawnRequests, PrefabSpawnTicket, SceneInstantiateOptions,
         SceneLoadProgress, SceneLoadState, ScenePreloadId, SceneRegistry, SceneTransition,
         SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase,
         SceneTransitionRequest,

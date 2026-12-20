@@ -186,6 +186,17 @@ impl RuntimeAssetSource {
 }
 
 #[cfg(feature = "hot-reload")]
+fn relative_watch_path(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
+    let parts = path
+        .strip_prefix(root)
+        .ok()?
+        .iter()
+        .map(|part| part.to_str())
+        .collect::<Option<Vec<_>>>()?;
+    Some(parts.join("/"))
+}
+
+#[cfg(feature = "hot-reload")]
 impl RuntimeAssetSource {
     pub(crate) fn has_product_override(&self, reference: AssetProductRef) -> bool {
         self.product_overrides.contains(&reference)
@@ -204,17 +215,7 @@ impl RuntimeAssetSource {
         let Some(project) = &self.import_project else {
             return false;
         };
-        let Some(relative) =
-            path.strip_prefix(project.directory.root())
-                .ok()
-                .and_then(|relative| {
-                    relative
-                        .iter()
-                        .map(|part| part.to_str())
-                        .collect::<Option<Vec<_>>>()
-                        .map(|parts| parts.join("/"))
-                })
-        else {
+        let Some(relative) = relative_watch_path(project.directory.root(), path) else {
             return false;
         };
         let source = match relative.rsplit_once('.') {
@@ -222,10 +223,7 @@ impl RuntimeAssetSource {
             _ => &relative,
         };
         let (file_ignored, directory_ignored, has_exceptions) = {
-            let catalogue = project
-                .catalogue
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
+            let catalogue = project.catalogue();
             (
                 catalogue.ignore_rules.matches(source, false),
                 catalogue.ignore_rules.matches(&relative, true),
@@ -250,13 +248,7 @@ impl RuntimeAssetSource {
         paths
             .iter()
             .map(|path| {
-                let relative = path
-                    .strip_prefix(root)
-                    .ok()?
-                    .iter()
-                    .map(|part| part.to_str())
-                    .collect::<Option<Vec<_>>>()?
-                    .join("/");
+                let relative = relative_watch_path(root, path)?;
                 let source = match relative.rsplit_once('.') {
                     Some((source, "meta")) => source,
                     // The full scan can detect an incorrectly cased sidecar or a collision.
@@ -286,10 +278,7 @@ impl RuntimeAssetSource {
             return Ok(None);
         };
         let (previous, conflicts) = {
-            let catalogue = project
-                .catalogue
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
+            let catalogue = project.catalogue();
             (catalogue.database.clone(), Arc::clone(&catalogue.conflicts))
         };
         if let Some(paths) = paths
@@ -386,12 +375,7 @@ impl RuntimeAssetSource {
     }
 
     pub(crate) fn project_snapshot(&self) -> Option<(crate::ProjectAssetDatabase, u64)> {
-        let catalogue = self
-            .import_project
-            .as_ref()?
-            .catalogue
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let catalogue = self.import_project.as_ref()?.catalogue();
         Some((catalogue.database.clone(), catalogue.revisions.current))
     }
 
@@ -401,10 +385,7 @@ impl RuntimeAssetSource {
         observed: impl Fn(&ProjectInput) -> bool,
     ) -> bool {
         self.import_project.as_ref().is_some_and(|project| {
-            let catalogue = project
-                .catalogue
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
+            let catalogue = project.catalogue();
             let revisions = &catalogue.revisions;
             stamp < revisions.full
                 || (stamp != revisions.current
@@ -751,13 +732,15 @@ impl ProjectImport {
 }
 
 impl ProjectBackend {
-    /// Holds a consistent catalogue snapshot without locking during I/O.
-    fn database(&self) -> crate::ProjectAssetDatabase {
+    fn catalogue(&self) -> std::sync::RwLockReadGuard<'_, ProjectCatalogue> {
         self.catalogue
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .database
-            .clone()
+    }
+
+    /// Holds a consistent catalogue snapshot without locking during I/O.
+    fn database(&self) -> crate::ProjectAssetDatabase {
+        self.catalogue().database.clone()
     }
 
     fn kind_in_catalogue(

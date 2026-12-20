@@ -1,9 +1,4 @@
-use std::{
-    any::TypeId,
-    collections::HashMap,
-    error::Error,
-    fmt::{self, Display, Formatter},
-};
+use std::{any::TypeId, collections::HashMap};
 
 #[cfg(feature = "runtime")]
 use nara_ecs::Resource;
@@ -14,177 +9,93 @@ use crate::{
     Handle, ImportedProductId,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssetError {
+    #[error("asset handle id space exhausted")]
     IdSpaceExhausted,
+    #[error("invalid asset path: {0}")]
     InvalidPath(AssetPathError),
+    #[error(
+        "asset path '{path}' and stable id '{stable_id}' are bound to different runtime handles"
+    )]
     ConflictingAssetIdentity {
         path: AssetSourcePath,
         stable_id: AssetId,
     },
+    #[error(
+        "asset path '{path}' is already bound to runtime handle {existing_id:?}, not {requested_id:?}"
+    )]
     PathAlreadyBound {
         path: AssetSourcePath,
         existing_id: AssetHandleId,
         requested_id: AssetHandleId,
     },
+    #[error(
+        "stable asset id '{stable_id}' is already bound to runtime handle {existing_id:?}, not {requested_id:?}"
+    )]
     StableIdAlreadyBound {
         stable_id: AssetId,
         existing_id: AssetHandleId,
         requested_id: AssetHandleId,
     },
+    #[error(
+        "runtime handle {id:?} is already bound to asset path '{existing_path}', not '{requested_path}'"
+    )]
     AssetHandleIdAlreadyBoundToPath {
         id: AssetHandleId,
         existing_path: AssetSourcePath,
         requested_path: AssetSourcePath,
     },
+    #[error(
+        "runtime handle {id:?} is already bound to stable asset id '{existing_stable_id}', not '{requested_stable_id}'"
+    )]
     AssetHandleIdAlreadyBoundToStableId {
         id: AssetHandleId,
         existing_stable_id: AssetId,
         requested_stable_id: AssetId,
     },
+    #[error("asset handle id {0:?} is unknown")]
     UnknownAssetHandleId(AssetHandleId),
+    #[error("asset product '{0}' has no runtime identity")]
     UnknownProduct(AssetProductRef),
+    #[error("configure a runtime asset source first")]
     MissingRuntimeSource,
+    #[error("no asset loader is registered for {0}")]
     MissingLoader(&'static str),
+    #[error("asset path '{0}' is not in the runtime source")]
     UnresolvedPath(AssetPath),
+    #[error("the runtime source has no known kind for asset '{0}'")]
     UnknownRuntimeKind(nara_core::AssetId),
+    #[error("the runtime source has no known kind for product '{0}'")]
     UnknownRuntimeProductKind(AssetProductRef),
+    #[error("could not determine the kind of product '{reference}': {message}")]
     RuntimeProductLookup {
         reference: AssetProductRef,
         message: String,
     },
+    #[error("asset '{id}' has kind {actual:?}; expected {expected:?}")]
     WrongRuntimeKind {
         id: nara_core::AssetId,
         expected: crate::NpakEntryKind,
         actual: crate::NpakEntryKind,
     },
+    #[error("product '{reference}' has kind {actual:?}; expected {expected:?}")]
     WrongRuntimeProductKind {
         reference: AssetProductRef,
         expected: crate::NpakEntryKind,
         actual: crate::NpakEntryKind,
     },
+    #[error("no asset loader is registered for kind {0:?}")]
     MissingKindLoader(crate::NpakEntryKind),
+    #[error("multiple asset loaders are registered for kind {0:?}")]
     AmbiguousKindLoader(crate::NpakEntryKind),
+    #[error("asset handle id {id:?} is claimed as {existing}, not {requested}")]
     AssetTypeMismatch {
         id: AssetHandleId,
         existing: &'static str,
         requested: &'static str,
     },
 }
-
-impl Display for AssetError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IdSpaceExhausted => formatter.write_str("asset handle id space exhausted"),
-            Self::InvalidPath(error) => write!(formatter, "invalid asset path: {error}"),
-            Self::ConflictingAssetIdentity { path, stable_id } => write!(
-                formatter,
-                "asset path '{path}' and stable id '{stable_id}' are bound to different runtime handles"
-            ),
-            Self::PathAlreadyBound {
-                path,
-                existing_id,
-                requested_id,
-            } => write!(
-                formatter,
-                "asset path '{path}' is already bound to runtime handle {:?}, not {:?}",
-                existing_id, requested_id
-            ),
-            Self::StableIdAlreadyBound {
-                stable_id,
-                existing_id,
-                requested_id,
-            } => write!(
-                formatter,
-                "stable asset id '{stable_id}' is already bound to runtime handle {:?}, not {:?}",
-                existing_id, requested_id
-            ),
-            Self::AssetHandleIdAlreadyBoundToPath {
-                id,
-                existing_path,
-                requested_path,
-            } => write!(
-                formatter,
-                "runtime handle {:?} is already bound to asset path '{existing_path}', not '{requested_path}'",
-                id
-            ),
-            Self::AssetHandleIdAlreadyBoundToStableId {
-                id,
-                existing_stable_id,
-                requested_stable_id,
-            } => write!(
-                formatter,
-                "runtime handle {:?} is already bound to stable asset id '{existing_stable_id}', not '{requested_stable_id}'",
-                id
-            ),
-            Self::UnknownAssetHandleId(id) => {
-                write!(formatter, "asset handle id {id:?} is unknown")
-            }
-            Self::MissingRuntimeSource => {
-                formatter.write_str("configure a runtime asset source first")
-            }
-            Self::MissingLoader(asset_type) => {
-                write!(formatter, "no asset loader is registered for {asset_type}")
-            }
-            Self::UnresolvedPath(path) => write!(
-                formatter,
-                "asset path '{path}' is not in the runtime source"
-            ),
-            Self::UnknownRuntimeKind(id) => write!(
-                formatter,
-                "the runtime source has no known kind for asset '{id}'"
-            ),
-            Self::UnknownRuntimeProductKind(reference) => write!(
-                formatter,
-                "the runtime source has no known kind for product '{reference}'"
-            ),
-            Self::RuntimeProductLookup { reference, message } => write!(
-                formatter,
-                "could not determine the kind of product '{reference}': {message}"
-            ),
-            Self::WrongRuntimeKind {
-                id,
-                expected,
-                actual,
-            } => write!(
-                formatter,
-                "asset '{id}' has kind {actual:?}; expected {expected:?}"
-            ),
-            Self::WrongRuntimeProductKind {
-                reference,
-                expected,
-                actual,
-            } => write!(
-                formatter,
-                "product '{reference}' has kind {actual:?}; expected {expected:?}"
-            ),
-            Self::MissingKindLoader(kind) => {
-                write!(formatter, "no asset loader is registered for kind {kind:?}")
-            }
-            Self::AmbiguousKindLoader(kind) => write!(
-                formatter,
-                "multiple asset loaders are registered for kind {kind:?}"
-            ),
-            Self::UnknownProduct(reference) => {
-                write!(
-                    formatter,
-                    "asset product '{reference}' has no runtime identity"
-                )
-            }
-            Self::AssetTypeMismatch {
-                id,
-                existing,
-                requested,
-            } => write!(
-                formatter,
-                "asset handle id {:?} is claimed as {existing}, not {requested}",
-                id
-            ),
-        }
-    }
-}
-
-impl Error for AssetError {}
 
 /// Weak runtime identities and type claims for complete products, source paths and anonymous assets.
 ///

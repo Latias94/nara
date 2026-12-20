@@ -13,7 +13,7 @@ use nara_asset::{
     AssetLoader, AssetPlugin, AssetServer, AssetStates, Assets, Handle, LoadState, NpakEntryKind,
     RuntimeAssetMode, RuntimeAssetSource, load_asset_sync, source::asset_id_path,
 };
-use nara_core::{AssetId, vfs::MemoryAssetSource};
+use nara_core::vfs::MemoryAssetSource;
 
 const MAIN: &str = "0193a100-1111-7000-8000-000000000001";
 const DEPENDENCY: &str = "0193a100-1111-7000-8000-000000000002";
@@ -812,7 +812,7 @@ fn project_source_rejects_unmapped_importers_when_a_kind_is_expected() {
     let source = RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap();
     let (mut app, hits) = app(source.clone());
     for (id, _, _) in unmapped {
-        let id = id.parse::<AssetId>().unwrap();
+        let id = id.parse::<nara_core::AssetId>().unwrap();
         assert_eq!(source.backend().kind(id).unwrap(), None);
         assert_eq!(source.backend().read_asset(id, None).unwrap(), b"example");
         assert!(

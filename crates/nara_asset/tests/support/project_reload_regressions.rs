@@ -246,3 +246,63 @@ fn raw_reads_reject_a_replaced_pair_before_catalogue_refresh() {
     assert!(prepared.publish(app.world_mut().unwrap(), handle).is_err());
     assert!(value(&app, handle).is_none());
 }
+
+#[test]
+fn managed_requests_reuse_both_siblings_after_a_failed_atomic_reload() {
+    use nara_asset::{AssetRequestStatus, AssetRequests, load_asset_product_sync};
+
+    struct RejectBroken;
+    impl AssetLoader for RejectBroken {
+        type Asset = Vec<u8>;
+        type Error = io::Error;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::Raw)
+        }
+
+        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, Self::Error> {
+            if bytes == b"broken" {
+                return Err(io::Error::other("invalid sibling"));
+            }
+            Ok(bytes.to_vec())
+        }
+    }
+
+    let (_directory, entry, source) = project(fixtures::compound_registry(), b"main-v1|aux-v1");
+    let mut app = app(&source, RejectBroken);
+    let id = ENTRY.parse().unwrap();
+    let products = [
+        AssetProductRef::primary(id),
+        AssetProductRef::named(id, "auxiliary").unwrap(),
+    ];
+    let handles = products.map(|product| {
+        load_asset_product_sync::<Vec<u8>>(app.world_mut().unwrap(), product).unwrap()
+    });
+    fs::write(entry, b"main-v2|broken").unwrap();
+    until(&mut app, |app| {
+        let states = app.world().resource::<AssetStates>();
+        handles.iter().all(|handle| {
+            matches!(
+                states.state(handle.id()).unwrap().load_state(),
+                LoadState::Failed { .. }
+            )
+        })
+    });
+
+    let tickets = products.map(|product| {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<AssetRequests>()
+            .request_product::<Vec<u8>>(product)
+    });
+    until(&mut app, |_| {
+        tickets
+            .iter()
+            .all(|ticket| !matches!(ticket.status(), AssetRequestStatus::Pending(_)))
+    });
+    for (handle, ticket) in handles.into_iter().zip(tickets) {
+        assert!(matches!(ticket.status(), AssetRequestStatus::Ready(ready) if ready == handle));
+    }
+    assert_eq!(value(&app, handles[0]).unwrap(), b"main-v1");
+    assert_eq!(value(&app, handles[1]).unwrap(), b"aux-v1");
+}

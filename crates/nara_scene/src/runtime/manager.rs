@@ -35,10 +35,12 @@ mod spawn;
 pub(super) use spawn::{ReloadActivation, ReloadMode, prepare_reload_scene};
 mod transition;
 
-use dependencies::{Prefetches, SceneDependencies, SceneLease};
+use dependencies::{SceneDependencies, SceneLease};
+use nara_asset::AssetPrefetches as Prefetches;
 pub use prefab::{
     PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
-    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder, PrefabSpawnOutcome,
+    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder, PrefabSpawnFailed,
+    PrefabSpawnOutcome, PrefabSpawnRequest, PrefabSpawnRequests, PrefabSpawnTicket,
     instantiate_prefab_asset_sync, instantiate_prefab_sync,
 };
 pub(crate) use preload::SceneRetryStamp;
@@ -289,6 +291,13 @@ pub enum SceneError {
     PathLookupUnsupported(AssetPath),
     #[error(transparent)]
     Asset(#[from] AssetLoadError),
+    #[error(transparent)]
+    ManagedAsset(Box<nara_asset::AssetRequestError>),
+    #[error("dependency {reference} failed: {source}")]
+    DependencyLoad {
+        reference: AssetProductRef,
+        source: std::sync::Arc<AssetLoadError>,
+    },
     #[error(transparent)]
     Request(#[from] AssetError),
     #[error(transparent)]
@@ -903,6 +912,7 @@ pub(super) fn update_scenes(world: &mut World) {
             Err(error) => fail(world, instance, scene_id, &request, &error),
         }
     }
+    prefab::advance_requests(world);
     transition::advance(world);
 }
 

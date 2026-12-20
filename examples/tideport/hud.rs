@@ -295,13 +295,42 @@ fn controls(world: &mut World) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if save {
-            let _ = save_state::save_file(world);
+        if save
+            && let Some(message) =
+                save_status("F5 save", save_state::save_file(world).map(|()| true))
+        {
+            eprintln!("{message}");
         }
-        if load {
-            let _ = save_state::load_file(world);
+        if load && let Some(message) = save_status("F9 load", save_state::load_file(world)) {
+            eprintln!("{message}");
         }
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (save, load);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_status(action: &str, result: DemoResult<bool>) -> Option<String> {
+    match result {
+        Ok(true) => None,
+        Ok(false) => Some(format!("Tideport {action}: no saved game found")),
+        Err(error) => Some(format!("Tideport {action} failed: {error}")),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn save_status_reports_the_action_and_cause() {
+    for action in ["F5 save", "F9 load"] {
+        let message = save_status(action, Err("snapshot rejected".into())).unwrap();
+        assert_eq!(
+            message,
+            format!("Tideport {action} failed: snapshot rejected")
+        );
+    }
+    assert_eq!(
+        save_status("F9 load", Ok(false)).as_deref(),
+        Some("Tideport F9 load: no saved game found")
+    );
+    assert!(save_status("F5 save", Ok(true)).is_none());
 }

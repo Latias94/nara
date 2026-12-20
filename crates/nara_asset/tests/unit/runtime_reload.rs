@@ -1213,3 +1213,34 @@ fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
         );
     }
 }
+
+#[test]
+fn queued_initial_retry_rechecks_publication_after_a_failed_compound_reload() {
+    let (_directory, entry, source) = project(compound_registry(), b"main-v1|aux-v1");
+    let mut app = manual_reload_app(&source, BytesLoader);
+    let world = app.world_mut().unwrap();
+    let [primary, auxiliary] = load_pair(world, &source);
+    let id = ENTRY.parse().unwrap();
+    fs::write(&entry, b"main-v2|broken").unwrap();
+    assert!(refresh_project_import(world, &source, id).is_err());
+    // Simulate the initial retry reaching the publisher after the batch has settled.
+    world
+        .resource_mut::<AssetServer>()
+        .enqueue_product::<Vec<u8>>(
+            AssetProductRef::primary(id),
+            true,
+            RequestMode::RetryInitial,
+        )
+        .unwrap();
+    app.update().unwrap();
+    let world = app.world();
+    assert!(world.resource::<AssetServer>().runtime.requests.is_empty());
+    let assets = world.resource::<Assets<Vec<u8>>>();
+    assert_eq!(assets.get(primary).unwrap(), b"main-v1");
+    assert_eq!(assets.get(auxiliary).unwrap(), b"aux-v1");
+    for handle in [primary, auxiliary] {
+        let state = world.resource::<AssetStates>().state(handle.id()).unwrap();
+        assert!(matches!(state.load_state(), LoadState::Failed { .. }));
+        assert_eq!(state.usable_version(), Some(AssetVersion::from_raw(1)));
+    }
+}

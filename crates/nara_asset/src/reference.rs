@@ -1,8 +1,3 @@
-use std::{
-    error::Error,
-    fmt::{self, Display, Formatter},
-};
-
 use crate::{
     AssetDatabaseError, AssetError, AssetHandleId, AssetId, AssetPathError, AssetPathScope,
     AssetProductRef, AssetRecord, AssetRef, AssetReferenceResolver, AssetServer, AssetSourceKind,
@@ -21,73 +16,28 @@ pub enum AssetRefExportPolicy {
     StableIdWhenKnown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssetRefError {
-    InvalidPath(AssetPathError),
+    #[error("invalid asset path: {0}")]
+    InvalidPath(#[from] AssetPathError),
+    #[error("stable asset id '{0}' requires a project asset database")]
     MissingProjectDatabase(AssetId),
+    #[error("asset product '{0}' cannot be selected by a primary runtime handle")]
     UnsupportedProductSelection(AssetProductRef),
+    #[error("asset reference '{asset_ref}' expected source kind '{expected}', got '{actual}'")]
     UnexpectedSourceKind {
         asset_ref: String,
         expected: AssetSourceKind,
         actual: AssetSourceKind,
     },
+    #[error("asset handle {0:?} has no known path")]
     UnknownHandle(AssetHandleId),
+    #[error("asset source '{0}' has no authored alias in the selected scope")]
     SourceOutsideScope(AssetSourcePath),
-    Database(AssetDatabaseError),
-    Asset(AssetError),
-}
-
-impl Display for AssetRefError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidPath(error) => write!(formatter, "invalid asset path: {error}"),
-            Self::MissingProjectDatabase(id) => {
-                write!(
-                    formatter,
-                    "stable asset id '{id}' requires a project asset database"
-                )
-            }
-            Self::UnsupportedProductSelection(reference) => write!(
-                formatter,
-                "asset product '{reference}' cannot be selected by a primary runtime handle"
-            ),
-            Self::UnexpectedSourceKind {
-                asset_ref,
-                expected,
-                actual,
-            } => write!(
-                formatter,
-                "asset reference '{asset_ref}' expected source kind '{expected}', got '{actual}'"
-            ),
-            Self::UnknownHandle(id) => write!(formatter, "asset handle {:?} has no known path", id),
-            Self::SourceOutsideScope(path) => write!(
-                formatter,
-                "asset source '{path}' has no authored alias in the selected scope"
-            ),
-            Self::Database(error) => Display::fmt(error, formatter),
-            Self::Asset(error) => Display::fmt(error, formatter),
-        }
-    }
-}
-
-impl Error for AssetRefError {}
-
-impl From<AssetPathError> for AssetRefError {
-    fn from(error: AssetPathError) -> Self {
-        Self::InvalidPath(error)
-    }
-}
-
-impl From<AssetError> for AssetRefError {
-    fn from(error: AssetError) -> Self {
-        Self::Asset(error)
-    }
-}
-
-impl From<AssetDatabaseError> for AssetRefError {
-    fn from(error: AssetDatabaseError) -> Self {
-        Self::Database(error)
-    }
+    #[error(transparent)]
+    Database(#[from] AssetDatabaseError),
+    #[error(transparent)]
+    Asset(#[from] AssetError),
 }
 
 /// Resolves authored references and exports live handle bindings.

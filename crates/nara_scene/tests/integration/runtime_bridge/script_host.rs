@@ -663,13 +663,7 @@ fn gameplay_reload_and_codec_equivalence() {
 
 #[test]
 fn read_component_with_full_world_access_returns_only_guest_fields() {
-    for transport in [
-        ScriptTransport::Value,
-        #[cfg(feature = "serde")]
-        ScriptTransport::Json,
-        #[cfg(feature = "postcard")]
-        ScriptTransport::Postcard,
-    ] {
+    fn check(transport: ScriptTransport) {
         let mut f = Fixture::new();
         f.app
             .register_runtime_access::<Tuning>(RuntimeComponentPermissions::full())
@@ -697,6 +691,12 @@ fn read_component_with_full_world_access_returns_only_guest_fields() {
         fixed(&mut host, f.world(), &Default::default()).unwrap();
         assert_eq!(f.world().resource::<ActionCalls>().0, [u64::MAX - 1]);
     }
+
+    check(ScriptTransport::Value);
+    #[cfg(feature = "serde")]
+    check(ScriptTransport::Json);
+    #[cfg(feature = "postcard")]
+    check(ScriptTransport::Postcard);
 }
 
 #[test]

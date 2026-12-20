@@ -93,7 +93,8 @@ pub use runtime::{
 pub use runtime::{
     LiveEntityAddress, PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions,
     PrefabMember, PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder,
-    PrefabSpawnOutcome, RegisterSceneComponent, SCENE_PLUGIN_ID, SceneAsset, SceneAssetError,
+    PrefabSpawnFailed, PrefabSpawnOutcome, PrefabSpawnRequest, PrefabSpawnRequests,
+    PrefabSpawnTicket, RegisterSceneComponent, SCENE_PLUGIN_ID, SceneAsset, SceneAssetError,
     SceneAssetLoader, SceneDependencyKinds, SceneEntityRef, SceneError, SceneEvent,
     SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager,
     SceneMember, ScenePlugin, ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome,
@@ -128,9 +129,10 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime")]
     pub use crate::{
-        PartitionResidencyBudget, PartitionResidencyStats, PrefabAsset, PrefabSpawnBuilder,
-        RegisterSceneComponent, SceneAsset, SceneEntityRef, SceneError, SceneEvent,
-        SceneInstanceId, SceneManager, SceneMember, ScenePlugin, WorldPartitionBudget,
+        PartitionResidencyBudget, PartitionResidencyStats, PrefabAsset, PrefabReady,
+        PrefabSpawnBuilder, PrefabSpawnFailed, PrefabSpawnRequest, PrefabSpawnRequests,
+        PrefabSpawnTicket, RegisterSceneComponent, SceneAsset, SceneEntityRef, SceneError,
+        SceneEvent, SceneInstanceId, SceneManager, SceneMember, ScenePlugin, WorldPartitionBudget,
         load_scene_path, switch_scene_path, switch_scene_path_sync, switch_scene_sync,
     };
 }

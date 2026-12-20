@@ -154,6 +154,9 @@ impl AssetLoader for ImageLoader {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
+        if bytes == b"nested decode" {
+            context.decode_product_dependency(product(LEAF), &prefab_requests::InvalidLeaf)?;
+        }
         if let Some(reference) = self.embedded {
             context.read_product_dependency(reference, Some(NpakEntryKind::Raw))?;
         }
@@ -1553,5 +1556,442 @@ fn a_cold_transition_cancels_its_fetch_and_can_restart_to_commit() {
                 0
             );
         }
+    }
+}
+
+mod prefab_requests {
+    use super::*;
+    use nara_ecs::{On, ResMut};
+    use nara_scene::{
+        PrefabReady, PrefabSpawnFailed, PrefabSpawnRequest, PrefabSpawnRequests, PrefabSpawnTicket,
+    };
+
+    #[derive(Default, Resource)]
+    struct Ready(Vec<PrefabReady>);
+
+    struct Fixture {
+        app: App,
+        transport: ManualTransport,
+        packs: [Vec<u8>; 3],
+        ticket: PrefabSpawnTicket,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self::with_image(&[1])
+        }
+
+        fn with_image(image: &[u8]) -> Self {
+            let mut doc = SceneDocument::new(
+                DocumentId::try_from_uuid(uuid::Uuid::from_u128(PREFAB)).unwrap(),
+            );
+            let mut root = SceneEntity::new(entity(21), "Sprite");
+            root.set(&SpriteSource {
+                image: Some(asset(SHARED)),
+                ..Default::default()
+            })
+            .unwrap();
+            doc.entities.push(root);
+            let schema =
+                ComponentSchemaCatalog::from_components([Sector::type_schema().unwrap()]).unwrap();
+            let prefab =
+                cook_prefab(asset(PREFAB), &doc, &schema, |_| Err("unexpected prefab")).unwrap();
+            let pack = |id, kind, bytes: &[u8]| {
+                encode_npak(&[NpakInput::for_product(
+                    product(id),
+                    kind,
+                    bytes,
+                    NpakCompression::None,
+                )])
+                .unwrap()
+            };
+            let packs = [
+                pack(PREFAB, NpakEntryKind::Prefab, &prefab.bytes),
+                pack(SHARED, NpakEntryKind::Image, image),
+                pack(LEAF, NpakEntryKind::Raw, &[2]),
+            ];
+            let manifest = AssetBuildManifest::new(
+                segment(&packs[0]),
+                vec![segment(&packs[1]), segment(&packs[2])],
+                [
+                    (
+                        product(PREFAB),
+                        AssetSegmentProduct {
+                            segment: SegmentId::BOOT,
+                            kind: NpakEntryKind::Prefab,
+                        },
+                    ),
+                    (
+                        product(SHARED),
+                        AssetSegmentProduct {
+                            segment: SegmentId(1),
+                            kind: NpakEntryKind::Image,
+                        },
+                    ),
+                    (
+                        product(LEAF),
+                        AssetSegmentProduct {
+                            segment: SegmentId(2),
+                            kind: NpakEntryKind::Raw,
+                        },
+                    ),
+                ]
+                .into(),
+            )
+            .unwrap();
+            let transport = ManualTransport::default();
+            let backend =
+                SegmentedAssetBackend::new(manifest, transport.clone(), Default::default());
+            let mut app = app(RuntimeAssetSource::new(backend), |world| {
+                world.init_resource::<Ready>();
+                world.add_observer(|event: On<PrefabReady>, mut ready: ResMut<Ready>| {
+                    ready.0.push(*event.event())
+                });
+            });
+            let ticket = app
+                .world_mut()
+                .unwrap()
+                .resource_mut::<PrefabSpawnRequests>()
+                .request_spawn(PrefabSpawnRequest::new(asset(PREFAB)));
+            Self {
+                app,
+                transport,
+                packs,
+                ticket,
+            }
+        }
+
+        fn until(&mut self, condition: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !condition(self) {
+                self.app.update_with_delta(Duration::ZERO).unwrap();
+                assert!(Instant::now() < deadline, "prefab request stalled");
+                std::thread::yield_now();
+            }
+        }
+
+        fn wait_for(&mut self, index: usize) -> SegmentSink {
+            self.until(|this| this.transport.0.lock().unwrap().len() > index || !this.pending());
+            assert!(self.pending());
+            assert!(self.app.world().resource::<Ready>().0.is_empty());
+            let (get, sink) = self.transport.0.lock().unwrap()[index].clone();
+            assert_eq!(get.segment, SegmentId(index as u32));
+            sink
+        }
+
+        fn feed(&mut self, index: usize) {
+            let sink = self.wait_for(index);
+            sink.response(SegmentHttpResponse::Full).unwrap();
+            for chunk in self.packs[index].chunks(32) {
+                sink.push(chunk).unwrap();
+            }
+            sink.complete(Ok(()));
+        }
+
+        fn pending(&self) -> bool {
+            self.app
+                .world()
+                .resource::<PrefabSpawnRequests>()
+                .is_pending(self.ticket)
+        }
+    }
+
+    #[test]
+    fn ready_only_after_transitive_cold_products_publish() {
+        let mut fixture = Fixture::new();
+        fixture.feed(0);
+        fixture.feed(1);
+        fixture.feed(2);
+        fixture.until(|this| !this.pending());
+        let world = fixture.app.world();
+        let [ready] = world.resource::<Ready>().0.as_slice() else {
+            panic!(
+                "expected one spawn, got {:?}",
+                MessageCursor::default()
+                    .read(world.resource::<Messages<PrefabSpawnFailed>>())
+                    .next()
+            )
+        };
+        assert_eq!(ready.request, Some(fixture.ticket));
+        assert_eq!(
+            world.get::<SceneMember>(ready.entity),
+            Some(&SceneMember(ready.instance))
+        );
+        assert_eq!(leases(world, [PREFAB, SHARED, LEAF]), [1, 1, 1]);
+    }
+
+    #[test]
+    fn cancel_releases_inflight_root_and_dependency_subscriptions() {
+        for index in 0..=2 {
+            let mut fixture = Fixture::new();
+            for prior in 0..index {
+                fixture.feed(prior);
+            }
+            let sink = fixture.wait_for(index);
+            assert!(
+                fixture
+                    .app
+                    .world_mut()
+                    .unwrap()
+                    .resource_mut::<PrefabSpawnRequests>()
+                    .cancel(fixture.ticket)
+            );
+            assert_eq!(
+                sink.response(SegmentHttpResponse::Full),
+                Err(SegmentError::Cancelled)
+            );
+            fixture.app.update().unwrap();
+            let world = fixture.app.world();
+            assert!(world.resource::<Ready>().0.is_empty());
+            assert!(world.resource::<Messages<PrefabSpawnFailed>>().is_empty());
+            assert_eq!(leases(world, [PREFAB, SHARED, LEAF]), [0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn failure_identifies_the_exact_prefab_or_dependency() {
+        for (index, blocked) in [PREFAB, SHARED, LEAF].into_iter().enumerate() {
+            let mut fixture = Fixture::new();
+            for prior in 0..index {
+                fixture.feed(prior);
+            }
+            fixture
+                .wait_for(index)
+                .complete(Err(SegmentError::HttpResponse));
+            fixture.until(|this| !this.pending());
+            let world = fixture.app.world();
+            let events = world.resource::<Messages<PrefabSpawnFailed>>();
+            let mut cursor = MessageCursor::default();
+            let failure = cursor.read(events).next().unwrap();
+            assert_eq!(failure.request, fixture.ticket);
+            assert_eq!(failure.prefab, asset(PREFAB));
+            assert_eq!(failure.blocking_product, product(blocked));
+            assert!(
+                failure
+                    .source
+                    .to_string()
+                    .contains(&SegmentError::HttpResponse.to_string())
+            );
+            assert!(world.resource::<Ready>().0.is_empty());
+            assert_eq!(leases(world, [PREFAB, SHARED, LEAF]), [0, 0, 0]);
+        }
+    }
+
+    pub(super) struct InvalidLeaf;
+
+    impl AssetLoader for InvalidLeaf {
+        type Asset = usize;
+        type Error = std::io::Error;
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::Raw)
+        }
+        fn load(&self, _: &[u8], _: &mut AssetLoadContext<'_>) -> Result<usize, Self::Error> {
+            Err(std::io::Error::other("leaf decode failed"))
+        }
+    }
+
+    #[test]
+    fn nested_dependency_failure_retains_decoder_source_and_leaf_product() {
+        let mut fixture = Fixture::with_image(b"nested decode");
+        for index in 0..3 {
+            fixture.feed(index);
+        }
+        fixture.until(|this| !this.pending());
+        let world = fixture.app.world();
+        let mut cursor = MessageCursor::default();
+        let failure = cursor
+            .read(world.resource::<Messages<PrefabSpawnFailed>>())
+            .next()
+            .unwrap();
+        assert_eq!(failure.request, fixture.ticket);
+        assert_eq!(failure.prefab, asset(PREFAB));
+        assert_eq!(failure.blocking_product, product(LEAF));
+        let SceneError::DependencyLoad { source, .. } = &failure.source else {
+            panic!("{failure:?}")
+        };
+        let AssetLoadError::Decode { reference, source } = source.as_ref() else {
+            panic!("{source:?}")
+        };
+        assert_eq!(*reference, product(LEAF));
+        assert_eq!(
+            source.downcast_ref::<std::io::Error>().unwrap().to_string(),
+            "leaf decode failed"
+        );
+        assert!(world.resource::<Ready>().0.is_empty());
+    }
+
+    #[test]
+    fn replacing_or_removing_the_root_during_flush_rolls_back_the_spawn() {
+        #[derive(Resource)]
+        struct Replace(bool);
+        for replace in [false, true] {
+            let mut fixture = Fixture::new();
+            let world = fixture.app.world_mut().unwrap();
+            world.insert_resource(Replace(replace));
+            world
+                .register_component_hooks::<nara_scene::PrefabOrigin>()
+                .on_add(|mut world, _| {
+                    world.commands().queue(|world: &mut World| {
+                        let handle = world
+                            .resource::<AssetServer>()
+                            .get_product_handle(product(PREFAB))
+                            .unwrap();
+                        let replace = world.resource::<Replace>().0;
+                        let mut assets = world.resource_mut::<Assets<PrefabAsset>>();
+                        let previous = assets.remove(handle).unwrap();
+                        if replace {
+                            assets.insert(handle, previous);
+                        }
+                    });
+                });
+            for index in 0..3 {
+                fixture.feed(index);
+            }
+            fixture.until(|this| !this.pending());
+            let world = fixture.app.world();
+            let mut cursor = MessageCursor::default();
+            let failure = cursor
+                .read(world.resource::<Messages<PrefabSpawnFailed>>())
+                .next()
+                .unwrap();
+            assert_eq!(failure.request, fixture.ticket);
+            assert_eq!(failure.blocking_product, product(PREFAB));
+            assert!(
+                matches!(failure.source, SceneError::DependencyChanged { reference, .. } if reference == product(PREFAB))
+            );
+            assert!(world.resource::<Ready>().0.is_empty());
+            assert!(
+                world
+                    .resource::<SceneManager>()
+                    .ready_instances()
+                    .next()
+                    .is_none()
+            );
+            assert!(
+                world
+                    .iter_entities()
+                    .all(|entity| !entity.contains::<SceneMember>())
+            );
+            assert_eq!(leases(world, [PREFAB, SHARED, LEAF]), [0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn stale_tickets_cannot_cancel_spawns_in_a_reinitialized_queue() {
+        let mut world = World::new();
+        world.init_resource::<PrefabSpawnRequests>();
+        let request = PrefabSpawnRequest::new(asset(PREFAB));
+        let old = world
+            .resource_mut::<PrefabSpawnRequests>()
+            .request_spawn(request);
+        world.remove_resource::<PrefabSpawnRequests>();
+        world.init_resource::<PrefabSpawnRequests>();
+        let mut requests = world.resource_mut::<PrefabSpawnRequests>();
+        let first = requests.request_spawn(request);
+        let second = requests.request_spawn(request);
+        assert_ne!(old, first);
+        assert!(!requests.is_pending(old));
+        assert!(!requests.cancel(old));
+        assert!(requests.cancel(first));
+        assert!(!requests.cancel(first));
+        assert!(requests.is_pending(second));
+    }
+
+    fn replay(order: [usize; 2]) -> [EntityUuid; 2] {
+        let ids = [A, B];
+        let schema =
+            ComponentSchemaCatalog::from_components([Sector::type_schema().unwrap()]).unwrap();
+        let packs = ids.map(|id| {
+            let mut doc =
+                SceneDocument::new(DocumentId::try_from_uuid(uuid::Uuid::from_u128(id)).unwrap());
+            doc.entities.push(SceneEntity::new(entity(21), "Root"));
+            let prefab =
+                cook_prefab(asset(id), &doc, &schema, |_| Err("unexpected prefab")).unwrap();
+            encode_npak(&[NpakInput::for_product(
+                product(id),
+                NpakEntryKind::Prefab,
+                &prefab.bytes,
+                NpakCompression::None,
+            )])
+            .unwrap()
+        });
+        let products = ids
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                (
+                    product(id),
+                    AssetSegmentProduct {
+                        segment: SegmentId(index as u32),
+                        kind: NpakEntryKind::Prefab,
+                    },
+                )
+            })
+            .collect();
+        let manifest =
+            AssetBuildManifest::new(segment(&packs[0]), vec![segment(&packs[1])], products)
+                .unwrap();
+        let transport = ManualTransport::default();
+        let backend = SegmentedAssetBackend::new(manifest, transport.clone(), Default::default());
+        let mut app = app(RuntimeAssetSource::new(backend), |world| {
+            world.init_resource::<Ready>();
+            world.add_observer(|event: On<PrefabReady>, mut ready: ResMut<Ready>| {
+                ready.0.push(*event.event())
+            });
+        });
+        let tickets = ids.map(|id| {
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<PrefabSpawnRequests>()
+                .request_spawn(PrefabSpawnRequest::new(asset(id)))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let tick = |app: &mut App| {
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert!(Instant::now() < deadline, "replay stalled");
+            std::thread::yield_now();
+        };
+        while transport.0.lock().unwrap().len() < 2 {
+            tick(&mut app);
+        }
+        for (position, index) in order.into_iter().enumerate() {
+            let sink = transport
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(get, _)| get.segment == SegmentId(index as u32))
+                .unwrap()
+                .1
+                .clone();
+            sink.response(SegmentHttpResponse::Full).unwrap();
+            for chunk in packs[index].chunks(32) {
+                sink.push(chunk).unwrap();
+            }
+            sink.complete(Ok(()));
+            while app.world().resource::<Ready>().0.len() <= position {
+                tick(&mut app);
+            }
+            assert_eq!(
+                app.world().resource::<Ready>().0[position].request,
+                Some(tickets[index])
+            );
+        }
+        tickets.map(|ticket| {
+            app.world()
+                .resource::<Ready>()
+                .0
+                .iter()
+                .find(|ready| ready.request == Some(ticket))
+                .unwrap()
+                .root_uuid
+        })
+    }
+
+    #[test]
+    fn default_instance_ids_follow_ticket_order_across_opposite_completion_orders() {
+        let forward = replay([0, 1]);
+        assert_ne!(forward[0], forward[1]);
+        assert_eq!(forward, replay([1, 0]));
     }
 }

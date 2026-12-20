@@ -1,0 +1,69 @@
+use crate::{
+    AssetLease, AssetLoadError, AssetProductRef, AssetServer, RuntimeAssetRequest,
+    SegmentCancellation,
+};
+use nara_ecs::World;
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, PoisonError},
+    task::{Context, Poll, Waker},
+};
+
+/// Frame-polled segment subscriptions and pins scoped to one mount and consumer.
+/// Drop the group to cancel outstanding fetches and release its pins.
+#[derive(Default)]
+pub struct AssetPrefetches {
+    generation: u64,
+    cancel: Option<SegmentCancellation>,
+    jobs: Mutex<BTreeMap<AssetProductRef, RuntimeAssetRequest<'static>>>,
+    pins: BTreeMap<AssetProductRef, AssetLease>,
+}
+
+impl Drop for AssetPrefetches {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
+    }
+}
+
+impl AssetPrefetches {
+    pub(super) fn reset_if_remounted(&mut self, server: &AssetServer) -> bool {
+        let generation = server.runtime_source_generation();
+        if self.generation == generation {
+            return false;
+        }
+        *self = Self::default();
+        self.generation = generation;
+        true
+    }
+
+    /// Polls at the asset update boundary on both native and Wasm. Dropping the future releases
+    /// this request's subscription to the backend's shared fetch.
+    pub fn advance(
+        &mut self,
+        world: &World,
+        reference: AssetProductRef,
+    ) -> Result<bool, AssetLoadError> {
+        let server = world.resource::<AssetServer>();
+        self.reset_if_remounted(server);
+        let jobs = self.jobs.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let job = jobs.entry(reference).or_insert_with(|| {
+            self.pins
+                .entry(reference)
+                .or_insert_with(|| server.acquire_lease(reference));
+            let cancel = self.cancel.get_or_insert_default();
+            Box::pin(server.prefetch_product(reference, cancel.clone()))
+        });
+        let result = super::catch_asset_load(reference, || {
+            match job.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(result) => result.map(|()| true),
+                Poll::Pending => Ok(false),
+            }
+        });
+        if !matches!(result, Ok(false)) {
+            jobs.remove(&reference);
+        }
+        result
+    }
+}

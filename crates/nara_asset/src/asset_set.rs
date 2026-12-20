@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use AssetDependencyImportance::{Ignored, OptionalDeferred};
 use AssetSetBlockingReason as Reason;
+use nara_ecs::World;
 
 use crate::{
     AssetDependencyEdge, AssetDependencyKind, AssetId, AssetLease, AssetProductRef, AssetResidency,
@@ -44,15 +45,19 @@ impl AssetSetDependencyFilter {
 #[derive(Clone, Debug, Default)]
 #[must_use]
 pub struct AssetSetRequest {
-    pub roots: Vec<AssetId>,
+    pub roots: Vec<AssetProductRef>,
     pub dependency_filter: AssetSetDependencyFilter,
-    pub expected_kinds: BTreeMap<AssetId, NpakEntryKind>,
+    pub expected_kinds: BTreeMap<AssetProductRef, NpakEntryKind>,
     /// When specified, only this AssetServer mount may publish a generation.
     pub source_generation: Option<u64>,
 }
 
 impl AssetSetRequest {
-    pub fn new(roots: impl IntoIterator<Item = AssetId>) -> Self {
+    pub fn from_sources(roots: impl IntoIterator<Item = AssetId>) -> Self {
+        Self::from_products(roots.into_iter().map(AssetProductRef::primary))
+    }
+
+    pub fn from_products(roots: impl IntoIterator<Item = AssetProductRef>) -> Self {
         let roots: BTreeSet<_> = roots.into_iter().collect();
         Self {
             roots: roots.into_iter().collect(),
@@ -84,7 +89,7 @@ impl AssetSetRequest {
         self
     }
 
-    pub fn with_expected_kind(mut self, id: AssetId, kind: NpakEntryKind) -> Self {
+    pub fn with_expected_kind(mut self, id: AssetProductRef, kind: NpakEntryKind) -> Self {
         self.expected_kinds.insert(id, kind);
         self
     }
@@ -117,7 +122,7 @@ pub enum AssetSetBlockingReason {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetSetBlockingPath {
-    pub chain: Vec<AssetId>,
+    pub chain: Vec<AssetProductRef>,
     pub reason: AssetSetBlockingReason,
 }
 
@@ -135,14 +140,32 @@ pub enum AssetSetAttempt {
 pub struct AssetSetStatus {
     pub usable_revision: Option<u64>,
     pub latest_attempt: AssetSetAttempt,
-    pub blocking_paths: Vec<AssetSetBlockingPath>,
-    pub pending: Vec<AssetId>,
-    pub failed: Vec<AssetId>,
-    pub optional_missing: Vec<AssetId>,
+    blocking_paths: Vec<AssetSetBlockingPath>,
+    pending: Vec<AssetProductRef>,
+    failed: Vec<AssetProductRef>,
+    pub optional_missing: Vec<AssetProductRef>,
     pub stale: bool,
 }
 
 impl AssetSetStatus {
+    pub fn pending_products(&self) -> &[AssetProductRef] {
+        &self.pending
+    }
+
+    pub fn failed_products(&self) -> &[AssetProductRef] {
+        &self.failed
+    }
+
+    pub fn blocking_paths(&self) -> &[AssetSetBlockingPath] {
+        &self.blocking_paths
+    }
+
+    pub fn pending_sources(&self) -> Vec<AssetId> {
+        let mut sources: Vec<_> = self.pending.iter().map(|p| p.source_id()).collect();
+        sources.dedup();
+        sources
+    }
+
     pub fn is_usable(&self) -> bool {
         self.usable_revision.is_some()
     }
@@ -151,7 +174,7 @@ impl AssetSetStatus {
         matches!(self.latest_attempt, AssetSetAttempt::Ready { .. })
     }
 
-    fn block(&mut self, chain: Vec<AssetId>, reason: AssetSetBlockingReason) {
+    fn block(&mut self, chain: Vec<AssetProductRef>, reason: AssetSetBlockingReason) {
         let id = *chain.last().expect("a blocking path includes its root");
         match &reason {
             Reason::Pending | Reason::MissingSegment { .. } => self.pending.push(id),
@@ -165,7 +188,7 @@ impl AssetSetStatus {
 /// A subscription holds one pin per exact required product, including auxiliary products.
 #[derive(Debug)]
 pub struct AssetSetLease {
-    pub products: Vec<AssetId>,
+    pub products: Vec<AssetProductRef>,
     pub generation: u64,
     pins: AssetLease,
     versions: Vec<Option<AssetVersion>>,
@@ -208,13 +231,7 @@ impl Closure {
         }
         self.members.clear();
         let filter = &request.dependency_filter;
-        let expected = |key: AssetProductRef| {
-            request
-                .expected_kinds
-                .get(&key.source_id())
-                .copied()
-                .filter(|_| key.is_primary())
-        };
+        let expected = |key| request.expected_kinds.get(&key).copied();
         let indexed_kind = |key| {
             let backend = server.runtime_source()?.backend();
             if filter.entry_kinds.is_empty() || backend.mode() != RuntimeAssetMode::Cooked {
@@ -223,8 +240,7 @@ impl Closure {
             backend.product_kind(key).ok().flatten()
         };
         let mut queue = VecDeque::new();
-        for &id in &request.roots {
-            let root = AssetProductRef::primary(id);
+        for &root in &request.roots {
             queue.push_back((root, None, None, true));
         }
         let mut deferred = VecDeque::new();
@@ -270,18 +286,25 @@ impl Closure {
         self.key = Some(key);
     }
 
-    fn chain(&self, product: AssetProductRef) -> Vec<AssetId> {
+    fn chain(&self, product: AssetProductRef) -> Vec<AssetProductRef> {
         let parents = |key: &AssetProductRef| self.members[key].parent;
-        let path = std::iter::successors(Some(product), parents);
-        let mut chain: Vec<_> = path.map(AssetProductRef::source_id).collect();
+        let mut chain: Vec<_> = std::iter::successors(Some(product), parents).collect();
         chain.reverse();
         chain
     }
 }
 
+fn live_version(world: &World, id: crate::AssetHandleId) -> Option<AssetVersion> {
+    let states = world.resource::<AssetStates>();
+    let slot = states.published_slot_revision(id)?;
+    if crate::runtime_asset_slot_revision(world, id)? != *slot {
+        return None;
+    }
+    states.version(id)
+}
+
 fn probe(
-    server: &AssetServer,
-    states: &AssetStates,
+    world: &World,
     product: AssetProductRef,
     member: &Member,
     generation: Option<u64>,
@@ -290,11 +313,16 @@ fn probe(
     if let (Some(first), Some(second)) = (expected, member.conflict) {
         return Err(Reason::ConflictingKinds { first, second });
     }
+    let server = world.resource::<AssetServer>();
     let source = server.runtime_source();
-    let state = server
-        .product_handle_id(product)
-        .and_then(|id| states.state(id))
-        .filter(|_| member.typed);
+    if let (Some(expected), Some(source)) = (expected, source)
+        && let Ok(Some(actual)) = source.backend().product_kind(product)
+        && actual != expected
+    {
+        return Err(Reason::KindMismatch { expected, actual });
+    }
+    let handle = server.product_handle_id(product).filter(|_| member.typed);
+    let state = handle.and_then(|id| world.resource::<AssetStates>().state(id));
     let cold = |_key: AssetProductRef| Reason::MissingSegment {
         #[cfg(feature = "cooked-portable")]
         segment_id: source
@@ -327,7 +355,7 @@ fn probe(
         Some(AssetResidency::Resident) if !member.typed => Ok(None),
         _ => state
             .filter(|s| generation.is_none_or(|g| g == s.published_source_generation))
-            .and_then(|s| s.usable_version())
+            .and_then(|_| live_version(world, handle?))
             .map(Some)
             .ok_or(Reason::Pending),
     }
@@ -343,7 +371,9 @@ struct Subscription {
 }
 
 impl Subscription {
-    fn poll(&mut self, server: &AssetServer, states: &AssetStates) -> &AssetSetStatus {
+    fn poll(&mut self, world: &World) -> &AssetSetStatus {
+        let server = world.resource::<AssetServer>();
+        let states = world.resource::<AssetStates>();
         let mount = server.runtime_source_generation();
         // A failed refresh can retain its slot. Explicit removal ends the old lease even
         // when the replacement graph or mount no longer includes the removed member.
@@ -353,7 +383,7 @@ impl Subscription {
                 version.is_some()
                     && server.product_handle_id(product).is_none_or(|id| {
                         !states.request_is_current(id, lease.removal_epoch)
-                            || states.published_slot_revision(id).is_none()
+                            || live_version(world, id).is_none()
                     })
             })
         }) {
@@ -364,36 +394,32 @@ impl Subscription {
             ..Default::default()
         };
         let mut versions = Vec::new();
-        let mut candidate = None;
         let old = self.lease.as_ref();
         let mount_matches = self.request.source_generation.is_none_or(|g| g == mount);
-        if !mount_matches {
+        let candidate = if !mount_matches {
             for &root in &self.request.roots {
                 status.block(vec![root], Reason::Pending);
             }
+            None
         } else {
             self.closure.refresh(&self.request, server);
             let products = &self.closure.required;
             let needs_pins = old.is_none_or(|lease| lease.pins.products() != products.as_slice());
-            if needs_pins || self.status.stale {
-                candidate = Some(server.leases().acquire_products(products.iter().copied()));
-            }
+            let pins = (needs_pins || self.status.stale)
+                .then(|| server.leases().acquire_products(products.iter().copied()));
             for (&product, member) in &self.closure.members {
                 let generation = self.request.source_generation;
-                match probe(server, states, product, member, generation) {
+                match probe(world, product, member, generation) {
                     Ok(version) if member.required => versions.push(version),
                     Ok(_) => {}
                     Err(reason) if member.required => {
                         status.block(self.closure.chain(product), reason)
                     }
-                    Err(_) => status.optional_missing.push(product.source_id()),
+                    Err(_) => status.optional_missing.push(product),
                 }
             }
-        }
-        status.pending.dedup();
-        status.failed.dedup();
-        status.optional_missing.dedup();
-        let mut previous = None;
+            pins
+        };
         if !status.failed.is_empty() {
             status.latest_attempt = AssetSetAttempt::Failed;
         } else if mount_matches && status.pending.is_empty() {
@@ -401,11 +427,10 @@ impl Subscription {
                 old.is_none_or(|lease| lease.mount != mount || lease.versions != versions);
             if changed || candidate.is_some() {
                 let pins = candidate.unwrap_or_else(|| old.unwrap().pins.clone());
-                let mut products: Vec<_> = pins.products().iter().map(|p| p.source_id()).collect();
-                products.dedup();
+                let products = pins.products().to_vec();
                 self.revision += 1;
                 let generation = self.revision;
-                previous = self.lease.replace(AssetSetLease {
+                self.lease = Some(AssetSetLease {
                     products,
                     generation,
                     pins,
@@ -421,7 +446,6 @@ impl Subscription {
         }
         status.stale = status.is_usable() && !status.is_up_to_date();
         self.status = status;
-        drop(previous);
         &self.status
     }
 }
@@ -446,18 +470,13 @@ impl AssetSetTracker {
         self.next
     }
 
-    pub fn poll(
-        &mut self,
-        id: u64,
-        server: &AssetServer,
-        states: &AssetStates,
-    ) -> Option<&AssetSetStatus> {
-        Some(self.subscriptions.get_mut(&id)?.poll(server, states))
+    pub fn poll(&mut self, id: u64, world: &World) -> Option<&AssetSetStatus> {
+        Some(self.subscriptions.get_mut(&id)?.poll(world))
     }
 
-    pub fn poll_all(&mut self, server: &AssetServer, states: &AssetStates) {
+    pub fn poll_all(&mut self, world: &World) {
         for subscription in self.subscriptions.values_mut() {
-            subscription.poll(server, states);
+            subscription.poll(world);
         }
     }
 

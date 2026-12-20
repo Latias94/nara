@@ -238,56 +238,32 @@ impl SegmentSink {
         }
 
         impl CopyGuard<'_> {
-            fn restore(mut self) -> bool {
+            fn restore(&mut self) -> bool {
                 let Some(staging) = self.staging.take() else {
                     return false;
                 };
-                let mut storage = self
-                    .inner
-                    .storage
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                storage
-                    .inflight
-                    .get_mut(&self.sink.segment)
-                    .filter(|flight| Arc::ptr_eq(&flight.generation, &self.sink.generation))
-                    .map(|flight| flight.state = FlightState::Receiving(staging))
-                    .is_some()
+                let mut storage = self.inner.storage();
+                let Some(flight) = storage.flight(self.sink) else {
+                    return false;
+                };
+                flight.state = FlightState::Receiving(staging);
+                true
             }
         }
 
         impl Drop for CopyGuard<'_> {
             fn drop(&mut self) {
-                if let Some(staging) = self.staging.take() {
-                    let restored = {
-                        let mut storage = self
-                            .inner
-                            .storage
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
-                        storage
-                            .inflight
-                            .get_mut(&self.sink.segment)
-                            .filter(|flight| Arc::ptr_eq(&flight.generation, &self.sink.generation))
-                            .map(|flight| flight.state = FlightState::Receiving(staging))
-                            .is_some()
-                    };
-                    if restored {
-                        self.sink
-                            .complete(Err(SegmentError::Transport("chunk copy panicked".into())));
-                    }
+                if self.restore() {
+                    self.sink
+                        .complete(Err(SegmentError::Transport("chunk copy panicked".into())));
                 }
             }
         }
 
         let inner = self.inner.upgrade().ok_or(SegmentError::Cancelled)?;
         let checked = {
-            let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
-            let flight = storage
-                .inflight
-                .get_mut(&self.segment)
-                .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
-                .ok_or(SegmentError::Cancelled)?;
+            let mut storage = inner.storage();
+            let flight = storage.flight(self).ok_or(SegmentError::Cancelled)?;
             let end = {
                 let FlightState::Receiving(staging) = &mut flight.state else {
                     return Err(SegmentError::Cancelled);
@@ -360,12 +336,8 @@ impl SegmentSink {
             return;
         };
         let (staging, transport) = {
-            let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(flight) = storage
-                .inflight
-                .get_mut(&self.segment)
-                .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
-            else {
+            let mut storage = inner.storage();
+            let Some(flight) = storage.flight(self) else {
                 return;
             };
             let staging = match &flight.state {
@@ -385,12 +357,8 @@ impl SegmentSink {
         let verified = result.and_then(|()| inner.verify(self.segment, &staging, &self.generation));
         drop(staging);
         let (flight, result) = {
-            let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
-            if !storage
-                .inflight
-                .get(&self.segment)
-                .is_some_and(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
-            {
+            let mut storage = inner.storage();
+            if storage.flight(self).is_none() {
                 return;
             }
             let flight = storage.inflight.remove(&self.segment).unwrap();
@@ -412,12 +380,8 @@ impl SegmentSink {
     ) -> Result<(), SegmentError> {
         let inner = self.inner.upgrade().ok_or(SegmentError::Cancelled)?;
         let result = {
-            let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
-            let flight = storage
-                .inflight
-                .get_mut(&self.segment)
-                .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
-                .ok_or(SegmentError::Cancelled)?;
+            let mut storage = inner.storage();
+            let flight = storage.flight(self).ok_or(SegmentError::Cancelled)?;
             let FlightState::Receiving(staging) = &mut flight.state else {
                 return Err(SegmentError::Cancelled);
             };
@@ -490,7 +454,7 @@ impl Waiter {
     fn cancel(self: &Arc<Self>) {
         if let Some(inner) = self.inner.upgrade() {
             let abandoned = {
-                let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut storage = inner.storage();
                 if let Some(flight) = storage.inflight.get_mut(&self.segment) {
                     flight.waiters.retain(|waiter| !Arc::ptr_eq(waiter, self));
                     if flight.waiters.is_empty() {
@@ -533,6 +497,12 @@ struct Storage {
 }
 
 impl Storage {
+    fn flight(&mut self, sink: &SegmentSink) -> Option<&mut Flight> {
+        self.inflight
+            .get_mut(&sink.segment)
+            .filter(|flight| Arc::ptr_eq(&flight.generation, &sink.generation))
+    }
+
     fn touch(&mut self, id: SegmentId) {
         if let Some(segment) = self.resident.get(&id) {
             self.residency
@@ -550,6 +520,10 @@ struct Inner {
 }
 
 impl Inner {
+    fn storage(&self) -> std::sync::MutexGuard<'_, Storage> {
+        self.storage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn verify(
         &self,
         id: SegmentId,
@@ -725,11 +699,7 @@ impl SegmentedAssetBackend {
         &self,
         apply: impl FnOnce(&mut Storage, &dyn Fn(SegmentId) -> bool) -> R,
     ) -> R {
-        let mut storage = self
-            .0
-            .storage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut storage = self.0.storage();
         storage.leases.retain(|mount| mount.strong_count() != 0);
         let mut registries: Vec<_> = storage.leases.iter().filter_map(Weak::upgrade).collect();
         // Mounts may overlap while replacing an overlay. Lock each distinct registry once
@@ -789,11 +759,7 @@ impl SegmentedAssetBackend {
         });
         let subscription = Subscription(waiter.clone());
         let start = {
-            let mut storage = self
-                .0
-                .storage
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut storage = self.0.storage();
             if storage.resident.contains_key(&id) {
                 storage.touch(id);
                 return Ok(());
@@ -870,28 +836,15 @@ impl SegmentedAssetBackend {
     }
 
     fn start(&self, request: SegmentGet, sink: SegmentSink) {
-        if !self
-            .0
-            .storage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .inflight
-            .get(&sink.segment)
-            .is_some_and(|flight| Arc::ptr_eq(&flight.generation, &sink.generation))
-        {
+        if self.0.storage().flight(&sink).is_none() {
             return;
         }
         match self.0.transport.get(request, sink.clone()) {
             Ok(handle) => {
-                let mut storage = self
-                    .0
-                    .storage
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(flight) = storage.inflight.get_mut(&sink.segment).filter(|flight| {
-                    Arc::ptr_eq(&flight.generation, &sink.generation)
-                        && flight.state.needs_transport()
-                }) {
+                let mut storage = self.0.storage();
+                if let Some(flight) = storage.flight(&sink)
+                    && flight.state.needs_transport()
+                {
                     flight.transport = Some(handle);
                 }
             }
@@ -906,11 +859,8 @@ impl SegmentedAssetBackend {
         cancel: &SegmentCancellation,
     ) -> Result<(), AssetLoadError> {
         let id = self
-            .manifest()
-            .index()
-            .get(&reference)
-            .ok_or(AssetLoadError::NotFound { reference })?
-            .segment;
+            .segment_id(reference)
+            .ok_or(AssetLoadError::NotFound { reference })?;
         let seen = SegmentBudgetConfig::dependency_closure(id, |id| {
             self.manifest()
                 .descriptor(id)
@@ -928,18 +878,14 @@ impl SegmentedAssetBackend {
         reference: AssetProductRef,
         read: impl FnOnce(&ResidentProduct) -> Result<T, AssetLoadError>,
     ) -> Result<T, AssetLoadError> {
-        let Some(product) = self.manifest().index().get(&reference) else {
-            return Err(AssetLoadError::NotFound { reference });
-        };
-        let mut storage = self
-            .0
-            .storage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        storage.touch(product.segment);
+        let segment = self
+            .segment_id(reference)
+            .ok_or(AssetLoadError::NotFound { reference })?;
+        let mut storage = self.0.storage();
+        storage.touch(segment);
         let resident = storage
             .resident
-            .get(&product.segment)
+            .get(&segment)
             .ok_or(AssetLoadError::NotResident { reference })?;
         let position = resident
             .products
@@ -957,11 +903,7 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
     }
 
     fn attach_lease_registry(&self, leases: &Arc<AssetLeaseRegistry>) {
-        let mut storage = self
-            .0
-            .storage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut storage = self.0.storage();
         let registries = &mut storage.leases;
         registries.retain(|registry| registry.strong_count() != 0);
         let registry = Arc::downgrade(leases);
@@ -1002,14 +944,6 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        self.read_resident(reference, expected)
-    }
-
-    fn read_resident(
-        &self,
-        reference: AssetProductRef,
-        expected: Option<NpakEntryKind>,
-    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
         self.with_product(reference, |product| {
             check_resident_kind(reference, expected, product.entry.kind)?;
             Ok(RuntimeAssetPayload::new(
@@ -1020,13 +954,7 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
     }
 
     fn residency_generation(&self) -> Option<u64> {
-        Some(
-            self.0
-                .storage
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .residency_generation,
-        )
+        Some(self.0.storage().residency_generation)
     }
 
     fn probe_resident(
@@ -1039,11 +967,7 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
             .index()
             .get(&reference)
             .ok_or(AssetLoadError::NotFound { reference })?;
-        let storage = self
-            .0
-            .storage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let storage = self.0.storage();
         if !storage.resident.contains_key(&product.segment) {
             return Err(AssetLoadError::NotResident { reference });
         }

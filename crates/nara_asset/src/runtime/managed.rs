@@ -1,0 +1,227 @@
+//! Typed subscriptions driven by the normal asset publication stage.
+use super::RequestMode;
+use crate::{
+    Asset, AssetId, AssetLease, AssetLoadError, AssetProductRef, AssetServer, AssetStates, Handle,
+    LoadState, is_runtime_asset_resident,
+};
+use nara_ecs::{Resource, World};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use AssetRequestStatus::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AssetRequestId(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetRequestProgress {
+    /// The root or the exact dependency that deferred its decode.
+    pub blocking_product: AssetProductRef,
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("asset request {id:?} for {product} blocked by {blocking_product}: {source}")]
+pub struct AssetRequestError {
+    pub id: AssetRequestId,
+    pub product: AssetProductRef,
+    pub blocking_product: AssetProductRef,
+    pub source: Arc<AssetLoadError>,
+}
+
+#[derive(Debug)]
+pub enum AssetRequestStatus<T> {
+    Pending(AssetRequestProgress),
+    Ready(Handle<T>),
+    Failed(AssetRequestError),
+    Cancelled,
+}
+
+fn pending<T>(blocking_product: AssetProductRef) -> AssetRequestStatus<T> {
+    Pending(AssetRequestProgress { blocking_product })
+}
+
+/// Retain this ticket to keep the request alive and its published product pinned.
+/// Cancellation releases this consumer only. Shared typed loads can still publish.
+#[must_use]
+pub struct AssetRequest<T> {
+    id: AssetRequestId,
+    state: Arc<Mutex<State<T>>>,
+}
+
+struct State<T> {
+    status: AssetRequestStatus<T>,
+    _pin: Option<AssetLease>,
+    handle: Option<Handle<T>>,
+    #[cfg(feature = "cooked-portable")]
+    prefetches: super::AssetPrefetches,
+}
+
+impl<T> State<T> {
+    fn new(status: AssetRequestStatus<T>) -> Self {
+        Self {
+            status,
+            _pin: None,
+            handle: None,
+            #[cfg(feature = "cooked-portable")]
+            prefetches: Default::default(),
+        }
+    }
+}
+
+impl<T> AssetRequest<T> {
+    pub fn id(&self) -> AssetRequestId {
+        self.id
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State<T>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn status(&self) -> AssetRequestStatus<T> {
+        match &self.lock().status {
+            Pending(progress) => Pending(*progress),
+            Ready(handle) => Ready(*handle),
+            Failed(error) => Failed(error.clone()),
+            Cancelled => Cancelled,
+        }
+    }
+
+    pub fn cancel(&self) -> bool {
+        let mut state = self.lock();
+        if !matches!(state.status, Pending(_)) {
+            return false;
+        }
+        let previous = std::mem::replace(&mut *state, State::new(Cancelled));
+        drop(state);
+        drop(previous);
+        true
+    }
+}
+
+type Advance = Box<dyn FnMut(&mut World) -> bool + Send + Sync>;
+
+#[derive(Resource, Default)]
+pub struct AssetRequests {
+    next: u64,
+    active: Vec<Advance>,
+}
+
+impl AssetRequests {
+    pub fn request<T: Asset>(&mut self, id: AssetId) -> AssetRequest<T> {
+        self.request_product(AssetProductRef::primary(id))
+    }
+
+    pub fn request_product<T: Asset>(&mut self, product: AssetProductRef) -> AssetRequest<T> {
+        self.next += 1;
+        let id = AssetRequestId(self.next);
+        let state = Arc::new(Mutex::new(State::new(pending(product))));
+        let weak = Arc::downgrade(&state);
+        self.active.push(Box::new(move |world| {
+            let Some(shared) = weak.upgrade() else {
+                return false;
+            };
+            // Transport callbacks and destructors may inspect or cancel this same ticket.
+            let mut work = {
+                let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                let Pending(progress) = state.status else {
+                    return false;
+                };
+                std::mem::replace(&mut *state, State::new(Pending(progress)))
+            };
+            if let Err(source) = work.poll(world, product)
+                && let Pending(progress) = work.status
+            {
+                work = State::new(Failed(AssetRequestError {
+                    id,
+                    product,
+                    blocking_product: source
+                        .blocking_product()
+                        .unwrap_or(progress.blocking_product),
+                    source,
+                }));
+            }
+            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(state.status, Cancelled) {
+                return false;
+            }
+            std::mem::swap(&mut *state, &mut work);
+            matches!(state.status, Pending(_))
+        }));
+        AssetRequest { id, state }
+    }
+}
+
+impl<T: Asset> State<T> {
+    fn poll(
+        &mut self,
+        world: &mut World,
+        product: AssetProductRef,
+    ) -> Result<(), Arc<AssetLoadError>> {
+        let server = world.resource::<AssetServer>();
+        #[cfg(feature = "cooked-portable")]
+        if self.prefetches.reset_if_remounted(server) {
+            self.status = pending(product);
+        }
+        let handle = match self.handle.or_else(|| server.get_product_handle(product)) {
+            Some(handle) if is_runtime_asset_resident(world, handle.id()) => {
+                *self = Self {
+                    _pin: Some(server.acquire_lease_closure(product)),
+                    ..Self::new(Ready(handle))
+                };
+                return Ok(());
+            }
+            Some(handle) if self.handle.is_some() => handle,
+            _ => {
+                self._pin = Some(server.acquire_lease(product));
+                self.handle = Some(
+                    world
+                        .resource_mut::<AssetServer>()
+                        .enqueue_product(product, true, RequestMode::RetryInitial)
+                        .map_err(AssetLoadError::from)?,
+                );
+                return Ok(());
+            }
+        };
+        // A project scan can leave the previous outcome visible until this attempt starts.
+        if server.runtime.requests.contains_key(&handle.id()) {
+            return Ok(());
+        }
+        let states = world.resource::<AssetStates>();
+        match states.state(handle.id()).map(|s| s.load_state()) {
+            Some(LoadState::Loaded | LoadState::Removed) => {
+                return Err(AssetLoadError::NotFound { reference: product }.into());
+            }
+            Some(LoadState::Failed { message }) => {
+                return Err(states.load_error(handle.id()).unwrap_or_else(|| {
+                    Arc::new(AssetLoadError::PreviouslyFailed {
+                        reference: product,
+                        message: message.clone(),
+                    })
+                }));
+            }
+            Some(LoadState::NotResident { reference }) => {
+                let cold = *reference;
+                self.status = pending(cold);
+                #[cfg(feature = "cooked-portable")]
+                if self.prefetches.advance(world, cold)? {
+                    world
+                        .resource_mut::<AssetServer>()
+                        .enqueue_validated_product::<T>(product, RequestMode::RetryInitial)
+                        .map_err(AssetLoadError::from)?;
+                    self.status = pending(product);
+                }
+                #[cfg(not(feature = "cooked-portable"))]
+                return Err(AssetLoadError::NotResident { reference: cold }.into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn advance(world: &mut World) {
+    if !world.resource::<AssetRequests>().active.is_empty() {
+        world.resource_scope(|world, mut requests: nara_ecs::Mut<AssetRequests>| {
+            requests.active.retain_mut(|poll| poll(world));
+        });
+    }
+}

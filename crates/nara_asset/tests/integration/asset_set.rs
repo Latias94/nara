@@ -7,7 +7,7 @@ use nara_app::App;
 use nara_asset::{
     AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetError, AssetId, AssetLoadContext,
     AssetLoadError, AssetLoader, AssetPlugin, AssetProductRef, AssetServer, AssetSetAttempt,
-    AssetSetBlockingReason, AssetSetRequest, AssetSetTracker, AssetStates, NpakEntryKind,
+    AssetSetBlockingReason, AssetSetRequest, AssetSetTracker, Assets, NpakEntryKind,
     RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
     load_asset_product_sync, reload_asset_product_sync,
 };
@@ -43,10 +43,14 @@ impl RuntimeAssetBackend for Backend {
         reference: AssetProductRef,
         _: Option<NpakEntryKind>,
     ) -> Result<RuntimeAssetPayload, AssetLoadError> {
-        if reference == product(3) && self.stage.load(Ordering::Acquire) == 0 {
+        if (reference == product(3) || reference == secondary("cold"))
+            && self.stage.load(Ordering::Acquire) == 0
+        {
             return Err(AssetLoadError::NotResident { reference });
         }
-        if reference == product(3) && self.stage.load(Ordering::Acquire) == 2 {
+        if (reference == product(3) || reference == secondary("failed"))
+            && self.stage.load(Ordering::Acquire) == 2
+        {
             return Err(AssetLoadError::ReadProduct {
                 reference,
                 source: std::io::Error::other("texture refresh failed"),
@@ -75,6 +79,12 @@ impl RuntimeAssetBackend for Backend {
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
     ) -> Result<(), AssetLoadError> {
+        if reference == secondary("unknown") {
+            return Err(AssetLoadError::ResidencyUnknown { reference });
+        }
+        if reference == secondary("cold") && self.stage.load(Ordering::Acquire) == 0 {
+            return Err(AssetLoadError::NotResident { reference });
+        }
         if let Some(expected) = expected.filter(|kind| *kind != NpakEntryKind::Raw) {
             return Err(AssetLoadError::Request(
                 AssetError::WrongRuntimeProductKind {
@@ -87,7 +97,9 @@ impl RuntimeAssetBackend for Backend {
         if reference == product(4) {
             return Err(AssetLoadError::NotFound { reference });
         }
-        if reference == product(3) && self.stage.load(Ordering::Acquire) == 0 {
+        if (reference == product(3) || reference == secondary("cold"))
+            && self.stage.load(Ordering::Acquire) == 0
+        {
             return Err(AssetLoadError::NotResident { reference });
         }
         Ok(())
@@ -171,34 +183,22 @@ fn dress_up_set_keeps_last_usable_revision_through_failed_refresh() {
         graph(&mut world.resource_mut::<AssetServer>());
     }
 
-    let request = AssetSetRequest::new([id(1)]).with_optional_asset(id(4));
+    let request = AssetSetRequest::from_sources([id(1)]).with_optional_asset(id(4));
     let mut tracker = AssetSetTracker::new();
     let subscription = tracker.subscribe(request);
-    let first = tracker
-        .poll(
-            subscription,
-            app.world().resource::<AssetServer>(),
-            app.world().resource::<AssetStates>(),
-        )
-        .unwrap();
+    let first = tracker.poll(subscription, app.world()).unwrap();
     assert_eq!(first.usable_revision, None);
     assert!(
         first
-            .blocking_paths
+            .blocking_paths()
             .iter()
-            .any(|path| path.chain == [id(1), id(2), id(3)])
+            .any(|path| path.chain == [product(1), product(2), product(3)])
     );
-    assert_eq!(first.optional_missing, [id(4)]);
+    assert_eq!(first.optional_missing, [product(4)]);
 
     stage.store(1, Ordering::Release);
     load(app.world_mut().unwrap(), 3);
-    let first = tracker
-        .poll(
-            subscription,
-            app.world().resource::<AssetServer>(),
-            app.world().resource::<AssetStates>(),
-        )
-        .unwrap();
+    let first = tracker.poll(subscription, app.world()).unwrap();
     let revision = first.usable_revision.unwrap();
     assert!(matches!(
         first.latest_attempt,
@@ -206,41 +206,27 @@ fn dress_up_set_keeps_last_usable_revision_through_failed_refresh() {
     ));
     assert_eq!(
         tracker.lease(subscription).unwrap().products,
-        [id(1), id(2), id(3)]
+        [product(1), product(2), product(3)]
     );
 
     stage.store(2, Ordering::Release);
     assert!(reload_asset_product_sync::<u8>(app.world_mut().unwrap(), product(3)).is_err());
-    let failed = tracker
-        .poll(
-            subscription,
-            app.world().resource::<AssetServer>(),
-            app.world().resource::<AssetStates>(),
-        )
-        .unwrap();
+    let failed = tracker.poll(subscription, app.world()).unwrap();
     assert_eq!(failed.usable_revision, Some(revision));
     assert_eq!(failed.latest_attempt, AssetSetAttempt::Failed);
     assert!(failed.stale);
 
     stage.store(3, Ordering::Release);
     reload_asset_product_sync::<u8>(app.world_mut().unwrap(), product(3)).unwrap();
-    let recovered = tracker
-        .poll(
-            subscription,
-            app.world().resource::<AssetServer>(),
-            app.world().resource::<AssetStates>(),
-        )
-        .unwrap();
+    let recovered = tracker.poll(subscription, app.world()).unwrap();
     assert_eq!(recovered.usable_revision, Some(revision + 1));
     assert!(!recovered.stale);
 
     let second = tracker.subscribe(
-        AssetSetRequest::new([id(1)]).with_optional_dependency_kind(AssetDependencyKind::Weak),
+        AssetSetRequest::from_sources([id(1)])
+            .with_optional_dependency_kind(AssetDependencyKind::Weak),
     );
-    tracker.poll_all(
-        app.world().resource::<AssetServer>(),
-        app.world().resource::<AssetStates>(),
-    );
+    tracker.poll_all(app.world());
     assert_eq!(
         app.world()
             .resource::<AssetServer>()
@@ -292,22 +278,14 @@ fn cycles_are_safe_and_repeated_polls_keep_the_cached_closure() {
         );
     }
     let mut tracker = AssetSetTracker::new();
-    let subscription = tracker.subscribe(AssetSetRequest::new([id(1)]));
-    tracker.poll(
-        subscription,
-        app.world().resource::<AssetServer>(),
-        app.world().resource::<AssetStates>(),
-    );
+    let subscription = tracker.subscribe(AssetSetRequest::from_sources([id(1)]));
+    tracker.poll(subscription, app.world());
     let before = tracker.status(subscription).unwrap().clone();
-    tracker.poll(
-        subscription,
-        app.world().resource::<AssetServer>(),
-        app.world().resource::<AssetStates>(),
-    );
+    tracker.poll(subscription, app.world());
     assert_eq!(tracker.status(subscription).unwrap(), &before);
     assert_eq!(
         tracker.lease(subscription).unwrap().products,
-        [id(1), id(2)]
+        [product(1), product(2)]
     );
 }
 
@@ -320,16 +298,11 @@ fn expected_kind_is_reported_as_a_blocking_mismatch() {
         load(world, 3);
     }
     let mut tracker = AssetSetTracker::new();
-    let subscription = tracker
-        .subscribe(AssetSetRequest::new([id(3)]).with_expected_kind(id(3), NpakEntryKind::Image));
-    let status = tracker
-        .poll(
-            subscription,
-            app.world().resource::<AssetServer>(),
-            app.world().resource::<AssetStates>(),
-        )
-        .unwrap();
-    assert!(status.blocking_paths.iter().any(|path| matches!(
+    let subscription = tracker.subscribe(
+        AssetSetRequest::from_sources([id(3)]).with_expected_kind(product(3), NpakEntryKind::Image),
+    );
+    let status = tracker.poll(subscription, app.world()).unwrap();
+    assert!(status.blocking_paths().iter().any(|path| matches!(
         path.reason,
         AssetSetBlockingReason::KindMismatch {
             expected: NpakEntryKind::Image,
@@ -343,9 +316,7 @@ fn poll<'a>(
     subscription: u64,
     world: &nara_ecs::World,
 ) -> &'a nara_asset::AssetSetStatus {
-    tracker
-        .poll(subscription, world.resource(), world.resource())
-        .unwrap()
+    tracker.poll(subscription, world).unwrap()
 }
 
 #[test]
@@ -353,8 +324,8 @@ fn resident_bytes_only_satisfy_embedded_edges() {
     let mut app = app(Arc::new(AtomicU8::new(1)));
     let world = app.world_mut().unwrap();
     let mut tracker = AssetSetTracker::new();
-    let set = tracker.subscribe(AssetSetRequest::new([id(5)]));
-    assert_eq!(poll(&mut tracker, set, world).pending, [id(5)]);
+    let set = tracker.subscribe(AssetSetRequest::from_sources([id(5)]));
+    assert_eq!(poll(&mut tracker, set, world).pending_sources(), [id(5)]);
     load(world, 5);
     assert!(poll(&mut tracker, set, world).is_up_to_date());
     load(world, 6);
@@ -366,8 +337,8 @@ fn resident_bytes_only_satisfy_embedded_edges() {
             AssetDependencyKind::Preload,
         )],
     );
-    let both = tracker.subscribe(AssetSetRequest::new([id(5), id(6)]));
-    assert_eq!(poll(&mut tracker, both, world).pending, [id(2)]);
+    let both = tracker.subscribe(AssetSetRequest::from_sources([id(5), id(6)]));
+    assert_eq!(poll(&mut tracker, both, world).pending_sources(), [id(2)]);
     load(world, 2);
     assert!(poll(&mut tracker, both, world).is_up_to_date());
 }
@@ -391,9 +362,9 @@ fn remount_requires_republication_of_every_typed_member() {
         )],
     );
     let mut tracker = AssetSetTracker::new();
-    let request = AssetSetRequest::new([id(1)]).with_source_generation(generation);
+    let request = AssetSetRequest::from_sources([id(1)]).with_source_generation(generation);
     let set = tracker.subscribe(request);
-    assert_eq!(poll(&mut tracker, set, world).pending, [id(2)]);
+    assert_eq!(poll(&mut tracker, set, world).pending_sources(), [id(2)]);
     reload_asset_product_sync::<u8>(world, product(2)).unwrap();
     assert!(poll(&mut tracker, set, world).is_up_to_date());
 }
@@ -404,13 +375,15 @@ fn empty_set_waits_for_the_requested_mount() {
     let world = app.world();
     let generation = world.resource::<AssetServer>().runtime_source_generation();
     let mut tracker = AssetSetTracker::new();
-    let future = tracker.subscribe(AssetSetRequest::new([]).with_source_generation(generation + 1));
+    let future =
+        tracker.subscribe(AssetSetRequest::from_sources([]).with_source_generation(generation + 1));
     let status = poll(&mut tracker, future, world);
     assert_eq!(status.latest_attempt, AssetSetAttempt::Pending);
     assert!(!status.is_usable());
     assert!(tracker.lease(future).is_none());
 
-    let current = tracker.subscribe(AssetSetRequest::new([]).with_source_generation(generation));
+    let current =
+        tracker.subscribe(AssetSetRequest::from_sources([]).with_source_generation(generation));
     assert!(poll(&mut tracker, current, world).is_up_to_date());
     assert!(tracker.lease(current).unwrap().products.is_empty());
 }
@@ -423,7 +396,7 @@ fn removal_and_republication_between_polls_end_the_old_lease() {
     let handle = load_asset_product_sync::<u8>(world, product(1)).unwrap();
     load(world, 3);
     let mut tracker = AssetSetTracker::new();
-    let set = tracker.subscribe(AssetSetRequest::new([id(1), id(3)]));
+    let set = tracker.subscribe(AssetSetRequest::from_sources([id(1), id(3)]));
     let first = poll(&mut tracker, set, world).usable_revision.unwrap();
 
     let mut removal = nara_asset::AssetBatch::default();
@@ -437,7 +410,7 @@ fn removal_and_republication_between_polls_end_the_old_lease() {
 
     let status = poll(&mut tracker, set, world);
     assert_eq!(status.latest_attempt, AssetSetAttempt::Failed);
-    assert_eq!(status.failed, [id(3)]);
+    assert_eq!(status.failed_products(), [product(3)]);
     assert!(!status.is_usable());
     assert!(tracker.lease(set).is_none());
 
@@ -452,7 +425,7 @@ fn explicit_removal_releases_the_lease_without_reusing_its_revision() {
     let world = app.world_mut().unwrap();
     let handle = load_asset_product_sync::<u8>(world, product(1)).unwrap();
     let mut tracker = AssetSetTracker::new();
-    let set = tracker.subscribe(AssetSetRequest::new([id(1)]));
+    let set = tracker.subscribe(AssetSetRequest::from_sources([id(1)]));
     let first = poll(&mut tracker, set, world).usable_revision.unwrap();
     let mut batch = nara_asset::AssetBatch::default();
     batch.stage(handle, None);
@@ -460,7 +433,7 @@ fn explicit_removal_releases_the_lease_without_reusing_its_revision() {
     let status = poll(&mut tracker, set, world);
     assert!(!status.is_usable());
     assert_eq!(
-        status.blocking_paths[0].reason,
+        status.blocking_paths()[0].reason,
         AssetSetBlockingReason::MissingProduct
     );
     assert!(tracker.lease(set).is_none());
@@ -484,15 +457,129 @@ fn required_kind_constraints_merge_by_exact_product() {
         .resource_mut::<AssetServer>()
         .set_dependencies(product(1), [edge(auxiliary, NpakEntryKind::Raw)]);
     let mut tracker = AssetSetTracker::new();
-    let set = tracker
-        .subscribe(AssetSetRequest::new([id(1)]).with_expected_kind(id(2), NpakEntryKind::Image));
+    let set = tracker.subscribe(
+        AssetSetRequest::from_sources([id(1)]).with_expected_kind(product(2), NpakEntryKind::Image),
+    );
     assert!(poll(&mut tracker, set, world).is_up_to_date());
     world
         .resource_mut::<AssetServer>()
         .set_dependencies(product(2), [edge(auxiliary, NpakEntryKind::Image)]);
-    let both = tracker.subscribe(AssetSetRequest::new([id(1), id(2)]));
+    let both = tracker.subscribe(AssetSetRequest::from_sources([id(1), id(2)]));
     assert!(matches!(
-        poll(&mut tracker, both, world).blocking_paths[0].reason,
+        poll(&mut tracker, both, world).blocking_paths()[0].reason,
         AssetSetBlockingReason::ConflictingKinds { .. }
     ));
+}
+
+fn secondary(name: &str) -> AssetProductRef {
+    AssetProductRef::named(id(7), name).unwrap()
+}
+
+#[test]
+fn siblings_keep_exact_roots_paths_and_pins() {
+    let stage = Arc::new(AtomicU8::new(2));
+    let mut app = app(stage.clone());
+    let world = app.world_mut().unwrap();
+    let [ready, failed, cold, pending] = ["ready", "failed", "cold", "pending"].map(secondary);
+    load_asset_product_sync::<u8>(world, ready).unwrap();
+    assert!(load_asset_product_sync::<u8>(world, failed).is_err());
+    stage.store(0, Ordering::Release);
+    assert!(matches!(
+        load_asset_product_sync::<u8>(world, cold),
+        Err(AssetLoadError::NotResident { .. })
+    ));
+    world.resource_mut::<AssetServer>().set_dependencies(
+        ready,
+        [AssetDependencyEdge::new(
+            failed,
+            None,
+            AssetDependencyKind::Hard,
+        )],
+    );
+    let mut tracker = AssetSetTracker::new();
+    let set = tracker.subscribe(AssetSetRequest::from_products([
+        ready, cold, pending, ready,
+    ]));
+    let status = poll(&mut tracker, set, world);
+    assert_eq!(status.failed_products(), [failed]);
+    assert_eq!(status.pending_sources(), [id(7)]);
+    let mut waiting = [pending, cold];
+    waiting.sort();
+    assert_eq!(status.pending_products(), waiting);
+    assert!(
+        status
+            .blocking_paths()
+            .iter()
+            .any(|path| path.chain == [ready, failed]
+                && matches!(path.reason, AssetSetBlockingReason::Failed { .. }))
+    );
+    assert!(
+        status
+            .blocking_paths()
+            .iter()
+            .any(|path| path.chain == [cold]
+                && matches!(path.reason, AssetSetBlockingReason::MissingSegment { .. }))
+    );
+    stage.store(1, Ordering::Release);
+    for product in [failed, cold, pending] {
+        reload_asset_product_sync::<u8>(world, product).unwrap();
+    }
+    assert!(poll(&mut tracker, set, world).is_up_to_date());
+    let mut products = [ready, failed, cold, pending];
+    products.sort();
+    assert_eq!(tracker.lease(set).unwrap().products, products);
+}
+
+#[test]
+fn known_kind_mismatches_win_over_unknown_and_cold_residency() {
+    let mut app = app(Arc::new(AtomicU8::new(0)));
+    let world = app.world_mut().unwrap();
+    let unknown = secondary("unknown");
+    let cold = secondary("cold");
+    load_asset_product_sync::<u8>(world, unknown).unwrap();
+    assert!(load_asset_product_sync::<u8>(world, cold).is_err());
+    for reference in [unknown, cold] {
+        let mut tracker = AssetSetTracker::new();
+        let set = tracker.subscribe(
+            AssetSetRequest::from_products([reference])
+                .with_expected_kind(reference, NpakEntryKind::Image),
+        );
+        let status = poll(&mut tracker, set, world);
+        assert_eq!(status.failed_products(), [reference]);
+        assert_eq!(
+            status.blocking_paths()[0].reason,
+            AssetSetBlockingReason::KindMismatch {
+                expected: NpakEntryKind::Image,
+                actual: NpakEntryKind::Raw,
+            }
+        );
+        assert!(!status.is_usable());
+    }
+}
+
+#[test]
+fn direct_removal_and_unpublished_replacement_invalidate_the_lease() {
+    let mut app = app(Arc::new(AtomicU8::new(1)));
+    let world = app.world_mut().unwrap();
+    let product = secondary("ready");
+    let handle = load_asset_product_sync::<u8>(world, product).unwrap();
+    let mut tracker = AssetSetTracker::new();
+    let set = tracker.subscribe(AssetSetRequest::from_products([product]));
+    let initial = poll(&mut tracker, set, world).usable_revision.unwrap();
+    world.resource_mut::<Assets<u8>>().remove(handle);
+    assert!(!poll(&mut tracker, set, world).is_usable());
+    assert!(tracker.lease(set).is_none());
+    assert_eq!(
+        world
+            .resource::<AssetServer>()
+            .leases()
+            .lease_count(product),
+        0
+    );
+    world.resource_mut::<Assets<u8>>().insert(handle, 4);
+    assert!(!poll(&mut tracker, set, world).is_usable());
+    reload_asset_product_sync::<u8>(world, product).unwrap();
+    assert!(poll(&mut tracker, set, world).usable_revision.unwrap() > initial);
+    world.resource_mut::<Assets<u8>>().insert(handle, 5);
+    assert!(!poll(&mut tracker, set, world).is_usable());
 }
