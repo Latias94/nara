@@ -1,11 +1,8 @@
 use super::{Gizmo3d, GizmoDelta3d};
-use crate::{DocumentWorkspace, viewport_common::GestureTarget};
-use crate::{
-    EditorSession,
-    viewport_common::{GizmoSession, GizmoTransformError},
+use crate::viewport_common::{
+    GestureTarget, GizmoSession, GizmoTransformError, impl_gizmo_selection,
 };
-use nara_core::DocumentId;
-use nara_core::{Affine3A, EntityUuid, Mat3, Quat, Vec3};
+use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_dev_protocol::gizmo::GizmoMode3d;
 use nara_scene::spatial::Transform3d;
 use std::f64::consts::TAU;
@@ -18,75 +15,16 @@ pub struct GizmoSelection3d {
     gesture: GizmoSession<Transform3d, Affine3A>,
 }
 
+impl_gizmo_selection!(
+    GizmoSelection3d,
+    Gizmo3d,
+    GizmoDelta3d,
+    Affine3A,
+    finite_transform,
+    invertible_parent
+);
+
 impl GizmoSelection3d {
-    /// Starts a gesture on the selected hierarchy roots. Selected descendants follow their
-    /// edited ancestor once. `parent_world` looks up the captured world affine of each root's
-    /// immediate parent by that parent's UUID, including transform pass-through nodes.
-    /// Parent affines from a runtime scene can be read with `GlobalTransform3d::affine`.
-    /// An empty selection returns `None` and leaves the session idle.
-    pub fn begin(
-        session: &mut EditorSession,
-        gizmo: Gizmo3d,
-        parent_world: impl Fn(EntityUuid) -> Option<Affine3A>,
-    ) -> Result<Option<Self>, GizmoTransformError> {
-        Ok(
-            GizmoSession::begin(session, parent_world, finite_transform, invertible_parent)?
-                .map(|gesture| Self { gizmo, gesture }),
-        )
-    }
-
-    pub fn begin_in_workspace(
-        documents: &mut DocumentWorkspace,
-        id: DocumentId,
-        gizmo: Gizmo3d,
-        parent_world: impl Fn(EntityUuid) -> Option<Affine3A>,
-    ) -> Result<Option<Self>, GizmoTransformError> {
-        Ok(GizmoSession::begin(
-            &mut (documents, id),
-            parent_world,
-            finite_transform,
-            invertible_parent,
-        )?
-        .map(|gesture| Self { gizmo, gesture }))
-    }
-
-    pub fn apply_in_workspace(
-        &mut self,
-        documents: &mut DocumentWorkspace,
-        id: DocumentId,
-        delta: GizmoDelta3d,
-    ) -> Result<bool, GizmoTransformError> {
-        self.sample(&mut (documents, id), delta)
-    }
-
-    pub fn finish_in_workspace(
-        self,
-        documents: &mut DocumentWorkspace,
-        id: DocumentId,
-        commit: bool,
-    ) -> Result<bool, GizmoTransformError> {
-        Ok(self.gesture.finish_in_workspace(documents, id, commit)?)
-    }
-
-    #[must_use]
-    pub const fn gizmo(&self) -> Gizmo3d {
-        self.gizmo
-    }
-
-    /// Applies a cumulative delta against the press snapshot. The captured inverse parent
-    /// affine maps world motion to each local translation. Rotation and scale work about the
-    /// shared pivot. Local scaling about a single origin preserves the exact authored pose.
-    /// Axis scales that require a sheared local pose are rejected. For rotations the fit keeps the
-    /// first transformed axis and the perpendicular components of the others in X, Y, Z order.
-    /// Axes with zero authored scale are considered last. The fit preserves the translation
-    /// and the starting scale signs, and stores the representable rotation and diagonal scale.
-    pub fn apply(
-        &mut self,
-        session: &mut EditorSession,
-        delta: GizmoDelta3d,
-    ) -> Result<bool, GizmoTransformError> {
-        self.sample(session, delta)
-    }
     fn sample(
         &mut self,
         session: &mut impl GestureTarget,
@@ -231,15 +169,6 @@ impl GizmoSelection3d {
                 }
                 Ok(transform)
             })
-    }
-
-    /// Publish at most one undo entry, restoring original records on a net-zero drag.
-    pub fn commit(self, session: &mut EditorSession) -> bool {
-        self.gesture.commit(session)
-    }
-
-    pub fn cancel(self, session: &mut EditorSession) -> bool {
-        self.gesture.cancel(session)
     }
 }
 

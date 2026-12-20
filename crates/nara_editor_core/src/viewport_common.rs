@@ -264,3 +264,61 @@ impl<T: Schema + Copy + Default + PartialEq, A: Copy + Default> GizmoSession<T, 
         session.cancel_gesture(self.lease.gesture())
     }
 }
+
+macro_rules! impl_gizmo_selection {
+    ($name:ident, $gizmo:ty, $delta:ty, $affine:ty, $finite:ident, $invertible:ident) => {
+        impl $name {
+            pub fn begin(
+                session: &mut crate::EditorSession,
+                gizmo: $gizmo,
+                parent_world: impl Fn(nara_core::EntityUuid) -> Option<$affine>,
+            ) -> Result<Option<Self>, crate::viewport_common::GizmoTransformError> {
+                Ok(crate::viewport_common::GizmoSession::begin(
+                    session, parent_world, $finite, $invertible,
+                )?.map(|gesture| Self { gizmo, gesture }))
+            }
+            pub fn begin_in_workspace(
+                documents: &mut crate::DocumentWorkspace,
+                id: nara_core::DocumentId,
+                gizmo: $gizmo,
+                parent_world: impl Fn(nara_core::EntityUuid) -> Option<$affine>,
+            ) -> Result<Option<Self>, crate::viewport_common::GizmoTransformError> {
+                Ok(crate::viewport_common::GizmoSession::begin(
+                    &mut (documents, id), parent_world, $finite, $invertible,
+                )?.map(|gesture| Self { gizmo, gesture }))
+            }
+            pub fn apply_in_workspace(
+                &mut self,
+                documents: &mut crate::DocumentWorkspace,
+                id: nara_core::DocumentId,
+                delta: $delta,
+            ) -> Result<bool, crate::viewport_common::GizmoTransformError> {
+                self.sample(&mut (documents, id), delta)
+            }
+            pub fn finish_in_workspace(
+                self,
+                documents: &mut crate::DocumentWorkspace,
+                id: nara_core::DocumentId,
+                commit: bool,
+            ) -> Result<bool, crate::viewport_common::GizmoTransformError> {
+                Ok(self.gesture.finish_in_workspace(documents, id, commit)?)
+            }
+            #[must_use]
+            pub const fn gizmo(&self) -> $gizmo { self.gizmo }
+            pub fn apply(
+                &mut self,
+                session: &mut crate::EditorSession,
+                delta: $delta,
+            ) -> Result<bool, crate::viewport_common::GizmoTransformError> {
+                self.sample(session, delta)
+            }
+            pub fn commit(self, session: &mut crate::EditorSession) -> bool {
+                self.gesture.commit(session)
+            }
+            pub fn cancel(self, session: &mut crate::EditorSession) -> bool {
+                self.gesture.cancel(session)
+            }
+        }
+    };
+}
+pub(crate) use impl_gizmo_selection;

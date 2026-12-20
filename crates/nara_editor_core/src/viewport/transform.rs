@@ -1,11 +1,8 @@
 use super::{Gizmo2D, GizmoDelta2D};
-use crate::{DocumentWorkspace, viewport_common::GestureTarget};
-use crate::{
-    EditorSession,
-    viewport_common::{GizmoSession, GizmoTransformError},
+use crate::viewport_common::{
+    GestureTarget, GizmoSession, GizmoTransformError, impl_gizmo_selection,
 };
-use nara_core::DocumentId;
-use nara_core::{Affine2, EntityUuid, Vec2};
+use nara_core::{Affine2, Vec2};
 use nara_scene::spatial::Transform2d;
 
 /// The selection and authored transforms held by one active editor gesture.
@@ -16,72 +13,16 @@ pub struct GizmoSelection2D {
     gesture: GizmoSession<Transform2d, Affine2>,
 }
 
+impl_gizmo_selection!(
+    GizmoSelection2D,
+    Gizmo2D,
+    GizmoDelta2D,
+    Affine2,
+    finite_transform,
+    invertible_parent
+);
+
 impl GizmoSelection2D {
-    /// Starts a gesture on the selected hierarchy roots. Selected descendants follow their
-    /// edited ancestor once. `parent_world` looks up the captured world affine of each root's
-    /// immediate parent by that parent's UUID, including transform pass-through nodes.
-    /// Parent affines from a runtime scene can be read with `GlobalTransform2d::affine`.
-    /// An empty selection returns `None` and leaves the session idle.
-    pub fn begin(
-        session: &mut EditorSession,
-        gizmo: Gizmo2D,
-        parent_world: impl Fn(EntityUuid) -> Option<Affine2>,
-    ) -> Result<Option<Self>, GizmoTransformError> {
-        Ok(
-            GizmoSession::begin(session, parent_world, finite_transform, invertible_parent)?
-                .map(|gesture| Self { gizmo, gesture }),
-        )
-    }
-
-    pub fn begin_in_workspace(
-        documents: &mut DocumentWorkspace,
-        id: DocumentId,
-        gizmo: Gizmo2D,
-        parent_world: impl Fn(EntityUuid) -> Option<Affine2>,
-    ) -> Result<Option<Self>, GizmoTransformError> {
-        Ok(GizmoSession::begin(
-            &mut (documents, id),
-            parent_world,
-            finite_transform,
-            invertible_parent,
-        )?
-        .map(|gesture| Self { gizmo, gesture }))
-    }
-
-    pub fn apply_in_workspace(
-        &mut self,
-        documents: &mut DocumentWorkspace,
-        id: DocumentId,
-        delta: GizmoDelta2D,
-    ) -> Result<bool, GizmoTransformError> {
-        self.sample(&mut (documents, id), delta)
-    }
-
-    pub fn finish_in_workspace(
-        self,
-        documents: &mut DocumentWorkspace,
-        id: DocumentId,
-        commit: bool,
-    ) -> Result<bool, GizmoTransformError> {
-        Ok(self.gesture.finish_in_workspace(documents, id, commit)?)
-    }
-
-    #[must_use]
-    pub const fn gizmo(&self) -> Gizmo2D {
-        self.gizmo
-    }
-
-    /// Applies a world-space delta about the captured pivot. Rotation and scale also transform
-    /// each entity basis. If the result contains local shear, keep the transformed X axis and
-    /// the signed perpendicular component of the Y axis, which fit the authored TRS format.
-    pub fn apply(
-        &mut self,
-        session: &mut EditorSession,
-        delta: GizmoDelta2D,
-    ) -> Result<bool, GizmoTransformError> {
-        self.sample(session, delta)
-    }
-
     fn sample(
         &mut self,
         session: &mut impl GestureTarget,
@@ -135,15 +76,6 @@ impl GizmoSelection2D {
             }
             Ok(transform)
         })
-    }
-
-    /// Publish at most one undo entry, restoring original records on a net-zero drag.
-    pub fn commit(self, session: &mut EditorSession) -> bool {
-        self.gesture.commit(session)
-    }
-
-    pub fn cancel(self, session: &mut EditorSession) -> bool {
-        self.gesture.cancel(session)
     }
 }
 

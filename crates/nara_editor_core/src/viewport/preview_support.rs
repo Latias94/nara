@@ -58,267 +58,75 @@ pub struct Preview2dSupportReport {
 const UNKNOWN_2D_REASON: &str =
     "Not listed in the 2D editor preview capability manifest; evaluated in Play or project runtime";
 
-const PREVIEW_2D_CAPABILITIES: &[Preview2dCapability] = &[
-    // Live 2D preview ECS hydration.
-    Preview2dCapability {
-        component_id: Transform2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "2D local transform propagated into preview world space",
-    },
-    Preview2dCapability {
-        component_id: Visibility::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "Hierarchy visibility propagated into the 2D preview",
-    },
-    Preview2dCapability {
-        component_id: SpriteSource::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "Hydrated to preview Sprite with orientation, nine-slice, blend mode, normal map/scale, and 2D material",
-    },
-    Preview2dCapability {
-        component_id: TilemapSource::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "Hydrated to preview Tilemap across native .tileset.ron, Tiled, and LDtk tileset products",
-    },
-    Preview2dCapability {
-        component_id: PointLight2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "Installed as a live 2D point light in the preview lighting pass",
-    },
-    Preview2dCapability {
-        component_id: SpotLight2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "Installed as a live 2D spot light in the preview lighting pass",
-    },
-    Preview2dCapability {
-        component_id: LightOccluder2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "Installed as a live 2D shadow occluder in the preview lighting pass",
-    },
-    Preview2dCapability {
-        component_id: LightOccluderShape2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "Installed as a live 2D rectangle or polygon shadow occluder shape",
-    },
-    Preview2dCapability {
-        component_id: LightShadow2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "Installed as live 2D light shadow settings",
-    },
-    Preview2dCapability {
-        component_id: Unlit2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "Installed as a live unlit marker exempting the entity from 2D illumination",
-    },
-    Preview2dCapability {
-        component_id: Lighting2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::Supported,
-        reason: "Synced as ambient 2D illumination onto the 2D preview camera",
-    },
-    // Editor overlays and interactive scrubbing tools.
-    Preview2dCapability {
-        component_id: ColliderSource::COMPONENT_ID,
-        support: Preview2dSupportLevel::OverlayOnly,
-        reason: "Drawn as a 2D collider wireframe overlay; physics simulation runs in Play",
-    },
-    Preview2dCapability {
-        component_id: AnimationSource::COMPONENT_ID,
-        support: Preview2dSupportLevel::OverlayOnly,
-        reason: "Scrubbed through the Animation timeline preview; runtime playback runs in Play",
-    },
-    // Intentionally Play-only 2D components (authored, saved, and cooked, not simulated in static 2D preview).
-    Preview2dCapability {
-        component_id: Camera2dSource::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D preview uses the editor viewport camera; runtime camera routing runs in Play",
-    },
-    Preview2dCapability {
-        component_id: SpriteAnimatorSource::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "Flipbook clip playback is not ticked in the static 2D scene viewport; preview in Flipbook editor or Play",
-    },
-    Preview2dCapability {
-        component_id: ParticleEmitter2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "CPU 2D particle simulation is paused in the static 2D viewport; runs in Play",
-    },
-    Preview2dCapability {
-        component_id: GpuParticleEmitter2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "GPU 2D particle simulation is paused in the static 2D viewport; runs in Play",
-    },
-    Preview2dCapability {
-        component_id: Trail2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D motion trails require continuous runtime motion; runs in Play",
-    },
-    Preview2dCapability {
-        component_id: Mesh2dSource::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "Custom 2D mesh hydration is not wired in the static 2D scene viewport; runs in Play",
-    },
-    Preview2dCapability {
-        component_id: MultiMesh2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "MultiMesh2d instancing is driven by runtime game code; runs in Play",
-    },
-    Preview2dCapability {
-        component_id: Skeleton2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D skeletal rigging and pose evaluation run in Play",
-    },
-    Preview2dCapability {
-        component_id: Bone2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D skeleton bone hierarchy evaluation runs in Play",
-    },
-    Preview2dCapability {
-        component_id: MeshSkin2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D mesh skinning deformation runs in Play",
-    },
-    Preview2dCapability {
-        component_id: CanvasGroup2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "Offscreen 2D canvas group compositing is evaluated in Play",
-    },
-    Preview2dCapability {
-        component_id: ClipMask2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D clip mask compositing is evaluated in Play",
-    },
-    Preview2dCapability {
-        component_id: SpriteMask2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D sprite mask rendering is evaluated in Play",
-    },
-    Preview2dCapability {
-        component_id: SpriteMaskReceiver2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D sprite mask receiver filtering is evaluated in Play",
-    },
-    Preview2dCapability {
-        component_id: BackBufferCopy2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D back-buffer copy effects are evaluated in Play",
-    },
-    Preview2dCapability {
-        component_id: BackBufferSprite2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D back-buffer sprite sampling is evaluated in Play",
-    },
-    Preview2dCapability {
-        component_id: ParallaxLayer2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D parallax camera offset is evaluated in Play",
-    },
-    Preview2dCapability {
-        component_id: Pickable2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "Runtime 2D picking policy applies in Play; editor uses viewport selection",
-    },
-    Preview2dCapability {
-        component_id: RenderLayers::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "Multi-camera render-layer filtering is evaluated in Play",
-    },
-    Preview2dCapability {
-        component_id: Spline2d::COMPONENT_ID,
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D spline path evaluation is driven by runtime consumers in Play",
-    },
-    // External 2D gameplay/physics/camera-rig components.
-    Preview2dCapability {
-        component_id: "nara.RigidBody2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D rigid-body physics simulation runs in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.Sensor2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D physics sensor overlap queries run in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.OneWayCollider2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "One-way platform contact filtering runs in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.PhysicsArea2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D physics area triggers run in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.Velocity2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D rigid-body velocity integration runs in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.PhysicsMaterial2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D contact friction and restitution run in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.Damping2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D linear and angular damping run in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.GravityScale2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D gravity scaling runs in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.LockedAxes2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D physics axis locks run in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.MassProperties2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D physics mass properties run in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.Dominance2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D physics dominance groups run in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.Ccd2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D continuous collision detection runs in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.CameraRig2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D camera rig follow and damping run in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.VirtualCamera2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "Virtual 2D camera blending runs in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.CameraBrain2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D camera brain switching runs in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.CameraBounds2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D camera bounds clamping runs in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.CameraFraming2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D camera framing runs in Play",
-    },
-    Preview2dCapability {
-        component_id: "nara.CameraShake2d",
-        support: Preview2dSupportLevel::PlayOnly,
-        reason: "2D camera shake runs in Play",
-    },
-];
+macro_rules! preview_2d_table {
+    ($($support:ident => [$($id:expr => $reason:expr),* $(,)?]),* $(,)?) => {
+        &[$($(Preview2dCapability {
+            component_id: $id,
+            support: Preview2dSupportLevel::$support,
+            reason: $reason,
+        },)*)*]
+    };
+}
+
+const PREVIEW_2D_CAPABILITIES: &[Preview2dCapability] = preview_2d_table! {
+    Supported => [
+        Transform2d::COMPONENT_ID => "2D local transform propagated into preview world space",
+        Visibility::COMPONENT_ID => "Hierarchy visibility propagated into the 2D preview",
+        SpriteSource::COMPONENT_ID => "Hydrated to preview Sprite with orientation, nine-slice, blend mode, normal map/scale, and 2D material",
+        TilemapSource::COMPONENT_ID => "Hydrated to preview Tilemap across native .tileset.ron, Tiled, and LDtk tileset products",
+        PointLight2d::COMPONENT_ID => "Installed as a live 2D point light in the preview lighting pass",
+        SpotLight2d::COMPONENT_ID => "Installed as a live 2D spot light in the preview lighting pass",
+        LightOccluder2d::COMPONENT_ID => "Installed as a live 2D shadow occluder in the preview lighting pass",
+        LightOccluderShape2d::COMPONENT_ID => "Installed as a live 2D rectangle or polygon shadow occluder shape",
+        LightShadow2d::COMPONENT_ID => "Installed as live 2D light shadow settings",
+        Unlit2d::COMPONENT_ID => "Installed as a live unlit marker exempting the entity from 2D illumination",
+        Lighting2d::COMPONENT_ID => "Synced as ambient 2D illumination onto the 2D preview camera",
+    ],
+    OverlayOnly => [
+        ColliderSource::COMPONENT_ID => "Drawn as a 2D collider wireframe overlay; physics simulation runs in Play",
+        AnimationSource::COMPONENT_ID => "Scrubbed through the Animation timeline preview; runtime playback runs in Play",
+    ],
+    PlayOnly => [
+        Camera2dSource::COMPONENT_ID => "2D preview uses the editor viewport camera; runtime camera routing runs in Play",
+        SpriteAnimatorSource::COMPONENT_ID => "Flipbook clip playback is not ticked in the static 2D scene viewport; preview in Flipbook editor or Play",
+        ParticleEmitter2d::COMPONENT_ID => "CPU 2D particle simulation is paused in the static 2D viewport; runs in Play",
+        GpuParticleEmitter2d::COMPONENT_ID => "GPU 2D particle simulation is paused in the static 2D viewport; runs in Play",
+        Trail2d::COMPONENT_ID => "2D motion trails require continuous runtime motion; runs in Play",
+        Mesh2dSource::COMPONENT_ID => "Custom 2D mesh hydration is not wired in the static 2D scene viewport; runs in Play",
+        MultiMesh2d::COMPONENT_ID => "MultiMesh2d instancing is driven by runtime game code; runs in Play",
+        Skeleton2d::COMPONENT_ID => "2D skeletal rigging and pose evaluation run in Play",
+        Bone2d::COMPONENT_ID => "2D skeleton bone hierarchy evaluation runs in Play",
+        MeshSkin2d::COMPONENT_ID => "2D mesh skinning deformation runs in Play",
+        CanvasGroup2d::COMPONENT_ID => "Offscreen 2D canvas group compositing is evaluated in Play",
+        ClipMask2d::COMPONENT_ID => "2D clip mask compositing is evaluated in Play",
+        SpriteMask2d::COMPONENT_ID => "2D sprite mask rendering is evaluated in Play",
+        SpriteMaskReceiver2d::COMPONENT_ID => "2D sprite mask receiver filtering is evaluated in Play",
+        BackBufferCopy2d::COMPONENT_ID => "2D back-buffer copy effects are evaluated in Play",
+        BackBufferSprite2d::COMPONENT_ID => "2D back-buffer sprite sampling is evaluated in Play",
+        ParallaxLayer2d::COMPONENT_ID => "2D parallax camera offset is evaluated in Play",
+        Pickable2d::COMPONENT_ID => "Runtime 2D picking policy applies in Play; editor uses viewport selection",
+        RenderLayers::COMPONENT_ID => "Multi-camera render-layer filtering is evaluated in Play",
+        Spline2d::COMPONENT_ID => "2D spline path evaluation is driven by runtime consumers in Play",
+        "nara.RigidBody2d" => "2D rigid-body physics simulation runs in Play",
+        "nara.Sensor2d" => "2D physics sensor overlap queries run in Play",
+        "nara.OneWayCollider2d" => "One-way platform contact filtering runs in Play",
+        "nara.PhysicsArea2d" => "2D physics area triggers run in Play",
+        "nara.Velocity2d" => "2D rigid-body velocity integration runs in Play",
+        "nara.PhysicsMaterial2d" => "2D contact friction and restitution run in Play",
+        "nara.Damping2d" => "2D linear and angular damping run in Play",
+        "nara.GravityScale2d" => "2D gravity scaling runs in Play",
+        "nara.LockedAxes2d" => "2D physics axis locks run in Play",
+        "nara.MassProperties2d" => "2D physics mass properties run in Play",
+        "nara.Dominance2d" => "2D physics dominance groups run in Play",
+        "nara.Ccd2d" => "2D continuous collision detection runs in Play",
+        "nara.CameraRig2d" => "2D camera rig follow and damping run in Play",
+        "nara.VirtualCamera2d" => "Virtual 2D camera blending runs in Play",
+        "nara.CameraBrain2d" => "2D camera brain switching runs in Play",
+        "nara.CameraBounds2d" => "2D camera bounds clamping runs in Play",
+        "nara.CameraFraming2d" => "2D camera framing runs in Play",
+        "nara.CameraShake2d" => "2D camera shake runs in Play",
+    ],
+};
 
 /// Returns the canonical static capability manifest for the 2D editor scene preview.
 #[must_use]
@@ -355,34 +163,27 @@ impl Preview2dSupportReport {
         for entity in &document.entities {
             for component_id in entity.components.keys() {
                 let id = component_id.as_str();
-                if let Some(capability) = preview_2d_capability(id) {
-                    match capability.support {
+                let play_only = match preview_2d_capability(id) {
+                    Some(cap) => match cap.support {
                         Preview2dSupportLevel::Supported => {
                             supported.insert(id.to_owned());
+                            None
                         }
                         Preview2dSupportLevel::OverlayOnly => {
                             overlay.insert(id.to_owned());
+                            None
                         }
-                        Preview2dSupportLevel::PlayOnly => {
-                            unsupported
-                                .entry(id.to_owned())
-                                .or_insert_with(|| {
-                                    (capability.support, capability.reason.to_owned(), Vec::new())
-                                })
-                                .2
-                                .push(entity.id);
-                        }
+                        Preview2dSupportLevel::PlayOnly => Some((cap.support, cap.reason)),
+                    },
+                    None if is_2d_component_candidate(id) => {
+                        Some((Preview2dSupportLevel::PlayOnly, UNKNOWN_2D_REASON))
                     }
-                } else if is_2d_component_candidate(id) {
+                    None => None,
+                };
+                if let Some((support, reason)) = play_only {
                     unsupported
                         .entry(id.to_owned())
-                        .or_insert_with(|| {
-                            (
-                                Preview2dSupportLevel::PlayOnly,
-                                UNKNOWN_2D_REASON.to_owned(),
-                                Vec::new(),
-                            )
-                        })
+                        .or_insert_with(|| (support, reason.to_owned(), Vec::new()))
                         .2
                         .push(entity.id);
                 }

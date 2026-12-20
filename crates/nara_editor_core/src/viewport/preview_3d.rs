@@ -117,19 +117,15 @@ impl Preview3dCameraStatus {
     pub fn summary(&self) -> String {
         match self {
             Self::AuthoredEntity { name, order, .. } => {
-                if name.trim().is_empty() {
-                    format!("Camera3dSource (order {order})")
+                let label = if name.trim().is_empty() {
+                    "Camera3dSource"
                 } else {
-                    format!("{name} (order {order})")
-                }
+                    name
+                };
+                format!("{label} (order {order})")
             }
-            Self::ModelEmbedded { name, .. } => {
-                if name.trim().is_empty() {
-                    "Model camera".to_owned()
-                } else {
-                    format!("{name} (model)")
-                }
-            }
+            Self::ModelEmbedded { name, .. } if name.trim().is_empty() => "Model camera".to_owned(),
+            Self::ModelEmbedded { name, .. } => format!("{name} (model)"),
             Self::NoAuthoredCamera { reason } => format!("No authored camera ({reason})"),
         }
     }
@@ -195,7 +191,7 @@ pub struct Preview3dLiveObservations {
 }
 
 /// Structured audit report comparing the 3D editor viewport against authored runtime expectations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Preview3dParityReport {
     pub view_mode: Preview3dViewMode,
     pub quality_tier: RenderQualityTier,
@@ -212,555 +208,133 @@ pub struct Preview3dParityReport {
     pub missing_products: Vec<Preview3dMissingProduct>,
 }
 
-impl Default for Preview3dParityReport {
-    fn default() -> Self {
-        Self {
-            view_mode: Preview3dViewMode::Studio,
-            quality_tier: RenderQualityTier::default(),
-            camera: Preview3dCameraStatus::default(),
-            studio_fill_active: false,
-            authored_light_count: 0,
-            model_light_count: 0,
-            authored_camera_count: 0,
-            model_camera_count: 0,
-            proxies: Vec::new(),
-            skipped_components: Vec::new(),
-            missing_products: Vec::new(),
-        }
-    }
-}
-
 const UNKNOWN_3D_REASON: &str =
     "Not listed in the 3D editor preview capability manifest; evaluated in Play or project runtime";
 const CUSTOM_SCRIPT_REASON: &str =
     "Custom or project component is not executed in the static 3D viewport; runs in Play";
 
-const PREVIEW_3D_CAPABILITIES: &[Preview3dCapability] = &[
-    // Live 3D preview ECS hydration.
-    Preview3dCapability {
-        component_id: Transform3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "3D local transform propagated into preview world space",
-    },
-    Preview3dCapability {
-        component_id: Visibility::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Hierarchy visibility propagated into the 3D preview",
-    },
-    Preview3dCapability {
-        component_id: MorphWeights3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Morph weights evaluated on instantiated preview meshes",
-    },
-    Preview3dCapability {
-        component_id: ModelScene3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Model scene hierarchy, meshes, materials, skinning, morphs, embedded lights, and cameras previewed live",
-    },
-    Preview3dCapability {
-        component_id: Mesh3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Standalone 3D mesh product rendered directly in the 3D preview",
-    },
-    Preview3dCapability {
-        component_id: StandardMaterial::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Authored PBR material applied to preview 3D meshes",
-    },
-    Preview3dCapability {
-        component_id: Camera3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Active authored camera pose, clear color, aspect ratio, and MSAA applied in Game Camera mode",
-    },
-    Preview3dCapability {
-        component_id: Projection3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Authored perspective FOV / orthographic height and clip planes applied in Game Camera mode",
-    },
-    Preview3dCapability {
-        component_id: DirectionalLight::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Installed as a live 3D directional light in the preview lighting pass",
-    },
-    Preview3dCapability {
-        component_id: PointLight::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Installed as a live 3D point light in the preview lighting pass",
-    },
-    Preview3dCapability {
-        component_id: SpotLight::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Installed as a live 3D spot light in the preview lighting pass",
-    },
-    Preview3dCapability {
-        component_id: AmbientLight::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Installed as live 3D ambient illumination in the preview lighting pass",
-    },
-    Preview3dCapability {
-        component_id: SkyboxSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Synced as preview skybox / gradient background",
-    },
-    Preview3dCapability {
-        component_id: ProceduralSky::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Synced as preview procedural sky gradient",
-    },
-    Preview3dCapability {
-        component_id: NotShadowCaster::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Shadow-caster exclusion synced onto preview meshes",
-    },
-    Preview3dCapability {
-        component_id: NotShadowReceiver::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Shadow-receiver exclusion synced onto preview meshes",
-    },
-    Preview3dCapability {
-        component_id: RenderLayers::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Render-layer mask synced onto preview meshes and Game Camera view",
-    },
-    Preview3dCapability {
-        component_id: Outline3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Selection outline mask supported by the 3D pass",
-    },
-    Preview3dCapability {
-        component_id: OutlineSettings3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "Selection outline settings managed by the 3D viewport",
-    },
-    Preview3dCapability {
-        component_id: GtaoSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::Supported,
-        reason: "GTAO ambient occlusion supported in the 3D pass",
-    },
-    // Editor proxies and overlays.
-    Preview3dCapability {
-        component_id: Collider3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::ProxyOrOverlay,
-        reason: "Shown as a 3D collider wireframe or clay proxy; physics simulation runs in Play",
-    },
-    // Intentionally Play-only / runtime-host 3D components.
-    Preview3dCapability {
-        component_id: ParticleEmitter3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "CPU 3D particle simulation is paused in the static 3D viewport; runs in Play",
-    },
-    Preview3dCapability {
-        component_id: GpuParticleEmitter3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "GPU 3D particle simulation is not registered in the static 3D viewport; runs in Play",
-    },
-    Preview3dCapability {
-        component_id: Trail3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D motion trails require continuous runtime motion; runs in Play",
-    },
-    Preview3dCapability {
-        component_id: Billboard3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D billboard hydration runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: Decal3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D decal projection runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: Fog3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Camera fog hydration runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: EnvironmentMapSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Environment IBL map hydration runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: EnvironmentSettings3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Environment IBL settings run in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: ReflectionProbe3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Reflection probe sampling runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: ReflectionCapture3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Reflection capture passes run in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: AreaLight3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Area light hydration runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: LightCookie3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Light cookie atlases run in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: Lightmap3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Baked lightmap binding runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: LightmapAtlas3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Baked lightmap atlas streaming runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: IrradianceProbe3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Irradiance probe sampling runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: SsilSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Screen-space indirect lighting (GI) pass is not registered in the static 3D viewport; runs in Play",
-    },
-    Preview3dCapability {
-        component_id: SscsSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Screen-space contact shadows pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: DdgiVolume3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "DDGI global illumination volume pass is not registered in the static 3D viewport; runs in Play",
-    },
-    Preview3dCapability {
-        component_id: GiDirtyRegion3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "GI dirty-region invalidation runs with DDGI in Play",
-    },
-    Preview3dCapability {
-        component_id: GiEmissiveProxy3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "GI emissive proxies run with DDGI in Play",
-    },
-    Preview3dCapability {
-        component_id: AmbientCubeGrid3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Ambient cube grid GI runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: HdrSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Camera HDR tone-mapping post-process runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: BloomSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Bloom post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: TaaSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Temporal anti-aliasing post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: SsrSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Screen-space reflections post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: DepthOfFieldSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Depth-of-field post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: MotionBlurSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Motion-blur post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: MotionVectors3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Motion-vector velocity rendering runs with temporal post-process in Play",
-    },
-    Preview3dCapability {
-        component_id: TemporalJitter3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Temporal jitter runs with TAA in Play",
-    },
-    Preview3dCapability {
-        component_id: FxaaSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "FXAA post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: ColorGradingSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Color-grading LUT post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: SharpenSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Sharpen post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: VignetteSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Vignette post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: ScreenFadeSettings::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Screen-fade post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: PainterlySettings3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Painterly stylized post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: InkCreaseSettings3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Ink-crease stylized post-process pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: AutoExposure3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Auto-exposure adaptation runs continuously in Play",
-    },
-    Preview3dCapability {
-        component_id: VolumetricFog3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Volumetric fog pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: FogVolume3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Local volumetric fog volumes run in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: AtmosphericSky3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Atmospheric scattering sky pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: DayNightCycle3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Day-night cycle progression runs in Play",
-    },
-    Preview3dCapability {
-        component_id: VolumetricClouds3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Volumetric clouds pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: CloudWeatherMap3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Cloud weather map runs with volumetric clouds in Play",
-    },
-    Preview3dCapability {
-        component_id: HeroCloudVolume3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Hero cloud volumes run with volumetric clouds in Play",
-    },
-    Preview3dCapability {
-        component_id: VolumetricGodrays3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Volumetric godrays pass runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: Water3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Water surface simulation and shading run in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: River3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "River hydrology mesh rendering runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: WaterFloater3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Water buoyancy simulation runs in Play",
-    },
-    Preview3dCapability {
-        component_id: WorldInteractor3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "World surface interactors run in Play",
-    },
-    Preview3dCapability {
-        component_id: Terrain3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Terrain streaming and clipmap rendering run in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: FoliageField3dSource::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Procedural foliage instancing runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: SurfaceAccumulation3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Weather surface accumulation runs in Play",
-    },
-    Preview3dCapability {
-        component_id: MultiMesh3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "MultiMesh3d instancing is driven by runtime game code; runs in Play",
-    },
-    Preview3dCapability {
-        component_id: LodGroup3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Manual LOD group switching runs in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: LodSettings3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Per-camera LOD bias settings run in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: MaterialInstanceData3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Per-instance custom shader parameters run in Play",
-    },
-    Preview3dCapability {
-        component_id: WorldUi3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "World-space 3D UI canvases render in the full runtime / Play host",
-    },
-    Preview3dCapability {
-        component_id: PortalRoom3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Portal room visibility culling runs in Play",
-    },
-    Preview3dCapability {
-        component_id: PortalLink3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Portal link visibility culling runs in Play",
-    },
-    Preview3dCapability {
-        component_id: Pickable3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Runtime 3D picking policy applies in Play; editor uses viewport selection",
-    },
-    Preview3dCapability {
-        component_id: Spline3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D spline path evaluation is driven by runtime consumers in Play",
-    },
-    Preview3dCapability {
-        component_id: WorldWind3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "World wind force fields run in Play",
-    },
-    Preview3dCapability {
-        component_id: RigidBody3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D rigid-body physics simulation runs in Play",
-    },
-    Preview3dCapability {
-        component_id: Sensor3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D physics sensor overlap queries run in Play",
-    },
-    Preview3dCapability {
-        component_id: AudioListener3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D spatial audio listening runs in Play",
-    },
-    Preview3dCapability {
-        component_id: SpatialAudio3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D spatial audio playback runs in Play",
-    },
-    Preview3dCapability {
-        component_id: AudioReverbZone3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D audio reverb zones run in Play",
-    },
-    Preview3dCapability {
-        component_id: AudioVelocity3d::COMPONENT_ID,
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D Doppler velocity tracking runs in Play",
-    },
-    // External 3D gameplay/physics/camera-rig/nav components.
-    Preview3dCapability {
-        component_id: "nara.CameraRig3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D camera rig follow and spring-arm damping run in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.VirtualCamera3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "Virtual 3D camera blending runs in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.CameraBrain3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D camera brain switching runs in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.CameraShake3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D camera shake impulses run in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.Velocity3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D rigid-body velocity integration runs in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.PhysicsMaterial3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D contact friction and restitution run in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.Damping3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D linear and angular damping run in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.GravityScale3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D gravity scaling runs in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.LockedAxes3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D physics axis locks run in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.MassProperties3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D physics mass properties run in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.Dominance3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D physics dominance groups run in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.Ccd3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D continuous collision detection runs in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.CharacterController3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D character controller kinematics run in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.NavAgent3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D navigation pathfinding and steering run in Play",
-    },
-    Preview3dCapability {
-        component_id: "nara.NavObstacle3d",
-        support: Preview3dSupportLevel::PlayOnly,
-        reason: "3D dynamic navigation obstacles run in Play",
-    },
-];
+macro_rules! preview_3d_table {
+    ($($support:ident => [$($id:expr => $reason:expr),* $(,)?]),* $(,)?) => {
+        &[$($(Preview3dCapability {
+            component_id: $id,
+            support: Preview3dSupportLevel::$support,
+            reason: $reason,
+        },)*)*]
+    };
+}
+
+const PREVIEW_3D_CAPABILITIES: &[Preview3dCapability] = preview_3d_table! {
+    Supported => [
+        Transform3d::COMPONENT_ID => "3D local transform propagated into preview world space",
+        Visibility::COMPONENT_ID => "Hierarchy visibility propagated into the 3D preview",
+        MorphWeights3d::COMPONENT_ID => "Morph weights evaluated on instantiated preview meshes",
+        ModelScene3dSource::COMPONENT_ID => "Model scene hierarchy, meshes, materials, skinning, morphs, embedded lights, and cameras previewed live",
+        Mesh3d::COMPONENT_ID => "Standalone 3D mesh product rendered directly in the 3D preview",
+        StandardMaterial::COMPONENT_ID => "Authored PBR material applied to preview 3D meshes",
+        Camera3dSource::COMPONENT_ID => "Active authored camera pose, clear color, aspect ratio, and MSAA applied in Game Camera mode",
+        Projection3dSource::COMPONENT_ID => "Authored perspective FOV / orthographic height and clip planes applied in Game Camera mode",
+        DirectionalLight::COMPONENT_ID => "Installed as a live 3D directional light in the preview lighting pass",
+        PointLight::COMPONENT_ID => "Installed as a live 3D point light in the preview lighting pass",
+        SpotLight::COMPONENT_ID => "Installed as a live 3D spot light in the preview lighting pass",
+        AmbientLight::COMPONENT_ID => "Installed as live 3D ambient illumination in the preview lighting pass",
+        SkyboxSource::COMPONENT_ID => "Synced as preview skybox / gradient background",
+        ProceduralSky::COMPONENT_ID => "Synced as preview procedural sky gradient",
+        NotShadowCaster::COMPONENT_ID => "Shadow-caster exclusion synced onto preview meshes",
+        NotShadowReceiver::COMPONENT_ID => "Shadow-receiver exclusion synced onto preview meshes",
+        RenderLayers::COMPONENT_ID => "Render-layer mask synced onto preview meshes and Game Camera view",
+        Outline3d::COMPONENT_ID => "Selection outline mask supported by the 3D pass",
+        OutlineSettings3d::COMPONENT_ID => "Selection outline settings managed by the 3D viewport",
+        GtaoSettings::COMPONENT_ID => "GTAO ambient occlusion supported in the 3D pass",
+    ],
+    ProxyOrOverlay => [
+        Collider3dSource::COMPONENT_ID => "Shown as a 3D collider wireframe or clay proxy; physics simulation runs in Play",
+    ],
+    PlayOnly => [
+        ParticleEmitter3dSource::COMPONENT_ID => "CPU 3D particle simulation is paused in the static 3D viewport; runs in Play",
+        GpuParticleEmitter3d::COMPONENT_ID => "GPU 3D particle simulation is not registered in the static 3D viewport; runs in Play",
+        Trail3dSource::COMPONENT_ID => "3D motion trails require continuous runtime motion; runs in Play",
+        Billboard3dSource::COMPONENT_ID => "3D billboard hydration runs in the full runtime / Play host",
+        Decal3dSource::COMPONENT_ID => "3D decal projection runs in the full runtime / Play host",
+        Fog3dSource::COMPONENT_ID => "Camera fog hydration runs in the full runtime / Play host",
+        EnvironmentMapSource::COMPONENT_ID => "Environment IBL map hydration runs in the full runtime / Play host",
+        EnvironmentSettings3d::COMPONENT_ID => "Environment IBL settings run in the full runtime / Play host",
+        ReflectionProbe3dSource::COMPONENT_ID => "Reflection probe sampling runs in the full runtime / Play host",
+        ReflectionCapture3d::COMPONENT_ID => "Reflection capture passes run in the full runtime / Play host",
+        AreaLight3d::COMPONENT_ID => "Area light hydration runs in the full runtime / Play host",
+        LightCookie3d::COMPONENT_ID => "Light cookie atlases run in the full runtime / Play host",
+        Lightmap3dSource::COMPONENT_ID => "Baked lightmap binding runs in the full runtime / Play host",
+        LightmapAtlas3d::COMPONENT_ID => "Baked lightmap atlas streaming runs in the full runtime / Play host",
+        IrradianceProbe3d::COMPONENT_ID => "Irradiance probe sampling runs in the full runtime / Play host",
+        SsilSettings::COMPONENT_ID => "Screen-space indirect lighting (GI) pass is not registered in the static 3D viewport; runs in Play",
+        SscsSettings::COMPONENT_ID => "Screen-space contact shadows pass runs in the full runtime / Play host",
+        DdgiVolume3d::COMPONENT_ID => "DDGI global illumination volume pass is not registered in the static 3D viewport; runs in Play",
+        GiDirtyRegion3d::COMPONENT_ID => "GI dirty-region invalidation runs with DDGI in Play",
+        GiEmissiveProxy3d::COMPONENT_ID => "GI emissive proxies run with DDGI in Play",
+        AmbientCubeGrid3d::COMPONENT_ID => "Ambient cube grid GI runs in the full runtime / Play host",
+        HdrSettings::COMPONENT_ID => "Camera HDR tone-mapping post-process runs in the full runtime / Play host",
+        BloomSettings::COMPONENT_ID => "Bloom post-process pass runs in the full runtime / Play host",
+        TaaSettings::COMPONENT_ID => "Temporal anti-aliasing post-process pass runs in the full runtime / Play host",
+        SsrSettings::COMPONENT_ID => "Screen-space reflections post-process pass runs in the full runtime / Play host",
+        DepthOfFieldSettings::COMPONENT_ID => "Depth-of-field post-process pass runs in the full runtime / Play host",
+        MotionBlurSettings::COMPONENT_ID => "Motion-blur post-process pass runs in the full runtime / Play host",
+        MotionVectors3d::COMPONENT_ID => "Motion-vector velocity rendering runs with temporal post-process in Play",
+        TemporalJitter3d::COMPONENT_ID => "Temporal jitter runs with TAA in Play",
+        FxaaSettings::COMPONENT_ID => "FXAA post-process pass runs in the full runtime / Play host",
+        ColorGradingSettings::COMPONENT_ID => "Color-grading LUT post-process pass runs in the full runtime / Play host",
+        SharpenSettings::COMPONENT_ID => "Sharpen post-process pass runs in the full runtime / Play host",
+        VignetteSettings::COMPONENT_ID => "Vignette post-process pass runs in the full runtime / Play host",
+        ScreenFadeSettings::COMPONENT_ID => "Screen-fade post-process pass runs in the full runtime / Play host",
+        PainterlySettings3d::COMPONENT_ID => "Painterly stylized post-process pass runs in the full runtime / Play host",
+        InkCreaseSettings3d::COMPONENT_ID => "Ink-crease stylized post-process pass runs in the full runtime / Play host",
+        AutoExposure3d::COMPONENT_ID => "Auto-exposure adaptation runs continuously in Play",
+        VolumetricFog3d::COMPONENT_ID => "Volumetric fog pass runs in the full runtime / Play host",
+        FogVolume3d::COMPONENT_ID => "Local volumetric fog volumes run in the full runtime / Play host",
+        AtmosphericSky3d::COMPONENT_ID => "Atmospheric scattering sky pass runs in the full runtime / Play host",
+        DayNightCycle3d::COMPONENT_ID => "Day-night cycle progression runs in Play",
+        VolumetricClouds3d::COMPONENT_ID => "Volumetric clouds pass runs in the full runtime / Play host",
+        CloudWeatherMap3d::COMPONENT_ID => "Cloud weather map runs with volumetric clouds in Play",
+        HeroCloudVolume3d::COMPONENT_ID => "Hero cloud volumes run with volumetric clouds in Play",
+        VolumetricGodrays3d::COMPONENT_ID => "Volumetric godrays pass runs in the full runtime / Play host",
+        Water3d::COMPONENT_ID => "Water surface simulation and shading run in the full runtime / Play host",
+        River3d::COMPONENT_ID => "River hydrology mesh rendering runs in the full runtime / Play host",
+        WaterFloater3d::COMPONENT_ID => "Water buoyancy simulation runs in Play",
+        WorldInteractor3d::COMPONENT_ID => "World surface interactors run in Play",
+        Terrain3dSource::COMPONENT_ID => "Terrain streaming and clipmap rendering run in the full runtime / Play host",
+        FoliageField3dSource::COMPONENT_ID => "Procedural foliage instancing runs in the full runtime / Play host",
+        SurfaceAccumulation3d::COMPONENT_ID => "Weather surface accumulation runs in Play",
+        MultiMesh3d::COMPONENT_ID => "MultiMesh3d instancing is driven by runtime game code; runs in Play",
+        LodGroup3d::COMPONENT_ID => "Manual LOD group switching runs in the full runtime / Play host",
+        LodSettings3d::COMPONENT_ID => "Per-camera LOD bias settings run in the full runtime / Play host",
+        MaterialInstanceData3d::COMPONENT_ID => "Per-instance custom shader parameters run in Play",
+        WorldUi3d::COMPONENT_ID => "World-space 3D UI canvases render in the full runtime / Play host",
+        PortalRoom3d::COMPONENT_ID => "Portal room visibility culling runs in Play",
+        PortalLink3d::COMPONENT_ID => "Portal link visibility culling runs in Play",
+        Pickable3d::COMPONENT_ID => "Runtime 3D picking policy applies in Play; editor uses viewport selection",
+        Spline3d::COMPONENT_ID => "3D spline path evaluation is driven by runtime consumers in Play",
+        WorldWind3d::COMPONENT_ID => "World wind force fields run in Play",
+        RigidBody3d::COMPONENT_ID => "3D rigid-body physics simulation runs in Play",
+        Sensor3d::COMPONENT_ID => "3D physics sensor overlap queries run in Play",
+        AudioListener3d::COMPONENT_ID => "3D spatial audio listening runs in Play",
+        SpatialAudio3d::COMPONENT_ID => "3D spatial audio playback runs in Play",
+        AudioReverbZone3d::COMPONENT_ID => "3D audio reverb zones run in Play",
+        AudioVelocity3d::COMPONENT_ID => "3D Doppler velocity tracking runs in Play",
+        "nara.CameraRig3d" => "3D camera rig follow and spring-arm damping run in Play",
+        "nara.VirtualCamera3d" => "Virtual 3D camera blending runs in Play",
+        "nara.CameraBrain3d" => "3D camera brain switching runs in Play",
+        "nara.CameraShake3d" => "3D camera shake impulses run in Play",
+        "nara.Velocity3d" => "3D rigid-body velocity integration runs in Play",
+        "nara.PhysicsMaterial3d" => "3D contact friction and restitution run in Play",
+        "nara.Damping3d" => "3D linear and angular damping run in Play",
+        "nara.GravityScale3d" => "3D gravity scaling runs in Play",
+        "nara.LockedAxes3d" => "3D physics axis locks run in Play",
+        "nara.MassProperties3d" => "3D physics mass properties run in Play",
+        "nara.Dominance3d" => "3D physics dominance groups run in Play",
+        "nara.Ccd3d" => "3D continuous collision detection runs in Play",
+        "nara.CharacterController3d" => "3D character controller kinematics run in Play",
+        "nara.NavAgent3d" => "3D navigation pathfinding and steering run in Play",
+        "nara.NavObstacle3d" => "3D dynamic navigation obstacles run in Play",
+    ],
+};
 
 /// Returns the canonical static capability manifest for the 3D editor scene preview.
 #[must_use]
@@ -777,81 +351,40 @@ pub fn preview_3d_capability(component_id: &str) -> Option<Preview3dCapability> 
         .find(|entry| entry.component_id == component_id)
 }
 
-fn is_2d_or_neutral_builtin(component_id: &str) -> bool {
-    let Some(name) = component_id.strip_prefix("nara.") else {
-        return false;
-    };
-    let stem = name.strip_suffix("Source").unwrap_or(name);
-    stem.ends_with("2d")
-        || matches!(
-            name,
-            "SpriteSource"
-                | "SpriteAnimatorSource"
-                | "TilemapSource"
-                | "TileOrientations"
-                | "ColliderSource"
-                | "ColliderGeometrySource"
-                | "AnimationSource"
-                | "Tags"
-                | "PrefabOrigin"
-                | "PrefabMember"
-                | "PrefabRootBindings"
-                | "DespawnAfter"
-                | "SpatialDiscontinuity"
-        )
-}
+const NEUTRAL_OR_2D_BUILTINS: &[&str] = &[
+    "SpriteSource", "SpriteAnimatorSource", "TilemapSource", "TileOrientations", "ColliderSource",
+    "ColliderGeometrySource", "AnimationSource", "Tags", "PrefabOrigin", "PrefabMember",
+    "PrefabRootBindings", "DespawnAfter", "SpatialDiscontinuity",
+];
 
 fn is_unknown_3d_builtin(component_id: &str) -> bool {
     let Some(name) = component_id.strip_prefix("nara.") else {
         return false;
     };
-    if is_2d_or_neutral_builtin(component_id) {
-        return false;
-    }
     let stem = name.strip_suffix("Source").unwrap_or(name);
-    stem.ends_with("3d")
-}
-
-fn is_custom_component(component_id: &str) -> bool {
-    !component_id.starts_with("nara.")
+    !stem.ends_with("2d") && !NEUTRAL_OR_2D_BUILTINS.contains(&name) && stem.ends_with("3d")
 }
 
 fn collect_skipped_components(document: &SceneDocument) -> Vec<Preview3dSkippedEntry> {
     let mut skipped: BTreeMap<String, (Preview3dSupportLevel, String, Vec<EntityUuid>)> =
         BTreeMap::new();
-
     for entity in &document.entities {
         for component_id in entity.components.keys() {
             let id = component_id.as_str();
-            if let Some(capability) = preview_3d_capability(id) {
-                if capability.support == Preview3dSupportLevel::PlayOnly {
-                    skipped
-                        .entry(id.to_owned())
-                        .or_insert_with(|| {
-                            (capability.support, capability.reason.to_owned(), Vec::new())
-                        })
-                        .2
-                        .push(entity.id);
-                }
-            } else if is_unknown_3d_builtin(id) {
+            let reason = match preview_3d_capability(id) {
+                Some(cap) if cap.support == Preview3dSupportLevel::PlayOnly => Some(cap.reason),
+                Some(_) => None,
+                None if is_unknown_3d_builtin(id) => Some(UNKNOWN_3D_REASON),
+                None if !id.starts_with("nara.") => Some(CUSTOM_SCRIPT_REASON),
+                None => None,
+            };
+            if let Some(reason) = reason {
                 skipped
                     .entry(id.to_owned())
                     .or_insert_with(|| {
                         (
                             Preview3dSupportLevel::PlayOnly,
-                            UNKNOWN_3D_REASON.to_owned(),
-                            Vec::new(),
-                        )
-                    })
-                    .2
-                    .push(entity.id);
-            } else if is_custom_component(id) {
-                skipped
-                    .entry(id.to_owned())
-                    .or_insert_with(|| {
-                        (
-                            Preview3dSupportLevel::PlayOnly,
-                            CUSTOM_SCRIPT_REASON.to_owned(),
+                            reason.to_owned(),
                             Vec::new(),
                         )
                     })
@@ -860,17 +393,14 @@ fn collect_skipped_components(document: &SceneDocument) -> Vec<Preview3dSkippedE
             }
         }
     }
-
     skipped
         .into_iter()
-        .map(
-            |(component_id, (support, reason, entity_ids))| Preview3dSkippedEntry {
-                component_id,
-                entity_ids,
-                support,
-                reason,
-            },
-        )
+        .map(|(component_id, (support, reason, entity_ids))| Preview3dSkippedEntry {
+            component_id,
+            entity_ids,
+            support,
+            reason,
+        })
         .collect()
 }
 
@@ -963,10 +493,16 @@ impl Preview3dParityReport {
                 &mut visibility_chain,
                 index,
             );
-            let has_light = has_component(entity, DirectionalLight::COMPONENT_ID)
-                || has_component(entity, PointLight::COMPONENT_ID)
-                || has_component(entity, SpotLight::COMPONENT_ID);
-            if visible && has_light {
+            let has = |id| has_component(entity, id);
+            if visible
+                && [
+                    DirectionalLight::COMPONENT_ID,
+                    PointLight::COMPONENT_ID,
+                    SpotLight::COMPONENT_ID,
+                ]
+                .into_iter()
+                .any(has)
+            {
                 authored_light_count += 1;
             }
             if let Ok(Some(camera)) = entity.typed::<Camera3dSource>() {
@@ -983,15 +519,16 @@ impl Preview3dParityReport {
                     disabled_or_hidden_cameras += 1;
                 }
             }
-            let has_model = has_component(entity, ModelScene3dSource::COMPONENT_ID);
             if let Ok(Some(model)) = entity.typed::<ModelScene3dSource>()
                 && !model.enable_cameras
             {
                 has_model_with_cameras_disabled = true;
             }
-            let has_mesh = has_component(entity, Mesh3d::COMPONENT_ID);
-            let has_collider = has_component(entity, Collider3dSource::COMPONENT_ID);
-            if visible && !has_model && !has_mesh && has_collider {
+            if visible
+                && !has(ModelScene3dSource::COMPONENT_ID)
+                && !has(Mesh3d::COMPONENT_ID)
+                && has(Collider3dSource::COMPONENT_ID)
+            {
                 proxies.push(Preview3dProxyEntry {
                     entity: entity.id,
                     name: entity.name.clone(),
