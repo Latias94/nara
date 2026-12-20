@@ -7,6 +7,23 @@ use crate::optimize::{AutoLodSpec, VhacdSettings};
 
 pub(super) const MASK_IMAGE_PROFILE_PREFIX: &str = "srgb-mask-";
 
+/// Appearance changes require an exact extension name in the sidecar allow-list.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(crate = "serde", deny_unknown_fields)]
+pub enum ImportCompatibilityPolicy {
+    #[default]
+    Strict,
+    AllowExplicitDegradation {
+        extensions: std::collections::BTreeSet<String>,
+    },
+}
+
+impl ImportCompatibilityPolicy {
+    pub(crate) fn permits(&self, extension: &str) -> bool {
+        matches!(self, Self::AllowExplicitDegradation { extensions } if extensions.contains(extension))
+    }
+}
+
 /// Non-destructive model remaps stored in the `settings` field of a `.meta` sidecar.
 /// The slot keys are exact and case-sensitive. `nara inspect --asset` lists them with
 /// the effective product references. glTF identities that contain control characters
@@ -33,6 +50,7 @@ pub struct BaoziImportSettings {
     /// The imported sampler and UV options are preserved. Use a target with the slot's color space.
     #[serde(deserialize_with = "texture_overrides")]
     pub texture_overrides: BTreeMap<String, AssetProductRef>,
+    pub compatibility: ImportCompatibilityPolicy,
     /// Deterministic, opt-in cook-time mesh processing.
     pub geometry: GeometryOptimizationSettings,
 }

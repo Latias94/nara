@@ -350,3 +350,86 @@ fn six_material_cube() -> Vec<u8> {
     }
     glb
 }
+
+#[test]
+fn gltf_cook_requires_exact_extension_opt_in_and_preserves_cutout_and_dual_uv() {
+    use nara_asset::model::{AlphaMode, Material3dAsset, TextureUvSet};
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        format!("[project]\nname='Panel Cook'\nversion='0.1.0'\n[delivery]\nassets=['{MODEL}']\n"),
+    )
+    .unwrap();
+    let gltf = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Robot","mesh":0}],
+        "buffers":[{"byteLength":60,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAPgAAwD4AAGA/AADAPgAAAD4AAGA/"}],
+        "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":1},"material":0}]}],
+        "extensionsUsed":["KHR_materials_specular"],
+        "materials":[{"name":"Panel","extensions":{"KHR_materials_specular":{"specularFactor":0.3}},"alphaMode":"MASK","alphaCutoff":0.4,"pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"normalTexture":{"index":0,"texCoord":1}}],
+        "textures":[{"source":0}],"images":[{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoaPj/HwAGggL/s75RMwAAAABJRU5ErkJggg=="}]
+    });
+    fs::write(root.join("assets/robot.gltf"), gltf.to_string()).unwrap();
+    let cook = |settings: &str| {
+        fs::write(
+            root.join("assets/robot.gltf.meta"),
+            format!(r#"AssetMeta(id:"{MODEL}",importer:"nara.baozi",settings:{settings})"#),
+        )
+        .unwrap();
+        cook_project(root, ProjectTrust::Untrusted, || false, |_| {})
+    };
+    let strict = || {
+        for settings in [
+            "()",
+            r#"(compatibility:AllowExplicitDegradation(extensions:["KHR_materials_iridescence"]))"#,
+        ] {
+            let error = cook(settings)
+                .expect_err("specular needs explicit opt-in")
+                .to_string();
+            for part in [
+                "robot.gltf",
+                "primitive 0",
+                "material:name:Panel",
+                "KHR_materials_specular",
+            ] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+    };
+    strict();
+    let output =
+        cook(r#"(compatibility:AllowExplicitDegradation(extensions:["KHR_materials_specular"]))"#)
+            .unwrap();
+    let archive = NpakArchive::open(output.archive).unwrap();
+    let model = ModelAsset::from_cooked(
+        &archive
+            .read_kind(MODEL.parse().unwrap(), NpakEntryKind::Model)
+            .unwrap(),
+    )
+    .unwrap();
+    let draw = model
+        .nodes()
+        .iter()
+        .flat_map(|n| &n.primitives)
+        .next()
+        .unwrap();
+    let material = Material3dAsset::from_cooked(
+        &archive
+            .read_product_kind(draw.material.unwrap(), NpakEntryKind::Material3d)
+            .unwrap(),
+    )
+    .unwrap();
+    let d = material.descriptor();
+    assert_eq!(d.alpha_mode, AlphaMode::Mask { cutoff: 0.4 });
+    let normal = d.normal_texture.as_ref().unwrap();
+    assert_eq!(normal.uv_set, TextureUvSet::Uv1);
+    assert_ne!(
+        normal.texture.product_ref(),
+        d.base_color_texture.as_ref().unwrap().texture.product_ref()
+    );
+    drop(archive);
+    strict();
+}

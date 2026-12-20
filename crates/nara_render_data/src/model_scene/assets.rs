@@ -94,6 +94,7 @@ impl ModelAssetHandle {
     }
 }
 
+#[derive(PartialEq)]
 enum AssetAvailability {
     Resident(AssetSlotRevision),
     Unavailable(Option<(AssetVersion, LoadState)>),
@@ -107,15 +108,30 @@ impl AssetSnapshot {
         }
     }
 
+    pub(super) fn changes(&self, incoming: &Self, diff: &mut super::ModelReimportDiff) {
+        for &handle in self.assets.keys().chain(incoming.assets.keys()) {
+            if self.assets.get(&handle) == incoming.assets.get(&handle) {
+                continue;
+            }
+            let changes = match handle {
+                ModelAssetHandle::Image(_) => &mut diff.texture_changes,
+                ModelAssetHandle::Material(_) => &mut diff.material_changes,
+                ModelAssetHandle::Animation(_) => &mut diff.animation_clip_changes,
+                _ => continue,
+            };
+            changes.insert(super::ProductChange::Resident(handle.id()));
+        }
+    }
+
+    pub(super) fn images_ready(&self, world: &World) -> bool {
+        self.assets.keys().all(|handle| {
+            !matches!(handle, ModelAssetHandle::Image(_)) || handle.revision(world).is_some()
+        })
+    }
+
     pub(super) fn is_current(&self, world: &World) -> bool {
         self.mount == mount_generation(world)
             && self.assets.iter().all(|(&handle, observed)| {
-                if let (ModelAssetHandle::Image(image), AssetAvailability::Resident(_)) =
-                    (handle, observed)
-                {
-                    // Material textures are resolved from the image store each render frame.
-                    return value(world, image).is_some();
-                }
                 match (observed, handle.revision(world)) {
                     (AssetAvailability::Resident(previous), Some(current)) => *previous == current,
                     (AssetAvailability::Unavailable(previous), None) => {
@@ -142,7 +158,12 @@ impl AssetSnapshot {
         if mode == LoadMode::Deferred {
             AssetResolver::request(world, &AssetSlot::Handle(request.model))
                 .map_err(AssetLoadError::from)?;
-            if let Some(material) = request.overrides.material {
+            for material in request
+                .overrides
+                .material
+                .into_iter()
+                .chain(request.overrides.primitive_materials.values().copied())
+            {
                 AssetResolver::request(world, &AssetSlot::Handle(material))
                     .map_err(AssetLoadError::from)?;
             }
@@ -170,10 +191,14 @@ impl AssetSnapshot {
             requested: HashSet::new(),
         };
         let overrides = &request.overrides;
-        if let Some(material) = overrides.material
-            && products.ready(world, ModelAssetHandle::Material(material))?
+        for material in overrides
+            .material
+            .into_iter()
+            .chain(overrides.primitive_materials.values().copied())
         {
-            products.material_images(world, material)?;
+            if products.ready(world, ModelAssetHandle::Material(material))? {
+                products.material_images(world, material)?;
+            }
         }
         let dependencies = if let Some(model) = value(world, request.model) {
             if let Some(id) = overrides.animation_root
@@ -181,7 +206,29 @@ impl AssetSnapshot {
             {
                 return Err(ModelSceneError::AnimationRoot(id));
             }
-            model.dependencies().collect::<Vec<_>>()
+            let mut unmatched: HashSet<_> = overrides.primitive_materials.keys().copied().collect();
+            let mut needed = HashSet::new();
+            for node in model.nodes() {
+                for (slot, primitive) in node.primitives.iter().enumerate() {
+                    if !unmatched.remove(&super::ModelPrimitiveKey {
+                        node: node.id,
+                        slot,
+                    }) && overrides.material.is_none()
+                        && let Some(reference) = primitive.material
+                    {
+                        needed.insert(reference);
+                    }
+                }
+            }
+            if let Some(key) = unmatched.into_iter().min() {
+                return Err(ModelSceneError::UnknownPrimitive(key));
+            }
+            model
+                .dependencies()
+                .filter(|(reference, kind)| {
+                    *kind != NpakEntryKind::Material3d || needed.contains(reference)
+                })
+                .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -251,7 +298,10 @@ impl ProductLoads<'_> {
                     .map_err(AssetLoadError::from)?
                     .ok_or(AssetLoadError::MissingPlugin)?
             }
-            LoadMode::Immediate => load_asset_product_sync(world, reference)?,
+            LoadMode::Immediate => match linked_handle(world, reference) {
+                Ok(handle) if value(world, handle).is_some() => handle,
+                _ => load_asset_product_sync(world, reference)?,
+            },
         };
         Ok(self.ready(world, typed(handle))?.then_some(handle))
     }

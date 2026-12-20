@@ -7,6 +7,8 @@ use nara_core::EntityUuid;
 #[derive(Debug)]
 pub struct ModelImportReport {
     pub bundle: ImportedBundle,
+    /// Includes approved appearance downgrades, with source locations.
+    pub preflight: crate::ModelImportPreflightReport,
     pub warnings: Vec<ModelImportWarning>,
     pub animations: Vec<ModelImportAnimation>,
     /// Canonical material slot keys and the effective references used by model primitives.

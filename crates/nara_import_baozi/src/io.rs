@@ -105,7 +105,27 @@ pub(super) fn read_with_settings(
     if report.format.id == "gltf" {
         projection
             .restore(&mut report.scene)
-            .map_err(|error| read_error(error.with_asset_path(entry)))?;
+            .map_err(|error| read_error(error.with_asset_path(entry.clone())))?;
+        // External KTX2 follows the same scoped dependency reader as Baozi companions.
+        if let Some(io) = ctx.dependency_io() {
+            for image in &mut report.scene.images {
+                use baozi::scene::ImageData;
+                if let ImageData::External { uri, media_type } = &image.data
+                    && media_type.as_deref() == Some("image/ktx2")
+                    && !uri.starts_with("basisu:")
+                {
+                    let path = entry.resolve_from_file(uri).map_err(ImportError::adapter)?;
+                    let bytes = io
+                        .read_path(path.as_str(), source_limit)
+                        .map_err(ImportError::adapter)?;
+                    image.data = ImageData::Encoded {
+                        bytes: bytes.into(),
+                        media_type: media_type.clone(),
+                        uri: Some(uri.clone()),
+                    };
+                }
+            }
+        }
     }
     Ok(report)
 }

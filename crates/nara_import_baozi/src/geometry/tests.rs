@@ -622,7 +622,23 @@ fn gltf_skin_rejects_a_fifth_positive_influence_without_emitting_products() {
       ],
       "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4}}]}]
     }"#;
-    let scene = prepared("five-influences.glb", glb(json, buffer));
+    let bytes = glb(json, buffer);
+    let source = meta();
+    let path = AssetSourcePath::new("five-influences.glb").unwrap();
+    let ctx = ImportContext::new(&source, "test").with_source_path(&path);
+    let report = crate::preflight_gltf_bytes(&bytes, &ctx).unwrap();
+    assert!(report.findings.iter().any(|f| f.subject == "WEIGHTS_1"
+        && f.disposition == crate::PreflightDisposition::Convert
+        && f.detail.contains("renormalize")
+        && f.primitive_index == 0
+        && f.material_slot == "material:gltf:default"));
+    assert!(
+        import_glb(&bytes)
+            .unwrap_err()
+            .to_string()
+            .contains("four positive")
+    );
+    let scene = prepared("five-influences.glb", bytes);
     let meta = meta();
     let ctx = ImportContext::new(&meta, "test");
     let mut products = Vec::new();
@@ -714,4 +730,124 @@ fn glb(json: &[u8], buffer: Vec<u8>) -> Vec<u8> {
         glb.extend(chunk);
     }
     glb
+}
+
+#[test]
+fn glb_checklist_attributes_images_extensions_and_explicit_downgrades() {
+    use crate::{PreflightDisposition::*, preflight_gltf_bytes};
+    let make = |format: u32| {
+        let mut buffer = Vec::new();
+        for v in [Vec3::ZERO, Vec3::X, Vec3::Y] {
+            buffer.extend(v.to_array().into_iter().flat_map(f32::to_le_bytes));
+        }
+        for v in [Vec2::ZERO, Vec2::X, Vec2::Y] {
+            buffer.extend(v.to_array().into_iter().flat_map(f32::to_le_bytes));
+        }
+        buffer.extend(crate::appearance::images::KTX2);
+        for v in [format, 1, 1, 1, 0, 0, 1, 1, 0, 104, 92, 0, 0, 0, 0, 0, 0] {
+            buffer.extend(v.to_le_bytes());
+        }
+        for v in [196u64, 4, 4] {
+            buffer.extend(v.to_le_bytes());
+        }
+        for v in [
+            92u32,
+            0,
+            0x0058_0002,
+            if format == 37 {
+                0x0001_0101
+            } else {
+                0x0002_0101
+            },
+            0,
+            4,
+            0,
+        ] {
+            buffer.extend(v.to_le_bytes());
+        }
+        for (channel, offset) in [(0, 0), (1, 8), (2, 16), (0x1f, 24)] {
+            buffer.extend([offset, 0, 7, channel, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0]);
+        }
+        buffer.extend([32, 64, 96, 128]);
+        glb(br#"{
+            "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"Robot","mesh":0}],
+            "buffers":[{"byteLength":260}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},{"buffer":0,"byteOffset":60,"byteLength":200}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}},{"attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":1},"material":0}]}],
+            "extensionsUsed":["KHR_materials_iridescence"],
+            "materials":[{"name":"Panel","extensions":{"KHR_materials_iridescence":{"iridescenceFactor":0.5}},"alphaMode":"MASK","pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"normalTexture":{"index":1,"texCoord":1}}],
+            "textures":[{"source":0},{"source":1}],"images":[{"bufferView":2,"mimeType":"image/ktx2"},{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoaPj/HwAGggL/s75RMwAAAABJRU5ErkJggg=="}]
+        }"#,buffer)
+    };
+    let source = meta();
+    let path = AssetSourcePath::new("robot.glb").unwrap();
+    let ctx = ImportContext::new(&source, "pc").with_source_path(&path);
+    let bytes = make(43);
+    let report = preflight_gltf_bytes(&bytes, &ctx).unwrap();
+    assert_eq!(report.model, "robot.glb");
+    for (subject, status, detail) in [
+        ("TEXCOORD_1", Ready, "UV"),
+        ("AlphaMode::Mask", Ready, "cutout"),
+        ("KTX2", Ready, "BaseColor sRGB"),
+        ("PNG", Ready, "Normal linear"),
+        (
+            "KHR_materials_iridescence",
+            DegradeExplicitly,
+            "unsupported",
+        ),
+    ] {
+        assert!(
+            report.findings.iter().any(|f| f.primitive_index == 1
+                && f.node_name == "Robot"
+                && f.material_slot == "material:name:Panel"
+                && f.subject == subject
+                && f.disposition == status
+                && f.detail.contains(detail)),
+            "{report:?}"
+        );
+    }
+    let error = import_with_report(&bytes, &ctx).unwrap_err().to_string();
+    for s in [
+        "robot.glb",
+        "primitive 1",
+        "material:name:Panel",
+        "KHR_materials_iridescence",
+    ] {
+        assert!(error.contains(s), "{error}");
+    }
+    let allowed=AssetMeta::from_ron(r#"(id:"036d94a6-5967-11ed-aebe-0242ac120002",importer:"nara.baozi",settings:(compatibility:AllowExplicitDegradation(extensions:["KHR_materials_iridescence"])))"#).unwrap();
+    let ctx = ImportContext::new(&allowed, "pc").with_source_path(&path);
+    let imported = import_with_report(&bytes, &ctx).unwrap();
+    assert_eq!(imported.preflight.applied_degradations.len(), 1);
+    assert!(imported.bundle.subproducts().iter().any(|p| {
+        p.kind == NpakEntryKind::Image
+            && nara_asset::image::ImageAsset::from_cooked(&p.bytes)
+                .unwrap()
+                .pixels()
+                == [32, 64, 96, 128]
+    }));
+    let linear = preflight_gltf_bytes(&make(37), &ctx).unwrap();
+    assert!(linear.findings.iter().any(|f| f.subject == "KTX2"
+        && f.disposition == Convert
+        && f.detail.contains("BaseColor sRGB")));
+    let blocked = preflight_gltf_bytes(&make(0), &ctx).unwrap();
+    assert!(blocked.findings.iter().any(|f| f.subject == "KTX2"
+        && f.disposition == Blocked
+        && f.detail.contains("transcoding")));
+    assert!(import_with_report(&make(0), &ctx).is_err());
+    let bytes = make(0);
+    let (json, bin) = crate::gltf_diagnostics::gltf_parts(&bytes).unwrap();
+    let json=std::str::from_utf8(json).unwrap().replace(r#""extensionsUsed":["#,r#""extensionsRequired":["KHR_texture_basisu"],"extensionsUsed":["KHR_texture_basisu","#).replace(r#"{"source":0}"#,r#"{"extensions":{"KHR_texture_basisu":{"source":0}}}"#);
+    let basis = glb(json.as_bytes(), bin.unwrap().to_vec());
+    let report = preflight_gltf_bytes(&basis, &ctx).unwrap();
+    assert!(report.findings.iter().any(|f| f.disposition == Blocked
+        && f.subject == "KHR_texture_basisu"
+        && f.primitive_index == 1
+        && f.material_slot == "material:name:Panel"));
+    assert!(
+        import_with_report(&basis, &ctx)
+            .unwrap_err()
+            .to_string()
+            .contains("target delivery")
+    );
 }

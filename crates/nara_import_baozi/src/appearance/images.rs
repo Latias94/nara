@@ -26,7 +26,7 @@ use nara_asset::{
 use super::ConversionError;
 use crate::settings::{MASK_IMAGE_PROFILE_PREFIX, is_slot_label};
 
-pub(super) struct Images<'scene> {
+pub(crate) struct Images<'scene> {
     variants: BTreeMap<String, ImageVariants<'scene>>,
     slots: BTreeMap<String, AssetProductRef>,
     names: HashMap<&'scene str, usize>,
@@ -39,7 +39,7 @@ struct ImageVariants<'scene> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum ImageProfile {
+pub(crate) enum ImageProfile {
     Srgb,
     Linear,
     Normal,
@@ -51,7 +51,7 @@ pub(super) enum ImageProfile {
 }
 
 impl ImageProfile {
-    pub(super) fn for_binding(
+    pub(crate) fn for_binding(
         role: TextureRole,
         color_space: ImageColorSpace,
         format: &str,
@@ -142,7 +142,7 @@ fn reconstructible([red, green, blue, _]: &[u8; 4]) -> bool {
 }
 
 impl<'scene> Images<'scene> {
-    pub(super) fn new(scene: &'scene Scene, format: &str) -> Self {
+    pub(crate) fn new(scene: &'scene Scene, format: &str) -> Self {
         let (names, uris) = if format == "gltf" {
             (
                 crate::name_counts(scene.images_iter().filter_map(|(id, image)| {
@@ -163,15 +163,13 @@ impl<'scene> Images<'scene> {
         }
     }
 
-    pub(super) fn request(
-        &mut self,
-        scene: &'scene Scene,
+    pub(crate) fn keys(
+        &self,
+        scene: &Scene,
         format: &str,
-        ctx: &ImportContext<'_>,
         id: ImageId,
         profile: ImageProfile,
-        overrides: &BTreeMap<String, AssetProductRef>,
-    ) -> Result<AssetProductRef, ImportError> {
+    ) -> Result<(String, String, String), ImportError> {
         let source = &scene[id];
         let source_index = image_source_index(scene, id);
         let identity = match format {
@@ -190,6 +188,20 @@ impl<'scene> Images<'scene> {
             }
             _ => key.clone(),
         };
+        Ok((identity, key, slot))
+    }
+
+    pub(super) fn request(
+        &mut self,
+        scene: &'scene Scene,
+        format: &str,
+        ctx: &ImportContext<'_>,
+        id: ImageId,
+        profile: ImageProfile,
+        overrides: &BTreeMap<String, AssetProductRef>,
+    ) -> Result<AssetProductRef, ImportError> {
+        let source = &scene[id];
+        let (identity, key, slot) = self.keys(scene, format, id, profile)?;
         if let Some(reference) = self.slots.get(&slot) {
             return Ok(*reference);
         }
@@ -289,7 +301,130 @@ fn external_uri(image: &Image) -> Option<&str> {
     }
 }
 
+pub(crate) const KTX2: &[u8; 12] = b"\xabKTX 20\xbb\r\n\x1a\n";
+pub(crate) const TRANSCODE: &str = "compressed KTX2/BasisU (UASTC/ETC1S) requires transcoding to RGBA8 before import; select target delivery compression during Cook";
+
+/// Only plain, single-face RGBA8 2D images. Mips are regenerated per material role.
+pub(crate) fn ktx2(bytes: &[u8]) -> Result<(u32, u32, ImageColorSpace, &[u8]), &'static str> {
+    if !bytes.starts_with(KTX2) || bytes.len() < 80 || bytes.len() > MAX_ENCODED_BYTES {
+        return Err("invalid KTX2 header or encoded size");
+    }
+    let word = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    if word(44) != 0 || word(12) == 0 || word(12) >= 131 {
+        return Err(TRANSCODE);
+    }
+    let transfer = match word(12) {
+        37 => ImageColorSpace::Linear,
+        43 => ImageColorSpace::Srgb,
+        _ => return Err("convert KTX2 to RGBA8 UNORM or SRGB"),
+    };
+    let (width, height) = (word(20), word(24));
+    let levels = word(40).max(1);
+    if word(16) != 1
+        || width == 0
+        || height == 0
+        || width > MAX_DIMENSION
+        || height > MAX_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_PIXELS
+        || word(28) != 0
+        || word(32) != 0
+        || word(36) != 1
+        || levels > width.max(height).ilog2() + 1
+    {
+        return Err("expected a bounded RGBA8 2D KTX2 image");
+    }
+    let mut end = 80 + levels as usize * 24;
+    if bytes.len() < end {
+        return Err("truncated KTX2 level index");
+    }
+    if word(52) < 92 || bytes[64..80].iter().any(|&byte| byte != 0) {
+        return Err("missing RGBA8 descriptor or unexpected supercompression data");
+    }
+    for field in [48, 56] {
+        let start = word(field) as usize;
+        let len = word(field + 4) as usize;
+        if len == 0 {
+            continue;
+        }
+        if start < end || start > bytes.len() || len > bytes.len() - start {
+            return Err("invalid KTX2 metadata range");
+        }
+        end = start + len;
+        if field == 48
+            && (word(start) as usize != len
+                || bytes[start + 12] != 1
+                || bytes[start + 14]
+                    != if transfer == ImageColorSpace::Srgb {
+                        2
+                    } else {
+                        1
+                    }
+                || bytes[start + 15] != 0)
+        {
+            return Err("KTX2 descriptor must match RGBA8 transfer and straight alpha");
+        }
+    }
+    let mut pixels = &bytes[..0];
+    for level in (0..levels).rev() {
+        let index = 80 + level as usize * 24;
+        let field = |offset: usize| {
+            u64::from_le_bytes(
+                bytes[index + offset..index + offset + 8]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let len = u64::from((width >> level).max(1)) * u64::from((height >> level).max(1)) * 4;
+        let start = usize::try_from(field(0)).map_err(|_| "KTX2 offset overflow")?;
+        if start < end || !start.is_multiple_of(4) || field(8) != len || field(16) != len {
+            return Err("invalid RGBA8 KTX2 level");
+        }
+        pixels = bytes
+            .get(start..)
+            .and_then(|b| b.get(..len as usize))
+            .ok_or("truncated KTX2 level")?;
+        end = start + pixels.len();
+    }
+    Ok((width, height, transfer, pixels))
+}
+
 fn decode(bytes: &[u8], media_type: Option<&str>) -> Result<RgbaImage, ImageError> {
+    if bytes.len() > MAX_ENCODED_BYTES {
+        return Err(ImageError::EncodedLimit(bytes.len()));
+    }
+    if bytes.starts_with(KTX2) {
+        if let Some(declared) = media_type
+            && !declared.eq_ignore_ascii_case("image/ktx2")
+        {
+            return Err(ImageError::MediaType {
+                declared: declared.to_owned(),
+                detected: "image/ktx2",
+            });
+        }
+        let (width, height, _, pixels) = ktx2(bytes).map_err(ImageError::Ktx2)?;
+        return RgbaImage::from_raw(width, height, pixels.to_vec())
+            .ok_or(ImageError::Extent { width, height });
+    }
+    let (_, decoder) = raster_decoder(bytes, media_type)?;
+    // Decoded rows remain top-to-bottom. Geometry maps the source UV origin to the texture origin.
+    // Preserve straight alpha and sample values; the binding chooses the GPU transfer function.
+    Ok(DynamicImage::from_decoder(decoder)?.into_rgba8())
+}
+
+pub(crate) fn raster_header(
+    bytes: &[u8],
+    media_type: Option<&str>,
+) -> Result<&'static str, String> {
+    raster_decoder(bytes, media_type)
+        .map(|(mime, _)| mime)
+        .map_err(|e| e.to_string())
+}
+
+type RasterDecoder<'a> = (&'static str, Box<dyn ImageDecoder + 'a>);
+fn raster_decoder<'a>(
+    bytes: &'a [u8],
+    media_type: Option<&str>,
+) -> Result<RasterDecoder<'a>, ImageError> {
     if bytes.len() > MAX_ENCODED_BYTES {
         return Err(ImageError::EncodedLimit(bytes.len()));
     }
@@ -312,12 +447,12 @@ fn decode(bytes: &[u8], media_type: Option<&str>) -> Result<RgbaImage, ImageErro
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
     limits.max_alloc = Some(MAX_PIXELS * 8);
-    if mime == "image/png" {
+    let decoder: Box<dyn ImageDecoder + '_> = if mime == "image/png" {
         let decoder = PngDecoder::with_limits(Cursor::new(bytes), limits)?;
         if decoder.is_apng()? {
             return Err(ImageError::AnimatedPng);
         }
-        decode_rgba8(decoder)
+        Box::new(decoder)
     } else {
         // Embedded images can carry zero alignment bytes after the JPEG stream.
         let padding = bytes.iter().rev().take_while(|&&byte| byte == 0).count();
@@ -327,11 +462,8 @@ fn decode(bytes: &[u8], media_type: Option<&str>) -> Result<RgbaImage, ImageErro
         }
         let mut decoder = JpegDecoder::new(Cursor::new(encoded))?;
         decoder.set_limits(limits)?;
-        decode_rgba8(decoder)
-    }
-}
-
-fn decode_rgba8(decoder: impl ImageDecoder) -> Result<RgbaImage, ImageError> {
+        Box::new(decoder)
+    };
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(ImageError::Extent { width, height });
@@ -343,9 +475,7 @@ fn decode_rgba8(decoder: impl ImageDecoder) -> Result<RgbaImage, ImageError> {
     ) {
         return Err(ImageError::UnsupportedColorType(color_type));
     }
-    // Decoded rows remain top-to-bottom. Geometry maps the source UV origin to the texture origin.
-    // Preserve straight alpha and sample values; the binding chooses the GPU transfer function.
-    Ok(DynamicImage::from_decoder(decoder)?.into_rgba8())
+    Ok((mime, decoder))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -359,7 +489,9 @@ struct ImageConversionError {
 enum ImageError {
     #[error("encoded payload has {0} bytes and exceeds the {MAX_ENCODED_BYTES}-byte limit")]
     EncodedLimit(usize),
-    #[error("unsupported image signature; expected PNG or JPEG")]
+    #[error("KTX2: {0}")]
+    Ktx2(&'static str),
+    #[error("unsupported image signature; expected PNG or JPEG or uncompressed RGBA8 KTX2")]
     UnsupportedFormat,
     #[error("declared media type {declared:?} differs from detected {detected}")]
     MediaType {

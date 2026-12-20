@@ -18,13 +18,18 @@ mod gltf_diagnostics;
 mod gltf_displacement;
 mod io;
 pub mod optimize;
+mod preflight;
 mod report;
 mod settings;
 
 /// Importer ID written in model source sidecars.
 pub use nara_asset::MODEL_IMPORTER as IMPORTER_ID;
+pub use preflight::{
+    ModelImportPreflightReport, PreflightDisposition, PreflightFinding, preflight_gltf_bytes,
+    preflight_model_source,
+};
 pub use report::{GeometryRepairKind, ModelImportAnimation, ModelImportReport, ModelImportWarning};
-pub use settings::{BaoziImportSettings, GeometryOptimizationSettings};
+pub use settings::{BaoziImportSettings, GeometryOptimizationSettings, ImportCompatibilityPolicy};
 
 /// Registers STL, OBJ, PLY, glTF, and GLB source discovery and conversion.
 pub fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
@@ -39,7 +44,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v2+baozi-0.2.2"
+        "nara.baozi.v3+baozi-0.2.2"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -74,7 +79,8 @@ pub fn import_with_report(
     ctx: &ImportContext<'_>,
 ) -> Result<ModelImportReport, ImportError> {
     let settings = BaoziImportSettings::read(ctx)?;
-    let report = io::read_with_settings(bytes, ctx, &settings)?;
+    let (mut report, mut preflight) = preflight::inspect(bytes, ctx, &settings)?;
+    preflight.apply(&mut report.scene, &settings.compatibility)?;
     let format = report.format.id;
     let mut warnings = report
         .diagnostics
@@ -122,6 +128,7 @@ pub fn import_with_report(
     );
     Ok(ModelImportReport {
         bundle: ImportedBundle::new(primary, products)?,
+        preflight,
         warnings,
         animations,
         material_slots,

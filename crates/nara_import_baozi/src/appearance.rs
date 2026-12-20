@@ -25,7 +25,7 @@ use nara_core::{Color, LinearRgb, Vec2};
 
 use super::{BaoziImportSettings, ModelImportWarning, settings::is_slot_label};
 
-mod images;
+pub(crate) mod images;
 #[cfg(test)]
 mod tests;
 
@@ -518,7 +518,7 @@ fn emissive(material: &Material, texture_strength: f32) -> Result<LinearRgb, &'s
     Ok(narrowed.into())
 }
 
-fn texture_options(
+pub(crate) fn texture_options(
     binding: &TextureBinding,
 ) -> Result<(ImageColorSpace, TextureUvSet, UvTransform2d), &'static str> {
     use TextureRole::*;

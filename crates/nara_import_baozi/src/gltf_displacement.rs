@@ -78,6 +78,7 @@ pub(super) struct Projection<'a> {
     pub json: Option<Vec<u8>>,
     pub bin: Option<(String, &'a [u8])>,
     materials: BTreeMap<u32, MaterialProjection>,
+    images: BTreeMap<u32, baozi::scene::ImageData>,
 }
 
 pub(super) fn project<'a>(
@@ -88,6 +89,7 @@ pub(super) fn project<'a>(
         json: None,
         bin: None,
         materials: BTreeMap::new(),
+        images: BTreeMap::new(),
     };
     let Some((json, bin)) = gltf_parts(bytes) else {
         return Ok(projected);
@@ -100,17 +102,22 @@ pub(super) fn project<'a>(
     {
         return Ok(projected);
     }
-    let Some(materials) = root.member(b"materials") else {
-        return Ok(projected);
-    };
-    let materials: Vec<_> = materials.elements().collect();
-    if !materials.iter().any(|&material| {
-        material.member(b"extensions").is_some_and(|extensions| {
-            [DISPLACEMENT[0], DISPLACEMENT[1], SUBSURFACE]
-                .iter()
-                .any(|name| extensions.member(name.as_bytes()).is_some())
+    let mut edits = JsonEdits::new(json);
+    project_images(root, bin, &mut edits, &mut projected.images)?;
+    let materials: Vec<_> = root
+        .member(b"materials")
+        .into_iter()
+        .flat_map(Json::elements)
+        .collect();
+    if edits.changes.is_empty()
+        && !materials.iter().any(|&material| {
+            material.member(b"extensions").is_some_and(|extensions| {
+                [DISPLACEMENT[0], DISPLACEMENT[1], SUBSURFACE]
+                    .iter()
+                    .any(|name| extensions.member(name.as_bytes()).is_some())
+            })
         })
-    }) {
+    {
         return Ok(projected);
     }
     let used = validate_declarations(root, &materials)?;
@@ -127,7 +134,6 @@ pub(super) fn project<'a>(
         })
         .collect();
     let name_counts = name_counts(names.iter().filter_map(Option::as_deref));
-    let mut edits = JsonEdits::new(json);
     let mut used_carrier = false;
     for (ordinal, material) in materials.into_iter().enumerate() {
         let Some(extensions) = material.member(b"extensions") else {
@@ -226,6 +232,11 @@ pub(super) fn project<'a>(
 
 impl Projection<'_> {
     pub(super) fn restore(&self, scene: &mut Scene) -> Result<(), ReadError> {
+        for image in &mut scene.images {
+            if let Some(data) = image.source_index.and_then(|index| self.images.get(&index)) {
+                image.data = data.clone();
+            }
+        }
         for material in &mut scene.materials {
             let Some((ordinal, projected)) = material
                 .source_index
@@ -708,6 +719,130 @@ fn material_error(ordinal: u32, message: impl std::fmt::Display) -> ReadError {
 
 fn invalid(message: impl Into<String>) -> ReadError {
     ReadError::invalid_data(message)
+}
+
+// Core glTF admits only PNG/JPEG, and KHR_texture_basisu requires compressed data.
+// Carry explicitly declared embedded KTX2 through strict scene validation by ordinal.
+// Restore the original payload before inspecting any bindings or encoding products.
+fn project_images(
+    root: Json<'_>,
+    bin: Option<&[u8]>,
+    edits: &mut JsonEdits<'_>,
+    images: &mut BTreeMap<u32, baozi::scene::ImageData>,
+) -> Result<(), ReadError> {
+    use baozi::import::util::uri::{decode_data_uri, split_data_uri};
+    let views: Vec<_> = root
+        .member(b"bufferViews")
+        .into_iter()
+        .flat_map(Json::elements)
+        .collect();
+    let mut basis = HashSet::new();
+    for texture in root
+        .member(b"textures")
+        .into_iter()
+        .flat_map(Json::elements)
+    {
+        let Some(extensions) = texture.member(b"extensions") else {
+            continue;
+        };
+        let Some(source) = extensions
+            .member(b"KHR_texture_basisu")
+            .and_then(|b| b.member(b"source"))
+        else {
+            continue;
+        };
+        let index = source
+            .index()
+            .ok_or_else(|| invalid("invalid KHR_texture_basisu source"))?;
+        // Preserve the binding for attribution, even when a core fallback exists. The
+        // BasisU payload is never admitted as an uncompressed source.
+        basis.insert(index);
+        edits.replace(extensions, b"{}".to_vec());
+        if let Some(fallback) = texture.member(b"source") {
+            edits.replace(fallback, source.0.to_vec());
+        } else {
+            edits.insert_at_start(texture, format!(r#""source":{index},"#).into_bytes());
+        }
+    }
+    let mut remaining = ImportDependencyIo::MAX_FILE_BYTES;
+    for (index, image) in root
+        .member(b"images")
+        .into_iter()
+        .flat_map(Json::elements)
+        .enumerate()
+    {
+        let uri = image.member(b"uri").and_then(Json::string_value);
+        let declared = image
+            .member(b"mimeType")
+            .is_some_and(|v| v.is_string(b"image/ktx2"));
+        let inline = uri
+            .as_deref()
+            .is_some_and(|s| s.starts_with("data:image/ktx2;"));
+        let external = uri.as_deref().is_some_and(|s| {
+            !s.starts_with("data:") && (declared || s.to_ascii_lowercase().ends_with(".ktx2"))
+        });
+        if !declared && !inline && !external && !basis.contains(&index) {
+            continue;
+        }
+        let data = if basis.contains(&index) {
+            baozi::scene::ImageData::External {
+                uri: format!("basisu:{index}"),
+                media_type: Some("image/ktx2".into()),
+            }
+        } else if external {
+            baozi::scene::ImageData::External {
+                uri: uri.unwrap().into_owned(),
+                media_type: Some("image/ktx2".into()),
+            }
+        } else {
+            let bytes = if inline && image.member(b"bufferView").is_none() {
+                let data = split_data_uri(uri.as_deref().unwrap())?;
+                decode_data_uri(&data, remaining as u64, baozi::ImportMode::Strict)?
+            } else if let (Some(bin), None, Some(view)) = (
+                bin,
+                uri,
+                image
+                    .member(b"bufferView")
+                    .and_then(Json::index)
+                    .and_then(|v| views.get(v)),
+            ) {
+                if view.member(b"buffer").and_then(Json::index) != Some(0) {
+                    continue;
+                }
+                let start = view
+                    .member(b"byteOffset")
+                    .map_or(Some(0), Json::index)
+                    .ok_or_else(|| invalid("invalid image byteOffset"))?;
+                let len = view
+                    .member(b"byteLength")
+                    .and_then(Json::index)
+                    .filter(|&len| len <= remaining)
+                    .ok_or_else(|| invalid("invalid image byteLength"))?;
+                bin.get(start..)
+                    .and_then(|b| b.get(..len))
+                    .ok_or_else(|| invalid("truncated KTX2 buffer view"))?
+                    .to_vec()
+            } else {
+                continue;
+            };
+            remaining -= bytes.len();
+            baozi::scene::ImageData::Encoded {
+                bytes: bytes.into(),
+                media_type: Some("image/ktx2".into()),
+                uri: None,
+            }
+        };
+        // An incomplete signature cannot accidentally be cooked if restoration fails.
+        let mut replacement = br#"{"uri":"data:image/png;base64,iVBORw0KGgo=""#.to_vec();
+        if let Some(name) = image.member(b"name") {
+            replacement.extend_from_slice(br#", "name":"#);
+            replacement.extend_from_slice(name.0);
+        }
+        replacement.push(b'}');
+        edits.replace(image, replacement);
+        images.insert(index as u32, data);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

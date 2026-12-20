@@ -22,6 +22,11 @@ use crate::{LodGroup3d, LodSettings3d, NotShadowCaster, NotShadowReceiver, Rende
 
 mod assets;
 mod prepare;
+mod reimport;
+pub use reimport::{
+    ModelPrimitiveKey, ModelReimportDiff, ModelSceneReadiness, ProductChange, ReimportConflict,
+    TopologyChange,
+};
 mod source;
 #[cfg(test)]
 #[path = "../tests/unit/model_scene/tests.rs"]
@@ -71,14 +76,16 @@ impl ModelScene3d {
         let mut assets = AssetSnapshot::new(world);
         assets.resolve(world, &self, LoadMode::Immediate)?;
         let model = PreparedModel::prepare(world, &self)?;
+        let plan = plan_update(world, root, &model, &self, &assets)?;
         world.entity_mut(root).insert(self.clone());
         publish(
             world,
             root,
             model,
+            plan,
             Attempt {
                 request: self,
-                assets,
+                assets: Arc::new(assets),
                 failed: false,
             },
         );
@@ -96,6 +103,8 @@ impl ModelScene3d {
 pub struct ModelSceneOverrides {
     /// Uniform material override for every primitive in the model.
     pub material: Option<Handle<Material3dAsset>>,
+    /// Per-instance overrides take precedence over the uniform material.
+    pub primitive_materials: std::collections::BTreeMap<ModelPrimitiveKey, Handle<Material3dAsset>>,
     /// Applies to the base-color sampler of each selected material.
     pub albedo_anisotropy: Option<AnisotropyClamp>,
     /// Imported cameras are available as components and can be activated explicitly.
@@ -112,6 +121,7 @@ pub struct ModelSceneOverrides {
 impl ModelSceneOverrides {
     const NONE: Self = Self {
         material: None,
+        primitive_materials: std::collections::BTreeMap::new(),
         albedo_anisotropy: None,
         enable_cameras: false,
         enable_shadows: false,
@@ -187,6 +197,10 @@ pub enum ModelSceneError {
         id: nara_asset::AssetHandleId,
         message: String,
     },
+    #[error("unresolved primitive override {0:?}")]
+    UnknownPrimitive(ModelPrimitiveKey),
+    #[error("model reimport would invalidate a binding: {0:?}")]
+    ReimportConflict(ReimportConflict),
     #[error("invalid authored 3D model: {0}")]
     InvalidSource(String),
     #[error("model node {0} cannot be represented by a finite local TRS")]
@@ -218,7 +232,7 @@ pub struct ModelSceneFailure(pub ModelSceneError);
 #[derive(Component)]
 struct Attempt {
     request: ModelScene3d,
-    assets: AssetSnapshot,
+    assets: Arc<AssetSnapshot>,
     failed: bool,
 }
 
@@ -310,6 +324,10 @@ impl PropagatedEntity {
 /// Hierarchy ownership recorded when the renderer publishes an instance.
 #[derive(Component)]
 struct OwnedModelHierarchy {
+    source: Arc<ModelAsset>,
+    request: ModelScene3d,
+    assets: Arc<AssetSnapshot>,
+    nodes: Vec<Entity>,
     roots: Vec<Entity>,
     owns_root_animation_binding: bool,
     root_properties: RootRenderProperties,
@@ -425,16 +443,20 @@ fn refresh(world: &mut World) {
             .resolve(world, &request, LoadMode::Deferred)
             .and_then(|ready| {
                 ready
-                    .then(|| PreparedModel::prepare(world, &request))
+                    .then(|| {
+                        let model = PreparedModel::prepare(world, &request)?;
+                        let plan = plan_update(world, entity, &model, &request, &assets)?;
+                        Ok((model, plan))
+                    })
                     .transpose()
             });
         let attempt = Attempt {
             request,
-            assets,
+            assets: Arc::new(assets),
             failed: prepared.is_err(),
         };
         match prepared {
-            Ok(Some(model)) => publish(world, entity, model, attempt),
+            Ok(Some((model, plan))) => publish(world, entity, model, plan, attempt),
             Ok(None) => {
                 world
                     .entity_mut(entity)
@@ -451,11 +473,96 @@ fn refresh(world: &mut World) {
     }
 }
 
-fn publish(world: &mut World, root: Entity, model: PreparedModel, attempt: Attempt) {
+#[derive(Default)]
+struct UpdatePlan {
+    diff: ModelReimportDiff,
+    patch: bool,
+    sockets: Vec<(Entity, EntityUuid)>,
+}
+
+fn plan_update(
+    world: &World,
+    root: Entity,
+    model: &PreparedModel,
+    request: &ModelScene3d,
+    assets: &AssetSnapshot,
+) -> Result<UpdatePlan, ModelSceneError> {
+    let Some(live) = world.get::<OwnedModelHierarchy>(root) else {
+        return Ok(UpdatePlan::default());
+    };
+    let diff = live.diff(world, model, assets);
+    let same = live.request.model == request.model;
+    if same
+        && let Some(conflict) = diff.conflicts.iter().find(|c| {
+            matches!(c, ReimportConflict::PrimitiveOrder { .. })
+                || !diff.topology_changes.is_empty()
+        })
+    {
+        return Err(ModelSceneError::ReimportConflict(conflict.clone()));
+    }
+    let a = &live.request.overrides;
+    let b = &request.overrides;
+    let patch = same
+        && diff.topology_changes.is_empty()
+        && a.enable_cameras == b.enable_cameras
+        && a.enable_shadows == b.enable_shadows
+        && a.collider == b.collider
+        && a.animation_root == b.animation_root
+        && world
+            .get::<ModelInstance3d>(root)
+            .is_some_and(|i| i.nodes() == live.nodes);
+    let sockets = if patch {
+        Vec::new()
+    } else {
+        live.sockets(world, &model.source)?
+    };
+    Ok(UpdatePlan {
+        diff,
+        patch,
+        sockets,
+    })
+}
+
+fn publish(
+    world: &mut World,
+    root: Entity,
+    model: PreparedModel,
+    plan: UpdatePlan,
+    attempt: Attempt,
+) {
+    let source = Arc::clone(&model.source);
+    let request = attempt.request.clone();
+    let assets = Arc::clone(&attempt.assets);
+    if plan.patch {
+        model.patch(world, root);
+        let mut live = world.get_mut::<OwnedModelHierarchy>(root).unwrap();
+        live.source = source;
+        live.request = request;
+        live.assets = assets;
+        world
+            .entity_mut(root)
+            .insert((attempt, plan.diff))
+            .remove::<(ModelSceneFailure, WaitingForProducts)>();
+        return;
+    }
+    for &(child, _) in &plan.sockets {
+        world
+            .entity_mut(child)
+            .remove::<nara_scene::spatial::ChildOf>();
+    }
     retire(world, root);
     let (instance, animations, root_properties, propagated) = model.spawn(world, root);
+    for (child, id) in plan.sockets {
+        world.entity_mut(child).insert(nara_scene::spatial::ChildOf(
+            instance.node(id).expect("validated socket"),
+        ));
+    }
     let animation_root = instance.animation_root();
     let ownership = OwnedModelHierarchy {
+        source,
+        request,
+        assets,
+        nodes: instance.nodes().to_vec(),
         roots: instance.roots().to_vec(),
         owns_root_animation_binding: animation_root == root,
         root_properties,
@@ -465,7 +572,7 @@ fn publish(world: &mut World, root: Entity, model: PreparedModel, attempt: Attem
     world.entity_mut(animation_root).insert(binding);
     world
         .entity_mut(root)
-        .insert((instance, animations, ownership, attempt))
+        .insert((instance, animations, ownership, attempt, plan.diff))
         .remove::<(ModelSceneFailure, WaitingForProducts)>();
 }
 
@@ -608,7 +715,7 @@ fn sync_render_properties(world: &mut World, changes: &mut PropertyChanges) {
 fn retire(world: &mut World, root: Entity) {
     let mut entity = world.entity_mut(root);
     if let Some(ownership) = entity.take::<OwnedModelHierarchy>() {
-        entity.remove::<(ModelInstance3d, ModelAnimations)>();
+        entity.remove::<(ModelInstance3d, ModelAnimations, ModelReimportDiff)>();
         if ownership.owns_root_animation_binding {
             entity.remove::<AnimationTargetEntities>();
         }

@@ -108,7 +108,7 @@ pub(super) fn hydrate(world: &mut World) {
             continue;
         };
         rebuilt += 1;
-        let resolved = resolve(world, &source, LoadMode::Deferred);
+        let resolved = resolve(world, entity, &source, LoadMode::Deferred);
         let Ok(mut entity) = world.get_entity_mut(entity) else {
             continue;
         };
@@ -155,7 +155,7 @@ pub(super) fn instantiate(world: &mut World, root: Entity) -> Result<(), ModelSc
         .get::<ModelScene3dSource>()
         .cloned()
         .ok_or(ModelSceneError::MissingSource(root))?;
-    let request = resolve(world, &source, LoadMode::Immediate)?;
+    let request = resolve(world, root, &source, LoadMode::Immediate)?;
     request.clone().instantiate(world, root)?;
     let mount = mount_generation(world);
     let mut entity = world
@@ -187,6 +187,7 @@ fn clear_rejection(entity: &mut EntityWorldMut<'_>) {
 
 fn resolve(
     world: &mut World,
+    root: Entity,
     source: &ModelScene3dSource,
     mode: LoadMode,
 ) -> Result<ModelScene3d, ModelSceneError> {
@@ -201,10 +202,19 @@ fn resolve(
         .material
         .map(|reference| load_product(world, reference, mode))
         .transpose();
+    let model = model?;
+    // This map belongs to the runtime instance. Rehydrating the same authored model
+    // (for example after a uniform material edit) must not erase its panel choices.
+    let primitive_materials = world
+        .get::<ModelScene3d>(root)
+        .filter(|old| old.model == model)
+        .map(|old| old.overrides.primitive_materials.clone())
+        .unwrap_or_default();
     Ok(ModelScene3d {
-        model: model?,
+        model,
         overrides: ModelSceneOverrides {
             material: material?,
+            primitive_materials,
             enable_cameras: source.enable_cameras,
             enable_shadows: source.enable_shadows,
             collider,

@@ -29,7 +29,7 @@ use crate::{
 use super::{
     ModelAnimations, ModelCamera3d, ModelCameraInstantiator3d, ModelMorphWeights, ModelNode3d,
     ModelScene3d, ModelSceneError, PropagatedEntity, RootRenderProperties,
-    assets::{linked_handle, share, value},
+    assets::{linked_handle, share},
 };
 
 struct Primitive {
@@ -50,6 +50,7 @@ struct Node {
 }
 
 pub(super) struct PreparedModel {
+    pub(super) source: Arc<super::ModelAsset>,
     nodes: Vec<Node>,
     animations: ModelAnimations,
     animation_root: Option<EntityUuid>,
@@ -61,9 +62,7 @@ impl PreparedModel {
         world: &mut World,
         request: &ModelScene3d,
     ) -> Result<Self, ModelSceneError> {
-        let source = value(world, request.model)
-            .ok_or(ModelSceneError::MissingModel(request.model.id()))?
-            .clone();
+        let source = share(world, request.model)?;
         let overrides = &request.overrides;
         let animations = source
             .animation_clips()
@@ -106,7 +105,7 @@ impl PreparedModel {
             };
             let mut primitives = Vec::with_capacity(row.primitives.len());
             let mut weights = row.morph_weights.clone();
-            for primitive in &row.primitives {
+            for (slot, primitive) in row.primitives.iter().enumerate() {
                 let mesh = resident_link(world, &mut meshes, primitive.mesh)?;
                 if let Some((skeleton, _)) = &skin {
                     mesh.validate_skin(skeleton)?;
@@ -122,7 +121,10 @@ impl PreparedModel {
                         });
                     }
                 }
-                let material =
+                let key = super::ModelPrimitiveKey { node: row.id, slot };
+                let material = if let Some(&handle) = overrides.primitive_materials.get(&key) {
+                    prepare_material(share(world, handle)?, overrides.albedo_anisotropy)?
+                } else {
                     match (&forced_material, primitive.material) {
                         (Some(material), _) => Arc::clone(material),
                         (None, None) => Arc::clone(&default_material),
@@ -137,7 +139,8 @@ impl PreparedModel {
                                 )?))
                             }
                         },
-                    };
+                    }
+                };
                 let bands = primitive.lods(&source);
                 let lod = (skin.is_none() && mesh.morph_targets().is_empty() && !bands.is_empty())
                     .then(|| LodGroup3d {
@@ -184,11 +187,105 @@ impl PreparedModel {
             });
         }
         Ok(Self {
+            source,
             nodes,
             animations: ModelAnimations(animations),
             animation_root: overrides.animation_root,
             collider: overrides.collider,
         })
+    }
+
+    /// Mesh products can keep an ordinal key even when the exporter moves geometry.
+    /// Compare the published payloads as well as the model's product references.
+    pub(super) fn compare_draws(
+        &self,
+        world: &World,
+        live: &super::OwnedModelHierarchy,
+        diff: &mut super::ModelReimportDiff,
+    ) {
+        use super::{ModelPrimitiveKey, ReimportConflict, TopologyChange};
+        if !diff.topology_changes.is_empty() {
+            return;
+        }
+        let mut draws = live.propagated.iter().filter(|e| e.is_primitive);
+        for (node, &entity) in self.nodes.iter().zip(&live.nodes) {
+            if world.get::<ModelNode3d>(entity) != Some(&ModelNode3d(node.id)) {
+                diff.topology_changes
+                    .push(TopologyChange::NodeProperties(node.id));
+                return;
+            }
+            let mut changed = Vec::new();
+            for (slot, p) in node.primitives.iter().enumerate() {
+                let key = ModelPrimitiveKey {
+                    node: node.id,
+                    slot,
+                };
+                let Some(draw) = draws.next() else {
+                    diff.topology_changes
+                        .push(TopologyChange::PrimitiveAdded(key));
+                    return;
+                };
+                if slot == 0 {
+                    let same_skin = match (&node.skin, world.get::<MeshSkin3d>(draw.entity)) {
+                        (None, None) => true,
+                        (Some((skeleton, _)), Some(skin)) => skeleton.as_ref() == skin.skeleton(),
+                        _ => false,
+                    };
+                    if !same_skin {
+                        diff.topology_changes.push(TopologyChange::Skin(node.id));
+                    }
+                }
+                let Some(mesh) = world
+                    .get::<Mesh3d>(draw.entity)
+                    .and_then(|m| m.0.inline_asset())
+                else {
+                    diff.topology_changes.push(TopologyChange::Mesh(key));
+                    continue;
+                };
+                if !Arc::ptr_eq(mesh, &p.mesh) && mesh != &p.mesh {
+                    diff.topology_changes.push(TopologyChange::Mesh(key));
+                    changed.push((slot, mesh));
+                }
+            }
+            for &(to, _) in &changed {
+                if let Some(&(from, _)) = changed
+                    .iter()
+                    .find(|(from, mesh)| *from != to && **mesh == node.primitives[to].mesh)
+                {
+                    diff.conflicts.push(ReimportConflict::PrimitiveOrder {
+                        node: node.id,
+                        from,
+                        to,
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn patch(self, world: &mut World, root: Entity) {
+        let draws: Vec<_> = world
+            .get::<super::OwnedModelHierarchy>(root)
+            .unwrap()
+            .propagated
+            .iter()
+            .filter(|e| e.is_primitive)
+            .map(|e| e.entity)
+            .collect();
+        for (draw, primitive) in draws
+            .into_iter()
+            .zip(self.nodes.into_iter().flat_map(|n| n.primitives))
+        {
+            if !world
+                .get::<StandardMaterial>(draw)
+                .and_then(|m| m.0.inline_asset())
+                .is_some_and(|m| m == &primitive.material)
+            {
+                world
+                    .entity_mut(draw)
+                    .insert(StandardMaterial::from_asset(primitive.material));
+            }
+        }
+        world.entity_mut(root).insert(self.animations);
     }
 
     pub(super) fn spawn(
@@ -239,11 +336,14 @@ impl PreparedModel {
                     .collect();
                 MeshSkin3d::new(skeleton, joints).expect("prepared skin matches the skeleton")
             });
-            for Primitive {
-                mesh,
-                material,
-                lod,
-            } in node.primitives
+            for (
+                slot,
+                Primitive {
+                    mesh,
+                    material,
+                    lod,
+                },
+            ) in node.primitives.into_iter().enumerate()
             {
                 let has_morphs = !mesh.morph_targets().is_empty();
                 let collider = self.collider.map(|mode| MeshCollider3d {
@@ -251,6 +351,10 @@ impl PreparedModel {
                     mesh: Arc::clone(&mesh),
                 });
                 let mut primitive = world.spawn((
+                    super::ModelPrimitiveKey {
+                        node: node.id,
+                        slot,
+                    },
                     Mesh3d::from_mesh(mesh),
                     StandardMaterial::from_asset(material),
                     Transform3d::IDENTITY,

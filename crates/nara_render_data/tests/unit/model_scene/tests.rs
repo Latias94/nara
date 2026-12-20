@@ -906,7 +906,7 @@ fn a_missing_material_image_reports_failure_without_replacing_the_live_instance(
     );
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(app.world().get::<ModelSceneFailure>(root).is_none());
-    assert_ne!(
+    assert_eq!(
         app.world().get::<ModelInstance3d>(root).unwrap().nodes(),
         original
     );
@@ -1352,4 +1352,222 @@ fn rigid_manifest_is_optional_and_manual_groups_win() {
         (stats.model_sources_visited, stats.model_sources_rebuilt),
         (0, 0)
     );
+}
+
+#[test]
+fn robot_reimport_preserves_per_instance_panel_and_external_hand_socket() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    app.register_asset_loader(ImageAssetLoader).unwrap();
+    let world = app.world_mut().unwrap();
+    let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let original = world
+        .resource::<Assets<ModelAsset>>()
+        .get(model)
+        .unwrap()
+        .clone();
+    let [a, b] = std::array::from_fn(|_| world.spawn_empty().id());
+    let mut request = ModelScene3d::new(model);
+    request.overrides.collider = Some(MeshColliderMode::Bounds);
+    request.clone().instantiate(world, a).unwrap();
+    ModelScene3d::new(model).instantiate(world, b).unwrap();
+    let draws = |world: &World, root| {
+        world
+            .get::<ModelInstance3d>(root)
+            .unwrap()
+            .skin_entities()
+            .collect::<Vec<_>>()
+    };
+    let robot = draws(world, a);
+    let sibling = draws(world, b);
+    let hand = robot[1];
+    let prop = world.spawn(ChildOf(hand)).id();
+    let key = *world.get::<ModelPrimitiveKey>(robot[2]).unwrap();
+    let image_ref = AssetProductRef::named(reference.source_id(), "panel").unwrap();
+    let image = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(image_ref)
+        .unwrap();
+    let pixel = |v| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            vec![v; 4],
+        )
+        .unwrap()
+    };
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(image, pixel(255));
+    let panel = textured_override(world, image_ref);
+    request.overrides.primitive_materials.insert(key, panel);
+    world.entity_mut(a).insert(request.clone());
+    refresh(world);
+    let material = |world: &World, entity| {
+        world
+            .get::<StandardMaterial>(entity)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap()
+            .descriptor()
+            .clone()
+    };
+    assert!(material(world, robot[2]).base_color_texture.is_some());
+    assert!(material(world, sibling[2]).base_color_texture.is_none());
+    assert_eq!(material(world, robot[3]), material(world, sibling[3]));
+    assert!(ModelSceneReadiness::get(world, a).physics_ready);
+    assert!(!ModelSceneReadiness::get(world, b).physics_ready);
+    world
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(image, pixel(42));
+    assert!(
+        ModelReimportDiff::preview(world, a, &request)
+            .unwrap()
+            .texture_changes
+            .contains(&ProductChange::Resident(image.id()))
+    );
+    refresh(world);
+    let mut desc = material(world, robot[2]);
+    desc.roughness = 0.21;
+    world
+        .resource_mut::<Assets<Material3dAsset>>()
+        .insert(panel, Material3dAsset::new(desc.clone()).unwrap());
+    refresh(world);
+    assert!(
+        world
+            .get::<ModelReimportDiff>(a)
+            .unwrap()
+            .material_changes
+            .contains(&ProductChange::Resident(panel.id()))
+    );
+    let clip = world
+        .get::<ModelAnimations>(a)
+        .unwrap()
+        .named("Fly")
+        .unwrap();
+    world
+        .resource_mut::<Assets<PropertyAnimationClip>>()
+        .insert(
+            clip,
+            PropertyAnimationClip::new(
+                Duration::from_secs(3),
+                PropertyPlaybackMode::Once,
+                vec![],
+                vec![],
+            )
+            .unwrap(),
+        );
+    refresh(world);
+    assert!(
+        world
+            .get::<ModelReimportDiff>(a)
+            .unwrap()
+            .animation_clip_changes
+            .contains(&ProductChange::Resident(clip.id()))
+    );
+    let mut rows = original.nodes().to_vec();
+    rows[1].primitives.swap(0, 1);
+    let reordered = ModelAsset::new(rows).unwrap();
+    assert!(
+        matches!(ModelReimportDiff::between(&original,&reordered).conflicts[0],ReimportConflict::PrimitiveOrder{node,from:1,to:0} if node==key.node)
+    );
+    world
+        .resource_mut::<Assets<ModelAsset>>()
+        .insert(model, reordered);
+    refresh(world);
+    assert!(matches!(
+        world.get::<ModelSceneFailure>(a),
+        Some(ModelSceneFailure(ModelSceneError::ReimportConflict(_)))
+    ));
+    let deleted = ModelAsset::new(vec![original.nodes()[0].clone()]).unwrap();
+    assert!(
+        ModelReimportDiff::between(&original, &deleted)
+            .topology_changes
+            .contains(&TopologyChange::Removed(key.node))
+    );
+    let mut bad = original.nodes().to_vec();
+    bad[1].skin.as_mut().unwrap().joints.pop();
+    world
+        .resource_mut::<Assets<ModelAsset>>()
+        .insert(model, ModelAsset::new(bad).unwrap());
+    refresh(world);
+    assert!(matches!(
+        world.get::<ModelSceneFailure>(a),
+        Some(ModelSceneFailure(ModelSceneError::Skin(_)))
+    ));
+    assert_eq!(draws(world, a), robot);
+    assert_eq!(world.get::<ChildOf>(prop).unwrap().parent(), hand);
+    assert_eq!(material(world, robot[2]), desc);
+    assert!(world.get::<AnimationTargetEntities>(a).is_some());
+    assert!(ModelSceneReadiness::get(world, a).render_ready);
+    world.entity_mut(robot[2]).remove::<StandardMaterial>();
+    let ready = ModelSceneReadiness::get(world, a);
+    assert!(ready.hierarchy_ready && ready.physics_ready && !ready.render_ready);
+}
+
+#[test]
+fn structural_refresh_remaps_external_children_and_refuses_a_missing_socket() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    let world = app.world_mut().unwrap();
+    let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let request = ModelScene3d::new(model);
+    let root = world.spawn_empty().id();
+    request.clone().instantiate(world, root).unwrap();
+    let hand_id = DRAW.parse().unwrap();
+    let hand = world
+        .get::<ModelInstance3d>(root)
+        .unwrap()
+        .node(hand_id)
+        .unwrap();
+    let prop = world.spawn(ChildOf(hand)).id();
+    let mut rows = world
+        .resource::<Assets<ModelAsset>>()
+        .get(model)
+        .unwrap()
+        .nodes()
+        .to_vec();
+    rows[1].parent = None;
+    let mut duplicate = rows.clone();
+    duplicate[0].name = duplicate[1].name.clone();
+    let repeated = duplicate[1].primitives[0];
+    duplicate[1].primitives.push(repeated);
+    let dup = ModelAsset::new(duplicate).unwrap();
+    let reparented = ModelAsset::new(rows.clone()).unwrap();
+    let conflicts = ModelReimportDiff::between(&reparented, &dup).conflicts;
+    assert!(matches!(
+        conflicts.as_slice(),
+        [
+            ReimportConflict::DuplicateNodeName { .. },
+            ReimportConflict::DuplicatePrimitive { .. }
+        ]
+    ));
+    world
+        .resource_mut::<Assets<ModelAsset>>()
+        .insert(model, reparented);
+    refresh(world);
+    let next = world
+        .get::<ModelInstance3d>(root)
+        .unwrap()
+        .node(hand_id)
+        .unwrap();
+    assert_ne!(next, hand);
+    assert_eq!(world.get::<ChildOf>(prop).unwrap().parent(), next);
+    rows.pop();
+    world
+        .resource_mut::<Assets<ModelAsset>>()
+        .insert(model, ModelAsset::new(rows).unwrap());
+    let preview = ModelReimportDiff::preview(world, root, &request).unwrap();
+    assert!(
+        preview
+            .conflicts
+            .contains(&ReimportConflict::MissingSocket(hand_id))
+    );
+    refresh(world);
+    assert!(
+        matches!(world.get::<ModelSceneFailure>(root),Some(ModelSceneFailure(ModelSceneError::ReimportConflict(ReimportConflict::MissingSocket(id)))) if *id==hand_id)
+    );
+    assert_eq!(world.get::<ChildOf>(prop).unwrap().parent(), next);
 }
