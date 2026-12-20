@@ -2,7 +2,15 @@ use super::{Import2dError, Invalid, TilesetGrid, cells, dimensions, parse};
 use nara_asset::tilemap::TileSetAsset;
 use nara_core::AssetId;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_opacity() -> f32 {
+    1.0
+}
 
 #[derive(Debug)]
 pub struct ImportedLdtkProject {
@@ -28,6 +36,8 @@ impl LdtkTilesetDef {
 #[serde(rename_all = "camelCase")]
 pub struct LdtkLevel {
     pub identifier: String,
+    #[serde(default)]
+    pub iid: Option<String>,
     pub px_wid: u32,
     pub px_hei: u32,
     #[serde(default)]
@@ -50,6 +60,8 @@ pub enum LdtkLayerKind {
 pub struct LdtkLayer {
     #[serde(rename = "__identifier", alias = "identifier")]
     pub identifier: String,
+    #[serde(default)]
+    pub iid: Option<String>,
     #[serde(rename = "__type")]
     pub kind: LdtkLayerKind,
     #[serde(rename = "__gridSize")]
@@ -60,6 +72,18 @@ pub struct LdtkLayer {
     pub rows: Option<u32>,
     #[serde(rename = "__tilesetDefUid")]
     pub tileset_uid: Option<u32>,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default = "default_opacity", rename = "__opacity", alias = "opacity")]
+    pub opacity: f32,
+    #[serde(default, rename = "pxOffsetX")]
+    pub px_offset_x: i32,
+    #[serde(default, rename = "pxOffsetY")]
+    pub px_offset_y: i32,
+    #[serde(default, rename = "__pxTotalOffsetX", alias = "pxTotalOffsetX")]
+    pub px_total_offset_x: Option<i32>,
+    #[serde(default, rename = "__pxTotalOffsetY", alias = "pxTotalOffsetY")]
+    pub px_total_offset_y: Option<i32>,
     #[serde(default, rename = "gridTiles")]
     pub grid_tiles: Vec<LdtkTile>,
     #[serde(default, rename = "autoLayerTiles")]
@@ -68,6 +92,23 @@ pub struct LdtkLayer {
     pub int_grid: Vec<i32>,
     #[serde(default, rename = "entityInstances")]
     pub entities: Vec<LdtkEntity>,
+}
+
+impl LdtkLayer {
+    /// Returns LDtk's total pixel offset (`__pxTotalOffsetX/Y`, or `pxOffsetX/Y` when absent).
+    #[must_use]
+    pub const fn total_px_offset(&self) -> [i32; 2] {
+        [
+            match self.px_total_offset_x {
+                Some(total) => total,
+                None => self.px_offset_x,
+            },
+            match self.px_total_offset_y {
+                Some(total) => total,
+                None => self.px_offset_y,
+            },
+        ]
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,7 +150,17 @@ impl TryFrom<RawTile> for LdtkTile {
 pub struct LdtkEntity {
     #[serde(rename = "__identifier", alias = "identifier")]
     pub identifier: String,
+    #[serde(default)]
+    pub iid: Option<String>,
     pub px: [i32; 2],
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default, rename = "__pivot", alias = "pivot")]
+    pub pivot: Option<[f32; 2]>,
+    #[serde(default, rename = "__tags", alias = "tags")]
+    pub tags: Vec<String>,
     #[serde(default, rename = "fieldInstances")]
     pub fields: Vec<LdtkField>,
 }
@@ -198,24 +249,91 @@ pub fn import_ldtk_json(bytes: &[u8]) -> Result<ImportedLdtkProject, Import2dErr
             grid,
         });
     }
-    for level in &levels {
-        dimensions(level.px_wid, level.px_hei)?;
-        for layer in &level.layers {
-            let side = layer.grid_size;
-            dimensions(side, side)?;
-            let width = layer.columns.unwrap_or_else(|| level.px_wid.div_ceil(side));
-            let height = layer.rows.unwrap_or_else(|| level.px_hei.div_ceil(side));
-            let count = cells(width, height)?;
-            if !layer.int_grid.is_empty() && layer.int_grid.len() != count {
-                return Err(Invalid("LDtk IntGrid length"));
+    {
+        let mut seen_level_iids = BTreeSet::new();
+        let mut seen_layer_iids = BTreeSet::new();
+        let mut seen_entity_iids = BTreeSet::new();
+        for level in &levels {
+            dimensions(level.px_wid, level.px_hei)?;
+            if let Some(iid) = level.iid.as_deref() {
+                if iid.trim().is_empty() {
+                    return Err(Import2dError::InvalidLayerId {
+                        format: "LDtk",
+                        layer: level.identifier.clone(),
+                        reason: "level iid must be non-empty",
+                    });
+                }
+                if !seen_level_iids.insert(iid) {
+                    return Err(Import2dError::DuplicateLayerId {
+                        format: "LDtk",
+                        id: iid.to_owned(),
+                        layer: level.identifier.clone(),
+                    });
+                }
             }
-            let grid = layer
-                .tileset_uid
-                .map(|id| grids.get(&id).ok_or(Invalid("unknown LDtk tileset")))
-                .transpose()?;
-            for tile in layer.grid_tiles.iter().chain(&layer.auto_layer_tiles) {
-                if grid.is_none_or(|grid| tile.tile_id >= grid.tile_count) {
-                    return Err(Invalid("missing tileset or invalid LDtk tile index"));
+            for layer in &level.layers {
+                let layer_name = format!("{}/{}", level.identifier, layer.identifier);
+                if let Some(iid) = layer.iid.as_deref() {
+                    if iid.trim().is_empty() {
+                        return Err(Import2dError::InvalidLayerId {
+                            format: "LDtk",
+                            layer: layer_name.clone(),
+                            reason: "layer iid must be non-empty",
+                        });
+                    }
+                    if !seen_layer_iids.insert(iid) {
+                        return Err(Import2dError::DuplicateLayerId {
+                            format: "LDtk",
+                            id: iid.to_owned(),
+                            layer: layer_name.clone(),
+                        });
+                    }
+                }
+                if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
+                    return Err(Invalid("LDtk layer opacity outside 0..=1"));
+                }
+                let side = layer.grid_size;
+                dimensions(side, side)?;
+                let width = layer.columns.unwrap_or_else(|| level.px_wid.div_ceil(side));
+                let height = layer.rows.unwrap_or_else(|| level.px_hei.div_ceil(side));
+                let count = cells(width, height)?;
+                if !layer.int_grid.is_empty() && layer.int_grid.len() != count {
+                    return Err(Invalid("LDtk IntGrid length"));
+                }
+                let grid = layer
+                    .tileset_uid
+                    .map(|id| grids.get(&id).ok_or(Invalid("unknown LDtk tileset")))
+                    .transpose()?;
+                for tile in layer.grid_tiles.iter().chain(&layer.auto_layer_tiles) {
+                    if grid.is_none_or(|grid| tile.tile_id >= grid.tile_count) {
+                        return Err(Invalid("missing tileset or invalid LDtk tile index"));
+                    }
+                }
+                for entity in &layer.entities {
+                    if let Some(iid) = entity.iid.as_deref() {
+                        if iid.trim().is_empty() {
+                            return Err(Import2dError::InvalidObjectId {
+                                format: "LDtk",
+                                layer: layer_name.clone(),
+                                reason: "entity iid must be non-empty",
+                            });
+                        }
+                        if !seen_entity_iids.insert(iid) {
+                            return Err(Import2dError::DuplicateObjectId {
+                                format: "LDtk",
+                                id: iid.to_owned(),
+                                layer: layer_name.clone(),
+                            });
+                        }
+                    }
+                    if entity.width > super::MAX_SIDE || entity.height > super::MAX_SIDE {
+                        return Err(Invalid("LDtk entity dimensions outside 0..=16384"));
+                    }
+                    if let Some(pivot) = entity.pivot
+                        && (!pivot[0].is_finite() || !pivot[1].is_finite())
+                    {
+                        return Err(Invalid("non-finite LDtk entity pivot"));
+                    }
                 }
             }
         }

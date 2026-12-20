@@ -12,7 +12,8 @@ use nara_core::{AssetId, vfs::VfsPath};
 
 use super::{
     Import2dError, ImportedAsepriteSheet, ImportedLdtkProject, ImportedTiledMap, Invalid,
-    MAX_SOURCE_BYTES, aseprite::parse_sheet, import_ldtk_json, import_tiled_json, tile_scene,
+    MAX_SOURCE_BYTES, MapImportSemanticConfig, aseprite::parse_sheet, import_ldtk_json,
+    import_tiled_json, tile_scene,
 };
 
 #[derive(Clone, Copy)]
@@ -39,13 +40,13 @@ const FORMATS: [Format; 3] = [
     Format {
         id: TILED_IMPORTER,
         extensions: TILED_EXTENSIONS,
-        version: "nara.tiled.ntls-nscn.v1",
+        version: "nara.tiled.ntls-nscn.v2",
         parse: |bytes| import_tiled_json(bytes).map(Source::Tiled),
     },
     Format {
         id: LDTK_IMPORTER,
         extensions: LDTK_EXTENSIONS,
-        version: "nara.ldtk.ntls-nscn.v1",
+        version: "nara.ldtk.ntls-nscn.v2",
         parse: |bytes| import_ldtk_json(bytes).map(Source::Ldtk),
     },
 ];
@@ -108,14 +109,20 @@ impl AssetImporter for Format {
         let image = meta.id();
         let (set, scene) = match source {
             Source::Aseprite(sheet, _) => return animation(id, image, sheet),
-            Source::Tiled(map) => (
-                map.tilesets[0].to_tileset_asset(image),
-                tile_scene::tiled(id, &map)?,
-            ),
-            Source::Ldtk(project) => (
-                project.tilesets[0].to_tileset_asset(image),
-                tile_scene::ldtk(id, &project)?,
-            ),
+            Source::Tiled(map) => {
+                let config = MapImportSemanticConfig::from_meta(ctx.meta())?;
+                (
+                    map.tilesets[0].to_tileset_asset(image),
+                    tile_scene::lower_tiled_scene(id, &map, &config)?.scene,
+                )
+            }
+            Source::Ldtk(project) => {
+                let config = MapImportSemanticConfig::from_meta(ctx.meta())?;
+                (
+                    project.tilesets[0].to_tileset_asset(image),
+                    tile_scene::lower_ldtk_scene(id, &project, &config)?.scene,
+                )
+            }
         };
         let bytes = set
             .map_err(ImportError::adapter)?

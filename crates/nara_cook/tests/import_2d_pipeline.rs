@@ -12,11 +12,18 @@ use nara_asset::{
 };
 use nara_cook::{
     delivery::{DeliveryReport, cook_project, default_importers, verify_bake_archive},
+    import_2d::{
+        HiddenLayerPolicy, Import2dError, MapImportSemanticConfig, MapSemanticRule,
+        SemanticImportMode, SemanticRole, UnmappedSemanticKind, UnmappedSemanticReason,
+        import_ldtk_json, import_tiled_json, lower_ldtk_scene, lower_tiled_scene,
+    },
     process::ProjectTrust,
 };
+use nara_core::Vec2;
 use nara_render_data::animation::SpriteAnimationSet;
 use nara_scene::{
-    components::{TilemapSource, Transform2d},
+    Name, Tags, Visibility,
+    components::{ColliderSource, TilemapSource, Transform2d},
     cooked::{CookedRegistry, CookedScene},
 };
 use serde_json::{Value, json};
@@ -63,13 +70,13 @@ fn tiled(image: &str) -> Value {
     json!({"orientation":"orthogonal","width":2,"height":2,"tilewidth":2,"tileheight":2,
         "tilesets":[{"firstgid":7,"name":"ground","tilewidth":2,"tileheight":2,
             "columns":2,"tilecount":2,"image":image,"imagewidth":4,"imageheight":2}],
-        "layers":[{"name":"floor","type":"tilelayer","data":[7,8,0,7]}]})
+        "layers":[{"id":1,"name":"floor","type":"tilelayer","data":[7,8,0,7]}]})
 }
 
 fn ldtk() -> Value {
     json!({"defs":{"tilesets":[{"identifier":"World","uid":3,"tileGridSize":2,"pxWid":4,"pxHei":2,"relPath":"../world.png"}]},
-        "levels":[{"identifier":"Level","pxWid":4,"pxHei":2,"worldX":16,"layerInstances":[
-            {"__identifier":"Walls","__type":"Tiles","__tilesetDefUid":3,"__gridSize":2,"gridTiles":[{"px":[2,0],"t":1}]}]}]})
+        "levels":[{"identifier":"Level","iid":"level-0","pxWid":4,"pxHei":2,"worldX":16,"layerInstances":[
+            {"__identifier":"Walls","iid":"layer-walls","__type":"Tiles","__tilesetDefUid":3,"__gridSize":2,"gridTiles":[{"px":[2,0],"t":1}]}]}]})
 }
 
 fn cook(root: &Path) -> DeliveryReport {
@@ -296,4 +303,825 @@ fn registry_admits_compound_suffixes_without_claiming_json() {
     let path = AssetSourcePath::new("actor.json").unwrap();
     assert!(registry.importer_for_path(&path).is_none());
     assert!(!nara_asset::requires_cooked_importer(&path));
+}
+
+// This uses the module's existing project(), png(), tiled(), cook() and meta() helpers.
+fn audit2d_layer(root: &Path, map: &Value, layer: i32) -> (nara_core::EntityUuid, [f32; 2]) {
+    let path = "maps/room.tmj";
+    write_json(root, path, map);
+    let report = cook(root);
+    let id = meta(root, path, TILED_IMPORTER);
+    let pack = NpakArchive::open(report.archive).unwrap();
+    let key = AssetProductRef::named(id, "tilemap").unwrap();
+    let bytes = pack.read_product_kind(key, NpakEntryKind::Scene).unwrap();
+    let scene = CookedScene::parse(&bytes).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let prepared = scene.prepare(&registry).unwrap();
+    let rows: Vec<_> = prepared
+        .rows()
+        .filter(|row| row.get::<TilemapSource>().is_some_and(|grid| grid.layer == layer))
+        .map(|row| (row.id(), row.get::<Transform2d>().unwrap().translation.to_array()))
+        .collect();
+    assert_eq!(rows.len(), 1, "the observed layer must remain a single logical row");
+    rows[0]
+}
+
+#[test]
+fn audit2d_tiled_flip_in_another_layer_keeps_upper_uuid() {
+    let dir = project();
+    let root = dir.path();
+    png(root, "ground.png", 240);
+    let mut map = tiled("../ground.png");
+    map["layers"][0]["id"] = json!(10);
+    map["layers"].as_array_mut().unwrap().push(json!({
+        "id": 20, "name": "canopy", "type": "tilelayer", "data": [0, 0, 8, 0]
+    }));
+    let before = audit2d_layer(root, &map, 1);
+    map["layers"][0]["data"][0] = json!(0x8000_0007u32);
+    let after = audit2d_layer(root, &map, 1);
+    assert_eq!(before.0, after.0, "unrelated orientation changed the canopy UUID");
+}
+
+#[test]
+fn audit2d_tiled_offset_moves_layer_in_y_up_space() {
+    let dir = project();
+    let root = dir.path();
+    png(root, "ground.png", 240);
+    let mut map = tiled("../ground.png");
+    map["layers"][0]["id"] = json!(10);
+    let (_, before) = audit2d_layer(root, &map, 0);
+    map["layers"][0]["offsetx"] = json!(6);
+    map["layers"][0]["offsety"] = json!(4);
+    let (_, after) = audit2d_layer(root, &map, 0);
+    assert_eq!([after[0] - before[0], after[1] - before[1]], [6.0, -4.0]);
+}
+
+#[test]
+fn tiled_reorder_rename_insert_and_group_offsets_preserve_layer_uuids() {
+    let dir = project();
+    let root = dir.path();
+    png(root, "ground.png", 240);
+    let mut map = tiled("../ground.png");
+    map["layers"][0]["id"] = json!(10);
+    map["layers"].as_array_mut().unwrap().push(json!({
+        "id": 20,
+        "name": "canopy",
+        "type": "tilelayer",
+        "data": [0, 0, 8, 0]
+    }));
+    let (floor_uuid, _) = audit2d_layer(root, &map, 0);
+    let (canopy_uuid, _) = audit2d_layer(root, &map, 1);
+    assert_ne!(floor_uuid, canopy_uuid);
+
+    // Reorder layers and rename canopy: both UUIDs must remain identical.
+    map["layers"] = json!([
+        {"id": 20, "name": "treetops", "type": "tilelayer", "data": [0, 0, 8, 0]},
+        {"id": 10, "name": "floor", "type": "tilelayer", "data": [7, 8, 0, 7]}
+    ]);
+    let (canopy_reordered, _) = audit2d_layer(root, &map, 0);
+    let (floor_reordered, _) = audit2d_layer(root, &map, 1);
+    assert_eq!(canopy_reordered, canopy_uuid);
+    assert_eq!(floor_reordered, floor_uuid);
+
+    // Insert a new layer at the front and wrap floor in a group with inherited offsets.
+    map["layers"] = json!([
+        {"id": 5, "name": "backdrop", "type": "tilelayer", "data": [7, 0, 0, 0]},
+        {"id": 20, "name": "treetops", "type": "tilelayer", "data": [0, 0, 8, 0]},
+        {
+            "id": 99,
+            "name": "world_group",
+            "type": "group",
+            "offsetx": 3,
+            "offsety": 5,
+            "layers": [
+                {
+                    "id": 10,
+                    "name": "floor",
+                    "type": "tilelayer",
+                    "offsetx": 2,
+                    "offsety": 1,
+                    "data": [7, 8, 0, 7]
+                }
+            ]
+        }
+    ]);
+    let (backdrop_uuid, _) = audit2d_layer(root, &map, 0);
+    let (canopy_shifted, _) = audit2d_layer(root, &map, 1);
+    let (floor_grouped, floor_pos) = audit2d_layer(root, &map, 2);
+    assert_ne!(backdrop_uuid, floor_uuid);
+    assert_ne!(backdrop_uuid, canopy_uuid);
+    assert_eq!(canopy_shifted, canopy_uuid);
+    assert_eq!(floor_grouped, floor_uuid);
+    assert_eq!(floor_pos, [5.0, -6.0]);
+}
+
+#[test]
+fn tiled_missing_and_duplicate_layer_ids_produce_explicit_diagnostics() {
+    let dir = project();
+    let root = dir.path();
+    png(root, "ground.png", 240);
+    let path = "maps/room.tmj";
+    write_json(root, path, &tiled("../ground.png"));
+    let published = cook(root);
+    let baseline = fs::read(&published.archive).unwrap();
+
+    // Missing layer id fails Cook with explicit diagnostic and preserves published archive.
+    let mut missing_id = tiled("../ground.png");
+    missing_id["layers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("id");
+    write_json(root, path, &missing_id);
+    let err = cook_project(root, ProjectTrust::Untrusted, || false, |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("missing stable Tiled layer id"),
+        "expected missing layer id diagnostic, got: {err}"
+    );
+    assert_eq!(fs::read(&published.archive).unwrap(), baseline);
+
+    // Duplicate layer id is rejected at parse time and during Cook.
+    let mut dup_id = tiled("../ground.png");
+    dup_id["layers"].as_array_mut().unwrap().push(json!({
+        "id": 1,
+        "name": "duplicate_floor",
+        "type": "tilelayer",
+        "data": [0, 0, 0, 7]
+    }));
+    let parse_err = import_tiled_json(&serde_json::to_vec(&dup_id).unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            parse_err,
+            Import2dError::DuplicateLayerId {
+                format: "Tiled",
+                ref id,
+                ..
+            } if id == "1"
+        ),
+        "unexpected error: {parse_err}"
+    );
+    write_json(root, path, &dup_id);
+    let cook_err = cook_project(root, ProjectTrust::Untrusted, || false, |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(
+        cook_err.contains("duplicate Tiled layer id"),
+        "expected duplicate layer id diagnostic, got: {cook_err}"
+    );
+    assert_eq!(fs::read(&published.archive).unwrap(), baseline);
+
+    // Zero layer id is rejected as invalid.
+    let mut zero_id = tiled("../ground.png");
+    zero_id["layers"][0]["id"] = json!(0);
+    let zero_err = import_tiled_json(&serde_json::to_vec(&zero_id).unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            zero_err,
+            Import2dError::InvalidLayerId {
+                format: "Tiled",
+                ..
+            }
+        ),
+        "unexpected error: {zero_err}"
+    );
+}
+
+#[test]
+fn ldtk_layer_iid_stability_and_missing_or_duplicate_diagnostics() {
+    let source_id: AssetId = "0193a100-1111-7000-8000-000000000081".parse().unwrap();
+    let mut doc = ldtk();
+    doc["levels"][0]["layerInstances"] = json!([
+        {
+            "__identifier": "Canopy",
+            "iid": "iid-canopy",
+            "__type": "Tiles",
+            "__tilesetDefUid": 3,
+            "__gridSize": 2,
+            "gridTiles": [{"px": [0, 0], "t": 0}]
+        },
+        {
+            "__identifier": "Ground",
+            "iid": "iid-ground",
+            "__type": "Tiles",
+            "__tilesetDefUid": 3,
+            "__gridSize": 2,
+            "gridTiles": [{"px": [0, 0], "t": 1}, {"px": [2, 0], "t": 0}]
+        }
+    ]);
+
+    let lower_layer_uuid = |value: &Value, target_layer: i32| -> nara_core::EntityUuid {
+        let parsed = import_ldtk_json(&serde_json::to_vec(value).unwrap()).unwrap();
+        let lowered =
+            lower_ldtk_scene(source_id, &parsed, &MapImportSemanticConfig::default()).unwrap();
+        let scene = CookedScene::parse(&lowered.scene.bytes).unwrap();
+        let mut registry = CookedRegistry::new();
+        registry.register_builtins().unwrap();
+        let prepared = scene.prepare(&registry).unwrap();
+        let rows: Vec<_> = prepared
+            .rows()
+            .filter(|row| {
+                row.get::<TilemapSource>()
+                    .is_some_and(|grid| grid.layer == target_layer)
+            })
+            .map(|row| row.id())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        rows[0]
+    };
+
+    // LDtk reverses layer order: Ground -> layer 0, Canopy -> layer 1.
+    let ground_before = lower_layer_uuid(&doc, 0);
+    let canopy_before = lower_layer_uuid(&doc, 1);
+    assert_ne!(ground_before, canopy_before);
+
+    // Flip a tile in Ground, rename Canopy, and insert an extra foreground layer.
+    doc["levels"][0]["layerInstances"] = json!([
+        {
+            "__identifier": "Overlay",
+            "iid": "iid-overlay",
+            "__type": "Tiles",
+            "__tilesetDefUid": 3,
+            "__gridSize": 2,
+            "gridTiles": [{"px": [2, 0], "t": 1}]
+        },
+        {
+            "__identifier": "Foliage",
+            "iid": "iid-canopy",
+            "__type": "Tiles",
+            "__tilesetDefUid": 3,
+            "__gridSize": 2,
+            "gridTiles": [{"px": [0, 0], "t": 0}]
+        },
+        {
+            "__identifier": "Ground",
+            "iid": "iid-ground",
+            "__type": "Tiles",
+            "__tilesetDefUid": 3,
+            "__gridSize": 2,
+            "gridTiles": [{"px": [0, 0], "t": 1, "f": 1}, {"px": [2, 0], "t": 0}]
+        }
+    ]);
+    let canopy_after = lower_layer_uuid(&doc, 1);
+    assert_eq!(canopy_after, canopy_before);
+
+    // Duplicate layer iid produces typed DuplicateLayerId.
+    let mut dup = doc.clone();
+    dup["levels"][0]["layerInstances"][0]["iid"] = json!("iid-canopy");
+    let dup_err = import_ldtk_json(&serde_json::to_vec(&dup).unwrap()).unwrap_err();
+    assert!(
+        matches!(
+            dup_err,
+            Import2dError::DuplicateLayerId {
+                format: "LDtk",
+                ref id,
+                ..
+            } if id == "iid-canopy"
+        ),
+        "unexpected error: {dup_err}"
+    );
+
+    // Missing layer iid is rejected during scene lowering.
+    let mut missing = ldtk();
+    missing["levels"][0]["layerInstances"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("iid");
+    let parsed_missing = import_ldtk_json(&serde_json::to_vec(&missing).unwrap()).unwrap();
+    let missing_err = lower_ldtk_scene(
+        source_id,
+        &parsed_missing,
+        &MapImportSemanticConfig::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        missing_err.contains("missing stable LDtk layer id"),
+        "expected missing LDtk layer id diagnostic, got: {missing_err}"
+    );
+}
+
+#[test]
+fn tiled_semantic_mapping_visibility_and_strict_unmapped_report() {
+    let source_id: AssetId = "0193a100-1111-7000-8000-000000000082".parse().unwrap();
+    let map_json = json!({
+        "orientation": "orthogonal",
+        "width": 2,
+        "height": 2,
+        "tilewidth": 8,
+        "tileheight": 8,
+        "tilesets": [{
+            "firstgid": 1,
+            "name": "ground",
+            "tilewidth": 8,
+            "tileheight": 8,
+            "columns": 2,
+            "tilecount": 2,
+            "image": "../ground.png",
+            "imagewidth": 16,
+            "imageheight": 8
+        }],
+        "layers": [
+            {
+                "id": 10,
+                "name": "floor",
+                "type": "tilelayer",
+                "visible": true,
+                "data": [1, 2, 0, 1]
+            },
+            {
+                "id": 20,
+                "name": "secrets",
+                "type": "tilelayer",
+                "visible": false,
+                "offsetx": 4,
+                "offsety": 2,
+                "data": [0, 0, 2, 0]
+            },
+            {
+                "id": 30,
+                "name": "gameplay",
+                "type": "objectgroup",
+                "offsetx": 2,
+                "offsety": 4,
+                "objects": [
+                    {
+                        "id": 101,
+                        "name": "hero_spawn",
+                        "class": "spawn",
+                        "point": true,
+                        "x": 6,
+                        "y": 8
+                    },
+                    {
+                        "id": 102,
+                        "name": "exit_sensor",
+                        "type": "trigger",
+                        "x": 10,
+                        "y": 12,
+                        "width": 8,
+                        "height": 6
+                    },
+                    {
+                        "id": 103,
+                        "name": "pillar_blocker",
+                        "class": "blocker",
+                        "ellipse": true,
+                        "x": 20,
+                        "y": 10,
+                        "width": 6,
+                        "height": 6
+                    },
+                    {
+                        "id": 104,
+                        "name": "mystery_prop",
+                        "class": "decor",
+                        "x": 0,
+                        "y": 0,
+                        "width": 4,
+                        "height": 4
+                    }
+                ]
+            }
+        ]
+    });
+    let parsed = import_tiled_json(&serde_json::to_vec(&map_json).unwrap()).unwrap();
+
+    // 1. Default VisualOnly mode: emits visual layers (hidden preserved as Visibility::Hidden)
+    //    and reports all 4 unmapped gameplay objects explicitly.
+    let visual =
+        lower_tiled_scene(source_id, &parsed, &MapImportSemanticConfig::default()).unwrap();
+    assert_eq!(visual.report.visual_layers, 2);
+    assert_eq!(visual.report.hidden_visual_layers, 1);
+    assert_eq!(visual.report.skipped_hidden_layers, 0);
+    assert_eq!(
+        (
+            visual.report.spawns,
+            visual.report.triggers,
+            visual.report.blockers
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(visual.report.unmapped.len(), 4);
+    assert!(visual.report.unmapped.iter().all(|item| {
+        item.kind == UnmappedSemanticKind::TiledObject
+            && item.layer_name == "gameplay"
+            && item.layer_id == "30"
+            && item.reason == UnmappedSemanticReason::VisualOnlyMode
+    }));
+    let visual_scene = CookedScene::parse(&visual.scene.bytes).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let prepared_visual = visual_scene.prepare(&registry).unwrap();
+    let hidden_row = prepared_visual
+        .rows()
+        .find(|row| {
+            row.get::<Name>()
+                .is_some_and(|name| name.as_str() == "secrets")
+        })
+        .unwrap();
+    assert_eq!(hidden_row.get::<Visibility>(), Some(&Visibility::Hidden));
+    assert_eq!(
+        hidden_row.get::<Transform2d>().unwrap().translation,
+        Vec2::new(4.0, -2.0)
+    );
+
+    // 2. HiddenLayerPolicy::Skip omits hidden tile layers.
+    let skip_cfg = MapImportSemanticConfig::default().with_hidden_layers(HiddenLayerPolicy::Skip);
+    let skipped = lower_tiled_scene(source_id, &parsed, &skip_cfg).unwrap();
+    assert_eq!(skipped.report.visual_layers, 1);
+    assert_eq!(skipped.report.skipped_hidden_layers, 1);
+
+    // 3. Permissive mode maps spawn/trigger/blocker and reports mystery_prop as NoMatchingRule.
+    let semantic_cfg = MapImportSemanticConfig::permissive()
+        .with_rule(MapSemanticRule::new("spawn", SemanticRole::Spawn).with_tag("player"))
+        .with_rule(MapSemanticRule::new("trigger", SemanticRole::Trigger).with_tag("exit"))
+        .with_rule(MapSemanticRule::new("blocker", SemanticRole::Blocker));
+    let lowered = lower_tiled_scene(source_id, &parsed, &semantic_cfg).unwrap();
+    assert_eq!(
+        (
+            lowered.report.spawns,
+            lowered.report.triggers,
+            lowered.report.blockers
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(lowered.report.unmapped.len(), 1);
+    assert_eq!(lowered.report.unmapped[0].item_name, "mystery_prop");
+    assert_eq!(lowered.report.unmapped[0].item_type, "decor");
+    assert_eq!(
+        lowered.report.unmapped[0].reason,
+        UnmappedSemanticReason::NoMatchingRule
+    );
+
+    let scene = CookedScene::parse(&lowered.scene.bytes).unwrap();
+    let prepared = scene.prepare(&registry).unwrap();
+    let spawn_row = prepared
+        .rows()
+        .find(|row| {
+            row.get::<Name>()
+                .is_some_and(|name| name.as_str() == "hero_spawn")
+        })
+        .unwrap();
+    assert_eq!(
+        spawn_row.get::<Transform2d>().unwrap().translation,
+        Vec2::new(8.0, -12.0)
+    );
+    assert!(spawn_row.get::<ColliderSource>().is_none());
+    let spawn_tags = spawn_row.get::<Tags>().unwrap();
+    assert!(spawn_tags.contains("spawn") && spawn_tags.contains("player"));
+
+    let trigger_row = prepared
+        .rows()
+        .find(|row| {
+            row.get::<Name>()
+                .is_some_and(|name| name.as_str() == "exit_sensor")
+        })
+        .unwrap();
+    assert_eq!(
+        trigger_row.get::<Transform2d>().unwrap().translation,
+        Vec2::new(16.0, -19.0)
+    );
+    assert_eq!(
+        trigger_row.get::<ColliderSource>(),
+        Some(&ColliderSource {
+            half_extents: Vec2::new(4.0, 3.0),
+            radius: None,
+        })
+    );
+    let trigger_tags = trigger_row.get::<Tags>().unwrap();
+    assert!(
+        trigger_tags.contains("trigger")
+            && trigger_tags.contains("sensor")
+            && trigger_tags.contains("exit")
+    );
+
+    let blocker_row = prepared
+        .rows()
+        .find(|row| {
+            row.get::<Name>()
+                .is_some_and(|name| name.as_str() == "pillar_blocker")
+        })
+        .unwrap();
+    assert_eq!(
+        blocker_row.get::<Transform2d>().unwrap().translation,
+        Vec2::new(25.0, -17.0)
+    );
+    assert_eq!(
+        blocker_row.get::<ColliderSource>(),
+        Some(&ColliderSource {
+            half_extents: Vec2::new(3.0, 3.0),
+            radius: Some(3.0),
+        })
+    );
+    let blocker_tags = blocker_row.get::<Tags>().unwrap();
+    assert!(blocker_tags.contains("blocker") && blocker_tags.contains("solid"));
+
+    // Reordering objects in the objectgroup preserves every semantic entity UUID.
+    let mut reordered_json = map_json.clone();
+    reordered_json["layers"][2]["objects"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let reordered_parsed =
+        import_tiled_json(&serde_json::to_vec(&reordered_json).unwrap()).unwrap();
+    let reordered = lower_tiled_scene(source_id, &reordered_parsed, &semantic_cfg).unwrap();
+    let reordered_scene = CookedScene::parse(&reordered.scene.bytes).unwrap();
+    let prepared_reordered = reordered_scene.prepare(&registry).unwrap();
+    assert!(prepared_reordered.row(spawn_row.id()).is_some());
+    assert!(prepared_reordered.row(trigger_row.id()).is_some());
+    assert!(prepared_reordered.row(blocker_row.id()).is_some());
+
+    // 4. Strict mode rejects unmapped mystery_prop both directly and via Cook .meta settings.
+    let strict_cfg = semantic_cfg.clone().with_mode(SemanticImportMode::Strict);
+    let strict_err = lower_tiled_scene(source_id, &parsed, &strict_cfg)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        strict_err.contains("mystery_prop") && strict_err.contains("decor"),
+        "expected unmapped item in strict error, got: {strict_err}"
+    );
+
+    // End-to-end Cook with strict .meta sidecar: first fails, then succeeds once decor is ignored.
+    let dir = project();
+    let root = dir.path();
+    let image_bytes = encode_rgba8_png(16, 8, &[220; 16 * 8 * 4]).unwrap();
+    fs::write(root.join("assets/ground.png"), image_bytes).unwrap();
+    write_json(root, "maps/room.tmj", &map_json);
+    let meta_path = root.join("assets/maps/room.tmj.meta");
+    fs::write(
+        &meta_path,
+        format!(
+            r#"AssetMeta(
+    id: "{source_id}",
+    importer: "nara.tiled",
+    settings: (
+        mode: Strict,
+        hidden_layers: PreserveHidden,
+        rules: [
+            (match_type: "spawn", role: Spawn, tags: ["player"]),
+            (match_type: "trigger", role: Trigger, tags: ["exit"]),
+            (match_type: "blocker", role: Blocker),
+        ],
+    ),
+)"#
+        ),
+    )
+    .unwrap();
+    let cook_strict_err = cook_project(root, ProjectTrust::Untrusted, || false, |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(
+        cook_strict_err.contains("mystery_prop") && cook_strict_err.contains("strict map import"),
+        "unexpected cook error: {cook_strict_err}"
+    );
+
+    fs::write(
+        &meta_path,
+        format!(
+            r#"AssetMeta(
+    id: "{source_id}",
+    importer: "nara.tiled",
+    settings: (
+        mode: Strict,
+        hidden_layers: PreserveHidden,
+        rules: [
+            (match_type: "spawn", role: Spawn, tags: ["player"]),
+            (match_type: "trigger", role: Trigger, tags: ["exit"]),
+            (match_type: "blocker", role: Blocker),
+            (match_type: "decor", role: Ignore),
+        ],
+    ),
+)"#
+        ),
+    )
+    .unwrap();
+    let report = cook(root);
+    let pack = NpakArchive::open(report.archive).unwrap();
+    let key = AssetProductRef::named(source_id, "tilemap").unwrap();
+    let cooked_bytes = pack.read_product_kind(key, NpakEntryKind::Scene).unwrap();
+    let cooked_scene = CookedScene::parse(&cooked_bytes).unwrap();
+    let prepared_cooked = cooked_scene.prepare(&registry).unwrap();
+    assert!(prepared_cooked.row(spawn_row.id()).is_some());
+    assert!(prepared_cooked.row(trigger_row.id()).is_some());
+    assert!(prepared_cooked.row(blocker_row.id()).is_some());
+}
+
+#[test]
+fn ldtk_px_offset_intgrid_solid_cells_and_entity_semantics() {
+    let source_id: AssetId = "0193a100-1111-7000-8000-000000000083".parse().unwrap();
+    let ldtk_json = json!({
+        "defs": {
+            "tilesets": [{
+                "identifier": "World",
+                "uid": 3,
+                "tileGridSize": 8,
+                "pxWid": 16,
+                "pxHei": 8,
+                "relPath": "../world.png"
+            }]
+        },
+        "levels": [{
+            "identifier": "Room",
+            "iid": "lvl-room",
+            "pxWid": 32,
+            "pxHei": 16,
+            "worldX": 16,
+            "worldY": 8,
+            "layerInstances": [
+                {
+                    "__identifier": "Actors",
+                    "iid": "ldtk-actors",
+                    "__type": "Entities",
+                    "__gridSize": 8,
+                    "entityInstances": [
+                        {
+                            "__identifier": "HeroSpawn",
+                            "iid": "ent-hero",
+                            "px": [12, 6],
+                            "__tags": ["player"]
+                        },
+                        {
+                            "__identifier": "Portal",
+                            "iid": "ent-portal",
+                            "px": [8, 8],
+                            "width": 16,
+                            "height": 8,
+                            "__pivot": [0.0, 0.0]
+                        }
+                    ]
+                },
+                {
+                    "__identifier": "Walls",
+                    "iid": "ldtk-walls",
+                    "__type": "IntGrid",
+                    "__gridSize": 8,
+                    "__cWid": 4,
+                    "__cHei": 2,
+                    "visible": false,
+                    "pxOffsetX": 2,
+                    "pxOffsetY": 4,
+                    "intGridCsv": [1, 1, 0, 1, 0, 2, 0, 0]
+                },
+                {
+                    "__identifier": "Floor",
+                    "iid": "ldtk-floor",
+                    "__type": "Tiles",
+                    "__tilesetDefUid": 3,
+                    "__gridSize": 8,
+                    "__cWid": 4,
+                    "__cHei": 2,
+                    "__pxTotalOffsetX": 4,
+                    "__pxTotalOffsetY": 6,
+                    "gridTiles": [{"px": [0, 0], "t": 1}]
+                }
+            ]
+        }]
+    });
+    let parsed = import_ldtk_json(&serde_json::to_vec(&ldtk_json).unwrap()).unwrap();
+
+    // Visual-only mode reports both IntGrid values (1, 2) and both entities as unmapped.
+    let visual =
+        lower_ldtk_scene(source_id, &parsed, &MapImportSemanticConfig::default()).unwrap();
+    assert_eq!(visual.report.visual_layers, 1);
+    assert_eq!(visual.report.unmapped.len(), 4);
+    assert!(visual.report.unmapped.iter().all(|item| {
+        item.reason == UnmappedSemanticReason::VisualOnlyMode
+    }));
+
+    // Strict mode without handling IntGrid value 2 rejects the unmapped IntGrid value.
+    let partial_strict = MapImportSemanticConfig::strict()
+        .with_rule(MapSemanticRule::new("HeroSpawn", SemanticRole::Spawn))
+        .with_rule(MapSemanticRule::new("Portal", SemanticRole::Trigger))
+        .with_intgrid_solid_values([1]);
+    let partial_err = lower_ldtk_scene(source_id, &parsed, &partial_strict)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        partial_err.contains("intgrid:2") && partial_err.contains("ldtk-walls"),
+        "expected unmapped intgrid:2 diagnostic, got: {partial_err}"
+    );
+
+    // Strict mode with value 2 ignored lowers Floor (with __pxTotalOffset), 2 merged IntGrid
+    // blocker spans, HeroSpawn, and Portal cleanly.
+    let full_strict = partial_strict.with_intgrid_ignored_values([2]);
+    let lowered = lower_ldtk_scene(source_id, &parsed, &full_strict).unwrap();
+    assert_eq!(lowered.report.visual_layers, 1);
+    assert_eq!(lowered.report.spawns, 1);
+    assert_eq!(lowered.report.triggers, 1);
+    assert_eq!(lowered.report.blockers, 2);
+    assert_eq!(lowered.report.intgrid_blockers, 2);
+    assert_eq!(lowered.report.ignored_items, 1);
+    assert!(lowered.report.unmapped.is_empty());
+
+    let scene = CookedScene::parse(&lowered.scene.bytes).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let prepared = scene.prepare(&registry).unwrap();
+
+    let floor = prepared
+        .rows()
+        .find(|row| row.get::<TilemapSource>().is_some())
+        .unwrap();
+    assert_eq!(
+        floor.get::<Transform2d>().unwrap().translation,
+        Vec2::new(20.0, -14.0)
+    );
+
+    let spawn = prepared
+        .rows()
+        .find(|row| {
+            row.get::<Name>()
+                .is_some_and(|name| name.as_str() == "Room/HeroSpawn")
+        })
+        .unwrap();
+    assert_eq!(
+        spawn.get::<Transform2d>().unwrap().translation,
+        Vec2::new(28.0, -14.0)
+    );
+    let spawn_tags = spawn.get::<Tags>().unwrap();
+    assert!(spawn_tags.contains("spawn") && spawn_tags.contains("player"));
+
+    let portal = prepared
+        .rows()
+        .find(|row| {
+            row.get::<Name>()
+                .is_some_and(|name| name.as_str() == "Room/Portal")
+        })
+        .unwrap();
+    assert_eq!(
+        portal.get::<Transform2d>().unwrap().translation,
+        Vec2::new(32.0, -20.0)
+    );
+    assert_eq!(
+        portal.get::<ColliderSource>(),
+        Some(&ColliderSource {
+            half_extents: Vec2::new(8.0, 4.0),
+            radius: None,
+        })
+    );
+
+    let merged_wall = prepared
+        .rows()
+        .find(|row| {
+            row.get::<Name>()
+                .is_some_and(|name| name.as_str() == "Room/Walls/intgrid_r0_c0_1")
+        })
+        .unwrap();
+    assert_eq!(
+        merged_wall.get::<Transform2d>().unwrap().translation,
+        Vec2::new(26.0, -16.0)
+    );
+    assert_eq!(
+        merged_wall.get::<ColliderSource>(),
+        Some(&ColliderSource {
+            half_extents: Vec2::new(8.0, 4.0),
+            radius: None,
+        })
+    );
+    assert_eq!(merged_wall.get::<Visibility>(), Some(&Visibility::Hidden));
+    let wall_tags = merged_wall.get::<Tags>().unwrap();
+    assert!(
+        wall_tags.contains("blocker")
+            && wall_tags.contains("solid")
+            && wall_tags.contains("intgrid")
+    );
+
+    // End-to-end Cook with LDtk .meta semantic settings.
+    let dir = project();
+    let root = dir.path();
+    let image_bytes = encode_rgba8_png(16, 8, &[180; 16 * 8 * 4]).unwrap();
+    fs::write(root.join("assets/world.png"), image_bytes).unwrap();
+    write_json(root, "maps/world.ldtk", &ldtk_json);
+    fs::write(
+        root.join("assets/maps/world.ldtk.meta"),
+        format!(
+            r#"AssetMeta(
+    id: "{source_id}",
+    importer: "nara.ldtk",
+    settings: (
+        mode: Strict,
+        hidden_layers: PreserveHidden,
+        rules: [
+            (match_type: "HeroSpawn", role: Spawn),
+            (match_type: "Portal", role: Trigger),
+        ],
+        intgrid_solid_values: [1],
+        intgrid_ignored_values: [2],
+    ),
+)"#
+        ),
+    )
+    .unwrap();
+    let report = cook(root);
+    let pack = NpakArchive::open(report.archive).unwrap();
+    let key = AssetProductRef::named(source_id, "tilemap").unwrap();
+    let cooked_bytes = pack.read_product_kind(key, NpakEntryKind::Scene).unwrap();
+    let cooked_scene = CookedScene::parse(&cooked_bytes).unwrap();
+    let prepared_cooked = cooked_scene.prepare(&registry).unwrap();
+    assert!(prepared_cooked.row(floor.id()).is_some());
+    assert!(prepared_cooked.row(spawn.id()).is_some());
+    assert!(prepared_cooked.row(portal.id()).is_some());
+    assert!(prepared_cooked.row(merged_wall.id()).is_some());
 }

@@ -2,7 +2,15 @@ use super::{Import2dError, Invalid, TilesetGrid, cells, dimensions, parse};
 use nara_asset::tilemap::TileSetAsset;
 use nara_core::AssetId;
 use serde::{Deserialize, de};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_opacity() -> f32 {
+    1.0
+}
 
 #[derive(Debug)]
 pub struct ImportedTiledMap {
@@ -97,26 +105,108 @@ pub struct TiledObject {
     pub height: f64,
     #[serde(default)]
     pub rotation: f64,
+    #[serde(default)]
+    pub point: bool,
+    #[serde(default)]
+    pub ellipse: bool,
+    #[serde(default = "default_true")]
+    pub visible: bool,
     #[serde(rename = "gid")]
     pub tile: Option<TiledTile>,
     #[serde(default, deserialize_with = "properties")]
     pub properties: TiledProperties,
 }
 
+impl TiledObject {
+    /// Returns Tiled 1.9+ `class` when non-empty, falling back to legacy `type`.
+    #[must_use]
+    pub fn effective_type(&self) -> &str {
+        if !self.class.is_empty() {
+            &self.class
+        } else {
+            &self.object_type
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum TiledLayer {
     TileLayer {
+        id: Option<u32>,
         name: String,
+        visible: bool,
+        opacity: f32,
+        offset_x: f64,
+        offset_y: f64,
         width: u32,
         height: u32,
         tiles: Vec<TiledTile>,
         properties: TiledProperties,
     },
     ObjectGroup {
+        id: Option<u32>,
         name: String,
+        visible: bool,
+        opacity: f32,
+        offset_x: f64,
+        offset_y: f64,
         objects: Vec<TiledObject>,
         properties: TiledProperties,
     },
+    Group {
+        id: Option<u32>,
+        name: String,
+        visible: bool,
+        opacity: f32,
+        offset_x: f64,
+        offset_y: f64,
+        layers: Vec<TiledLayer>,
+        properties: TiledProperties,
+    },
+}
+
+impl TiledLayer {
+    #[must_use]
+    pub const fn id(&self) -> Option<u32> {
+        match self {
+            Self::TileLayer { id, .. }
+            | Self::ObjectGroup { id, .. }
+            | Self::Group { id, .. } => *id,
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::TileLayer { name, .. }
+            | Self::ObjectGroup { name, .. }
+            | Self::Group { name, .. } => name,
+        }
+    }
+
+    #[must_use]
+    pub const fn visible(&self) -> bool {
+        match self {
+            Self::TileLayer { visible, .. }
+            | Self::ObjectGroup { visible, .. }
+            | Self::Group { visible, .. } => *visible,
+        }
+    }
+
+    #[must_use]
+    pub const fn offset(&self) -> [f64; 2] {
+        match self {
+            Self::TileLayer {
+                offset_x, offset_y, ..
+            }
+            | Self::ObjectGroup {
+                offset_x, offset_y, ..
+            }
+            | Self::Group {
+                offset_x, offset_y, ..
+            } => [*offset_x, *offset_y],
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -153,15 +243,165 @@ struct Tileset {
 
 #[derive(Deserialize)]
 struct Layer {
+    #[serde(default)]
+    id: Option<u32>,
     #[serde(rename = "type")]
     kind: String,
     name: String,
+    #[serde(default = "default_true")]
+    visible: bool,
+    #[serde(default = "default_opacity")]
+    opacity: f32,
+    #[serde(default)]
+    offsetx: f64,
+    #[serde(default)]
+    offsety: f64,
     width: Option<u32>,
     height: Option<u32>,
     data: Option<Vec<TiledTile>>,
     objects: Option<Vec<TiledObject>>,
+    layers: Option<Vec<Layer>>,
     #[serde(default, deserialize_with = "properties")]
     properties: TiledProperties,
+}
+
+struct TiledParseCtx<'a> {
+    map_width: u32,
+    map_height: u32,
+    tilesets: &'a [TiledTilesetDef],
+    seen_layer_ids: BTreeSet<u32>,
+    seen_object_ids: BTreeSet<u32>,
+}
+
+impl TiledParseCtx<'_> {
+    fn valid_tile(&self, tile: &TiledTile) -> bool {
+        let i = self.tilesets.partition_point(|t| t.first_gid <= tile.gid);
+        tile.gid == 0
+            || (i > 0
+                && tile.gid - self.tilesets[i - 1].first_gid < self.tilesets[i - 1].grid.tile_count)
+    }
+
+    fn parse_layers(&mut self, raw_layers: Vec<Layer>) -> Result<Vec<TiledLayer>, Import2dError> {
+        let mut layers = Vec::with_capacity(raw_layers.len());
+        for layer in raw_layers {
+            let Layer {
+                id,
+                kind,
+                name,
+                visible,
+                opacity,
+                offsetx,
+                offsety,
+                width,
+                height,
+                data,
+                objects,
+                layers: nested,
+                properties,
+            } = layer;
+            if let Some(layer_id) = id {
+                if layer_id == 0 {
+                    return Err(Import2dError::InvalidLayerId {
+                        format: "Tiled",
+                        layer: name,
+                        reason: "layer id must be non-zero",
+                    });
+                }
+                if !self.seen_layer_ids.insert(layer_id) {
+                    return Err(Import2dError::DuplicateLayerId {
+                        format: "Tiled",
+                        id: layer_id.to_string(),
+                        layer: name,
+                    });
+                }
+            }
+            if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                return Err(Invalid("Tiled layer opacity outside 0..=1"));
+            }
+            if !offsetx.is_finite() || !offsety.is_finite() {
+                return Err(Invalid("non-finite Tiled layer offset"));
+            }
+            layers.push(match kind.as_str() {
+                "tilelayer" => {
+                    let (width, height) = (
+                        width.unwrap_or(self.map_width),
+                        height.unwrap_or(self.map_height),
+                    );
+                    let count = cells(width, height)?;
+                    let tiles = data.ok_or(Invalid("missing tile data"))?;
+                    if tiles.len() != count || !tiles.iter().all(|tile| self.valid_tile(tile)) {
+                        return Err(Invalid("tile layer length or GID"));
+                    }
+                    TiledLayer::TileLayer {
+                        id,
+                        name,
+                        visible,
+                        opacity,
+                        offset_x: offsetx,
+                        offset_y: offsety,
+                        width,
+                        height,
+                        tiles,
+                        properties,
+                    }
+                }
+                "objectgroup" => {
+                    let objects = objects.ok_or(Invalid("missing objects"))?;
+                    for obj in &objects {
+                        if obj.id == 0 {
+                            return Err(Import2dError::InvalidObjectId {
+                                format: "Tiled",
+                                layer: name.clone(),
+                                reason: "object id must be non-zero",
+                            });
+                        }
+                        if !self.seen_object_ids.insert(obj.id) {
+                            return Err(Import2dError::DuplicateObjectId {
+                                format: "Tiled",
+                                id: obj.id.to_string(),
+                                layer: name.clone(),
+                            });
+                        }
+                        if !obj.x.is_finite()
+                            || !obj.y.is_finite()
+                            || !obj.rotation.is_finite()
+                            || !(0.0..=super::MAX_SIDE as f64).contains(&obj.width)
+                            || !(0.0..=super::MAX_SIDE as f64).contains(&obj.height)
+                            || obj.tile.is_some_and(|t| !self.valid_tile(&t))
+                        {
+                            return Err(Invalid("object dimensions or GID"));
+                        }
+                    }
+                    TiledLayer::ObjectGroup {
+                        id,
+                        name,
+                        visible,
+                        opacity,
+                        offset_x: offsetx,
+                        offset_y: offsety,
+                        objects,
+                        properties,
+                    }
+                }
+                "group" => {
+                    let child_layers = nested.ok_or(Invalid("missing group layers"))?;
+                    let parsed_children = self.parse_layers(child_layers)?;
+                    TiledLayer::Group {
+                        id,
+                        name,
+                        visible,
+                        opacity,
+                        offset_x: offsetx,
+                        offset_y: offsety,
+                        layers: parsed_children,
+                        properties,
+                    }
+                }
+                _ => return Err(Invalid("unsupported Tiled layer")),
+            });
+        }
+        Ok(layers)
+    }
 }
 
 /// Imports finite orthogonal maps with embedded atlas tilesets and JSON tile arrays.
@@ -203,57 +443,14 @@ pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError
             grid,
         });
     }
-    let valid = |tile: &TiledTile| {
-        let i = tilesets.partition_point(|t| t.first_gid <= tile.gid);
-        tile.gid == 0
-            || (i > 0 && tile.gid - tilesets[i - 1].first_gid < tilesets[i - 1].grid.tile_count)
+    let mut ctx = TiledParseCtx {
+        map_width: map.width,
+        map_height: map.height,
+        tilesets: &tilesets,
+        seen_layer_ids: BTreeSet::new(),
+        seen_object_ids: BTreeSet::new(),
     };
-    let mut layers = Vec::new();
-    for layer in map.layers {
-        let Layer {
-            kind,
-            name,
-            width,
-            height,
-            data,
-            objects,
-            properties,
-        } = layer;
-        layers.push(match kind.as_str() {
-            "tilelayer" => {
-                let (width, height) = (width.unwrap_or(map.width), height.unwrap_or(map.height));
-                let count = cells(width, height)?;
-                let tiles = data.ok_or(Invalid("missing tile data"))?;
-                if tiles.len() != count || !tiles.iter().all(valid) {
-                    return Err(Invalid("tile layer length or GID"));
-                }
-                TiledLayer::TileLayer {
-                    name,
-                    width,
-                    height,
-                    tiles,
-                    properties,
-                }
-            }
-            "objectgroup" => {
-                let objects = objects.ok_or(Invalid("missing objects"))?;
-                for obj in &objects {
-                    if !(0.0..=super::MAX_SIDE as f64).contains(&obj.width)
-                        || !(0.0..=super::MAX_SIDE as f64).contains(&obj.height)
-                        || obj.tile.is_some_and(|t| !valid(&t))
-                    {
-                        return Err(Invalid("object dimensions or GID"));
-                    }
-                }
-                TiledLayer::ObjectGroup {
-                    name,
-                    objects,
-                    properties,
-                }
-            }
-            _ => return Err(Invalid("unsupported Tiled layer")),
-        });
-    }
+    let layers = ctx.parse_layers(map.layers)?;
     Ok(ImportedTiledMap {
         width: map.width,
         height: map.height,
