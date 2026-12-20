@@ -17,6 +17,9 @@ pub const FERRY_WAITING: u8 = 0;
 pub const FERRY_SAILING: u8 = 1;
 pub const FERRY_ARRIVED: u8 = 2;
 
+pub const BRIDGE_ENTRY_X: f32 = 20.5;
+pub const BRIDGE_WALKWAY_Z: f32 = 1.85;
+
 #[derive(Resource, Clone, Debug)]
 pub struct TideportSimulation {
     pub sim_seconds: f32,
@@ -138,7 +141,7 @@ pub fn step_bridge(world: &mut World, delta: f32) {
             simulation
                 .residents
                 .iter()
-                .filter(|record| record.crossing.is_some())
+                .filter(|record| record.crossing.is_some() || is_on_bridge_span(record))
                 .count()
         } else {
             0
@@ -219,20 +222,50 @@ pub(crate) fn update_residents(world: &mut World, delta: f32) {
                 delta
             };
             if elapsed > 0.0 && ResidentState::from_u8(record.state) != ResidentState::Evacuated {
-                let destination_bank = record.destination.x.signum();
-                let needs_bridge = destination_bank != record.origin.x.signum()
-                    && destination_bank != record.position.x.signum();
-                let allowed = !needs_bridge
-                    || policy == OffMeshLinkPolicy::Open
-                    || (policy == OffMeshLinkPolicy::DrainOnly && record.crossing.is_some());
                 let before = record.route_progress;
-                if allowed {
-                    advance_resident(record, elapsed);
-                } else if sim_seconds > 570.0 {
-                    record.state = ResidentState::Stranded.as_u8();
-                }
-                if !needs_bridge && record.route_progress <= before {
-                    local_stalls += 1;
+                if !crosses_channel(record.origin, record.destination) {
+                    advance_resident(record, elapsed, 1.0);
+                    if record.route_progress <= before {
+                        local_stalls += 1;
+                    }
+                } else {
+                    let route = CrossBankRoute::for_record(record);
+                    let past_bridge = record.route_progress >= route.exit_progress;
+                    if past_bridge {
+                        advance_resident(record, elapsed, 1.0);
+                        if record.route_progress <= before {
+                            local_stalls += 1;
+                        }
+                    } else {
+                        let on_span = record.crossing.is_some()
+                            || record.route_progress > route.entry_progress;
+                        let bridge_open = policy == OffMeshLinkPolicy::Open;
+                        if bridge_open {
+                            advance_resident(record, elapsed, 1.0);
+                            if record.state != ResidentState::Evacuated.as_u8()
+                                && (record.state == ResidentState::Stranded.as_u8()
+                                    || (record.route_progress > route.queue_progress
+                                        && record.route_progress < route.exit_progress))
+                            {
+                                record.state = ResidentState::CrossingBridge.as_u8();
+                            }
+                        } else if on_span {
+                            // Committed crossers hustle off the span during DrainOnly so nobody
+                            // is ever stranded on a lifting bascule leaf.
+                            advance_resident(record, elapsed * 2.0, 1.0);
+                            if record.route_progress < route.exit_progress
+                                && record.state != ResidentState::Evacuated.as_u8()
+                            {
+                                record.state = ResidentState::CrossingBridge.as_u8();
+                            }
+                        } else if record.route_progress < route.queue_progress {
+                            // Segment 1: walk freely to this bank's staggered bridge approach
+                            // plaza (x = ±21..±26, z = ±1.8..±5.2) even while the bridge is raised.
+                            advance_resident(record, elapsed, route.queue_progress);
+                        } else if sim_seconds > 570.0 {
+                            record.state = ResidentState::Stranded.as_u8();
+                        }
+                    }
                 }
             }
             evacuated += u32::from(record.state == ResidentState::Evacuated.as_u8());
@@ -245,12 +278,148 @@ pub(crate) fn update_residents(world: &mut World, delta: f32) {
     });
 }
 
-fn advance_resident(record: &mut ResidentRecord, delta: f32) {
-    record.route_progress = (record.route_progress + delta / 180.0).min(1.0);
-    record.position = record
-        .origin
-        .lerp(record.destination, record.route_progress);
+pub fn crosses_channel(origin: Vec3, destination: Vec3) -> bool {
+    origin.x != 0.0 && destination.x != 0.0 && origin.x.signum() != destination.x.signum()
+}
+
+struct CrossBankRoute {
+    waypoints: [Vec3; 5],
+    lengths: [f32; 4],
+    total: f32,
+    queue_progress: f32,
+    entry_progress: f32,
+    exit_progress: f32,
+}
+
+impl CrossBankRoute {
+    fn for_record(record: &ResidentRecord) -> Self {
+        let start_sign = record.origin.x.signum();
+        let slot = (record.id / 7) as usize;
+        let col = (slot % 5) as f32;
+        let row = ((slot / 5) % 3) as f32;
+        let queue_x = start_sign * (21.1 + col * 1.15);
+        let queue_z = -start_sign * (1.85 + row * 1.55 + ((slot % 2) as f32) * 0.25);
+        let lateral = ((slot % 3) as f32 - 1.0) * 0.20;
+        let z_lane = -start_sign * BRIDGE_WALKWAY_Z + lateral;
+
+        let waypoints = [
+            record.origin,
+            Vec3::new(queue_x, 0.0, queue_z),
+            Vec3::new(start_sign * BRIDGE_ENTRY_X, 0.0, z_lane),
+            Vec3::new(-start_sign * BRIDGE_ENTRY_X, 0.0, z_lane),
+            record.destination,
+        ];
+        let lengths = [
+            waypoints[0].distance(waypoints[1]),
+            waypoints[1].distance(waypoints[2]),
+            waypoints[2].distance(waypoints[3]),
+            waypoints[3].distance(waypoints[4]),
+        ];
+        let total = (lengths[0] + lengths[1] + lengths[2] + lengths[3]).max(1e-4);
+        let queue_progress = lengths[0] / total;
+        let entry_progress = (lengths[0] + lengths[1]) / total;
+        let exit_progress = (lengths[0] + lengths[1] + lengths[2]) / total;
+        Self {
+            waypoints,
+            lengths,
+            total,
+            queue_progress,
+            entry_progress,
+            exit_progress,
+        }
+    }
+
+    fn sample(&self, progress: f32) -> (Vec3, Vec3) {
+        let progress = progress.clamp(0.0, 1.0);
+        if progress >= 1.0 {
+            let dir = (self.waypoints[4] - self.waypoints[3]).normalize_or_zero();
+            return (self.waypoints[4], dir);
+        }
+        let mut dist = progress * self.total;
+        for i in 0..4 {
+            let len = self.lengths[i];
+            if dist <= len || i == 3 {
+                let t = if len > 1e-6 {
+                    (dist / len).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let pos = self.waypoints[i].lerp(self.waypoints[i + 1], t);
+                let dir = (self.waypoints[i + 1] - self.waypoints[i]).normalize_or_zero();
+                return (pos, dir);
+            }
+            dist -= len;
+        }
+        (
+            self.waypoints[4],
+            (self.waypoints[4] - self.waypoints[3]).normalize_or_zero(),
+        )
+    }
+
+    fn next_waypoint(&self, progress: f32) -> Vec3 {
+        if progress < self.queue_progress {
+            self.waypoints[1]
+        } else if progress < self.entry_progress {
+            self.waypoints[2]
+        } else if progress < self.exit_progress {
+            self.waypoints[3]
+        } else {
+            self.waypoints[4]
+        }
+    }
+}
+
+fn is_on_bridge_span(record: &ResidentRecord) -> bool {
+    if ResidentState::from_u8(record.state) == ResidentState::Evacuated
+        || !crosses_channel(record.origin, record.destination)
+    {
+        return false;
+    }
+    let route = CrossBankRoute::for_record(record);
+    record.route_progress > route.entry_progress && record.route_progress < route.exit_progress
+}
+
+pub fn sample_resident_route(record: &ResidentRecord, progress: f32) -> (Vec3, Vec3) {
+    let progress = progress.clamp(0.0, 1.0);
+    if !crosses_channel(record.origin, record.destination) {
+        let dir = (record.destination - record.origin).normalize_or_zero();
+        let pos = if progress >= 1.0 {
+            record.destination
+        } else {
+            record.origin.lerp(record.destination, progress)
+        };
+        return (pos, dir);
+    }
+    CrossBankRoute::for_record(record).sample(progress)
+}
+
+pub fn resident_heading(record: &ResidentRecord) -> Vec3 {
+    if crosses_channel(record.origin, record.destination) {
+        let route = CrossBankRoute::for_record(record);
+        if (record.route_progress - route.queue_progress).abs() < 1e-4 {
+            return Vec3::new(-record.origin.x.signum(), 0.0, 0.0);
+        }
+        let (_, dir) = route.sample(record.route_progress);
+        return if dir.length_squared() > 1e-6 {
+            dir
+        } else {
+            Vec3::new(-record.origin.x.signum(), 0.0, 0.0)
+        };
+    }
+    let dir = (record.destination - record.origin).normalize_or_zero();
+    if dir.length_squared() > 1e-6 {
+        dir
+    } else {
+        Vec3::X
+    }
+}
+
+fn advance_resident(record: &mut ResidentRecord, delta: f32, max_progress: f32) {
+    record.route_progress = (record.route_progress + delta / 180.0).min(max_progress.min(1.0));
+    let (position, _) = sample_resident_route(record, record.route_progress);
+    record.position = position;
     if record.route_progress >= 1.0 {
+        record.position = record.destination;
         record.state = ResidentState::Evacuated.as_u8();
     }
 }
@@ -268,8 +437,13 @@ fn sync_live_resident_poses(world: &mut World, records: &[ResidentRecord]) {
         if let Some(mut pose) = world.get_mut::<Transform3d>(entity) {
             pose.translation = record.position;
         }
+        let target = if crosses_channel(record.origin, record.destination) {
+            CrossBankRoute::for_record(record).next_waypoint(record.route_progress)
+        } else {
+            record.destination
+        };
         if let Some(mut agent) = world.get_mut::<NavAgent3d>(entity) {
-            agent.set_destination(record.destination);
+            agent.set_destination(target);
         }
     }
 }

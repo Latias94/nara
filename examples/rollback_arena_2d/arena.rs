@@ -208,6 +208,9 @@ pub struct Match {
     pub burst: u64,
     pub rewinds: u64,
     pub arcs: VecDeque<(u64, u64)>,
+    pub pre_rewind_ships: Option<([Vec2; 2], u64, u64)>,
+    pub show_ghosts: bool,
+    pub force_manual: bool,
     pub confirmed: u64,
     pub digests: [[u8; 32]; 2],
     pub delivered: [u64; 2],
@@ -226,6 +229,9 @@ impl Match {
             burst: 0,
             rewinds: 0,
             arcs: VecDeque::new(),
+            pre_rewind_ships: None,
+            show_ghosts: true,
+            force_manual: false,
             confirmed: 0,
             digests: [[0; 32]; 2],
             delivered: [0; 2],
@@ -239,6 +245,25 @@ impl Match {
     pub fn reference(&self) -> &Combat {
         self.a.app().world().resource()
     }
+    pub fn cycle_lag(&mut self) {
+        self.lag_ms = match self.lag_ms {
+            0 => 80,
+            80 => 120,
+            120 => 160,
+            _ => 0,
+        };
+    }
+    pub fn is_manual(&self) -> bool {
+        self.force_manual || (self.manual_until > 0 && self.a.current_tick().0 <= self.manual_until)
+    }
+    pub fn toggle_control_mode(&mut self) {
+        if self.is_manual() {
+            self.force_manual = false;
+            self.manual_until = 0;
+        } else {
+            self.force_manual = true;
+        }
+    }
 
     pub fn advance(&mut self, movement: Vec2, fire: bool) -> Result<(), NetError> {
         let tick = self.a.current_tick().0 + 1;
@@ -246,7 +271,7 @@ impl Match {
         if movement != Vec2::ZERO || fire {
             self.manual_until = tick + 90;
         }
-        let autopilot = tick > self.manual_until;
+        let autopilot = !self.force_manual && tick > self.manual_until;
         let drive = if autopilot {
             Vec2::new(0.42 * (t * 1.36).cos(), 0.93 * (t * 1.95).cos())
         } else {
@@ -286,6 +311,8 @@ impl Match {
             .transit
             .len()
             .saturating_sub(keep.min(WINDOW as usize - 1));
+        let pre_ships = self.game().ships;
+        let mut rewound_from = None;
         if count > 0
             && let Some(from) = self.b.submit_inputs(
                 self.transit
@@ -295,9 +322,25 @@ impl Match {
         {
             self.rewinds += 1;
             self.arcs.push_back((from.0, tick - 1));
+            rewound_from = Some(from.0);
         }
         self.arcs.retain(|(_, end)| end + 80 >= tick);
         self.b.advance()?;
+        if let Some(from) = rewound_from {
+            let rewind_depth = tick.saturating_sub(from);
+            let post_ships = self.game().ships;
+            let moved = pre_ships[0]
+                .distance(post_ships[0])
+                .max(pre_ships[1].distance(post_ships[1]));
+            if moved > 0.05 || self.pre_rewind_ships.is_none() {
+                self.pre_rewind_ships = Some((pre_ships, tick, rewind_depth));
+            }
+        }
+        if let Some((_, at, _)) = self.pre_rewind_ships
+            && tick.saturating_sub(at) > 36
+        {
+            self.pre_rewind_ships = None;
+        }
         let through = self.b.confirmed_through().0;
         for i in self.confirmed + 1..=through {
             let at = NetTick(i);
@@ -358,4 +401,47 @@ fn rollback_peer_schedules_have_no_ambiguities() {
             "{report:#?}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interactive_lag_captures_pre_rewind_snaps_with_full_parity() {
+    let mut duel = Match::new().unwrap();
+    assert!(duel.show_ghosts);
+    duel.cycle_lag();
+    assert_eq!(duel.lag_ms, 80);
+    duel.cycle_lag();
+    assert_eq!(duel.lag_ms, 120);
+    duel.cycle_lag();
+    assert_eq!(duel.lag_ms, 160);
+    duel.cycle_lag();
+    assert_eq!(duel.lag_ms, 0);
+
+    duel.lag_ms = 120;
+    let mut saw_snap = false;
+    let mut saw_divergence = false;
+    for tick in 0..140 {
+        if tick == 90 {
+            duel.burst = 4;
+        }
+        duel.advance(Vec2::ZERO, false).unwrap();
+        if duel.pre_rewind_ships.is_some_and(|(_, _, depth)| depth > 0) {
+            saw_snap = true;
+        }
+        if duel.game().ships[1].distance(duel.reference().ships[1]) > 0.08 {
+            saw_divergence = true;
+        }
+    }
+    assert!(saw_snap, "expected pre_rewind_ships snap capture under 120ms lag");
+    assert!(saw_divergence, "expected Peer B prediction to diverge from Peer A under lag");
+    assert!(duel.rewinds > 0);
+    assert_eq!(duel.duplicates, 0);
+    assert_eq!(duel.game().changed, 2);
+    assert_eq!(duel.reference().changed, 2);
+
+    duel.lag_ms = 0;
+    duel.advance(Vec2::ZERO, false).unwrap();
+    assert_eq!(duel.confirmed, duel.game().tick);
+    assert_eq!(duel.delivered, duel.reference().score);
+    assert_eq!(duel.duplicates, 0);
 }
