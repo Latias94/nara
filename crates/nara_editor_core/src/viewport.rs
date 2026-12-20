@@ -5,11 +5,17 @@
 
 mod gizmo;
 mod picking;
+mod preview_3d;
 mod preview_support;
 #[cfg(test)]
 mod tests;
 mod tile_brush;
 mod transform;
+pub use preview_3d::{
+    Preview3dCameraStatus, Preview3dCapability, Preview3dLiveObservations,
+    Preview3dMissingProduct, Preview3dParityReport, Preview3dProxyEntry, Preview3dSkippedEntry,
+    Preview3dSupportLevel, Preview3dViewMode, preview_3d_capabilities, preview_3d_capability,
+};
 pub use preview_support::{
     Preview2dCapability, Preview2dSupportLevel, Preview2dSupportReport, Preview2dUnsupportedEntry,
     preview_2d_capabilities, preview_2d_capability,

@@ -14,7 +14,11 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use nara_core::{Aabb3d, Mat4, Ray3d, Vec2, Vec3};
 
-pub use crate::viewport::{PanelPoint, PanelSize};
+pub use crate::viewport::{
+    PanelPoint, PanelSize, Preview3dCameraStatus, Preview3dCapability, Preview3dLiveObservations,
+    Preview3dMissingProduct, Preview3dParityReport, Preview3dProxyEntry, Preview3dSkippedEntry,
+    Preview3dSupportLevel, Preview3dViewMode, preview_3d_capabilities, preview_3d_capability,
+};
 pub use crate::viewport_common::{AngleSnap, GizmoSnap, GizmoTransformError, GridSnap, ScaleSnap};
 pub use drop::{AssetDropError3D, PlacementPreview3D, PlacementSurface3D, commit_asset_drop_3d};
 #[cfg(any(unix, windows))]

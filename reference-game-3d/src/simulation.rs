@@ -49,30 +49,15 @@ type GameResult<T> = Result<T, Box<dyn Error>>;
 pub(crate) const VAULT_SCENE: &str = "0193f300-657f-7000-8000-000000000101";
 pub(crate) const STATION: &str = "0193f300-657f-7000-8000-000000000115";
 pub(crate) const AMBER_CELL: &str = "0193f300-657f-7000-8000-000000000116";
-pub(crate) const FLOOR_HALF: Vec3 = Vec3::new(3.6, 0.20, 6.50);
-pub(crate) const FLOOR_CENTER: Vec3 = Vec3::new(0.0, -FLOOR_HALF.y, 0.0);
-pub(crate) const RIDGE_CENTER: Vec3 = Vec3::new(0.0, 0.22, 2.30);
-pub(crate) const RIDGE_HALF: Vec3 = Vec3::new(3.43, 0.22, 0.32);
-pub(crate) const GATE_CENTER: Vec3 = Vec3::new(0.0, 1.10, -2.20);
-pub(crate) const GATE_HALF: Vec3 = Vec3::new(1.22, 1.075, 0.105);
+pub(crate) use crate::level_geometry::{GATE_CENTER, GATE_HALF};
 pub(crate) const RELAY_CENTER: Vec3 = Vec3::new(1.72, 1.18, -1.66);
 pub(crate) const RELAY_HALF: Vec3 = Vec3::new(0.22, 0.23, 0.06);
 pub(crate) const EXIT_CENTER: Vec3 = Vec3::new(0.0, 0.85, -5.50);
 pub(crate) const EXIT_HALF: Vec3 = Vec3::new(0.95, 0.85, 0.40);
-pub(crate) const WALLS: [(Vec3, Vec3); 6] = [
-    (Vec3::new(-3.50, 0.76, 0.0), Vec3::new(0.12, 0.76, 6.50)),
-    (Vec3::new(3.50, 0.76, 0.0), Vec3::new(0.12, 0.76, 6.50)),
-    (Vec3::new(0.0, 0.76, 6.40), Vec3::new(3.60, 0.76, 0.10)),
-    (Vec3::new(0.0, 0.76, -6.40), Vec3::new(3.60, 0.76, 0.10)),
-    (
-        Vec3::new(-2.47, 1.10, GATE_CENTER.z),
-        Vec3::new(1.13, 1.10, 0.14),
-    ),
-    (
-        Vec3::new(2.47, 1.10, GATE_CENTER.z),
-        Vec3::new(1.13, 1.10, 0.14),
-    ),
-];
+#[cfg(not(target_arch = "wasm32"))]
+const RIDGE_CENTER: Vec3 = crate::level_geometry::VAULT_GEOMETRY.ridge.center;
+#[cfg(not(target_arch = "wasm32"))]
+const RIDGE_HALF: Vec3 = crate::level_geometry::VAULT_GEOMETRY.ridge.half_extents;
 
 pub(crate) const START: Vec3 = Vec3::new(0.0, 0.86, 4.50);
 pub(crate) const PLAYER_HALF_HEIGHT: f32 = 0.55;
@@ -341,46 +326,7 @@ const fn cuboid(half_extents: Vec3) -> Collider3d {
 }
 
 fn spawn_level(world: &mut World, capsule: Collider3d, station: Entity, cell: Entity) -> Actors {
-    let Vec3 { x, y, z } = FLOOR_HALF;
-    world.spawn((
-        Collider3d::TriMesh {
-            vertices: [
-                Vec3::new(-x, y, -z),
-                Vec3::new(x, y, -z),
-                Vec3::new(x, y, z),
-                Vec3::new(-x, y, z),
-            ]
-            .into(),
-            indices: [[0, 2, 1], [0, 3, 2]].into(),
-        },
-        Transform3d::from_translation(FLOOR_CENTER),
-        SOLID_GROUPS,
-    ));
-    let ridge_points = [
-        Vec3::new(-1.0, -1.0, -1.0),
-        Vec3::new(1.0, -1.0, -1.0),
-        Vec3::new(-1.0, 1.0, -1.0),
-        Vec3::new(1.0, 1.0, -1.0),
-        Vec3::new(-1.0, -1.0, 1.0),
-        Vec3::new(1.0, -1.0, 1.0),
-        Vec3::new(-1.0, 1.0, 1.0),
-        Vec3::new(1.0, 1.0, 1.0),
-    ]
-    .map(|corner| corner * RIDGE_HALF);
-    world.spawn((
-        Collider3d::ConvexHull {
-            points: ridge_points.into(),
-        },
-        Transform3d::from_translation(RIDGE_CENTER),
-        SOLID_GROUPS,
-    ));
-    for (center, half) in WALLS {
-        world.spawn((
-            cuboid(half),
-            Transform3d::from_translation(center),
-            SOLID_GROUPS,
-        ));
-    }
+    let _ = crate::level_geometry::VaultLevelGeometry::canonical().spawn_physics(world, SOLID_GROUPS);
 
     let player = world
         .spawn((
@@ -501,7 +447,9 @@ fn advance_run(
         commands
             .entity(cell)
             .insert((cell_rest.collider.clone(), cell_rest.visibility));
-        joints.get_mut(gate)?.kind = JointKind3d::Fixed;
+        if let Ok(mut hinge) = joints.get_mut(gate) {
+            hinge.kind = JointKind3d::Fixed;
+        }
         *run = Run {
             held_buttons: run.held_buttons,
             ..Run::new(run.actors)
@@ -574,8 +522,12 @@ fn advance_run(
     run.running = run.grounded && movement.translation.dot(direction) > 0.001;
 
     if run.phase == Phase::ChargeGate && terminal {
-        let mut hinge = joints.get_mut(gate)?;
-        release_gate(&mut commands, &mut run, &mut hinge);
+        if let Ok(mut hinge) = joints.get_mut(gate) {
+            release_gate(&mut commands, &mut run, &mut hinge);
+        } else {
+            retire_pulse(&mut commands, &mut run);
+            run.phase = Phase::Escape;
+        }
         ReplayTrace::event(
             trace.as_deref_mut(),
             "gate-released-by-terminal",
@@ -674,9 +626,13 @@ fn resolve_sensor_overlaps(
                     .pulse
                     .is_some_and(|pulse| is_entered(event, pulse.entity, relay)) =>
             {
-                let mut hinge = joints.get_mut(gate)?;
                 ReplayTrace::event(trace.as_deref_mut(), "relay-hit", PULSE, Some(RELAY_ROLE));
-                release_gate(&mut commands, &mut run, &mut hinge);
+                if let Ok(mut hinge) = joints.get_mut(gate) {
+                    release_gate(&mut commands, &mut run, &mut hinge);
+                } else {
+                    retire_pulse(&mut commands, &mut run);
+                    run.phase = Phase::Escape;
+                }
                 ReplayTrace::event(
                     trace.as_deref_mut(),
                     "gate-released-by-relay",

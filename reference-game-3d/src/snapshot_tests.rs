@@ -731,6 +731,407 @@ fn malformed_snapshots_report_room_contract_violations() -> GameResult<()> {
     Ok(())
 }
 
+#[test]
+fn cooked_vault_navmesh_severs_closed_doorway_and_interlocks_courier_crossing() -> GameResult<()> {
+    use crate::{
+        level_geometry::{GATE_CENTER, SECURITY_DOOR_LINK_TAG, VAULT_GEOMETRY},
+        security_door::{
+            COURIER_SNAP_DISTANCE, COURIER_STAGING, CourierMission, DOOR_DRAIN_THRESHOLD,
+            FAR_OBJECTIVE, SecurityDoorInterlock, VaultCourierDrone, capture_snapshot,
+            restore_snapshot, step_digest,
+        },
+    };
+
+    let project = copy_project()?;
+    let source = cook_archive(project.path())?;
+    let mut live = room_app(&source)?;
+    let gate = live.world().resource::<SecurityDoorInterlock>().gate_entity();
+
+    let cast_doorway = |app: &App| -> GameResult<Option<Entity>> {
+        let world = app.world();
+        let hit = world.resource::<PhysicsWorld3d>().cast_ray(
+            Vec3::new(0.0, 0.85, -1.20),
+            Vec3::NEG_Z,
+            2.0,
+            PhysicsQueryFilter3d {
+                exclude: Some(world.resource::<Run>().actors.player),
+                ..Default::default()
+            },
+        )?;
+        Ok(hit.map(|hit| hit.entity))
+    };
+
+    // 1. Cooked Recast navmesh must have NO continuous walkable surface bridging the closed door,
+    //    must register the doorway off-mesh link, and must refuse cross-door paths while closed.
+    {
+        let world = live.world();
+        let nav = world.resource::<NavMesh3dQuery>();
+        let mesh = nav.mesh().expect("cooked vault navmesh must be installed");
+        assert!(
+            mesh.off_mesh_links()
+                .any(|link| link.tag == SECURITY_DOOR_LINK_TAG),
+            "cooked vault navmesh is missing the security doorway off-mesh link"
+        );
+        assert!(
+            matches!(
+                nav.raycast_outcome(
+                    VAULT_GEOMETRY.security_door_link.start,
+                    VAULT_GEOMETRY.security_door_link.end,
+                ),
+                NavRaycastOutcome3d::Hit(hit) if hit.point.z > GATE_CENTER.z
+            ),
+            "cooked vault navmesh still has a continuous walkable polygon across the doorway"
+        );
+        let door = world.resource::<SecurityDoorInterlock>();
+        assert_eq!(door.policy(), OffMeshLinkPolicy::Closed);
+        assert_eq!(door.openness(), 0.0);
+        assert_eq!(door.occupancy(), 0);
+        assert!(
+            nav.find_path(COURIER_STAGING, FAR_OBJECTIVE, COURIER_SNAP_DISTANCE)
+                .is_none(),
+            "closed doorway must refuse cross-door routes"
+        );
+        let courier_pose = world.get::<Transform3d>(door.courier_entity()).unwrap();
+        assert!(courier_pose.translation.z > GATE_CENTER.z);
+    }
+    assert_eq!(cast_doorway(&live)?, Some(gate));
+
+    // 2. Opening the interlocked door triggers automatic replan and lets the courier enter the
+    //    doorway off-mesh link.
+    live.world_mut()?
+        .resource_mut::<SecurityDoorInterlock>()
+        .request_open();
+    let mut entered_mid_crossing = false;
+    for _ in 0..240 {
+        step(&mut live, 1)?;
+        let world = live.world();
+        let door = world.resource::<SecurityDoorInterlock>();
+        let agent = world.get::<NavAgent3d>(door.courier_entity()).unwrap();
+        if let Some(active) = agent.active_off_mesh_link()
+            && active.progress >= 0.25
+            && active.progress <= 0.70
+        {
+            entered_mid_crossing = true;
+            break;
+        }
+    }
+    assert!(
+        entered_mid_crossing,
+        "courier never entered the cooked doorway off-mesh link after door opened"
+    );
+    assert_eq!(cast_doorway(&live)?, None);
+
+    // 3. Requesting door close mid-crossing enters DrainOnly, holds clearance while occupied,
+    //    and refuses new cross-door queries.
+    live.world_mut()?
+        .resource_mut::<SecurityDoorInterlock>()
+        .request_close();
+    step(&mut live, 3)?;
+    {
+        let world = live.world();
+        let door = world.resource::<SecurityDoorInterlock>();
+        assert_eq!(door.policy(), OffMeshLinkPolicy::DrainOnly);
+        assert_eq!(door.occupancy(), 1);
+        assert!(
+            door.progress() > 0.0 && door.progress() <= DOOR_DRAIN_THRESHOLD + 1e-6,
+            "door closed past drain clearance while occupied: {}",
+            door.progress()
+        );
+        assert!(
+            world
+                .resource::<NavMesh3dQuery>()
+                .find_path(COURIER_STAGING, FAR_OBJECTIVE, COURIER_SNAP_DISTANCE)
+                .is_none(),
+            "DrainOnly door must refuse new cross-door routes"
+        );
+    }
+    assert_eq!(cast_doorway(&live)?, None);
+
+    // 4. Snapshot mid-crossing (door mid-transition in DrainOnly + active crosser), restore into
+    //    a fresh room_app, and verify bit-identical door pose, occupancy, route, and digest.
+    let snapshot = capture_snapshot(live.world())?;
+    let mut restored = room_app(&source)?;
+    assert_ne!(
+        live.world().resource::<SecurityDoorInterlock>().link_id(),
+        restored
+            .world()
+            .resource::<SecurityDoorInterlock>()
+            .link_id(),
+        "fresh world must allocate a distinct query-local OffMeshLinkId"
+    );
+    restore_snapshot(restored.world_mut()?, &snapshot)?;
+    assert_eq!(step_digest(live.world())?, step_digest(restored.world())?);
+
+    let mut landed_tick = None;
+    for tick in 1..=220 {
+        step(&mut live, 1)?;
+        step(&mut restored, 1)?;
+
+        assert_eq!(
+            step_digest(live.world())?,
+            step_digest(restored.world())?,
+            "cooked mid-crossing replay digest diverged at tick {tick}"
+        );
+
+        let live_world = live.world();
+        let restored_world = restored.world();
+        let live_door = live_world.resource::<SecurityDoorInterlock>();
+        let restored_door = restored_world.resource::<SecurityDoorInterlock>();
+        assert_eq!(live_door.hinge_angle(), restored_door.hinge_angle());
+        assert_eq!(live_door.occupancy(), restored_door.occupancy());
+        assert_eq!(live_door.policy(), restored_door.policy());
+        if live_door.occupancy() > 0 {
+            assert_eq!(live_door.policy(), OffMeshLinkPolicy::DrainOnly);
+            assert!(live_door.progress() <= DOOR_DRAIN_THRESHOLD + 1e-6);
+        }
+
+        let live_agent = live_world
+            .get::<NavAgent3d>(live_door.courier_entity())
+            .unwrap();
+        let restored_agent = restored_world
+            .get::<NavAgent3d>(restored_door.courier_entity())
+            .unwrap();
+        let live_pose = live_world
+            .get::<Transform3d>(live_door.courier_entity())
+            .unwrap();
+        let restored_pose = restored_world
+            .get::<Transform3d>(restored_door.courier_entity())
+            .unwrap();
+        assert_eq!(live_pose, restored_pose);
+
+        if landed_tick.is_none() && live_agent.active_off_mesh_link().is_none() {
+            landed_tick = Some(tick);
+        }
+        if landed_tick.is_some_and(|landing| tick > landing) {
+            assert_eq!(live_agent.remaining(), restored_agent.remaining());
+            assert_eq!(
+                live_agent.remaining_distance(live_pose.translation),
+                restored_agent.remaining_distance(restored_pose.translation)
+            );
+        }
+    }
+
+    assert!(landed_tick.is_some(), "courier never landed on the far chamber");
+    for app in [&live, &restored] {
+        let world = app.world();
+        let door = world.resource::<SecurityDoorInterlock>();
+        assert_eq!(door.policy(), OffMeshLinkPolicy::Closed);
+        assert_eq!(door.progress(), 1.0);
+        assert_eq!(door.occupancy(), 0);
+        assert_eq!(
+            world
+                .get::<VaultCourierDrone>(door.courier_entity())
+                .unwrap()
+                .mission,
+            CourierMission::Delivered
+        );
+        assert_eq!(cast_doorway(app)?, Some(door.gate_entity()));
+    }
+    Ok(())
+}
+
+#[test]
+fn single_source_wall_drag_and_undo_keeps_raycast_nav_bake_and_reopen_in_sync() -> GameResult<()> {
+    use crate::level_geometry::VAULT_GEOMETRY;
+
+    // Part A: single-source static geometry matches committed vault.nav3d.ron, rendered structure,
+    // runtime physics, and updates/reverts deterministically when a static wall moves.
+    let generated_recipe = VAULT_GEOMETRY.to_nav_recipe_ron(&[ROOM]);
+    let committed_recipe = include_str!("../assets/vault.nav3d.ron").replace("\r\n", "\n");
+    assert_eq!(generated_recipe, committed_recipe);
+
+    let temporary = copy_project()?;
+    let root = temporary.path();
+    let recipe_path = root.join("assets/vault.nav3d.ron");
+    let scene_path = root.join("assets").join(ROOM);
+
+    let baseline_source = editor_play::mount_snapshot(root, &scene_path, None)?;
+    let baseline_nav = product(&baseline_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?;
+    let baseline_app = room_app(&baseline_source)?;
+    {
+        let world = baseline_app.world();
+        let structure = world
+            .query::<(Entity, &Name)>()
+            .iter(world)
+            .find_map(|(entity, name)| (name.as_str() == "Vault structure").then_some(entity))
+            .expect("Vault structure root");
+        let children = world.get::<Children>(structure).unwrap();
+        for wall in VAULT_GEOMETRY.walls {
+            assert!(
+                children.iter().any(|child| {
+                    world.get::<Transform3d>(child).is_some_and(|pose| {
+                        pose.translation == wall.center && pose.scale == wall.half_extents * 2.0
+                    })
+                }),
+                "rendered Vault structure missing wall '{}'",
+                wall.name
+            );
+        }
+    }
+
+    let moved_geometry = VAULT_GEOMETRY.with_moved_wall(
+        4,
+        Vec3::new(-1.80, VAULT_GEOMETRY.walls[4].center.y, VAULT_GEOMETRY.walls[4].center.z),
+    );
+    fs::write(&recipe_path, moved_geometry.to_nav_recipe_ron(&[ROOM]))?;
+    let moved_recipe_source = editor_play::mount_snapshot(root, &scene_path, None)?;
+    let moved_recipe_nav =
+        product(&moved_recipe_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?;
+    assert_ne!(
+        moved_recipe_nav, baseline_nav,
+        "moving a static vault wall in VaultLevelGeometry must invalidate the baked navmesh"
+    );
+    fs::write(&recipe_path, &generated_recipe)?;
+    let reverted_recipe_source = editor_play::mount_snapshot(root, &scene_path, None)?;
+    assert_eq!(
+        product(
+            &reverted_recipe_source,
+            drone::VAULT_NAV,
+            NpakEntryKind::NavMesh3d
+        )?,
+        baseline_nav
+    );
+
+    // Part B: dragging an authored interior wall in EditorSession updates raycast, nav path, and
+    // cooked nav bake dependency; undoing and reopening restores bit-identical results.
+    const BAFFLE_WALL: &str = "0193f300-657f-7000-8000-000000000199";
+    const WALL_CLEAR: Vec3 = Vec3::new(-2.10, 0.76, -0.95);
+    const WALL_BLOCKING: Vec3 = Vec3::new(0.0, 0.76, 0.40);
+    const WALL_HALF: Vec3 = Vec3::new(0.14, 0.76, 0.48);
+    const LANE_START: Vec3 = Vec3::new(-1.80, 0.0, 0.40);
+    const LANE_END: Vec3 = Vec3::new(1.80, 0.0, 0.40);
+
+    let wall_id: EntityUuid = BAFFLE_WALL.parse()?;
+    let mut authored = SceneDocument::read(&scene_path)?;
+    let mut wall_row = SceneEntity::new(wall_id, "Interior baffle wall");
+    wall_row.set(&Transform3d::from_translation(WALL_CLEAR))?;
+    wall_row.set(&Collider3dSource {
+        shape: "cuboid".into(),
+        half_extents: WALL_HALF,
+        ..Default::default()
+    })?;
+    authored.entities.push(wall_row);
+    authored.write(&scene_path)?;
+
+    let project = EditorProject::open(root)?;
+    let document = project.open_document(&VfsPath::new(ROOM)?)?;
+    let registry = EditorRegistry::new(builtin_component_schemas()?, Default::default())?;
+    let prefabs = project.load_prefabs(document.scene(), registry.catalog().components())?;
+    let mut session = EditorSession::new(document, registry);
+    session.set_prefabs(prefabs.clone())?;
+    let snapshot_path = root.join("wall-drag-preview.scene.ron");
+
+    let lane_raycast = |app: &App, from: Vec3, to: Vec3| -> GameResult<Option<Entity>> {
+        let start = from.with_y(0.50);
+        let direction = to.with_y(0.50) - start;
+        let world = app.world();
+        let hit = world.resource::<PhysicsWorld3d>().cast_ray(
+            start,
+            direction,
+            direction.length(),
+            PhysicsQueryFilter3d {
+                exclude: Some(world.resource::<Run>().actors.player),
+                ..Default::default()
+            },
+        )?;
+        Ok(hit.map(|hit| hit.entity))
+    };
+
+    let lane_path = |app: &App| -> Vec<Vec3> {
+        app.world()
+            .resource::<NavMesh3dQuery>()
+            .find_path(LANE_START, LANE_END, 0.5)
+            .expect("mid-chamber lane must remain navigable")
+            .points()
+            .to_vec()
+    };
+
+    let base_source = cook_archive(root)?;
+    let base_nav = product(&base_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?;
+    let base_scene = product(&base_source, VAULT_SCENE, NpakEntryKind::Scene)?;
+    let base_app = room_app(&base_source)?;
+    let straight = lane_path(&base_app);
+    assert_eq!(
+        straight.len(),
+        2,
+        "unobstructed mid-chamber lane must be straight: {straight:?}"
+    );
+    assert!(lane_raycast(&base_app, LANE_START, LANE_END)?.is_none());
+
+    // Drag wall across the mid-chamber lane.
+    translate(&mut session, wall_id, WALL_BLOCKING)?;
+    assert_eq!(position(&session, wall_id), WALL_BLOCKING);
+    let dragged_source = mount(&session, &prefabs, root, &snapshot_path)?;
+    let dragged_nav = product(&dragged_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?;
+    assert_ne!(
+        dragged_nav, base_nav,
+        "dragging a static wall must invalidate and rebake the navmesh"
+    );
+    let dragged_app = room_app(&dragged_source)?;
+    let wall_entity = {
+        let scenes = dragged_app.world().resource::<SceneManager>();
+        scenes.entities(scenes.main_instance().unwrap()).unwrap()[&wall_id]
+    };
+    assert_eq!(
+        lane_raycast(&dragged_app, LANE_START, LANE_END)?,
+        Some(wall_entity),
+        "raycast must hit the dragged wall at its new location"
+    );
+    let detour = lane_path(&dragged_app);
+    assert!(
+        detour.len() > 2,
+        "navmesh path must detour around the dragged wall: {detour:?}"
+    );
+    for segment in detour.windows(2) {
+        assert!(
+            lane_raycast(&dragged_app, segment[0], segment[1])?.is_none(),
+            "detour segment crosses solid geometry: {segment:?}"
+        );
+    }
+
+    // Undo the wall drag and verify raycast, path, and baked navmesh match baseline identically.
+    assert!(session.undo()?);
+    assert_eq!(position(&session, wall_id), WALL_CLEAR);
+    assert!(!session.is_dirty());
+    let undone_source = mount(&session, &prefabs, root, &snapshot_path)?;
+    assert_eq!(
+        product(&undone_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?,
+        base_nav
+    );
+    let undone_app = room_app(&undone_source)?;
+    assert!(lane_raycast(&undone_app, LANE_START, LANE_END)?.is_none());
+    assert_eq!(lane_path(&undone_app), straight);
+
+    // Save, reopen the project, and verify reopened state + shipping cook match identically.
+    session.save()?;
+    let reopened_project = EditorProject::open(root)?;
+    let reopened_doc = reopened_project.open_document(&VfsPath::new(ROOM)?)?;
+    let reopened_pos = reopened_doc
+        .scene()
+        .entities
+        .iter()
+        .find(|row| row.id == wall_id)
+        .unwrap()
+        .typed::<Transform3d>()?
+        .unwrap()
+        .translation;
+    assert_eq!(reopened_pos, WALL_CLEAR);
+
+    let recooked = cook_archive(root)?;
+    assert_eq!(
+        product(&recooked, VAULT_SCENE, NpakEntryKind::Scene)?,
+        base_scene
+    );
+    assert_eq!(
+        product(&recooked, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?,
+        base_nav
+    );
+    let recooked_app = room_app(&recooked)?;
+    assert!(lane_raycast(&recooked_app, LANE_START, LANE_END)?.is_none());
+    assert_eq!(lane_path(&recooked_app), straight);
+    Ok(())
+}
+
 fn authored_row(document: &mut SceneDocument, entity: EntityUuid) -> &mut SceneEntity {
     document
         .entities

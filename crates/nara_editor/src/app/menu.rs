@@ -93,6 +93,7 @@ actions! {
     TOOL_BRUSH: Brush = 105, "View", "Brush", "Brush", ["B"], "";
     CMD_FRAME: Frame = 6, "View", "Frame Selection", "Frame", ["F"], "";
     CMD_TOGGLE_MODE: ToggleMode = 28, "View", "Toggle 2D / 3D", "2D / 3D", [], "";
+    CMD_GAME_CAMERA: ToggleGameCamera = 65, "View", "Toggle 3D Game Camera Preview", "", [], "";
     CMD_SHADING_3D: CycleShading3d = 31, "View", "Cycle 3D Shading", "", ["V"], "";
     CMD_PROJECTION: ToggleProjection = 29, "View", "Perspective / Orthographic", "", ["P", "Numpad5"], "";
     CMD_GIZMO_SPACE: ToggleSpace = 30, "View", "World / Local Gizmo", "", ["L"], "";
@@ -170,6 +171,7 @@ impl ActionDescriptor {
                         | CMD_VIEW_TOP
                         | CMD_PROJECTION
                         | CMD_GIZMO_SPACE
+                        | CMD_GAME_CAMERA
                 ))
     }
 
@@ -179,7 +181,7 @@ impl ActionDescriptor {
     }
 
     fn palette_label(&self, label: &str) -> String {
-        if self.id == CMD_TAB_REMOTE {
+        if matches!(self.id, CMD_TAB_REMOTE | CMD_GAME_CAMERA) {
             format!("{}: {label}", self.group)
         } else {
             format!("{} · {label}", self.group)
