@@ -78,7 +78,9 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     ));
     world.insert_resource(navigation);
     world.insert_resource(routes);
-    install_patrol(app)
+    install_patrol(app)?;
+    crate::security_door::install(app)?;
+    Ok(())
 }
 
 pub(crate) fn install_patrol(app: &mut App) -> GameResult<()> {

@@ -405,6 +405,57 @@ impl EditorViewport {
         self.scene.support_2d()
     }
 
+    pub fn preview_3d_parity(&self) -> &nara_editor_core::viewport::Preview3dParityReport {
+        self.scene.parity_3d()
+    }
+
+    pub const fn view_mode_3d(&self) -> nara_editor_core::viewport::Preview3dViewMode {
+        self.scene.view_mode_3d()
+    }
+
+    pub fn set_3d_view_mode(&mut self, mode: nara_editor_core::viewport::Preview3dViewMode) -> bool {
+        if self.dragging() || self.scene.view_mode_3d() == mode {
+            return false;
+        }
+        match self.scene.set_view_mode_3d(mode) {
+            Ok(()) => {
+                self.dirty = true;
+                true
+            }
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn toggle_3d_view_mode(&mut self) -> bool {
+        if self.mode != ViewportMode::ThreeD || self.dragging() {
+            return false;
+        }
+        self.set_3d_view_mode(self.view_mode_3d().toggled())
+    }
+
+    pub const fn quality_3d(&self) -> nara_render_3d::RenderQualityTier {
+        self.scene.quality_3d()
+    }
+
+    pub fn set_quality_3d(&mut self, tier: nara_render_3d::RenderQualityTier) -> bool {
+        if self.dragging() || self.scene.quality_3d() == tier {
+            return false;
+        }
+        match self.scene.set_quality_3d(tier) {
+            Ok(()) => {
+                self.dirty = true;
+                true
+            }
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
     pub fn residency_snapshot(&self) -> Option<nara_render_core::gpu::GpuResidencySnapshot> {
         self.stats.residency
     }
@@ -757,6 +808,7 @@ impl EditorViewport {
         }
 
         let spatial = self.mode == ViewportMode::ThreeD;
+        let game_camera = spatial && self.view_mode_3d().is_game_camera();
         let input = if spatial {
             self.scene.render_input_3d(
                 self.camera_3d,
@@ -778,7 +830,12 @@ impl EditorViewport {
         let Some(snapshot) = self.snapshot(session, layout) else {
             return false;
         };
-        let spatial_frame = spatial.then(|| self.overlay_3d(&snapshot));
+        let spatial_frame = if game_camera {
+            self.visible_spatial_count = self.scene.visible_3d().count();
+            None
+        } else {
+            spatial.then(|| self.overlay_3d(&snapshot))
+        };
         let overlay = if spatial {
             OverlayFrame::default()
         } else {
@@ -875,15 +932,25 @@ impl EditorViewport {
                 )
             }
             ViewportMode::ThreeD => {
-                let p = self.camera_3d.position();
-                format!(
-                    "{mode} · {} · ({:.1}, {:.1}, {:.1}) · {} visible",
-                    self.shading_label(),
-                    p.x,
-                    p.y,
-                    p.z,
-                    self.visible_spatial_count
-                )
+                if self.view_mode_3d().is_game_camera() {
+                    let parity = self.preview_3d_parity();
+                    format!(
+                        "{mode} · {} ({}) · {}",
+                        self.view_mode_3d().label(),
+                        parity.quality_tier.as_str(),
+                        parity.camera.summary()
+                    )
+                } else {
+                    let p = self.camera_3d.position();
+                    format!(
+                        "{mode} · {} · ({:.1}, {:.1}, {:.1}) · {} visible",
+                        self.shading_label(),
+                        p.x,
+                        p.y,
+                        p.z,
+                        self.visible_spatial_count
+                    )
+                }
             }
         }
     }
@@ -1109,6 +1176,10 @@ impl EditorViewport {
                 changed = true;
                 self.dirty = true;
             }
+        }
+
+        if self.mode == ViewportMode::ThreeD && self.view_mode_3d().is_game_camera() {
+            return (false, None);
         }
 
         match event {

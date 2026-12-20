@@ -19,7 +19,7 @@ use nara_core::{
 use nara_render_2d::material::{Material2dBinding, SpriteMaterialAsset};
 use nara_scene::authoring::{SceneDocument, SpriteSource};
 use nara_scene::components::TilemapSource;
-use nara_scene::components::{ModelScene3dSource, SkyboxSource};
+use nara_scene::components::{Mesh3d, ModelScene3dSource, SkyboxSource, StandardMaterial};
 
 use super::{
     ViewportError, ViewportImageDecodeError, ViewportKtx2DecodeError, ViewportMaterialError,
@@ -166,6 +166,35 @@ impl PreviewAssets {
                         }
                     }
                 }
+            }
+            if let Some(mesh) = typed::<Mesh3d>(row)?
+                && let Some(key) = mesh.0.product_ref()
+            {
+                let primary = AssetProductRef::primary(key.source_id());
+                if !assets.models.contains_key(&primary)
+                    && !assets.errors.contains_key(&primary)
+                    && !assets.errors.contains_key(&key)
+                {
+                    let cached = previous.models.get(&primary).filter(|_| same_root);
+                    match PreparedModel::load(primary, source, database, &scope, cached) {
+                        Ok(prepared) => {
+                            assets.models.insert(primary, prepared);
+                        }
+                        Err(source) => {
+                            assets
+                                .errors
+                                .insert(key, Arc::new(ViewportError::Model { model: key, source }));
+                            if let Some(previous) = cached {
+                                assets.models.insert(primary, previous.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(material) = typed::<StandardMaterial>(row)?
+                && let Some(key) = material.0.product_ref()
+            {
+                overrides.push(key);
             }
             let sky_image = typed::<SkyboxSource>(row)?.and_then(|sky| sky.image);
             image_products.extend(sky_image.filter(|key| !key.is_primary()));

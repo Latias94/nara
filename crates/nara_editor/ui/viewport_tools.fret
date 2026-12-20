@@ -43,11 +43,15 @@ component ViewportToolbar() wraps headless::Toolbar {
             }
         }
         if scene_mode == "3D" {
-            button(key: "projection-toggle", skin: ToolSkin(), a11y_label: "Perspective / Orthographic") {
+            button(key: "game-camera-toggle", skin: ToolSkin(active: scene_game_camera), a11y_label: "Toggle 3D Game Camera Preview") {
+                on click => emit editor_toolbar_command(65u64)
+                text(scene_view_mode, selectable: false)
+            }
+            button(key: "projection-toggle", skin: ToolSkin(), disabled: scene_game_camera, a11y_label: "Perspective / Orthographic") {
                 on click => emit editor_toolbar_command(29u64)
                 text(scene_projection, selectable: false)
             }
-            button(key: "space-toggle", skin: ToolSkin(), a11y_label: "World / Local") {
+            button(key: "space-toggle", skin: ToolSkin(), disabled: scene_game_camera, a11y_label: "World / Local") {
                 on click => emit editor_toolbar_command(30u64)
                 text(scene_space, selectable: false)
             }

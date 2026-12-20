@@ -823,6 +823,65 @@ fn spatial_toolbar_and_status_follow_the_active_document() {
 }
 
 #[test]
+fn game_camera_toolbar_toggle_and_command_palette_round_trip() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut editor = Workbench::new(project.path());
+        assert_eq!(
+            editor.app.viewport.view_mode_3d(),
+            nara_editor_core::viewport::Preview3dViewMode::Studio
+        );
+        assert_eq!(
+            get_str(&editor.scene.store, "nara.scene.view_mode"),
+            Some("Studio")
+        );
+
+        // Command palette exposes "View: Toggle 3D Game Camera Preview".
+        let rows = palette_items(
+            &mut editor.app.palette_index,
+            "Toggle 3D Game Camera",
+            editor.app.workspace.as_ref(),
+            MenuInspector::new(&editor.app.inspector_panel, &editor.app.panels),
+            editor.app.viewport.can_cycle_shading_3d(),
+            editor.app.viewport.mode == crate::viewport::ViewportMode::ThreeD,
+        );
+        let list = rows.as_list().unwrap();
+        assert_eq!(list.len(), 1);
+        let row = list[0].as_object().unwrap();
+        assert_eq!(row["id"].as_u64(), Some(CMD_GAME_CAMERA));
+        assert_eq!(
+            row["label"].as_str(),
+            Some("View: Toggle 3D Game Camera Preview")
+        );
+        assert_eq!(row["disabled"].as_bool(), Some(false));
+
+        // Toolbar toggle enters Game Camera mode and updates HUD bindings.
+        editor.click("game-camera-toggle");
+        assert_eq!(
+            editor.app.viewport.view_mode_3d(),
+            nara_editor_core::viewport::Preview3dViewMode::GameCamera
+        );
+        assert_eq!(
+            get_str(&editor.scene.store, "nara.scene.view_mode"),
+            Some("Game Cam")
+        );
+        assert!(!editor.app.viewport.preview_3d_parity().studio_fill_active);
+
+        // Executing the command palette action toggles cleanly back to Studio mode.
+        editor.command(CMD_GAME_CAMERA);
+        assert_eq!(
+            editor.app.viewport.view_mode_3d(),
+            nara_editor_core::viewport::Preview3dViewMode::Studio
+        );
+        assert_eq!(
+            get_str(&editor.scene.store, "nara.scene.view_mode"),
+            Some("Studio")
+        );
+    })
+    .unwrap();
+}
+
+#[test]
 fn delivery_scene_without_local_settings_opens_in_spatial_mode() {
     with_workbench_stack(|| {
         let project = copy_vault_project();

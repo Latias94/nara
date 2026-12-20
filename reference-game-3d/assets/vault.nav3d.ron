@@ -2,7 +2,7 @@
     settings: (agent_radius: 0.24, agent_height: 0.72, max_step_height: 0.16),
     scenes: ["vault-lighting.scene.ron"],
     geometry: [
-        // Static deck, ridge, perimeter, and partition.
+        // Single-source static deck, ridge, perimeter, partition, and doorway nav seal.
         Cuboid(center: (0.0, -0.20, 0.0), half_extents: (3.60, 0.20, 6.50)),
         Cuboid(center: (0.0, 0.22, 2.30), half_extents: (3.43, 0.22, 0.32)),
         Cuboid(center: (-3.50, 0.76, 0.0), half_extents: (0.12, 0.76, 6.50)),
@@ -11,5 +11,17 @@
         Cuboid(center: (0.0, 0.76, -6.40), half_extents: (3.60, 0.76, 0.10)),
         Cuboid(center: (-2.47, 1.10, -2.20), half_extents: (1.13, 1.10, 0.14)),
         Cuboid(center: (2.47, 1.10, -2.20), half_extents: (1.13, 1.10, 0.14)),
+        Cuboid(center: (0.0, 1.10, -2.20), half_extents: (1.40, 1.10, 0.14)),
+    ],
+    off_mesh_links: [
+        (
+            start: (0.0, 0.0, -1.45),
+            end: (0.0, 0.0, -2.95),
+            bidirectional: true,
+            cost_multiplier: 1.00,
+            area: 0,
+            tag: 101,
+            max_snap_distance: 0.50,
+        ),
     ],
 )

@@ -92,15 +92,16 @@ pub(super) fn orientation_axis_at(snapshot: &Snapshot, point: [f32; 2]) -> Optio
 impl EditorViewport {
     pub(super) fn snapshot(&self, session: &EditorSession, layout: Layout) -> Option<Snapshot> {
         let spatial = self.mode == ViewportMode::ThreeD;
+        let interactive_spatial = spatial && !self.view_mode_3d().is_game_camera();
         let active = match self.drag.as_ref().map(|d| &d.action) {
             Some(DragAction::Spatial(drag)) => Some(drag.drag.handle()),
             _ => None,
         };
-        let gizmo = spatial
+        let gizmo = interactive_spatial
             .then(|| self.gizmo_3d(session))
             .flatten()
             .and_then(|g| Some((g, g.geometry(&self.camera_3d, None, active)?)));
-        let candidates = if spatial {
+        let candidates = if interactive_spatial {
             self.scene
                 .visible_3d()
                 .filter(|(id, _, _)| session.selection().selectable(*id))
@@ -128,7 +129,9 @@ impl EditorViewport {
     }
 
     pub fn can_cycle_shading_3d(&self) -> bool {
-        self.mode == ViewportMode::ThreeD && !self.dragging()
+        self.mode == ViewportMode::ThreeD
+            && !self.view_mode_3d().is_game_camera()
+            && !self.dragging()
     }
 
     pub fn set_shading_3d(&mut self, shading: CameraShading3d) -> bool {
@@ -164,7 +167,10 @@ impl EditorViewport {
     }
 
     pub fn toggle_projection(&mut self) -> bool {
-        if self.mode != ViewportMode::ThreeD || self.drag.is_some() {
+        if self.mode != ViewportMode::ThreeD
+            || self.view_mode_3d().is_game_camera()
+            || self.drag.is_some()
+        {
             return false;
         }
         let next = match self.camera_3d.projection() {
@@ -192,7 +198,11 @@ impl EditorViewport {
     }
 
     fn set_orientation_axis(&mut self, axis: usize, flip_if_aligned: bool) -> bool {
-        if self.mode != ViewportMode::ThreeD || self.drag.is_some() || axis > 2 {
+        if self.mode != ViewportMode::ThreeD
+            || self.view_mode_3d().is_game_camera()
+            || self.drag.is_some()
+            || axis > 2
+        {
             return false;
         }
         let focus = self.camera_3d.focus();
@@ -224,7 +234,10 @@ impl EditorViewport {
     }
 
     pub fn toggle_space(&mut self) -> bool {
-        if self.mode != ViewportMode::ThreeD || self.drag.is_some() {
+        if self.mode != ViewportMode::ThreeD
+            || self.view_mode_3d().is_game_camera()
+            || self.drag.is_some()
+        {
             return false;
         }
         let space = self.space();

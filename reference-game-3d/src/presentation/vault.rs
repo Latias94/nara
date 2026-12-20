@@ -11,9 +11,12 @@ use nara::{
     scene::spatial::propagate_spatial_3d,
 };
 
-use crate::simulation::{
-    Actors, EXIT_HALF, FLOOR_CENTER, FLOOR_HALF, GATE_CENTER, GATE_HALF, PULSE_RADIUS, Phase,
-    Pulse, PulseFired, RIDGE_CENTER, RIDGE_HALF, Run, WALLS,
+use crate::{
+    level_geometry::VaultLevelGeometry,
+    security_door::SecurityDoorInterlock,
+    simulation::{
+        Actors, EXIT_HALF, GATE_CENTER, GATE_HALF, PULSE_RADIUS, Phase, Pulse, PulseFired, Run,
+    },
 };
 
 use super::{TERMINAL_POSITION, TERMINAL_SIZE, outline::OutlineGeometry};
@@ -71,6 +74,12 @@ pub(super) fn install(app: &mut App) -> Result<(), Box<dyn Error>> {
     spawn_cell(world, structure, cell, &parts)?;
     spawn_relay(world, relay, &parts);
     spawn_exit(world, exit, &parts);
+    if let Some(courier) = world
+        .get_resource::<SecurityDoorInterlock>()
+        .map(SecurityDoorInterlock::courier_entity)
+    {
+        spawn_courier(world, courier, &parts);
+    }
     spawn_effects(world);
     world.insert_resource(parts.signals);
     install_systems(app)
@@ -172,7 +181,14 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
         signals,
         ..
     } = parts;
-    parts.block(world, root, deck, FLOOR_CENTER, FLOOR_HALF * 2.0);
+    let level = VaultLevelGeometry::canonical();
+    parts.block(
+        world,
+        root,
+        deck,
+        level.floor.center,
+        level.floor.half_extents * 2.0,
+    );
     for row in -5..=5 {
         parts.block(
             world,
@@ -207,7 +223,9 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
             );
         }
     }
-    for (center, half) in WALLS {
+    for wall in level.walls {
+        let center = wall.center;
+        let half = wall.half_extents;
         parts.block(world, root, frame, center, half * 2.0);
         parts.block(
             world,
@@ -218,8 +236,14 @@ fn spawn_structure(world: &mut World, root: Entity, parts: &Parts) {
         );
     }
 
-    parts.block(world, root, steel, RIDGE_CENTER, RIDGE_HALF * 2.0);
-    let crest = RIDGE_CENTER + Vec3::Y * (RIDGE_HALF.y + 0.01);
+    parts.block(
+        world,
+        root,
+        steel,
+        level.ridge.center,
+        level.ridge.half_extents * 2.0,
+    );
+    let crest = level.ridge.center + Vec3::Y * (level.ridge.half_extents.y + 0.01);
     for step in -4..=4 {
         parts.block(
             world,
@@ -441,6 +465,24 @@ fn spawn_exit(world: &mut World, exit: Entity, parts: &Parts) {
         );
         world.entity_mut(strip).insert(Signal::Exit);
     }
+}
+
+fn spawn_courier(world: &mut World, courier: Entity, parts: &Parts) {
+    spawn_part(
+        world,
+        courier,
+        &parts.signals.orb,
+        &parts.signals.standby,
+        Vec3::new(0.0, 0.52, 0.0),
+        Vec3::new(0.42, 0.26, 0.48),
+    );
+    parts.block(
+        world,
+        courier,
+        &parts.steel,
+        Vec3::new(0.0, 0.52, -0.18),
+        Vec3::new(0.28, 0.12, 0.14),
+    );
 }
 
 fn update_signals(

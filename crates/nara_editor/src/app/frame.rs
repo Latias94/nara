@@ -191,6 +191,12 @@ impl EditorApp {
             if ws.session().has_autosave_recovery() {
                 status = "Autosave available · Recover or discard in Command Palette".into();
             }
+            if self.viewport.mode == crate::viewport::ViewportMode::ThreeD
+                && self.viewport.view_mode_3d().is_game_camera()
+            {
+                status.push_str(" · ");
+                status.push_str(&self.viewport.preview_3d_parity().summary());
+            }
             let sel_len = ws.session().selection().entities().len();
             let dirty = if self.scene_dirty() { " *" } else { "" };
             set_str(
@@ -332,6 +338,23 @@ impl EditorApp {
                 UiValue::U64(tool_to_id(self.viewport.tool)),
             );
             set_str(store, "nara.scene.mode", self.viewport.mode.label());
+            set_str(
+                store,
+                "nara.scene.view_mode",
+                self.viewport.view_mode_3d().label(),
+            );
+            let game_camera = self.viewport.mode == crate::viewport::ViewportMode::ThreeD
+                && self.viewport.view_mode_3d().is_game_camera();
+            set_bool(store, "nara.scene.game_camera", game_camera);
+            set_str(
+                store,
+                "nara.scene.parity_summary",
+                if game_camera {
+                    self.viewport.preview_3d_parity().summary()
+                } else {
+                    String::new()
+                },
+            );
             set_str(store, "nara.scene.shading", self.viewport.shading_label());
             set_bool(
                 store,

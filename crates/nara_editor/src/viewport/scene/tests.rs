@@ -2054,3 +2054,450 @@ fn preview_uses_authored_sprite_layout_and_scaled_open_path() {
         if *from == Vec2::new(4.0, 5.0) && *to == Vec2::new(6.0, 8.0))
     );
 }
+
+#[test]
+fn game_camera_mode_disables_studio_fill_and_never_mutates_scene_document() {
+    use nara_editor_core::viewport::{Preview3dCameraStatus, Preview3dViewMode};
+    use nara_render_3d::{OutlineSettings3d, ProceduralSky};
+
+    let room_id = entity_id(401);
+    let mut room = SceneEntity::new(room_id, "Unlit Room");
+    room.set(&Transform3d::IDENTITY).unwrap();
+    room.set(&Collider3dSource::default()).unwrap();
+
+    let doc = document(vec![room]);
+    let snapshot_before = doc.clone();
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, None).unwrap();
+
+    // Default Studio mode illuminates an unlit room via studio helper lights and enables outlines.
+    assert_eq!(scene.view_mode_3d(), Preview3dViewMode::Studio);
+    assert!(scene.parity_3d().studio_fill_active);
+    assert_eq!(scene.parity_3d().authored_light_count, 0);
+    assert_eq!(scene.parity_3d().proxies.len(), 1);
+    assert!(matches!(
+        scene.parity_3d().camera,
+        Preview3dCameraStatus::NoAuthoredCamera { .. }
+    ));
+    assert!(
+        scene
+            .world()
+            .get::<DirectionalLight>(scene.shaded.studio)
+            .is_some()
+    );
+    assert!(
+        scene
+            .world()
+            .get::<AmbientLight>(scene.shaded.studio)
+            .is_some()
+    );
+    assert!(
+        scene
+            .world()
+            .get::<ProceduralSky>(scene.shaded.camera)
+            .is_some()
+    );
+    assert!(
+        scene
+            .world()
+            .get::<OutlineSettings3d>(scene.shaded.camera)
+            .unwrap()
+            .enabled
+    );
+
+    // Switching to GameCamera removes ALL implicit studio fill lights, fallback sky, and outlines.
+    scene
+        .set_view_mode_3d(Preview3dViewMode::GameCamera)
+        .unwrap();
+    assert_eq!(scene.view_mode_3d(), Preview3dViewMode::GameCamera);
+    assert!(!scene.parity_3d().studio_fill_active);
+    assert!(
+        scene
+            .world()
+            .get::<DirectionalLight>(scene.shaded.studio)
+            .is_none()
+    );
+    assert!(
+        scene
+            .world()
+            .get::<AmbientLight>(scene.shaded.studio)
+            .is_none()
+    );
+    assert!(
+        scene
+            .world()
+            .get::<ProceduralSky>(scene.shaded.camera)
+            .is_none()
+    );
+    assert!(
+        !scene
+            .world()
+            .get::<OutlineSettings3d>(scene.shaded.camera)
+            .unwrap()
+            .enabled
+    );
+
+    let studio_cam = ViewportCamera3D::new(
+        PanelSize::new(640.0, 360.0).unwrap(),
+        Vec3::new(0.0, 2.0, 6.0),
+        Vec3::ZERO,
+        Default::default(),
+    )
+    .unwrap();
+    let extent = Extent2d::new(640, 360).unwrap();
+    scene
+        .render_input_3d(studio_cam, extent, CameraShading3d::Lit, &[room_id])
+        .unwrap();
+    assert_eq!(
+        scene
+            .world()
+            .get::<Camera3d>(scene.shaded.camera)
+            .unwrap()
+            .clear_color,
+        Some(Color::BLACK)
+    );
+    assert!(
+        scene
+            .world()
+            .get::<DirectionalLight>(scene.shaded.studio)
+            .is_none()
+    );
+
+    // Returning to Studio restores fill lighting, fallback sky, and outline settings cleanly.
+    scene.set_view_mode_3d(Preview3dViewMode::Studio).unwrap();
+    assert!(scene.parity_3d().studio_fill_active);
+    assert!(
+        scene
+            .world()
+            .get::<DirectionalLight>(scene.shaded.studio)
+            .is_some()
+    );
+    assert!(
+        scene
+            .world()
+            .get::<AmbientLight>(scene.shaded.studio)
+            .is_some()
+    );
+    assert!(
+        scene
+            .world()
+            .get::<ProceduralSky>(scene.shaded.camera)
+            .is_some()
+    );
+    assert!(
+        scene
+            .world()
+            .get::<OutlineSettings3d>(scene.shaded.camera)
+            .unwrap()
+            .enabled
+    );
+    // Studio helper lights must never leak into the authored SceneDocument.
+    assert_eq!(scene.document.as_ref(), Some(&snapshot_before));
+}
+
+#[test]
+fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
+    use nara_editor_core::viewport::{Preview3dCameraStatus, Preview3dViewMode};
+    use nara_render_3d::{MsaaSamples, Projection3d, RenderQualityTier, ShadowConfig3d};
+    use nara_render_data::{BloomSettings, DdgiVolume3d};
+    use nara_scene::components::ParticleEmitter3dSource;
+
+    let [cam_id, lamp_id, proxy_id, missing_model_id, fx_id] =
+        [410, 411, 412, 413, 414].map(entity_id);
+    let cam_pose = Transform3d::from_xyz(3.0, 2.5, 7.0).looking_at(Vec3::ZERO, Vec3::Y);
+    let custom_clear = Color::rgb(0.05, 0.08, 0.14);
+    let authored_fov = 42.0_f32.to_radians();
+
+    let mut cam = SceneEntity::new(cam_id, "Hero Cam");
+    cam.set(&cam_pose).unwrap();
+    cam.set(&Camera3dSource {
+        enabled: true,
+        order: 0,
+        clear_color: Some(custom_clear),
+        aspect_ratio: Some(16.0 / 9.0),
+        msaa_4x: true,
+    })
+    .unwrap();
+    cam.set(&Projection3dSource {
+        orthographic_height: None,
+        fov_y: authored_fov,
+        near: 0.25,
+        far: Some(120.0),
+    })
+    .unwrap();
+    cam.set(&RenderLayers::layer(2)).unwrap();
+    cam.set(&BloomSettings::default()).unwrap();
+
+    let mut lamp = SceneEntity::new(lamp_id, "Key Lamp");
+    lamp.set(&Transform3d::from_xyz(0.0, 4.0, 2.0)).unwrap();
+    lamp.set(&PointLight::default()).unwrap();
+
+    let mut proxy = SceneEntity::new(proxy_id, "Crate Proxy");
+    proxy.set(&Transform3d::IDENTITY).unwrap();
+    proxy.set(&Collider3dSource::default()).unwrap();
+
+    let missing_ref = AssetProductRef::primary(asset_id(413));
+    let mut missing = SceneEntity::new(missing_model_id, "Pending Prop");
+    missing.set(&Transform3d::from_xyz(-2.0, 0.0, 0.0)).unwrap();
+    missing
+        .set(&ModelScene3dSource {
+            model: missing_ref,
+            material: None,
+            enable_cameras: false,
+            enable_shadows: false,
+            animation_root: None,
+            collider: "none".into(),
+        })
+        .unwrap();
+
+    let mut fx = SceneEntity::new(fx_id, "Vault FX");
+    fx.set(&Transform3d::IDENTITY).unwrap();
+    fx.set(&ParticleEmitter3dSource::default()).unwrap();
+    fx.set(&DdgiVolume3d::default()).unwrap();
+
+    let doc = document(vec![cam, lamp, proxy, missing, fx]);
+    let mut scene = PreviewScene::new().unwrap();
+    scene
+        .install_document(&doc, Some(&PreviewAssets::default()))
+        .unwrap();
+    scene.set_quality_3d(RenderQualityTier::Low).unwrap();
+    scene
+        .set_view_mode_3d(Preview3dViewMode::GameCamera)
+        .unwrap();
+
+    let studio_cam = ViewportCamera3D::new(
+        PanelSize::new(800.0, 520.0).unwrap(),
+        Vec3::new(10.0, 9.0, 12.0),
+        Vec3::ZERO,
+        Default::default(),
+    )
+    .unwrap();
+    let extent = Extent2d::new(800, 520).unwrap();
+    scene
+        .render_input_3d(studio_cam, extent, CameraShading3d::Wireframe, &[proxy_id])
+        .unwrap();
+
+    let camera_entity = scene.shaded.camera;
+    let camera_comp = scene.world().get::<Camera3d>(camera_entity).unwrap();
+    assert_eq!(
+        camera_comp.projection,
+        Projection3d::Perspective {
+            fov_y: authored_fov,
+            near: 0.25,
+            far: Some(120.0),
+        }
+    );
+    assert_eq!(camera_comp.aspect_ratio, Some(16.0 / 9.0));
+    assert_eq!(camera_comp.clear_color, Some(custom_clear));
+    assert_eq!(camera_comp.msaa, MsaaSamples::X4);
+    assert_eq!(camera_comp.shading, CameraShading3d::Lit);
+    assert_eq!(
+        scene.world().get::<RenderLayers>(camera_entity),
+        Some(&RenderLayers::layer(2))
+    );
+    let actual_pose = scene.world().get::<Transform3d>(camera_entity).unwrap();
+    assert!(actual_pose.translation.abs_diff_eq(cam_pose.translation, 1e-4));
+    assert!(
+        (actual_pose.rotation * Vec3::NEG_Z).abs_diff_eq(cam_pose.rotation * Vec3::NEG_Z, 1e-4)
+    );
+    assert_eq!(
+        *scene.world().resource::<RenderQualityTier>(),
+        RenderQualityTier::Low
+    );
+    assert_eq!(
+        *scene.world().resource::<nara_render_3d::ShadowConfig3d>(),
+        ShadowConfig3d::for_quality_tier(RenderQualityTier::Low)
+    );
+
+    let parity = scene.parity_3d();
+    assert_eq!(parity.view_mode, Preview3dViewMode::GameCamera);
+    assert_eq!(parity.quality_tier, RenderQualityTier::Low);
+    assert!(!parity.studio_fill_active);
+    assert_eq!(
+        parity.camera,
+        Preview3dCameraStatus::AuthoredEntity {
+            entity: cam_id,
+            name: "Hero Cam".to_owned(),
+            order: 0,
+        }
+    );
+    assert_eq!(parity.authored_light_count, 1);
+    assert_eq!(parity.authored_camera_count, 1);
+    assert_eq!(parity.proxies.len(), 3);
+    let proxy_ids: Vec<EntityUuid> = parity.proxies.iter().map(|entry| entry.entity).collect();
+    assert!(proxy_ids.contains(&proxy_id));
+    assert!(proxy_ids.contains(&missing_model_id));
+    assert!(proxy_ids.contains(&fx_id));
+    assert_eq!(parity.missing_products.len(), 1);
+    assert_eq!(parity.missing_products[0].product, missing_ref);
+    assert_eq!(parity.missing_products[0].kind, "model");
+    let skipped_ids: Vec<&str> = parity
+        .skipped_components
+        .iter()
+        .map(|entry| entry.component_id.as_str())
+        .collect();
+    assert!(skipped_ids.contains(&BloomSettings::COMPONENT_ID));
+    assert!(skipped_ids.contains(&DdgiVolume3d::COMPONENT_ID));
+    assert!(skipped_ids.contains(&ParticleEmitter3dSource::COMPONENT_ID));
+
+    // Toggling back to Studio restores the orbital Studio camera, shading, and clears camera layers.
+    scene.set_view_mode_3d(Preview3dViewMode::Studio).unwrap();
+    scene
+        .render_input_3d(studio_cam, extent, CameraShading3d::Wireframe, &[proxy_id])
+        .unwrap();
+    let restored = scene.world().get::<Camera3d>(camera_entity).unwrap();
+    assert_eq!(restored.shading, CameraShading3d::Wireframe);
+    assert_eq!(restored.msaa, MsaaSamples::Off);
+    assert!(scene.world().get::<RenderLayers>(camera_entity).is_none());
+    let restored_pose = scene.world().get::<Transform3d>(camera_entity).unwrap();
+    assert!(
+        restored_pose
+            .translation
+            .abs_diff_eq(studio_cam.position(), 1e-4)
+    );
+}
+
+#[test]
+fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
+    use nara_asset::model::{
+        ModelAsset, ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind,
+        ModelLocalAxes, ModelNode, ModelPrimitive,
+    };
+    use nara_editor_core::viewport::{Preview3dCameraStatus, Preview3dViewMode};
+    use nara_render_3d::Projection3d;
+
+    let model_id = asset_id(420);
+    let model_ref = AssetProductRef::primary(model_id);
+    let mesh_ref = AssetProductRef::named(model_id, "mesh:0").unwrap();
+    let node_id = entity_id(421);
+    let entity = entity_id(422);
+
+    let mesh = nara_render_data::geometry::cuboid(Vec3::ONE).unwrap();
+    let axes = ModelLocalAxes {
+        right: Vec3::X,
+        up: Vec3::Y,
+        forward: Vec3::NEG_Z,
+    };
+    let embedded_fov = 50.0_f32.to_radians();
+    let model_asset = ModelAsset::new(vec![ModelNode {
+        id: node_id,
+        name: "WallRig".to_owned(),
+        parent: None,
+        local_transform: Affine3A::from_translation(Vec3::new(0.0, 1.5, 4.0)),
+        primitives: vec![ModelPrimitive {
+            mesh: mesh_ref,
+            material: None,
+        }],
+        skin: None,
+        morph_weights: None,
+        camera: Some(ModelCamera {
+            name: Some("WallCam".to_owned()),
+            local_axes: axes,
+            projection: ModelCameraProjection::Perspective {
+                vertical_fov: embedded_fov,
+                aspect_ratio: None,
+                near: 0.2,
+                far: Some(80.0),
+            },
+        }),
+        light: Some(ModelLight {
+            name: Some("WallLamp".to_owned()),
+            local_axes: axes,
+            color: nara_core::LinearRgb::WHITE,
+            intensity: 12.0,
+            kind: ModelLightKind::Point { range: Some(9.0) },
+        }),
+    }])
+    .unwrap();
+
+    let mut assets = PreviewAssets::default();
+    assets.models.insert(
+        model_ref,
+        crate::viewport::assets::PreparedModel::from_model_for_test(
+            model_id,
+            model_asset,
+            HashMap::from([(mesh_ref, (*mesh).clone())]),
+        ),
+    );
+
+    let mut row = SceneEntity::new(entity, "Wall Model");
+    row.set(&Transform3d::from_xyz(1.0, 0.0, 0.0)).unwrap();
+    row.set(&ModelScene3dSource {
+        model: model_ref,
+        material: None,
+        enable_cameras: false,
+        enable_shadows: true,
+        animation_root: None,
+        collider: "none".into(),
+    })
+    .unwrap();
+
+    let mut doc = document(vec![row]);
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    scene
+        .set_view_mode_3d(Preview3dViewMode::GameCamera)
+        .unwrap();
+
+    // Embedded light is active immediately, while embedded camera waits for enable_cameras = true.
+    assert_eq!(scene.parity_3d().authored_light_count, 1);
+    assert_eq!(scene.parity_3d().model_light_count, 1);
+    assert_eq!(scene.parity_3d().model_camera_count, 0);
+    assert!(scene.parity_3d().proxies.is_empty());
+    assert!(matches!(
+        &scene.parity_3d().camera,
+        Preview3dCameraStatus::NoAuthoredCamera { reason } if reason.contains("enable_cameras")
+    ));
+
+    // Flip enable_cameras = true and verify the model camera drives GameCamera mode.
+    doc.entities[0]
+        .set(&ModelScene3dSource {
+            model: model_ref,
+            material: None,
+            enable_cameras: true,
+            enable_shadows: true,
+            animation_root: None,
+            collider: "none".into(),
+        })
+        .unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    assert_eq!(scene.parity_3d().model_camera_count, 1);
+    assert_eq!(
+        scene.parity_3d().camera,
+        Preview3dCameraStatus::ModelEmbedded {
+            entity,
+            model_node: node_id,
+            name: "WallCam".to_owned(),
+        }
+    );
+
+    let studio_cam = ViewportCamera3D::new(
+        PanelSize::new(640.0, 360.0).unwrap(),
+        Vec3::new(0.0, 5.0, 10.0),
+        Vec3::ZERO,
+        Default::default(),
+    )
+    .unwrap();
+    let extent = Extent2d::new(640, 360).unwrap();
+    scene
+        .render_input_3d(studio_cam, extent, CameraShading3d::Lit, &[])
+        .unwrap();
+    let active_cam = scene.world().get::<Camera3d>(scene.shaded.camera).unwrap();
+    assert_eq!(
+        active_cam.projection,
+        Projection3d::Perspective {
+            fov_y: embedded_fov,
+            near: 0.2,
+            far: Some(80.0),
+        }
+    );
+    let active_pose = scene
+        .world()
+        .get::<Transform3d>(scene.shaded.camera)
+        .unwrap();
+    assert!(
+        active_pose
+            .translation
+            .abs_diff_eq(Vec3::new(1.0, 1.5, 4.0), 1e-4)
+    );
+}

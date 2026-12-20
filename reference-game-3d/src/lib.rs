@@ -14,10 +14,12 @@ use nara::{pbr_shader::PsoManifest, prelude::*, render3d::configure_pso_prewarm}
 mod drone;
 #[cfg(all(not(target_arch = "wasm32"), feature = "editor-play"))]
 mod editor_play;
+mod level_geometry;
 mod pilot;
 mod presentation;
 #[cfg(not(target_arch = "wasm32"))]
 mod probe;
+mod security_door;
 mod simulation;
 
 /// World-space sensor bounds and the action delivered on entry.

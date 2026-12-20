@@ -34,6 +34,12 @@ export component ScenePane() {
                 }
             }
             ViewportToolbar()
+            if scene_mode == "3D" && scene_game_camera {
+                row(key: "game-camera-parity-strip", skin: SubBarSkin, gap: 6dp, align_y: .center) {
+                    text("Game Camera", font_weight: 600, font_size: $Studio.font.size_sm, color: $Studio.accent.text, selectable: false)
+                    text(scene_parity_summary, w: 1fr, truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: false)
+                }
+            }
             if brushing {
                 row(skin: SubBarSkin, gap: 5dp, align_y: .center) {
                     button(key: "tile-prev", skin: TabChipSkin(), a11y_label: "Previous tile") {

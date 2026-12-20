@@ -482,6 +482,40 @@ impl PreparedModel {
             bounds: bounds.context("model has no mesh geometry")?,
         }))
     }
+
+    #[cfg(test)]
+    pub(in crate::viewport) fn from_model_for_test(
+        id: AssetId,
+        model: ModelAsset,
+        meshes: HashMap<AssetProductRef, MeshAsset>,
+    ) -> Arc<Self> {
+        let transforms: Vec<_> = model
+            .nodes()
+            .iter()
+            .map(|node| Transform3d::try_from_affine(node.local_transform).unwrap())
+            .collect();
+        let skins = vec![None; model.nodes().len()];
+        let bounds = Aabb3d::from_center_half_extents(Vec3::ZERO, Vec3::splat(0.5)).unwrap();
+        Arc::new(Self {
+            record: AssetRecord::new(
+                id,
+                AssetSourcePath::new("assets/test.glb").unwrap(),
+                AssetSourceKind::Other(nara_asset::MODEL_IMPORTER.to_owned()),
+            ),
+            scope: AssetPathScope::under(AssetSourcePath::new("assets").unwrap()),
+            skins,
+            digest: blake3::hash(b"test-model"),
+            companions: None,
+            model,
+            transforms,
+            meshes,
+            convex_hulls: Vec::new(),
+            materials: HashMap::new(),
+            images: HashMap::new(),
+            bounds,
+            triangles: Arc::from([]),
+        })
+    }
 }
 
 fn posed_bounds(

@@ -16,7 +16,8 @@ use nara_core::vfs::DirAssetSource;
 use nara_core::{Aabb3d, Affine2, Affine3A, AssetId, Color, EntityUuid, Vec2, Vec3};
 use nara_ecs::{Component, Entity, EntityWorldMut, World};
 use nara_editor_core::viewport::{
-    LocalBounds2D, PickCandidate2D, Preview2dSupportReport, ViewportCamera2D,
+    LocalBounds2D, PickCandidate2D, Preview2dSupportReport, Preview3dParityReport,
+    Preview3dSkippedEntry, Preview3dViewMode, ViewportCamera2D,
 };
 use nara_editor_core::{SceneChangeSet, viewport3d::ViewportCamera3D};
 use nara_editor_gizmo::{
@@ -30,7 +31,10 @@ use nara_render_2d::{
     sprite_render::{SpriteRenderPlugin, SpriteRenderStats, batching::QueuedSpriteItems},
     tilemap::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, Tilemap},
 };
-use nara_render_3d::{Camera3d, CameraShading3d, Render3dCorePlugin};
+use nara_render_3d::{
+    Camera3d, CameraShading3d, Mesh3d, NotShadowCaster, NotShadowReceiver, Render3dCorePlugin,
+    RenderLayers, RenderQualityTier, StandardMaterial,
+};
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
     ViewMapping2d, ViewportRect, build_image_render_frame_packet,
@@ -50,7 +54,7 @@ use nara_scene::{
 use nara_scene::{
     components::{
         AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, ModelScene3dSource,
-        PointLight, SkyboxSource, SpotLight, TilemapSource,
+        PointLight, Projection3dSource, SkyboxSource, SpotLight, TilemapSource,
     },
     spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d},
 };
@@ -89,6 +93,9 @@ pub(crate) struct PreviewScene {
     entities: HashMap<EntityUuid, Entity>,
     ambient_2d: BTreeMap<EntityUuid, Lighting2d>,
     support_2d: Preview2dSupportReport,
+    skipped_3d: Vec<Preview3dSkippedEntry>,
+    asset_errors: BTreeMap<AssetProductRef, String>,
+    parity_3d: Preview3dParityReport,
     tilesets: HashMap<AssetId, (Handle<TileSet>, TileSet)>,
     images: HashMap<AssetId, PreviewImage>,
     materials: HashMap<AssetId, Material2dBinding>,
@@ -143,6 +150,9 @@ impl PreviewScene {
             entities: HashMap::new(),
             ambient_2d: BTreeMap::new(),
             support_2d: Preview2dSupportReport::default(),
+            skipped_3d: Vec::new(),
+            asset_errors: BTreeMap::new(),
+            parity_3d: Preview3dParityReport::default(),
             tilesets: HashMap::new(),
             images: HashMap::new(),
             materials: HashMap::new(),
@@ -400,10 +410,26 @@ impl PreviewScene {
         if !same_root {
             self.asset_root = root.map(Path::to_path_buf);
         }
+        self.asset_errors = assets
+            .map(|assets| {
+                assets
+                    .errors
+                    .iter()
+                    .map(|(&key, error)| (key, error.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
         if !same_document {
             self.support_2d = Preview2dSupportReport::inspect_document(document);
+            self.skipped_3d = Preview3dParityReport::inspect_document(
+                document,
+                self.shaded.view_mode(),
+                self.shaded.quality_tier(),
+            )
+            .skipped_components;
             self.document = Some(document.clone());
         }
+        self.refresh_parity_3d();
         Ok(())
     }
 
@@ -490,6 +516,17 @@ impl PreviewScene {
                 })
             })?;
             self.support_2d = Preview2dSupportReport::inspect_document(document);
+            self.skipped_3d = Preview3dParityReport::inspect_document(
+                document,
+                self.shaded.view_mode(),
+                self.shaded.quality_tier(),
+            )
+            .skipped_components;
+            self.asset_errors = assets
+                .errors
+                .iter()
+                .map(|(&key, error)| (key, error.to_string()))
+                .collect();
             self.document = None;
             self.propagate_scene()?;
         }
@@ -606,11 +643,65 @@ impl PreviewScene {
                 set_optional(&mut camera, active_ambient);
             })
         })?;
+        self.refresh_parity_3d();
         Ok(())
+    }
+
+    fn refresh_parity_3d(&mut self) {
+        let live = self
+            .shaded
+            .live_observations(self.runtime.world(), &self.entities, &self.asset_errors);
+        let mut report = Preview3dParityReport::from_document_and_live(
+            None,
+            self.shaded.view_mode(),
+            self.shaded.quality_tier(),
+            live,
+        );
+        report.skipped_components = self.skipped_3d.clone();
+        self.parity_3d = report;
     }
 
     pub(crate) fn support_2d(&self) -> &Preview2dSupportReport {
         &self.support_2d
+    }
+
+    pub(crate) fn parity_3d(&self) -> &Preview3dParityReport {
+        &self.parity_3d
+    }
+
+    pub(crate) const fn view_mode_3d(&self) -> Preview3dViewMode {
+        self.shaded.view_mode()
+    }
+
+    pub(crate) fn set_view_mode_3d(&mut self, mode: Preview3dViewMode) -> Result<(), ViewportError> {
+        if self.shaded.view_mode() == mode {
+            return Ok(());
+        }
+        self.shaded.set_view_mode(mode);
+        self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                self.shaded.update_studio(world, &self.entities);
+            })
+        })?;
+        self.refresh_parity_3d();
+        Ok(())
+    }
+
+    pub(crate) const fn quality_3d(&self) -> RenderQualityTier {
+        self.shaded.quality_tier()
+    }
+
+    pub(crate) fn set_quality_3d(&mut self, tier: RenderQualityTier) -> Result<(), ViewportError> {
+        if self.shaded.quality_tier() == tier {
+            return Ok(());
+        }
+        self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                self.shaded.set_quality_tier(world, tier);
+            })
+        })?;
+        self.refresh_parity_3d();
+        Ok(())
     }
 
     pub(super) fn missing_models(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
@@ -649,6 +740,7 @@ impl PreviewScene {
             .output?;
         self.projection = None;
         self.runtime.drive(Duration::ZERO)?;
+        self.refresh_parity_3d();
         self.capture(extent)
     }
 
@@ -1060,16 +1152,24 @@ impl Lighting2dRow {
 
 struct SceneRow {
     id: EntityUuid,
+    name: String,
     parent: Option<EntityUuid>,
     transform: Transform2d,
     spatial: Transform3d,
     model: Option<ModelScene3dSource>,
+    mesh_3d: Option<Mesh3d>,
+    material_3d: Option<StandardMaterial>,
+    camera_3d: Option<Camera3dSource>,
+    projection_3d: Option<Projection3dSource>,
     directional: Option<DirectionalLight>,
     point: Option<PointLight>,
     spot: Option<SpotLight>,
     ambient: Option<AmbientLight>,
     sky: Option<SkyboxSource>,
     gradient: Option<nara_render_3d::ProceduralSky>,
+    not_shadow_caster: Option<NotShadowCaster>,
+    not_shadow_receiver: Option<NotShadowReceiver>,
+    render_layers: Option<RenderLayers>,
     bounds: Option<SpatialMarker>,
     proxy: Option<(shaded::Proxy, nara_render_3d::Mesh3d)>,
     authored_visibility: Visibility,
@@ -1091,14 +1191,22 @@ impl SceneRow {
         let point = typed(entity)?;
         Ok(Self {
             id: entity.id,
+            name: entity.name.clone(),
             parent: entity.parent,
             model: typed(entity)?,
+            mesh_3d: typed(entity)?,
+            material_3d: typed(entity)?,
+            camera_3d: typed(entity)?,
+            projection_3d: typed(entity)?,
             directional,
             point,
             spot,
             ambient: typed(entity)?,
             sky: typed(entity)?,
             gradient: typed(entity)?,
+            not_shadow_caster: typed(entity)?,
+            not_shadow_receiver: typed(entity)?,
+            render_layers: typed(entity)?,
             spatial: typed::<Transform3d>(entity)?.unwrap_or_default(),
             proxy: None,
             bounds: is_3d(entity)

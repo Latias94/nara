@@ -954,6 +954,9 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_bool(store, "nara.stage.active", false);
     set_str(store, "nara.stage.label", "");
     set_bool(store, "nara.stage.has_base", false);
+    set_str(store, "nara.scene.view_mode", "Studio");
+    set_bool(store, "nara.scene.game_camera", false);
+    set_str(store, "nara.scene.parity_summary", "");
     set_str(store, "nara.scene.shading", "Lit");
     set_bool(store, "nara.scene.can_shade", false);
     set_bool(store, "nara.window.macos", cfg!(target_os = "macos"));
