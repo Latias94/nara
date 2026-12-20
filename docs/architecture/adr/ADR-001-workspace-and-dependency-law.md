@@ -121,8 +121,9 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across all
   features and targets. `nara_render_shaders`, `nara_render_frame`, and `nara_render_data` stay
   GPU- and window-free; `nara_render_core` excludes `winit`, `nara_render_host`, and
-  `nara_post_process` (and `nara_animation` excludes `nara_render_data`). Editor core and gizmo stay
-  free of native UI frameworks and Dockspace. The script also rejects retired Rust patterns,
+  `nara_post_process` (and `nara_animation` excludes `nara_render_data`). `nara_editor_core` and
+  `nara_editor_animation` exclude WGPU, Winit, Fret, Dockspace and native UI frameworks on all targets.
+  `nara_editor_gizmo` excludes native UI frameworks and Dockspace. The script rejects retired Rust patterns,
   raw `.wgsl` files under `crates/`, cross-crate `cargo package` `include_*!`/`#[path]` escapes,
   machine-local paths in release docs, missing MIT or Apache licenses, starter WGPU patches, and
   Linux audio graphs that lose ALSA or the full profiles' PipeWire support. The tooling monolith cap

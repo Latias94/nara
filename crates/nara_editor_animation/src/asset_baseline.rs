@@ -9,7 +9,7 @@ use nara_core::{
     vfs,
 };
 
-use crate::document::DocumentLock;
+use crate::document_lock::{DocumentLock, document_parent};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AssetBaseline {
@@ -41,12 +41,8 @@ impl AssetBaseline {
         name: &str,
         bytes: &[u8],
     ) -> io::Result<()> {
-        let _lock = DocumentLock::acquire(path).map_err(io::Error::other)?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let dir = SafeDir::open_root(parent)?;
+        let _lock = DocumentLock::lock_exclusive(path).map_err(io::Error::other)?;
+        let dir = SafeDir::open_root(document_parent(path))?;
         let check = || {
             let Some(expected) = *baseline else {
                 return Ok(());

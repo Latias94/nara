@@ -7,6 +7,8 @@ use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::ComponentValue;
 use nara_scene::authoring::{SceneDocument, prefab::PrefabOverridePath};
 
+#[cfg(any(unix, windows))]
+use super::{DocumentLock, ReadLockedDocument, SceneDocumentLock};
 use super::{
     DocumentRevision, EditorCommand, EditorError, EditorSession, PrefabFieldOverride, ScenePatch,
     SceneProjection, history::HistoryPair,
@@ -423,7 +425,7 @@ impl DocumentWorkspace {
         self.require_idle_for_edit()?;
         let local = self.session(document)?;
         let path = local.document.path().ok_or(EditorError::NoPath)?;
-        let lock = super::disk::DocumentLock::acquire(path)?;
+        let lock = DocumentLock::acquire(path)?;
         let disk = lock.read(path, local.registry.catalog().components())?;
         let reload = match local.plan_disk_reload(disk, accept_disk) {
             Err(EditorError::ExternalModification(path)) => {

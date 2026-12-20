@@ -2,15 +2,12 @@
 
 pub mod actions;
 pub mod jobs;
-pub use jobs::{CancellationFlag, EditorJobScheduler, JobLane, JobProgressSnapshot, JobStatusItem};
-pub mod animation_graph_preview;
-pub mod animation_timeline;
-#[cfg(any(unix, windows))]
-mod asset_baseline;
 pub use animation_timeline::{
     AnimationKeySummary, AnimationMarkerSummary, AnimationTimelineCommand, AnimationTimelineError,
     AnimationTimelineSession, AnimationTrackSummary, ns_to_tick, tick_to_ns,
 };
+pub use jobs::{CancellationFlag, EditorJobScheduler, JobLane, JobProgressSnapshot, JobStatusItem};
+pub use nara_editor_animation::{animation_graph_preview, animation_timeline, flipbook};
 #[cfg(any(unix, windows))]
 mod asset_files;
 #[cfg(any(unix, windows))]
@@ -29,7 +26,6 @@ mod extension_host;
 pub use extension_host::*;
 pub mod extensions;
 pub mod field_draft;
-pub mod flipbook;
 mod inspector;
 mod inspector_extensions;
 pub use inspector_extensions::*;

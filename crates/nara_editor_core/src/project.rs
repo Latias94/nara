@@ -31,7 +31,7 @@ use thiserror::Error;
 
 use crate::{
     EditorDocument, EditorError,
-    document::{DocumentLock, read_editor_source},
+    document::{DocumentLock, SceneDocumentLock, read_editor_source},
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::{EditorSession, document::stage_new_file};

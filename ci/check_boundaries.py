@@ -108,9 +108,29 @@ def check_core_dependency_boundaries():
     for profile in SHIPPING_PROFILES:
         extra_opposite = "|nara_gpu_driven_3d|nara_ibl_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d" if profile in ("2d", "full-2d") else ""
         check_dependencies(
-            "nara", re.compile(rf"{TOOLING_PATTERN}|^(?:tempfile|nara_dev_protocol|nara_editor_ipc{extra_opposite})$"),
+            "nara", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|^(?:tempfile|nara_dev_protocol{extra_opposite})$"),
             "--no-default-features", "--features", profile, "--target", "all",
         )
+
+
+def check_headless_editor_boundaries():
+    headless = re.compile(
+        rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit|dockspace|fret|egui|iced|slint|gtk4?|imgui)(?:[-_]|$)"
+    )
+    all_configurations = ("--all-features", "--target", "all")
+    check_dependencies(
+        "nara_editor_animation", headless, *all_configurations, edges="normal,build,dev",
+        required=("nara_animation", "nara_render_data", "dopesheet"),
+    )
+    check_dependencies(
+        "nara_editor_animation", re.compile(r"^nara_render_data$"),
+        "--no-default-features", "--target", "all",
+    )
+    # Only the animation authoring crate may cross the editor package ban in core.
+    check_dependencies(
+        "nara_editor_core", headless, *all_configurations,
+        required=("nara_editor_animation",), allowed=("nara_editor_animation",),
+    )
 
 
 def check_renderer_boundaries():
@@ -630,7 +650,7 @@ DATA_CRATES = {
 }
 HEAVY_DEPENDENCIES = {
     "wgpu", "winit", "nara_render_core", "nara_render_host", "nara_render_2d", "nara_render_3d",
-    "nara_window", "nara_editor", "nara_editor_core",
+    "nara_window", "nara_editor", "nara_editor_animation", "nara_editor_core",
 }
 CRATES_2D = {"nara_render_2d", "nara_physics2d"}
 CRATES_3D = {
@@ -1467,11 +1487,7 @@ def main(argv=None):
     )
     check_renderer_boundaries()
     check_render_core_host_isolation()
-    check_dependencies(
-        "nara_editor_core",
-        re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:wgpu|winit|dockspace|fret[-_]host|fret[-_]ui[-_]assets)(?:[-_]|$)"),
-        "--all-features",
-    )
+    check_headless_editor_boundaries()
     check_dependencies(
         "nara_editor_gizmo",
         re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:winit|dockspace|fret[-_]host|fret[-_]ui[-_]assets)(?:[-_]|$)"),

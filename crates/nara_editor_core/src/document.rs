@@ -51,7 +51,9 @@ mod reparent;
 pub use presets::EntityPreset;
 
 #[cfg(any(unix, windows))]
-pub(crate) use disk::DocumentLock;
+use disk::ReadLockedDocument;
+#[cfg(any(unix, windows))]
+pub(crate) use disk::SceneDocumentLock;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use disk::stage_new_file;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -59,6 +61,8 @@ pub(crate) use edits::compact_assets;
 use edits::{RowSlot, row_index, row_mut};
 use gesture::ActiveGesture;
 use history::{CommandHistory, ScenePatch};
+#[cfg(any(unix, windows))]
+pub(crate) use nara_editor_animation::DocumentLock;
 #[cfg(any(unix, windows))]
 pub use paired::{CloseRequirements, SavePlan, WorkspaceSaveError, WorkspaceSaveSummary};
 pub use paired::{
@@ -338,7 +342,7 @@ impl EditorDocument {
         path: PathBuf,
         schemas: &[ComponentSchema],
     ) -> Result<Self, EditorError> {
-        disk::DocumentLock::acquire(&path)?.read(&path, schemas)
+        DocumentLock::acquire(&path)?.read(&path, schemas)
     }
 
     pub fn scene(&self) -> &SceneDocument {
