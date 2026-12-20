@@ -6,7 +6,7 @@ pub mod spatial_snapshot;
 mod wire;
 
 pub use crate::components::{
-    ColliderSource, SpriteSource, TilemapSource, builtin_component_schemas,
+    ColliderSource, SpriteSource, TilemapSource, TilemapTerrainIntent, builtin_component_schemas,
 };
 use crate::{AnimationTargetBindings, MAX_SOURCE_DOCUMENT_BYTES};
 pub use compact::CompactValueError;

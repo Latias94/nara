@@ -4,7 +4,8 @@ use nara_asset::{
         MAX_TILE_RULE_CANDIDATES, MAX_TILE_TERRAIN_NAME_BYTES, MAX_TILESET_RULES,
         MAX_TILESET_TERRAINS, MAX_TILESET_TILES, TileAtlasLayout, TileAutotileRule, TileDefinition,
         TileIndex, TileNeighborMatch, TileRuleCandidate, TileRuleNeighbors, TileSetAsset,
-        TileSetAssetError, TileTerrain, TileTerrainId,
+        TileSetAssetError, TileTerrain, TileTerrainId, cardinal_autotile_mask,
+        resolve_cardinal_block_cell, resolve_cardinal_block_grid,
     },
 };
 use nara_core::{AssetId, Vec2};
@@ -635,4 +636,218 @@ fn normalized_region_stays_finite_when_f32_offset_product_would_overflow() {
     let region = layout.normalized_region(TileIndex(20)).unwrap();
     assert!(region.min.is_finite() && region.size.is_finite());
     assert!(region.min.x <= 1.0 && region.min.x >= 0.0);
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn independent_consumers_catch_up_to_one_edit_revision() {
+    use nara_asset::tilemap::{
+        TileRect,
+        TilemapConsumer::{Lighting, Nav, Physics, Render},
+        TilemapMutationLog,
+    };
+
+    let log = TilemapMutationLog::new(Vec2::ONE);
+    let mut state = log.snapshot();
+    let solid = TileDefinition {
+        solid: true,
+        ..Default::default()
+    };
+    for y in 0..64 {
+        state.record((32, y), solid);
+    }
+    for reader in [Render, Nav, Lighting] {
+        state.commit(reader, 64);
+    }
+    state.record((32, 32), TileDefinition::default());
+    assert!(!state.solid((32, 32)));
+    assert_eq!(
+        state.pending(Physics),
+        Some(TileRect {
+            min: (32, 0),
+            max: (32, 63),
+        })
+    );
+    state.commit(Physics, 63);
+    for reader in [Render, Nav, Lighting] {
+        assert_eq!(state.pending(reader), Some(TileRect::cell(32, 32)));
+        state.commit(reader, 1);
+    }
+    let r = state.revisions();
+    assert_eq!(
+        [r.render_rev, r.physics_rev, r.nav_rev, r.lighting_rev],
+        [r.edit_revision; 4]
+    );
+    assert_eq!(r.edit_revision, 65);
+}
+
+#[test]
+fn cardinal_block_solvers_handle_masks_runs_clamping_and_bounds() {
+    for mask in 0u8..16 {
+        assert_eq!(
+            cardinal_autotile_mask(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0),
+            mask
+        );
+    }
+
+    let mut cells = vec![0u16; 15];
+    cells[14] = 99;
+    for (target, expected_center) in [(7, 17), (6, 25), (8, 27), (12, 28), (2, 32)] {
+        assert!(resolve_cardinal_block_cell(&mut cells, 5, target, 17, 32, false));
+        assert_eq!(cells[7], expected_center);
+    }
+    assert_eq!([cells[2], cells[12], cells[14]], [18, 21, 99]);
+
+    let mut batch = vec![0u16; 15];
+    batch[14] = 99;
+    for index in [2, 6, 7, 8, 12] {
+        batch[index] = 17;
+    }
+    assert!(resolve_cardinal_block_grid(&mut batch, 5, 17, 32));
+    assert_eq!(batch, cells);
+    assert!(!resolve_cardinal_block_grid(&mut batch, 5, 17, 32));
+
+    assert!(resolve_cardinal_block_cell(&mut cells, 5, 7, 17, 32, true));
+    assert_eq!([cells[2], cells[6], cells[7], cells[8], cells[12]], [17, 17, 0, 17, 17]);
+
+    let mut small = vec![1u16; 3];
+    assert!(resolve_cardinal_block_grid(&mut small, 3, 1, 2));
+    assert_eq!(small, [2, 2, 2]);
+
+    let mut ragged = vec![1u16; 5];
+    assert!(resolve_cardinal_block_cell(&mut ragged, 3, 4, 1, 16, false));
+    assert!(!resolve_cardinal_block_cell(&mut ragged, 0, 0, 1, 16, false));
+    assert!(!resolve_cardinal_block_cell(&mut ragged, 3, 5, 1, 16, false));
+    assert!(!resolve_cardinal_block_cell(&mut ragged, 3, 0, 0, 16, false));
+    assert!(!resolve_cardinal_block_cell(&mut ragged, 3, 0, 5, 4, false));
+    assert!(!resolve_cardinal_block_grid(&mut ragged, 0, 1, 16));
+    assert!(!resolve_cardinal_block_grid(&mut ragged, 3, 0, 16));
+    assert!(!resolve_cardinal_block_grid(&mut ragged, 3, 5, 4));
+}
+
+#[test]
+fn halo_terrain_solve_matches_monolithic_grid_across_chunk_seams() {
+    use TileNeighborMatch::{Any, DifferentTerrain, Terrain};
+
+    let mut asset = TileSetAsset {
+        image: IMAGE_ID.parse().unwrap(),
+        layout: TileAtlasLayout::grid(Vec2::splat(8.0), 6, 1),
+        sampler: SamplerDescriptor::LINEAR_CLAMP,
+        tiles: vec![TileDefinition::default(); 6],
+        terrains: vec![
+            TileTerrain {
+                name: "field".into(),
+                default_tile: TileIndex(0),
+            },
+            TileTerrain {
+                name: "water".into(),
+                default_tile: TileIndex(1),
+            },
+        ],
+        rules: Vec::new(),
+    };
+    asset.rules.push(TileAutotileRule {
+        terrain: FIELD,
+        priority: 10,
+        neighbors: TileRuleNeighbors::cardinal(Any, Terrain(WATER), Any, Any),
+        candidates: vec![candidate(2, 1)],
+    });
+    for diagonal in [1, 3, 5, 7] {
+        let mut mask = [Any; 8];
+        mask[diagonal] = DifferentTerrain;
+        asset.rules.push(TileAutotileRule {
+            terrain: FIELD,
+            priority: 5,
+            neighbors: TileRuleNeighbors::new(mask),
+            candidates: vec![candidate(3, 1), candidate(4, 2), candidate(5, 3)],
+        });
+    }
+    asset.rules.push(TileAutotileRule {
+        terrain: WATER,
+        priority: 5,
+        neighbors: TileRuleNeighbors::blob(0b0000_0101),
+        candidates: vec![candidate(4, 1), candidate(5, 2)],
+    });
+
+    let full_w = 8u32;
+    let full_h = 6u32;
+    let origin = (-5, -3);
+    let seed = 0x5EED_CAFE_1234_5678u64;
+    let mut full = vec![Some(FIELD); (full_w * full_h) as usize];
+    for (x, y, value) in [
+        (4, 2, Some(WATER)),
+        (4, 3, Some(WATER)),
+        (5, 3, Some(WATER)),
+        (4, 4, Some(WATER)),
+        (3, 3, None),
+        (2, 2, None),
+        (5, 1, None),
+    ] {
+        full[(y * full_w + x) as usize] = value;
+    }
+
+    let monolithic = asset
+        .resolve_terrain_grid(&full, full_w, full_h, origin, seed)
+        .unwrap();
+
+    let world_lookup = |wx: i32, wy: i32| {
+        let lx = wx - origin.0;
+        let ly = wy - origin.1;
+        if (0..full_w as i32).contains(&lx) && (0..full_h as i32).contains(&ly) {
+            full[(ly as u32 * full_w + lx as u32) as usize]
+        } else {
+            None
+        }
+    };
+
+    let chunk_w = 4u32;
+    let chunk_h = 3u32;
+    let mut seam_needed_halo = false;
+    for cy in 0..2u32 {
+        for cx in 0..2u32 {
+            let x0 = cx * chunk_w;
+            let y0 = cy * chunk_h;
+            let mut chunk_cells = Vec::with_capacity((chunk_w * chunk_h) as usize);
+            let mut expected = Vec::with_capacity((chunk_w * chunk_h) as usize);
+            for y in y0..y0 + chunk_h {
+                for x in x0..x0 + chunk_w {
+                    let idx = (y * full_w + x) as usize;
+                    chunk_cells.push(full[idx]);
+                    expected.push(monolithic[idx]);
+                }
+            }
+            let chunk_origin = (origin.0 + x0 as i32, origin.1 + y0 as i32);
+            let with_halo = asset
+                .resolve_terrain_grid_with_halo(
+                    &chunk_cells,
+                    chunk_w,
+                    chunk_h,
+                    chunk_origin,
+                    seed,
+                    world_lookup,
+                )
+                .unwrap();
+            assert_eq!(with_halo, expected, "chunk ({cx}, {cy}) must match monolithic");
+
+            let without_halo = asset
+                .resolve_terrain_grid(&chunk_cells, chunk_w, chunk_h, chunk_origin, seed)
+                .unwrap();
+            if without_halo != expected {
+                seam_needed_halo = true;
+            }
+        }
+    }
+    assert!(seam_needed_halo);
+
+    assert!(matches!(
+        asset.resolve_terrain_grid_with_halo(
+            &[Some(FIELD)],
+            1,
+            1,
+            (0, 0),
+            seed,
+            |_, _| Some(TileTerrainId(9)),
+        ),
+        Err(TileSetAssetError::UnknownTerrain(TileTerrainId(9)))
+    ));
 }
