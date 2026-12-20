@@ -32,7 +32,7 @@ pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
     backend_name: &'static str,
     has_migration: bool,
     writable: bool,
-    view: SaveView<T>,
+    pub(super) view: SaveView<T>,
     task: Option<DesktopWork<T, B>>,
     idle: Option<Session<T, B>>,
     queued: Option<(Option<T>, u64)>,
@@ -170,6 +170,10 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         &self.role
     }
 
+    pub(super) fn has_active_task(&self) -> bool {
+        self.task.is_some()
+    }
+
     pub fn has_pending_write(&self) -> bool {
         self.queued.is_some()
             || self.task.as_ref().is_some_and(|work| work.may_write)
@@ -230,15 +234,13 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         Ok(())
     }
 
-    fn finish_work(&mut self, session: Session<T, B>) {
+    fn finish_work(&mut self, mut session: Session<T, B>) {
         self.task = None;
         self.retry_in = RETRY_INTERVAL;
         self.writable = session.store.backend().capabilities().writable;
-        self.view = session.view.clone();
-        if !self.writable && self.queued.take().is_some() {
-            self.view.request_state =
-                SaveRequestState::Rejected(SaveError::PermissionDenied.to_string());
-        }
+        let reject_queued = !self.writable && self.queued.take().is_some();
+        self.view
+            .publish(&self.key, &mut session.view, reject_queued);
         self.idle = Some(session);
     }
 

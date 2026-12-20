@@ -2,13 +2,18 @@ use std::sync::Arc;
 
 use nara_reflect::Schema;
 
-use super::{PrepareMigration, SaveManagerConfig, SaveMerge, SaveRequestState, SaveSlotStatus};
+use super::{
+    PrepareMigration, SaveLifecycleEvent, SaveManagerConfig, SaveMerge, SaveRequestState,
+    SaveSlotStatus,
+};
 use crate::{
     SaveBackend, SaveCommitReceipt, SaveCommitRequest, SaveError, SaveMutation, SaveOperationId,
-    SaveRevision, SaveSlotKey, SaveStore, wire::SaveSchema,
+    SaveRecoverySource, SaveRevision, SaveSlotKey, SaveStore, wire::SaveSchema,
 };
 
 pub(super) struct SaveView<T> {
+    pub(super) events: std::collections::VecDeque<SaveLifecycleEvent>,
+    pub(super) capabilities: Option<crate::SaveCapabilities>,
     pub(super) status: SaveSlotStatus,
     pub(super) request_state: SaveRequestState,
     pub(super) snapshot: Option<Arc<T>>,
@@ -17,24 +22,12 @@ pub(super) struct SaveView<T> {
     pub(super) reload_generation: u64,
 }
 
-// The slot publishes shared snapshots. Neither publication nor last-write-wins
-// needs to copy a potentially large game value or require a Clone schema.
-impl<T> Clone for SaveView<T> {
-    fn clone(&self) -> Self {
-        Self {
-            status: self.status.clone(),
-            request_state: self.request_state.clone(),
-            snapshot: self.snapshot.clone(),
-            receipt: self.receipt,
-            reload_generation: self.reload_generation,
-        }
-    }
-}
-
 impl<T> Default for SaveView<T> {
     fn default() -> Self {
         Self {
             status: SaveSlotStatus::Loading,
+            events: Default::default(),
+            capabilities: None,
             request_state: SaveRequestState::Opening,
             snapshot: None,
             receipt: None,
@@ -138,7 +131,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         }
     }
 
-    #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(not(any(unix, windows)))]
     pub(super) fn set_read_only_reason(&mut self, reason: Option<String>) {
         self.read_only_reason = reason;
     }
@@ -201,6 +194,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         let had_write = self.queued.is_some() || self.unresolved.is_some();
         let previous_receipt = self.view.receipt;
         let result = self.write_checkpoints(operation_id, refresh).await;
+        self.view.capabilities = Some(self.store.backend().capabilities());
         // Keep the original decode error visible while the quarantined revision is unchanged.
         self.view.status = match (&result, &self.baseline) {
             (
@@ -291,7 +285,17 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 };
                 match recovered {
                     Ok(receipt) => {
-                        self.confirm(receipt, attempt.snapshot.clone(), attempt.fingerprint);
+                        let migration = attempt
+                            .request
+                            .migration_evidence
+                            .as_ref()
+                            .map(|evidence| evidence.source);
+                        self.confirm(
+                            receipt,
+                            attempt.snapshot.clone(),
+                            attempt.fingerprint,
+                            migration,
+                        );
                         // A receipt proves that our request committed, even if another writer
                         // has already advanced the slot.
                         refresh = true;
@@ -329,7 +333,13 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                     Reload::Migration(mut request) => {
                         match self.commit_fresh(&mut request, &mut operation_id).await {
                             Ok(receipt) => {
-                                self.view.receipt = Some(receipt);
+                                self.record_receipt(
+                                    receipt,
+                                    request
+                                        .migration_evidence
+                                        .as_ref()
+                                        .map(|evidence| evidence.source),
+                                );
                                 self.baseline = Baseline::Reload;
                             }
                             Err(SaveError::Indeterminate { .. }) => {
@@ -425,7 +435,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             }
             match self.commit_fresh(&mut request, &mut operation_id).await {
                 Ok(receipt) => {
-                    self.confirm(receipt, snapshot, fingerprint);
+                    self.confirm(receipt, snapshot, fingerprint, None);
                     self.queued = None;
                     return Ok(());
                 }
@@ -543,6 +553,10 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 .and_then(|schema| raw.decode_with_schema::<T>(true, schema))
             {
                 Ok(loaded) => {
+                    if loaded.recovered {
+                        self.view
+                            .emit(SaveLifecycleEvent::Recovered(self.key.clone()));
+                    }
                     snapshot = loaded.value.map(Arc::new);
                     self.verified_primary = !loaded.recovered && primary.is_some();
                 }
@@ -596,18 +610,39 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         Ok(Reload::Observed)
     }
 
+    fn record_receipt(
+        &mut self,
+        receipt: SaveCommitReceipt,
+        migration: Option<SaveRecoverySource>,
+    ) {
+        if migration == Some(SaveRecoverySource::Backup) {
+            self.view
+                .emit(SaveLifecycleEvent::Recovered(self.key.clone()));
+        }
+        if migration.is_some() {
+            self.view
+                .emit(SaveLifecycleEvent::Migrated(self.key.clone()));
+        }
+        self.view.emit(SaveLifecycleEvent::Committed(
+            self.key.clone(),
+            receipt.revision,
+        ));
+        self.view.receipt = Some(receipt);
+        self.view.request_state = SaveRequestState::Committed(receipt);
+    }
+
     fn confirm(
         &mut self,
         receipt: SaveCommitReceipt,
         snapshot: Option<Arc<T>>,
         primary: Option<blake3::Hash>,
+        migration: Option<SaveRecoverySource>,
     ) {
         self.baseline = Baseline::Observed(Some(receipt.revision));
         self.copy_digests = (primary, None);
         self.verified_primary = primary.is_some();
         self.view.snapshot = snapshot;
-        self.view.receipt = Some(receipt);
-        self.view.request_state = SaveRequestState::Committed(receipt);
+        self.record_receipt(receipt, migration);
         self.unresolved = None;
         self.pending_remote_merge = false;
     }

@@ -85,7 +85,7 @@ pub struct WebSaveSlot<T, B = super::PlatformBackend> {
     role: Arc<str>,
     backend_name: &'static str,
     startup: Option<StartupDeadline>,
-    view: SaveView<T>,
+    pub(super) view: SaveView<T>,
     task: Option<Work<T, B>>,
     idle: Option<Session<T, B>>,
     queued: Option<(Option<T>, u64)>,
@@ -202,13 +202,15 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         Ok(Self::loaded(config, session))
     }
 
-    fn loaded(config: SaveManagerConfig<T>, session: Session<T, B>) -> Self {
+    fn loaded(config: SaveManagerConfig<T>, mut session: Session<T, B>) -> Self {
+        let mut view = SaveView::default();
+        view.publish(&config.slot, &mut session.view, false);
         Self {
             role: config.role.clone(),
             config,
             backend_name: session.store.backend().backend_name(),
             startup: None,
-            view: session.view.clone(),
+            view,
             task: None,
             idle: Some(session),
             queued: None,
@@ -228,8 +230,12 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                 if let Some(deadline) = &mut self.startup
                     && deadline.expired(real_delta)
                 {
-                    self.view.status = SaveSlotStatus::ReadOnly(
-                        "Save storage is still loading. Saving will resume after recovery.".into(),
+                    self.view.transition(
+                        &self.config.slot,
+                        SaveSlotStatus::ReadOnly(
+                            "Save storage is still loading. Saving will resume after recovery."
+                                .into(),
+                        ),
                     );
                     self.startup = None;
                 }
@@ -239,19 +245,12 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
             self.startup = None;
             self.retry_in = RETRY_INTERVAL;
             match result {
-                Ok(session) => {
+                Ok(mut session) => {
                     self.backend_name = session.store.backend().backend_name();
                     let writable = session.store.backend().capabilities().writable;
-                    self.view = session.view.clone();
-                    if !writable && self.queued.take().is_some() {
-                        let reason = match &self.view.status {
-                            SaveSlotStatus::ReadOnly(msg) | SaveSlotStatus::Error(msg) => {
-                                msg.clone()
-                            }
-                            _ => SaveError::PermissionDenied.to_string(),
-                        };
-                        self.view.request_state = SaveRequestState::Rejected(reason);
-                    }
+                    let reject_queued = !writable && self.queued.take().is_some();
+                    self.view
+                        .publish(&self.config.slot, &mut session.view, reject_queued);
                     self.idle = Some(session);
                     self.retry_open = false;
                 }
@@ -263,7 +262,6 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                             | SaveError::InitializationTimedOut
                             | SaveError::VersionChange
                     );
-                    self.view.status = SaveSlotStatus::from_error(&error);
                     if !self.retry_open {
                         // Drop queued writes when startup failed permanently so callers do not
                         // wait forever on `has_pending_write()`.
@@ -274,6 +272,8 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                             reason: error.to_string(),
                         };
                     }
+                    self.view
+                        .transition(&self.config.slot, SaveSlotStatus::from_error(&error));
                 }
             }
         }
@@ -310,6 +310,10 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
 
     pub fn role(&self) -> &str {
         &self.role
+    }
+
+    pub(super) fn has_active_task(&self) -> bool {
+        self.task.is_some()
     }
 
     pub fn has_pending_write(&self) -> bool {

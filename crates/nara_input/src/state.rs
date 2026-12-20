@@ -94,6 +94,9 @@ impl ActionMaps {
         if self.maps.len() == MAX_SEAT_ACTION_MAPS && !self.maps.contains_key(&seat) {
             return Err(ActionMapInstallError { seat, map });
         }
+        // Even reinstalling the same owned map starts a new seat lifetime.
+        let mut map = map;
+        map.revision = Arc::new(());
         Ok(self.maps.insert(seat, map))
     }
 

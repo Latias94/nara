@@ -23,6 +23,10 @@ use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
 use super::*;
 use crate::{UiActionEvent, UiPlugin, WorldUiBillboard, WorldUiMount};
 
+#[cfg(feature = "fret-source")]
+#[path = "projected.rs"]
+mod projected;
+
 const PANEL_SIZE: Vec2 = Vec2::splat(2.0);
 const PANEL_PIXELS: f32 = 128.0;
 

@@ -330,6 +330,7 @@ impl UiDocument {
                 layout_revision: 0,
                 resources: Arc::clone(&resources),
                 registered_fonts: Vec::new(),
+                language: None,
                 input_handler: None,
                 #[cfg(feature = "debug-hud")]
                 inspection: None,

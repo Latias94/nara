@@ -27,10 +27,13 @@ impl UiDocument {
         let mut state = super::mounting::DocumentState::new();
         state.data.hydrate(&snapshot);
         let live_tree = &self.inner.tree;
-        let (locale, direction) = self.inner.data.localizer().map_or_else(
-            || (live_tree.root_locale(), live_tree.root_direction()),
-            |localizer| (Some(localizer.locale()), localizer.direction()),
-        );
+        let (locale, direction) = if let Some(localizer) = self.inner.data.localizer() {
+            (Some(localizer.locale()), localizer.direction())
+        } else if let Some(profile) = &self.inner.language {
+            (Some(profile.locale.as_str()), profile.layout_direction())
+        } else {
+            (live_tree.root_locale(), live_tree.root_direction())
+        };
         state
             .tree
             .set_root_language(direction, locale.map(Into::into));
@@ -141,7 +144,8 @@ impl UiDocument {
             candidate.inner.consumed_extraction = self.inner.consumed_extraction;
             candidate.inner.atlas_regions = self.inner.atlas_regions.clone();
         }
-        if !self.inner.registered_fonts.is_empty() {
+        candidate.inner.language.clone_from(&self.inner.language);
+        if !self.inner.registered_fonts.is_empty() || self.inner.language.is_some() {
             candidate
                 .inner
                 .registered_fonts

@@ -23,6 +23,8 @@ use crate::{FretHostBindings, mounted_asset::UiResources};
 mod atlas;
 mod frame;
 mod input;
+mod language;
+pub use language::{UiLanguageProfile, UiLocaleError, UiTextDirection};
 mod mounting;
 mod snapshot;
 
@@ -92,6 +94,7 @@ struct UiDocumentInner {
     layout_revision: u64,
     resources: Arc<UiResources>,
     registered_fonts: Vec<(crate::FontFaceId, Blob<u8>)>,
+    language: Option<UiLanguageProfile>,
     input_handler: Option<DocumentInputHandler>,
     #[cfg(feature = "debug-hud")]
     inspection: Option<crate::debug_hud::InspectionObservation>,
