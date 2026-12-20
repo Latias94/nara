@@ -193,10 +193,7 @@ impl Cooker {
                         },
                     ));
                 }
-                links.tile_counts.insert(reference, tileset.tiles.len());
-                links
-                    .terrain_counts
-                    .insert(reference, tileset.terrains.len());
+                links.tilesets.insert(reference, tileset);
             }
             NpakEntryKind::SpriteAnimation => {
                 SpriteAnimationSet::from_cooked(&bytes).map_err(|error| asset.error(error))?;

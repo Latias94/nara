@@ -63,6 +63,20 @@ fn submitted_quad_eligibility_is_frozen_but_despawn_reveals_the_next_hit() {
             .map(|hit| hit.entity)
     };
     assert_eq!(pick(&world), Some(front));
+    assert_eq!(
+        picks
+            .pick_filtered(
+                target,
+                packet.presentation_stamp(),
+                view.id,
+                SpritePickPosition2d::Raster(Vec2::splat(4.0)),
+                world.entities(),
+                |entity| entity != front,
+            )
+            .unwrap()
+            .entity,
+        back
+    );
     world.entity_mut(front).remove::<Pickable2d>();
     assert_eq!(pick(&world), Some(front));
     world.despawn(front);

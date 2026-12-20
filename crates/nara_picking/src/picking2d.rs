@@ -6,7 +6,7 @@ use nara_asset::{
 };
 use nara_core::Vec2;
 use nara_ecs::{Component, Entity, Resource, With, World};
-use nara_render_data::{CanvasGroup2d, ClipMask2d, RenderLayers, TextureRegion};
+use nara_render_data::{CanvasGroup2d, ClipMask2d, RenderLayers};
 use nara_render_frame::{ExtractedView, RenderViewId};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, InheritedVisibility};
 
@@ -308,7 +308,7 @@ impl RayPickQuery2d {
     }
 
     /// Picks submitted geometry from a successfully rendered 2D view, including an offscreen image.
-    /// Eligibility is frozen at submission. Despawned entities are skipped in painter order.
+    /// Geometry is frozen at submission. Despawns and pick locks apply in painter order.
     /// Use the physical target and stamp from the render report or image lease, and pass
     /// pixels in the final output, including any canvas scale and letterboxing.
     #[must_use]
@@ -319,9 +319,19 @@ impl RayPickQuery2d {
         view: RenderViewId,
         screen_position: Vec2,
     ) -> Option<RayPickHit2d> {
+        let skip_locked = world
+            .get_resource::<Pick2dPolicy>()
+            .is_none_or(|policy| policy.skip_locked);
         world
             .get_resource::<PresentedSpritePicks2d>()?
-            .pick_target_pixel(target, stamp, view, screen_position, world.entities())
+            .pick_filtered(
+                target,
+                stamp,
+                view,
+                nara_render_frame::SpritePickPosition2d::Target(screen_position),
+                world.entities(),
+                |entity| !skip_locked || world.get::<PickLocked2d>(entity).is_none(),
+            )
     }
 }
 
@@ -494,6 +504,7 @@ mod plugin {
         cameras: Query<'w, 's, &'static RayPick2d>,
         render_layers: Query<'w, 's, &'static RenderLayers>,
         sprites: PickableSpriteQuery<'w, 's>,
+        locked: Query<'w, 's, (), (With<PickLocked2d>, Allow<Disabled>)>,
         tile_layers: PickableTileLayerQuery<'w, 's>,
         meshes: Query<'w, 's, (MeshPickItem<'static>, Has<PickLocked2d>), With<Pickable2d>>,
         assets: PickAssets<'w>,
@@ -632,16 +643,18 @@ mod plugin {
         }
 
         fn pick(&self, projected: PresentedPoint2d) -> Option<Entity> {
+            let policy = self.assets.policy.as_deref().copied().unwrap_or_default();
             if projected.presentation.submission_id.is_some() {
                 return self
                     .presented
                     .as_deref()?
-                    .pick_raster(
+                    .pick_filtered(
                         projected.target,
                         projected.presentation,
                         projected.view,
-                        projected.screen_position,
+                        nara_render_frame::SpritePickPosition2d::Raster(projected.screen_position),
                         self.entities,
+                        |entity| !policy.skip_locked || !self.locked.contains(entity),
                     )
                     .map(|hit| hit.entity);
             }
@@ -654,7 +667,6 @@ mod plugin {
             if !projected.world_position.is_finite() || layers.is_empty() {
                 return None;
             }
-            let policy = self.assets.policy.as_deref().copied().unwrap_or_default();
             let has_parallax = !self.parallax.is_empty();
             let max_depth = self.entities.len() as usize;
             let hierarchy = |entity| {
@@ -1097,22 +1109,11 @@ fn sprite_alpha_passes(
     if expected.is_none_or(|len| pixels.len() < len) {
         return true;
     }
-    let size = half_size * 2.0;
-    let u_local = ((relative.x + half_size.x) / size.x).clamp(0.0, 1.0);
-    let v_local = ((half_size.y - relative.y) / size.y).clamp(0.0, 1.0);
-    let u_norm = if sprite.flip_x {
-        1.0 - u_local
-    } else {
-        u_local
-    };
-    let v_norm = if sprite.flip_y {
-        1.0 - v_local
-    } else {
-        v_local
-    };
-    let region = sprite.texture_region.unwrap_or(TextureRegion::FULL);
-    let u = (region.min.x + u_norm * region.size.x).clamp(0.0, 1.0);
-    let v = (region.min.y + v_norm * region.size.y).clamp(0.0, 1.0);
+    let local = Vec2::new(relative.x, -relative.y) / half_size * sprite.visible_size().signum();
+    let uv = sprite
+        .texture_uv_at(local, extent)
+        .clamp(Vec2::ZERO, Vec2::ONE);
+    let [u, v] = uv.to_array();
     let px =
         ((u * extent.width as f32).floor() as i64).clamp(0, i64::from(extent.width) - 1) as usize;
     let py =

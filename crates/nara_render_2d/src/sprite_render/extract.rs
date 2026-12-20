@@ -3,7 +3,9 @@ use std::{cmp::Reverse, sync::Arc};
 use crate::lighting::Unlit2d;
 use crate::material::Material2dBinding;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterState2d};
-use crate::sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode, sanitize_normal_scale};
+use crate::sprite::{
+    NineSlice, SliceAxis, Sprite, SpriteMaterial, SpriteScaleMode, sanitize_normal_scale,
+};
 use crate::tilemap::{TileSet, Tilemap};
 use crate::trail::{Trail2d, Trail2dRamps, Trail2dState};
 use nara_asset::{AssetServer, AssetStates, Assets, Handle, TextureRef};
@@ -833,43 +835,6 @@ impl SliceUv {
         let start = Vec2::new(x.uvs[self.column], y.uvs[self.row]);
         let end = Vec2::new(x.uvs[self.column + 1], y.uvs[self.row + 1]);
         TextureUvRect::new(start, end - start)
-    }
-}
-
-struct SliceAxis {
-    /// Normalized positions along the original quad, increasing rightward or downward.
-    positions: [f32; 4],
-    uvs: [f32; 4],
-}
-
-impl SliceAxis {
-    fn new(borders: [f32; 2], pixels: u32, size: f32, uv: [f32; 2]) -> Self {
-        let [start, span] = uv.map(f64::from);
-        let source_size = span.abs() * f64::from(pixels);
-        let destination_size = f64::from(size.abs());
-        let [first, last] = borders.map(f64::from);
-        let borders = if span < 0.0 {
-            [last, first]
-        } else {
-            [first, last]
-        };
-        let source = split_axis(borders, source_size);
-        let destination = split_axis([source[1], source_size - source[2]], destination_size);
-
-        Self {
-            positions: destination.map(|point| (2.0 * (point / destination_size) - 1.0) as f32),
-            uvs: source.map(|point| (start + span * (point / source_size)) as f32),
-        }
-    }
-}
-
-fn split_axis([first, last]: [f64; 2], length: f64) -> [f64; 4] {
-    let sum = first + last;
-    if sum >= length {
-        let middle = length * (first / sum);
-        [0.0, middle, middle, length]
-    } else {
-        [0.0, first, length - last, length]
     }
 }
 

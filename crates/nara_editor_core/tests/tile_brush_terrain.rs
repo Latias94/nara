@@ -328,6 +328,25 @@ fn non_zero_terrain_seed_and_diagonal_notches_are_preserved_across_undo_redo_and
     assert_eq!(current_cells(&ws, doc), expected_cells);
     assert_eq!(current_intent(&ws, doc), Some(expected_intent.clone()));
 
+    // Manual erase must solve the same weighted diagonal as the terrain brush.
+    assert!(ws.undo(doc).unwrap());
+    let mut erase = TileStroke::begin_with_tileset(
+        &mut ws,
+        doc,
+        TileBrushState {
+            active_tile: 0,
+            mode: TileBrushMode::Erase,
+        },
+        tileset.clone(),
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(erase.sample(&mut ws, Some((3, 3))).unwrap());
+    assert!(erase.finish(&mut ws, true).unwrap());
+    assert_eq!(current_cells(&ws, doc), expected_cells);
+    assert_eq!(current_intent(&ws, doc), Some(expected_intent.clone()));
+
     // Cancelled stroke must leave BOTH TilemapSource and TilemapTerrainIntent untouched.
     let mut cancelled = TileStroke::begin_terrain(&mut ws, doc, tileset, Some(MOSS))
         .unwrap()
@@ -433,4 +452,67 @@ fn cardinal_fallback_delegates_to_shared_nara_asset_solver() {
     assert!(resolve_cardinal_block_grid(&mut expected, 5, 1, 16));
     assert_eq!(current_cells(&ws, doc), expected);
     assert_eq!(current_intent(&ws, doc), None);
+}
+
+#[test]
+fn manual_edits_repair_connectors_in_the_same_undo_step() {
+    let tileset = shared_candidate_tileset();
+    for mode in [
+        TileBrushMode::Paint,
+        TileBrushMode::Erase,
+        TileBrushMode::FloodFill,
+    ] {
+        let mut map = base_map(3, 1, (-5, 8));
+        let before =
+            TilemapTerrainIntent::from_terrains(123, &[Some(GRASS), Some(MOSS), Some(MOSS)]);
+        map.cells.0 = before.resolve_tilemap(&map, &tileset).unwrap();
+        assert_eq!(map.cells.0, [4, 5, 3]);
+        let (mut ws, doc, _dir) = open_fixture(map, Some(before.clone()));
+        let brush = TileBrushState {
+            mode,
+            active_tile: 8,
+        };
+        let mut stroke =
+            TileStroke::begin_with_tileset(&mut ws, doc, brush, tileset.clone(), false)
+                .unwrap()
+                .unwrap();
+        assert!(stroke.sample(&mut ws, Some((1, 0))).unwrap());
+        assert!(stroke.finish(&mut ws, true).unwrap());
+        let mut after = before.clone();
+        after.set_terrain(1, None);
+        let expected = [3, if mode == TileBrushMode::Erase { 0 } else { 9 }, 3];
+        assert_eq!(current_cells(&ws, doc), expected);
+        assert_eq!(current_intent(&ws, doc), Some(after.clone()));
+        assert!(ws.undo(doc).unwrap());
+        assert_eq!(current_cells(&ws, doc), [4, 5, 3]);
+        assert_eq!(current_intent(&ws, doc), Some(before));
+        assert!(ws.redo(doc).unwrap());
+        assert_eq!(current_cells(&ws, doc), expected);
+        assert_eq!(current_intent(&ws, doc), Some(after));
+    }
+}
+
+#[test]
+fn cardinal_edit_releases_only_cells_whose_packed_ids_changed() {
+    let mut map = base_map(3, 1, (0, 0));
+    map.cells.0 = vec![1, 0, 9];
+    let before = TilemapTerrainIntent::from_terrains(7, &[Some(GRASS), None, Some(MOSS)]);
+    let (mut ws, doc, _dir) = open_fixture(map, Some(before.clone()));
+    let brush = TileBrushState {
+        mode: TileBrushMode::Auto,
+        active_tile: 0,
+    };
+    let mut stroke = TileStroke::begin(&mut ws, doc, brush, Some(16))
+        .unwrap()
+        .unwrap();
+    assert!(stroke.sample(&mut ws, Some((1, 0))).unwrap());
+    assert!(stroke.finish(&mut ws, true).unwrap());
+    assert_eq!(current_cells(&ws, doc), [3, 11, 9]);
+    assert_eq!(
+        current_intent(&ws, doc).unwrap().to_terrain_vec(),
+        [None, None, Some(MOSS)]
+    );
+    assert!(ws.undo(doc).unwrap());
+    assert_eq!(current_cells(&ws, doc), [1, 0, 9]);
+    assert_eq!(current_intent(&ws, doc), Some(before));
 }

@@ -66,8 +66,6 @@ use nara_app::{
     PluginError, PluginId,
 };
 use nara_core::Vec2;
-#[cfg(feature = "scene-runtime")]
-use nara_ecs::resource_exists;
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, SystemSet};
 use nara_reflect::Schema;
 use nara_scene::{
@@ -183,12 +181,7 @@ impl Plugin for Physics2dPlugin {
         nara_scene::install_tilemap_resolution(app)?;
         let hydrate_grids = tilemap::hydrate_live_tilemap_colliders;
         #[cfg(feature = "scene-runtime")]
-        let hydrate_grids = (
-            hydrate_grids,
-            tilemap::hydrate_scene_tilemap_colliders
-                .run_if(resource_exists::<nara_asset::Assets<nara_asset::tilemap::TileSetAsset>>),
-        )
-            .chain();
+        let hydrate_grids = (hydrate_grids, tilemap::hydrate_scene_tilemap_colliders).chain();
         app.init_resource::<Physics2dConfig>()?
             .init_resource::<PhysicsWorld2d>()?
             .init_resource::<simulation::Membership>()?

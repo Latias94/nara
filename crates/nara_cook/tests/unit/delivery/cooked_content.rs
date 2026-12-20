@@ -689,6 +689,16 @@ fn tilemap_terrain_intent_cooks_validates_and_matches_editor_preview_bit_for_bit
     assert_eq!(reresolved, map.cells.0);
     assert_eq!(reresolved[7], 6);
 
+    // An in-range but stale terrain tile must fail even with a cached tileset product.
+    let mut stale = map.clone();
+    stale.cells.0[0] = if map.cells.0[0] == 1 { 2 } else { 1 };
+    write_scene(&stale, &intent);
+    assert!(matches!(
+        cook_project(project, ProjectTrust::Untrusted, || false, |_| {}),
+        Err(crate::delivery::DeliveryError::Asset { message, .. })
+            if message.contains("stale TilemapSource.cells[0]") && message.contains(TILESET_ID)
+    ));
+
     // Mismatched terrain intent grid size must be rejected during Cook.
     let short_intent = TilemapTerrainIntent {
         seed: 42_019,

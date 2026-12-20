@@ -1950,3 +1950,39 @@ fn dynamic_wall_opens_on_fixed_step_and_keeps_the_other_chunk() {
     assert_eq!(r.physics.last_dirty_bounds, Some(TileRect::cell(32, 32)));
     assert_eq!(r.physics.last_scanned_cells, 31);
 }
+
+#[cfg(feature = "scene-runtime")]
+#[test]
+fn code_first_tilemap_log_collides_without_asset_storage() {
+    use nara_asset::{
+        Assets,
+        tilemap::{TileDefinition, TileSetAsset, TilemapMutationLog},
+    };
+    let mut app = app(Vec2::ZERO);
+    assert!(!app.world().contains_resource::<Assets<TileSetAsset>>());
+    // The physics side of Tilemap::into_synced_bundle reads only the log and transform.
+    let log = TilemapMutationLog::new(Vec2::ONE);
+    log.record(
+        (2, 0),
+        TileDefinition {
+            solid: true,
+            ..Default::default()
+        },
+    );
+    app.world_mut()
+        .unwrap()
+        .spawn((Transform2d::IDENTITY, log.clone()));
+    for solid in [true, false] {
+        if !solid {
+            log.record((2, 0), TileDefinition::default());
+        }
+        step(&mut app, 1);
+        let hit = app
+            .world()
+            .resource::<PhysicsWorld2d>()
+            .cast_ray(Vec2::new(0., 0.5), Vec2::X, 4., Default::default())
+            .unwrap();
+        assert_eq!(hit.is_some(), solid);
+        assert_eq!(log.revisions().physics_rev, log.revisions().edit_revision);
+    }
+}

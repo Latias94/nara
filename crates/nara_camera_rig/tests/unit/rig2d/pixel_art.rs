@@ -209,3 +209,43 @@ fn preset_coordinates_display_mapping_sampling_and_camera_height() {
         nara_render_frame::Extent2d::new(320, 180).unwrap()
     );
 }
+
+#[test]
+fn fractional_dpi_projection_stays_inside_both_half_open_edges() {
+    let layout = PixelArtPreset2d::default()
+        .layout(Vec2::new(220., 120.), 1.5)
+        .unwrap();
+    assert_eq!(layout.physical_rect.min.x, 5.0);
+    for point in [
+        Vec2::ZERO,
+        Vec2::new(320_f32.next_down(), 180_f32.next_down()),
+    ] {
+        let window = layout.virtual_pixel_to_window(point).unwrap();
+        assert!(layout.logical_rect.contains(window));
+        assert!(
+            layout
+                .unproject_to_virtual_pixel(window)
+                .unwrap()
+                .distance(point)
+                < 0.0001
+        );
+    }
+    assert!(
+        layout
+            .unproject_to_virtual_pixel(Vec2::new(layout.logical_rect.min.x.next_down(), 0.))
+            .is_none()
+    );
+}
+
+#[cfg(feature = "2d")]
+#[test]
+fn rounded_physical_window_selects_same_integer_fit_as_display_mapping() {
+    let preset = PixelArtPreset2d::default();
+    let size = Vec2::new(533., 300.);
+    let layout = preset.layout(size, 1.2).unwrap();
+    assert_eq!(layout.physical_window, UVec2::new(640, 360));
+    assert_eq!(layout.integer_scale, 2);
+    let rect = preset.display_mapping(size, 1.2).unwrap().content_rect();
+    assert_eq!(rect.min, layout.logical_rect.min.to_array());
+    assert_eq!(rect.max, layout.logical_rect.max.to_array());
+}

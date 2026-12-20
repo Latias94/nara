@@ -1,7 +1,7 @@
 use std::{collections::HashMap, ops::Range, sync::Weak};
 
 use nara_core::{Affine2, Vec2};
-use nara_ecs::{Entity, bevy_ecs::entity::Entities};
+use nara_ecs::Entity;
 use nara_render_core::{
     ExtractedView, PresentedSpriteGeometry2d, PresentedSpriteHit2d, RenderFramePacket,
     RenderImageRegistration, RenderViewId, SpritePickPosition2d, ViewLoadOp, ViewMapping2d,
@@ -189,11 +189,11 @@ impl PresentedSpriteGeometry2d for PresentedTarget2d {
                 .is_none_or(|live| live.upgrade().is_some_and(|live| live()))
     }
 
-    fn pick(
+    fn pick_filtered(
         &self,
         view: RenderViewId,
         position: SpritePickPosition2d,
-        entities: &Entities,
+        eligible: &dyn Fn(Entity) -> bool,
     ) -> Option<PresentedSpriteHit2d> {
         let (raster_position, screen_position) = match position {
             SpritePickPosition2d::Raster(position) => (position, position),
@@ -217,8 +217,7 @@ impl PresentedSpriteGeometry2d for PresentedTarget2d {
         let world_position = mapping.clip_to_world(clip);
         let pixel_center = raster_position.floor() + Vec2::splat(0.5);
         let entity = presented.draws.topmost(pixel_center, |pick| {
-            entities.contains_spawned(pick.entity())
-                && pick.contains(clip, mapping, presented.layers)
+            eligible(pick.entity()) && pick.contains(clip, mapping, presented.layers)
         })?;
         Some(PresentedSpriteHit2d {
             entity,

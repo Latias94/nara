@@ -289,7 +289,7 @@ type SceneGrids<'w, 's> = Query<
 pub(super) fn hydrate_scene_tilemap_colliders(
     mut commands: Commands,
     config: Res<crate::Physics2dConfig>,
-    assets: Res<Assets<TileSetAsset>>,
+    assets: Option<Res<Assets<TileSetAsset>>>,
     mut maps: SceneGrids,
     colliders: Query<(), With<CompoundCollider2d>>,
 ) {
@@ -301,7 +301,9 @@ pub(super) fn hydrate_scene_tilemap_colliders(
             log.source().is_none_or(|stamp| {
                 source.as_ref().is_some_and(|source| {
                     source.last_changed() == stamp.0
-                        && asset.and_then(|asset| asset.ready(source, &assets))
+                        && asset
+                            .zip(assets.as_deref())
+                            .and_then(|(asset, assets)| asset.ready(source, assets))
                             == Some((stamp.1, &stamp.2))
                 })
             })
@@ -327,7 +329,10 @@ pub(super) fn hydrate_scene_tilemap_colliders(
         if let Some(built) = &mut built {
             built.grid_changed |= source.is_changed();
         }
-        let Some((handle, revision)) = asset.and_then(|asset| asset.ready(&source, &assets)) else {
+        let Some(assets) = assets.as_deref() else {
+            continue;
+        };
+        let Some((handle, revision)) = asset.and_then(|asset| asset.ready(&source, assets)) else {
             continue;
         };
         let Some(tileset) = assets.get(handle) else {
