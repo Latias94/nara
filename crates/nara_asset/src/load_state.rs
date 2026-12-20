@@ -124,6 +124,8 @@ pub struct AssetStates {
     states: HashMap<AssetHandleId, AssetState>,
     #[cfg(feature = "runtime")]
     source_generation: u64,
+    #[cfg(feature = "runtime")]
+    pub(crate) failures: HashMap<AssetHandleId, std::sync::Arc<crate::AssetLoadError>>,
 }
 
 impl AssetStates {
@@ -163,6 +165,12 @@ impl AssetStates {
         self.state(id)?.published_slot.as_ref()
     }
 
+    /// Structured failure from the latest frame-driven load, until retry or removal.
+    #[cfg(feature = "runtime")]
+    pub fn load_error(&self, id: AssetHandleId) -> Option<std::sync::Arc<crate::AssetLoadError>> {
+        self.failures.get(&id).cloned()
+    }
+
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (AssetHandleId, &AssetState)> {
         self.states.iter().map(|(id, state)| (*id, state))
     }
@@ -178,6 +186,8 @@ impl AssetStates {
     }
 
     pub(crate) fn forget_retired(&mut self, id: AssetHandleId) {
+        #[cfg(feature = "runtime")]
+        self.failures.remove(&id);
         self.states.remove(&id);
     }
 
@@ -207,6 +217,7 @@ impl AssetStates {
 
     #[cfg(feature = "runtime")]
     pub(crate) fn set_loading(&mut self, id: AssetHandleId, resident: bool) {
+        self.failures.remove(&id);
         let state = self.states.entry(id).or_insert_with(|| AssetState {
             version: AssetVersion::ZERO,
             load_state: LoadState::Loading,
@@ -238,6 +249,7 @@ impl AssetStates {
         generation: u64,
         mut is_resident: impl FnMut(AssetHandleId) -> bool,
     ) -> Vec<AssetHandleId> {
+        self.failures.clear();
         self.source_generation = generation;
         let mut deferred = Vec::new();
         for (&id, state) in &mut self.states {
@@ -263,6 +275,7 @@ impl AssetStates {
         message: String,
         events: &mut AssetEvents,
     ) {
+        self.failures.remove(&id);
         if let Some(state) = self.state_mut(id) {
             state.set_load_state(LoadState::Failed { message });
             let kind = if state.published_slot.is_some() {
@@ -289,6 +302,8 @@ impl AssetStates {
     ) {
         #[cfg(feature = "runtime")]
         let removed_at = self.state(id).map_or(0, |state| state.removed_at);
+        #[cfg(feature = "runtime")]
+        self.failures.remove(&id);
         self.states.insert(
             id,
             AssetState {
@@ -311,6 +326,7 @@ impl AssetStates {
         version: AssetVersion,
         slot: AssetSlotRevision,
     ) {
+        self.failures.remove(&id);
         if let Some(state) = self.state_mut(id) {
             state.version = version;
             state.load_state = LoadState::Loaded;
@@ -352,6 +368,8 @@ impl AssetStates {
         version: AssetVersion,
         #[cfg(feature = "runtime")] removed_at: u64,
     ) {
+        #[cfg(feature = "runtime")]
+        self.failures.remove(&id);
         self.states.insert(
             id,
             AssetState {

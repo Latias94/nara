@@ -117,12 +117,15 @@ pub use plugin::{
     add_asset,
 };
 pub use reference::{AssetRefError, AssetRefExportPolicy, AssetRefExt};
+#[cfg(all(feature = "runtime", feature = "cooked-portable"))]
+pub use runtime::AssetPrefetches;
 #[cfg(feature = "runtime")]
 pub use runtime::{
     AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoadSet, AssetLoader, AssetLoaderRegistry,
-    PreparedAsset, evict_runtime_asset, is_runtime_asset_resident, load_asset_product_sync,
-    load_asset_sync, load_dependency_sync, load_product_dependency_sync, prepare_asset,
-    prepare_asset_product, reload_asset_product_sync, runtime_asset_slot_revision,
+    AssetRequest, AssetRequestError, AssetRequestId, AssetRequestProgress, AssetRequestStatus,
+    AssetRequests, PreparedAsset, evict_runtime_asset, is_runtime_asset_resident,
+    load_asset_product_sync, load_asset_sync, load_dependency_sync, load_product_dependency_sync,
+    prepare_asset, prepare_asset_product, reload_asset_product_sync, runtime_asset_slot_revision,
     set_runtime_asset_source,
 };
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -171,8 +174,9 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use crate::{
         AddAssetError, AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoader, AssetPlugin,
-        AssetStore, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource, add_asset,
-        load_asset_product_sync, load_asset_sync,
+        AssetRequest, AssetRequestError, AssetRequestId, AssetRequestProgress, AssetRequestStatus,
+        AssetRequests, AssetStore, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource,
+        add_asset, load_asset_product_sync, load_asset_sync,
     };
     pub use crate::{
         Asset, AssetError, AssetEvent, AssetEventKind, AssetEvents, AssetId, AssetPath,

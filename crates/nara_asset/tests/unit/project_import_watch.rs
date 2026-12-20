@@ -337,3 +337,85 @@ fn outgoing_edits_survive_until_the_last_original_consumer_retires() {
     assert!(!consumer_retired(&queued, &[consumer(2), consumer(3)]));
     assert!(consumer_retired(&queued, &[consumer(3)]));
 }
+
+#[test]
+fn managed_retry_waits_for_the_catalogue_scan_before_reading_the_outcome() {
+    use crate::{
+        AssetAppExt, AssetLoadContext, AssetLoader, AssetPlugin, AssetRequestStatus, AssetRequests,
+        ImporterRegistry, NpakEntryKind, load_asset_sync,
+    };
+    use std::{fs, time::Duration};
+
+    struct RetryLoader;
+    impl AssetLoader for RetryLoader {
+        type Asset = Vec<u8>;
+        type Error = io::Error;
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            None
+        }
+        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, Self::Error> {
+            if bytes.is_empty() {
+                return Err(io::Error::other("empty input"));
+            }
+            Ok(bytes.to_vec())
+        }
+    }
+
+    let id = "0193a100-1111-7000-8000-000000000001"
+        .parse::<AssetId>()
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let assets = directory.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(assets.join("raw.bin"), b"").unwrap();
+    fs::write(
+        assets.join("raw.bin.meta"),
+        format!(r#"(id: "{id}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+    let source = RuntimeAssetSource::from_project_dir_with_importers(
+        directory.path(),
+        "assets",
+        ImporterRegistry::new(),
+        "test",
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin)
+        .unwrap()
+        .set_asset_source(source)
+        .unwrap()
+        .register_asset_loader(RetryLoader)
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(load_asset_sync::<Vec<u8>>(world, id).is_err());
+    fs::write(assets.join("raw.bin"), b"repaired").unwrap();
+    world.insert_resource(ProjectImportWatch {
+        catalogue: Some(CatalogueRefresh {
+            paths: None,
+            retry: Retry {
+                due: Instant::now() + Duration::from_secs(30),
+                attempt: 0,
+            },
+            #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+            task: None,
+        }),
+        ..Default::default()
+    });
+    let ticket = world.resource_mut::<AssetRequests>().request::<Vec<u8>>(id);
+    for _ in 0..3 {
+        app.update().unwrap();
+        assert!(matches!(ticket.status(), AssetRequestStatus::Pending(_)));
+    }
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<ProjectImportWatch>()
+        .catalogue = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(ticket.status(), AssetRequestStatus::Pending(_)) {
+        app.update().unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(matches!(ticket.status(), AssetRequestStatus::Ready(_)));
+}

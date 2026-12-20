@@ -566,17 +566,16 @@ fn watched_project_product<'w>(
 ) -> Option<(AssetProductRef, &'w RegisteredLoader)> {
     let server = world.get_resource::<AssetServer>()?;
     let reference = server.product(handle)?;
-    let asset_type = server.claimed_type(handle)?;
-    let loader = server.runtime.registry.loaders.get(&asset_type)?;
+    let loader = super::loader_for_handle(world, handle)?;
     let states = world.get_resource::<AssetStates>()?;
     if states.published_slot_revision(handle) != slot {
         return None;
     }
     let current = match slot {
-        Some(slot) => loader.0.published_slot_matches(world, handle, slot),
+        Some(slot) => loader.0.slot_revision(world, handle).as_ref() == Some(slot),
         None => {
             matches!(states.state(handle)?.load_state(), LoadState::Failed { .. })
-                && !loader.0.is_resident(world, handle)
+                && loader.0.slot_revision(world, handle).is_none()
         }
     };
     current.then_some((reference, loader))

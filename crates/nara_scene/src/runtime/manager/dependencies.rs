@@ -1,15 +1,11 @@
-use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    sync::{Mutex, PoisonError},
-    task::{Context, Poll, Waker},
-};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 use nara_asset::ProjectReloadBatch;
 use nara_asset::{
     AssetDependencyEdge, AssetDependencyKind, AssetError, AssetHandleId, AssetLease,
-    AssetLoadError, AssetProductRef, AssetResidency, AssetServer, AssetSlotRevision, AssetStates,
-    LoadState, NpakEntryKind, RuntimeAssetRequest, RuntimeAssetSource, SegmentCancellation,
+    AssetLoadError, AssetPrefetches as Prefetches, AssetProductRef, AssetResidency, AssetServer,
+    AssetSlotRevision, AssetStates, LoadState, NpakEntryKind, RuntimeAssetSource,
     is_runtime_asset_resident, load_product_dependency_sync, runtime_asset_slot_revision,
 };
 use nara_core::AssetId;
@@ -18,45 +14,6 @@ use nara_ecs::World;
 use crate::runtime::dependency_validation::OptionalProducts;
 
 use super::SceneError;
-
-#[derive(Default)]
-pub(super) struct Prefetches {
-    generation: u64,
-    jobs: Mutex<BTreeMap<AssetProductRef, RuntimeAssetRequest<'static>>>,
-    pins: BTreeMap<AssetProductRef, AssetLease>,
-}
-
-impl Prefetches {
-    /// Polls at the scene update boundary on both native and Wasm. Dropping the future releases
-    /// this request's subscription to the backend's shared fetch.
-    pub(super) fn advance(
-        &mut self,
-        world: &World,
-        reference: AssetProductRef,
-    ) -> Result<bool, AssetLoadError> {
-        let server = world.resource::<AssetServer>();
-        let jobs = self.jobs.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let generation = server.runtime_source_generation();
-        if self.generation != generation {
-            self.generation = generation;
-            jobs.clear();
-            self.pins.clear();
-        }
-        let job = jobs.entry(reference).or_insert_with(|| {
-            self.pins
-                .entry(reference)
-                .or_insert_with(|| server.acquire_lease(reference));
-            Box::pin(server.prefetch_product(reference, SegmentCancellation::default()))
-        });
-        match job.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(result) => {
-                jobs.remove(&reference);
-                result.map(|()| true)
-            }
-            Poll::Pending => Ok(false),
-        }
-    }
-}
 
 #[derive(Default)]
 struct Requirement {
@@ -72,6 +29,7 @@ struct Requirement {
 /// Required products from one scene snapshot and the successful versions of its linked assets.
 pub(super) struct SceneDependencies {
     root: AssetProductRef,
+    pub(super) blocking: AssetProductRef,
     direct: Vec<AssetProductRef>,
     required: BTreeMap<AssetProductRef, Requirement>,
     pins: Vec<AssetLease>,
@@ -119,6 +77,7 @@ impl SceneDependencies {
     ) -> Result<Self, SceneError> {
         let mut dependencies = Self {
             root,
+            blocking: root,
             direct: Vec::new(),
             required: BTreeMap::new(),
             pins: vec![root_pin],
@@ -259,6 +218,7 @@ impl SceneDependencies {
         let mut pending: BTreeSet<_> = self.required.keys().copied().collect();
         let mut ready = BTreeSet::new();
         while let Some(reference) = pending.pop_first() {
+            self.blocking = reference;
             let requirement = self
                 .required
                 .get_mut(&reference)
@@ -270,6 +230,7 @@ impl SceneDependencies {
                 scene_id,
                 |kind| self.skip_unregistered || self.optional.contains(&(reference, kind)),
                 prefetches.as_deref_mut(),
+                &mut self.blocking,
             )? {
                 ready.remove(&reference);
                 continue;
@@ -420,6 +381,7 @@ impl Requirement {
         scene_id: AssetId,
         may_skip: impl FnOnce(NpakEntryKind) -> bool,
         prefetches: Option<&mut Prefetches>,
+        blocking: &mut AssetProductRef,
     ) -> Result<bool, SceneError> {
         validate_kind(world, reference, self.expected)?;
         if !self.linked {
@@ -428,6 +390,7 @@ impl Requirement {
                 .ok_or(AssetError::MissingRuntimeSource)?;
             return match (source.residency(reference, self.expected), prefetches) {
                 (nara_asset::AssetResidency::Cold(reference), Some(prefetches)) => {
+                    *blocking = reference;
                     if prefetches.advance(world, reference)? {
                         source.require_resident(reference, self.expected)?;
                         Ok(true)
@@ -490,6 +453,7 @@ impl Requirement {
             }
             Some(LoadState::NotResident { reference: cold }) => {
                 let cold = *cold;
+                *blocking = cold;
                 if let Some(prefetches) = prefetches
                     && prefetches.advance(world, cold)?
                 {
@@ -524,14 +488,17 @@ pub(super) fn load_state(
     reference: AssetProductRef,
     handle: AssetHandleId,
 ) -> Result<Option<&LoadState>, SceneError> {
-    match world
-        .resource::<AssetStates>()
-        .state(handle)
-        .map(|state| state.load_state())
-    {
-        Some(LoadState::Failed { message }) => Err(SceneError::LoadFailed {
-            reference,
-            message: message.clone(),
+    let states = world.resource::<AssetStates>();
+    match states.state(handle).map(|state| state.load_state()) {
+        Some(LoadState::Failed { message }) => Err(match states.load_error(handle) {
+            Some(source) => SceneError::DependencyLoad {
+                reference: source.blocking_product().unwrap_or(reference),
+                source,
+            },
+            None => SceneError::LoadFailed {
+                reference,
+                message: message.clone(),
+            },
         }),
         state => Ok(state),
     }

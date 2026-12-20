@@ -23,8 +23,11 @@ use super::{
 };
 
 mod builder;
+mod requests;
 pub use crate::prefab_identity::{PrefabMember, PrefabOrigin};
 pub use builder::PrefabSpawnBuilder;
+pub(super) use requests::advance_requests;
+pub use requests::{PrefabSpawnFailed, PrefabSpawnRequest, PrefabSpawnRequests, PrefabSpawnTicket};
 
 /// How a prefab root behaves when a scene or prefab owning one of its ancestors unloads.
 #[derive(Component, Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +96,8 @@ pub struct PrefabSpawnOutcome {
 /// Triggered on the prefab root after the entire instance is live and resolvable.
 #[derive(EntityEvent, Debug, Clone, Copy)]
 pub struct PrefabReady {
+    /// Present for frame-driven spawns.
+    pub request: Option<PrefabSpawnTicket>,
     pub entity: Entity,
     pub prefab: AssetId,
     pub instance: SceneInstanceId,
@@ -111,7 +116,7 @@ pub fn instantiate_prefab_sync(
         prefab_id,
         &asset,
         options,
-        pin,
+        DependencyInput::Sync(pin),
         &mut None,
         Default::default(),
     )
@@ -155,10 +160,20 @@ pub fn instantiate_prefab_asset_sync(
         prefab_id,
         asset,
         options,
-        pin,
+        DependencyInput::Sync(pin),
         &mut None,
         Default::default(),
     )
+}
+
+enum DependencyInput<'a> {
+    Sync(AssetLease),
+    Ready {
+        ticket: PrefabSpawnTicket,
+        dependencies: &'a mut SceneDependencies,
+        handle: nara_asset::Handle<PrefabAsset>,
+        revision: nara_asset::AssetSlotRevision,
+    },
 }
 
 fn instantiate_prefab_asset(
@@ -166,7 +181,7 @@ fn instantiate_prefab_asset(
     prefab_id: AssetId,
     asset: &PrefabAsset,
     options: PrefabInstantiateOptions,
-    pin: AssetLease,
+    input: DependencyInput<'_>,
     attempted: &mut Option<SceneInstanceId>,
     mut overrides: builder::Overrides,
 ) -> Result<PrefabSpawnOutcome, SceneError> {
@@ -201,19 +216,31 @@ fn instantiate_prefab_asset(
             prefab_id,
             &prepared,
         )?;
-    let root = AssetProductRef::primary(prefab_id);
-    let include_published_root =
-        is_published_snapshot(world, root, asset.bytes(), PrefabAsset::bytes);
-    let mut dependencies = SceneDependencies::new(
-        world,
-        root,
-        asset.asset_dependencies(),
-        include_published_root,
-        options.skip_unregistered_dependencies,
-        pin,
-        optional_products(world, &prepared),
-    )?;
-    dependencies.advance(world, None)?;
+    let mut synchronous;
+    let (request, dependencies, snapshot) = match input {
+        DependencyInput::Ready {
+            ticket,
+            dependencies,
+            handle,
+            revision,
+        } => (Some(ticket), dependencies, Some((handle, revision))),
+        DependencyInput::Sync(pin) => {
+            let root = AssetProductRef::primary(prefab_id);
+            let include_published_root =
+                is_published_snapshot(world, root, asset.bytes(), PrefabAsset::bytes);
+            synchronous = SceneDependencies::new(
+                world,
+                root,
+                asset.asset_dependencies(),
+                include_published_root,
+                options.skip_unregistered_dependencies,
+                pin,
+                optional_products(world, &prepared),
+            )?;
+            synchronous.advance(world, None)?;
+            (None, &mut synchronous, None)
+        }
+    };
     dependencies.validate_ready(world)?;
     let skipped_dependencies = dependencies.skipped();
     validate_resident_dependencies(world, prefab_id, &prepared)?;
@@ -272,7 +299,7 @@ fn instantiate_prefab_asset(
             retain_on_failure: false,
         },
         prepared,
-        &mut dependencies,
+        dependencies,
         |world, spawned| {
             for insert in inserts {
                 insert(world, spawned[root_slot]);
@@ -288,6 +315,18 @@ fn instantiate_prefab_asset(
             );
         },
         |world, entities| {
+            if let Some((handle, revision)) = snapshot
+                && world
+                    .get_resource::<Assets<PrefabAsset>>()
+                    .is_none_or(|assets| {
+                        assets.get(handle).is_none() || assets.slot_revision(handle) != revision
+                    })
+            {
+                return Err(SceneError::DependencyChanged {
+                    scene_id: prefab_id,
+                    reference: AssetProductRef::primary(prefab_id),
+                });
+            }
             let manager = world.resource::<SceneManager>();
             if let Some(uuid) = entities
                 .keys()
@@ -331,6 +370,7 @@ fn instantiate_prefab_asset(
         .clone();
     let root = entities[&root_uuid];
     world.trigger(PrefabReady {
+        request,
         entity: root,
         prefab: prefab_id,
         instance,
@@ -362,7 +402,7 @@ impl PrefabCommandsExt for Commands<'_, '_> {
                     prefab_id,
                     &asset,
                     options,
-                    pin,
+                    DependencyInput::Sync(pin),
                     &mut attempted,
                     Default::default(),
                 )

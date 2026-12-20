@@ -25,6 +25,52 @@ use super::{
 };
 
 impl AssetLoadError {
+    // Peel loader-to-loader propagation while keeping a concrete decoder's own source.
+    pub(super) fn into_inner_load(self) -> Self {
+        match self {
+            Self::Decode { reference, source } => match source.downcast::<Self>() {
+                Ok(inner) if inner.blocking_product().is_some() => inner.into_inner_load(),
+                Ok(source) => Self::Decode { reference, source },
+                Err(source) => Self::Decode { reference, source },
+            },
+            error => error,
+        }
+    }
+
+    /// Deepest exact product identified by the decoder or a wrapped asset error.
+    pub fn blocking_product(&self) -> Option<AssetProductRef> {
+        let mut cause: Option<&(dyn Error + 'static)> = Some(self);
+        let mut product = None;
+        while let Some(error) = cause {
+            if let Some(load) = error.downcast_ref::<Self>() {
+                product = match load {
+                    Self::Read { id, .. } | Self::WrongKind { id, .. } => {
+                        Some(AssetProductRef::primary(*id))
+                    }
+                    Self::Request(
+                        AssetError::WrongRuntimeProductKind { reference, .. }
+                        | AssetError::RuntimeProductLookup { reference, .. }
+                        | AssetError::UnknownRuntimeProductKind(reference),
+                    )
+                    | Self::ReadProduct { reference, .. }
+                    | Self::NotFound { reference }
+                    | Self::NotResident { reference }
+                    | Self::ResidencyUnknown { reference }
+                    | Self::Decode { reference, .. }
+                    | Self::DependencyDecodeCycle { reference }
+                    | Self::DependencyDecodeDepth { reference, .. }
+                    | Self::LoaderPanicked { reference, .. }
+                    | Self::PreviouslyFailed { reference, .. } => Some(*reference),
+                    #[cfg(feature = "authoring")]
+                    Self::ImportProduct { reference, .. } => Some(*reference),
+                    _ => product,
+                };
+            }
+            cause = error.source();
+        }
+        product
+    }
+
     pub(crate) fn kind_mismatch(&self) -> Option<(NpakEntryKind, NpakEntryKind)> {
         match self {
             Self::WrongKind {
@@ -655,21 +701,11 @@ pub(super) trait ErasedLoader: Send + Sync {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<(), AssetLoadError>;
-    fn is_resident(&self, world: &World, handle: AssetHandleId) -> bool;
     fn slot_revision(
         &self,
         world: &World,
         handle: AssetHandleId,
     ) -> Option<crate::AssetSlotRevision>;
-    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-    fn published_slot_matches(
-        &self,
-        world: &World,
-        handle: AssetHandleId,
-        slot: &crate::AssetSlotRevision,
-    ) -> bool {
-        self.slot_revision(world, handle).as_ref() == Some(slot)
-    }
 }
 
 impl<L: AssetLoader> ErasedLoader for L {
@@ -802,12 +838,6 @@ impl<L: AssetLoader> ErasedLoader for L {
         self.load(bytes, context)
             .map(drop)
             .map_err(|source| context.loader_error(context.reference, source))
-    }
-
-    fn is_resident(&self, world: &World, handle: AssetHandleId) -> bool {
-        world
-            .get_resource::<Assets<L::Asset>>()
-            .is_some_and(|assets| assets.contains_id(handle))
     }
 
     fn slot_revision(

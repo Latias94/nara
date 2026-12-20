@@ -17,7 +17,8 @@ use crate::{
 use crate::{AssetVersion, RuntimeAssetSource};
 
 use super::{
-    AssetLoadError, AssetLoaderRegistry, RegisteredLoader, Request, finish, publication_states,
+    AssetLoadError, AssetLoaderRegistry, RegisteredLoader, Request, RequestMode, finish,
+    publication_states,
 };
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 use super::{DecodedAsset, loader::LoadOutcome};
@@ -66,7 +67,7 @@ impl AssetServer {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<Handle<T>, AssetError> {
-        self.enqueue_product(reference, true, false)
+        self.enqueue_product(reference, true, RequestMode::Load)
     }
 
     /// Whether a decode deferred on a cold source product can now make progress.
@@ -103,18 +104,18 @@ impl AssetServer {
     ) -> Result<Handle<T>, AssetError> {
         match self.product_request_status(reference, assets, states, retry_failed) {
             Ok(handle) => Ok(handle),
-            Err(retry_failed) => self.enqueue_product(reference, check_kind, retry_failed),
+            Err(mode) => self.enqueue_product(reference, check_kind, mode),
         }
     }
 
-    /// Returns the existing handle when it settles this request, or the next attempt's retry flag.
+    /// Returns the existing handle when it settles this request, or the next attempt's mode.
     pub(crate) fn product_request_status<T: Asset>(
         &self,
         reference: AssetProductRef,
         assets: Option<&Assets<T>>,
         states: Option<&AssetStates>,
         explicit_retry: bool,
-    ) -> Result<Handle<T>, bool> {
+    ) -> Result<Handle<T>, RequestMode> {
         let mut retry_failed = explicit_retry;
         if let Some(handle) = self.get_product_handle(reference) {
             let id = handle.id();
@@ -123,7 +124,7 @@ impl AssetServer {
             let published = state.is_some_and(|state| state.usable_version().is_some());
             retry_failed |= lost_value && published;
             if self.runtime.requests.get(&id).is_some_and(|request| {
-                (!retry_failed || request.retry_failed)
+                (!retry_failed || request.mode >= RequestMode::RetryFailed)
                     && states
                         .is_none_or(|states| states.request_is_current(id, request.requested_at))
             }) {
@@ -143,7 +144,11 @@ impl AssetServer {
                 return Ok(handle);
             }
         }
-        Err(retry_failed)
+        Err(if retry_failed {
+            RequestMode::RetryFailed
+        } else {
+            RequestMode::Load
+        })
     }
 
     /// Queues an exact, typed link from an already decoded asset. The loader verifies the kind
@@ -152,7 +157,7 @@ impl AssetServer {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<Handle<T>, AssetError> {
-        self.enqueue_product(reference, false, false)
+        self.enqueue_product(reference, false, RequestMode::Load)
     }
 
     /// Preflights a link using any available kind index and its Rust type claim.
@@ -212,14 +217,14 @@ impl AssetServer {
         result
     }
 
-    fn enqueue_product<T: Asset>(
+    pub(super) fn enqueue_product<T: Asset>(
         &mut self,
         reference: AssetProductRef,
         check_kind: bool,
-        retry_failed: bool,
+        mode: RequestMode,
     ) -> Result<Handle<T>, AssetError> {
         self.check_product_loader(reference, check_kind, TypeId::of::<T>(), type_name::<T>())?;
-        self.enqueue_validated_product(reference, retry_failed)
+        self.enqueue_validated_product(reference, mode)
     }
 
     fn check_product_loader(
@@ -253,34 +258,25 @@ impl AssetServer {
     pub(crate) fn enqueue_validated_product<T: Asset>(
         &mut self,
         reference: AssetProductRef,
-        retry_failed: bool,
+        mode: RequestMode,
     ) -> Result<Handle<T>, AssetError> {
         let handle = self.reserve_product(reference)?;
-        self.queue_request(reference, handle.id(), TypeId::of::<T>(), retry_failed);
-        Ok(handle)
-    }
-
-    fn queue_request(
-        &mut self,
-        reference: AssetProductRef,
-        handle: AssetHandleId,
-        asset_type: TypeId,
-        retry_failed: bool,
-    ) {
-        let previous = self.runtime.requests.get(&handle);
-        let retry_failed = retry_failed || previous.is_some_and(|request| request.retry_failed);
-        let refresh = previous.is_some_and(|request| request.refresh);
-        self.runtime.requests.insert(
-            handle,
+        let id = handle.id();
+        let requests = &mut self.runtime.requests;
+        let mode = requests
+            .get(&id)
+            .map_or(mode, |queued| mode.max(queued.mode));
+        requests.insert(
+            id,
             Request {
                 reference,
-                handle,
-                asset_type,
+                handle: id,
+                asset_type: TypeId::of::<T>(),
                 requested_at: AssetStates::removal_epoch(),
-                retry_failed,
-                refresh,
+                mode,
             },
         );
+        Ok(handle)
     }
 
     /// Resolves a logical path through the configured source before requesting its UUID.
@@ -341,37 +337,29 @@ pub(super) fn load_sync(
             .get_resource_mut::<AssetServer>()
             .ok_or(AssetLoadError::MissingPlugin)?;
         let handle = request_load(&mut server)?;
-        let request = server
-            .runtime
+        let runtime = &mut server.runtime;
+        let request = runtime
             .requests
             .remove(&handle)
             .ok_or(AssetLoadError::MissingPlugin)?;
-        let source = server
-            .runtime
+        let source = runtime
             .source
             .clone()
             .ok_or(AssetError::MissingRuntimeSource)?;
-        let loader = server
-            .runtime
-            .registry
+        let registry = runtime.registry.clone();
+        let loader = registry
             .loaders
             .get(&request.asset_type)
             .ok_or(AssetLoadError::MissingPlugin)?
             .clone();
-        (
-            handle,
-            request,
-            source,
-            loader,
-            server.runtime.registry.clone(),
-        )
+        (handle, request, source, loader, registry)
     };
     if !refresh && already_settled(world, request, &loader)? {
         return Ok(handle);
     }
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     let task = take_current(world, handle).filter(|_| !refresh);
-    let resident = loader.0.is_resident(world, handle);
+    let resident = loader.0.slot_revision(world, handle).is_some();
     world
         .resource_mut::<AssetStates>()
         .set_loading(handle, resident);
@@ -397,38 +385,36 @@ pub(super) fn already_settled(
     request: Request,
     loader: &RegisteredLoader,
 ) -> Result<bool, AssetLoadError> {
-    if request.refresh {
+    if request.mode == RequestMode::Refresh {
         return Ok(false);
     }
     let Some(state) = world.resource::<AssetStates>().state(request.handle) else {
         return Ok(false);
     };
-    if let LoadState::NotResident { reference } = state.load_state() {
-        return if request.retry_failed
-            || world
+    let resident = || {
+        state.usable_version().is_some() && loader.0.slot_revision(world, request.handle).is_some()
+    };
+    match (request.mode, state.load_state()) {
+        (RequestMode::RetryInitial, _) => Ok(resident()),
+        (RequestMode::Load, LoadState::NotResident { reference })
+            if !world
                 .resource::<AssetServer>()
-                .can_resume_deferred_load(state.load_state())
+                .can_resume_deferred_load(state.load_state()) =>
         {
-            Ok(false)
-        } else {
             Err(AssetLoadError::NotResident {
                 reference: *reference,
             })
-        };
+        }
+        (_, LoadState::NotResident { .. })
+        | (RequestMode::RetryFailed, LoadState::Failed { .. }) => Ok(false),
+        (_, LoadState::Failed { message }) if state.usable_version().is_none() => {
+            Err(AssetLoadError::PreviouslyFailed {
+                reference: request.reference,
+                message: message.clone(),
+            })
+        }
+        _ => Ok(resident()),
     }
-    if request.retry_failed && matches!(state.load_state(), LoadState::Failed { .. }) {
-        return Ok(false);
-    }
-    if state.usable_version().is_some() {
-        return Ok(loader.0.is_resident(world, request.handle));
-    }
-    if let LoadState::Failed { message } = state.load_state() {
-        return Err(AssetLoadError::PreviouslyFailed {
-            reference: request.reference,
-            message: message.clone(),
-        });
-    }
-    Ok(false)
 }
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
@@ -553,7 +539,7 @@ pub(super) fn publish_ready(world: &mut World) {
             requeue(world, load.request);
             continue;
         }
-        let _ = finish(world, handle, outcome);
+        super::finish_async(world, handle, outcome);
     }
 }
 

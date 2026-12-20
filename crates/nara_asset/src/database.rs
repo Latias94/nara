@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    error::Error,
     fmt::{self, Display, Formatter},
     sync::Arc,
 };
@@ -98,54 +97,30 @@ impl AssetRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssetDatabaseError {
-    DuplicatePath {
-        path: AssetSourcePath,
-    },
+    #[error("asset path '{path}' is already registered")]
+    DuplicatePath { path: AssetSourcePath },
+    #[error(
+        "stable asset id '{stable_id}' is already registered for '{existing_path}', not '{new_path}'"
+    )]
     DuplicateStableId {
         stable_id: AssetId,
         existing_path: AssetSourcePath,
         new_path: AssetSourcePath,
     },
+    #[error(
+        "asset paths '{existing_path}' and '{new_path}' collide on case-insensitive filesystems"
+    )]
     CaseInsensitivePathCollision {
         existing_path: AssetSourcePath,
         new_path: AssetSourcePath,
     },
+    #[error("asset path '{0}' is not registered")]
     UnknownPath(AssetSourcePath),
+    #[error("stable asset id '{0}' is not registered")]
     UnknownStableId(AssetId),
 }
-
-impl Display for AssetDatabaseError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicatePath { path } => {
-                write!(formatter, "asset path '{path}' is already registered")
-            }
-            Self::DuplicateStableId {
-                stable_id,
-                existing_path,
-                new_path,
-            } => write!(
-                formatter,
-                "stable asset id '{stable_id}' is already registered for '{existing_path}', not '{new_path}'"
-            ),
-            Self::CaseInsensitivePathCollision {
-                existing_path,
-                new_path,
-            } => write!(
-                formatter,
-                "asset paths '{existing_path}' and '{new_path}' collide on case-insensitive filesystems"
-            ),
-            Self::UnknownPath(path) => write!(formatter, "asset path '{path}' is not registered"),
-            Self::UnknownStableId(id) => {
-                write!(formatter, "stable asset id '{id}' is not registered")
-            }
-        }
-    }
-}
-
-impl Error for AssetDatabaseError {}
 
 /// A canonical source index without an implicit authored-reference scope.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

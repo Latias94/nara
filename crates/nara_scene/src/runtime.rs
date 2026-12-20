@@ -45,7 +45,8 @@ pub use hot_reload::{
 pub(crate) use manager::SceneRetryStamp;
 pub use manager::{
     LiveEntityAddress, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
-    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder, PrefabSpawnOutcome, SceneEntityRef,
+    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnBuilder, PrefabSpawnFailed,
+    PrefabSpawnOutcome, PrefabSpawnRequest, PrefabSpawnRequests, PrefabSpawnTicket, SceneEntityRef,
     SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress,
     SceneLoadState, SceneManager, SceneMember, ScenePreloadId, SceneSpawnOptions,
     SceneSpawnOutcome, SceneTransition, SceneTransitionClock, SceneTransitionEvent,
@@ -597,12 +598,14 @@ impl Plugin for ScenePlugin {
             .register_asset_loader(nara_asset::tilemap::TileSetLoader)?
             .insert_resource(SceneRegistry { loader })?
             .init_resource::<manager::SceneMemberIndex>()?
+            .init_resource::<PrefabSpawnRequests>()?
             .init_resource::<SceneManager>()?;
         let transitions = app
             .world()
             .resource::<SceneManager>()
             .transition_controller();
         app.insert_resource(transitions)?
+            .add_message::<PrefabSpawnFailed>()?
             .add_message::<SceneEvent>()?
             .add_message::<SceneTransitionEvent>()?
             .add_systems(
