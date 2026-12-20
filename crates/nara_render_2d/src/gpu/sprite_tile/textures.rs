@@ -201,5 +201,8 @@ fn create_flat_normal(
 }
 
 pub(super) fn sprite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
-    [texture_layout_entry(0), sampler_layout_entry(1)]
+    [texture_layout_entry(0), sampler_layout_entry(1)].map(|mut entry| {
+        entry.visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        entry
+    })
 }

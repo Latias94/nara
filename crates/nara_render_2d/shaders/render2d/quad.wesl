@@ -1,5 +1,6 @@
 import package::core::global_shader_params::GlobalShaderParams;
 import package::render2d::vertex_output::VertexOutput;
+@if(DISPLACED) import package::render2d::mesh_vertex::{MeshInput, project_mesh};
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::illumination::nara_2d_illumination;
 @if(NORMAL_LIGHTING) import package::core::color::linear_to_srgb;
 @if(NORMAL_LIGHTING) import package::render2d::atlas::atlas_texel_centers;
@@ -49,7 +50,12 @@ struct NaraView {
 @group(2) @binding(0)
 var<uniform> nara_view: NaraView;
 
-@if(!SKINNED) @vertex
+@if(DISPLACED) @vertex
+fn vs_mesh(input: MeshInput) -> VertexOutput {
+    return project_mesh(input);
+}
+
+@if(!SKINNED && !DISPLACED) @vertex
 fn vs_main(
     @builtin(vertex_index) vertex_index: u32,
     @location(0) center: vec2<f32>,

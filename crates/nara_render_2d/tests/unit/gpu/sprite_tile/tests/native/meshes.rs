@@ -356,3 +356,171 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
         .collect();
     assert_eq!(hits, checks.map(|(_, entity)| entity));
 }
+
+#[cfg(feature = "shader-reflect")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mesh_pipeline_rejection_reports_stock_and_require_for_the_same_cached_error() {
+    use crate::mesh2d::{Mesh2dMaterial, Mesh2dMaterialExtension, WebGpuFallbackPolicy};
+    let mut harness = NativeSceneTest::new();
+    let mut app = visual::sprite_scene(&harness, Color::BLACK);
+    app.add_plugins((AssetPlugin, ImagePlugin, Mesh2dPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let rect = Mesh2dAsset::try_rect(Vec2::new(8.0, 4.0), Color::RED).unwrap();
+    let mesh = nara_asset::add_asset(world, rect).unwrap();
+    let entity = world.spawn(Mesh2d::new(mesh)).id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let frame = harness.capture(app.world(), app.world().resource::<ExtractedViews>());
+    assert_eq!(harness.draw_pixels(&frame).0, [[RED; 8]; 4]);
+
+    // Force a real backend rejection after material reflection succeeded.
+    let pass = harness
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
+        .unwrap();
+    pass.native
+        .get_mut()
+        .as_mut()
+        .unwrap()
+        .pipelines
+        .next_custom_shader =
+        Some("@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }");
+    let declaration = Material2dDeclaration::from_parameters::<Tint>(
+        "test.mesh-rejection",
+        1,
+        AlphaMode::Opaque,
+        vec![],
+    )
+    .unwrap();
+    let binding = Material2dGeneration::from_shader_source(
+        declaration,
+        &tint_shader("material_parameters.rgba"),
+    )
+    .unwrap()
+    .bind(&Tint { rgba: Vec4::ONE }, Default::default())
+    .unwrap();
+    let diagnostics = MaterialDrawDiagnostics2d::default();
+    for policy in [WebGpuFallbackPolicy::Stock, WebGpuFallbackPolicy::Require] {
+        let material =
+            Mesh2dMaterial::new(binding.clone(), Mesh2dMaterialExtension::Fragment, policy)
+                .unwrap();
+        app.world_mut().unwrap().entity_mut(entity).insert(material);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let mut frame = harness.capture(app.world(), app.world().resource::<ExtractedViews>());
+        frame.world.insert_resource(diagnostics.clone());
+        let result = harness.renderer.render_to_view(
+            &frame.world,
+            &frame.input,
+            RenderTargetView {
+                view: &harness.view,
+                format: NativeSceneTest::FORMAT,
+                extent: harness.packet_target.extent(),
+            },
+        );
+        match policy {
+            WebGpuFallbackPolicy::Stock => {
+                result.unwrap();
+                assert_eq!(harness.read_pixels(&harness.target), [[RED; 8]; 4]);
+            }
+            WebGpuFallbackPolicy::Require => assert!(matches!(result,
+                Err(WgpuRenderError::Validation(message)) if message.contains("PipelineRejected"))),
+        }
+        let entries = diagnostics.take();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].stage,
+            MaterialDrawStage2d::Mesh {
+                entity,
+                policy,
+                reason: MeshMaterialFailure2d::PipelineRejected,
+            }
+        );
+        assert!(matches!(entries[0].error, WgpuRenderError::Validation(_)));
+    }
+}
+
+#[cfg(feature = "shader-reflect")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn downlevel_skinning_stops_stock_and_custom_before_pipeline_creation() {
+    use crate::gpu::sprite_tile::skin::SkinningLimits;
+    use crate::mesh2d::{Mesh2dMaterial, Mesh2dMaterialExtension, WebGpuFallbackPolicy};
+    use crate::{Bone2d, MeshSkin2d, Skeleton2d, SkinWeight2d};
+
+    let mut harness = NativeSceneTest::new();
+    let mut app = visual::sprite_scene(&harness, Color::BLACK);
+    app.add_plugins((AssetPlugin, ImagePlugin, Mesh2dPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let rect = Mesh2dAsset::try_rect(Vec2::splat(2.0), Color::WHITE).unwrap();
+    let skinned = Mesh2dAsset::new_skinned(
+        rect.vertices().to_vec(),
+        rect.indices().to_vec(),
+        vec![SkinWeight2d::rigid(0); rect.vertices().len()],
+    )
+    .unwrap();
+    let mesh = nara_asset::add_asset(world, skinned).unwrap();
+    let bone = world.spawn((Bone2d::default(), Transform2d::IDENTITY)).id();
+    let entity = world
+        .spawn((
+            Mesh2d::new(mesh),
+            MeshSkin2d::default(),
+            Skeleton2d {
+                joints: vec![bone.into()],
+            },
+        ))
+        .id();
+    let declaration = Material2dDeclaration::from_parameters::<Tint>(
+        "test.downlevel",
+        1,
+        AlphaMode::Opaque,
+        vec![],
+    )
+    .unwrap();
+    let binding = Material2dGeneration::from_shader_source(
+        declaration,
+        &tint_shader("material_parameters.rgba"),
+    )
+    .unwrap()
+    .bind(&Tint { rgba: Vec4::ONE }, Default::default())
+    .unwrap();
+    let gpu = harness.renderer.context().clone();
+    let pass = harness
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
+        .unwrap();
+    pass.prepare_device(&gpu);
+    let scene = pass.native.get_mut().as_mut().unwrap();
+    scene.skinning = SkinningLimits::new(wgpu::DownlevelFlags::empty(), &gpu.device().limits());
+    for policy in [
+        None,
+        Some(WebGpuFallbackPolicy::Stock),
+        Some(WebGpuFallbackPolicy::Require),
+    ] {
+        if let Some(policy) = policy {
+            app.world_mut().unwrap().entity_mut(entity).insert(
+                Mesh2dMaterial::new(binding.clone(), Mesh2dMaterialExtension::Fragment, policy)
+                    .unwrap(),
+            );
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let frame = harness.capture(app.world(), app.world().resource::<ExtractedViews>());
+        let result = harness.renderer.render_to_view(
+            &frame.world,
+            &frame.input,
+            RenderTargetView {
+                view: &harness.view,
+                format: NativeSceneTest::FORMAT,
+                extent: harness.packet_target.extent(),
+            },
+        );
+        assert!(
+            matches!(result, Err(WgpuRenderError::Validation(message)) if message.contains("VERTEX_STORAGE"))
+        );
+        assert_eq!(promotion::scene(&mut harness).pipelines.counts(), [0; 4]);
+        harness.renderer.check_errors().unwrap();
+    }
+}

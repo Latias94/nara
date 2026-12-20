@@ -46,6 +46,7 @@ pub(super) struct NativeScene {
     pub(super) staging: FrameGeometry,
     pub(super) meshes: MeshBuffers2d,
     pub(super) palettes: skin::PaletteBuffers,
+    pub(super) skinning: skin::SkinningLimits,
     pub(super) multi_meshes: MultiMeshBuffers,
     pub(super) multi_mesh_uniforms: UniformBindings,
     pub(super) tile_projection: Projection,
@@ -62,25 +63,27 @@ impl SpriteTilePass {
         graph: &ViewGraph<'_>,
         view: &ExtractedView,
         lighting: &ViewLighting,
-    ) {
+    ) -> Result<(), WgpuRenderError> {
         let candidates = &self.custom_batches[graph.pipeline_view_index()];
         let mut meshes = self
             .auxiliary
             .custom_meshes(graph.pipeline_view_index())
             .peekable();
         if candidates.is_empty() && meshes.peek().is_none() {
-            return;
+            return Ok(());
         }
         let mut scene = self.native.borrow_mut();
         let submission = self.frame;
-        let Some(native) = scene.as_mut() else { return };
+        let Some(native) = scene.as_mut() else {
+            return Ok(());
+        };
         let target = lighting.draw_target(graph.format());
         for mesh in meshes {
             if let Some(material) = &mesh.material {
                 native.pipelines.stage_custom(
                     &native.gpu,
                     &native.textures.layout,
-                    mesh.pipeline_key(graph.format(), lighting),
+                    mesh.pipeline_key(graph.format(), lighting, native.skinning)?,
                     material.binding().generation(),
                     submission,
                     || false,
@@ -110,6 +113,7 @@ impl SpriteTilePass {
                 );
             }
         }
+        Ok(())
     }
 
     pub(super) fn prepare_draws(
@@ -215,19 +219,17 @@ impl SpriteTilePass {
             native.tile_projection,
             alignment,
         )?;
-        if native.pipelines.view_layout.is_some() {
-            for (index, (geometry, view)) in geometry.views.iter_mut().zip(views).enumerate() {
-                if geometry.uniform_offset.is_none()
-                    && self.auxiliary.custom_meshes(index).next().is_some()
-                {
-                    geometry.uniform_offset = Some(append_view_uniform(
-                        uniform_bytes,
-                        alignment as usize,
-                        view,
-                        (packet.captured_time(), self.globals),
-                        Vec2::ZERO,
-                    )?);
-                }
+        for (index, (geometry, view)) in geometry.views.iter_mut().zip(views).enumerate() {
+            if geometry.uniform_offset.is_none()
+                && self.auxiliary.custom_meshes(index).next().is_some()
+            {
+                geometry.uniform_offset = Some(append_view_uniform(
+                    uniform_bytes,
+                    alignment as usize,
+                    view,
+                    (packet.captured_time(), self.globals),
+                    Vec2::ZERO,
+                )?);
             }
         }
         self.auxiliary
@@ -366,7 +368,11 @@ impl SpriteTilePass {
                         native,
                         ctx,
                         (mesh_index, mesh),
-                        (mesh_transforms.as_ref(), uniforms.as_ref()),
+                        (
+                            mesh_transforms.as_ref(),
+                            uniforms.as_ref(),
+                            geometry.uniform_offset,
+                        ),
                         &mut mesh_instance,
                         lighting,
                     )?);
@@ -378,7 +384,11 @@ impl SpriteTilePass {
                     native,
                     ctx,
                     (mesh_index, mesh),
-                    (mesh_transforms.as_ref(), uniforms.as_ref()),
+                    (
+                        mesh_transforms.as_ref(),
+                        uniforms.as_ref(),
+                        geometry.uniform_offset,
+                    ),
                     &mut mesh_instance,
                     lighting,
                 )?);
@@ -386,6 +396,7 @@ impl SpriteTilePass {
             let view_binding = uniforms
                 .as_ref()
                 .zip(geometry.uniform_offset)
+                .filter(|_| native.pipelines.view_layout.is_some())
                 .map(|(buffer, offset)| native.bind_view(ctx, buffer, offset))
                 .transpose()?;
             let immediates = (native.tile_projection == Projection::TileImmediate)
@@ -427,6 +438,10 @@ impl NativeScene {
             staging: FrameGeometry::default(),
             meshes: MeshBuffers2d::default(),
             palettes: skin::PaletteBuffers::default(),
+            skinning: skin::SkinningLimits::new(
+                gpu.adapter().get_downlevel_capabilities().flags,
+                &device.limits(),
+            ),
             multi_meshes: MultiMeshBuffers::default(),
             multi_mesh_uniforms: UniformBindings::default(),
             tile_projection: Projection::for_tiles(device),

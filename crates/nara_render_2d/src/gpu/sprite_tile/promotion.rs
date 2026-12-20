@@ -50,6 +50,22 @@ pub struct MaterialDrawDiagnostic2d {
 pub enum MaterialDrawStage2d {
     Pipeline,
     BaseTexture,
+    Mesh {
+        entity: Entity,
+        policy: crate::mesh2d::WebGpuFallbackPolicy,
+        reason: MeshMaterialFailure2d,
+    },
+}
+
+/// Why a mesh requested stock rendering or failed its required material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MeshMaterialFailure2d {
+    PipelinePending,
+    PipelineRejected,
+    MissingTexture,
+    InvalidCapture,
+    TextureBinding(u32),
+    MissingUniform,
 }
 
 /// Diagnostics emitted by the 2D renderer before falling back or skipping a draw.

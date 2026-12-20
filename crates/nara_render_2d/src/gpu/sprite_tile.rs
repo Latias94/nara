@@ -27,7 +27,9 @@ use particles::{ParticleDevice, SimulationFrame};
 use pipeline::{DrawPipelineKey, DrawPipelines, Projection};
 use prepare::{NativeScene, PreparedView, append_uniform};
 use promotion::DrawOwners;
-pub use promotion::{MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d, MaterialDrawStage2d};
+pub use promotion::{
+    MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d, MaterialDrawStage2d, MeshMaterialFailure2d,
+};
 use view_uniform::WgpuTileView;
 
 #[cfg(test)]
@@ -62,6 +64,7 @@ pub struct SpriteTilePass {
     lighting: LightPass2d,
     frame: u64,
     capture_target: Option<RenderTarget>,
+    image_producers: std::collections::HashSet<RenderTarget>,
     captures: HashMap<RenderTarget, TargetCapture>,
     sprites: SpriteBatches,
     auxiliary: GeometryQueue,

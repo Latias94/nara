@@ -6,7 +6,16 @@ use naga::{AddressSpace, ImageClass, ShaderStage, TypeInner, valid};
 // Explicit layouts also charge unused entries to every visible stage.
 pub(super) fn check_layout(name: &str, groups: &[&[wgpu::BindGroupLayoutEntry]]) {
     use wgpu::{BindingType, BufferBindingType, ShaderStages};
+    assert!(groups.len() <= 4, "{name} exceeds four bind groups");
     for group in groups {
+        let mut slots = std::collections::BTreeSet::new();
+        for entry in *group {
+            assert!(
+                slots.insert(entry.binding),
+                "{name} duplicate slot {}",
+                entry.binding
+            );
+        }
         assert!(
             group.len() <= 16,
             "{name} group has {} bindings",
@@ -141,11 +150,36 @@ fn webgpu_core_sprite_tile_mesh_skin_canvas_mask_and_back_buffer() {
         }
         let hooked;
         let source = if name.ends_with("_MATERIAL") {
-            hooked = format!(
-                "{source}\nfn material_fragment(sampled:vec4f,tint:vec4f,uv:vec2f)->vec4f{{
-                    return sampled*tint;
-                }}"
-            );
+            // Exercise all texture slots in both reachable stages, including the
+            // skinned normal variant that also reads the JFA field and tile bins.
+            let mut shader = source.to_owned();
+            let mut samples = Vec::new();
+            for binding in 1..=8 {
+                shader.push_str(&format!(
+                    "\n@group(1) @binding({binding}) var image_{binding}: texture_2d<f32>;"
+                ));
+                samples.push(format!(
+                    "textureSampleLevel(image_{binding}, sprite_sampler, uv, 0.0)"
+                ));
+            }
+            shader.push_str(&format!(
+                r"
+                @group(1) @binding(0) var<uniform> params: vec4f;
+                fn all_maps(uv: vec2f) -> vec4f {{ return ({}) * params; }}
+                fn material_fragment(sampled:vec4f,tint:vec4f,uv:vec2f)->vec4f {{
+                    return sampled * tint * all_maps(uv) * nara_view.viewport.z;
+                }}",
+                samples.join(" + ")
+            ));
+            if name.contains("DISPLACED") {
+                shader.push_str(
+                    r"
+                    fn mesh_vertex_displace(position: vec2f, uv: vec2f) -> vec2f {
+                        return all_maps(uv).xy * nara_view.virtual_elapsed;
+                    }",
+                );
+            }
+            hooked = shader;
             &hooked
         } else {
             source

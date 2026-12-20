@@ -15,8 +15,10 @@ use crate::{
 
 use super::super::{
     Draw, DrawGeometry, DrawPipelineKey, DrawPipelines, DrawSource, MaterialDrawDiagnostic2d,
-    MaterialDrawStage2d, NativeScene, Projection, ViewLighting, pipeline::CustomPipelineKey,
-    skin::SkinnedVertex,
+    MaterialDrawStage2d, MeshMaterialFailure2d, NativeScene, ViewLighting,
+    pipeline::{CustomPipelineKey, validate_capture},
+    skin::{SkinnedVertex, SkinningLimits},
+    textures::SpriteTextureCache,
 };
 use super::MeshInstance;
 
@@ -160,13 +162,10 @@ impl ExtractedMesh2d {
         &self,
         format: wgpu::TextureFormat,
         lighting: &ViewLighting,
-    ) -> DrawPipelineKey {
+        skinning: SkinningLimits,
+    ) -> Result<DrawPipelineKey, WgpuRenderError> {
         let mesh = self;
-        let projection = if mesh.palette.is_some() {
-            Projection::SkinnedMesh
-        } else {
-            Projection::Mesh
-        };
+        let projection = skinning.projection(mesh.palette.as_deref())?;
         let normal_mapped =
             lighting.snapshot.is_some() && !matches!(mesh.normal, NormalMapState::Absent);
         let mut key = DrawPipelineKey::new(
@@ -185,14 +184,14 @@ impl ExtractedMesh2d {
                 Mesh2dMaterialExtension::VertexDisplacement { .. }
             )
         });
-        key
+        Ok(key)
     }
 }
 
 impl NativeScene {
     fn mesh_material(
         &mut self,
-        ctx: &RenderPassContext<'_>,
+        ctx: &mut RenderPassContext<'_>,
         mesh: &ExtractedMesh2d,
         key: DrawPipelineKey,
         uniform: Option<(&wgpu::Buffer, u32)>,
@@ -200,47 +199,105 @@ impl NativeScene {
         let Some(material) = &mesh.material else {
             return Ok(None);
         };
-        let required = material.fallback() == WebGpuFallbackPolicy::Require;
-        if mesh.palette.is_some() {
-            return if required {
-                Err(WgpuRenderError::Validation(
-                    "mesh material conflicts with skin palette".into(),
-                ))
-            } else {
-                Ok(None)
-            };
-        }
         let binding = material.binding();
-        let waker = ctx.gpu_context().callbacks().redraw_waker();
-        let pipelines = match self.pipelines.custom(
-            key,
-            binding.generation(),
-            self.frame,
-            ctx.epoch,
-            waker.as_ref(),
-            required,
-        ) {
-            Ok(Some(pipelines)) => pipelines,
-            Err(error) if required => return Err(error.clone()),
-            Err(error) => {
-                self.diagnostics.push(
-                    CustomPipelineKey::new(key, binding.generation()),
-                    self.frame,
-                    MaterialDrawDiagnostic2d {
-                        epoch: ctx.epoch,
-                        generation: binding.generation().clone(),
-                        error: error.clone(),
-                        stage: MaterialDrawStage2d::Pipeline,
-                        format: key.format,
-                        alpha: key.alpha,
-                        mixed: key.mixed,
-                    },
-                );
-                return Ok(None);
-            }
-            Ok(None) => return Ok(None),
+        let generation = binding.generation();
+        let policy = material.fallback();
+        let epoch = ctx.epoch;
+        let diagnostics = &self.diagnostics;
+        let frame = self.frame;
+        let pipeline = CustomPipelineKey::new(key, generation);
+        let stage = |reason| MaterialDrawStage2d::Mesh {
+            entity: mesh.entity,
+            policy,
+            reason,
         };
-        let (buffer, offset) = uniform.ok_or(WgpuRenderError::Capacity("missing mesh material"))?;
+        let reject = |reason, error: WgpuRenderError| {
+            diagnostics.push(
+                pipeline,
+                frame,
+                MaterialDrawDiagnostic2d {
+                    epoch,
+                    generation: generation.clone(),
+                    error: error.clone(),
+                    stage: stage(reason),
+                    format: key.format,
+                    alpha: key.alpha,
+                    mixed: key.mixed,
+                },
+            );
+            match policy {
+                WebGpuFallbackPolicy::Stock => Ok(None),
+                WebGpuFallbackPolicy::Require if matches!(error, WgpuRenderError::TargetsBusy) => {
+                    Err(error)
+                }
+                WebGpuFallbackPolicy::Require => Err(WgpuRenderError::Validation(format!(
+                    "mesh {:?} requires material {:?} ({reason:?}): {error}",
+                    mesh.entity,
+                    generation.declaration().id(),
+                ))),
+            }
+        };
+        let Some(capture) = &mesh.capture else {
+            return reject(
+                MeshMaterialFailure2d::MissingTexture,
+                WgpuRenderError::InvalidTarget("mesh material texture unavailable at extraction"),
+            );
+        };
+        if let Err(error) = validate_capture(capture) {
+            return reject(MeshMaterialFailure2d::InvalidCapture, error);
+        }
+        let waker = ctx.gpu_context().callbacks().redraw_waker();
+        // Request the original error for every mesh, including a Stock draw sharing
+        // its pipeline with a Require draw. Pending validation is a distinct state.
+        let pipelines =
+            match self
+                .pipelines
+                .custom(key, generation, frame, epoch, waker.as_ref(), true)
+            {
+                Ok(Some(pipelines)) => pipelines,
+                Err(error) => {
+                    return reject(MeshMaterialFailure2d::PipelineRejected, error.clone());
+                }
+                Ok(None) => {
+                    return reject(
+                        MeshMaterialFailure2d::PipelinePending,
+                        WgpuRenderError::TargetsBusy,
+                    );
+                }
+            };
+        let mut views = Vec::with_capacity(capture.textures.len());
+        for (slot, image) in &capture.textures {
+            match SpriteTextureCache::texture_view(ctx, image) {
+                Ok(view) => {
+                    diagnostics.admitted((
+                        epoch,
+                        pipeline,
+                        stage(MeshMaterialFailure2d::TextureBinding(*slot)),
+                    ));
+                    views.push((*slot, view));
+                }
+                Err(
+                    error @ (WgpuRenderError::TargetsBusy
+                    | WgpuRenderError::Capacity(_)
+                    | WgpuRenderError::InvalidTarget(_)
+                    | WgpuRenderError::Validation(_)),
+                ) => {
+                    if matches!(error, WgpuRenderError::TargetsBusy)
+                        && let Some(waker) = &waker
+                    {
+                        waker.wake_by_ref();
+                    }
+                    return reject(MeshMaterialFailure2d::TextureBinding(*slot), error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let Some((buffer, offset)) = uniform else {
+            return reject(
+                MeshMaterialFailure2d::MissingUniform,
+                WgpuRenderError::Capacity("missing mesh material"),
+            );
+        };
         let group = self.uniforms.bind(
             ctx.device,
             &pipelines.layout,
@@ -249,7 +306,7 @@ impl NativeScene {
                 offset: u64::from(offset),
                 size: wgpu::BufferSize::new(binding.uniform_bytes().len() as u64),
             },
-            Vec::new(),
+            views,
             self.frame,
         );
         Ok(Some((pipelines.draw.clone(), group)))
@@ -259,13 +316,17 @@ impl NativeScene {
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         mesh: &ExtractedMesh2d,
-        (transforms, uniform): (&wgpu::Buffer, Option<(&wgpu::Buffer, u32)>),
+        (transforms, uniform, view_offset): (
+            &wgpu::Buffer,
+            Option<(&wgpu::Buffer, u32)>,
+            Option<u64>,
+        ),
         instance_index: u32,
         mesh_index: usize,
         lighting: &ViewLighting,
     ) -> Result<Draw, WgpuRenderError> {
+        let key = mesh.pipeline_key(ctx.target.format, lighting, self.skinning)?;
         let buffers = self.meshes.prepare(ctx, mesh, self.frame)?;
-        let key = mesh.pipeline_key(ctx.target.format, lighting);
         let (pipelines, material) = match self.mesh_material(ctx, mesh, key, uniform)? {
             Some((pipelines, group)) => (pipelines, Some(group)),
             None => (
@@ -281,19 +342,28 @@ impl NativeScene {
             SamplerDescriptor::LINEAR_CLAMP,
             self.frame,
         )?;
-        let view_binding = mesh
-            .palette
-            .as_deref()
-            .map(|palette| {
-                self.palettes.bind(
-                    ctx,
-                    self.pipelines.skin_layout(ctx.device),
-                    mesh.entity,
-                    palette,
-                    self.frame,
-                )
-            })
-            .transpose()?;
+        let view_binding =
+            mesh.palette
+                .as_deref()
+                .map(|palette| {
+                    let view =
+                        if material.is_some() {
+                            Some(uniform.map(|(buffer, _)| buffer).zip(view_offset).ok_or(
+                                WgpuRenderError::Capacity("missing skinned material view"),
+                            )?)
+                        } else {
+                            None
+                        };
+                    self.palettes.bind(
+                        ctx,
+                        self.pipelines.skin_layout(ctx.device, material.is_some()),
+                        mesh.entity,
+                        palette,
+                        view,
+                        self.frame,
+                    )
+                })
+                .transpose()?;
         let normal_map = (key.normal_mapped || key.flat_lit)
             .then(|| self.textures.normal_view(ctx, &mesh.normal))
             .transpose()?;

@@ -31,11 +31,12 @@ const FORWARD: &[(&str, bool); 3] = &[
     ("FORWARD_LIGHTING", true),
     ("SKINNED", false),
 ];
-const SKIN: &[(&str, bool)] = &[
+const SKIN: &[(&str, bool); 3] = &[
     ("NORMAL_LIGHTING", false),
     ("FORWARD_LIGHTING", false),
     ("SKINNED", true),
 ];
+const SKIN_FORWARD: &[(&str, bool); 3] = &[FORWARD[0], FORWARD[1], SKIN[2]];
 const SKIN_NORMAL: &[(&str, bool); 3] = &[
     ("NORMAL_LIGHTING", true),
     ("FORWARD_LIGHTING", false),
@@ -49,8 +50,30 @@ const fn stock(name: &'static str, entry: &'static str) -> BuiltinShader {
     }
 }
 
-const fn quad_features(base: &[(&'static str, bool); 3], stock: bool) -> [(&'static str, bool); 4] {
-    [base[0], base[1], base[2], ("STOCK_TEXTURE_ALPHA", stock)]
+const fn quad_features(base: &[(&'static str, bool); 3], stock: bool) -> [(&'static str, bool); 5] {
+    [
+        base[0],
+        base[1],
+        base[2],
+        ("STOCK_TEXTURE_ALPHA", stock),
+        ("DISPLACED", false),
+    ]
+}
+
+const fn displaced(base: &[(&'static str, bool); 3]) -> [(&'static str, bool); 5] {
+    let mut features = quad_features(base, false);
+    features[4].1 = true;
+    features
+}
+
+const fn displaced_base(
+    name: &'static str,
+    features: &'static [(&'static str, bool)],
+) -> BuiltinShader {
+    BuiltinShader {
+        hooks: &["material_fragment", "mesh_vertex_displace"],
+        ..material_base(name, features)
+    }
 }
 
 const FLAT_MATERIAL: BuiltinShader =
@@ -95,13 +118,25 @@ const SHADERS: &[BuiltinShader] = &[
     },
     FORWARD_MATERIAL,
     stock("MULTI_MESH_VERTEX", "render2d::multi_mesh_vertex"),
-    stock("MESH_VERTEX_2D", "render2d::mesh_vertex"),
+    material_base(
+        "SPRITE_QUAD_SKIN_NORMAL_MATERIAL",
+        &quad_features(SKIN_NORMAL, false),
+    ),
+    displaced_base("MESH_DISPLACED_MATERIAL", &displaced(FLAT)),
+    displaced_base("MESH_DISPLACED_FORWARD_MATERIAL", &displaced(FORWARD)),
+    displaced_base("SKIN_DISPLACED_MATERIAL", &displaced(SKIN)),
+    displaced_base("SKIN_DISPLACED_FORWARD_MATERIAL", &displaced(SKIN_FORWARD)),
+    displaced_base("SKIN_DISPLACED_NORMAL_MATERIAL", &displaced(SKIN_NORMAL)),
     BuiltinShader {
-        features: SKIN,
+        features: &quad_features(FLAT, true),
+        ..BuiltinShader::stock("MESH_VERTEX_2D", "render2d::mesh_vertex")
+    },
+    BuiltinShader {
+        features: &quad_features(SKIN, true),
         ..BuiltinShader::stock("SKIN_VERTEX_2D", "render2d::mesh_vertex")
     },
     BuiltinShader {
-        features: SKIN_NORMAL,
+        features: &quad_features(SKIN_NORMAL, true),
         ..BuiltinShader::stock("SKIN_NORMAL_VERTEX_2D", "render2d::mesh_vertex")
     },
     BuiltinShader {

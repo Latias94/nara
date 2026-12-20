@@ -71,6 +71,13 @@ impl RenderViewPass for SpriteTilePass {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
+        self.image_producers.clear();
+        self.image_producers.extend(
+            frames
+                .iter()
+                .map(|packet| packet.target().logical_id())
+                .filter(|target| matches!(target, RenderTarget::Image(_))),
+        );
         if let Some(native) = self.native.get_mut() {
             native.materials.retain(world, frames, complete, self.frame);
             native.tiles.prune_hidden(world);
@@ -306,7 +313,14 @@ impl RenderViewPass for SpriteTilePass {
                 batch.frame_images().for_each(&mut *read);
             }
         }
-        GeometryQueue::read_frame_images(world, frame, &batches, &mut canvas, read);
+        GeometryQueue::read_frame_images(
+            world,
+            frame,
+            &batches,
+            &mut canvas,
+            |image| self.image_producers.contains(&RenderTarget::Image(image)),
+            read,
+        );
         Ok(())
     }
 
@@ -332,7 +346,7 @@ impl RenderViewPass for SpriteTilePass {
         };
         let color = graph.next_version(base_color);
         let lighting = &self.view_lighting[graph.pipeline_view_index()];
-        self.stage_custom_pipelines(graph, view, lighting);
+        self.stage_custom_pipelines(graph, view, lighting)?;
         let mut shadows = Vec::new();
         if lighting.shadow_grid(view).is_some()
             && let Some(extent) = self.shadow_extent

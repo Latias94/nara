@@ -19,7 +19,7 @@ use nara_scene::{
 use nara_render_core::image::{ImageAsset, PreparedImageResource, PreparedImageSnapshot};
 use nara_render_data::TextureRef;
 
-use crate::mesh2d::{Mesh2d, Mesh2dSourceHydrationSet};
+use crate::mesh2d::{Mesh2d, Mesh2dMaterial, Mesh2dSourceHydrationSet};
 use crate::sprite::PainterOrder;
 
 use super::{NormalMapState, PreparedTexture2d};
@@ -38,6 +38,7 @@ pub(super) fn install(app: &mut nara_app::App) -> Result<(), nara_app::PluginErr
 #[derive(SystemParam)]
 struct DrawImageSources<'w, 's> {
     meshes: Query<'w, 's, &'static Mesh2d>,
+    materials: Query<'w, 's, &'static Mesh2dMaterial, With<Mesh2d>>,
     multi_meshes: Query<'w, 's, &'static MultiMesh2d>,
     skins: Query<'w, 's, &'static MeshSkin2d>,
     emitters: Query<'w, 's, &'static GpuParticleEmitter2d>,
@@ -58,6 +59,11 @@ fn request_draw_images(
         .meshes
         .iter()
         .filter_map(|mesh| mesh.texture.as_ref().and_then(image_slot));
+    let material_textures = sources
+        .materials
+        .iter()
+        .flat_map(|material| material.binding().textures().values())
+        .filter_map(image_slot);
     let multi_mesh_textures = sources.multi_meshes.iter().flat_map(|mesh| {
         [
             mesh.texture.as_ref().and_then(image_slot),
@@ -75,6 +81,7 @@ fn request_draw_images(
         .iter()
         .filter_map(|emitter| emitter.texture.as_ref());
     for slot in mesh_textures
+        .chain(material_textures)
         .chain(multi_mesh_textures)
         .chain(skin_normals)
         .chain(particle_textures)

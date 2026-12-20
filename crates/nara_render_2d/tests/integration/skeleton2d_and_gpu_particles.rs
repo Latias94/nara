@@ -1370,3 +1370,6 @@ fn gpu_particles_share_fractional_emission_and_time_across_raster_targets() {
     runner.renderer_mut().check_errors().unwrap();
     runner.finish().unwrap();
 }
+
+#[cfg(feature = "shader-reflect")]
+mod mesh_materials;

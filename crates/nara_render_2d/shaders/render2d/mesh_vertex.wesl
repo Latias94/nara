@@ -8,10 +8,14 @@ struct Joint2d {
 };
 
 @if(SKINNED)
-@group(2) @binding(0) var<storage, read> joints: array<Joint2d>;
+@group(2) @binding(1) var<storage, read> joints: array<Joint2d>;
 
-@vertex
-fn vs_main(
+@if(DISPLACED)
+fn mesh_vertex_displace(position: vec2f, uv: vec2f) -> vec2f {
+    return vec2f(0.0);
+}
+
+struct MeshInput {
     @location(0) position: vec2f,
     @location(1) uv: vec2f,
     @location(2) color: vec4f,
@@ -24,15 +28,22 @@ fn vs_main(
     @if(NORMAL_LIGHTING) @location(10) world_axes: vec4f,
     @if(NORMAL_LIGHTING) @location(11) normal_scale: f32,
     @if(NORMAL_LIGHTING) @location(12) normal_encoding: u32,
-) -> VertexOutput {
-    var local = position;
+};
+
+@if(!DISPLACED) @vertex
+fn vs_mesh(input: MeshInput) -> VertexOutput {
+    return project_mesh(input);
+}
+
+fn project_mesh(input: MeshInput) -> VertexOutput {
+    var local = input.position;
     @if(SKINNED) var row_x = vec3f(0.0);
     @if(SKINNED) var row_y = vec3f(0.0);
     @if(SKINNED) {
-        let normalized = weights / (((weights.x + weights.y) + weights.z) + weights.w);
+        let normalized = input.weights / (((input.weights.x + input.weights.y) + input.weights.z) + input.weights.w);
         for (var i = 0u; i < 4u; i += 1u) {
             if normalized[i] > 0.0 {
-                let joint = joints[joint_indices[i]];
+                let joint = joints[input.joint_indices[i]];
                 row_x += joint.x.xyz * normalized[i];
                 row_y += joint.y.xyz * normalized[i];
             }
@@ -40,22 +51,25 @@ fn vs_main(
         let axis_x = vec2f(row_x.x, row_y.x);
         let axis_y = vec2f(row_x.y, row_y.y);
         let translation = vec2f(row_x.z, row_y.z);
-        local = (axis_x * position.x + axis_y * position.y) + translation;
+        local = (axis_x * input.position.x + axis_y * input.position.y) + translation;
     }
+    // Skin in mesh space, apply the authored offset, then project. The tangent
+    // derivatives and conservative CPU bounds both follow the final position.
+    @if(DISPLACED) { local += mesh_vertex_displace(local, input.uv); }
     var output: VertexOutput;
-    output.position = vec4f(x * local.x + y * local.y + origin, 0.0, 1.0);
-    output.color = color * tint;
-    output.uv = uv;
+    output.position = vec4f(input.x * local.x + input.y * local.y + input.origin, 0.0, 1.0);
+    output.color = input.color * input.tint;
+    output.uv = input.uv;
     @if(NORMAL_LIGHTING) {
-        let world = mat2x2f(world_axes.xy, world_axes.zw);
+        let world = mat2x2f(input.world_axes.xy, input.world_axes.zw);
         let fallback = tangent_frame(
             world * vec2f(row_x.x, row_y.x),
             world * vec2f(row_x.y, row_y.y),
             vec3f(1.0, 0.0, 1.0),
         );
         output.tangent_position = world * local;
-        output.normal_basis = vec4f(fallback, normal_scale);
-        output.normal_encoding = normal_encoding;
+        output.normal_basis = vec4f(fallback, input.normal_scale);
+        output.normal_encoding = input.normal_encoding;
         output.normal_uv_bounds = vec4f(0.0, 0.0, 1.0, 1.0);
     }
     return output;

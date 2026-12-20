@@ -189,8 +189,8 @@ pub use components3d::{
 };
 pub use layers::RenderLayers;
 pub use lighting2d::{
-    InvalidOccluderPolygon, LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d,
-    OccluderPolygon2d, PointLight2d, SpotLight2d, Unlit2d,
+    DirectionalLight2d, InvalidOccluderPolygon, LightOccluder2d, LightOccluderShape2d,
+    LightShadow2d, Lighting2d, OccluderPolygon2d, PointLight2d, SpotLight2d, Unlit2d,
 };
 pub use lighting3d::{
     AreaLight3d, AreaLightRect3d, CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion,
@@ -238,6 +238,7 @@ macro_rules! render_components {
             Pickable2d,
             Pickable3d,
             PointLight2d,
+            DirectionalLight2d,
             SpotLight2d,
             Lighting2d,
             LightOccluder2d,
@@ -501,6 +502,24 @@ mod tests {
             assert_eq!(schema.version, ComponentSchemaVersion(1));
             assert!(schemas.contains(&schema));
         }
+    }
+
+    #[test]
+    fn directional_light_is_builtin_and_registered_by_render_data_plugin() {
+        let schema = super::DirectionalLight2d::type_schema().unwrap();
+        assert!(
+            super::builtin_render_data_schemas()
+                .unwrap()
+                .contains(&schema)
+        );
+        let mut app = App::new();
+        app.add_plugins((ComponentRegistryPlugin, super::RenderDataPlugin))
+            .unwrap();
+        let registry = nara_reflect::component_registry(app.world()).unwrap();
+        assert_eq!(
+            registry.get(super::DirectionalLight2d::COMPONENT_ID),
+            Some(&schema)
+        );
     }
 
     #[test]

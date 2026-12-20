@@ -8,8 +8,12 @@ use nara_ecs::{
 use nara_render_core::runtime_integration::RenderExtractSet;
 use nara_render_data::{MeshSkin2d, Pickable2d, RenderLayers, Unlit2d};
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
+use std::sync::Arc;
 
-use crate::sprite_render::{NormalMapState, PreparedTexture2d, subtrees::SubtreeAssets};
+use crate::sprite_render::{
+    NormalMapState, PreparedMaterial2d, PreparedTexture2d, capture_material,
+    subtrees::SubtreeAssets,
+};
 
 use super::{
     Mesh2d, Mesh2dAsset, Mesh2dMaterial,
@@ -24,6 +28,7 @@ pub(crate) struct ExtractedMesh2d {
     pub(crate) entity: Entity,
     pub(crate) instance: Mesh2d,
     pub(crate) material: Option<Mesh2dMaterial>,
+    pub(crate) capture: Option<Arc<PreparedMaterial2d>>,
     pub(crate) geometry: Mesh2dAsset,
     pub(crate) revision: AssetSlotRevision,
     pub(crate) image: Option<PreparedTexture2d>,
@@ -35,6 +40,16 @@ pub(crate) struct ExtractedMesh2d {
     pub(crate) palette: Option<SkinPalette>,
     pub(crate) normal: NormalMapState,
     pub(crate) normal_scale: f32,
+}
+
+impl ExtractedMesh2d {
+    pub(crate) fn textures(&self) -> impl Iterator<Item = &PreparedTexture2d> {
+        self.image.iter().chain(
+            self.capture
+                .iter()
+                .flat_map(|capture| capture.textures.iter().map(|(_, image)| image)),
+        )
+    }
 }
 
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
@@ -92,13 +107,19 @@ fn extract(
                     (images.normal(skin.normal_map.as_ref()), skin.normal_scale)
                 });
             let mut instance = mesh.clone();
-            if let Some(material) = material.filter(|_| palette.is_none()) {
+            if let Some(material) = material {
                 instance.alpha_mode = material.binding().generation().declaration().alpha_mode();
             }
             Some(ExtractedMesh2d {
                 entity,
                 instance,
                 material: material.cloned(),
+                capture: material.and_then(|material| {
+                    capture_material(material.binding().clone(), |texture| {
+                        images.texture(Some(texture)).flatten()
+                    })
+                    .ok()
+                }),
                 geometry,
                 revision: meshes.slot_revision(mesh.mesh),
                 image,

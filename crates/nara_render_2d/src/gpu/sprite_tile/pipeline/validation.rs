@@ -41,7 +41,8 @@ pub(super) fn validate_device(
     draw: super::DrawPipelineKey,
 ) -> Result<(), WgpuRenderError> {
     let normal_mapped = draw.normal_mapped || draw.flat_lit;
-    let mesh = u64::from(draw.projection == super::Projection::Mesh);
+    let skinned = u64::from(draw.projection == super::Projection::SkinnedMesh);
+    let mesh = u64::from(draw.projection == super::Projection::Mesh) + skinned;
     let uniform = u64::from(declaration.parameters().byte_size()).max(VIEW_UNIFORM_BYTES);
     let max_binding = declaration
         .textures()
@@ -74,6 +75,11 @@ pub(super) fn validate_device(
             u64::from(limits.max_bind_groups),
         ),
         (
+            "max_vertex_buffers",
+            1 + mesh,
+            u64::from(limits.max_vertex_buffers),
+        ),
+        (
             "max_bind_groups_plus_vertex_buffers",
             4 + extra + mesh,
             u64::from(limits.max_bind_groups_plus_vertex_buffers),
@@ -90,7 +96,7 @@ pub(super) fn validate_device(
         ),
         (
             "max_storage_buffers_per_shader_stage",
-            2 * extra,
+            (2 * extra).max(skinned),
             u64::from(limits.max_storage_buffers_per_shader_stage),
         ),
     ] {

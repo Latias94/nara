@@ -13,8 +13,8 @@ use nara_render_core::{ExtractedView, ViewMapping2d};
 #[cfg(feature = "wgpu")]
 use nara_render_core::{RenderTarget, RenderViewId};
 pub use nara_render_data::{
-    InvalidOccluderPolygon, LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d,
-    PointLight2d, SpotLight2d, Unlit2d,
+    DirectionalLight2d, InvalidOccluderPolygon, LightOccluder2d, LightOccluderShape2d,
+    LightShadow2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d,
 };
 use nara_render_data::{ParallaxLayer2d, RenderLayers};
 #[cfg(test)]
@@ -31,6 +31,9 @@ pub use tilemap::TilemapOccluder2d;
 /// Two 16-lane Z groups write disjoint words with no workgroup storage.
 /// The 1,024 local lights occupy 48 KiB in a separate storage binding.
 pub const MAX_LIGHTS_2D: usize = 1_024;
+/// Each view keeps the brightest directional lights by peak radiance, breaking ties by
+/// ascending entity ID. Their uniform array is independent of the local light bitsets.
+pub const MAX_DIRECTIONAL_LIGHTS_2D: usize = 8;
 // CPU contours rasterize into the fixed-size shadow field before GPU dispatch.
 pub(crate) const MAX_LIGHT_OCCLUDERS: usize = 1_024;
 #[cfg(test)]
@@ -58,10 +61,11 @@ impl LightingBudgetCount2d {
     }
 }
 
-/// Point and spot lights compete for the same slots. Occluders have a separate budget and
-/// compete only if their bounds overlap a selected light's influence.
+/// Point and spot lights share local slots. Directional lights have their own budget.
+/// Occluders compete only within the selected shadow casters' influence.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LightingStats2d {
+    pub directional_lights: LightingBudgetCount2d,
     pub point_lights: LightingBudgetCount2d,
     pub spot_lights: LightingBudgetCount2d,
     pub occluders: LightingBudgetCount2d,
@@ -70,7 +74,8 @@ pub struct LightingStats2d {
 impl LightingStats2d {
     #[must_use]
     pub const fn has_overflow(self) -> bool {
-        self.point_lights.dropped() != 0
+        self.directional_lights.dropped() != 0
+            || self.point_lights.dropped() != 0
             || self.spot_lights.dropped() != 0
             || self.occluders.dropped() != 0
     }
@@ -211,6 +216,34 @@ fn capture_occluder(
         .then_some(ExtractedLightOccluder2d::rect(min, max))
 }
 
+/// Parallel illumination with a normalized world-space direction of ray travel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExtractedDirectionalLight2d {
+    pub direction: Vec2,
+    pub radiance: Vec3,
+    pub elevation: f32,
+    pub shadow_distance: f32,
+    pub angular_radius: f32,
+    pub casts_shadows: bool,
+}
+
+fn capture_directional(
+    light: &DirectionalLight2d,
+    transform: &GlobalTransform2d,
+) -> Option<ExtractedDirectionalLight2d> {
+    let direction = light.world_direction(transform)?;
+    let radiance =
+        (nonnegative_rgb(light.color)? * light.intensity).min(Vec3::splat(MAX_HDR_CHANNEL));
+    (radiance != Vec3::ZERO).then_some(ExtractedDirectionalLight2d {
+        direction,
+        radiance,
+        elevation: light.elevation,
+        shadow_distance: light.shadow_distance,
+        angular_radius: light.angular_radius,
+        casts_shadows: light.casts_shadows && light.shadow_distance > 0.0,
+    })
+}
+
 /// A point light captured in world space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExtractedPointLight2d {
@@ -291,6 +324,7 @@ pub struct LightingSnapshot2d(Arc<LightingData>);
 #[derive(Debug)]
 struct LightingData {
     ambient: Vec3,
+    directional_lights: Vec<ExtractedDirectionalLight2d>,
     point_lights: Vec<ExtractedPointLight2d>,
     spot_lights: Vec<ExtractedSpotLight2d>,
     occluders: Vec<ExtractedLightOccluder2d>,
@@ -303,6 +337,11 @@ impl LightingSnapshot2d {
     #[must_use]
     pub fn ambient(&self) -> Vec3 {
         self.0.ambient
+    }
+
+    #[must_use]
+    pub fn directional_lights(&self) -> &[ExtractedDirectionalLight2d] {
+        &self.0.directional_lights
     }
 
     #[must_use]
@@ -355,6 +394,7 @@ pub fn capture_view_lighting_2d(world: &World, view: &ExtractedView) -> Option<L
 pub(crate) struct LightingSources {
     ambient: Vec3,
     lights: Vec<LightSource<LocalLight>>,
+    directional: Vec<LightSource<ExtractedDirectionalLight2d>>,
     occluders: Vec<LightSource<ExtractedLightOccluder2d>>,
     has_parallax: bool,
     #[cfg(feature = "wgpu")]
@@ -487,7 +527,19 @@ impl LightingSources {
                 light,
             ));
         }
-        if lights.is_empty() && ambient == Vec3::ONE {
+        let mut directional_lights = Vec::new();
+        for source in self
+            .directional
+            .iter()
+            .filter(|source| layers.intersects(source.layers))
+        {
+            stats.directional_lights.submitted += 1;
+            if directional_lights.len() < MAX_DIRECTIONAL_LIGHTS_2D {
+                directional_lights.push(source.value);
+            }
+        }
+        stats.directional_lights.applied = directional_lights.len();
+        if lights.is_empty() && directional_lights.is_empty() && ambient == Vec3::ONE {
             return None;
         }
 
@@ -499,9 +551,15 @@ impl LightingSources {
         let view_bounds = mapping.and_then(|mapping| view_world_bounds(mapping, 0.0));
         let shadow_bounds = mapping.and_then(|mapping| view_world_bounds(mapping, SHADOW_OVERSCAN));
         let mut blockers = Vec::new();
-        if lights
+        let sweeps: Vec<_> = directional_lights
             .iter()
-            .any(|(_, light)| light.influence().shadow.casts_shadows)
+            .filter(|light| light.casts_shadows)
+            .map(|light| directional_shadow_region(mapping, *light))
+            .collect();
+        if !sweeps.is_empty()
+            || lights
+                .iter()
+                .any(|(_, light)| light.influence().shadow.casts_shadows)
         {
             for source in self
                 .occluders
@@ -522,18 +580,22 @@ impl LightingSources {
                 let blocker = source.value.translated(min, max);
                 // Visible lights sort first, so the first overlapping shadow caster also
                 // tells us whether the blocker can affect a receiver in this view.
-                let Some((((offscreen_light, _, _), _, _), _)) =
+                let offscreen_light = if sweeps.iter().any(|overlaps| overlaps(min, max)) {
+                    false
+                } else if let Some((((offscreen, _, _), _, _), _)) =
                     lights.iter().find(|(_, light)| {
                         let light = light.influence();
                         light.shadow.casts_shadows && blocker.overlaps_light(light)
                     })
-                else {
+                {
+                    *offscreen
+                } else {
                     continue;
                 };
                 let offscreen_blocker = view_bounds.is_some_and(|bounds| !overlaps(bounds));
                 stats.occluders.submitted += 1;
                 blockers.push((
-                    (*offscreen_light, offscreen_blocker, source.entity.to_bits()),
+                    (offscreen_light, offscreen_blocker, source.entity.to_bits()),
                     blocker,
                 ));
                 // Bound temporary storage even in a heavily over-budget city. Partition
@@ -559,6 +621,7 @@ impl LightingSources {
         stats.occluders.applied = blockers.len();
         Some(LightingSnapshot2d(Arc::new(LightingData {
             ambient,
+            directional_lights,
             point_lights,
             spot_lights,
             occluders: blockers.into_iter().map(|(_, blocker)| blocker).collect(),
@@ -578,6 +641,7 @@ type SourceQuery<C> = (
 
 #[derive(Default)]
 struct LightingExtractor2d {
+    directional: Option<QueryState<SourceQuery<DirectionalLight2d>>>,
     points: Option<QueryState<SourceQuery<PointLight2d>>>,
     spots: Option<QueryState<SourceQuery<SpotLight2d>>>,
     blockers: Option<QueryState<SourceQuery<LightOccluder2d>>>,
@@ -608,9 +672,26 @@ impl LightingExtractor2d {
                     .map(|light| LocalLight::Spot(light).with_shadow(world.get(entity)))
             },
         ));
-        let occluders = if !lights
-            .iter()
-            .any(|light| light.value.influence().shadow.casts_shadows)
+        let mut directional = capture_with_layers(
+            &mut self.directional,
+            world,
+            |sun, layers| {
+                sun.render_layers
+                    .intersection(layers.unwrap_or(RenderLayers::ALL))
+            },
+            |_, light, transform| capture_directional(light, transform),
+        );
+        directional.sort_unstable_by(|a, b| {
+            b.value
+                .radiance
+                .max_element()
+                .total_cmp(&a.value.radiance.max_element())
+                .then_with(|| a.entity.to_bits().cmp(&b.entity.to_bits()))
+        });
+        let occluders = if !directional.iter().any(|source| source.value.casts_shadows)
+            && !lights
+                .iter()
+                .any(|light| light.value.influence().shadow.casts_shadows)
         {
             Vec::new()
         } else {
@@ -632,7 +713,8 @@ impl LightingExtractor2d {
         };
         LightingSources {
             ambient,
-            has_parallax: !lights.is_empty() && self.has_parallax(world),
+            has_parallax: (!lights.is_empty() || !occluders.is_empty()) && self.has_parallax(world),
+            directional,
             lights,
             occluders,
             #[cfg(feature = "wgpu")]
@@ -662,6 +744,20 @@ fn capture_sources<C: Component, T>(
     world: &World,
     capture: impl Fn(Entity, &C, &GlobalTransform2d) -> Option<T>,
 ) -> Vec<LightSource<T>> {
+    capture_with_layers(
+        query,
+        world,
+        |_, layers| layers.unwrap_or_default(),
+        capture,
+    )
+}
+
+fn capture_with_layers<C: Component, T>(
+    query: &mut Option<QueryState<SourceQuery<C>>>,
+    world: &World,
+    layers: impl Fn(&C, Option<RenderLayers>) -> RenderLayers,
+    capture: impl Fn(Entity, &C, &GlobalTransform2d) -> Option<T>,
+) -> Vec<LightSource<T>> {
     let query = if let Some(query) = query {
         query.update_archetypes(world);
         query
@@ -676,12 +772,13 @@ fn capture_sources<C: Component, T>(
             if !visibility.get() {
                 return None;
             }
+            let layers = layers(component, world.get::<RenderLayers>(entity).copied());
+            if layers == RenderLayers::NONE {
+                return None;
+            }
             Some(LightSource {
                 entity,
-                layers: world
-                    .get::<RenderLayers>(entity)
-                    .copied()
-                    .unwrap_or_default(),
+                layers,
                 value: capture(entity, component, transform)?,
             })
         })
@@ -695,6 +792,52 @@ pub(crate) fn view_world_bounds(mapping: ViewMapping2d, overscan: f32) -> Option
         (matrix.x_axis.truncate().abs() + matrix.y_axis.truncate().abs()) * (1.0 + 2.0 * overscan);
     let (min, max) = (center - half_extent, center + half_extent);
     (min.is_finite() && max.is_finite() && min.cmplt(max).all()).then_some((min, max))
+}
+
+// Project the swept viewport and blocker onto their edge normals. The far end
+// expands by the penumbra radius. Without a view all receivers are eligible.
+fn directional_shadow_region(
+    mapping: Option<ViewMapping2d>,
+    light: ExtractedDirectionalLight2d,
+) -> impl Fn(Vec2, Vec2) -> bool {
+    let intervals = mapping.map(|mapping| {
+        let matrix = mapping.clip_to_world_matrix();
+        let center = matrix.z_axis.truncate().as_dvec2();
+        let x = matrix.x_axis.truncate().as_dvec2();
+        let y = matrix.y_axis.truncate().as_dvec2();
+        let direction = light.direction.as_dvec2();
+        let distance = f64::from(light.shadow_distance);
+        let radius = distance * f64::from(light.angular_radius.tan());
+        [
+            Vec2::X.as_dvec2(),
+            Vec2::Y.as_dvec2(),
+            x.perp(),
+            y.perp(),
+            direction.perp(),
+        ]
+        .map(|axis| {
+            let start = center.dot(axis);
+            let half = x.dot(axis).abs() + y.dot(axis).abs();
+            let end = start - direction.dot(axis) * distance;
+            let padding = radius * axis.length();
+            (
+                axis,
+                start.min(end - padding) - half,
+                start.max(end + padding) + half,
+            )
+        })
+    });
+    move |min, max| {
+        intervals.as_ref().is_none_or(|axes| {
+            let center = (min.as_dvec2() + max.as_dvec2()) * 0.5;
+            let half = (max.as_dvec2() - min.as_dvec2()) * 0.5;
+            axes.iter().all(|&(axis, lo, hi)| {
+                let mid = center.dot(axis);
+                let span = half.dot(axis.abs());
+                mid + span >= lo && mid - span <= hi
+            })
+        })
+    }
 }
 
 fn light_rank(mapping: ViewMapping2d, light: ExtractedPointLight2d) -> (bool, f64, f32) {
