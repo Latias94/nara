@@ -534,7 +534,7 @@ impl EditorViewport {
     }
 
     pub fn pick_3d(&self, point: PanelPoint) -> Option<EntityUuid> {
-        if self.mode != ViewportMode::ThreeD || self.view_mode_3d().is_game_camera() {
+        if self.view_mode_3d().is_game_camera() {
             return None;
         }
         let frame = self

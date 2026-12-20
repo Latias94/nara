@@ -174,6 +174,11 @@ impl EditorViewport {
                 return;
             };
             TileStroke::begin_auto(&mut ws.documents, id, self.brush, tileset, erase)
+        } else if let Some(tileset) = self
+            .brush_map(ws.session())
+            .and_then(|(_, map)| ws.preview_assets().tilesets.get(&map.tileset).cloned())
+        {
+            TileStroke::begin_with_tileset(&mut ws.documents, id, self.brush, tileset, erase)
         } else {
             let count = self.tile_count(ws);
             TileStroke::begin_with_erase(&mut ws.documents, id, self.brush, count, erase)

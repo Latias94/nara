@@ -565,7 +565,18 @@ fn game_camera_blocks_viewport_drag_drop_without_mutating_scene_or_history() {
             let input = SurfaceFrameInput::new(ui.root, ViewportMetrics::new([960., 340.]), 1., 0.);
             ui.step_with_app(ASSETS, input, &mut editor.text, &mut editor.app)
                 .unwrap();
-            let start = center(ui, labeled(ui, path));
+            let tile_label = ui
+                .store
+                .find_path("nara.assets.tiles")
+                .and_then(|p| ui.store.get(p))
+                .and_then(UiValue::as_list)
+                .and_then(|rows| rows.first())
+                .and_then(UiValue::as_object)
+                .and_then(|row| row.get("label"))
+                .and_then(UiValue::as_str)
+                .expect("filtered asset tile")
+                .to_owned();
+            let start = center(ui, labeled(ui, &tile_label));
             let mid = [start[0] + 16., start[1]];
             for event in [press(start), motion(start, mid)] {
                 dispatch_pane(&mut editor.app, ui, &mut editor.text, ASSETS, input, event);
@@ -589,6 +600,11 @@ fn game_camera_blocks_viewport_drag_drop_without_mutating_scene_or_history() {
                     end,
                     Default::default(),
                 );
+                let raw_event = match phase {
+                    PointerPhase::Move(_) => Some(motion(end, end)),
+                    PointerPhase::Up(_) => Some(release(end)),
+                    _ => None,
+                };
                 if matches!(phase, PointerPhase::Move(_)) {
                     editor
                         .app
@@ -600,7 +616,7 @@ fn game_camera_blocks_viewport_drag_drop_without_mutating_scene_or_history() {
                     &mut editor.app,
                     &mut ClipboardService::default(),
                     (HostWindowId::PRIMARY, SCENE),
-                    None,
+                    raw_event.as_ref(),
                     &mut response,
                     &mut editor.text,
                 );
@@ -682,11 +698,13 @@ fn game_camera_blocks_viewport_drag_drop_without_mutating_scene_or_history() {
             &editor.scene.tree,
             editor.app.viewport_node,
         );
-        let _ = drop_on_viewport(&mut editor, "relay-robot.glb");
+        let preview_in_studio = drop_on_viewport(&mut editor, "relay-robot.glb");
         let ws = editor.workspace();
         assert_eq!(
             ws.session().document().scene().entities.len(),
-            before_count + 1
+            before_count + 1,
+            "preview_in_studio={preview_in_studio}, console={:?}",
+            ws.console.entries()
         );
         assert_eq!(ws.documents.undo_status(doc).depth, before_undo.depth + 1);
     })

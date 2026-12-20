@@ -1,7 +1,11 @@
 use nara_app::App;
-use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+use nara_asset::image::ImageAsset;
+#[cfg(feature = "shader-reflect")]
+use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
 use nara_core::{Color, Mat4, Vec3, ViewportRect};
-use nara_render_3d::{MaterialBindingError, RENDER_3D_CORE_PLUGIN_ID, prelude::*};
+#[cfg(feature = "shader-reflect")]
+use nara_render_3d::MaterialBindingError;
+use nara_render_3d::{RENDER_3D_CORE_PLUGIN_ID, prelude::*};
 use nara_render_core::{RenderTarget, viewport_clip_to_physical};
 
 #[test]
