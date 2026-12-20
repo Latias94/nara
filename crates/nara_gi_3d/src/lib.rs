@@ -27,11 +27,13 @@ const ID: PluginId = PluginId::new("nara.gi.3d");
 pub enum GiDebugViewMode {
     #[default]
     Off = 0,
-    /// Blue environment coverage, green screen hits, red emissive proxies, amber fallback.
+    /// Blend red emissive proxies with green screen contributions, using the stronger
+    /// of probe screen coverage and direct bounce. Blue environment or amber fallback
+    /// fills the remaining fraction.
     SourceAttribution = 1,
     /// Resolved probe irradiance without screen-space composition.
     ProbeIrradiance = 2,
-    /// Highlight the fraction without a screen hit, proxy or environment probe.
+    /// Show the residual fraction in amber where no environment covers it.
     FallbackOnly = 3,
 }
 

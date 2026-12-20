@@ -73,8 +73,10 @@ Usage:
 
 --bench reports offscreen GPU-equivalent throughput from median GPU timestamps.
 --bench and --verify accept --json-report FILE and repeatable --ab-disable LIST.
-  Choose clouds,water,shadows,post. Water includes planar reflections and retains
-  terrain hydrology. Post disables TAA, bloom, DoF, grading, painterly and ink.
+  Choose clouds,water,reflection,shadows,tree-shadows,post. Use reflection to keep
+  water surfaces or water to remove surfaces and reflections while retaining
+  hydrology. Use tree-shadows to disable only tree casters. Post disables TAA,
+  bloom, DoF, grading, painterly and ink.
   For A/B runs keep the adapter, backend, quality, resolution, shot and frame
   count fixed. Leave dynamic resolution off. Intervals include the GPU wait.
 --dyn-res adapts the benchmark image or interactive planar reflection to frame time.

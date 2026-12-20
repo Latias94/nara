@@ -112,8 +112,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     var result = vec4f(max(screen.rgb, probes * view.settings.z), screen.a);
     let mode = view.settings.w;
     if mode == 1.0 || mode == 3.0 {
-        let screen_hit = any(screen.rgb > vec3f(0.0));
-        let weights = select(probes.rg, vec2f(0.0, 1.0), screen_hit);
+        // Direct and probe screen estimates overlap. Keep the stronger one and
+        // preserve the proxy share even when direct bounce is bright.
+        let peak = max(0.0, max(screen.r, max(screen.g, screen.b)));
+        let direct_screen = peak / (peak + 0.05);
+        let proxy_w = clamp(probes.r, 0.0, 1.0);
+        let screen_w = max(clamp(probes.g, 0.0, 1.0), direct_screen);
+        let weights = vec2f(proxy_w, screen_w) / max(1.0, proxy_w + screen_w);
         let remaining = clamp(1.0 - weights.x - weights.y, 0.0, 1.0);
         let environment = environment_at(point);
         let fallback = vec3f(1.0, 0.45, 0.0);

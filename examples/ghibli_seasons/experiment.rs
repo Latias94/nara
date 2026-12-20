@@ -66,7 +66,9 @@ pub fn parse(args: Vec<OsString>, quality: &mut ShowcaseQuality) -> DemoResult<E
             match token.trim() {
                 "clouds" => quality.skip_clouds = true,
                 "water" => quality.skip_water = true,
+                "reflection" => quality.skip_reflection = true,
                 "shadows" => quality.skip_shadows = true,
+                "tree-shadows" => quality.skip_tree_shadows = true,
                 "post" => quality.skip_post = true,
                 other => return Err(format!("unknown --ab-disable target {other:?}").into()),
             }
@@ -147,6 +149,22 @@ mod tests {
         assert!(
             matches!(verify.mode(Options::default(), |_,_| unreachable!()), Some(Mode::Verify { output_dir: Some(dir) }) if dir == std::path::Path::new("shots"))
         );
+    }
+
+    #[test]
+    fn narrow_ablations_keep_water_and_scene_shadows() -> DemoResult<()> {
+        let mut skipped = ShowcaseQuality::default();
+        skipped.apply_skip("tree-shadows,reflection")?;
+        assert_eq!(skipped.ablations(), ["tree-shadows", "reflection"]);
+        for mode in ["--bench", "--verify"] {
+            let mut quality = ShowcaseQuality::default();
+            flags(
+                &format!("{mode} --ab-disable reflection,tree-shadows"),
+                &mut quality,
+            )?;
+            assert_eq!(quality.ablations(), skipped.ablations());
+        }
+        Ok(())
     }
 
     #[test]

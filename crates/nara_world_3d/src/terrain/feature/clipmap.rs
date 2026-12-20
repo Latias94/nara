@@ -1,5 +1,52 @@
 use super::*;
 
+#[derive(PartialEq, Eq)]
+struct TileCamera {
+    origin: [u32; 3],
+    clip: [u32; 16],
+}
+
+// Each view has a fixed visibility mask and immutable indexed surfaces for this
+// extraction. Cache an entire pass, including misses, with one lookup per camera.
+#[derive(Default)]
+pub(super) struct TileCache {
+    passes: Vec<(TileCamera, Range<usize>)>,
+    visible: Vec<(usize, VisibleTiles)>,
+}
+
+impl TileCache {
+    pub(super) fn get(
+        &mut self,
+        surfaces: &[crate::gpu::Surface<Arc<Terrain3d>>],
+        mask: &nara_render_3d::ViewVisibility,
+        origin: Vec3,
+        clip: Mat4,
+    ) -> &[(usize, VisibleTiles)] {
+        let camera = TileCamera {
+            origin: origin.to_array().map(f32::to_bits),
+            clip: clip.to_cols_array().map(f32::to_bits),
+        };
+        if let Some((_, range)) = self.passes.iter().find(|(key, _)| *key == camera) {
+            return &self.visible[range.clone()];
+        }
+        let start = self.visible.len();
+        let frustum = SurfaceFrustum::relative(clip, origin);
+        for (index, surface) in surfaces.iter().enumerate() {
+            if !mask.sees(surface.entity, surface.component.settings.render_layers) {
+                continue;
+            }
+            let eye = surface.local_eye(origin);
+            if eye.into_iter().all(f64::is_finite)
+                && let Some(tiles) = visible_tiles(surface, eye, frustum.as_ref())
+            {
+                self.visible.push((index, tiles));
+            }
+        }
+        self.passes.push((camera, start..self.visible.len()));
+        &self.visible[start..]
+    }
+}
+
 pub(super) fn terrain_bounds(surface: &crate::gpu::Surface<Arc<Terrain3d>>) -> Option<Aabb3d> {
     let terrain = &surface.component;
     let field = &terrain.heightfield;
@@ -106,6 +153,49 @@ impl TerrainDraw {
         }
         calls
     }
+}
+
+#[test]
+fn tile_cache_reuses_exact_passes_and_retires_with_target() {
+    use nara_core::ViewMapping3d;
+    use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+
+    let mut world = World::new();
+    let frame = crate::gpu::test_frame([(
+        world.spawn_empty().id(),
+        ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+    )]);
+    let id = frame.views()[0].id;
+    for height in [0.0, 0.5] {
+        world.spawn((
+            Terrain3d::new(
+                crate::Heightfield3dAsset::flat(5, 5, Vec2::splat(4.0), height).unwrap(),
+            ),
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+    }
+    let mut feature = TerrainFeature3d::default();
+    feature.extract(&world, &[&frame]);
+    let pass = |origin, clip| feature.cascade_stability(id, origin, clip);
+    let first = pass(Vec3::ZERO, Mat4::IDENTITY);
+    assert!(matches!(first, ShadowStability::Stable { .. }));
+    assert_eq!(first, pass(Vec3::ZERO, Mat4::IDENTITY));
+    {
+        let views = feature.views.lock().unwrap();
+        assert_eq!(views[&id].tiles.passes.len(), 1);
+        assert_eq!(views[&id].tiles.visible.len(), 2);
+    }
+    let shifted = Mat4::from_translation(Vec3::X * 100.0);
+    assert_eq!(pass(Vec3::ZERO, shifted), ShadowStability::Inactive);
+    assert_eq!(pass(Vec3::ZERO, shifted), ShadowStability::Inactive);
+    assert_eq!(
+        pass(Vec3::Z * 100.0, Mat4::IDENTITY),
+        ShadowStability::Inactive
+    );
+    assert_eq!(feature.views.lock().unwrap()[&id].tiles.passes.len(), 3);
+    feature.finish_target(&frame, false);
+    assert!(feature.views.lock().unwrap().is_empty());
 }
 
 #[test]

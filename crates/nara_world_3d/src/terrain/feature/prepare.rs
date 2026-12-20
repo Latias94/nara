@@ -69,26 +69,14 @@ impl TerrainFeature3d {
         let Some(mask) = self.extraction.view_layers.get(&view.view.id) else {
             return Ok(());
         };
-        let frustum =
-            SurfaceFrustum::relative(view.raster_relative_world_to_clip, view.raster_origin());
-        let mut surfaces = self
-            .extraction
-            .surfaces
-            .iter()
-            .enumerate()
-            .filter_map(|(index, surface)| {
-                if !mask.sees(surface.entity, surface.component.settings.render_layers) {
-                    return None;
-                }
-                let local_eye = surface.local_eye(view.raster_origin());
-                if !local_eye.into_iter().all(f64::is_finite) {
-                    return None;
-                }
-                let tiles = visible_tiles(surface, local_eye, frustum.as_ref())?;
-                Some((index, surface, tiles))
-            })
-            .peekable();
-        if surfaces.peek().is_none() {
+        let views = self.views.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let surfaces = views.entry(view.view.id).or_default().tiles.get(
+            &self.extraction.surfaces,
+            mask,
+            view.raster_origin(),
+            view.raster_relative_world_to_clip,
+        );
+        if surfaces.is_empty() {
             return Ok(());
         }
         let state = self
@@ -111,7 +99,9 @@ impl TerrainFeature3d {
             view.view_proj,
             board.get::<nara_render_3d::ProjectedLightMask>().copied(),
         );
-        for (index, surface, tiles) in surfaces {
+        for (index, tiles) in surfaces {
+            let index = *index;
+            let surface = &self.extraction.surfaces[index];
             let (textures, texture_masks) = state
                 .textures
                 .views(gpu, shade.then_some(&self.textures[index]))?;
@@ -119,7 +109,7 @@ impl TerrainFeature3d {
                 view,
                 view_uniform,
                 surface,
-                &tiles,
+                tiles,
                 texture_masks,
                 origin,
                 accumulation,

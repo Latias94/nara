@@ -317,7 +317,7 @@ impl AccumulationGpu {
         &mut self,
         gpu: &mut SubmissionPassContext<'_>,
         height: Option<&HeightFrame>,
-        frame: Option<AccumulationFrame>,
+        frame: Option<&mut AccumulationFrame>,
         sources: &[Source],
         snapshots: &mut HashMap<GpuAllocationId, AccumulationFrame>,
     ) -> Result<(), WgpuRenderError> {
@@ -445,7 +445,7 @@ impl AccumulationGpu {
     fn record_coverage(
         &mut self,
         gpu: &mut SubmissionPassContext<'_>,
-        frame: AccumulationFrame,
+        frame: &mut AccumulationFrame,
         sources: &[Source],
         height: Option<(&HeightFrame, (GpuAllocationId, wgpu::TextureView))>,
         snapshots: &mut HashMap<GpuAllocationId, AccumulationFrame>,
@@ -462,7 +462,7 @@ impl AccumulationGpu {
         let height_frame = height.as_ref().map(|(frame, _)| *frame);
         let generation = previous.map_or(0, |field| field.generation) as u32;
         let params = AccumulationParams::new(
-            frame,
+            *frame,
             snapshot,
             height_frame,
             sources.len() as u32,
@@ -530,7 +530,9 @@ impl AccumulationGpu {
             self.scope.key(WorldFieldShared::ACCUMULATION),
             &DIRTY_CASCADES[..layers as usize],
         )?;
-        record_snapshot(snapshots, id, frame);
+        frame.full_snow = params.full_snow(height_frame);
+        frame.snow_revision = params.snow_revision(frame, snapshot);
+        record_snapshot(snapshots, id, *frame);
         Ok(())
     }
 }
@@ -545,6 +547,42 @@ fn record_snapshot(
 }
 
 impl AccumulationParams {
+    // Instant accumulation takes max(history, target). A unit target everywhere
+    // therefore writes exactly 1 even with stochastic rounding. Include fallback
+    // terrain and conservatively bound height samples by the full vertical span.
+    fn full_snow(&self, height: Option<&HeightFrame>) -> bool {
+        let lowest = height.map_or(self.terrain[3], |height| {
+            self.terrain[3].min(self.terrain[1] - height.params.world_grid[2])
+        });
+        self.rise[0] == 0.0
+            && self.targets[0] >= 1.0
+            && self.climate[0] <= -1.0
+            && self.counts[1] == 0
+            && (height.is_none() || self.terrain[0] == 0.0)
+            && lowest - self.terrain[2] >= 30.0
+    }
+
+    fn snow_revision(&self, frame: &AccumulationFrame, previous: Option<AccumulationFrame>) -> u64 {
+        // accumulate() integrates the old red channel even when the target drops to zero.
+        // A paused non-instant channel only reprojects history. Other channels never lift terrain.
+        let paused = self.climate[3] == 0.0;
+        let deposits =
+            self.targets[0] > 0.0 && self.climate[0] < 4.0 && (!paused || self.rise[0] == 0.0);
+        if !deposits && previous.is_none_or(|old| old.snow_revision == 0) {
+            return 0;
+        }
+        if let Some(old) = previous
+            && old.metadata == frame.metadata
+            && old.settings.resolution == frame.settings.resolution
+            && ((paused && !deposits) || (old.full_snow && frame.full_snow))
+        {
+            return old.snow_revision;
+        }
+        // Weather alone cannot prove convergence. Heat, tracks and stochastic half
+        // rounding can still change individual texels under a constant snow target.
+        frame.snow_revision
+    }
+
     fn new(
         frame: AccumulationFrame,
         previous: Option<AccumulationFrame>,
@@ -669,6 +707,8 @@ fn zero_rise_and_absolute_fallback_height_are_encoded_in_shader_parameters() {
         basis,
         environment: Default::default(),
         clock: Default::default(),
+        snow_revision: 1,
+        full_snow: false,
     };
     let params = AccumulationParams::new(frame, None, None, 0, 0);
     assert_eq!(params.rise, [0.0, 0.2, 0.0, 0.1]);
@@ -679,6 +719,51 @@ fn zero_rise_and_absolute_fallback_height_are_encoded_in_shader_parameters() {
 #[cfg(test)]
 mod scope_tests {
     use super::*;
+
+    #[test]
+    fn snow_revision_distinguishes_clear_frozen_and_melting_history() {
+        let settings = crate::SurfaceAccumulation3d::default();
+        let mut frame = AccumulationFrame {
+            entity: nara_ecs::Entity::PLACEHOLDER,
+            settings,
+            metadata: super::super::cascade_bounds(
+                settings,
+                [0.0; 3],
+                nara_render_data::RenderLayers::DEFAULT,
+            ),
+            basis: [0.0; 3],
+            environment: Default::default(),
+            clock: Default::default(),
+            snow_revision: 2,
+            full_snow: false,
+        };
+        let mut params = AccumulationParams::new(frame, None, None, 0, 0);
+        params.climate = [-5.0, 0.0, 0.0, 1.0];
+        params.targets = [0.0, 1.0, 1.0, 1.0];
+        assert_eq!(params.snow_revision(&frame, None), 0);
+        let mut old = frame;
+        old.snow_revision = 1;
+        assert_eq!(params.snow_revision(&frame, Some(old)), 2);
+        params.targets[0] = 1.0;
+        assert_eq!(params.snow_revision(&frame, None), 2);
+        params.climate[3] = 0.0;
+        assert_eq!(params.snow_revision(&frame, Some(old)), 1);
+        frame.metadata.cascades[0].min_xz[0] += 1.0;
+        assert_eq!(params.snow_revision(&frame, Some(old)), 2);
+
+        params.climate[3] = 1.0;
+        params.rise[0] = 0.0;
+        params.terrain[2] = -80.0;
+        frame.full_snow = params.full_snow(None);
+        assert!(frame.full_snow);
+        old = frame;
+        old.snow_revision = 1;
+        assert_eq!(params.snow_revision(&frame, Some(old)), 1);
+        params.counts[1] = 1;
+        frame.full_snow = params.full_snow(None);
+        assert_eq!(params.snow_revision(&frame, Some(old)), 2);
+    }
+
     #[test]
     fn dual_scope_ping_pong_preserves_both_histories_across_failed_submission() {
         use nara_render_3d::RenderFeature3d;

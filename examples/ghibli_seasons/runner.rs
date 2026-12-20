@@ -327,7 +327,7 @@ pub fn run_bench(bench: Benchmark, report: Option<&Path>) -> DemoResult<()> {
     let mut peaks = [0; 5];
     let mut samples = Samples::default();
     let mut measured_extent = extent;
-    for _ in 0..frames {
+    for index in 0..frames {
         let output = if quality.dyn_res {
             while resize_warmup > 0 {
                 runner.warm_up_again(resize_warmup);
@@ -362,6 +362,9 @@ pub fn run_bench(bench: Benchmark, report: Option<&Path>) -> DemoResult<()> {
         for ((total, peak), count) in totals.iter_mut().zip(&mut peaks).zip(counts) {
             *total += count;
             *peak = (*peak).max(count);
+        }
+        if index + 1 == frames && std::env::var("NARA_RENDER_STATS").as_deref() == Ok("1") {
+            print_frame_stats(&mut runner, &output);
         }
     }
     let timing = runner.timing_summary();
@@ -427,6 +430,54 @@ pub fn run_bench(bench: Benchmark, report: Option<&Path>) -> DemoResult<()> {
     }
     .emit(report)?;
     Ok(())
+}
+
+fn print_frame_stats(runner: &mut OffscreenRunner, output: &RenderFrameOutput) {
+    use nara::{
+        render_core::{RenderFrameTarget, ViewPipelineId},
+        render3d::Gpu3dPass,
+    };
+
+    if let Some((_, Some(passes))) = runner
+        .renderer()
+        .gpu_timings_for_submission(output.report.ticket.ticket())
+    {
+        for scope in passes.scopes().flat() {
+            if matches!(scope.kind, nara::GpuScopeKind::Pass(_))
+                && let Some(duration) = scope.gpu_duration
+            {
+                println!(
+                    "last_frame target={:?} pass={} gpu_ms={:.3}",
+                    scope.target,
+                    scope.label,
+                    duration.as_secs_f64() * 1000.0
+                );
+            }
+        }
+    }
+    let Some(pass) = runner
+        .renderer_mut()
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+    else {
+        return;
+    };
+    for (image, _) in &output.images {
+        let Some(packet) = output
+            .report
+            .presented_packet(RenderFrameTarget::Image(*image))
+        else {
+            continue;
+        };
+        for view in packet.views() {
+            if let Some(stats) = pass.cascade_stats(view.id) {
+                println!(
+                    "last_frame target={:?} view={:?} {stats:?}",
+                    view.target, view.id
+                );
+            }
+        }
+    }
 }
 
 fn adaptive_step(
@@ -634,18 +685,25 @@ fn capture(
 
 fn verify_reflection(runner: &OffscreenRunner, output: &RenderFrameOutput) -> DemoResult<()> {
     let world = runner.runtime().world();
-    if world.resource::<ShowcaseQuality>().skip_water {
-        if world
+    let quality = world.resource::<ShowcaseQuality>();
+    if quality.skip_water || quality.skip_reflection {
+        let rig = world
             .try_query::<&WaterPlanarReflectionRig3d>()
-            .is_some_and(|mut rigs| rigs.iter(world).next().is_some())
-            || world
-                .try_query::<&Water3d>()
-                .is_some_and(|mut ponds| ponds.iter(world).next().is_some())
-            || world
-                .try_query::<&River3d>()
-                .is_some_and(|mut rivers| rivers.iter(world).any(|river| !river.hydrology_only))
-        {
-            return Err("water ablation left a surface or reflection rig active".into());
+            .is_some_and(|mut rigs| rigs.iter(world).next().is_some());
+        let pond = world
+            .try_query::<&Water3d>()
+            .is_some_and(|mut ponds| ponds.iter(world).next().is_some());
+        if quality.skip_water {
+            if rig
+                || pond
+                || world
+                    .try_query::<&River3d>()
+                    .is_some_and(|mut rivers| rivers.iter(world).any(|river| !river.hydrology_only))
+            {
+                return Err("water ablation left a surface or reflection rig active".into());
+            }
+        } else if rig || !pond {
+            return Err("reflection ablation requires a pond without a reflection rig".into());
         }
         return Ok(());
     }
@@ -687,7 +745,11 @@ fn verify_finite_reflection(
     let texture = reflection
         .native_texture()
         .ok_or("reflection texture expired")?;
-    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    let mut encoder = gpu
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ghibli reflection verification"),
+        });
     let readback = TextureReadback::record(gpu, &mut encoder, texture)?;
     gpu.submit([encoder.finish()], std::slice::from_ref(reflection))?;
     let timeout = submission_timeout(

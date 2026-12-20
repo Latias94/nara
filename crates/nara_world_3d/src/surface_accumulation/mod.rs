@@ -2,7 +2,10 @@ mod gpu;
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Once},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use nara_app::{VirtualTime, diagnostics::emit_diagnostic_to_tracing};
@@ -36,6 +39,21 @@ use self::gpu::{AccumulationGpu, HeightParams, Source};
 
 const FALLBACK_HEIGHT: f64 = 0.0;
 
+// Planning can precede pre-visibility recording. Only recording knows which
+// history allocation committed, so publish the final snow revision through it.
+#[derive(Clone, Default)]
+pub(crate) struct SnowRevision(Arc<AtomicU64>);
+
+impl SnowRevision {
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set(&self, revision: u64) {
+        self.0.store(revision, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AccumulationFrame {
     entity: Entity,
@@ -44,6 +62,8 @@ struct AccumulationFrame {
     basis: [f64; 3],
     environment: EnvironmentFrame3d,
     clock: VirtualTime,
+    snow_revision: u64,
+    full_snow: bool,
 }
 
 struct HeightFrame {
@@ -84,6 +104,7 @@ pub struct SurfaceAccumulationFeature3d {
 #[derive(Default)]
 struct SurfaceScope {
     consumers: Vec<(RenderViewId, ViewVisibility)>,
+    snow: SnowRevision,
     accumulation: Option<AccumulationFrame>,
     height: Option<HeightFrame>,
     sources: Vec<Source>,
@@ -101,6 +122,7 @@ impl SurfaceAccumulationFeature3d {
 struct CoverageHistory {
     world: Option<WorldId>,
     epoch: Option<GpuEpoch>,
+    next_revision: u64,
     // The renderer selects the committed allocation after its submission ticket settles.
     snapshots: HashMap<GpuAllocationId, AccumulationFrame>,
 }
@@ -226,6 +248,9 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                     clock.delta_seconds(),
                     &mut field.sources,
                 );
+                // Reserve a distinct revision even for a retried or discarded submission.
+                self.history.next_revision = self.history.next_revision.wrapping_add(1).max(1);
+                field.snow.set(self.history.next_revision);
                 field.accumulation = Some(AccumulationFrame {
                     entity,
                     settings,
@@ -233,6 +258,8 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                     basis,
                     environment,
                     clock,
+                    snow_revision: self.history.next_revision,
+                    full_snow: false,
                 });
             }
         }
@@ -251,6 +278,7 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                 );
                 if local {
                     metadata.insert(frame.settings);
+                    metadata.insert(field.snow.clone());
                 }
             }
             if let Some(height) = &field.height {
@@ -312,10 +340,13 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
             field.gpu.as_mut().unwrap().record(
                 gpu,
                 field.height.as_ref(),
-                field.accumulation,
+                field.accumulation.as_mut(),
                 &field.sources,
                 &mut self.history.snapshots,
             )?;
+            if let Some(frame) = field.accumulation {
+                field.snow.set(frame.snow_revision);
+            }
         }
         Ok(())
     }
