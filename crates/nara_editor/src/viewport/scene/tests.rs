@@ -1452,3 +1452,556 @@ fn configured_obj_scope_matches_cook_texture_override_slots() {
     );
     assert_eq!(assets.surfaces.images.len(), 1);
 }
+
+#[test]
+fn audit2d_preview_mirrors_sprite_orientation_and_normal_strength() {
+    let id = entity_id(311);
+    let mut row = sprite_entity(id, 2, None);
+    let mut source = row.typed::<SpriteSource>().unwrap().unwrap();
+    source.flip_x = true;
+    source.flip_y = true;
+    source.normal_scale = 0.375;
+    row.set(&source).unwrap();
+    let mut scene = PreviewScene::new().unwrap();
+    scene.set_document(&document(vec![row]), None).unwrap();
+    let sprite = scene.world().get::<Sprite>(scene.entities[&id]).unwrap();
+    assert_eq!(
+        (sprite.flip_x, sprite.flip_y, sprite.normal_scale),
+        (source.flip_x, source.flip_y, source.normal_scale)
+    );
+}
+
+#[test]
+fn audit2d_preview_keeps_slice_and_blend_before_image_residency() {
+    use nara_render_2d::material::{AlphaMode, BlendMode};
+    use nara_render_2d::sprite::{NineSlice, SpriteScaleMode};
+
+    let id = entity_id(312);
+    let mut row = sprite_entity(id, 3, None);
+    let mut source = row.typed::<SpriteSource>().unwrap().unwrap();
+    source.slice = Some(nara_core::Vec4::new(1.0, 2.0, 3.0, 4.0));
+    source.additive = true;
+    row.set(&source).unwrap();
+    let mut scene = PreviewScene::new().unwrap();
+    scene.set_document(&document(vec![row]), None).unwrap();
+    let sprite = scene.world().get::<Sprite>(scene.entities[&id]).unwrap();
+    assert_eq!(
+        (sprite.scale_mode, sprite.material.alpha_mode),
+        (
+            SpriteScaleMode::Sliced(NineSlice::new(1.0, 2.0, 3.0, 4.0)),
+            AlphaMode::Blend(BlendMode::Additive),
+        )
+    );
+}
+
+#[test]
+fn audit2d_preview_installs_authored_point_light() {
+    let id = entity_id(313);
+    let mut row = SceneEntity::new(id, "Lamp");
+    let light = nara_render_data::PointLight2d::default().with_radius(37.0);
+    row.set(&Transform2d::from_xy(4.0, 5.0)).unwrap();
+    row.set(&light).unwrap();
+    let mut scene = PreviewScene::new().unwrap();
+    scene.set_document(&document(vec![row]), None).unwrap();
+    assert_eq!(
+        scene.world().get::<nara_render_data::PointLight2d>(scene.entities[&id]),
+        Some(&light)
+    );
+}
+
+#[test]
+fn incremental_and_full_preview_sync_preserve_sprite_flip_slice_blend_and_normal_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let albedo = asset_id(320);
+    let normal = asset_id(321);
+    write_image(root, "assets/albedo.png", albedo, PNG);
+    let normal_path = root.join("assets/normal.png");
+    fs::write(&normal_path, PNG).unwrap();
+    fs::write(
+        root.join("assets/normal.png.meta"),
+        format!(
+            r#"AssetMeta(id:"{normal}",importer:"nara.image",settings:(srgb:false,normal_map:true))"#
+        ),
+    )
+    .unwrap();
+    let source = DirAssetSource::new(root).unwrap();
+    let db = scan(root);
+
+    let id = entity_id(320);
+    let mut row = sprite_entity(id, 4, Some(albedo));
+    let mut sprite_src = row.typed::<SpriteSource>().unwrap().unwrap();
+    sprite_src.flip_x = false;
+    sprite_src.flip_y = true;
+    sprite_src.normal_map = Some(AssetProductRef::primary(normal));
+    sprite_src.normal_scale = 0.625;
+    sprite_src.slice = Some(nara_core::Vec4::new(2.0, 4.0, 6.0, 8.0));
+    sprite_src.additive = true;
+    row.set(&sprite_src).unwrap();
+
+    let mut doc = document(vec![row]);
+    let assets = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
+    assert!(assets.errors.is_empty(), "{:?}", assets.errors);
+
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    let initial_rebuilds = scene.full_rebuilds;
+    let entity = scene.entities[&id];
+    let normal_handle = scene.images[&normal].handle;
+    let installed = scene.world().get::<Sprite>(entity).unwrap();
+    assert_eq!(
+        (
+            installed.flip_x,
+            installed.flip_y,
+            installed.normal_map,
+            installed.normal_scale,
+            installed.scale_mode,
+            installed.material.alpha_mode,
+        ),
+        (
+            false,
+            true,
+            Some(normal_handle),
+            0.625,
+            SpriteScaleMode::Sliced(NineSlice::new(2.0, 4.0, 6.0, 8.0)),
+            AlphaMode::Blend(BlendMode::Additive),
+        )
+    );
+
+    sprite_src.flip_x = true;
+    sprite_src.flip_y = false;
+    sprite_src.normal_scale = 1.75;
+    sprite_src.slice = None;
+    sprite_src.additive = false;
+    doc.entities[0].set(&sprite_src).unwrap();
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                updated: vec![id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.full_rebuilds, initial_rebuilds);
+    let updated = scene.world().get::<Sprite>(entity).unwrap();
+    assert_eq!(
+        (
+            updated.flip_x,
+            updated.flip_y,
+            updated.normal_map,
+            updated.normal_scale,
+            updated.scale_mode,
+            updated.material.alpha_mode,
+        ),
+        (
+            true,
+            false,
+            Some(normal_handle),
+            1.75,
+            SpriteScaleMode::Stretch,
+            AlphaMode::Blend(BlendMode::Straight),
+        )
+    );
+}
+
+#[test]
+fn preview_2d_lighting_updates_removes_and_surfaces_support_manifest() {
+    use nara_editor_core::viewport::Preview2dSupportLevel;
+    use nara_reflect::ComponentTypeId;
+    use nara_render_2d::lighting::capture_lighting_2d;
+    use nara_render_data::ParticleEmitter2d;
+
+    let [lamp_id, blocker_id, fx_id] = [330, 331, 332].map(entity_id);
+    let mut lamp = SceneEntity::new(lamp_id, "Lamp");
+    let initial_point = PointLight2d::default().with_radius(48.0).with_intensity(1.5);
+    let spot = SpotLight2d::default().with_radius(72.0);
+    let shadow = LightShadow2d::default().with_source_radius(3.0);
+    let ambient = Lighting2d {
+        ambient: Color::rgb(0.25, 0.3, 0.4),
+    };
+    lamp.set(&Transform2d::from_xy(10.0, 12.0)).unwrap();
+    lamp.set(&initial_point).unwrap();
+    lamp.set(&spot).unwrap();
+    lamp.set(&shadow).unwrap();
+    lamp.set(&ambient).unwrap();
+
+    let mut blocker = SceneEntity::new(blocker_id, "Wall");
+    let occluder = LightOccluder2d::rect(Vec2::new(24.0, 8.0));
+    let polygon = LightOccluderShape2d::polygon(vec![
+        Vec2::new(-12.0, -4.0),
+        Vec2::new(12.0, -4.0),
+        Vec2::new(0.0, 8.0),
+    ])
+    .unwrap();
+    blocker.set(&Transform2d::from_xy(20.0, 12.0)).unwrap();
+    blocker.set(&occluder).unwrap();
+    blocker.set(&polygon).unwrap();
+    blocker.set(&Unlit2d).unwrap();
+
+    let mut fx = SceneEntity::new(fx_id, "Sparks");
+    fx.set(&Transform2d::IDENTITY).unwrap();
+    fx.set(&ParticleEmitter2d::default()).unwrap();
+
+    let mut doc = document(vec![lamp, blocker, fx]);
+    let assets = PreviewAssets::default();
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    let initial_rebuilds = scene.full_rebuilds;
+
+    let lamp_entity = scene.entities[&lamp_id];
+    let blocker_entity = scene.entities[&blocker_id];
+    assert_eq!(
+        scene.world().get::<PointLight2d>(lamp_entity),
+        Some(&initial_point)
+    );
+    assert_eq!(scene.world().get::<SpotLight2d>(lamp_entity), Some(&spot));
+    assert_eq!(
+        scene.world().get::<LightShadow2d>(lamp_entity),
+        Some(&shadow)
+    );
+    assert_eq!(
+        scene.world().get::<Lighting2d>(scene.camera),
+        Some(&ambient)
+    );
+    assert_eq!(
+        scene.world().get::<LightOccluder2d>(blocker_entity),
+        Some(&occluder)
+    );
+    assert_eq!(
+        scene.world().get::<LightOccluderShape2d>(blocker_entity),
+        Some(&polygon)
+    );
+    assert_eq!(scene.world().get::<Unlit2d>(blocker_entity), Some(&Unlit2d));
+
+    let captured = capture_lighting_2d(scene.world()).expect("2D lighting snapshot");
+    assert_eq!(captured.point_lights().len(), 1);
+    assert_eq!(captured.point_lights()[0].radius, 48.0);
+    assert_eq!(captured.spot_lights().len(), 1);
+    assert_eq!(captured.occluders().len(), 1);
+
+    let report = scene.support_2d();
+    assert!(report.has_unsupported());
+    assert_eq!(report.unsupported.len(), 1);
+    assert_eq!(
+        report.unsupported[0].component_id,
+        ParticleEmitter2d::COMPONENT_ID
+    );
+    assert_eq!(report.unsupported[0].entity_ids, vec![fx_id]);
+    assert_eq!(
+        report.unsupported[0].support,
+        Preview2dSupportLevel::PlayOnly
+    );
+
+    // Incremental radius update updates preview ECS and extracted lighting without full rebuild.
+    let resized = initial_point.with_radius(112.0);
+    doc.entities[0].set(&resized).unwrap();
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                updated: vec![lamp_id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.full_rebuilds, initial_rebuilds);
+    assert_eq!(
+        scene.world().get::<PointLight2d>(lamp_entity),
+        Some(&resized)
+    );
+    let resized_capture = capture_lighting_2d(scene.world()).expect("resized lighting snapshot");
+    assert_eq!(resized_capture.point_lights()[0].radius, 112.0);
+
+    // Hiding the entity with Lighting2d clears the preview camera ambient; unhiding restores it.
+    assert!(!scene.sync_hidden(&[lamp_id].into()).unwrap());
+    assert_eq!(scene.world().get::<Lighting2d>(scene.camera), None);
+    assert!(!scene.sync_hidden(&Default::default()).unwrap());
+    assert_eq!(
+        scene.world().get::<Lighting2d>(scene.camera),
+        Some(&ambient)
+    );
+
+    // Undo / removal cleans up components and restores camera ambient + support report.
+    doc.entities[0]
+        .components
+        .remove(&ComponentTypeId::new(PointLight2d::COMPONENT_ID));
+    doc.entities[0]
+        .components
+        .remove(&ComponentTypeId::new(Lighting2d::COMPONENT_ID));
+    doc.entities[1]
+        .components
+        .remove(&ComponentTypeId::new(LightOccluderShape2d::COMPONENT_ID));
+    doc.entities[1]
+        .components
+        .remove(&ComponentTypeId::new(LightOccluder2d::COMPONENT_ID));
+    doc.entities.pop();
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                updated: vec![lamp_id, blocker_id],
+                removed: vec![fx_id],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.world().get::<PointLight2d>(lamp_entity), None);
+    assert_eq!(scene.world().get::<Lighting2d>(scene.camera), None);
+    assert_eq!(scene.world().get::<LightOccluder2d>(blocker_entity), None);
+    assert_eq!(
+        scene.world().get::<LightOccluderShape2d>(blocker_entity),
+        None
+    );
+    assert!(!scene.support_2d().has_unsupported());
+}
+
+#[test]
+fn ktx2_preview_decodes_and_retains_last_valid_with_diagnostic_on_corrupt_edit() {
+    use crate::viewport::assets::encode_test_ktx2;
+    use nara_asset::image::{
+        ImageColorSpace, ImageExtent, ImageFormat, encode_rgba8_to_mobile_mip,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rgba_id = asset_id(340);
+    let etc2_id = asset_id(341);
+
+    let rgba_pixels = [200u8, 120, 40, 255].repeat(16);
+    let rgba_ktx2 = encode_test_ktx2(ImageExtent::new(4, 4), 43, &[&rgba_pixels]);
+    let etc2_blocks = encode_rgba8_to_mobile_mip(
+        ImageFormat::Etc2Rgba8UnormSrgb,
+        ImageExtent::new(4, 4),
+        &rgba_pixels,
+    )
+    .unwrap();
+    let etc2_ktx2 = encode_test_ktx2(ImageExtent::new(4, 4), 152, &[&etc2_blocks]);
+
+    write_image(root, "assets/albedo.ktx2", rgba_id, &rgba_ktx2);
+    write_image(root, "assets/mobile.ktx2", etc2_id, &etc2_ktx2);
+    let source = DirAssetSource::new(root).unwrap();
+    let db = scan(root);
+
+    let [e1, e2] = [entity_id(340), entity_id(341)];
+    let doc = document(vec![
+        sprite_entity(e1, 0, Some(rgba_id)),
+        sprite_entity(e2, 1, Some(etc2_id)),
+    ]);
+
+    let valid = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
+    assert!(valid.errors.is_empty(), "{:?}", valid.errors);
+    assert_eq!(valid.images[&rgba_id].format(), ImageFormat::Rgba8);
+    assert_eq!(valid.images[&rgba_id].color_space(), ImageColorSpace::Srgb);
+    assert_eq!(valid.images[&rgba_id].pixels(), rgba_pixels.as_slice());
+    assert_eq!(
+        valid.images[&etc2_id].format(),
+        ImageFormat::Etc2Rgba8UnormSrgb
+    );
+    let original_hash = valid.images[&rgba_id].content_hash();
+
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&valid)).unwrap();
+    let handle = scene.images[&rgba_id].handle;
+    assert_eq!(
+        scene
+            .world()
+            .get::<Sprite>(scene.entities[&e1])
+            .unwrap()
+            .material
+            .texture,
+        Some(nara_asset::TextureRef::Image(
+            nara_asset::AssetSlot::Handle(handle)
+        ))
+    );
+
+    // Corrupting the KTX2 retains the last valid preview image and records a structured diagnostic.
+    fs::write(root.join("assets/albedo.ktx2"), b"corrupt ktx2 bytes").unwrap();
+    let degraded = PreviewAssets::load(&doc, &source, &db, &valid).unwrap();
+    assert!(matches!(
+        degraded.diagnostics().next(),
+        Some(ViewportError::DecodeKtx2(details)) if details.path == "assets/albedo.ktx2"
+    ));
+    assert_eq!(degraded.images[&rgba_id].content_hash(), original_hash);
+    assert_eq!(degraded.images[&rgba_id].pixels(), rgba_pixels.as_slice());
+    scene.install_document(&doc, Some(&degraded)).unwrap();
+    assert_eq!(scene.images[&rgba_id].handle, handle);
+
+    // First-load corrupt KTX2 records a diagnostic and installs the sprite without crashing.
+    let cold_corrupt = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
+    assert!(matches!(
+        cold_corrupt.diagnostics().next(),
+        Some(ViewportError::DecodeKtx2(details)) if details.path == "assets/albedo.ktx2"
+    ));
+    assert!(!cold_corrupt.images.contains_key(&rgba_id));
+    let mut cold_scene = PreviewScene::new().unwrap();
+    cold_scene
+        .install_document(&doc, Some(&cold_corrupt))
+        .unwrap();
+    assert!(
+        cold_scene
+            .world()
+            .get::<Sprite>(cold_scene.entities[&e1])
+            .unwrap()
+            .material
+            .texture
+            .is_none()
+    );
+}
+
+#[test]
+fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
+    use crate::viewport::assets::encode_test_ktx2;
+    use nara_asset::image::ImageExtent;
+    use nara_reflect::PackedU16;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let atlas_id = asset_id(350);
+    let native_id = asset_id(351);
+    let tiled_id = asset_id(352);
+    let ldtk_id = asset_id(353);
+
+    // Shared 32x16 KTX2 atlas (2 columns x 1 row of 16x16 tiles) proving image+tileset interoperability.
+    let atlas_rgba = [90u8, 180, 110, 255].repeat(32 * 16);
+    let atlas_ktx2 = encode_test_ktx2(ImageExtent::new(32, 16), 43, &[&atlas_rgba]);
+    write_image(root, "assets/atlas.ktx2", atlas_id, &atlas_ktx2);
+
+    fs::create_dir_all(root.join("assets/sets")).unwrap();
+    fs::create_dir_all(root.join("assets/maps")).unwrap();
+    fs::write(
+        root.join("assets/sets/ground.tileset.ron"),
+        format!(
+            r#"TileSet(
+    image: "{atlas_id}",
+    layout: (tile_size: (16.0, 16.0), columns: 2, rows: 1),
+    sampler: (min_filter: nearest, mag_filter: nearest, mipmap_filter: nearest, address_mode_u: clamp_to_edge, address_mode_v: clamp_to_edge),
+    tiles: [(), ()],
+)"#
+        ),
+    )
+    .unwrap();
+    write_sidecar(
+        root,
+        "assets/sets/ground.tileset.ron",
+        native_id,
+        nara_asset::TILESET_IMPORTER,
+    );
+
+    let tiled_json = r#"{
+        "orientation": "orthogonal",
+        "infinite": false,
+        "width": 2,
+        "height": 1,
+        "tilewidth": 16,
+        "tileheight": 16,
+        "tilesets": [{
+            "firstgid": 1,
+            "name": "ground",
+            "image": "../atlas.ktx2",
+            "tilewidth": 16,
+            "tileheight": 16,
+            "columns": 2,
+            "tilecount": 2,
+            "imagewidth": 32,
+            "imageheight": 16
+        }],
+        "layers": [{
+            "id": 1,
+            "name": "floor",
+            "type": "tilelayer",
+            "data": [1, 2]
+        }]
+    }"#;
+    fs::write(root.join("assets/maps/room.tmj"), tiled_json).unwrap();
+    write_sidecar(
+        root,
+        "assets/maps/room.tmj",
+        tiled_id,
+        nara_asset::TILED_IMPORTER,
+    );
+
+    let ldtk_json = r#"{
+        "defs": {
+            "tilesets": [{
+                "uid": 1,
+                "identifier": "ground",
+                "relPath": "../atlas.ktx2",
+                "tileGridSize": 16,
+                "pxWid": 32,
+                "pxHei": 16,
+                "padding": 0,
+                "spacing": 0
+            }]
+        },
+        "levels": []
+    }"#;
+    fs::write(root.join("assets/maps/world.ldtk"), ldtk_json).unwrap();
+    write_sidecar(
+        root,
+        "assets/maps/world.ldtk",
+        ldtk_id,
+        nara_asset::LDTK_IMPORTER,
+    );
+
+    let map_row = |id: EntityUuid, tileset: AssetId| {
+        let mut row = SceneEntity::new(id, "Map");
+        row.set(&Transform2d::IDENTITY).unwrap();
+        row.set(&TilemapSource {
+            tileset,
+            tile_size: Vec2::splat(16.0),
+            width: 2,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            layer: 0,
+            cells: PackedU16(vec![1, 2]),
+        })
+        .unwrap();
+        row
+    };
+    let [e_native, e_tiled, e_ldtk] = [351, 352, 353].map(entity_id);
+    let doc = document(vec![
+        map_row(e_native, native_id),
+        map_row(e_tiled, tiled_id),
+        map_row(e_ldtk, ldtk_id),
+    ]);
+    let source = DirAssetSource::new(root).unwrap();
+    let db = scan(root);
+
+    let assets = PreviewAssets::load(&doc, &source, &db, &PreviewAssets::default()).unwrap();
+    assert!(assets.errors.is_empty(), "{:?}", assets.errors);
+    assert_eq!(assets.tilesets[&native_id], assets.tilesets[&tiled_id]);
+    assert_eq!(assets.tilesets[&tiled_id], assets.tilesets[&ldtk_id]);
+
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    for entity_uuid in [e_native, e_tiled, e_ldtk] {
+        let tilemap = scene
+            .world()
+            .get::<Tilemap>(scene.entities[&entity_uuid])
+            .expect("hydrated preview tilemap");
+        assert!(tilemap.tileset.is_some());
+    }
+
+    // Corrupting the Tiled map keeps the last valid cached tileset and surfaces a diagnostic.
+    fs::write(root.join("assets/maps/room.tmj"), b"{broken json").unwrap();
+    let degraded = PreviewAssets::load(&doc, &source, &db, &assets).unwrap();
+    assert!(matches!(
+        degraded.diagnostics().next(),
+        Some(ViewportError::Tilemap(message)) if message.contains("room.tmj")
+    ));
+    assert_eq!(degraded.tilesets[&tiled_id], assets.tilesets[&tiled_id]);
+    scene.install_document(&doc, Some(&degraded)).unwrap();
+    assert!(
+        scene
+            .world()
+            .get::<Tilemap>(scene.entities[&e_tiled])
+            .expect("retained preview tilemap")
+            .tileset
+            .is_some()
+    );
+}

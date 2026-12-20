@@ -9,7 +9,6 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use nara_asset::image::{ImageAsset, ImageColorSpace};
 use nara_core::{AssetId, fs::SafeDir, vfs::VfsPath};
 use nara_editor_core::{AssetThumbnail, AssetThumbnailEntry, AssetThumbnailRequest, EditorProject};
 
@@ -38,12 +37,15 @@ pub(super) struct ThumbJob {
 impl ThumbJob {
     fn render(self) -> Option<AssetThumbnailEntry> {
         let assets = SafeDir::open_root(&self.root).ok()?;
-        let decode = |bytes: &[u8]| {
-            ImageAsset::from_png(bytes, ImageColorSpace::Srgb).map_err(std::io::Error::other)
-        };
         let request = self.request;
+        let decode_path = |path: &str, bytes: &[u8]| {
+            crate::viewport::assets::decode_thumbnail_image(path, bytes)
+        };
         match self.preview {
-            Preview::Image => request.decode_in(&assets, decode),
+            Preview::Image => {
+                let path = request.path().to_owned();
+                request.decode_in(&assets, |bytes| decode_path(&path, bytes))
+            }
             Preview::Material => {
                 request.render_in(&assets, 0, None, |bytes, _| AssetThumbnail::material(bytes))
             }
@@ -52,8 +54,10 @@ impl ThumbJob {
             }),
             Preview::Flipbook(atlas) => {
                 let path = atlas.as_ref().map(VfsPath::as_str);
-                request.render_in(&assets, 0, path, |bytes, png| {
-                    let image = png.and_then(|data| decode(data).ok());
+                request.render_in(&assets, 0, path, |bytes, img| {
+                    let image = path
+                        .zip(img)
+                        .and_then(|(atlas_path, data)| decode_path(atlas_path, data).ok());
                     AssetThumbnail::flipbook(bytes, image.as_ref())
                 })
             }

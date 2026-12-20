@@ -160,7 +160,7 @@ impl Workspace {
         if let Some(asset) = &image
             && !crate::viewport::assets::supports_image(asset.hint.as_str())
         {
-            self.warn("Placement requires a PNG image. KTX2 preview is unavailable.");
+            self.warn("Placement requires a supported preview image (.png or .ktx2).");
             return None;
         }
         let result = (|| -> Result<_> {

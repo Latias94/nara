@@ -5,10 +5,15 @@
 
 mod gizmo;
 mod picking;
+mod preview_support;
 #[cfg(test)]
 mod tests;
 mod tile_brush;
 mod transform;
+pub use preview_support::{
+    Preview2dCapability, Preview2dSupportLevel, Preview2dSupportReport,
+    Preview2dUnsupportedEntry, preview_2d_capabilities, preview_2d_capability,
+};
 pub use tile_brush::{
     TileBrushMode, TileBrushState, TileGrid, TileStroke, autotile_mask, selected_tilemap,
 };

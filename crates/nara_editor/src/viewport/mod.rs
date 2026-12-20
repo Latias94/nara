@@ -54,7 +54,7 @@ pub enum ViewportError {
     },
     #[error(transparent)]
     Geometry(#[from] nara_render_data::geometry::MeshBuilderError),
-    #[error("Unsupported image preview for {0}. KTX2 placement is unavailable. Use PNG.")]
+    #[error("Unsupported image preview for {0}. Supported formats: PNG, KTX2.")]
     UnsupportedImage(String),
     #[error(transparent)]
     Document(#[from] SceneDocumentError),
@@ -75,7 +75,7 @@ pub enum ViewportError {
     },
     #[error("preview source '{path}' exceeds its {limit}-byte size limit")]
     SourceTooLarge { path: String, limit: u64 },
-    #[error("could not read preview PNG '{path}': {source}")]
+    #[error("could not read preview image '{path}': {source}")]
     ReadImage {
         path: String,
         #[source]
@@ -83,6 +83,8 @@ pub enum ViewportError {
     },
     #[error(transparent)]
     DecodeImage(Box<ViewportImageDecodeError>),
+    #[error(transparent)]
+    DecodeKtx2(Box<ViewportKtx2DecodeError>),
     #[error("preview {importer} asset {id} is missing or has the wrong importer")]
     MaterialSource { id: AssetId, importer: &'static str },
     #[error("could not read preview source '{path}': {source}")]
@@ -135,6 +137,14 @@ pub struct ViewportImageDecodeError {
     pub path: String,
     #[source]
     pub source: ImageImportError,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("could not decode preview KTX2 '{path}': {source}")]
+pub struct ViewportKtx2DecodeError {
+    pub path: String,
+    #[source]
+    pub source: assets::Ktx2DecodeError,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -389,6 +399,10 @@ impl EditorViewport {
     }
     pub fn stats(&self) -> ViewportStats {
         self.stats
+    }
+
+    pub fn preview_2d_support(&self) -> &nara_editor_core::viewport::Preview2dSupportReport {
+        self.scene.support_2d()
     }
 
     pub fn residency_snapshot(&self) -> Option<nara_render_core::gpu::GpuResidencySnapshot> {

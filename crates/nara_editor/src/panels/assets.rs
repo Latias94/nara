@@ -502,7 +502,7 @@ impl AssetsPanel {
                 selected_key = key;
                 selected_label =
                     if mode == ViewportMode::TwoD && kind == AssetKind::Image && !can_place {
-                        format!("{path_str} · KTX2 preview unavailable. Place PNG images only.")
+                        format!("{path_str} · Unsupported image preview format.")
                     } else {
                         path_str.to_owned()
                     };
@@ -674,7 +674,8 @@ fn importer_labels_and_placement_follow_canonical_classification() {
     assert_eq!(file_label("fx.ui.wgsl"), "UI shader");
     assert_eq!(file_label("library.wgsl"), "Shader library");
     assert!(supports_image("sprite.PNG"));
-    assert!(!supports_image("sprite.ktx2"));
+    assert!(supports_image("sprite.ktx2"));
+    assert!(!supports_image("photo.jpg"));
 }
 
 #[test]

@@ -8,13 +8,16 @@ use nara_app::{App, RealTime, RuntimeInstance};
 #[cfg(test)]
 use nara_asset::ProjectAssetDatabase;
 use nara_asset::{
-    AssetBatch, AssetPlugin, AssetProductRef, Assets, Handle, allocate_anonymous_handle,
+    AssetBatch, AssetPlugin, AssetProductRef, AssetServer, Assets, Handle,
+    allocate_anonymous_handle,
 };
 #[cfg(test)]
 use nara_core::vfs::DirAssetSource;
 use nara_core::{Aabb3d, Affine2, Affine3A, AssetId, Color, EntityUuid, Vec2, Vec3};
 use nara_ecs::{Component, Entity, EntityWorldMut, World};
-use nara_editor_core::viewport::{LocalBounds2D, PickCandidate2D, ViewportCamera2D};
+use nara_editor_core::viewport::{
+    LocalBounds2D, PickCandidate2D, Preview2dSupportReport, ViewportCamera2D,
+};
 use nara_editor_core::{SceneChangeSet, viewport3d::ViewportCamera3D};
 use nara_editor_gizmo::{
     ColliderOverlay3d, LightOverlay3d, OverlayFrame, OverlayPrimitive, OverlayStroke,
@@ -22,12 +25,16 @@ use nara_editor_gizmo::{
 use nara_reflect::Schema;
 use nara_render_2d::{
     Camera2d, Camera2dPlugin,
-    material::Material2dBinding,
-    sprite::Sprite,
+    material::{AlphaMode, BlendMode, Material2dBinding},
+    sprite::{NineSlice, Sprite, SpriteScaleMode},
     sprite_render::{SpriteRenderPlugin, SpriteRenderStats, batching::QueuedSpriteItems},
     tilemap::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, Tilemap},
 };
 use nara_render_3d::{Camera3d, CameraShading3d, Render3dCorePlugin};
+use nara_render_data::{
+    LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, PointLight2d, SpotLight2d,
+    Unlit2d,
+};
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
     ViewMapping2d, ViewportRect, build_image_render_frame_packet,
@@ -80,6 +87,8 @@ pub(crate) struct PreviewScene {
     hidden: std::collections::BTreeSet<EntityUuid>,
     asset_root: Option<PathBuf>,
     entities: HashMap<EntityUuid, Entity>,
+    ambient_2d: BTreeMap<EntityUuid, Lighting2d>,
+    support_2d: Preview2dSupportReport,
     tilesets: HashMap<AssetId, (Handle<TileSet>, TileSet)>,
     images: HashMap<AssetId, PreviewImage>,
     materials: HashMap<AssetId, Material2dBinding>,
@@ -132,6 +141,8 @@ impl PreviewScene {
             hidden: Default::default(),
             asset_root: None,
             entities: HashMap::new(),
+            ambient_2d: BTreeMap::new(),
+            support_2d: Preview2dSupportReport::default(),
             tilesets: HashMap::new(),
             images: HashMap::new(),
             materials: HashMap::new(),
@@ -240,6 +251,10 @@ impl PreviewScene {
             let installed = self.runtime.world().resource::<Assets<ImageAsset>>();
             for row in &rows {
                 let sprite = row.sprite.as_ref();
+                let normal = sprite
+                    .and_then(|sprite| sprite.normal_map)
+                    .filter(|key| key.is_primary())
+                    .map(|key| key.source_id());
                 let sky = row
                     .sky
                     .and_then(|sky| sky.image)
@@ -249,6 +264,7 @@ impl PreviewScene {
                 for id in sprite
                     .and_then(|sprite| sprite.image)
                     .into_iter()
+                    .chain(normal)
                     .chain(sky)
                     .chain(
                         row.map
@@ -258,10 +274,12 @@ impl PreviewScene {
                     )
                 {
                     if let Entry::Vacant(entry) = images.entry(id) {
-                        let prepared = assets
-                            .images
-                            .get(&id)
-                            .ok_or(ViewportError::UnpreparedAsset(id))?;
+                        let Some(prepared) = assets.images.get(&id) else {
+                            if assets.errors.contains_key(&AssetProductRef::primary(id)) {
+                                continue;
+                            }
+                            return Err(ViewportError::UnpreparedAsset(id));
+                        };
                         let handle = match self.images.get(&id).filter(|_| same_root) {
                             Some(cached) => cached.handle,
                             None => allocate_anonymous_handle()?,
@@ -291,7 +309,10 @@ impl PreviewScene {
                     continue;
                 };
                 if let Entry::Vacant(entry) = tilesets.entry(map.tileset) {
-                    let set = TileSet::from_image(images[&source.image].handle, source.layout)
+                    let Some(atlas_image) = images.get(&source.image) else {
+                        continue;
+                    };
+                    let set = TileSet::from_image(atlas_image.handle, source.layout)
                         .with_sampler(source.sampler);
                     let handle = match self.tilesets.get(&map.tileset) {
                         Some((handle, _)) => *handle,
@@ -299,7 +320,7 @@ impl PreviewScene {
                     };
                     entry.insert((handle, set));
                 }
-                row.tileset = Some(tilesets[&map.tileset].0);
+                row.tileset = tilesets.get(&map.tileset).map(|(handle, _)| *handle);
             }
         }
         let retired = self
@@ -357,6 +378,7 @@ impl PreviewScene {
                             .copied()
                             .filter(|id| !live.contains(id))
                             .collect();
+                        sync_ambient_2d(&mut self.ambient_2d, &rows, &removed);
                         apply_rows(
                             world,
                             &mut self.entities,
@@ -379,6 +401,7 @@ impl PreviewScene {
             self.asset_root = root.map(Path::to_path_buf);
         }
         if !same_document {
+            self.support_2d = Preview2dSupportReport::inspect_document(document);
             self.document = Some(document.clone());
         }
         Ok(())
@@ -411,20 +434,41 @@ impl PreviewScene {
                 row.visibility = Visibility::Hidden;
             }
             if let Some(map) = &row.map {
-                let Some((handle, _)) = self.tilesets.get(&map.tileset) else {
+                if let Some((handle, _)) = self.tilesets.get(&map.tileset) {
+                    row.tileset = Some(*handle);
+                } else if assets.tilesets.contains_key(&map.tileset)
+                    || !assets
+                        .errors
+                        .contains_key(&AssetProductRef::primary(map.tileset))
+                {
                     return self.install_document(document, Some(assets));
-                };
-                row.tileset = Some(*handle);
+                }
             }
-            if let Some(sprite) = &row.sprite
-                && (sprite
-                    .image
-                    .is_some_and(|id| !self.images.contains_key(&id))
+            if let Some(sprite) = &row.sprite {
+                let missing_primary = |id: AssetId| {
+                    !self.images.contains_key(&id)
+                        && (assets.images.contains_key(&id)
+                            || !assets.errors.contains_key(&AssetProductRef::primary(id)))
+                };
+                let missing_normal = sprite.normal_map.is_some_and(|key| {
+                    if key.is_primary() {
+                        missing_primary(key.source_id())
+                    } else {
+                        self.world()
+                            .get_resource::<AssetServer>()
+                            .and_then(|server| server.get_product_handle::<ImageAsset>(key))
+                            .is_none()
+                            && !assets.errors.contains_key(&key)
+                    }
+                });
+                if sprite.image.is_some_and(missing_primary)
+                    || missing_normal
                     || sprite
                         .material
-                        .is_some_and(|id| !self.materials.contains_key(&id)))
-            {
-                return self.install_document(document, Some(assets));
+                        .is_some_and(|id| !self.materials.contains_key(&id))
+                {
+                    return self.install_document(document, Some(assets));
+                }
             }
             rows.push(row);
         }
@@ -433,6 +477,7 @@ impl PreviewScene {
                 .prepare_rows(self.world(), &self.entities, Some(assets), &mut rows)?;
             self.runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
+                    sync_ambient_2d(&mut self.ambient_2d, &rows, &changes.removed);
                     apply_rows(
                         world,
                         &mut self.entities,
@@ -444,6 +489,7 @@ impl PreviewScene {
                     )
                 })
             })?;
+            self.support_2d = Preview2dSupportReport::inspect_document(document);
             self.document = None;
             self.propagate_scene()?;
         }
@@ -508,23 +554,33 @@ impl PreviewScene {
             }
         }
         let mut updates = Vec::new();
+        let server = self.world().get_resource::<AssetServer>();
         for (id, source) in rows {
             if let Some(&entity) = self.entities.get(&id) {
                 let row = SceneRow::read(&source)?;
+                let sprite = row.renderer_sprite(&self.images, server);
                 updates.push((
+                    id,
                     entity,
                     row.transform,
                     row.spatial,
-                    row.renderer_sprite(&self.images),
+                    sprite,
+                    row.lighting_2d,
                 ));
             }
         }
         self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                for (entity, transform, spatial, sprite) in updates {
+                for (id, entity, transform, spatial, sprite, lighting_2d) in updates {
+                    if let Some(ambient) = lighting_2d.ambient {
+                        self.ambient_2d.insert(id, ambient);
+                    } else {
+                        self.ambient_2d.remove(&id);
+                    }
                     let mut row = world.entity_mut(entity);
                     row.insert((transform, spatial));
                     set_optional(&mut row, sprite);
+                    lighting_2d.apply(&mut row);
                 }
             })
         })?;
@@ -536,9 +592,24 @@ impl PreviewScene {
     fn propagate_scene(&mut self) -> Result<(), ViewportError> {
         self.runtime.drive(Duration::ZERO)?;
         self.runtime.with_driver_scope(|scope| {
-            scope.with_world_mut(|world| self.shaded.update_studio(world, &self.entities))
+            scope.with_world_mut(|world| {
+                self.shaded.update_studio(world, &self.entities);
+                let active_ambient = self.ambient_2d.iter().find_map(|(id, lighting)| {
+                    let entity = *self.entities.get(id)?;
+                    world
+                        .get::<InheritedVisibility>(entity)
+                        .is_some_and(InheritedVisibility::get)
+                        .then_some(*lighting)
+                });
+                let mut camera = world.entity_mut(self.camera);
+                set_optional(&mut camera, active_ambient);
+            })
         })?;
         Ok(())
+    }
+
+    pub(crate) fn support_2d(&self) -> &Preview2dSupportReport {
+        &self.support_2d
     }
 
     pub(super) fn missing_models(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
@@ -921,6 +992,48 @@ impl SpatialMarker {
     }
 }
 
+#[derive(Clone, Default)]
+struct Lighting2dRow {
+    point: Option<PointLight2d>,
+    spot: Option<SpotLight2d>,
+    occluder: Option<LightOccluder2d>,
+    occluder_shape: Option<LightOccluderShape2d>,
+    shadow: Option<LightShadow2d>,
+    unlit: Option<Unlit2d>,
+    ambient: Option<Lighting2d>,
+}
+
+impl Lighting2dRow {
+    fn read(entity: &SceneEntity) -> Result<Self, ViewportError> {
+        Ok(Self {
+            point: typed(entity)?,
+            spot: typed(entity)?,
+            occluder: typed(entity)?,
+            occluder_shape: typed(entity)?,
+            shadow: typed(entity)?,
+            unlit: typed(entity)?,
+            ambient: typed(entity)?,
+        })
+    }
+
+    fn apply(self, entity: &mut EntityWorldMut<'_>) {
+        set_optional(entity, self.point);
+        set_optional(entity, self.spot);
+        set_optional(entity, self.shadow);
+        set_optional(entity, self.unlit);
+        set_optional(entity, self.ambient);
+        if self.occluder_shape.is_some() {
+            set_optional(entity, self.occluder_shape);
+            if let Some(occluder) = self.occluder {
+                set_optional(entity, Some(occluder));
+            }
+        } else {
+            set_optional(entity, self.occluder_shape);
+            set_optional(entity, self.occluder);
+        }
+    }
+}
+
 struct SceneRow {
     id: EntityUuid,
     parent: Option<EntityUuid>,
@@ -941,6 +1054,7 @@ struct SceneRow {
     tileset: Option<Handle<TileSet>>,
     sprite: Option<SpriteSource>,
     collider: Option<ColliderSource>,
+    lighting_2d: Lighting2dRow,
 }
 
 impl SceneRow {
@@ -971,20 +1085,63 @@ impl SceneRow {
             tileset: None,
             sprite: typed::<SpriteSource>(entity)?,
             collider: typed::<ColliderSource>(entity)?,
+            lighting_2d: Lighting2dRow::read(entity)?,
         })
     }
 
-    fn renderer_sprite(&self, images: &HashMap<AssetId, PreviewImage>) -> Option<Sprite> {
+    fn renderer_sprite(
+        &self,
+        images: &HashMap<AssetId, PreviewImage>,
+        server: Option<&AssetServer>,
+    ) -> Option<Sprite> {
         let source = self.sprite.as_ref()?;
         let image = source.image.and_then(|id| images.get(&id));
-        Some(
-            image
-                .map_or_else(
-                    || Sprite::from_color(source.size, source.tint()),
-                    |image| Sprite::from_image(image.handle, source.size).with_tint(source.tint()),
-                )
-                .with_layer(source.layer),
-        )
+        let normal_map = source.normal_map.and_then(|key| {
+            if key.is_primary() {
+                images.get(&key.source_id()).map(|image| image.handle)
+            } else {
+                server.and_then(|server| server.get_product_handle::<ImageAsset>(key))
+            }
+        });
+        let scale_mode = source.slice.map_or(SpriteScaleMode::Stretch, |slice| {
+            SpriteScaleMode::Sliced(NineSlice::new(slice.x, slice.y, slice.z, slice.w))
+        });
+        let alpha_mode = if source.additive {
+            AlphaMode::Blend(BlendMode::Additive)
+        } else {
+            AlphaMode::Blend(BlendMode::Straight)
+        };
+        let mut sprite = image
+            .map_or_else(
+                || Sprite::from_color(source.size, source.tint()),
+                |image| Sprite::from_image(image.handle, source.size).with_tint(source.tint()),
+            )
+            .with_layer(source.layer)
+            .with_flip(source.flip_x, source.flip_y)
+            .with_scale_mode(scale_mode)
+            .with_alpha_mode(alpha_mode)
+            .with_normal_scale(source.normal_scale);
+        if let Some(normal_map) = normal_map {
+            sprite = sprite.with_normal_map(normal_map);
+        }
+        Some(sprite)
+    }
+}
+
+fn sync_ambient_2d(
+    ambient_2d: &mut BTreeMap<EntityUuid, Lighting2d>,
+    rows: &[SceneRow],
+    removed: &[EntityUuid],
+) {
+    for id in removed {
+        ambient_2d.remove(id);
+    }
+    for row in rows {
+        if let Some(ambient) = row.lighting_2d.ambient {
+            ambient_2d.insert(row.id, ambient);
+        } else {
+            ambient_2d.remove(&row.id);
+        }
     }
 }
 
@@ -1040,6 +1197,7 @@ fn apply_rows(
     for mut row in rows {
         let id = entities[&row.id];
         shaded.apply(world, id, &mut row, images);
+        let sprite = row.renderer_sprite(images, world.get_resource::<AssetServer>());
         let mut entity = world.entity_mut(id);
         if entity.get::<Transform3d>() != Some(&row.spatial) {
             entity.insert(row.spatial);
@@ -1059,13 +1217,14 @@ fn apply_rows(
         if entity.get::<Visibility>() != Some(&row.visibility) {
             entity.insert(row.visibility);
         }
-        set_optional(&mut entity, row.renderer_sprite(images));
+        set_optional(&mut entity, sprite);
         let material = row.sprite.as_ref().and_then(|sprite| sprite.material);
         set_optional(
             &mut entity,
             material.and_then(|id| materials.get(&id)).cloned(),
         );
         set_optional(&mut entity, row.collider);
+        row.lighting_2d.apply(&mut entity);
         if let (Some(source), Some(handle)) = (&row.map, row.tileset) {
             sync_tiles(&mut entity, source, handle);
         } else {
