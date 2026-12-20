@@ -121,7 +121,9 @@ impl TileChunkCache {
             ..TilemapChunks::default()
         };
         chunks.reindex();
-        map.mutation_log().snapshot().commit(crate::tilemap::TilemapConsumer::Render, scanned);
+        map.mutation_log()
+            .snapshot()
+            .commit(crate::tilemap::TilemapConsumer::Render, scanned);
         let chunks = Arc::new(chunks);
         self.maps.insert(
             entity,

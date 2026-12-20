@@ -1059,10 +1059,7 @@ impl Preview3dParityReport {
                 .take(3)
                 .map(|entry| entry.component_id.as_str())
                 .collect();
-            let more = self
-                .skipped_components
-                .len()
-                .saturating_sub(names.len());
+            let more = self.skipped_components.len().saturating_sub(names.len());
             if more > 0 {
                 parts.push(format!("Skipped: {} (+{more})", names.join(", ")));
             } else {
@@ -1083,14 +1080,11 @@ mod tests {
     use nara_asset::AssetProductRef;
     use nara_core::{AssetId, EntityUuid};
     use nara_reflect::{ComponentSchemaVersion, ComponentTypeId, ComponentValue, Schema as _};
-    use nara_render_data::{
-        BloomSettings, DdgiVolume3d, GpuParticleEmitter3d, RenderQualityTier,
-    };
+    use nara_render_data::{BloomSettings, DdgiVolume3d, GpuParticleEmitter3d, RenderQualityTier};
     use nara_scene::{
         authoring::{SceneComponent, SceneDocument, SceneEntity, SpriteSource},
         components::{
-            Camera3dSource, Collider3dSource, DirectionalLight, ParticleEmitter3dSource,
-            PointLight,
+            Camera3dSource, Collider3dSource, DirectionalLight, ParticleEmitter3dSource, PointLight,
         },
         spatial::{Transform3d, Visibility},
     };

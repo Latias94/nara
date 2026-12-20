@@ -6,7 +6,7 @@ use std::{
 #[cfg(feature = "scene-runtime")]
 use nara_asset::{
     AssetSlotRevision, Assets, Handle,
-    tilemap::{TilemapConsumer, TilemapMutationLog, TileSetAsset},
+    tilemap::{TileSetAsset, TilemapConsumer, TilemapMutationLog},
 };
 use nara_core::Vec2;
 use nara_ecs::{
@@ -275,7 +275,11 @@ type SceneGrids<'w, 's> = Query<
         Option<&'static mut TilemapColliders2d>,
     ),
     (
-        Or<(With<TilemapSource>, With<TilemapColliders2d>, With<TilemapMutationLog>)>,
+        Or<(
+            With<TilemapSource>,
+            With<TilemapColliders2d>,
+            With<TilemapMutationLog>,
+        )>,
         Without<TilemapColliderGrid2d>,
         Without<Disabled>,
     ),
@@ -303,9 +307,14 @@ pub(super) fn hydrate_scene_tilemap_colliders(
             })
         }) {
             sync_dynamic_colliders(
-                &mut commands, entity, EntityOrderKey::new(entity, identity), log,
-                global.and_then(tile_scale).unwrap_or(Vec2::ZERO), ppm,
-                built.as_deref_mut(), &colliders,
+                &mut commands,
+                entity,
+                EntityOrderKey::new(entity, identity),
+                log,
+                global.and_then(tile_scale).unwrap_or(Vec2::ZERO),
+                ppm,
+                built.as_deref_mut(),
+                &colliders,
             );
             continue;
         }
@@ -392,8 +401,7 @@ fn spawn_chunk(
     if built.one_way {
         child.insert(OneWayCollider2d {
             normal: Vec2::Y * scale.y.signum(),
-            surface_tolerance: OneWayCollider2d::default().surface_tolerance
-                * pixels_per_meter,
+            surface_tolerance: OneWayCollider2d::default().surface_tolerance * pixels_per_meter,
         });
     }
     child.id()
@@ -413,7 +421,15 @@ fn spawn_colliders(
             .into_iter()
             .enumerate()
             .map(|(index, built)| {
-                spawn_chunk(commands, entity, order, index, built, scale, pixels_per_meter)
+                spawn_chunk(
+                    commands,
+                    entity,
+                    order,
+                    index,
+                    built,
+                    scale,
+                    pixels_per_meter,
+                )
             })
             .collect(),
         Err(error) => {
@@ -539,19 +555,33 @@ fn sync_dynamic_colliders(
     let size = snapshot.tile_size();
     let mut dirty = None;
     if let Some(cache) = built.as_deref()
-        && let GridSource::Dynamic { log: old, revision: previous, tile_size, .. } = &cache.source
-        && old == log && *tile_size == size && scale == cache.scale && !cache.grid_changed
-        && cache.entities().iter().all(|&child| colliders.contains(child))
+        && let GridSource::Dynamic {
+            log: old,
+            revision: previous,
+            tile_size,
+            ..
+        } = &cache.source
+        && old == log
+        && *tile_size == size
+        && scale == cache.scale
+        && !cache.grid_changed
+        && cache
+            .entities()
+            .iter()
+            .all(|&child| colliders.contains(child))
     {
         if *previous == revision {
             return;
         }
         if *previous == snapshot.revisions().physics_rev {
-            dirty = snapshot.pending(TilemapConsumer::Physics).map(|r| r.chunks());
+            dirty = snapshot
+                .pending(TilemapConsumer::Physics)
+                .map(|r| r.chunks());
         }
     }
     let mut scanned = 0;
-    let cells = snapshot.collision_chunks()
+    let cells = snapshot
+        .collision_chunks()
         .filter(|(key, _)| dirty.is_none_or(|bounds| bounds.contains(*key)))
         .flat_map(|(_, cells)| cells.iter())
         .map(|(&(x, y), tile)| {
@@ -601,7 +631,9 @@ fn sync_dynamic_colliders(
     for (index, (chunk, previous)) in layers.into_values().enumerate() {
         let child = if let Some((old_index, child)) = previous {
             if index != old_index {
-                commands.entity(child).try_insert(TilemapColliderOrder(order, index));
+                commands
+                    .entity(child)
+                    .try_insert(TilemapColliderOrder(order, index));
             }
             child
         } else {

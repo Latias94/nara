@@ -44,21 +44,43 @@ fn breaking_a_wall_preserves_distant_geometry_and_opens_the_shadow_contour() {
     let mut world = World::new();
     let mut map = Tilemap::new(Vec2::ONE);
     map.set_tile_definitions(&[
-        TileDefinition { solid: true, ..Default::default() },
+        TileDefinition {
+            solid: true,
+            ..Default::default()
+        },
         TileDefinition::default(),
     ]);
-    map.edit_cells((0..64).flat_map(|x| (0..64).map(move |y| {
-        let tile = TileIndex(u32::from(x != 32));
-        (TileCoord::new(x, y), Some(TileCell::new(tile)))
-    })));
-    let id = world.spawn((map, TilemapOccluder2d::default(), InheritedVisibility::VISIBLE)).id();
-    world.spawn((PointLight2d { radius: 128., ..Default::default() }, InheritedVisibility::VISIBLE));
+    map.edit_cells((0..64).flat_map(|x| {
+        (0..64).map(move |y| {
+            let tile = TileIndex(u32::from(x != 32));
+            (TileCoord::new(x, y), Some(TileCell::new(tile)))
+        })
+    }));
+    let id = world
+        .spawn((
+            map,
+            TilemapOccluder2d::default(),
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    world.spawn((
+        PointLight2d {
+            radius: 128.,
+            ..Default::default()
+        },
+        InheritedVisibility::VISIBLE,
+    ));
     let mut cache = TileChunkCache::default();
     let capture = |cache: &mut TileChunkCache, map: &Tilemap| {
         cache.capture(Entity::PLACEHOLDER, map, Affine2::IDENTITY, None)
     };
-    let blocked = |world: &World| capture_lighting_2d(world).unwrap().occluders()
-        .iter().any(|rect| rect.min.y < 32.5 && rect.max.y > 32.5);
+    let blocked = |world: &World| {
+        capture_lighting_2d(world)
+            .unwrap()
+            .occluders()
+            .iter()
+            .any(|rect| rect.min.y < 32.5 && rect.max.y > 32.5)
+    };
     let before = capture(&mut cache, world.get::<Tilemap>(id).unwrap());
     assert!(blocked(&world));
     let mut map = world.get_mut::<Tilemap>(id).unwrap();
@@ -70,10 +92,16 @@ fn breaking_a_wall_preserves_distant_geometry_and_opens_the_shadow_contour() {
     let after = capture(&mut cache, map);
     assert!(!blocked(&world));
     let far = TileChunkCoord::new(1, 0);
-    assert!(Arc::ptr_eq(&before.entries[&far].data, &after.entries[&far].data));
+    assert!(Arc::ptr_eq(
+        &before.entries[&far].data,
+        &after.entries[&far].data
+    ));
     assert_eq!(after.cell_count, 4095);
     let r = map.sync_revisions();
-    assert_eq!((r.render_rev, r.lighting_rev), (r.edit_revision, r.edit_revision));
+    assert_eq!(
+        (r.render_rev, r.lighting_rev),
+        (r.edit_revision, r.edit_revision)
+    );
     for report in [r.render, r.lighting] {
         assert_eq!(report.last_dirty_bounds, Some(TileRect::cell(32, 32)));
         assert!(report.last_scanned_cells < 64 * 64);

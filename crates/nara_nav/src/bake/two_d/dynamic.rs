@@ -33,10 +33,12 @@ impl GridNav2d {
         let size = self.cell_size();
         let origin = self.origin() / size;
         let rounded = origin.round();
-        if !agent_radius.is_finite() || agent_radius < 0.0
+        if !agent_radius.is_finite()
+            || agent_radius < 0.0
             || state.tile_size() != Vec2::splat(size)
             || !origin.abs_diff_eq(rounded, 1e-4)
-            || rounded.min_element() < i32::MIN as f32 || rounded.max_element() >= i32::MAX as f32
+            || rounded.min_element() < i32::MIN as f32
+            || rounded.max_element() >= i32::MAX as f32
         {
             return Err(NavBake2dError::InvalidGrid);
         }
@@ -44,8 +46,10 @@ impl GridNav2d {
         let bounds = TileRect {
             min: (ox, oy),
             max: (
-                ox.checked_add(self.width() as i32 - 1).ok_or(NavBake2dError::InvalidGrid)?,
-                oy.checked_add(self.height() as i32 - 1).ok_or(NavBake2dError::InvalidGrid)?,
+                ox.checked_add(self.width() as i32 - 1)
+                    .ok_or(NavBake2dError::InvalidGrid)?,
+                oy.checked_add(self.height() as i32 - 1)
+                    .ok_or(NavBake2dError::InvalidGrid)?,
             ),
         };
         let radius = f64::from(agent_radius) / f64::from(size);
@@ -88,12 +92,22 @@ mod tests {
     fn opening_wall_patches_only_the_door_and_its_clearance_margin() {
         let log = TilemapMutationLog::new(Vec2::ONE);
         for y in 0..64 {
-            log.record((32, y), TileDefinition { solid: true, ..Default::default() });
+            log.record(
+                (32, y),
+                TileDefinition {
+                    solid: true,
+                    ..Default::default()
+                },
+            );
         }
         let mut grid = GridNav2d::new(64, 64, 1., Vec2::ZERO).unwrap();
-        let path = |grid: &GridNav2d| grid.find_path_astar(
-            GridCell::new(29, 32), GridCell::new(35, 32), Default::default(),
-        );
+        let path = |grid: &GridNav2d| {
+            grid.find_path_astar(
+                GridCell::new(29, 32),
+                GridCell::new(35, 32),
+                Default::default(),
+            )
+        };
         grid.update_tilemap_region(&log, 0.4).unwrap();
         assert!(path(&grid).is_none());
         log.record((32, 32), TileDefinition::default());

@@ -45,8 +45,14 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
     tileset.animations.push(TileAnimationSequence {
         tile_id: 0,
         frames: vec![
-            TileAnimationFrame { tile_id: 0, duration_ms: 60 },
-            TileAnimationFrame { tile_id: 1, duration_ms: 120 },
+            TileAnimationFrame {
+                tile_id: 0,
+                duration_ms: 60,
+            },
+            TileAnimationFrame {
+                tile_id: 1,
+                duration_ms: 120,
+            },
         ],
     });
     let image = ImageAsset::new(
@@ -99,7 +105,10 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
     let manual = TileCoord::new(2, 0);
     let mut map = app.world_mut().unwrap().get_mut::<Tilemap>(entity).unwrap();
     let set = map.authored_tileset().unwrap();
-    assert_eq!([0, 59, 60, 179, 180].map(|ms| set.resolve_animated_tile(0, ms)), [0, 0, 1, 1, 0]);
+    assert_eq!(
+        [0, 59, 60, 179, 180].map(|ms| set.resolve_animated_tile(0, ms)),
+        [0, 0, 1, 1, 0]
+    );
     assert!(map.get_cell(painted).is_none());
     assert!(map.set_terrain(painted, Some(terrain), &tileset).unwrap());
     assert_eq!(map.get_cell(painted).unwrap().tile, TileIndex(0));

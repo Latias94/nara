@@ -47,10 +47,15 @@ pub fn validate_tile_animations(
         budget = budget
             .checked_sub(sequence.frames.len())
             .ok_or(InvalidAnimation("too many frames"))?;
-        if sequence.frames.is_empty() || sequence.frames.iter().any(|frame| {
-            frame.duration_ms == 0 || usize::from(frame.tile_id) >= count
-        }) {
-            return Err(InvalidAnimation("empty clip, zero duration or invalid frame tile"));
+        if sequence.frames.is_empty()
+            || sequence
+                .frames
+                .iter()
+                .any(|frame| frame.duration_ms == 0 || usize::from(frame.tile_id) >= count)
+        {
+            return Err(InvalidAnimation(
+                "empty clip, zero duration or invalid frame tile",
+            ));
         }
     }
     Ok(())

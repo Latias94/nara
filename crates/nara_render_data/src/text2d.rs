@@ -176,7 +176,11 @@ impl TextLayout2d {
         };
         let mut width = 0f32;
         let mut y = 0.;
-        let fonts = FontChain { primary: font, fallbacks, size: text.font_size };
+        let fonts = FontChain {
+            primary: font,
+            fallbacks,
+            size: text.font_size,
+        };
         let mut clusters = Vec::new();
         let mut visual = Vec::new();
         for (paragraph, line) in text.text.split('\n').enumerate() {
@@ -222,7 +226,8 @@ impl TextLayout2d {
                                     character,
                                     image: atlas.image,
                                     sampler: atlas.sampler,
-                                    center: Vec2::new(x + offset, y) + m.bearing * scale
+                                    center: Vec2::new(x + offset, y)
+                                        + m.bearing * scale
                                         + size * Vec2::new(0.5, -0.5),
                                     size,
                                     region: m.region,
@@ -284,7 +289,8 @@ impl FontChain<'_> {
             }
             let mark = extending(ch);
             let lookup = |c: char| {
-                std::iter::once(self.primary).chain(self.fallbacks.iter().copied())
+                std::iter::once(self.primary)
+                    .chain(self.fallbacks.iter().copied())
                     .find_map(|atlas| {
                         let scale = self.size / atlas.px_size;
                         let glyph = atlas.glyphs.get(&c)?;
@@ -293,8 +299,14 @@ impl FontChain<'_> {
             };
             let key = if ch.is_whitespace() { ' ' } else { ch };
             let Some((atlas, glyph, scale)) = lookup(key).or_else(|| {
-                if mark { None } else { lookup('\u{fffd}').or_else(|| lookup('?')) }
-            }) else { continue };
+                if mark {
+                    None
+                } else {
+                    lookup('\u{fffd}').or_else(|| lookup('?'))
+                }
+            }) else {
+                continue;
+            };
             if !mark {
                 base = pen;
                 pen += glyph.advance * scale * if ch == '\t' { 4. } else { 1. };
@@ -366,9 +378,17 @@ fn resolve_levels(row: &mut [Cluster<'_>], direction: Text2dDirection) -> u8 {
         };
         let neutral = if previous == dir { dir } else { base };
         for c in &mut row[pending..i] {
-            c.level = if neutral == 0 && base == 1 { 2 } else { neutral };
+            c.level = if neutral == 0 && base == 1 {
+                2
+            } else {
+                neutral
+            };
         }
-        row[i].level = if number && dir == 1 || dir == 0 && base == 1 { 2 } else { dir };
+        row[i].level = if number && dir == 1 || dir == 0 && base == 1 {
+            2
+        } else {
+            dir
+        };
         previous = dir;
         pending = i + 1;
     }
@@ -449,10 +469,17 @@ mod tests {
         let visual = |input: &str, direction| {
             let mut text = Text2d::new(input);
             text.direction = direction;
-            layout_text_2d(&text, &font).glyphs.iter().map(|g| g.character).collect::<String>()
+            layout_text_2d(&text, &font)
+                .glyphs
+                .iter()
+                .map(|g| g.character)
+                .collect::<String>()
         };
         use Text2dDirection::*;
-        assert_eq!(visual("中文日本語 e\u{301} שלום 2026", Auto), "中文日本語e\u{301}2026םולש");
+        assert_eq!(
+            visual("中文日本語 e\u{301} שלום 2026", Auto),
+            "中文日本語e\u{301}2026םולש"
+        );
         assert_eq!(visual("שלום Rust 2026", Auto), "Rust2026םולש");
         assert_eq!(visual("مرحبا ٢٠٢٦", Rtl), "٢٠٢٦ابحرم");
         assert_eq!(visual("שלום 2026 Rust", Ltr), "2026םולשRust");

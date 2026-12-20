@@ -455,15 +455,23 @@ pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError
         if next_gid > 0x1000_0000 {
             return Err(Invalid("tileset GID range"));
         }
-        let animations: Vec<_> = t.tiles.into_iter().filter_map(|tile| {
-            Some(TileAnimationSequence {
-                tile_id: tile.id,
-                frames: tile.animation?.into_iter().map(|frame| TileAnimationFrame {
-                    tile_id: frame.tileid,
-                    duration_ms: frame.duration,
-                }).collect(),
+        let animations: Vec<_> = t
+            .tiles
+            .into_iter()
+            .filter_map(|tile| {
+                Some(TileAnimationSequence {
+                    tile_id: tile.id,
+                    frames: tile
+                        .animation?
+                        .into_iter()
+                        .map(|frame| TileAnimationFrame {
+                            tile_id: frame.tileid,
+                            duration_ms: frame.duration,
+                        })
+                        .collect(),
+                })
             })
-        }).collect();
+            .collect();
         validate_tile_animations(&animations, t.tilecount as usize)
             .map_err(|_| Invalid("invalid Tiled tile animation"))?;
         tilesets.push(TiledTilesetDef {

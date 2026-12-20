@@ -66,7 +66,8 @@ pub(super) fn queue_sprites(
 ) {
     #[cfg(feature = "wgpu")]
     {
-        queued.canvas_order.enabled = cameras.subtrees
+        queued.canvas_order.enabled = cameras
+            .subtrees
             .as_ref()
             .is_some_and(|subtrees| subtrees.has_groups || !subtrees.copies.is_empty());
     }
@@ -227,7 +228,13 @@ fn queue_for_views(
                 }
                 for index in chunk.data.drawable_indices() {
                     if let Some(item) = queue_tile_item(
-                        view, map, chunk, index, &material, pose, &mut stats.tile_animation,
+                        view,
+                        map,
+                        chunk,
+                        index,
+                        &material,
+                        pose,
+                        &mut stats.tile_animation,
                     ) {
                         queued.push(item);
                     }

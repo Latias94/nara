@@ -36,7 +36,6 @@ use crate::sprite_render::queue::{
     build_sprite_batches, compare_queued_sprite_items, world_to_clip_instance,
 };
 use crate::sprite_render::queue::{queue_sprites, sort_and_batch_sprites};
-pub use extract::{Text2dLayoutCache, Text2dLayoutStats};
 pub use crate::sprite_render::types::SpriteRenderStats;
 #[doc(hidden)]
 pub use crate::sprite_render::types::SpriteTileChunk;
@@ -46,6 +45,7 @@ pub(crate) use crate::sprite_render::types::{
     SpriteBatches, SpriteInstance, SpriteMaterialKey, TextureUvRect,
 };
 use crate::trail::record_trails;
+pub use extract::{Text2dLayoutCache, Text2dLayoutStats};
 
 /// Read-only packet and geometry integration used by the first-party backend and Editor.
 #[doc(hidden)]

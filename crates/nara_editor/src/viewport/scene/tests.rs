@@ -2296,7 +2296,11 @@ fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
         Some(&RenderLayers::layer(2))
     );
     let actual_pose = scene.world().get::<Transform3d>(camera_entity).unwrap();
-    assert!(actual_pose.translation.abs_diff_eq(cam_pose.translation, 1e-4));
+    assert!(
+        actual_pose
+            .translation
+            .abs_diff_eq(cam_pose.translation, 1e-4)
+    );
     assert!(
         (actual_pose.rotation * Vec3::NEG_Z).abs_diff_eq(cam_pose.rotation * Vec3::NEG_Z, 1e-4)
     );
@@ -2360,8 +2364,8 @@ fn game_camera_applies_authored_pose_fov_quality_tier_and_reports_parity() {
 #[test]
 fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
     use nara_asset::model::{
-        ModelAsset, ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind,
-        ModelLocalAxes, ModelNode, ModelPrimitive,
+        ModelAsset, ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind, ModelLocalAxes,
+        ModelNode, ModelPrimitive,
     };
     use nara_editor_core::viewport::{Preview3dCameraStatus, Preview3dViewMode};
     use nara_render_3d::Projection3d;

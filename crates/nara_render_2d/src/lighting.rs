@@ -614,9 +614,10 @@ impl LightingExtractor2d {
         {
             Vec::new()
         } else {
-            let mut blockers = capture_sources(&mut self.blockers, world, |entity, blocker, transform| {
-                capture_occluder(blocker, world.get(entity), transform)
-            });
+            let mut blockers =
+                capture_sources(&mut self.blockers, world, |entity, blocker, transform| {
+                    capture_occluder(blocker, world.get(entity), transform)
+                });
             let groups = capture_sources(&mut self.tilemaps, world, |entity, cache, transform| {
                 Some(cache.capture(world.get::<crate::tilemap::Tilemap>(entity)?, transform))
             });

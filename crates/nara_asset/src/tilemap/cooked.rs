@@ -139,7 +139,9 @@ impl TileSetAsset {
             let short = |_| TileSetAssetError::InvalidCooked("truncated animation");
             let clips = usize::from(reader.u16().map_err(short)?);
             if clips == 0 || clips > count {
-                return Err(TileSetAssetError::InvalidAnimation("invalid sequence count"));
+                return Err(TileSetAssetError::InvalidAnimation(
+                    "invalid sequence count",
+                ));
             }
             let mut budget = super::MAX_TILESET_TILES;
             for _ in 0..clips {
@@ -156,7 +158,9 @@ impl TileSetAsset {
                         duration_ms: reader.u32().map_err(short)?,
                     });
                 }
-                layout.animations.push(super::TileAnimationSequence { tile_id, frames });
+                layout
+                    .animations
+                    .push(super::TileAnimationSequence { tile_id, frames });
             }
             super::validate_tile_animations(&layout.animations, count)?;
         }

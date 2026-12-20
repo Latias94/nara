@@ -142,10 +142,20 @@ fn water_animation_uses_local_ids_and_survives_cook() {
     );
     let water = &set.animations[0];
     assert_eq!(water.tile_id, 0);
-    assert_eq!(water.frames.iter().map(|f| (f.tile_id, f.duration_ms)).collect::<Vec<_>>(),
-        [(0, 60), (1, 120)]);
+    assert_eq!(
+        water
+            .frames
+            .iter()
+            .map(|f| (f.tile_id, f.duration_ms))
+            .collect::<Vec<_>>(),
+        [(0, 60), (1, 120)]
+    );
     assert_eq!(set.encode_cooked().unwrap(), bytes);
-    for bad in [json!([]), json!([{"tileid":2,"duration":5}]), json!([{"tileid":1,"duration":0}])] {
+    for bad in [
+        json!([]),
+        json!([{"tileid":2,"duration":5}]),
+        json!([{"tileid":1,"duration":0}]),
+    ] {
         map["tilesets"][0]["tiles"][0]["animation"] = bad;
         assert!(import_tiled_json(&serde_json::to_vec(&map).unwrap()).is_err());
     }
@@ -1312,7 +1322,12 @@ fn tileset_ron_animation_is_optional_and_ntls_checks_every_frame() {
     let static_set = TileSetAsset::from_ron(source).unwrap();
     let legacy = static_set.encode_cooked().unwrap();
     assert_eq!(legacy.len(), 78);
-    assert!(TileSetAsset::from_cooked(&legacy).unwrap().animations.is_empty());
+    assert!(
+        TileSetAsset::from_cooked(&legacy)
+            .unwrap()
+            .animations
+            .is_empty()
+    );
     let animated = source.replace(
         "tiles:",
         "animations: [(tile_id: 0, frames: [(tile_id: 1, duration_ms: 90)])], tiles:",
@@ -1326,5 +1341,7 @@ fn tileset_ron_animation_is_optional_and_ntls_checks_every_frame() {
     let mut zero = bytes.clone();
     zero[bytes.len() - 4..].fill(0);
     assert!(TileSetAsset::from_cooked(&zero).is_err());
-    assert!(TileSetAsset::from_ron(&animated.replace("duration_ms: 90", "duration_ms: 0")).is_err());
+    assert!(
+        TileSetAsset::from_ron(&animated.replace("duration_ms: 90", "duration_ms: 0")).is_err()
+    );
 }

@@ -947,11 +947,11 @@ fn single_source_wall_drag_and_undo_keeps_raycast_nav_bake_and_reopen_in_sync() 
 
     let baseline_source = editor_play::mount_snapshot(root, &scene_path, None)?;
     let baseline_nav = product(&baseline_source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?;
-    let baseline_app = room_app(&baseline_source)?;
+    let mut baseline_app = room_app(&baseline_source)?;
     {
-        let world = baseline_app.world();
-        let structure = world
-            .query::<(Entity, &Name)>()
+        let world = baseline_app.world_mut()?;
+        let mut names = world.query::<(Entity, &Name)>();
+        let structure = names
             .iter(world)
             .find_map(|(entity, name)| (name.as_str() == "Vault structure").then_some(entity))
             .expect("Vault structure root");
@@ -959,7 +959,7 @@ fn single_source_wall_drag_and_undo_keeps_raycast_nav_bake_and_reopen_in_sync() 
         for wall in VAULT_GEOMETRY.walls {
             assert!(
                 children.iter().any(|child| {
-                    world.get::<Transform3d>(child).is_some_and(|pose| {
+                    world.get::<Transform3d>(*child).is_some_and(|pose| {
                         pose.translation == wall.center && pose.scale == wall.half_extents * 2.0
                     })
                 }),

@@ -232,9 +232,14 @@ fn apply_hydration(
     };
     let map = entity.get::<Tilemap>().expect("hydrated map");
     let instance = Arc::clone(map.instance());
-    let mutations = map.mutation_log().clone().with_source(
-        nara_asset::tilemap::HydratedSource(source_revision, handle, revision),
-    );
+    let mutations = map
+        .mutation_log()
+        .clone()
+        .with_source(nara_asset::tilemap::HydratedSource(
+            source_revision,
+            handle,
+            revision,
+        ));
     entity.insert(mutations);
     if let Some(mut tracked) = entity.get_mut::<HydratedTilemap>() {
         tracked.generated = generated.or_else(|| {
@@ -264,7 +269,10 @@ fn remove_generated_map(mut entity: EntityWorldMut<'_>) {
     {
         entity.remove::<Tilemap>();
     }
-    if entity.get::<super::TilemapMutationLog>().is_some_and(|log| log.source().is_some()) {
+    if entity
+        .get::<super::TilemapMutationLog>()
+        .is_some_and(|log| log.source().is_some())
+    {
         entity.remove::<super::TilemapMutationLog>();
     }
     entity.remove::<HydratedTilemap>();

@@ -413,7 +413,10 @@ impl EditorViewport {
         self.scene.view_mode_3d()
     }
 
-    pub fn set_3d_view_mode(&mut self, mode: nara_editor_core::viewport::Preview3dViewMode) -> bool {
+    pub fn set_3d_view_mode(
+        &mut self,
+        mode: nara_editor_core::viewport::Preview3dViewMode,
+    ) -> bool {
         if self.dragging() || self.scene.view_mode_3d() == mode {
             return false;
         }

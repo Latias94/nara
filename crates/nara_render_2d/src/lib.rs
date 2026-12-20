@@ -69,11 +69,10 @@ pub mod prelude {
     #[cfg(feature = "tiles")]
     pub use crate::tilemap::{
         TileAnimation, TileAnimationClock, TileAnimationError, TileAnimationFrame,
-        TileAnimationStats, TileAnimationTable, TileAtlasLayout,
-        TileAutotileRule, TileCell, TileCoord, TileDefinition, TileIndex, TileLayer,
-        TileNeighborMatch, TileRotation, TileRuleCandidate, TileRuleNeighbors, TileSet,
-        TileSetAsset, TileTerrain, TileTerrainId, Tilemap, TileRect, TilemapMutationLog,
-        TilemapSyncRevisions, TilemapDirtyRegion,
+        TileAnimationStats, TileAnimationTable, TileAtlasLayout, TileAutotileRule, TileCell,
+        TileCoord, TileDefinition, TileIndex, TileLayer, TileNeighborMatch, TileRect, TileRotation,
+        TileRuleCandidate, TileRuleNeighbors, TileSet, TileSetAsset, TileTerrain, TileTerrainId,
+        Tilemap, TilemapDirtyRegion, TilemapMutationLog, TilemapSyncRevisions,
     };
     pub use crate::{
         BackBufferCopy2d, BackBufferSprite2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,

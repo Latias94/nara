@@ -298,7 +298,9 @@ impl ShadedScene {
                     AssetSlot::Inline(mesh) => Some(mesh.as_ref()),
                     AssetSlot::Product(key) => assets
                         .and_then(|assets| {
-                            assets.models.get(&AssetProductRef::primary(key.source_id()))
+                            assets
+                                .models
+                                .get(&AssetProductRef::primary(key.source_id()))
                         })
                         .and_then(|prepared| prepared.meshes.get(key)),
                     AssetSlot::Handle(_) => None,
@@ -375,8 +377,14 @@ impl ShadedScene {
         {
             self.missing_models.insert(row.id, source.model);
         }
-        let enable_cameras = row.model.as_ref().is_some_and(|source| source.enable_cameras);
-        let enable_shadows = row.model.as_ref().is_some_and(|source| source.enable_shadows);
+        let enable_cameras = row
+            .model
+            .as_ref()
+            .is_some_and(|source| source.enable_cameras);
+        let enable_shadows = row
+            .model
+            .as_ref()
+            .is_some_and(|source| source.enable_shadows);
         let requested_material = row.model.as_ref().and_then(|source| source.material);
         let material = requested_material.filter(|key| self.surfaces.materials.contains_key(key));
         if let Some(key) = requested_material
@@ -557,6 +565,7 @@ impl ShadedScene {
             entities
                 .get(id)
                 .and_then(|&entity| world.get::<InheritedVisibility>(entity))
+                .copied()
                 .is_some_and(InheritedVisibility::get)
         };
         let scene_lights = self.lights.iter().filter(|id| visible(id)).count();
@@ -578,11 +587,17 @@ impl ShadedScene {
         &self,
         world: &World,
         entities: &HashMap<EntityUuid, Entity>,
-    ) -> (Preview3dCameraStatus, Option<ResolvedGameCamera>, usize, usize) {
+    ) -> (
+        Preview3dCameraStatus,
+        Option<ResolvedGameCamera>,
+        usize,
+        usize,
+    ) {
         let visible = |id: &EntityUuid| {
             entities
                 .get(id)
                 .and_then(|&entity| world.get::<InheritedVisibility>(entity))
+                .copied()
                 .is_some_and(InheritedVisibility::get)
         };
 
@@ -698,6 +713,7 @@ impl ShadedScene {
             entities
                 .get(id)
                 .and_then(|&entity| world.get::<InheritedVisibility>(entity))
+                .copied()
                 .is_some_and(InheritedVisibility::get)
         };
         let (scene_lights, model_lights) = self.visible_light_counts(world, entities);
@@ -784,6 +800,7 @@ impl ShadedScene {
             entities
                 .get(id)
                 .and_then(|&entity| world.get::<InheritedVisibility>(entity))
+                .copied()
                 .is_some_and(InheritedVisibility::get)
         };
         let (scene_lights, model_lights) = self.visible_light_counts(world, entities);
@@ -1052,8 +1069,14 @@ impl Instance {
                 light_count += 1;
             }
             if let Some(camera) = &node.camera
-                && let Some(embedded) =
-                    spawn_model_camera(world, entity, node.id, &node.name, camera, options.enable_cameras)
+                && let Some(embedded) = spawn_model_camera(
+                    world,
+                    entity,
+                    node.id,
+                    &node.name,
+                    camera,
+                    options.enable_cameras,
+                )
             {
                 cameras.push(embedded);
             }

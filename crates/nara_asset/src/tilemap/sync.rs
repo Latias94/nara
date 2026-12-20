@@ -1,9 +1,12 @@
 //! Sparse collision cells and independent acknowledgements for a runtime tilemap.
 use super::TileDefinition;
+use crate::{AssetSlotRevision, Handle};
 use nara_core::Vec2;
 use nara_ecs::bevy_ecs::change_detection::Tick;
-use crate::{AssetSlotRevision, Handle};
-use std::{collections::BTreeMap, sync::{Arc, Mutex, MutexGuard}};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 pub const SYNC_CHUNK_SIDE: i32 = 32;
 pub type TilePoint = (i32, i32);
@@ -18,7 +21,10 @@ pub struct TileRect {
 
 impl TileRect {
     pub fn cell(x: i32, y: i32) -> Self {
-        Self { min: (x, y), max: (x, y) }
+        Self {
+            min: (x, y),
+            max: (x, y),
+        }
     }
     pub fn union(self, other: Self) -> Self {
         Self {
@@ -28,12 +34,21 @@ impl TileRect {
     }
     pub fn expanded(self, cells: i32) -> Self {
         Self {
-            min: (self.min.0.saturating_sub(cells), self.min.1.saturating_sub(cells)),
-            max: (self.max.0.saturating_add(cells), self.max.1.saturating_add(cells)),
+            min: (
+                self.min.0.saturating_sub(cells),
+                self.min.1.saturating_sub(cells),
+            ),
+            max: (
+                self.max.0.saturating_add(cells),
+                self.max.1.saturating_add(cells),
+            ),
         }
     }
     pub fn chunks(self) -> Self {
-        Self { min: chunk(self.min), max: chunk(self.max) }
+        Self {
+            min: chunk(self.min),
+            max: chunk(self.max),
+        }
     }
     pub fn contains(self, (x, y): TilePoint) -> bool {
         (self.min.0..=self.max.0).contains(&x) && (self.min.1..=self.max.1).contains(&y)
@@ -79,7 +94,11 @@ pub enum TilemapConsumer {
 pub struct TilemapMutationLog(Arc<Mutex<TilemapSnapshot>>, Option<HydratedSource>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HydratedSource(pub Tick, pub Handle<super::TileSetAsset>, pub AssetSlotRevision);
+pub struct HydratedSource(
+    pub Tick,
+    pub Handle<super::TileSetAsset>,
+    pub AssetSlotRevision,
+);
 
 impl PartialEq for TilemapMutationLog {
     fn eq(&self, other: &Self) -> bool {
@@ -97,7 +116,13 @@ pub struct TilemapSnapshot {
 
 impl TilemapMutationLog {
     pub fn new(tile_size: Vec2) -> Self {
-        Self(Arc::new(Mutex::new(TilemapSnapshot { tile_size, ..Default::default() })), None)
+        Self(
+            Arc::new(Mutex::new(TilemapSnapshot {
+                tile_size,
+                ..Default::default()
+            })),
+            None,
+        )
     }
     /// Tag a published ECS component so fixed simulation can detect a newer
     /// authored grid before the presentation schedule runs again.
@@ -118,8 +143,12 @@ impl TilemapMutationLog {
             edit_revision: state.revisions.edit_revision,
             ..Default::default()
         };
-        let bounds = state.chunks.values().flat_map(|cells| cells.keys())
-            .map(|&(x, y)| TileRect::cell(x, y)).reduce(TileRect::union);
+        let bounds = state
+            .chunks
+            .values()
+            .flat_map(|cells| cells.keys())
+            .map(|&(x, y)| TileRect::cell(x, y))
+            .reduce(TileRect::union);
         state.pending.fill(bounds);
         Self(Arc::new(Mutex::new(state)), None)
     }
@@ -149,7 +178,9 @@ impl TilemapSnapshot {
         self.chunks.iter().map(|(&key, cells)| (key, cells))
     }
     pub fn solid(&self, point: TilePoint) -> bool {
-        self.chunks.get(&chunk(point)).and_then(|cells| cells.get(&point))
+        self.chunks
+            .get(&chunk(point))
+            .and_then(|cells| cells.get(&point))
             .is_some_and(|tile| tile.solid && !tile.one_way)
     }
     pub fn record(&mut self, point: TilePoint, tile: TileDefinition) {
@@ -195,7 +226,10 @@ mod tests {
         use TilemapConsumer::*;
         let log = TilemapMutationLog::new(Vec2::ONE);
         let mut state = log.snapshot();
-        let solid = TileDefinition { solid: true, ..Default::default() };
+        let solid = TileDefinition {
+            solid: true,
+            ..Default::default()
+        };
         for y in 0..64 {
             state.record((32, y), solid);
         }
@@ -204,14 +238,23 @@ mod tests {
         }
         state.record((32, 32), TileDefinition::default());
         assert!(!state.solid((32, 32)));
-        assert_eq!(state.pending(Physics), Some(TileRect { min: (32, 0), max: (32, 63) }));
+        assert_eq!(
+            state.pending(Physics),
+            Some(TileRect {
+                min: (32, 0),
+                max: (32, 63)
+            })
+        );
         state.commit(Physics, 63);
         for reader in [Render, Nav, Lighting] {
             assert_eq!(state.pending(reader), Some(TileRect::cell(32, 32)));
             state.commit(reader, 1);
         }
         let r = state.revisions();
-        assert_eq!([r.render_rev, r.physics_rev, r.nav_rev, r.lighting_rev], [r.edit_revision; 4]);
+        assert_eq!(
+            [r.render_rev, r.physics_rev, r.nav_rev, r.lighting_rev],
+            [r.edit_revision; 4]
+        );
         assert_eq!(r.edit_revision, 65);
     }
 }

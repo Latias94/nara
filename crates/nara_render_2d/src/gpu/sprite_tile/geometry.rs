@@ -34,7 +34,8 @@ pub(super) struct QuadInstance {
     uv_size: [f32; 2],
 }
 
-const _: () = assert!(size_of::<QuadInstance>() == crate::tilemap::TileAnimationStats::INSTANCE_BYTES);
+const _: () =
+    assert!(size_of::<QuadInstance>() == crate::tilemap::TileAnimationStats::INSTANCE_BYTES);
 
 impl From<&SpriteInstance> for QuadInstance {
     fn from(sprite: &SpriteInstance) -> Self {

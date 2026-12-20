@@ -81,9 +81,13 @@ impl Text2dLayoutCache {
             text.line_spacing.to_bits(),
             text.max_width.map(f32::to_bits),
             text.direction,
-        ).hash(&mut hash);
+        )
+            .hash(&mut hash);
         let key = hash.finish();
-        let revisions = text.font.into_iter().chain(text.fallback_fonts.iter().copied())
+        let revisions = text
+            .font
+            .into_iter()
+            .chain(text.fallback_fonts.iter().copied())
             .map(|h| assets.map(|a| a.slot_revision(h)));
         let cached = self.entries.entry(entity).or_insert_with(|| CachedText {
             key: !key,
@@ -94,7 +98,11 @@ impl Text2dLayoutCache {
             stats.cache_hits += 1;
         } else {
             stats.cache_misses += 1;
-            let fallbacks: Vec<_> = text.fallback_fonts.iter().filter_map(|&h| assets?.get(h)).collect();
+            let fallbacks: Vec<_> = text
+                .fallback_fonts
+                .iter()
+                .filter_map(|&h| assets?.get(h))
+                .collect();
             cached.layout.layout_with_fallbacks(text, font, &fallbacks);
             cached.key = key;
             cached.revisions.clear();
@@ -351,15 +359,19 @@ pub(crate) fn extract_sprites(
         if let Some(text) = text {
             let font = match text.font {
                 Some(handle) => assets.fonts.as_ref().and_then(|fonts| {
-                    fonts.get(handle).or_else(|| {
-                        text.fallback_fonts.iter().find_map(|&h| fonts.get(h))
-                    })
+                    fonts
+                        .get(handle)
+                        .or_else(|| text.fallback_fonts.iter().find_map(|&h| fonts.get(h)))
                 }),
                 None => assets.bitmap.as_ref().map(|f| &f.0),
             };
             if let Some(font) = font {
                 let layout = scratch.layouts.resolve(
-                    entity, text, font, assets.fonts.as_deref(), &mut scratch.stats.text_layout,
+                    entity,
+                    text,
+                    font,
+                    assets.fonts.as_deref(),
+                    &mut scratch.stats.text_layout,
                 );
                 for glyph in &layout.glyphs {
                     scratch.sprites.pin_image(glyph.image, capture_image);
@@ -517,7 +529,9 @@ pub(crate) fn extract_sprites(
     }
 
     scratch.layouts.entries.retain(|&entity, _| {
-        sources.get(entity).is_ok_and(|source| source.text.is_some())
+        sources
+            .get(entity)
+            .is_ok_and(|source| source.text.is_some())
     });
     scratch.tile_chunks.retain(|entity, instance, revision| {
         sources.get(entity).is_ok_and(|source| {

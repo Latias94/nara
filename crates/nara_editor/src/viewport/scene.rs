@@ -322,7 +322,7 @@ impl PreviewScene {
                     let Some(atlas_image) = images.get(&source.image) else {
                         continue;
                     };
-                    let set = TileSet::from_image(atlas_image.handle, source.layout)
+                    let set = TileSet::from_image(atlas_image.handle, source.layout.clone())
                         .with_sampler(source.sampler);
                     let handle = match self.tilesets.get(&map.tileset) {
                         Some((handle, _)) => *handle,
@@ -648,9 +648,9 @@ impl PreviewScene {
     }
 
     fn refresh_parity_3d(&mut self) {
-        let live = self
-            .shaded
-            .live_observations(self.runtime.world(), &self.entities, &self.asset_errors);
+        let live =
+            self.shaded
+                .live_observations(self.runtime.world(), &self.entities, &self.asset_errors);
         let mut report = Preview3dParityReport::from_document_and_live(
             None,
             self.shaded.view_mode(),
@@ -673,7 +673,10 @@ impl PreviewScene {
         self.shaded.view_mode()
     }
 
-    pub(crate) fn set_view_mode_3d(&mut self, mode: Preview3dViewMode) -> Result<(), ViewportError> {
+    pub(crate) fn set_view_mode_3d(
+        &mut self,
+        mode: Preview3dViewMode,
+    ) -> Result<(), ViewportError> {
         if self.shaded.view_mode() == mode {
             return Ok(());
         }

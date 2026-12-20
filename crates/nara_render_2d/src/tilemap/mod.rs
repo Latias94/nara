@@ -25,13 +25,15 @@ use nara_asset::tilemap::TileRuleLookup;
 
 pub use nara_asset::tilemap::{
     MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileAtlasRegion,
-    TileAutotileRule, TileDefinition, TileIndex, TileNeighborMatch, TileRuleCandidate,
+    TileAutotileRule, TileDefinition, TileIndex, TileNeighborMatch, TileRect, TileRuleCandidate,
     TileRuleNeighbors, TileSetAsset, TileSetAssetError, TileSetLoader, TileSetLoaderError,
-    TileTerrain, TileTerrainId, TileRect, TilemapMutationLog, TilemapDirtyRegion,
-    TilemapSyncRevisions, TilemapConsumer,
+    TileTerrain, TileTerrainId, TilemapConsumer, TilemapDirtyRegion, TilemapMutationLog,
+    TilemapSyncRevisions,
 };
 
-pub use nara_render_data::{TileAnimation, TileAnimationError, TileAnimationFrame, TileAnimationTable};
+pub use nara_render_data::{
+    TileAnimation, TileAnimationError, TileAnimationFrame, TileAnimationTable,
+};
 
 /// Shared virtual-time playback for all tilemaps. Sub-millisecond fractions survive pauses.
 #[derive(Debug, Clone, nara_ecs::Resource)]
@@ -596,7 +598,10 @@ impl Tilemap {
     }
 
     /// Spawn this bundle for code-first fixed-step collision with scene-runtime enabled.
-    pub fn into_synced_bundle(mut self, definitions: &[TileDefinition]) -> (Self, TilemapMutationLog) {
+    pub fn into_synced_bundle(
+        mut self,
+        definitions: &[TileDefinition],
+    ) -> (Self, TilemapMutationLog) {
         self.set_tile_definitions(definitions);
         let log = self.mutations.clone();
         (self, log)
@@ -649,7 +654,11 @@ impl Tilemap {
         if previous == Some(cell) {
             return previous;
         }
-        let tile = self.definitions.get(cell.tile.raw() as usize).copied().unwrap_or_default();
+        let tile = self
+            .definitions
+            .get(cell.tile.raw() as usize)
+            .copied()
+            .unwrap_or_default();
         self.mutations.record((coord.x, coord.y), tile);
         let chunk = self.mark_dirty(coord.chunk());
         chunk.cell_count += usize::from(previous.is_none());
@@ -666,7 +675,8 @@ impl Tilemap {
     fn remove_cell_value(&mut self, coord: TileCoord) -> Option<TileCell> {
         let previous = self.cells.remove(&coord);
         if previous.is_some() {
-            self.mutations.record((coord.x, coord.y), TileDefinition::default());
+            self.mutations
+                .record((coord.x, coord.y), TileDefinition::default());
             self.mark_dirty(coord.chunk()).cell_count -= 1;
         }
         previous

@@ -21,15 +21,23 @@ struct Run {
 }
 
 impl TilemapOccluder2d {
-    pub fn capture(&self, map: &Tilemap, global: &GlobalTransform2d) -> Vec<ExtractedLightOccluder2d> {
+    pub fn capture(
+        &self,
+        map: &Tilemap,
+        global: &GlobalTransform2d,
+    ) -> Vec<ExtractedLightOccluder2d> {
         let mut cache = self.0.lock().unwrap_or_else(|err| err.into_inner());
         let log = map.mutation_log();
         let mut state = log.snapshot();
         let reset = cache.log.as_ref() != Some(log);
-        let dirty = state.pending(TilemapConsumer::Lighting).map(|rect| rect.chunks());
+        let dirty = state
+            .pending(TilemapConsumer::Lighting)
+            .map(|rect| rect.chunks());
         if reset || dirty.is_some() {
             cache.log = Some(log.clone());
-            cache.chunks.retain(|&key, _| !reset && !dirty.is_some_and(|r| r.contains(key)));
+            cache
+                .chunks
+                .retain(|&key, _| !reset && !dirty.is_some_and(|r| r.contains(key)));
             let mut scanned = 0;
             for (key, cells) in state.collision_chunks() {
                 if !reset && !dirty.is_some_and(|r| r.contains(key)) {
@@ -42,11 +50,16 @@ impl TilemapOccluder2d {
                         continue;
                     }
                     if let Some(last) = runs.last_mut()
-                        && last.x == x && last.end.checked_add(1) == Some(y)
+                        && last.x == x
+                        && last.end.checked_add(1) == Some(y)
                     {
                         last.end = y;
                     } else {
-                        runs.push(Run { x, start: y, end: y });
+                        runs.push(Run {
+                            x,
+                            start: y,
+                            end: y,
+                        });
                     }
                 }
                 cache.chunks.insert(key, runs);
@@ -56,21 +69,26 @@ impl TilemapOccluder2d {
         drop(state);
         let affine = global.affine();
         let axis_aligned = affine.matrix2.x_axis.y == 0. && affine.matrix2.y_axis.x == 0.;
-        cache.chunks.values().flatten().filter_map(|run| {
-            let min = Vec2::new(run.x as f32, run.start as f32) * map.tile_size;
-            let max = Vec2::new(run.x as f32 + 1., run.end as f32 + 1.) * map.tile_size;
-            let points = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
-                .map(|point| affine.transform_point2(point));
-            let min = points.into_iter().reduce(Vec2::min)?;
-            let max = points.into_iter().reduce(Vec2::max)?;
-            if !min.is_finite() || !max.is_finite() || !min.cmplt(max).all() {
-                return None;
-            }
-            let mut blocker = ExtractedLightOccluder2d::rect(min, max);
-            if !axis_aligned {
-                blocker.polygon = Some(points.into());
-            }
-            Some(blocker)
-        }).collect()
+        cache
+            .chunks
+            .values()
+            .flatten()
+            .filter_map(|run| {
+                let min = Vec2::new(run.x as f32, run.start as f32) * map.tile_size;
+                let max = Vec2::new(run.x as f32 + 1., run.end as f32 + 1.) * map.tile_size;
+                let points = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
+                    .map(|point| affine.transform_point2(point));
+                let min = points.into_iter().reduce(Vec2::min)?;
+                let max = points.into_iter().reduce(Vec2::max)?;
+                if !min.is_finite() || !max.is_finite() || !min.cmplt(max).all() {
+                    return None;
+                }
+                let mut blocker = ExtractedLightOccluder2d::rect(min, max);
+                if !axis_aligned {
+                    blocker.polygon = Some(points.into());
+                }
+                Some(blocker)
+            })
+            .collect()
     }
 }
