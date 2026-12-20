@@ -7,6 +7,9 @@ extern readonly train: String = "tideport.train"
 extern readonly ferry: String = "tideport.ferry"
 extern readonly residents: String = "tideport.residents"
 extern readonly lod: String = "tideport.lod"
+extern readonly lod_legend: String = "tideport.lod_legend"
+extern readonly camera_focus: String = "tideport.camera_focus"
+extern readonly time_scale: String = "tideport.time_scale"
 extern readonly music: String = "tideport.music"
 extern readonly controls: String = "tideport.controls"
 
@@ -15,12 +18,14 @@ action camera_overview() = "tideport.camera_overview"
 action camera_bridge() = "tideport.camera_bridge"
 action camera_train() = "tideport.camera_train"
 action camera_resident() = "tideport.camera_resident"
+action speed_down() = "tideport.speed_down"
+action speed_up() = "tideport.speed_up"
 
 skin Panel {
     margin: 16px
-    w: 420px
+    w: 446px
     pad: 14px
-    gap: 6px
+    gap: 5px
     bg: #101c27e8
     border_width: 1px
     border_color: #91b7c2
@@ -48,19 +53,22 @@ component Label(value: String) {
 
 export component TideportHud() {
     col(skin: Panel) {
-        row(gap: 9px) {
-            text("TIDEPORT", color: #f3c876, font_size: 17px, font_weight: 700)
-            text(countdown, color: #f3c876, font_size: 17px, font_weight: 700)
+        row(gap: 9px, align: .center) {
+            text("TIDEPORT", color: #f3c876, font_size: 17px, font_weight: 700, hit: .none)
+            text(countdown, color: #f3c876, font_size: 17px, font_weight: 700, hit: .none)
+            text(time_scale, color: #8be0f0, font_size: 13px, font_weight: 700, hit: .none)
         }
+        text(camera_focus, color: #f7d996, font_size: 12px, font_weight: 700, hit: .none)
+        frame(w: 100%, h: 1px, bg: #365666)
         Label(value: tide)
         Label(value: bridge)
         Label(value: train)
         Label(value: ferry)
         Label(value: residents)
         Label(value: lod)
-        Label(value: music)
+        text(lod_legend, color: #9fd7e8, font_size: 11px, hit: .none)
         row(gap: 5px) {
-            button(key: "bridge", skin: Button, w: 68px, h: 25px) {
+            button(key: "bridge", skin: Button, w: 66px, h: 25px) {
                 on click => emit bridge_toggle()
                 text("Bridge", color: #edf6f4, font_size: 12px, hit: .none)
             }
@@ -70,17 +78,29 @@ export component TideportHud() {
             }
             button(key: "bridge_view", skin: Button, w: 74px, h: 25px) {
                 on click => emit camera_bridge()
-                text("2 Harbor", color: #edf6f4, font_size: 12px, hit: .none)
+                text("2 Bridge", color: #edf6f4, font_size: 12px, hit: .none)
             }
-            button(key: "train_view", skin: Button, w: 64px, h: 25px) {
+            button(key: "train_view", skin: Button, w: 68px, h: 25px) {
                 on click => emit camera_train()
                 text("3 Train", color: #edf6f4, font_size: 12px, hit: .none)
             }
-            button(key: "resident_view", skin: Button, w: 84px, h: 25px) {
+            button(key: "resident_view", skin: Button, w: 90px, h: 25px) {
                 on click => emit camera_resident()
-                text("4 Resident", color: #edf6f4, font_size: 12px, hit: .none)
+                text("4 Sim-LOD", color: #edf6f4, font_size: 12px, hit: .none)
             }
         }
-        text(controls, color: #b7d2dc, font_size: 11px, hit: .none)
+        row(gap: 6px, align: .center) {
+            text("Speed", color: #b7d2dc, font_size: 12px, hit: .none)
+            button(key: "speed_down", skin: Button, w: 28px, h: 23px) {
+                on click => emit speed_down()
+                text("-", color: #edf6f4, font_size: 13px, font_weight: 700, hit: .none)
+            }
+            button(key: "speed_up", skin: Button, w: 28px, h: 23px) {
+                on click => emit speed_up()
+                text("+", color: #edf6f4, font_size: 13px, font_weight: 700, hit: .none)
+            }
+            text(music, color: #b7d2dc, font_size: 12px, hit: .none)
+        }
+        text(controls, color: #9db9c4, font_size: 11px, hit: .none)
     }
 }

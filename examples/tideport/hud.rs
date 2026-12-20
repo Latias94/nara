@@ -17,6 +17,9 @@ pub struct TideportHud {
     pub ferry: String,
     pub residents: String,
     pub lod: String,
+    pub lod_legend: String,
+    pub camera_focus: String,
+    pub time_scale: String,
     pub music: String,
     pub controls: String,
 }
@@ -43,6 +46,8 @@ pub fn install(app: &mut App, target: RenderTarget) -> DemoResult {
                 "tideport.camera_bridge",
                 "tideport.camera_train",
                 "tideport.camera_resident",
+                "tideport.speed_down",
+                "tideport.speed_up",
             ]
             .into_iter()
             .map(String::from)
@@ -72,7 +77,12 @@ fn refresh(
     #[cfg(feature = "audio")] playback: Option<Res<crate::music::Playback>>,
 ) {
     hud.countdown = simulation.countdown_label();
-    hud.tide = format!("Tide +{:.2} m", simulation.tide_height * 2.4);
+    let level = crate::world::water_level(simulation.tide_height);
+    let surge = level - crate::world::SEA_LEVEL;
+    hud.tide = format!(
+        "Tide {level:+.2} m  (surge +{surge:.2} m · seawall +{:.1} m)",
+        crate::world::LAND
+    );
     hud.bridge = format!(
         "Bridge {}  lift {:.0}%",
         simulation.bridge_label(),
@@ -94,6 +104,9 @@ fn refresh(
         simulation.demotions,
         simulation.local_bank_stalls
     );
+    hud.lod_legend = "Sim-LOD Legend: Orange = Live (ECS+Nav) · Blue = Abstract".into();
+    hud.camera_focus = camera_focus_caption(simulation.camera_preset).into();
+    hud.time_scale = format!("{:.0}x", simulation.time_scale);
     let (phase, _) = crate::music::score_state_for(simulation.sim_seconds).mix();
     #[cfg(feature = "audio")]
     let status = match playback {
@@ -109,6 +122,15 @@ fn refresh(
     #[cfg(target_arch = "wasm32")]
     let controls = "Space bridge  +/- time  V quality  H HUD";
     hud.controls = controls.into();
+}
+
+fn camera_focus_caption(preset: u8) -> &'static str {
+    match preset {
+        2 => "Cam 2: Bridge Interlock — Press Space to yield Train vs Ferry",
+        3 => "Cam 3: Last Train — Coastal viaduct & drawbridge tracking",
+        4 => "Cam 4: East Bank Sim-LOD — Watch East crowd promote Blue -> Orange",
+        _ => "Cam 1: Overview — West Live (Orange) vs East Abstract (Blue)",
+    }
 }
 
 fn train_label(status: u8) -> &'static str {
@@ -142,6 +164,12 @@ fn apply_actions(
             Some("tideport.camera_bridge") => simulation.camera_preset = 2,
             Some("tideport.camera_train") => simulation.camera_preset = 3,
             Some("tideport.camera_resident") => simulation.camera_preset = 4,
+            Some("tideport.speed_down") => {
+                simulation.time_scale = (simulation.time_scale * 0.5).max(1.0);
+            }
+            Some("tideport.speed_up") => {
+                simulation.time_scale = (simulation.time_scale * 2.0).min(8.0);
+            }
             _ => {}
         }
     }
@@ -212,7 +240,7 @@ fn controls(world: &mut World) {
     if faster || slower {
         let mut simulation = world.resource_mut::<TideportSimulation>();
         simulation.time_scale = if faster {
-            (simulation.time_scale * 2.0).min(12.0)
+            (simulation.time_scale * 2.0).min(8.0)
         } else {
             (simulation.time_scale * 0.5).max(1.0)
         };

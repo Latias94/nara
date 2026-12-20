@@ -772,9 +772,9 @@ fn bascule_tips_meet_and_rise_symmetrically_beside_the_ferry() {
         assert_eq!(west.x, -east.x);
         assert_eq!(west.y, east.y);
         if progress == 0. {
-            assert_eq!(west, Vec3::new(0., 1.8, 0.));
+            assert_eq!(west, Vec3::new(0., crate::world::BRIDGE_Y, 0.));
         } else {
-            assert!(west.y > 1.8 && west.x < 0.);
+            assert!(west.y > crate::world::BRIDGE_Y && west.x < 0.);
         }
         if progress == 1. {
             assert!(east.x > 3.11 && east.y > 16.);
@@ -865,4 +865,90 @@ fn level_one_settlement_matches_a_fresh_world_restored_mid_lift() {
         save_state::snapshot(actual).unwrap(),
         save_state::snapshot(expected).unwrap()
     );
+}
+
+#[test]
+fn residents_never_walk_diagonally_across_water_or_bridge_piers() {
+    let mut world = World::new();
+    world.insert_resource(ResidentEntities::default());
+    install_navigation(&mut world).unwrap();
+    crate::scene_visuals::install_routes(&mut world).unwrap();
+
+    const STEPS_PER_SECOND: u32 = 4;
+    let mut observed_bridge_queue = false;
+    let mut observed_bridge_crossing = false;
+    for tick in 0..720 * STEPS_PER_SECOND {
+        let seconds = tick as f32 / STEPS_PER_SECOND as f32;
+        // Close the drawbridge mid-evacuation (30..105 s) to force real bridge queueing,
+        // and again during the ferry sailing window (538..572 s).
+        world
+            .resource_mut::<TideportSimulation>()
+            .bridge
+            .target_closed =
+            (30.0..105.0).contains(&seconds) || (538.0..572.0).contains(&seconds);
+        simulation::step_gameplay(
+            &mut world,
+            1.0 / STEPS_PER_SECOND as f32,
+            (tick + 1) as f32 / STEPS_PER_SECOND as f32,
+        );
+        let sim = world.resource::<TideportSimulation>();
+        for resident in &sim.residents {
+            let x = resident.position.x.abs();
+            let z = resident.position.z.abs();
+            assert!(
+                !(x < 18.0 && z > 2.6),
+                "resident {} walked diagonally over open water at {:?} (t = {:.2}s)",
+                resident.id,
+                resident.position,
+                sim.sim_seconds
+            );
+            if x < 18.0 {
+                observed_bridge_crossing = true;
+            }
+            if sim.bridge.policy() == OffMeshLinkPolicy::Closed
+                && simulation::crosses_channel(resident.origin, resident.destination)
+                && (20.0..=26.5).contains(&x)
+                && (1.5..=5.6).contains(&z)
+            {
+                observed_bridge_queue = true;
+            }
+        }
+    }
+    let sim = world.resource::<TideportSimulation>();
+    assert!(
+        observed_bridge_crossing,
+        "expected cross-bank residents to use bridge deck"
+    );
+    assert!(
+        observed_bridge_queue,
+        "expected residents to queue at bridge approach plaza while raised"
+    );
+    assert_eq!(sim.evacuated as usize, RESIDENT_COUNT);
+    assert_eq!(sim.stranded, 0);
+}
+
+#[test]
+fn storm_surge_floods_lower_piers_without_submerging_land() {
+    let calm_water = crate::world::water_level(0.0);
+    let storm_water = crate::world::water_level(1.0);
+    let max_wave_amplitude = crate::world::wave_amplitude(1.0);
+    assert!(
+        calm_water < crate::world::LOWER_PIER_Y,
+        "calm tide ({calm_water}) must leave lower wooden piers dry ({})",
+        crate::world::LOWER_PIER_Y
+    );
+    assert!(
+        storm_water > crate::world::LOWER_PIER_Y,
+        "storm surge ({storm_water}) must flood lower wooden piers ({})",
+        crate::world::LOWER_PIER_Y
+    );
+    assert!(
+        storm_water + max_wave_amplitude < crate::world::LAND,
+        "storm peak ({} + {}) must remain below island land ({})",
+        storm_water,
+        max_wave_amplitude,
+        crate::world::LAND
+    );
+    assert!(crate::world::BRIDGE_Y > crate::world::LAND);
+    assert!(crate::world::RAIL_SPLINE_Y > crate::world::BRIDGE_Y);
 }

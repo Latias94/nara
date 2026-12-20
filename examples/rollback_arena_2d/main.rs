@@ -47,20 +47,26 @@ fn interactive() -> DemoResult {
         DefaultPlugins::new("Nara | Rollback Arena 2D")
             .with_window_size(EXTENT.width, EXTENT.height),
     )?;
-    configure(&mut app, RenderTarget::PrimaryWindow)?;
+    // Launch interactive & Web Gallery sessions with 120 ms simulated lag so
+    // authoritative ghosts, golden rewind arcs, and snap vectors are visible immediately.
+    configure(&mut app, RenderTarget::PrimaryWindow, 120)?;
     app.run()?;
     Ok(())
 }
 
 #[derive(Resource, Default)]
-struct Controls {
+pub(crate) struct Controls {
     drive: Vec2,
     fire: bool,
+    cursor_logical: Option<Vec2>,
+    pub(crate) hovered: Option<display::HudAction>,
 }
 
-fn configure(app: &mut App, target: RenderTarget) -> DemoResult {
+fn configure(app: &mut App, target: RenderTarget, initial_lag_ms: u64) -> DemoResult {
     let world = app.world_mut()?;
-    world.insert_non_send(Match::new()?);
+    let mut duel = Match::new()?;
+    duel.lag_ms = initial_lag_ms;
+    world.insert_non_send(duel);
     world.spawn((
         Camera2d {
             target,
@@ -106,17 +112,82 @@ fn install_systems(app: &mut App, _target: RenderTarget) -> DemoResult {
     Ok(())
 }
 
+fn apply_hud_action(duel: &mut Match, action: display::HudAction) {
+    match action {
+        display::HudAction::CycleLag => duel.cycle_lag(),
+        display::HudAction::LagSpike => duel.burst = 4,
+        display::HudAction::ToggleGhosts => duel.show_ghosts = !duel.show_ghosts,
+        display::HudAction::ToggleControl => duel.toggle_control_mode(),
+    }
+}
+
 fn controls(
     keys: Res<ButtonInput<KeyCode>>,
+    input_frame: Option<Res<InputFrame>>,
+    pointer: WorldPointer,
+    cameras: Query<Entity, With<Camera2d>>,
     mut duel: NonSendMut<Match>,
     mut controls: ResMut<Controls>,
 ) {
     use KeyCode::*;
     if keys.just_pressed(KeyJ) {
-        duel.lag_ms = (duel.lag_ms + 80) % 240;
+        duel.cycle_lag();
     }
     if keys.just_pressed(KeyL) {
         duel.burst = 4;
+    }
+    if keys.just_pressed(KeyG) {
+        duel.show_ghosts = !duel.show_ghosts;
+    }
+    if keys.just_pressed(KeyC) {
+        duel.toggle_control_mode();
+    }
+    if let Some(frame) = input_frame.as_deref() {
+        let camera = cameras.iter().next();
+        let mut clicked_pos = None;
+        for (index, edge) in frame.edges().iter().enumerate() {
+            if frame.is_consumed(index) {
+                continue;
+            }
+            match edge.kind {
+                InputEdgeKind::PointerMoved { position, .. } => {
+                    controls.cursor_logical = Some(position);
+                }
+                InputEdgeKind::PointerLeft { .. } | InputEdgeKind::PointerCaptureLost { .. } => {
+                    controls.cursor_logical = None;
+                }
+                InputEdgeKind::PointerButton {
+                    button: MouseButton::Left,
+                    phase: ButtonTransitionPhase::Pressed,
+                    position,
+                    ..
+                } => {
+                    let pos = position.or(controls.cursor_logical);
+                    controls.cursor_logical = pos;
+                    clicked_pos = pos;
+                }
+                InputEdgeKind::Touch {
+                    phase: TouchPhase::Started,
+                    position,
+                    ..
+                } => {
+                    controls.cursor_logical = Some(position);
+                    clicked_pos = Some(position);
+                }
+                _ => {}
+            }
+        }
+        controls.hovered = camera
+            .zip(controls.cursor_logical)
+            .and_then(|(cam, pos)| pointer.window_to_world(cam, pos))
+            .and_then(display::hit_test_button);
+        if let Some(action) = camera
+            .zip(clicked_pos)
+            .and_then(|(cam, pos)| pointer.window_to_world(cam, pos))
+            .and_then(display::hit_test_button)
+        {
+            apply_hud_action(&mut duel, action);
+        }
     }
     let axis = |a, b| f32::from(keys.pressed(a)) - f32::from(keys.pressed(b));
     controls.drive = Vec2::new(axis(KeyD, KeyA), axis(KeyW, KeyS)).normalize_or_zero();
@@ -137,7 +208,7 @@ fn verify(dir: &std::path::Path) -> DemoResult {
     app.add_plugins(DefaultPlugins::offscreen())?;
     let mut builder = OffscreenRunner::builder(gpu, app, EXTENT, config)?;
     let target = RenderTarget::Image(builder.primary_image().image());
-    configure(builder.app_mut(), target)?;
+    configure(builder.app_mut(), target, 0)?;
     let mut runner = builder.start()?;
     let step = FixedTime::DEFAULT_TIMESTEP;
     for (name, lag, ticks) in [("sync", 0, 112), ("jitter", 160, 147)] {
@@ -218,4 +289,38 @@ fn rollback_arena_2d_schedules_have_no_ambiguities() {
             "{report:#?}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hud_buttons_hit_test_and_apply_actions_cleanly() {
+    let mut duel = Match::new().unwrap();
+    assert_eq!(
+        display::hit_test_button(Vec2::new(-478., -341.)),
+        Some(display::HudAction::CycleLag)
+    );
+    assert_eq!(
+        display::hit_test_button(Vec2::new(-246., -341.)),
+        Some(display::HudAction::LagSpike)
+    );
+    assert_eq!(
+        display::hit_test_button(Vec2::new(-22., -341.)),
+        Some(display::HudAction::ToggleGhosts)
+    );
+    assert_eq!(
+        display::hit_test_button(Vec2::new(206., -341.)),
+        Some(display::HudAction::ToggleControl)
+    );
+    assert_eq!(display::hit_test_button(Vec2::ZERO), None);
+
+    apply_hud_action(&mut duel, display::HudAction::CycleLag);
+    assert_eq!(duel.lag_ms, 80);
+    apply_hud_action(&mut duel, display::HudAction::LagSpike);
+    assert_eq!(duel.burst, 4);
+    apply_hud_action(&mut duel, display::HudAction::ToggleGhosts);
+    assert!(!duel.show_ghosts);
+    apply_hud_action(&mut duel, display::HudAction::ToggleControl);
+    assert!(duel.is_manual());
+    apply_hud_action(&mut duel, display::HudAction::ToggleControl);
+    assert!(!duel.is_manual());
 }
