@@ -1,5 +1,6 @@
 //! Orthographic tracking, framing, shake, and virtual shots.
 
+mod pixel_art;
 mod settings;
 mod shots;
 #[cfg(feature = "2d")]
@@ -7,6 +8,7 @@ mod tracking;
 #[cfg(feature = "2d")]
 mod virtual_camera;
 
+pub use pixel_art::{PixelArtPreset2d, PixelArtRect2d, PixelArtViewport2d};
 #[cfg(feature = "2d")]
 pub use runtime::{CAMERA_RIG_2D_PLUGIN_ID, CameraRig2dPlugin};
 pub use settings::{CameraBounds2d, CameraFraming2d, CameraRig2d, CameraShake2d};

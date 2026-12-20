@@ -13,8 +13,9 @@ pub use proposal::{
     ProposalDecisionResult, ProposalDiff, ProposalError, ProposalStatus, ProposalStore,
 };
 pub use query::{
-    NoopSpatialQueryProvider, PlacementChecks, PlacementQuery, SpatialQueryProvider,
-    SpatialQueryResult,
+    CapsuleClearanceReport3d, CapsuleProbe3d, ClearanceBlockKind, LocalRaycastHit3d,
+    LocalSceneSpatialQuery, NoopSpatialQueryProvider, PlacementChecks, PlacementQuery,
+    SpatialQueryProvider, SpatialQueryResult,
 };
 
 /// Logical view ID for headless consumers. A renderer can supply its own exact ID type instead.

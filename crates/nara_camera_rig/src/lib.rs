@@ -55,7 +55,7 @@ pub mod prelude {
     pub use crate::{
         CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin,
         CameraShake2d, CameraShake2dState, CameraTarget2d, CameraTargetGroup2d, CameraTracking2d,
-        VirtualCamera2d,
+        PixelArtPreset2d, PixelArtRect2d, PixelArtViewport2d, VirtualCamera2d,
     };
     #[cfg(feature = "3d")]
     pub use crate::{

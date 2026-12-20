@@ -19,7 +19,18 @@ use super::{hierarchy_order, in_viewport};
 /// Returns the topmost pickable mesh at a point on the world plane after spatial propagation.
 #[must_use]
 pub fn pick_mesh_2d(world: &World, position: Vec2, layers: RenderLayers) -> Option<Entity> {
-    pick_mesh(world, position, layers, |_| None).map(|(entity, _)| entity)
+    let policy = world
+        .get_resource::<super::Pick2dPolicy>()
+        .copied()
+        .unwrap_or_default();
+    pick_mesh(
+        world,
+        position,
+        layers,
+        |_| None,
+        |entity| super::entity_passes_policy(world, entity, position, |_| None, policy),
+    )
+    .map(|(entity, _)| entity)
 }
 
 /// Picks using the view's camera transform, including parallax and the camera's render layers.
@@ -30,9 +41,28 @@ pub fn pick_mesh_pointer_2d(world: &World, view: &ExtractedView, position: Vec2)
     let layers = CameraLayers2d::for_view(world.get_resource(), view, |entity| {
         world.get::<RenderLayers>(entity).copied()
     });
-    pick_mesh(world, view.viewport_to_world(position)?, layers, |entity| {
-        parallax::world_placement(world, entity, mapping).map(|placement| placement.presented)
-    })
+    let world_position = view.viewport_to_world(position)?;
+    let policy = world
+        .get_resource::<super::Pick2dPolicy>()
+        .copied()
+        .unwrap_or_default();
+    pick_mesh(
+        world,
+        world_position,
+        layers,
+        |entity| {
+            parallax::world_placement(world, entity, mapping).map(|placement| placement.presented)
+        },
+        |entity| {
+            super::entity_passes_policy(
+                world,
+                entity,
+                world_position,
+                |ancestor| parallax::world_placement(world, ancestor, mapping),
+                policy,
+            )
+        },
+    )
     .map(|(entity, _)| entity)
 }
 
@@ -49,6 +79,7 @@ pub(crate) fn pick_mesh(
     position: Vec2,
     layers: RenderLayers,
     translation: impl Fn(Entity) -> Option<Vec2>,
+    accept: impl Fn(Entity) -> bool,
 ) -> Option<(Entity, PainterOrder)> {
     if !position.is_finite() || layers.is_empty() {
         return None;
@@ -61,13 +92,18 @@ pub(crate) fn pick_mesh(
     query
         .iter(world)
         .filter_map(|(entity, mesh, global)| {
+            if !accept(entity) {
+                return None;
+            }
             let item = (entity, mesh, global, world.get(entity), world.get(entity));
             hit_order(meshes, item, position, layers, &translation, &pose)
         })
         .max_by(
             |(left_entity, left), (right_entity, right): &(Entity, PainterOrder)| {
                 left.compare(right).then_with(|| {
-                    hierarchy_order(world, *left_entity).cmp(&hierarchy_order(world, *right_entity))
+                    hierarchy_order(world, *left_entity)
+                        .cmp(&hierarchy_order(world, *right_entity))
+                        .then_with(|| left_entity.index_u32().cmp(&right_entity.index_u32()))
                 })
             },
         )

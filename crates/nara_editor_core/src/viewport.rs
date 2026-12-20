@@ -3,6 +3,7 @@
 //! Panel positions are logical pixels relative to the pane's top-left corner. World Y increases
 //! upward, and panel Y increases downward. The shell supplies pane-local pointer positions.
 
+mod framing;
 mod gizmo;
 mod picking;
 mod preview_3d;
@@ -27,10 +28,14 @@ pub use tile_brush::{
 use nara_core::{Mat3, Vec2};
 
 pub use crate::viewport_common::{AngleSnap, GizmoSnap, GizmoTransformError, GridSnap, ScaleSnap};
+pub use framing::CameraFramingGuide2d;
 pub use gizmo::{
     Gizmo2D, GizmoAxes2D, GizmoDelta2D, GizmoDrag2D, GizmoGeometry2D, GizmoHandle, GizmoRing2D,
 };
-pub use picking::{LocalBounds2D, PickCandidate2D, pick_box_2d};
+pub use picking::{
+    LocalBounds2D, Pick2dPolicy, PickAlphaMask2D, PickCandidate2D, PickClipMask2D, PickEntry2D,
+    PickOrder2D, PickTileGrid2D, pick_box_2d,
+};
 pub use transform::GizmoSelection2D;
 
 const FLIP_Y: Vec2 = Vec2::new(1.0, -1.0);

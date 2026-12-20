@@ -1,13 +1,65 @@
 use super::*;
-use nara_core::{Aabb3d, Mat4, Quat};
+use nara_core::{Aabb3d, Mat4, Quat, Ray3d};
+use nara_editor_core::spatial_ai::{
+    CapsuleClearanceReport3d, CapsuleProbe3d, ClearanceBlockKind, LocalRaycastHit3d,
+    LocalSceneSpatialQuery,
+};
 use nara_editor_core::viewport3d::{
     Gizmo3d, GizmoDrag3d, GizmoGeometry3d, GizmoMode3d, GizmoSpace, PickCandidate3D,
     PlacementPreview3D, PlacementSurface3D, pick_box_3d,
 };
 use nara_editor_gizmo::{
-    DepthMode3d, GizmoVisual3d, OverlayFrame3d, OverlayGrid3d, OverlayPrimitive3d,
-    collider_3d_primitives, gizmo_3d_primitives, light_3d_primitives, orientation_triad_layout,
+    CharacterClearanceOverlay3d, ClearanceBlockKind3d, DepthMode3d, DoorwayCalloutOverlay3d,
+    GizmoVisual3d, JointOverlay3d, OverlayFrame3d, OverlayGrid3d, OverlayPrimitive3d,
+    character_clearance_3d_primitives, collider_3d_primitives, doorway_callout_3d_primitives,
+    gizmo_3d_primitives, joint_3d_primitives, light_3d_primitives, orientation_triad_layout,
 };
+
+/// Optional 3D debug overlays (joints, character capsule clearance probes, doorway callouts).
+/// Empty by default so standard Studio captures are unaffected until explicitly populated.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct DebugOverlays3d {
+    pub joints: Vec<JointOverlay3d>,
+    pub clearance_probes: Vec<CharacterClearanceOverlay3d>,
+    pub doorway_callouts: Vec<DoorwayCalloutOverlay3d>,
+}
+
+impl DebugOverlays3d {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.joints.is_empty()
+            && self.clearance_probes.is_empty()
+            && self.doorway_callouts.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.joints.clear();
+        self.clearance_probes.clear();
+        self.doorway_callouts.clear();
+    }
+}
+
+/// Converts a pure-CPU [`CapsuleClearanceReport3d`] into a renderable 3D debug overlay probe.
+#[must_use]
+pub fn clearance_overlay_from_report(
+    probe: CapsuleProbe3d,
+    report: CapsuleClearanceReport3d,
+) -> CharacterClearanceOverlay3d {
+    CharacterClearanceOverlay3d {
+        center: report.probe_center,
+        half_height: probe.half_height,
+        radius: probe.radius,
+        clear: report.clear,
+        clearance_deficit: report.clearance_deficit,
+        contact_point: report.contact_point,
+        contact_normal: report.contact_normal,
+        block_kind: report.block_kind.map(|kind| match kind {
+            ClearanceBlockKind::Radius => ClearanceBlockKind3d::Radius,
+            ClearanceBlockKind::Headroom => ClearanceBlockKind3d::Headroom,
+            ClearanceBlockKind::SolidOverlap => ClearanceBlockKind3d::SolidOverlap,
+        }),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Layout {
@@ -430,6 +482,56 @@ impl EditorViewport {
             .map(|hit| hit.entity)
     }
 
+    pub fn set_debug_overlays_3d(&mut self, overlays: DebugOverlays3d) {
+        if self.debug_overlays_3d != overlays {
+            self.debug_overlays_3d = overlays;
+            self.dirty = true;
+        }
+    }
+
+    /// Evaluates pure-CPU character capsule clearance against authored 3D scene colliders.
+    #[must_use]
+    pub fn probe_character_clearance_3d(
+        &self,
+        document: &SceneDocument,
+        probe: CapsuleProbe3d,
+    ) -> CapsuleClearanceReport3d {
+        LocalSceneSpatialQuery::default().check_capsule_clearance(document, probe, None)
+    }
+
+    /// Sweeps a character capsule through authored 3D scene colliders to locate blocked doorways.
+    #[must_use]
+    pub fn probe_character_path_3d(
+        &self,
+        document: &SceneDocument,
+        start_center: Vec3,
+        end_center: Vec3,
+        half_height: f32,
+        radius: f32,
+        steps: usize,
+    ) -> CapsuleClearanceReport3d {
+        LocalSceneSpatialQuery::default().probe_capsule_path(
+            document,
+            start_center,
+            end_center,
+            half_height,
+            radius,
+            steps,
+            None,
+        )
+    }
+
+    /// Casts a pure-CPU ray against authored 3D scene colliders.
+    #[must_use]
+    pub fn raycast_scene_3d(
+        &self,
+        document: &SceneDocument,
+        ray: Ray3d,
+        max_distance: f32,
+    ) -> Option<LocalRaycastHit3d> {
+        LocalSceneSpatialQuery::default().raycast(document, ray, max_distance, None)
+    }
+
     pub(super) fn gizmo_3d(&self, session: &EditorSession) -> Option<Gizmo3d> {
         let mode = match self.tool {
             ToolMode::Move => GizmoMode3d::Translate,
@@ -537,6 +639,26 @@ impl EditorViewport {
                 stroke,
                 depth,
             });
+        }
+        if !self.debug_overlays_3d.is_empty() {
+            let debug_depth = DepthMode3d::DepthDimmed {
+                occluded_alpha_scale: 0.35,
+            };
+            for &joint in &self.debug_overlays_3d.joints {
+                frame
+                    .primitives
+                    .extend(joint_3d_primitives(joint, debug_depth));
+            }
+            for &probe in &self.debug_overlays_3d.clearance_probes {
+                frame
+                    .primitives
+                    .extend(character_clearance_3d_primitives(probe, debug_depth));
+            }
+            for &doorway in &self.debug_overlays_3d.doorway_callouts {
+                frame
+                    .primitives
+                    .extend(doorway_callout_3d_primitives(doorway, debug_depth));
+            }
         }
         if let Some((_, geometry)) = &snapshot.gizmo {
             frame.primitives.extend(gizmo_3d_primitives(
