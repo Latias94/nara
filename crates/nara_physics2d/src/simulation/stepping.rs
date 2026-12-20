@@ -42,7 +42,7 @@ pub(crate) fn step_physics(
     (time, settings): (Res<FixedTime>, Res<PhysicsInterpolationSettings>),
     (mut physics, mut edits): (ResMut<PhysicsWorld2d>, dirty::BodyEdits),
     (bodies, disabled, area_inputs, mut drop_throughs): StepQueries,
-    joints: Query<(Entity, &Joint2d, Option<&EntityIdentity>)>,
+    joints: JointInputs,
     mut messages: PhysicsMessages2d<'_>,
     mut commands: Commands,
     (mut events, mut areas, mut ordered, mut parked, mut warnings, entities): StepScratch,

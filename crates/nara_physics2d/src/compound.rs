@@ -1,11 +1,14 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use nara_core::Vec2;
 use nara_ecs::Component;
 use nara_scene::spatial::Transform2d;
 use rapier2d::{math::Pose, prelude::SharedShape};
 
-use crate::{Collider2d, PhysicsError2d, native_vector, validate_local_shape, validate_shape_pose};
+use crate::{
+    Collider2d, PhysicsError2d, PhysicsPose2d, native_vector, validate_local_shape,
+    validate_shape_pose,
+};
 
 /// One axis-aligned box in a compound collider's local space, in scene units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -14,15 +17,36 @@ pub struct CompoundBox2d {
     pub half_extents: Vec2,
 }
 
-/// Boxes attached as a single collider, with one pose, material, and collision group.
+/// A primitive in its collider's local frame. Compounds cannot be nested.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompoundPart2d {
+    pub pose: PhysicsPose2d,
+    pub shape: Collider2d,
+}
+
+impl From<CompoundBox2d> for CompoundPart2d {
+    fn from(value: CompoundBox2d) -> Self {
+        Self {
+            pose: PhysicsPose2d::new(value.center, 0.0),
+            shape: Collider2d::Box {
+                half_extents: value.half_extents,
+            },
+        }
+    }
+}
+
+/// Local shapes attached as a single collider, with one material and collision group.
 ///
-/// The boxes follow the entity's translation and rotation using the same transform rules as
-/// [`Collider2d`]. Use a separate entity for each subset of boxes with different layer masks.
+/// Parts follow the entity's translation and rotation using the same rules as [`Collider2d`].
+/// A compound made entirely of lines requires a static or kinematic body.
 #[derive(Component, Clone, Debug)]
 #[require(Transform2d)]
 #[component(summary_tick)]
 pub struct CompoundCollider2d {
     boxes: Arc<[CompoundBox2d]>,
+    // Tilemap chunks only need the compact box slice until a caller requests parts.
+    parts: OnceLock<Arc<[CompoundPart2d]>>,
+    pub(super) massless: bool,
     pub(super) shape: SharedShape,
 }
 
@@ -30,10 +54,10 @@ impl CompoundCollider2d {
     /// Validates nonempty local geometry and builds its reusable collision shape.
     pub fn new(boxes: impl Into<Arc<[CompoundBox2d]>>) -> Result<Self, PhysicsError2d> {
         let boxes = boxes.into();
-        if boxes.is_empty() {
+        if boxes.is_empty() || u32::try_from(boxes.len()).is_err() {
             return Err(PhysicsError2d::InvalidCollider);
         }
-        let mut parts = Vec::with_capacity(boxes.len());
+        let mut native = Vec::with_capacity(boxes.len());
         for part in boxes.iter() {
             let shape = Collider2d::Box {
                 half_extents: part.half_extents,
@@ -41,23 +65,114 @@ impl CompoundCollider2d {
             .native_shape()?;
             let pose = Pose::from_translation(native_vector(part.center));
             validate_shape_pose(&shape, &pose)?;
-            parts.push((pose, shape));
+            native.push((pose, shape));
         }
-        let shape = SharedShape::compound(parts);
+        let shape = SharedShape::compound(native);
         validate_local_shape(&shape)?;
-        Ok(Self { boxes, shape })
+        Ok(Self {
+            boxes,
+            parts: OnceLock::new(),
+            massless: false,
+            shape,
+        })
     }
 
-    /// Borrows the local boxes in construction order for debug drawing or inspection.
+    /// Builds a collider from local poses and primitives, preserving their input order.
+    pub fn from_parts(parts: impl Into<Arc<[CompoundPart2d]>>) -> Result<Self, PhysicsError2d> {
+        let parts = parts.into();
+        if parts.is_empty() || u32::try_from(parts.len()).is_err() {
+            return Err(PhysicsError2d::InvalidCollider);
+        }
+        let boxes = parts
+            .iter()
+            .map(|part| match part.shape {
+                Collider2d::Box { half_extents } if part.pose.rotation == 0.0 => {
+                    Some(CompoundBox2d {
+                        center: part.pose.translation,
+                        half_extents,
+                    })
+                }
+                _ => None,
+            })
+            .collect::<Option<Arc<[_]>>>()
+            .unwrap_or_default();
+        let mut native = Vec::with_capacity(parts.len());
+        let mut massless = true;
+        for part in parts.iter() {
+            let pose = part.pose.native()?;
+            let shape = part.shape.native_shape()?;
+            validate_shape_pose(&shape, &pose)?;
+            massless &= part.shape.is_line();
+            // Parry treats polylines as composites and forbids nested composites.
+            if let Some(line) = shape.as_polyline() {
+                for segment in line.segments() {
+                    let edge = SharedShape::new(segment);
+                    validate_shape_pose(&edge, &pose)?;
+                    native.push((pose, edge));
+                }
+            } else {
+                native.push((pose, shape));
+            }
+        }
+        if u32::try_from(native.len()).is_err() {
+            return Err(PhysicsError2d::InvalidCollider);
+        }
+        let shape = SharedShape::compound(native);
+        if massless {
+            validate_shape_pose(&shape, &Pose::IDENTITY)?;
+        } else {
+            validate_local_shape(&shape)?;
+        }
+        Ok(Self {
+            parts: OnceLock::from(parts),
+            boxes,
+            massless,
+            shape,
+        })
+    }
+
+    /// Borrows the authored parts, including each polyline as a single part.
+    #[must_use]
+    pub fn parts(&self) -> &[CompoundPart2d] {
+        self.parts.get_or_init(|| {
+            self.boxes
+                .iter()
+                .copied()
+                .map(CompoundPart2d::from)
+                .collect()
+        })
+    }
+
+    /// All local boxes in construction order, or an empty slice if any part is not
+    /// an unrotated box. Use [`Self::parts`] for general geometry.
     #[must_use]
     pub fn boxes(&self) -> &[CompoundBox2d] {
         &self.boxes
+    }
+
+    pub(super) fn validate_world_edges(&self, world: &Pose) -> Result<(), PhysicsError2d> {
+        if !self.boxes.is_empty() {
+            return Ok(());
+        }
+        // The aggregate bounds can remain valid after a short edge collapses.
+        // Native parts include each individual edge of an authored polyline.
+        let compound = self.shape.as_compound().expect("constructed compound");
+        for (local, part) in compound.shapes() {
+            if part.as_segment().is_some() {
+                validate_shape_pose(part, &(*world * *local))?;
+            }
+        }
+        Ok(())
     }
 }
 
 impl PartialEq for CompoundCollider2d {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.boxes, &other.boxes) || self.boxes == other.boxes
+        if !self.boxes.is_empty() || !other.boxes.is_empty() {
+            return Arc::ptr_eq(&self.boxes, &other.boxes) || self.boxes == other.boxes;
+        }
+        let (a, b) = (self.parts(), other.parts());
+        std::ptr::eq(a, b) || a == b
     }
 }
 

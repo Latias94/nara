@@ -263,6 +263,38 @@ fn segments_polylines_and_convex_hulls_use_the_committed_edges() {
 }
 
 #[test]
+fn compound_outlines_compose_every_local_primitive_with_the_body_pose() {
+    use nara_physics2d::CompoundPart2d;
+    let parts = [
+        Collider2d::rect(Vec2::new(4.0, 1.0)),
+        Collider2d::circle(0.75),
+        Collider2d::capsule_x(1.0, 0.5),
+        Collider2d::capsule_y(1.0, 0.5),
+        Collider2d::convex_polygon([Vec2::NEG_X, Vec2::X, Vec2::Y]),
+        Collider2d::segment(Vec2::ZERO, Vec2::X),
+        Collider2d::polyline([Vec2::ZERO, Vec2::X, Vec2::Y]),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, shape)| CompoundPart2d {
+        pose: PhysicsPose2d::new(Vec2::new(5.0 * i as f32, 2.0), FRAC_PI_2),
+        shape,
+    })
+    .collect::<Vec<_>>();
+    let draw = draw_collider(CompoundCollider2d::from_parts(parts.clone()).unwrap());
+    let color = PhysicsDebugDraw2dConfig::default().static_color;
+    assert_eq!(draw.lines().len(), 4 + 24 + 26 + 26 + 3 + 1 + 2);
+    for part in parts {
+        let reference = draw_collider(part.shape);
+        let compose = |point: Vec2| world_point(part.pose.translation + point - ORIGIN);
+        for line in reference.lines() {
+            let [a, b] = line.points.map(compose);
+            assert!(has_line(&draw, a, b, color), "missing {a:?} to {b:?}");
+        }
+    }
+}
+
+#[test]
 fn compound_boxes_compose_parent_rotation_and_local_offsets() {
     let boxes = [
         CompoundBox2d {

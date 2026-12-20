@@ -43,6 +43,36 @@ pub fn has_finite_squared_length<const N: usize>(components: [f32; N]) -> bool {
         .is_finite()
 }
 
+/// Transforms local bounds by the supplied world basis columns and rounds each
+/// endpoint outward. Projecting endpoints avoids cancellation in center ± half-size.
+#[must_use]
+pub fn transformed_aabb<const N: usize>(
+    mins: [f32; N],
+    maxs: [f32; N],
+    translation: [f32; N],
+    basis: [[f64; N]; N],
+) -> ([f32; N], [f32; N]) {
+    let mut lower = translation.map(f64::from);
+    let mut upper = lower;
+    for ((column, min), max) in basis.into_iter().zip(mins).zip(maxs) {
+        for (axis, scale) in column.into_iter().enumerate() {
+            let a = scale * f64::from(min);
+            let b = scale * f64::from(max);
+            lower[axis] += a.min(b);
+            upper[axis] += a.max(b);
+        }
+    }
+    let round_up = |x: f64| {
+        let rounded = x as f32;
+        if f64::from(rounded) < x {
+            rounded.next_up()
+        } else {
+            rounded
+        }
+    };
+    (lower.map(|x| -round_up(-x)), upper.map(round_up))
+}
+
 /// Geometry for an active contact query. The point is in world space and the normal points
 /// from `a` to `b`. A zero normal indicates that geometry was unavailable for the overlap.
 #[derive(Clone, Copy, Debug, PartialEq)]

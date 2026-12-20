@@ -29,10 +29,10 @@ use rapier2d::prelude::{
 };
 
 use crate::{
-    Ccd2d, Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, ExternalImpulse2d,
-    ExternalImpulseAtPoint2d, Joint2d, MassProperties2d, OneWayCollider2d, OneWayPassThrough2d,
-    PhysicsDisablePolicy2d, PhysicsError2d, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d,
-    Sensor2d, Teleport2d, Velocity2d,
+    Ccd2d, Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, CompoundPart2d,
+    ExternalImpulse2d, ExternalImpulseAtPoint2d, Joint2d, JointMotor2d, MassProperties2d,
+    OneWayCollider2d, OneWayPassThrough2d, PhysicsDisablePolicy2d, PhysicsError2d,
+    PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d, Teleport2d, Velocity2d,
     dynamics::{ConsumedImpulses, DynamicsInput},
     native_groups, native_vector,
     one_way::{OneWayPhysicsHooks, OneWayState},
@@ -196,20 +196,26 @@ pub struct ColliderGeometry2d<'a> {
     pub sensor: bool,
 }
 
-/// A compound collider's world pose and local boxes from the last completed step.
+/// A compound collider's world pose and local shapes from the last completed step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompoundColliderGeometry2d<'a> {
     pub entity: Entity,
     pub pose: PhysicsPose2d,
     pub sensor: bool,
-    boxes: &'a [CompoundBox2d],
+    spec: &'a CompoundCollider2d,
 }
 
 impl<'a> CompoundColliderGeometry2d<'a> {
-    /// Borrows the local boxes. Apply `pose` to draw them in world space.
+    /// Borrows the local boxes for a box-only collider. See [`CompoundCollider2d::boxes`].
     #[must_use]
     pub fn boxes(&self) -> &'a [CompoundBox2d] {
-        self.boxes
+        self.spec.boxes()
+    }
+
+    /// Compose each local pose with the collider's world pose.
+    #[must_use]
+    pub fn parts(&self) -> &'a [CompoundPart2d] {
+        self.spec.parts()
     }
 }
 
@@ -304,7 +310,7 @@ impl PhysicsWorld2d {
                 entity,
                 pose: PhysicsPose2d::from_native(collider.position()),
                 sensor: collider.is_sensor(),
-                boxes: spec.boxes(),
+                spec,
             })
         })
     }
@@ -397,7 +403,10 @@ impl PhysicsWorld2d {
         if let Some(mass) = mass {
             mass.validate()?;
         }
-        if body_type.is_dynamic() && input.collider.is_some_and(Collider2d::is_line) {
+        if body_type.is_dynamic()
+            && (input.collider.is_some_and(Collider2d::is_line)
+                || input.compound.is_some_and(|spec| spec.massless))
+        {
             return Err(PhysicsError2d::MasslessDynamicCollider);
         }
         let material = input.material.copied().unwrap_or_default();
@@ -450,13 +459,16 @@ impl PhysicsWorld2d {
             }
             _ => None,
         };
-        if let Some((_, shape)) = &replacement {
-            validate_shape_pose(shape, &pose)?;
-        } else if has_collider
-            && let Some(collider) = prior_collider
-            && prior_body.is_some_and(|body| body.position() != &pose)
-        {
-            validate_shape_pose(self.native.colliders[collider.handle].shared_shape(), &pose)?;
+        let pose_changed = prior_body.is_some_and(|body| body.position() != &pose);
+        if has_collider && (replacement.is_some() || pose_changed) {
+            if let Some(spec) = input.compound {
+                spec.validate_world_edges(&pose)?;
+            }
+            if let Some((_, shape)) = &replacement {
+                validate_shape_pose(shape, &pose)?;
+            } else if let Some(collider) = prior_collider {
+                validate_shape_pose(self.native.colliders[collider.handle].shared_shape(), &pose)?;
+            }
         }
 
         let order = input.order_key();
@@ -563,11 +575,7 @@ impl PhysicsWorld2d {
             .synchronize(&mut self.native, entry.handle, mass_changed)
     }
 
-    fn synchronize_joints(
-        &mut self,
-        joints: &Query<(Entity, &Joint2d, Option<&EntityIdentity>)>,
-        ordered: &mut Vec<Entity>,
-    ) {
+    fn synchronize_joints(&mut self, joints: &JointInputs, ordered: &mut Vec<Entity>) {
         self.joint_errors.clear();
         ordered.extend(self.joints.keys().filter(|&&owner| !joints.contains(owner)));
         ordered.sort_unstable_by_key(|owner| registration_order((self.joints[owner].order, None)));
@@ -577,17 +585,19 @@ impl PhysicsWorld2d {
             }
         }
 
-        ordered.extend(joints.iter().map(|(owner, _, _)| owner));
+        ordered.extend(joints.iter().map(|(owner, ..)| owner));
         let order =
-            |owner| EntityOrderKey::new(owner, joints.get(owner).ok().and_then(|(_, _, id)| id));
+            |owner| EntityOrderKey::new(owner, joints.get(owner).ok().and_then(|(.., id)| id));
         ordered.sort_unstable_by_key(|&owner| registration_order((order(owner), None)));
         for owner in ordered.drain(..) {
-            let Ok((_, &joint, identity)) = joints.get(owner) else {
+            let Ok((_, &joint, motor, identity)) = joints.get(owner) else {
                 continue;
             };
+            let motor = motor.copied();
             let order = EntityOrderKey::new(owner, identity);
             if let Some(entry) = self.joints.get_mut(&owner)
                 && entry.spec == joint
+                && entry.motor == motor
                 && self
                     .bodies
                     .get(&joint.first)
@@ -604,7 +614,7 @@ impl PhysicsWorld2d {
             if let Some(entry) = self.joints.remove(&owner) {
                 entry.retire(&mut self.native);
             }
-            match self.insert_joint(joint, order) {
+            match self.insert_joint(joint, motor, order) {
                 Ok(entry) => {
                     self.joints.insert(owner, entry);
                 }
@@ -618,6 +628,7 @@ impl PhysicsWorld2d {
     fn insert_joint(
         &mut self,
         joint: Joint2d,
+        motor: Option<JointMotor2d>,
         order: EntityOrderKey,
     ) -> Result<JointEntry, PhysicsError2d> {
         if joint.first == joint.second {
@@ -634,12 +645,13 @@ impl PhysicsWorld2d {
         let second = endpoint(joint.second)?;
         let handle = self
             .native
-            .insert_impulse_joint(first, second, joint.native()?);
+            .insert_impulse_joint(first, second, joint.native(motor)?);
         if !joint.contacts_enabled {
             refresh_joint_contacts(&mut self.native, [first, second]);
         }
         Ok(JointEntry {
             spec: joint,
+            motor,
             handle,
             order,
         })
@@ -683,10 +695,22 @@ impl PhysicsWorld2d {
     }
 }
 
+type JointInputs<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Joint2d,
+        Option<&'static JointMotor2d>,
+        Option<&'static EntityIdentity>,
+    ),
+>;
+
 #[derive(Clone)]
 struct JointEntry {
     order: EntityOrderKey,
     spec: Joint2d,
+    motor: Option<JointMotor2d>,
     handle: ImpulseJointHandle,
 }
 

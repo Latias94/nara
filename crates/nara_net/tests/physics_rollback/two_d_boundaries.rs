@@ -70,6 +70,56 @@ fn grid(column: i32) -> TilemapColliderGrid2d {
 }
 
 #[test]
+fn tilemap_child_compound_digest_tracks_pending_and_committed_parts() {
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
+    let map = app.world_mut().unwrap().spawn((identity(1), grid(0))).id();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    let child = runner
+        .app()
+        .world()
+        .get::<TilemapColliders2d>(map)
+        .unwrap()
+        .entities()[0];
+    let edit = |runner: &mut RollbackWorldRunner, pose, shape| {
+        let compound = CompoundCollider2d::from_parts([CompoundPart2d { pose, shape }]).unwrap();
+        runner
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .entity_mut(child)
+            .insert(compound);
+    };
+    let pose = PhysicsPose2d::new(Vec2::X, 0.25);
+    let capsule = Collider2d::capsule_x(0.5, 0.25);
+    edit(&mut runner, pose, capsule.clone());
+    let pending = runner.canonical_digest().unwrap();
+    let checkpoint = runner.capture_checkpoint().unwrap();
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    let committed = runner.canonical_digest().unwrap();
+    for (other_pose, other_shape) in [
+        (PhysicsPose2d::new(Vec2::Y, 0.25), capsule.clone()),
+        (PhysicsPose2d::new(Vec2::X, 0.5), capsule.clone()),
+        (pose, Collider2d::capsule_y(0.5, 0.25)),
+        (pose, Collider2d::capsule_x(0.5, 0.5)),
+    ] {
+        runner.restore_checkpoint(&checkpoint).unwrap();
+        assert_eq!(runner.canonical_digest().unwrap(), pending);
+        edit(&mut runner, other_pose, other_shape);
+        assert_ne!(runner.canonical_digest().unwrap(), pending);
+        runner.step(STEP, RecordedActions::default()).unwrap();
+        // Equalize pending inputs so only committed geometry can distinguish these runs.
+        edit(&mut runner, pose, capsule.clone());
+        assert_ne!(runner.canonical_digest().unwrap(), committed);
+    }
+    runner.restore_checkpoint(&checkpoint).unwrap();
+    assert_eq!(runner.canonical_digest().unwrap(), pending);
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    assert_eq!(runner.canonical_digest().unwrap(), committed);
+}
+
+#[test]
 fn local_tilemap_grid_and_generated_cache_are_rejected() {
     use nara_net::{NetError, rollback::RollbackLocal};
 

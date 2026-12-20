@@ -224,7 +224,6 @@ mod planar {
     );
     fields!(CharacterMotor2d, velocity, filter, mode);
     fields!(CharacterMovement, translation, collision_count);
-    fields!(CompoundBox2d, center, half_extents);
     fields!(OneWayCollider2d, normal, surface_tolerance);
     fields!(OneWayPassThrough2d, remaining_seconds, ignored_platforms);
     fields!(
@@ -342,7 +341,7 @@ mod planar {
         v.velocity().write(o);
         v.movement.write(o);
     });
-    field!(CompoundCollider2d, v, o, v.boxes().write(o));
+    field!(CompoundCollider2d, v, o, v.encode_checkpoint(o), cache_if v.boxes().is_empty(), PartialEq::eq);
     field!(TilemapColliderGrid2d, v, o, {
         v.tile_size().write(o);
         o.len_prefix(v.cells().len());

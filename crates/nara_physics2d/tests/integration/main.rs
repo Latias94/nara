@@ -7,6 +7,7 @@ mod interpolation;
 mod modeling;
 mod motor;
 mod one_way_and_areas;
+mod physics_parity;
 mod platformer;
 mod soak;
 mod stateless_character;

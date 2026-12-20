@@ -80,7 +80,9 @@ use thiserror::Error;
 
 pub use area::{Buoyancy2d, PhysicsArea2d, PointGravity2d};
 pub use character::CharacterMovement;
-pub use compound::{CompoundBox2d, CompoundCollider2d, GridRect, merge_solid_grid_rects};
+pub use compound::{
+    CompoundBox2d, CompoundCollider2d, CompoundPart2d, GridRect, merge_solid_grid_rects,
+};
 #[cfg(feature = "debug-draw")]
 pub use debug_draw::{
     PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin, draw_physics_world_2d, merged_tiles_2d,
@@ -94,7 +96,7 @@ pub use events::{
     CollisionEvent2d, ContactEvent2d, ContactForceEvent2d, ImpactEvent2d, PhysicsAreaEvent2d,
     SensorEvent2d,
 };
-pub use joint::{Joint2d, JointKind2d};
+pub use joint::{Joint2d, JointKind2d, JointMotor2d};
 pub use motor::{CharacterMotor2d, CharacterMotorMode2d, CharacterMovement2d, CharacterState2d};
 pub use nara_physics::{
     CharacterPosture, CharacterPush, CollisionGroups2d, CollisionLayerMask, ContactManifold,
@@ -125,18 +127,18 @@ pub mod prelude {
         Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMotorMode2d, CharacterMovement,
         CharacterMovement2d, CharacterPosture, CharacterPush, CharacterState2d, Collider2d,
         CollisionEvent2d, CollisionGroups2d, CollisionLayerMask, CompoundBox2d, CompoundCollider2d,
-        ContactEvent2d, ContactForceEvent2d, ContactManifold, ContactPair, ContactPoint,
-        CoyoteTimer, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
+        CompoundPart2d, ContactEvent2d, ContactForceEvent2d, ContactManifold, ContactPair,
+        ContactPoint, CoyoteTimer, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
         ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, ImpactEvent2d, Joint2d,
-        JointKind2d, JumpBuffer, JumpTimers, LockedAxes2d, MassProperties2d, OneWayCollider2d,
-        OneWayPassThrough2d, Physics2dConfig, Physics2dPlugin, Physics2dSet, PhysicsArea2d,
-        PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsDisablePolicy2d, PhysicsError2d,
-        PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d,
-        PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
-        PlatformerConfig, PlatformerMovement, PointGravity2d, PointProjection2d, PreparedShape2d,
-        RayHit2d, RigidBody2d, RigidBodyMode, Sensor2d, SensorEvent2d, ShapeHit2d,
-        TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d,
-        TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
+        JointKind2d, JointMotor2d, JumpBuffer, JumpTimers, LockedAxes2d, MassProperties2d,
+        OneWayCollider2d, OneWayPassThrough2d, Physics2dConfig, Physics2dPlugin, Physics2dSet,
+        PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsDisablePolicy2d,
+        PhysicsError2d, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d,
+        PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep,
+        PlatformerCharacter, PlatformerConfig, PlatformerMovement, PointGravity2d,
+        PointProjection2d, PreparedShape2d, RayHit2d, RigidBody2d, RigidBodyMode, Sensor2d,
+        SensorEvent2d, ShapeHit2d, TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, Teleport2d,
+        TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin};
@@ -179,6 +181,8 @@ impl Plugin for Physics2dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         events::install_messages(app)?;
         app.register_fixed_checkpoint::<PhysicsDisablePolicy2d>()?;
+        app.register_fixed_checkpoint::<JointMotor2d>()?;
+        app.register_fixed_checkpoint::<CompoundCollider2d>()?;
         nara_physics::install_physics_schedule(app)?;
         #[cfg(feature = "scene-runtime")]
         nara_scene::install_tilemap_resolution(app)?;
@@ -424,6 +428,8 @@ pub enum PhysicsError2d {
     InvalidMassProperties,
     #[error("the query point must be finite")]
     InvalidQueryPoint,
+    #[error("query bounds must be finite and ordered on every axis")]
+    InvalidQueryBounds,
     #[error(
         "an ECS character needs a transform, motor state, and a root position-based kinematic body, with at most one explicit controller"
     )]
@@ -462,7 +468,9 @@ pub enum PhysicsError2d {
     JointSameBody,
     #[error("joint body {0:?} is absent from the physics world")]
     JointBodyUnavailable(Entity),
-    #[error("a joint needs finite local frames and valid limits or spring coefficients")]
+    #[error(
+        "a joint needs finite frames, valid limits and coefficients, and a supported motor axis"
+    )]
     InvalidJoint,
     #[error(
         "a ray needs a finite origin, direction, and endpoint, a nonzero direction, and a nonnegative range"
@@ -498,7 +506,10 @@ fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError2d> {
         return Ok(());
     }
     let mass = shape.mass_properties(1.0);
-    if positive_finite(mass.mass()) && positive_finite(mass.principal_inertia()) {
+    if positive_finite(mass.mass())
+        && mass.local_com.is_finite()
+        && positive_finite(mass.principal_inertia())
+    {
         Ok(())
     } else {
         Err(PhysicsError2d::InvalidCollider)
@@ -508,12 +519,21 @@ fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError2d> {
 fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError2d> {
     let bounds = shape.compute_aabb(pose);
     let extents = bounds.extents();
-    let line = shape.as_segment().is_some() || shape.as_polyline().is_some();
+    let line = || {
+        shape.as_segment().is_some()
+            || shape.as_polyline().is_some()
+            || shape.as_compound().is_some_and(|compound| {
+                compound
+                    .shapes()
+                    .iter()
+                    .all(|(_, part)| part.as_segment().is_some())
+            })
+    };
     if bounds.mins.is_finite()
         && bounds.maxs.is_finite()
         && bounds.center().is_finite()
         && nara_physics::has_finite_squared_length(extents.to_array())
-        && (extents.min_element() > 0.0 || (line && extents.max_element() > 0.0))
+        && (extents.min_element() > 0.0 || (line() && extents.max_element() > 0.0))
     {
         Ok(())
     } else {

@@ -415,6 +415,8 @@ pub enum PhysicsError3d {
     InvalidJoint,
     #[error("the query point must be finite")]
     InvalidQueryPoint,
+    #[error("query bounds must be finite and ordered on every axis")]
+    InvalidQueryBounds,
     #[error(
         "a ray needs a finite origin, direction, and endpoint, a nonzero direction, and a nonnegative range"
     )]
