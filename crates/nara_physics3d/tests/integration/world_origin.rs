@@ -59,6 +59,85 @@ fn physics(app: &App) -> &PhysicsWorld3d {
     app.world().resource()
 }
 
+#[test]
+fn compound_aabb_keeps_asymmetric_and_wide_span_endpoints_after_rebase() {
+    use nara_physics3d::{CompoundCollider3d, PhysicsPose3d};
+    let delta = Vec3::Y * FAR;
+    for max in [1.9, 8192.0, 131072.0, 2_097_152.0] {
+        let mut app = app(Vec3::ZERO);
+        let compound = CompoundCollider3d::new([
+            (PhysicsPose3d::IDENTITY, Collider3d::sphere(0.1)),
+            (
+                PhysicsPose3d::new(Vec3::X * (max - 0.5), Quat::IDENTITY),
+                Collider3d::sphere(0.5),
+            ),
+        ])
+        .unwrap();
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((compound, Transform3d::from_translation(delta)))
+            .id();
+        step(&mut app);
+        let check = |app: &App, center: Vec3| {
+            for x in [-0.1, max] {
+                let point = center + Vec3::X * x;
+                assert_eq!(
+                    physics(app)
+                        .overlap_aabb(point, point, Default::default())
+                        .unwrap(),
+                    [entity],
+                    "{max}"
+                );
+            }
+            let outside = center + Vec3::X * (-0.1_f32).next_down();
+            assert!(
+                physics(app)
+                    .overlap_aabb(outside, outside, Default::default())
+                    .unwrap()
+                    .is_empty()
+            );
+        };
+        check(&app, delta);
+        rebase(&mut app, delta);
+        check(&app, Vec3::ZERO);
+        // This exact rotation maps X to Y, preserving the endpoint at -0.1.
+        let rotation = Quat::from_xyzw(0.5, 0.5, 0.5, 0.5);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .insert(Transform3d::from_rotation(rotation));
+        step(&mut app);
+        let point = Vec3::NEG_Y * 0.1;
+        assert_eq!(
+            physics(&app)
+                .overlap_aabb(point, point, Default::default())
+                .unwrap(),
+            [entity],
+            "rotated {max}"
+        );
+    }
+}
+
+#[test]
+fn aabb_follows_the_rebased_scene_between_fixed_ticks() {
+    let mut app = app(Vec3::ZERO);
+    let delta = Vec3::new(FAR, -FAR, FAR);
+    let center = delta + Vec3::new(1.0, 2.0, 3.0);
+    let (target, actor) = spawn_pair(&mut app, false, center, Vec3::Z * 2.0);
+    step(&mut app);
+    let query = |app: &App, p: Vec3| {
+        physics(app)
+            .overlap_aabb(p - Vec3::ONE, p + Vec3::ONE, Default::default())
+            .unwrap()
+    };
+    assert_eq!(query(&app, center), [target]);
+    rebase(&mut app, delta);
+    assert!(query(&app, center).is_empty());
+    assert_eq!(query(&app, center - delta), [target]);
+    assert_eq!(query(&app, center - delta + Vec3::Z * 2.0), [actor]);
+}
+
 fn pair(first: Entity, second: Entity) -> (Entity, Entity) {
     (first.min(second), first.max(second))
 }

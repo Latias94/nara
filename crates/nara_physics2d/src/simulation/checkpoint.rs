@@ -2,6 +2,114 @@ use super::*;
 use nara_app::FixedBytes;
 use nara_physics::PhysicsBodySample;
 
+impl JointMotor2d {
+    fn encode_motor(&self, out: &mut FixedBytes<'_>) {
+        out.floats([
+            self.target_pos,
+            self.target_vel,
+            self.stiffness,
+            self.damping,
+            self.max_force,
+        ]);
+    }
+}
+
+impl nara_app::FixedCheckpoint for JointMotor2d {
+    const KEY: &'static str = "nara.joint-motor-2d.v1";
+
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self == saved
+    }
+
+    fn encode(&self, _: &nara_ecs::World, _: Entity, out: &mut FixedBytes<'_>) {
+        self.encode_motor(out);
+    }
+}
+
+impl nara_app::FixedCheckpoint for CompoundCollider2d {
+    const KEY: &'static str = "nara.compound-collider-2d.v1";
+
+    fn fixed_in_world(&self, world: &nara_ecs::World, owner: Entity) -> bool {
+        // Generated chunks are restored as a group by TilemapColliderCheckpoint2d.
+        world
+            .get::<crate::tilemap::TilemapColliderOrder>(owner)
+            .is_none()
+    }
+
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self == saved
+    }
+
+    fn encode(&self, _: &nara_ecs::World, _: Entity, out: &mut FixedBytes<'_>) {
+        self.encode_checkpoint(out);
+    }
+}
+
+impl CompoundCollider2d {
+    /// Writes the ordered local poses and shapes for both pending and committed geometry.
+    pub fn encode_checkpoint(&self, out: &mut FixedBytes<'_>) {
+        if self.boxes().is_empty() {
+            out.len_prefix(self.parts().len());
+            for part in self.parts() {
+                part.encode_checkpoint(out);
+            }
+        } else {
+            // Stream compact tile boxes in the same format without expanding the chunk.
+            out.len_prefix(self.boxes().len());
+            for &local in self.boxes() {
+                CompoundPart2d::from(local).encode_checkpoint(out);
+            }
+        }
+    }
+}
+
+impl CompoundPart2d {
+    fn encode_checkpoint(&self, out: &mut FixedBytes<'_>) {
+        pose(out, self.pose);
+        match &self.shape {
+            Collider2d::Box { half_extents } => {
+                out.tag(0);
+                out.floats(half_extents.to_array());
+            }
+            Collider2d::Circle { radius } => {
+                out.tag(1);
+                out.f32(*radius);
+            }
+            Collider2d::CapsuleX {
+                half_height,
+                radius,
+            }
+            | Collider2d::CapsuleY {
+                half_height,
+                radius,
+            } => {
+                out.tag(if matches!(self.shape, Collider2d::CapsuleY { .. }) {
+                    2
+                } else {
+                    3
+                });
+                out.floats([*half_height, *radius]);
+            }
+            Collider2d::Segment { a, b } => {
+                out.tag(4);
+                out.floats(a.to_array());
+                out.floats(b.to_array());
+            }
+            Collider2d::Polyline { vertices } | Collider2d::ConvexPolygon { points: vertices } => {
+                out.tag(if matches!(self.shape, Collider2d::Polyline { .. }) {
+                    5
+                } else {
+                    6
+                });
+                out.len_prefix(vertices.len());
+                for point in vertices.iter() {
+                    out.floats(point.to_array());
+                }
+            }
+        }
+    }
+}
+
 // A disabled entity is invisible to normal body queries. Restore its ECS policy along
 // with the fixed timeline so the first reconciliation keeps the saved native handles.
 impl nara_app::FixedCheckpoint for PhysicsDisablePolicy2d {
@@ -193,10 +301,13 @@ impl PhysicsWorld2d {
         self.one_way.encode(&self.native.colliders, out);
         self.areas.encode(out);
         for &e in entities {
-            let joint = self.joints.get(&e).map(|j| j.handle);
+            let joint = self.joints.get(&e);
             out.option(
-                joint.and_then(|h| self.native.impulse_joints.get(h)),
+                joint.and_then(|entry| self.native.impulse_joints.get(entry.handle)),
                 |out, j| {
+                    out.option(joint.and_then(|entry| entry.motor), |out, motor| {
+                        motor.encode_motor(out)
+                    });
                     for i in 0..3 {
                         out.f32(j.impulses[i]);
                         out.f32(j.data.motors[i].impulse);

@@ -1,3 +1,5 @@
+use std::f32::consts::{PI, TAU};
+
 use nara_core::Vec2;
 use nara_ecs::{Component, Entity};
 use rapier2d::prelude::{GenericJoint, JointAxesMask, JointAxis, SpringJoint};
@@ -66,7 +68,10 @@ impl Joint2d {
         self
     }
 
-    pub(super) fn native(self) -> Result<GenericJoint, PhysicsError2d> {
+    pub(super) fn native(
+        self,
+        motor: Option<JointMotor2d>,
+    ) -> Result<GenericJoint, PhysicsError2d> {
         let frame1 = self
             .first_frame
             .native()
@@ -76,26 +81,35 @@ impl Joint2d {
             .native()
             .map_err(|_| PhysicsError2d::InvalidJoint)?;
         let mut joint = match self.kind {
-            JointKind2d::Fixed => GenericJoint::new(JointAxesMask::LOCKED_FIXED_AXES),
-            JointKind2d::Revolute { limits } => {
-                limited_joint(JointAxesMask::LOCKED_REVOLUTE_AXES, JointAxis::AngX, limits)?
+            JointKind2d::Fixed if motor.is_none() => {
+                GenericJoint::new(JointAxesMask::LOCKED_FIXED_AXES)
             }
+            JointKind2d::Revolute { limits } => limited_joint(
+                JointAxesMask::LOCKED_REVOLUTE_AXES,
+                JointAxis::AngX,
+                limits,
+                motor,
+            )?,
             JointKind2d::Prismatic { limits } => limited_joint(
                 JointAxesMask::LOCKED_PRISMATIC_AXES,
                 JointAxis::LinX,
                 limits,
+                motor,
             )?,
             JointKind2d::Spring {
                 rest_length,
                 stiffness,
                 damping,
-            } if positive_finite(rest_length)
+            } if motor.is_none()
+                && positive_finite(rest_length)
                 && positive_finite(stiffness)
                 && nonnegative_finite(damping) =>
             {
                 SpringJoint::new(rest_length, stiffness, damping).data
             }
-            JointKind2d::Spring { .. } => return Err(PhysicsError2d::InvalidJoint),
+            JointKind2d::Fixed | JointKind2d::Spring { .. } => {
+                return Err(PhysicsError2d::InvalidJoint);
+            }
         };
         joint
             .set_local_frame1(frame1)
@@ -125,10 +139,23 @@ pub enum JointKind2d {
     },
 }
 
+/// Optional drive on a revolute or prismatic [`Joint2d`] owner. Targets use radians
+/// or scene units and their rates per second. `max_force` caps torque or linear force.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct JointMotor2d {
+    /// Revolute targets are reduced to the equivalent angle in [-π, π].
+    pub target_pos: f32,
+    pub target_vel: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub max_force: f32,
+}
+
 fn limited_joint(
     locked: JointAxesMask,
     axis: JointAxis,
     limits: Option<[f32; 2]>,
+    motor: Option<JointMotor2d>,
 ) -> Result<GenericJoint, PhysicsError2d> {
     let mut joint = GenericJoint::new(locked);
     if let Some([min, max]) = limits {
@@ -136,6 +163,32 @@ fn limited_joint(
             return Err(PhysicsError2d::InvalidJoint);
         }
         joint.set_limits(axis, [min, max]);
+    }
+    if let Some(motor) = motor {
+        if !motor.target_pos.is_finite()
+            || !motor.target_vel.is_finite()
+            || ![motor.stiffness, motor.damping, motor.max_force]
+                .into_iter()
+                .all(nonnegative_finite)
+        {
+            return Err(PhysicsError2d::InvalidJoint);
+        }
+        let mut target_pos = motor.target_pos;
+        if axis == JointAxis::AngX && target_pos.abs() > PI {
+            target_pos = target_pos.rem_euclid(TAU);
+            if target_pos > PI {
+                target_pos -= TAU;
+            }
+        }
+        joint
+            .set_motor(
+                axis,
+                target_pos,
+                motor.target_vel,
+                motor.stiffness,
+                motor.damping,
+            )
+            .set_motor_max_force(axis, motor.max_force);
     }
     Ok(joint)
 }

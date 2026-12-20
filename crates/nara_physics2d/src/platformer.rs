@@ -1049,27 +1049,32 @@ impl<'a> PlatformerSweep<'a> {
                 let height = feet.zip(part.as_support_map()).map(|(feet, part)| {
                     (feet - part.support_point(part_pose, outward)).dot(outward)
                 });
+                // Tangential travel above the entire part cannot enter its front.
+                // Avoid recasting against a rounded corner after climbing onto the top.
+                if height.is_some_and(|h| h >= -epsilon)
+                    && direction.dot(outward) >= -motion_epsilon
+                {
+                    return;
+                }
+                // A negative height only puts the feet below the part's highest point.
+                // On a slope or curved face the character may still be separated.
                 let hit = if let (Some(surface), Some(height)) = (surface, height)
                     && height < -epsilon
+                    && let Ok(Some(hit)) = contact(part_pose, part, pose, shape, 0.0)
+                    && hit.dist <= 0.0
                 {
-                    // Rounded shapes may rest on a corner with their lowest point below the
-                    // face plane. Check actual contact against the allowed surface tolerance.
-                    contact(part_pose, part, pose, shape, margin + epsilon)
-                        .ok()
-                        .flatten()
-                        .filter(|hit| {
-                            hit.dist >= -surface.tolerance
-                                && hit.normal1.dot(direction) < -motion_epsilon
-                        })
-                        .map(|hit| GroundHit {
-                            collider: handle,
-                            time_of_impact: 0.0,
-                            point: hit.point1,
-                            normal: hit.normal1,
-                            rise_to_top: margin - height,
-                            outward,
-                        })
-                } else if surface.is_none() || direction.dot(outward) < -motion_epsilon {
+                    if hit.dist < -surface.tolerance {
+                        return;
+                    }
+                    Some(GroundHit {
+                        collider: handle,
+                        time_of_impact: 0.0,
+                        point: hit.point1,
+                        normal: hit.normal1,
+                        rise_to_top: margin - height,
+                        outward,
+                    })
+                } else {
                     cast_shapes(
                         part_pose,
                         Vector::ZERO,
@@ -1091,11 +1096,11 @@ impl<'a> PlatformerSweep<'a> {
                         }),
                         outward,
                     })
-                } else {
-                    None
                 };
                 if let Some(hit) = hit
-                    && (surface.is_none() || OneWaySurface::faces(hit.normal, outward))
+                    && (surface.is_none()
+                        || (OneWaySurface::faces(hit.normal, outward)
+                            && hit.normal.dot(direction) < -motion_epsilon))
                     && (matches!(cast, SupportCast::OneWayMovement)
                         || hit.normal.dot(up) >= GROUND_DOT)
                     && nearest.is_none_or(|old| {

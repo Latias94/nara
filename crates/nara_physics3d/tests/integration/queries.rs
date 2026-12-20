@@ -13,6 +13,89 @@ fn physics_app() -> App {
 }
 
 #[test]
+fn aabb_uses_closed_collider_bounds_and_orders_filtered_hits_by_identity() {
+    use nara_scene::EntityIdentity;
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let [high, low] = [
+        "0193f990-1111-7000-8000-000000000002",
+        "0193f990-1111-7000-8000-000000000001",
+    ]
+    .map(|id| EntityIdentity(id.parse().unwrap()));
+    let ball = Collider3d::sphere(1.0);
+    let a = world
+        .spawn((ball.clone(), high, CollisionGroups3d::new(1, 4)))
+        .id();
+    let b = world
+        .spawn((ball.clone(), low, CollisionGroups3d::new(2, 8)))
+        .id();
+    let sensor = world.spawn((ball.clone(), Sensor3d)).id();
+    world.spawn((ball, Transform3d::from_translation(Vec3::X * 6.0)));
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let filter = PhysicsQueryFilter3d::default();
+    // The corner lies on both bounding boxes and outside both round shapes.
+    let corner = Vec3::ONE;
+    assert!(
+        physics
+            .colliders_at_point(corner, filter)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        physics.overlap_aabb(corner, corner, filter).unwrap(),
+        [b, a]
+    );
+    let sensors = PhysicsQueryFilter3d {
+        include_sensors: true,
+        ..filter
+    };
+    let mut hits = vec![sensor];
+    physics
+        .overlap_aabb_into(-corner, corner, sensors, &mut hits)
+        .unwrap();
+    assert_eq!(hits, [b, a, sensor]);
+    let excluded = PhysicsQueryFilter3d {
+        exclude: Some(a),
+        exclude_entities: [None, Some(b), None, None],
+        ..sensors
+    };
+    assert_eq!(
+        physics.overlap_aabb(-corner, corner, excluded).unwrap(),
+        [sensor]
+    );
+    for (groups, expected) in [
+        (CollisionGroups3d::new(4, 3), vec![a]),
+        (CollisionGroups3d::new(12, 2), vec![b]),
+        (CollisionGroups3d::new(4, 2), vec![]),
+    ] {
+        let grouped = PhysicsQueryFilter3d {
+            groups: Some(groups),
+            ..filter
+        };
+        assert_eq!(
+            physics.overlap_aabb(-corner, corner, grouped).unwrap(),
+            expected
+        );
+    }
+    physics
+        .overlap_aabb_into(Vec3::splat(1.0001), Vec3::splat(2.0), sensors, &mut hits)
+        .unwrap();
+    assert!(hits.is_empty());
+    for (min, max) in [
+        (Vec3::Z, Vec3::ZERO),
+        (Vec3::splat(f32::NAN), corner),
+        (-corner, Vec3::splat(f32::INFINITY)),
+        (Vec3::splat(f32::NEG_INFINITY), corner),
+    ] {
+        assert_eq!(
+            physics.overlap_aabb(min, max, filter),
+            Err(PhysicsError3d::InvalidQueryBounds)
+        );
+    }
+}
+
+#[test]
 fn sweeps_reject_finite_displacements_with_overflowing_squared_length() {
     let app = physics_app();
     let physics = app.world().resource::<PhysicsWorld3d>();

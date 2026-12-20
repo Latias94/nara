@@ -3,7 +3,7 @@ use nara_ecs::Entity;
 use rapier3d::{
     math::{Pose, Vector},
     parry::{
-        bounding_volume::Aabb,
+        bounding_volume::{Aabb, BoundingVolume},
         query::{RayIntersection, ShapeCastOptions},
     },
     prelude::{Collider, ColliderHandle, QueryFilter, QueryPipeline, Ray, SharedShape},
@@ -387,6 +387,49 @@ impl PhysicsWorld3d {
             .then_with(|| self.entity_order(a).cmp(&self.entity_order(b)))
     }
 
+    /// Returns entities whose current collider bounds touch or overlap the closed
+    /// origin-relative AABB, in identity order. The shapes themselves may be disjoint.
+    pub fn overlap_aabb(
+        &self,
+        min: Vec3,
+        max: Vec3,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<Vec<Entity>, PhysicsError3d> {
+        let mut hits = Vec::new();
+        self.overlap_aabb_into(min, max, filter, &mut hits)?;
+        Ok(hits)
+    }
+
+    /// Replaces `hits` on success, retaining its allocation for the next query.
+    pub fn overlap_aabb_into(
+        &self,
+        min: Vec3,
+        max: Vec3,
+        filter: PhysicsQueryFilter3d,
+        hits: &mut Vec<Entity>,
+    ) -> Result<(), PhysicsError3d> {
+        if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
+            return Err(PhysicsError3d::InvalidQueryBounds);
+        }
+        let bounds = Aabb::new(native_vector(min), native_vector(max));
+        hits.clear();
+        self.with_queries(filter, |query| {
+            // A wide compound can lose several ulps of its far endpoint at
+            // the near end. Pad traversal at scene scale, then test the original bounds.
+            let root = query.bvh.root_aabb();
+            let scale = root.mins.abs().max(root.maxs.abs()).max_element();
+            let search = bounds.loosened(scale * (16.0 * f32::EPSILON));
+            hits.extend(
+                query
+                    .intersect_aabb_conservative(search)
+                    .filter(|(_, collider)| world_aabb(collider).intersects(&bounds))
+                    .filter_map(|(handle, _)| self.collider_entity(handle)),
+            );
+        });
+        hits.sort_unstable_by_key(|&entity| (self.entity_order(entity), entity));
+        Ok(())
+    }
+
     /// Returns the colliders intersecting a shape, in identity order.
     pub fn overlap_shape(
         &self,
@@ -492,6 +535,26 @@ impl PhysicsWorld3d {
             .native
             .query_pipeline_with_filter(filter.native(&predicate)))
     }
+}
+
+fn world_aabb(collider: &Collider) -> Aabb {
+    let Some(compound) = collider.shape().as_compound() else {
+        return collider.compute_aabb();
+    };
+    let local = compound.local_aabb();
+    let pose = collider.position();
+    if pose.rotation == Pose::IDENTITY.rotation {
+        return local.translated(pose.translation);
+    }
+    let rotation = PhysicsPose3d::from_native(pose).rotation.as_dquat();
+    let basis = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| (rotation * axis.as_dvec3()).to_array());
+    let (mins, maxs) = nara_physics::transformed_aabb(
+        local.mins.to_array(),
+        local.maxs.to_array(),
+        pose.translation.to_array(),
+        basis,
+    );
+    Aabb::new(Vector::from_array(mins), Vector::from_array(maxs))
 }
 
 pub(super) fn validate_ray(
