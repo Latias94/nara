@@ -83,18 +83,33 @@ struct Draw {
 
 // Only masked draws consume a slot. Draw.skin.w is one-based so the opaque
 // path keeps its original stride and needs no extra storage or texture binds.
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct CutoutParameters {
+    u: [f32; 4],
+    v: [f32; 4],
+    factors: [f32; 4],
+    model: [[f32; 4]; 4],
+}
+
 struct Cutout {
     image: Option<Arc<ImageAsset>>,
     target: Option<Handle<RenderImage2d>>,
     sampler: SamplerDescriptor,
-    parameters: [[f32; 4]; 3],
+    parameters: CutoutParameters,
 }
 
 impl Cutout {
+    fn projected(&self) -> bool {
+        self.parameters.u[3] > 0.0
+    }
+
     fn capture(
         world: &World,
         images: &mut AssetSnapshots<ImageAsset>,
         material: &Material3dAsset,
+        surface: StandardMaterial3d,
+        model: nara_core::Mat4,
     ) -> Option<Self> {
         let desc = material.descriptor();
         let AlphaMode::Mask { cutoff } = desc.alpha_mode else {
@@ -108,20 +123,23 @@ impl Cutout {
         let uv = map.map(|map| map.uv_transform).unwrap_or_default();
         let (sin, cos) = uv.rotation.sin_cos();
         let uv1 = map.is_some_and(|map| map.uv_set == TextureUvSet::Uv1);
+        // Use the same finite scale and clamped/default exponent as stock PBR.
+        let [.., scale, sharpness] = surface.key().map(f32::from_bits);
         Some(Self {
             image,
             target: map.and_then(|map| map.texture.target()),
             sampler: map.map(|map| map.sampler).unwrap_or_default(),
-            parameters: [
-                [cos * uv.scale.x, sin * uv.scale.y, uv.offset.x, 0.0],
-                [-sin * uv.scale.x, cos * uv.scale.y, uv.offset.y, 0.0],
-                [
+            parameters: CutoutParameters {
+                u: [cos * uv.scale.x, sin * uv.scale.y, uv.offset.x, scale],
+                v: [-sin * uv.scale.x, cos * uv.scale.y, uv.offset.y, sharpness],
+                factors: [
                     desc.base_color.a,
                     cutoff,
                     f32::from(uv1),
                     f32::from(desc.use_vertex_colors),
                 ],
-            ],
+                model: model.to_cols_array_2d(),
+            },
         })
     }
 
@@ -249,8 +267,8 @@ impl Pipeline {
 
 #[derive(Default)]
 struct CutoutBindings {
-    pipeline: Option<Pipeline>,
-    groups: BindingCache<(wgpu::Buffer, wgpu::TextureView, wgpu::Sampler), wgpu::BindGroup>,
+    pipelines: [Option<Pipeline>; 2],
+    groups: BindingCache<(wgpu::Buffer, wgpu::TextureView, wgpu::Sampler, bool), wgpu::BindGroup>,
 }
 
 impl CutoutBindings {
@@ -263,10 +281,8 @@ impl CutoutBindings {
         if cutouts.is_empty() {
             return Ok(Vec::new());
         }
-        let pipeline = self
-            .pipeline
-            .get_or_insert_with(|| Pipeline::new(ctx, "vs_mask", "fs_mask"));
-        let layout = pipeline.raw.get_bind_group_layout(1);
+        // Auto layouts belong to their pipeline, even for identical bindings.
+        let mut layouts = [None, None];
         let data: Vec<_> = cutouts.iter().map(|mask| mask.parameters).collect();
         let buffer = ctx.upload_buffer(
             LABEL,
@@ -275,14 +291,26 @@ impl CutoutBindings {
         )?;
         let mut bindings = Vec::with_capacity(cutouts.len());
         for mask in cutouts {
+            let projected = mask.projected();
+            let index = usize::from(projected);
+            let layout = layouts[index].get_or_insert_with(|| {
+                let pipeline = self.pipelines[index].get_or_insert_with(|| {
+                    if projected {
+                        Pipeline::new(ctx, "vs_projected", "fs_projected")
+                    } else {
+                        Pipeline::new(ctx, "vs_mask", "fs_mask")
+                    }
+                });
+                pipeline.raw.get_bind_group_layout(1)
+            });
             let view = mask.view(ctx)?;
             let sampler = ctx.image_sampler(mask.sampler);
-            let key = (buffer.clone(), view, sampler);
+            let key = (buffer.clone(), view, sampler, projected);
             let group = self.groups.get_or_create(&key, frame, || {
                 bind_group(
                     ctx.device,
                     LABEL,
-                    &layout,
+                    layout,
                     &[
                         binding(0, buffer.as_entire_binding()),
                         texture_binding(1, &key.1),
@@ -437,10 +465,14 @@ impl SelectionMask3dPass {
             let material = world
                 .get::<StandardMaterial>(entity)
                 .and_then(|base| self.materials.resolve(world, &base.0));
-            let cutout = if let Some(mask) = material
-                .as_deref()
-                .and_then(|base| Cutout::capture(world, &mut self.images, base))
-            {
+            let surface = world
+                .get::<StandardMaterial3d>(entity)
+                .copied()
+                .unwrap_or_default();
+            let transform = pose.matrix();
+            let cutout = if let Some(mask) = material.as_deref().and_then(|base| {
+                Cutout::capture(world, &mut self.images, base, surface, transform)
+            }) {
                 snapshot.cutouts.push(mask);
                 snapshot.cutouts.len() as u32
             } else {
@@ -449,13 +481,10 @@ impl SelectionMask3dPass {
             snapshot.meshes.push(SelectionMesh3d {
                 entity,
                 mesh,
-                transform: pose.matrix(),
+                transform,
                 material,
                 cutout,
-                surface: world
-                    .get::<StandardMaterial3d>(entity)
-                    .copied()
-                    .unwrap_or_default(),
+                surface,
                 selected,
                 joint_offset: offset as u32,
                 joint_count: (snapshot.joints.len() - offset) as u32,
@@ -475,10 +504,10 @@ impl RenderPass for SelectionMask3dPass {
         if let Some((_, _, pipeline)) = &mut self.pipeline {
             pipeline.groups.prune(frame);
         }
-        if let Some(pipeline) = &mut self.masked.pipeline {
+        for pipeline in self.masked.pipelines.iter_mut().flatten() {
             pipeline.groups.prune(frame);
-            self.masked.groups.prune(frame);
         }
+        self.masked.groups.prune(frame);
     }
     fn scratch_textures(
         &self,
@@ -549,12 +578,12 @@ impl RenderPass for SelectionMask3dPass {
         let pipeline = &mut self.pipeline.as_mut().unwrap().2;
         let (opaque, group) = pipeline.bind(ctx.device, &draws, &joints, frame);
         let textures = self.masked.prepare(ctx, &snapshot.cutouts, frame)?;
-        let masked = self
-            .masked
-            .pipeline
-            .as_mut()
-            .filter(|_| !textures.is_empty())
-            .map(|pipeline| pipeline.bind(ctx.device, &draws, &joints, frame));
+        let masked = self.masked.pipelines.each_mut().map(|pipeline| {
+            pipeline
+                .as_mut()
+                .filter(|_| !textures.is_empty())
+                .map(|pipeline| pipeline.bind(ctx.device, &draws, &joints, frame))
+        });
         let depth = ctx.scratch_texture(0)?.target.view;
         let mut pass = begin_raster_pass(
             ctx.encoder,
@@ -571,7 +600,7 @@ impl RenderPass for SelectionMask3dPass {
         }
         pass.set_pipeline(opaque);
         pass.set_bind_group(0, group, &[]);
-        let mut using_mask = false;
+        let mut active_mask = None;
         let mut calls = 0;
         for band in [0, 1] {
             for (i, mesh) in buffers
@@ -583,18 +612,16 @@ impl RenderPass for SelectionMask3dPass {
                     continue;
                 };
                 let slot = self.draws[i].skin[3];
-                if slot != 0 {
-                    if !using_mask {
-                        let (raw, group) = masked.unwrap();
-                        pass.set_pipeline(raw);
-                        pass.set_bind_group(0, group, &[]);
-                        using_mask = true;
-                    }
-                    pass.set_bind_group(1, &textures[slot as usize - 1], &[]);
-                } else if using_mask {
-                    pass.set_pipeline(opaque);
-                    pass.set_bind_group(0, group, &[]);
-                    using_mask = false;
+                let cutout = slot.checked_sub(1).map(|slot| slot as usize);
+                let kind = cutout.map(|slot| usize::from(snapshot.cutouts[slot].projected()));
+                if active_mask != kind {
+                    let (raw, bindings) = kind.map_or((opaque, group), |k| masked[k].unwrap());
+                    pass.set_pipeline(raw);
+                    pass.set_bind_group(0, bindings, &[]);
+                    active_mask = kind;
+                }
+                if let Some(slot) = cutout {
+                    pass.set_bind_group(1, &textures[slot], &[]);
                 }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(indices.buffer.slice(..), indices.format);

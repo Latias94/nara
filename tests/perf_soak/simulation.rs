@@ -34,6 +34,10 @@ fn clear(app: &mut App, ids: &[Entity], baseline: u32) {
 
 #[test]
 fn ecs_app() {
+    benchmark(ecs_app_workload);
+}
+
+fn ecs_app_workload(bench: &mut Bench) {
     let mut app = App::new();
     app.add_systems(FixedUpdate, advance).unwrap();
     step(&mut app);
@@ -54,10 +58,10 @@ fn ecs_app() {
     for _ in 0..10 {
         step(&mut app);
     }
-    steady("ecs", 200, 0, 0, || step(&mut app));
+    bench.steady("ecs", 200, 0, 0, || step(&mut app));
     assert_eq!(app.world().get::<Position>(ids[4999]).unwrap().0, 5419);
     clear(&mut app, &ids, baseline);
-    soak("ecs", 3, || {
+    bench.soak("ecs", 3, || {
         let ids = populate(&mut app);
         step(&mut app);
         clear(&mut app, &ids, baseline);
@@ -66,6 +70,10 @@ fn ecs_app() {
 
 #[test]
 fn physics2d() {
+    benchmark(physics2d_workload);
+}
+
+fn physics2d_workload(bench: &mut Bench) {
     let mut app = App::new();
     app.add_plugin(Physics2dPlugin).unwrap();
     step(&mut app);
@@ -113,10 +121,10 @@ fn physics2d() {
     } else {
         (100, 0)
     };
-    steady("physics2d", 100, allocs, reallocs, || step(&mut app));
+    bench.steady("physics2d", 100, allocs, reallocs, || step(&mut app));
     let physics = app.world().resource::<PhysicsWorld2d>();
     let mut contacts = Vec::with_capacity(1);
-    steady("physics2d contacts", 100, 0, 0, || {
+    bench.steady("physics2d contacts", 100, 0, 0, || {
         for &id in &ids {
             physics.contacts_with_into(id, &mut contacts);
             assert_eq!(contacts.len(), 1);
@@ -149,7 +157,7 @@ fn physics2d() {
     }
     // Restoring authored forces marks 250 native bodies modified. Rapier
     // consumes the modified handle list at the start of each step.
-    steady(
+    bench.steady(
         "physics2d area",
         20,
         allocs / 5 + 20,
@@ -183,14 +191,16 @@ fn physics2d() {
     // a continuous step. Bound that initial growth as well as the plateau.
     cycle();
     cycle();
-    let warm = measure_allocs(|| {
-        for _ in 0..256 {
-            cycle();
-        }
-    });
-    println!("physics2d refill warmup x256 {} B", warm.live_bytes_delta);
-    assert!(warm.live_bytes_delta <= 160 * 1024);
-    soak("physics2d", 32, cycle);
+    if !bench.timing {
+        let warm = measure_allocs(|| {
+            for _ in 0..256 {
+                cycle();
+            }
+        });
+        println!("physics2d refill warmup x256 {} B", warm.live_bytes_delta);
+        assert!(warm.live_bytes_delta <= 160 * 1024);
+    }
+    bench.soak("physics2d", 32, cycle);
 }
 
 fn rays(app: &mut App, ids: &[Entity]) {
@@ -212,6 +222,10 @@ fn rays(app: &mut App, ids: &[Entity]) {
 
 #[test]
 fn physics3d() {
+    benchmark(physics3d_workload);
+}
+
+fn physics3d_workload(bench: &mut Bench) {
     let mut app = App::new();
     app.add_plugin(Physics3dPlugin).unwrap();
     app.world_mut()
@@ -244,9 +258,9 @@ fn physics3d() {
         rays(&mut app, &ids);
     }
     // Two Rapier work buffers per step, no allocations for the 64 raycasts.
-    steady("physics3d", 100, 200, 0, || rays(&mut app, &ids));
+    bench.steady("physics3d", 100, 200, 0, || rays(&mut app, &ids));
     clear(&mut app, &ids, baseline);
-    soak("physics3d", 2, || {
+    bench.soak("physics3d", 2, || {
         let ids = populate(&mut app);
         rays(&mut app, &ids);
         assert_eq!(

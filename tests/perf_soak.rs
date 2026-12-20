@@ -1,14 +1,19 @@
 //! Synchronous CPU workloads. Thread-local counters exclude libtest's worker
 //! startup, reporting and output capture on other threads.
+//! Set NARA_PERF_SOAK_REPORT to a JSON path to publish the per-scenario results.
+//! For comparable timings run the suite serially on an idle machine.
 #![cfg(not(target_arch = "wasm32"))]
 
 use nara_app::{App, FixedTime};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
-    sync::Mutex,
     time::Instant,
 };
+
+#[path = "perf_soak/measure.rs"]
+mod measure;
+use measure::{Bench, benchmark};
 
 #[path = "perf_soak/animation.rs"]
 mod animation;
@@ -44,8 +49,6 @@ struct AllocSnapshot {
 thread_local! {
     static COUNTERS: Cell<Option<AllocSnapshot>> = const { Cell::new(None) };
 }
-
-static MEASUREMENT: Mutex<()> = Mutex::new(());
 
 struct CountingAllocator;
 
@@ -105,7 +108,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
 }
 
 fn measure_allocs(f: impl FnOnce()) -> AllocSnapshot {
-    let _lock = MEASUREMENT.lock().unwrap_or_else(|e| e.into_inner());
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -116,38 +118,6 @@ fn measure_allocs(f: impl FnOnce()) -> AllocSnapshot {
     COUNTERS.set(Some(AllocSnapshot::default()));
     f();
     COUNTERS.take().unwrap()
-}
-
-#[track_caller]
-fn steady(name: &str, ticks: usize, allocs: usize, reallocs: usize, mut tick: impl FnMut()) {
-    let mut elapsed = std::time::Duration::ZERO;
-    let m = measure_allocs(|| {
-        let start = Instant::now();
-        for _ in 0..ticks {
-            tick()
-        }
-        elapsed = start.elapsed();
-    });
-    println!("{name} steady x{ticks} {elapsed:?} {m:?}");
-    assert!(
-        m.alloc_count <= allocs && m.realloc_count <= reallocs,
-        "{name} exceeded {allocs} allocations / {reallocs} reallocations: {m:?}"
-    );
-    assert_eq!(m.live_bytes_delta, 0, "{name} retained memory: {m:?}");
-}
-
-#[track_caller]
-fn soak(name: &str, cycles: usize, mut cycle: impl FnMut()) {
-    cycle();
-    cycle(); // Populate free lists and both sides of double-buffered queues.
-    let mut live = 0;
-    let mut peak = 0;
-    for _ in 0..cycles {
-        live += measure_allocs(&mut cycle).live_bytes_delta;
-        peak = peak.max(live);
-    }
-    println!("{name} soak x{cycles} peak={peak} final={live} B");
-    assert_eq!((peak, live), (0, 0), "{name} retained memory");
 }
 
 fn step(app: &mut App) {

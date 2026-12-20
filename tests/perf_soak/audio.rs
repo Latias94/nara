@@ -35,6 +35,10 @@ fn tone() -> AudioClip {
 
 #[test]
 fn audio() {
+    benchmark(workload);
+}
+
+fn workload(bench: &mut Bench) {
     let mut app = App::new();
     app.add_plugins((
         Spatial3dPlugin,
@@ -58,7 +62,7 @@ fn audio() {
         .unwrap();
     world.spawn((AudioListener3d, Transform3d::default()));
     world.spawn((Collider3d::sphere(1.), Transform3d::from_xyz(2., 0., 0.)));
-    let mut burst = |measure: bool| {
+    let mut burst = |measure: Option<&mut Bench>| {
         let world = app.world_mut().unwrap();
         let ids = (0..64)
             .map(|i| {
@@ -89,8 +93,8 @@ fn audio() {
         for _ in 0..5 {
             mix();
         }
-        if measure {
-            steady("audio", 64, 0, 0, mix);
+        if let Some(bench) = measure {
+            bench.steady("audio", 64, 0, 0, mix);
         }
         for &id in &ids {
             world.get_mut::<AudioPlayback>(id).unwrap().stop();
@@ -106,6 +110,6 @@ fn audio() {
         let stats = world.resource::<AudioVoiceDiagnostics>();
         assert_eq!((stats.physical_voices, stats.virtual_voices), (0, 0));
     };
-    burst(true);
-    soak("audio", 3, || burst(false));
+    burst(Some(bench));
+    bench.soak("audio", 3, || burst(None));
 }
