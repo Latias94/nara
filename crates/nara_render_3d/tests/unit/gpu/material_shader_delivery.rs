@@ -39,5 +39,5 @@ fn material_shader_resolves_resident_wesl_product_for_prewarm() {
     assert_eq!(warm.inventory[&row.into()], [row]);
     warm.resolve_resident();
     assert_eq!(warm.shader_counts(), (1, 0));
-    assert_eq!(warm.shaders[&reference].compiled().digest(), digest);
+    assert_eq!(warm.shaders[&digest].compiled().digest(), digest);
 }

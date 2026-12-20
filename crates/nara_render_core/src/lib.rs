@@ -1,5 +1,8 @@
 //! Shared render-frame data and GPU resource ownership.
 
+// Cargo exposes this dependency's shader root to build.rs via its links metadata.
+use nara_render_shaders as _;
+
 #[cfg(feature = "material")]
 pub use nara_render_frame::{NoUninit, Pod, Zeroable};
 

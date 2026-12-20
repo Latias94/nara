@@ -7,7 +7,32 @@ const canvas = document.getElementById("nara-canvas");
 canvas.addEventListener("pointerdown", () => canvas.focus({ preventScroll: true }));
 let startupReady = false;
 let elapsedTimer;
-let elapsedStarted = null;
+const wallStart = Date.now();
+const performanceStart = performanceNow();
+let lastElapsed = 0;
+let displayedSeconds = 0;
+
+function performanceNow() {
+  try {
+    const now = globalThis.performance?.now?.();
+    if (Number.isFinite(now)) return now;
+  } catch { /* Timing APIs can be disabled by the embedder. */ }
+  return null;
+}
+
+function elapsedMs(hostElapsed = 0) {
+  const now = performanceNow();
+  const elapsed = now === null || performanceStart === null
+    ? Date.now() - wallStart : now - performanceStart;
+  lastElapsed = Math.max(lastElapsed, nonNegInt(hostElapsed), nonNegInt(elapsed));
+  return lastElapsed;
+}
+
+function markPhase(phase) {
+  try {
+    globalThis.performance?.mark?.("nara.startup." + phase);
+  } catch { /* Optional diagnostics must never interrupt startup. */ }
+}
 
 function notify(state, message, extra = {}) {
   if (window.parent === window || window.location.origin === "null") return;
@@ -27,8 +52,10 @@ function formatElapsed(seconds) {
 }
 
 function updateElapsed() {
-  if (!statusElapsed || elapsedStarted === null) return;
-  const seconds = Math.floor((Date.now() - elapsedStarted) / 1000);
+  if (!statusElapsed || startupReady || overlay.dataset.state === "error") return;
+  // Include time spent suspended on browsers whose high-resolution clock pauses.
+  displayedSeconds = Math.max(displayedSeconds, Math.floor(Math.max(elapsedMs(), Date.now() - wallStart) / 1000));
+  const seconds = displayedSeconds;
   if (seconds >= 2) {
     statusElapsed.textContent = formatElapsed(seconds);
     statusElapsed.hidden = false;
@@ -36,8 +63,7 @@ function updateElapsed() {
 }
 
 function startElapsed() {
-  if (!statusElapsed || elapsedStarted !== null) return;
-  elapsedStarted = Date.now();
+  if (!statusElapsed || elapsedTimer !== undefined) return;
   statusElapsed.hidden = true;
   statusElapsed.textContent = "";
   if (typeof setInterval === "function") elapsedTimer = setInterval(updateElapsed, 1000);
@@ -46,7 +72,6 @@ function startElapsed() {
 function stopElapsed() {
   if (elapsedTimer !== undefined && typeof clearInterval === "function") clearInterval(elapsedTimer);
   elapsedTimer = undefined;
-  elapsedStarted = null;
   if (statusElapsed) {
     statusElapsed.hidden = true;
     statusElapsed.textContent = "";
@@ -74,13 +99,50 @@ function yieldToPaint() {
   });
 }
 
-function setProgress(phase, text, loaded = 0, total = 0) {
+// Preserve the parent gallery's watchdog categories alongside precise milestones.
+const stages = {
+  Download: ["download", "Downloading WebAssembly…"],
+  WasmInstantiate: ["compile", "Compiling and instantiating WebAssembly…"],
+  AppSetup: ["init", "Setting up application…"],
+  AssetManifest: ["init", "Reading asset manifest…"],
+  AssetDecode: ["init", "Decoding assets…"],
+  SceneBuild: ["init", "Building scene…"],
+  AdapterRequest: ["gpu", "Requesting WebGPU adapter…"],
+  DeviceRequest: ["gpu", "Creating WebGPU device…"],
+  ResourceUpload: ["gpu", "Preparing and uploading GPU resources…"],
+  PipelinePrewarm: ["shaders", "Warming up pipelines…"],
+  FirstFrame: ["frame", "Rendering first frame…"],
+  Interactive: ["frame", "Ready"],
+};
+const order = Object.keys(stages);
+let lastStage = -1;
+let lastProgress;
+
+function stage({ phase, completed = 0, total, elapsed_ms, message }) {
+  const index = order.indexOf(phase);
+  if (startupReady || overlay.dataset.state === "error" || index < 0 || index < lastStage) return;
+  if (!Number.isSafeInteger(completed) || completed < 0) return;
+  if (index === lastStage && completed < lastProgress.completed) return;
+  if (index !== lastStage) markPhase(phase);
+  lastStage = index;
+  const [category, label] = stages[phase];
+  const known = Number.isSafeInteger(total) && total > 0 && completed <= total;
+  const counts = known ? " " + completed + " / " + total : "";
+  // The browser timer includes download and instantiation before the host clock starts.
+  lastProgress = {
+    phase, completed, total: known ? total : null,
+    elapsed_ms: elapsedMs(elapsed_ms),
+  };
+  setProgress(category, message || label + counts, completed, known ? total : 0, lastProgress);
+}
+
+function setProgress(phase, text, loaded = 0, total = 0, progress = null) {
   if (startupReady || overlay.dataset.state === "error") return;
   startElapsed();
   statusText.textContent = text;
   if (progressTrack && progressBar) {
     progressTrack.hidden = false;
-    if ((phase === "download" || phase === "shaders") && total > 0 && loaded >= 0 && loaded <= total) {
+    if ((progress || phase === "download" || phase === "shaders") && total > 0 && loaded >= 0 && loaded <= total) {
       progressBar.classList.remove("indeterminate");
       progressBar.style.width = Math.floor((loaded / total) * 100) + "%";
     } else {
@@ -88,13 +150,30 @@ function setProgress(phase, text, loaded = 0, total = 0) {
       progressBar.style.width = "";
     }
   }
-  notify("progress", text, { phase, loaded, total });
+  notify("progress", text, { phase, loaded, total, progress });
 }
 
-globalThis.__nara_on_progress = (phase, text, done = 0, total = 0) => {
-  const kind = typeof phase === "string" && phase.trim() ? phase.trim() : "shaders";
-  const label = typeof text === "string" && text.trim() ? text : "Initializing WebGPU…";
-  setProgress(kind, label, nonNegInt(done), nonNegInt(total));
+globalThis.__nara_on_startup_progress = stage;
+globalThis.__nara_on_progress = (category, text, done = 0, total = 0) => {
+  if (category && typeof category === "object") return stage(category);
+  const kind = typeof category === "string" ? category.trim() : "";
+  if (text === undefined) {
+    if (kind && lastProgress) stage({ ...lastProgress, message: kind });
+    return;
+  }
+  const message = typeof text === "string" && text.trim() ? text : "Initializing WebGPU…";
+  if (!kind) {
+    // Untagged legacy diagnostics carry no progress sample or phase transition.
+    if (lastProgress) setProgress(stages[lastProgress.phase][0], message);
+    return;
+  }
+  // Older hosts group several phases together. Prefer an exact known label when possible.
+  const candidates = order.filter(name => stages[name][0] === kind);
+  const phase = candidates.find(name => message.startsWith(stages[name][1]))
+    ?? (candidates.includes(lastProgress?.phase) ? lastProgress.phase : candidates[0]);
+  if (!phase) return;
+  const counted = kind !== "frame";
+  stage({ phase, message, completed: counted ? nonNegInt(done) : 0, total: counted ? nonNegInt(total) : null });
 };
 globalThis.__nara_on_error = (error) => {
   if (overlay.dataset.state === "error") return;
@@ -108,6 +187,7 @@ globalThis.__nara_on_error = (error) => {
 };
 globalThis.__nara_on_ready = () => {
   if (overlay.dataset.state === "error" || overlay.hidden || startupReady) return;
+  if (lastStage < order.indexOf("Interactive")) markPhase("Interactive");
   startupReady = true;
   stopElapsed();
   overlay.hidden = true;
@@ -149,21 +229,21 @@ function wrapStreamingProgress(response) {
       const { done, value } = chunk;
       if (done) {
         reader.releaseLock();
-        setProgress("compile", "Compiling WebAssembly…", 0, 0);
+        stage({ phase: "WasmInstantiate" });
         controller.close();
         return;
       }
       loaded += value.byteLength;
       const overrun = total > 0 && loaded > total;
       if (overrun) total = 0;
-      const now = performance.now();
+      const now = elapsedMs();
       if (overrun || now - lastReport >= 60 || loaded === total) {
         lastReport = now;
         const pct = total > 0 ? Math.floor((loaded / total) * 100) : 0;
         const label = total > 0
           ? `Downloading WebAssembly… ${formatMb(loaded)} / ${formatMb(total)} (${pct}%${canUseContentLength ? "" : ", uncompressed"})`
           : `Downloading WebAssembly… ${formatMb(loaded)}${canUseContentLength ? "" : " (uncompressed)"}`;
-        setProgress("download", label, loaded, total);
+        stage({ phase: "Download", message: label, completed: loaded, total });
       }
       controller.enqueue(value);
     },
@@ -187,15 +267,22 @@ async function start() {
   if (!navigator.gpu) {
     throw new Error("WebGPU unavailable. Use a WebGPU-capable browser with hardware acceleration over HTTPS or localhost.");
   }
-  setProgress("download", "Downloading WebAssembly…");
+  stage({ phase: "Download" });
   const [game, wasm] = await Promise.all([import("./game.js"), fetch("./game_bg.wasm")]);
   if (!wasm.ok) throw new Error("Could not load game_bg.wasm (HTTP " + wasm.status + ").");
   const tracked = wrapStreamingProgress(wasm);
-  await game.default({ module_or_path: tracked });
+  if (tracked === wasm) {
+    // Without a readable stream, the download boundary is observable only after buffering.
+    const bytes = await wasm.arrayBuffer();
+    stage({ phase: "WasmInstantiate" });
+    await game.default({ module_or_path: bytes });
+  } else {
+    await game.default({ module_or_path: tracked });
+  }
   if (typeof game.nara_example_start !== "function") {
     throw new Error("Missing nara_example_start. Rebuild the example for WebGPU.");
   }
-  setProgress("init", "Initializing WebGPU…");
+  stage({ phase: "AppSetup" });
   await yieldToPaint();
   if (overlay.dataset.state === "error") return;
   await game.nara_example_start();

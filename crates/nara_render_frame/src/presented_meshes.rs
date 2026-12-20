@@ -19,6 +19,7 @@ pub enum PresentedMeshPick3d {
 /// Geometry, material and picking state captured for one submitted view.
 pub struct PresentedMeshDraw {
     entity: Entity,
+    instance: Option<(u32, u64)>,
     pickable: Option<PresentedMeshPick3d>,
     mesh: Arc<MeshAsset>,
     transform: Affine3A,
@@ -40,6 +41,7 @@ impl PresentedMeshDraw {
     ) -> Self {
         Self {
             entity,
+            instance: None,
             pickable: None,
             mesh,
             transform,
@@ -48,6 +50,21 @@ impl PresentedMeshDraw {
             double_sided,
             fade,
         }
+    }
+
+    /// Capture the authored ordinal and revision together, independent of draw compaction.
+    #[must_use]
+    pub fn with_instance(mut self, index: u32, revision: u64) -> Self {
+        self.instance = Some((index, revision));
+        self
+    }
+
+    pub fn instance_index(&self) -> Option<u32> {
+        self.instance.map(|(index, _)| index)
+    }
+
+    pub fn instance_revision(&self) -> Option<u64> {
+        self.instance.map(|(_, revision)| revision)
     }
 
     /// Unmarked draws still contribute to opaque depth queries.

@@ -21,6 +21,10 @@ pub enum PickPointer {
 /// Dimension-specific hit payload carrying the resolved target entity.
 pub trait PickHit: Copy + Send + Sync + 'static {
     fn entity(&self) -> Entity;
+
+    fn same_object(&self, other: &Self) -> bool {
+        self.entity() == other.entity()
+    }
 }
 
 /// A pointer and its hit through a specific displayed camera view.
@@ -460,7 +464,7 @@ impl<H: PickHit> Press<H> {
         hit: Option<PointerPick<H>>,
         events: &mut MessageWriter<PointerPickEvent<H>>,
     ) {
-        let hit = hit.filter(|hit| hit.hit.entity() != source.hit.entity());
+        let hit = hit.filter(|hit| !hit.hit.same_object(&source.hit));
         let old = std::mem::replace(&mut self.receiver, hit);
         if let Some((old, hit)) = old.zip(hit)
             && same_target(old, hit)
@@ -500,7 +504,7 @@ impl<H: PickHit> Press<H> {
 }
 
 fn same_target<H: PickHit>(lhs: PointerPick<H>, rhs: PointerPick<H>) -> bool {
-    lhs.camera == rhs.camera && lhs.view == rhs.view && lhs.hit.entity() == rhs.hit.entity()
+    lhs.camera == rhs.camera && lhs.view == rhs.view && lhs.hit.same_object(&rhs.hit)
 }
 
 fn pointer_intent(kind: &InputEdgeKind) -> Option<(PickPointer, Intent, Option<Vec2>)> {

@@ -99,7 +99,7 @@ impl FoundryPrewarm {
                 && row.alpha == PsoAlphaMode::Opaque
         }))?;
         let mut prewarm_views = || -> Result<_, Box<dyn Error>> {
-            let mut total = nara::render3d::PsoPrewarmReport::default();
+            let mut views = Vec::new();
             // The main camera uses fog and 4x MSAA. The security feed is single-sample.
             for samples in [MsaaSamples::X4, MsaaSamples::Off] {
                 let target = PsoPrewarmTarget {
@@ -123,37 +123,31 @@ impl FoundryPrewarm {
                     (&layered, indirect),
                     (&layered, indirect.tier2(true)),
                 ] {
-                    let report =
-                        pass.prewarm_pso_view(gpu, manifest, &target, Some(demand), |reference| {
-                            self.shaders.get(&reference)
-                        })?;
-                    total.compiled += report.compiled;
-                    total.cache_hits += report.cache_hits;
-                    total.failed += report.failed;
-                    total.skipped += report.skipped;
+                    views.push((manifest, target.clone(), Some(demand)));
                 }
             }
-            Ok(total)
+            Ok(pass.prewarm_pso_views(gpu, views, |reference| self.shaders.get(&reference))?)
         };
         let cold = prewarm_views()?;
         let warm = prewarm_views()?;
-        println!(
-            "PSO startup ({} manifest rows): compiled={} cache_hits={} skipped={} failed={}",
-            self.manifest.entries().len(),
-            cold.compiled,
-            cold.cache_hits,
-            cold.skipped,
-            cold.failed
-        );
-        println!(
-            "PSO cache recheck: compiled={} cache_hits={} skipped={} failed={}",
-            warm.compiled, warm.cache_hits, warm.skipped, warm.failed
-        );
+        for (stage, report) in [("cold", cold), ("warm", warm)] {
+            println!(
+                "PSO {stage} planned={} resident={} pending={} failed={} unsupported={} cache_hits={} compiled={} elapsed_ms={}",
+                report.planned,
+                report.resident,
+                report.pending,
+                report.failed,
+                report.unsupported,
+                report.cache_hits,
+                report.compiled,
+                report.elapsed_ms
+            );
+        }
         if cold.failed != 0
-            || cold.skipped != 0
+            || cold.resident != cold.planned
             || cold.compiled == 0
             || warm.failed != 0
-            || warm.skipped != 0
+            || warm.resident != warm.planned
             || warm.compiled != 0
             || warm.cache_hits != cold.compiled + cold.cache_hits
         {

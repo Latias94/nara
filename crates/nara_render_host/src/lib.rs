@@ -1,5 +1,8 @@
 //! Desktop/WebGPU window presentation, surface lifecycle, offscreen runner, and PNG encoding.
 
+mod startup;
+pub use startup::{StartupPhase, StartupProgress};
+
 #[cfg(all(
     feature = "winit",
     any(

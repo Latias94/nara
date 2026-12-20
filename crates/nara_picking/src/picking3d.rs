@@ -43,9 +43,11 @@ pub use mesh::bvh::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayPickHit3d {
     pub entity: Entity,
-    /// Dense record index for an authored `MultiMesh3d`. Submitted draw snapshots do not
-    /// carry instance identities, so their hits, colliders and ordinary meshes return `None`.
+    /// Authored ordinal for direct and presented MultiMesh3d hits. Colliders and ordinary
+    /// meshes have no instance index.
     pub instance_index: Option<usize>,
+    /// Revision of the instance buffer that supplied this ordinal.
+    pub instance_revision: Option<u64>,
     pub point: Vec3,
     pub normal: Vec3,
     pub distance: f32,
@@ -56,6 +58,7 @@ impl From<WorldRayHit3d> for RayPickHit3d {
         Self {
             entity: hit.entity,
             instance_index: None,
+            instance_revision: None,
             point: hit.point,
             normal: hit.normal,
             distance: hit.distance,
@@ -75,6 +78,12 @@ impl From<RayPickHit3d> for WorldRayHit3d {
 }
 
 impl PickHit for RayPickHit3d {
+    fn same_object(&self, other: &Self) -> bool {
+        self.entity == other.entity
+            && self.instance_index == other.instance_index
+            && self.instance_revision == other.instance_revision
+    }
+
     fn entity(&self) -> Entity {
         self.entity
     }
@@ -138,7 +147,8 @@ impl RayPickQuery3d<'_, '_> {
 
     /// Finds the closest hit through this exact presented view, including submitted RTT images.
     /// Submitted meshes retain their captured pick precision and layers until the next frame.
-    /// Despawned meshes are skipped. Collider queries still use the latest fixed step.
+    /// Despawned meshes and instance indices with changed revisions or hidden ordinals are skipped.
+    /// Collider queries still use the latest fixed step.
     /// Hit points use the current local world origin, even when the presented ray uses an older one.
     ///
     /// Submitted views require [`nara_render_frame::PresentedMeshes3d`] to be initialized before the
@@ -280,6 +290,7 @@ impl RayPickQuery3d<'_, '_> {
         Some(RayPickHit3d {
             entity: hit.entity,
             instance_index: None,
+            instance_revision: None,
             point: hit.point,
             normal: hit.normal,
             distance: hit.distance,
@@ -362,7 +373,15 @@ fn dispatch_scene_picks(
     routes.prune(
         entities,
         |window, pick| {
-            scene.camera(pick.camera).0.is_some() && pointer.is_3d_view_presented(window, pick.view)
+            scene.camera(pick.camera).0.is_some()
+                && pointer.is_3d_view_presented(window, pick.view)
+                && pick.hit.instance_index.is_none_or(|ordinal| {
+                    scene
+                        .query
+                        .meshes
+                        .instance_revision(pick.hit.entity, ordinal)
+                        == pick.hit.instance_revision
+                })
         },
         &mut events,
     );
@@ -375,8 +394,16 @@ fn dispatch_scene_picks(
             let hit = hit?;
             // UI routing can despawn the cached winner between the query and dispatch sets.
             let hit = if entities.contains_spawned(hit.entity) {
+                // UI systems may also reorder or hide records while keeping the host alive.
+                let identity = windows.instances.get(index).copied().flatten();
+                if let Some((ordinal, revision)) = identity
+                    && scene.query.meshes.instance_revision(hit.entity, ordinal) != Some(revision)
+                {
+                    return None;
+                }
                 RayPickHit3d {
-                    instance_index: windows.instance_indices.get(index).copied().flatten(),
+                    instance_index: identity.map(|(ordinal, _)| ordinal),
+                    instance_revision: identity.map(|(_, revision)| revision),
                     ..hit.into()
                 }
             } else {
@@ -425,7 +452,7 @@ fn dispatch_scene_picks(
 #[derive(Default, Resource)]
 struct PickWindows3d {
     // Parallel to the renderer's edge batch, which carries entity-level hits for UI.
-    instance_indices: Vec<Option<usize>>,
+    instances: Vec<Option<(usize, u64)>>,
     focus: WindowFocus,
     stale: BTreeMap<WindowId, RenderPresentationStamp>,
 }
@@ -482,8 +509,8 @@ fn query_world_pointer(
         .stale
         .retain(|window, stamp| pointer.presentation_stamp(*window) == Some(*stamp));
     hits.begin_batch(input.edges().len());
-    windows.instance_indices.clear();
-    windows.instance_indices.resize(input.edges().len(), None);
+    windows.instances.clear();
+    windows.instances.resize(input.edges().len(), None);
     let mut previous = None;
     for (index, edge) in input.edges().iter().enumerate() {
         let window = WindowId::new(edge.window.get());
@@ -531,7 +558,8 @@ fn query_world_pointer(
             previous = Some((key, result));
             result
         };
-        windows.instance_indices[index] = scene_hit.and_then(|hit| hit.instance_index);
+        windows.instances[index] =
+            scene_hit.and_then(|hit| hit.instance_index.zip(hit.instance_revision));
         hits.set_with_occluder(index, ray, scene_hit.map(Into::into), occluder_distance);
     }
 }

@@ -692,9 +692,121 @@ fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
         .unwrap();
     let hit = hit.unwrap();
     assert_eq!(hit.entity, fixture.mesh);
+    assert_eq!(hit.instance_index, None);
     assert_eq!(hit.point, Vec3::Z * 0.75);
     assert_eq!(hit.distance, 0.25);
     assert_eq!(occluder, Some(0.25));
+}
+
+#[test]
+fn presented_50k_instances_match_direct_ties_layers_and_reject_stale_ordinals() {
+    use nara_asset::model::AlphaMode;
+    use nara_core::Affine3A;
+    use nara_ecs::World;
+    use nara_ecs::bevy_ecs::system::RunSystemOnce;
+    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_render_frame::{PresentedMeshDraw, PresentedMeshPick3d, TargetMeshes};
+
+    let mut fixture = Fixture::new();
+    let layer = RenderLayers::layer(3);
+    let mesh = test_cuboid(Vec3::splat(0.25));
+    let record = |x| MultiMesh3dInstance {
+        transform: Affine3A::from_translation(Vec3::new(x, 0., 0.5)),
+        ..Default::default()
+    };
+    let mut records = vec![record(4.); 50_000];
+    records[31_337] = record(0.);
+    records[49_999] = record(0.);
+    let multi = MultiMesh3d::new(mesh.clone(), MultiMesh3dInstances::new(records).unwrap())
+        .with_layer_mask(layer);
+    let revision = multi.instances.revision();
+    let draw = |index: usize, fade| {
+        PresentedMeshDraw::new(
+            fixture.mesh,
+            mesh.clone(),
+            multi.visible_instances()[index].transform,
+            layer,
+            AlphaMode::Opaque,
+            false,
+            fade,
+        )
+        .with_pickable(Some(PresentedMeshPick3d::Triangles))
+        .with_instance(index as u32, revision)
+    };
+    // Reverse submission order. At pixel zero only the negative half of the fade covers the ray.
+    let mut draws: Vec<_> = (0..50_000)
+        .rev()
+        .map(|i| draw(i, if i == 31_337 { 0.5 } else { 0. }))
+        .collect();
+    let alternate = draw(31_337, -0.5);
+    assert!(alternate.covers_pixel(Vec2::ZERO));
+    assert!(!draw(31_337, 0.5).covers_pixel(Vec2::ZERO));
+    draws.push(alternate);
+    let host = fixture.mesh;
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(host)
+        .remove::<Mesh3d>()
+        .insert((multi, Transform3d::default()));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    let world = fixture.app.world_mut().unwrap();
+    let target = RenderTarget::Window(WindowId::PRIMARY);
+    let presentation = RenderPresentationStamp {
+        submission_id: Some(1.try_into().unwrap()),
+        ..fixture.presentation
+    };
+    world.resource::<PresentedMeshes3d>().publish(
+        target,
+        TargetMeshes::new(
+            presentation,
+            [0.; 3],
+            HashMap::from([(fixture.view, draws)]),
+            || true,
+        ),
+    );
+    let ray = PresentedRay3d {
+        window: WindowId::PRIMARY,
+        frame_index: presentation.frame_index,
+        presentation,
+        target,
+        camera: fixture.camera,
+        view: fixture.view,
+        ray: Ray3d::new(Vec3::Z, Vec3::NEG_Z).unwrap(),
+        raster_position: Vec2::ZERO,
+        far_distance: Some(1.),
+    };
+    let cast = |world: &mut World| {
+        world
+            .run_system_once(move |q: RayPickQuery3d| {
+                let options = RayPick3d::default();
+                assert!(
+                    q.cast_presented(ray, options, RenderLayers::DEFAULT)
+                        .is_none()
+                );
+                (
+                    q.cast(ray.ray, options),
+                    q.cast_presented(ray, options, layer),
+                )
+            })
+            .unwrap()
+    };
+    let (direct, presented) = cast(world);
+    assert_eq!(presented, direct);
+    let hit = presented.unwrap();
+    assert_eq!((hit.entity, hit.instance_index), (host, Some(31_337)));
+    world.get_mut::<MultiMesh3d>(host).unwrap().visible_count = Some(31_337);
+    assert_eq!(cast(world), (None, None));
+    let mut multi = world.get_mut::<MultiMesh3d>(host).unwrap();
+    multi.visible_count = None;
+    multi
+        .instances
+        .set_range(31_336, &[record(0.), record(4.)])
+        .unwrap();
+    let (direct, stale) = cast(world);
+    assert_eq!(direct.unwrap().instance_index, Some(31_336));
+    assert_eq!(stale, None);
 }
 
 #[test]
@@ -1232,4 +1344,141 @@ fn multimesh_from_mesh_supports_ray_picking() {
         .1
         .expect("MultiMesh3d::from_mesh entity should be ray-pickable");
     assert_eq!(hit.entity, multi_entity);
+}
+
+#[test]
+fn ui_reorder_after_query_cannot_dispatch_a_click_to_the_replacement_record() {
+    use nara_core::Affine3A;
+    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    let mut app = App::new();
+    app.add_systems(
+        FrameIntent,
+        (|input: Res<InputFrame>, mut hosts: Query<&mut MultiMesh3d>| {
+            if !input.edges().is_empty() {
+                let mut host = hosts.single_mut().unwrap();
+                let records = host.visible_instances();
+                let swapped = [records[1], records[0]];
+                host.instances.set_range(0, &swapped).unwrap();
+            }
+        })
+        .after(InputSet::QueryWorldPointer)
+        .before(InputSet::PickWorld),
+    )
+    .unwrap();
+    let mut fixture = Fixture::with_app(app, Mat4::IDENTITY);
+    let records = [0., 5.].map(|x| MultiMesh3dInstance {
+        transform: Affine3A::from_translation(Vec3::X * x),
+        ..Default::default()
+    });
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(fixture.mesh)
+        .remove::<Mesh3d>()
+        .insert(MultiMesh3d::from_mesh(
+            test_cuboid(Vec3::splat(0.5)),
+            MultiMesh3dInstances::new(records).unwrap(),
+        ));
+    let events = fixture.send(true, [button(ButtonTransitionPhase::Pressed, CENTER)]);
+    assert_eq!(
+        fixture.hits().get(0).unwrap().1.unwrap().entity,
+        fixture.mesh
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PointerPickEvent3d::Down { .. }))
+    );
+}
+
+fn sibling_instances() -> Fixture {
+    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    let mut fixture = Fixture::new();
+    let instances = [0., 0.5].map(|x| MultiMesh3dInstance {
+        transform: nara_core::Affine3A::from_translation(Vec3::X * x),
+        ..Default::default()
+    });
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(fixture.mesh)
+        .remove::<Mesh3d>()
+        .insert(MultiMesh3d::from_mesh(
+            test_cuboid(Vec3::splat(0.25)),
+            MultiMesh3dInstances::new(instances).unwrap(),
+        ));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    fixture
+}
+
+#[test]
+fn sibling_instances_have_distinct_hover_and_drop_targets() {
+    let mut fixture = sibling_instances();
+    fixture.send(true, [button(ButtonTransitionPhase::Pressed, CENTER)]);
+    let events = fixture.send(true, [pointer_move(CENTER + Vec2::X * 12.5)]);
+    assert!(
+        matches!(&events[..], [PointerPickEvent3d::Out(old), PointerPickEvent3d::Over(new), ..]
+        if old.hit.instance_index == Some(0) && new.hit.instance_index == Some(1)),
+        "{events:?}"
+    );
+    assert!(events.iter().any(
+        |event| matches!(event, PointerPickEvent3d::DragEnter { source, target, .. }
+        if source.hit.instance_index == Some(0) && target.hit.instance_index == Some(1))
+    ));
+}
+
+#[test]
+fn stale_multimesh_press_and_drag_cancel_before_release() {
+    use nara_render_data::MultiMesh3d;
+    for dragging in [false, true] {
+        for edit in ["reorder", "shrink", "remove"] {
+            let mut fixture = sibling_instances();
+            let events = fixture.send(true, [button(ButtonTransitionPhase::Pressed, CENTER)]);
+            let pressed = events.last().unwrap().pick().hit;
+            assert_eq!(pressed.instance_index, Some(0));
+            assert!(pressed.instance_revision.is_some());
+            if dragging {
+                let events = fixture.send(true, [pointer_move(CENTER + Vec2::X * 12.5)]);
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, PointerPickEvent3d::DragStart { .. }))
+                );
+            }
+            let world = fixture.app.world_mut().unwrap();
+            match edit {
+                "reorder" => {
+                    let mut host = world.get_mut::<MultiMesh3d>(fixture.mesh).unwrap();
+                    let records = host.visible_instances();
+                    let swapped = [records[1], records[0]];
+                    host.instances.set_range(0, &swapped).unwrap();
+                }
+                "shrink" => {
+                    world
+                        .get_mut::<MultiMesh3d>(fixture.mesh)
+                        .unwrap()
+                        .visible_count = Some(0)
+                }
+                _ => {
+                    world.entity_mut(fixture.mesh).remove::<MultiMesh3d>();
+                }
+            }
+            let events = fixture.send(true, [button(ButtonTransitionPhase::Released, CENTER)]);
+            assert!(
+                events.iter().any(
+                    |e| matches!(e, PointerPickEvent3d::Cancel { pick, .. } if pick.hit == pressed)
+                ),
+                "{edit} {events:?}"
+            );
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                PointerPickEvent3d::Up { .. }
+                    | PointerPickEvent3d::Click { .. }
+                    | PointerPickEvent3d::Drop { .. }
+                    | PointerPickEvent3d::DragEnd { .. }
+            )));
+        }
+    }
 }

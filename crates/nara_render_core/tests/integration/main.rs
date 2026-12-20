@@ -20,6 +20,7 @@ mod gpu;
 #[cfg(all(
     feature = "wgpu",
     feature = "image-runtime",
+    feature = "debug-draw",
     not(target_family = "wasm")
 ))]
 pub(crate) fn write_rgba8_png(

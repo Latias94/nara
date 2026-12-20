@@ -84,6 +84,10 @@ pub(in crate::gpu) struct ShadowProxy<'a> {
 }
 
 impl InstanceTable {
+    pub(in crate::gpu) fn instance_revision(&self, entity: Entity) -> u64 {
+        self.multi.hosts[&entity].revision
+    }
+
     pub(super) fn host_len(&self, draw: &super::Draw) -> usize {
         draw.multi
             .map_or(1, |_| self.multi.hosts[&draw.entity].count)

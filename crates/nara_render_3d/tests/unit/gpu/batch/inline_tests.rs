@@ -695,13 +695,27 @@ fn indirect_presentation_excludes_subpixel_instances_only_when_enabled() {
     let mut world = World::new();
     let frame = batch_frame(&mut world);
     let id = frame.views()[0].id;
-    world.spawn(multi_quads(&[
-        Affine3A::from_scale(Vec3::splat(0.01)),
-        Affine3A::IDENTITY,
-    ]));
+    let multi = multi_quads(&[Affine3A::from_scale(Vec3::splat(0.01)), Affine3A::IDENTITY]);
+    let revision = multi.instances.revision();
+    let host = world.spawn(multi).id();
     let mut scene = Scene::default();
     scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
     let mut draws = ViewDraws::default();
+    // Mutating the world after capture must not relabel the old draws.
+    world
+        .get_mut::<crate::MultiMesh3d>(host)
+        .unwrap()
+        .instances
+        .set_range(0, &[crate::MultiMesh3dInstance::default()])
+        .unwrap();
+    assert_ne!(
+        world
+            .get::<crate::MultiMesh3d>(host)
+            .unwrap()
+            .instances
+            .revision(),
+        revision
+    );
     let mut presentation = MeshPresentation::default();
     for (enabled, threshold, expected) in [(false, 1., 0), (true, 1., 1), (true, 0., 2)] {
         if enabled {
@@ -735,6 +749,8 @@ fn indirect_presentation_excludes_subpixel_instances_only_when_enabled() {
         assert_eq!(views.get(&id).map_or(0, Vec::len), expected);
         if expected == 1 {
             assert_eq!(views[&id][0].transform(), Affine3A::IDENTITY);
+            assert_eq!(views[&id][0].instance_index(), Some(1));
+            assert_eq!(views[&id][0].instance_revision(), Some(revision));
         }
     }
 }
@@ -1237,5 +1253,64 @@ fn material_request_cache_survives_frame_extraction_and_target_reordering() {
             assert!(cache.capacities(host).1.is_some());
         }
         pass.finish_frame_extraction(true);
+    }
+}
+
+#[test]
+fn indirect_presentation_selects_each_instances_silhouette_by_distance_and_coverage() {
+    use crate::{gpu::presentation::MeshPresentation, presented_meshes::MeshSnapshot};
+    use nara_core::Affine3A;
+    use nara_render_core::{PresentedMeshes3d, gpu::TargetPresentations};
+    let mut world = World::new();
+    world.init_resource::<PresentedMeshes3d>();
+    let frame = batch_frame(&mut world);
+    let view = frame.views()[0].id;
+    let far = Affine3A::from_translation(-Vec3::Z * 12.);
+    let mut multi = multi_quads(&[
+        Affine3A::IDENTITY,
+        far,
+        far * Affine3A::from_scale(Vec3::splat(0.2)),
+    ]);
+    for (distance, fraction, width) in [(6., None, 0.5), (10., Some(0.3), 0.125)] {
+        multi.lods.push(crate::MultiMeshLod3d {
+            mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::new(width, 1.)).unwrap()),
+            min_distance: distance,
+            max_screen_fraction: fraction,
+        });
+    }
+    world.spawn(multi);
+    let mut scene = Scene::default();
+    scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
+    let mut draws = ViewDraws::default();
+    let mut presentation = MeshPresentation::default();
+    presentation.set_enabled(&world);
+    for indirect in [true, false] {
+        let mut pool = MeshPool::default();
+        draws.prepare(
+            &scene,
+            &frame,
+            indirect.then_some(CullAdmission {
+                limits: indirect_limits(),
+                pool: &mut pool,
+                frame: 1,
+            }),
+            0.,
+        );
+        let batches = draws.view(view).unwrap();
+        assert_eq!(batches.opaque()[0].indirect.is_some(), indirect);
+        presentation.record(
+            &frame,
+            view,
+            &scene.instances,
+            Some((batches, &draws.instances)),
+        );
+        let mut snapshots = TargetPresentations::default();
+        presentation.collect(&frame, &mut snapshots);
+        let mut widths = [0.; 3];
+        for draw in &snapshots.snapshot::<MeshSnapshot>().0[&view] {
+            let bounds = draw.mesh().bounds();
+            widths[draw.instance_index().unwrap() as usize] = bounds.max().x - bounds.min().x;
+        }
+        assert_eq!(widths, if indirect { [1., 0.5, 0.125] } else { [1.; 3] });
     }
 }

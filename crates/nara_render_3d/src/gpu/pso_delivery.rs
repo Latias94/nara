@@ -1,13 +1,19 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet},
 };
 
 use nara_asset::{AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource};
 use nara_pbr_shader::{Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry};
-use nara_render_core::gpu::{GpuContext, GpuEpoch, RenderPassRegistry, WgpuRenderError};
+use nara_render_core::gpu::{
+    GpuContext, GpuEpoch, PsoPrewarmQueue, RenderPassRegistry, WgpuRenderError,
+};
 
-use super::{Gpu3dPass, MsaaSamples, PsoPrewarmDemand, PsoPrewarmTarget};
+use super::pipeline::{MaterialPipelineKey, PassPipeline, WarmCapacity};
+use super::{
+    Gpu3dPass, MsaaSamples, PsoPrewarmDemand, PsoPrewarmOutcome as Outcome, PsoPrewarmReport,
+    PsoPrewarmTarget,
+};
 
 // Keep view combinations intact. Two cameras must not warm each other's outputs.
 type ViewDemand = (wgpu::TextureFormat, MsaaSamples, PsoPrewarmDemand);
@@ -42,21 +48,20 @@ impl From<PsoManifestEntry> for WarmMaterial {
     }
 }
 
+type WarmKey = (MaterialPipelineKey, PassPipeline);
+
+#[derive(Default)]
 pub(super) struct StartupPrewarm {
     inventory: HashMap<WarmMaterial, Vec<PsoManifestEntry>>,
     source: Option<RuntimeAssetSource>,
-    unresolved: BTreeSet<AssetProductRef>,
-    shaders: HashMap<AssetProductRef, Material3dShaderAsset>,
+    unresolved: HashSet<(AssetProductRef, [u8; 32])>,
+    failed: HashSet<(AssetProductRef, [u8; 32])>,
+    shaders: HashMap<[u8; 32], Material3dShaderAsset>,
     target: RefCell<Planned>,
-    waiting: HashMap<AssetProductRef, Vec<(ViewDemand, PsoManifestEntry)>>,
     epoch: Option<GpuEpoch>,
-    capacity: super::pipeline::WarmCapacity,
-    queue: VecDeque<(
-        super::pipeline::MaterialPipelineKey,
-        super::pipeline::PassPipeline,
-    )>,
-    completed: usize,
-    total: usize,
+    capacity: WarmCapacity,
+    queue: PsoPrewarmQueue<WarmKey>,
+    report: PsoPrewarmReport,
     #[cfg(test)]
     pub(super) runs: usize,
     #[cfg(test)]
@@ -92,26 +97,41 @@ impl StartupPrewarm {
             return;
         };
         let backend = source.backend();
-        self.unresolved.retain(|&reference| {
-            match backend.read_resident(reference, Some(NpakEntryKind::Material3dShader)) {
-                Ok(payload) => {
-                    if let Ok(shader) = Material3dShaderAsset::from_cooked(&payload.bytes) {
-                        self.shaders.insert(reference, shader);
-                        for (view, row) in self.waiting.remove(&reference).unwrap_or_default() {
-                            self.target
-                                .get_mut()
-                                .pending
-                                .entry(view)
-                                .or_default()
-                                .insert(row);
-                        }
-                    }
-                    false
-                }
-                Err(AssetLoadError::NotResident { .. }) => true,
-                Err(_) => false,
+        let mut changed = HashSet::new();
+        self.unresolved.retain(|&(reference, digest)| {
+            if self.shaders.contains_key(&digest) {
+                return false;
             }
+            let shader =
+                match backend.read_resident(reference, Some(NpakEntryKind::Material3dShader)) {
+                    Ok(payload) => Material3dShaderAsset::from_cooked(&payload.bytes).ok(),
+                    Err(AssetLoadError::NotResident { .. }) => return true,
+                    Err(_) => None,
+                };
+            if let Some(shader) = shader.filter(|s| s.compiled().digest() == digest) {
+                self.shaders.insert(digest, shader);
+            } else {
+                self.failed.insert((reference, digest));
+            }
+            changed.insert(digest);
+            false
         });
+        if changed.is_empty() {
+            return;
+        }
+        self.unresolved
+            .retain(|(_, digest)| !self.shaders.contains_key(digest));
+        // One verified product can supply all aliases, including rows from earlier views.
+        let target = self.target.get_mut();
+        for (&view, rows) in &target.seen {
+            for &row in rows {
+                if row.custom_shader.is_some()
+                    && row.shader_digest.is_some_and(|id| changed.contains(&id))
+                {
+                    target.pending.entry(view).or_default().insert(row);
+                }
+            }
+        }
     }
 }
 
@@ -139,51 +159,36 @@ impl Gpu3dPass {
         preloaded: HashMap<AssetProductRef, Material3dShaderAsset>,
     ) {
         self.clear_prewarming();
-        let mut unresolved: BTreeSet<_> = manifest
-            .entries()
-            .iter()
-            .filter_map(|row| row.custom_shader)
-            .collect();
-        let mut inventory = HashMap::<_, Vec<_>>::new();
-        let mut expected_digests = HashMap::new();
-        for &row in manifest.entries() {
-            if row.custom_shader.is_none() || row.shader_digest.is_some() {
-                inventory
-                    .entry(WarmMaterial::from(row))
-                    .or_default()
-                    .push(row);
-            }
-            if let (Some(reference), Some(digest)) = (row.custom_shader, row.shader_digest) {
-                expected_digests.insert(reference, digest);
-            }
-        }
-        let mut shaders = HashMap::new();
-        for (reference, shader) in preloaded {
-            if expected_digests.get(&reference) == Some(&shader.compiled().digest()) {
-                unresolved.remove(&reference);
-                shaders.insert(reference, shader);
-            }
-        }
-        self.startup_prewarm = Some(StartupPrewarm {
-            inventory,
+        let mut warm = StartupPrewarm {
             source,
-            unresolved,
-            shaders,
-            target: RefCell::default(),
-            waiting: HashMap::new(),
-            epoch: None,
-            capacity: Default::default(),
-            queue: VecDeque::new(),
-            completed: 0,
-            total: 0,
-            #[cfg(test)]
-            runs: 0,
-            #[cfg(test)]
-            rows_processed: 0,
-        });
+            ..Default::default()
+        };
+        for &row in manifest.entries() {
+            if let (Some(reference), Some(digest)) = (row.custom_shader, row.shader_digest) {
+                match preloaded.get(&reference) {
+                    Some(shader) if shader.compiled().digest() == digest => {
+                        warm.shaders.insert(digest, shader.clone());
+                    }
+                    Some(_) => {
+                        warm.failed.insert((reference, digest));
+                    }
+                    None if warm.source.is_some() => {
+                        warm.unresolved.insert((reference, digest));
+                    }
+                    None => {}
+                }
+            }
+            warm.inventory.entry(row.into()).or_default().push(row);
+        }
+        self.startup_prewarm = Some(warm);
     }
 
-    pub(super) fn prewarm_startup(&mut self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
+    /// Latest inventory for the active GPU epoch, including keys awaiting validation.
+    pub fn startup_prewarm_report(&self) -> Option<PsoPrewarmReport> {
+        self.startup_prewarm.as_ref().map(|warm| warm.report)
+    }
+
+    pub(super) fn prewarm_incremental(&mut self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
         self.step_startup_prewarm(gpu, None).map(|_| ())
     }
 
@@ -191,7 +196,7 @@ impl Gpu3dPass {
         &mut self,
         gpu: &GpuContext,
         budget: Option<usize>,
-    ) -> Result<Option<(usize, usize)>, WgpuRenderError> {
+    ) -> Result<Option<PsoPrewarmReport>, WgpuRenderError> {
         let Some(prewarm) = &mut self.startup_prewarm else {
             return Ok(None);
         };
@@ -203,20 +208,17 @@ impl Gpu3dPass {
         if prewarm.epoch != Some(gpu.epoch()) {
             prewarm.epoch = Some(gpu.epoch());
             prewarm.capacity = Default::default();
-            prewarm.queue.clear();
-            prewarm.completed = 0;
-            prewarm.total = 0;
-            prewarm.waiting.clear();
+            prewarm.queue = Default::default();
+            prewarm.report = PsoPrewarmReport::default();
             target.pending.clone_from(&target.seen);
         }
-        if target.pending.is_empty() && prewarm.queue.is_empty() {
+        if target.pending.is_empty() && prewarm.queue.is_idle() {
             if let Some(device) = self.gpu.as_mut() {
                 device.pipelines.poll_groups(self.frame);
             }
-            prewarm.completed = 0;
-            prewarm.total = 0;
             return Ok(None);
         }
+
         let mut prewarm = self
             .startup_prewarm
             .take()
@@ -229,6 +231,7 @@ impl Gpu3dPass {
                 {
                     prewarm.runs += 1;
                 }
+                let queue = prewarm.queue.begin();
                 let mut plan = super::pipeline::WarmPlan::default();
                 for (&view, rows) in &target.pending {
                     let (format, samples, demand) = view;
@@ -243,77 +246,42 @@ impl Gpu3dPass {
                     }
                     let indirect =
                         self.prepare_prewarm(gpu, &entries, &prewarm_target, Some(demand))?;
-                    for &row in &entries {
-                        if let Some(reference) = row.custom_shader
-                            && prewarm.unresolved.contains(&reference)
-                        {
-                            prewarm
-                                .waiting
-                                .entry(reference)
-                                .or_default()
-                                .push((view, row));
-                        }
-                    }
                     plan.collect(
                         &entries,
                         &prewarm_target,
-                        |reference| prewarm.shaders.get(&reference),
+                        |reference, digest| {
+                            prewarm.shaders.get(&digest).ok_or_else(|| {
+                                if prewarm.failed.contains(&(reference, digest)) {
+                                    Outcome::Failed
+                                } else if prewarm.unresolved.contains(&(reference, digest)) {
+                                    Outcome::Pending
+                                } else {
+                                    Outcome::Unsupported
+                                }
+                            })
+                        },
                         indirect,
                         Some(demand),
                     );
                 }
-                if budget.is_none() && prewarm.queue.is_empty() {
-                    self.device_data(gpu).pipelines.submit_prewarm(
-                        plan,
-                        frame,
-                        &mut prewarm.capacity,
-                    );
-                    target.pending.clear();
-                    prewarm.completed = 0;
-                    prewarm.total = 0;
-                    return Ok(None);
-                }
-                prewarm.total += self.device_data(gpu).pipelines.enqueue_prewarm(
-                    plan,
-                    &mut prewarm.capacity,
-                    &mut prewarm.queue,
-                );
+                self.device_data(gpu)
+                    .pipelines
+                    .enqueue_prewarm(plan, &mut prewarm.capacity, queue);
                 target.pending.clear();
             }
             let pipelines = &mut self.device_data(gpu).pipelines;
             pipelines.poll_groups(frame);
-            let limit = budget.map(|n| n.max(1));
-            let mut compiled = 0;
-            let mut stepped = false;
-            while limit.is_none_or(|n| compiled < n)
-                && let Some((key, pass)) = prewarm.queue.pop_front()
-            {
-                let shader = key.is_custom().then(|| {
-                    prewarm
-                        .shaders
-                        .values()
-                        .map(Material3dShaderAsset::compiled)
-                        .find(|shader| key.matches_custom(shader))
-                });
-                let did_compile = pipelines.prewarm_one(key, shader.flatten(), pass, frame);
-                prewarm.completed += 1;
-                if did_compile {
-                    compiled += 1;
-                    stepped = true;
-                }
-            }
-            if budget.is_none() || (prewarm.queue.is_empty() && !stepped) {
-                prewarm.completed = 0;
-                prewarm.total = 0;
-                Ok(None)
-            } else if !prewarm.queue.is_empty() {
-                Ok(Some((prewarm.completed, prewarm.total)))
-            } else {
-                let done = prewarm.total;
-                prewarm.completed = 0;
-                prewarm.total = 0;
-                Ok(Some((done, done)))
-            }
+            let mut report = prewarm.queue.step(budget, |(key, pass)| {
+                let shader = key
+                    .digest()
+                    .and_then(|id| prewarm.shaders.get(&id))
+                    .map(Material3dShaderAsset::compiled)
+                    .filter(|shader| key.matches_custom(shader));
+                pipelines.prewarm_one(key.clone(), shader, *pass, frame, budget.is_some())
+            });
+            prewarm.capacity.add_unavailable(&mut report);
+            prewarm.report = report;
+            Ok((budget.is_some() && report.planned > 0).then_some(report))
         })();
         self.startup_prewarm = Some(prewarm);
         result

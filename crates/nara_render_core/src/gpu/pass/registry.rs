@@ -535,11 +535,17 @@ impl RenderPassRegistry {
         }
     }
 
+    pub fn has_startup_prewarm(&self) -> bool {
+        self.views
+            .iter()
+            .any(|(_, pass)| pass.has_startup_prewarm())
+    }
+
     pub(in crate::gpu) fn step_startup_prewarm(
         &mut self,
         gpu: &GpuContext,
         budget: Option<usize>,
-    ) -> Result<Option<(usize, usize)>, WgpuRenderError> {
+    ) -> Result<Option<crate::gpu::PsoPrewarmReport>, WgpuRenderError> {
         for (_, pass) in &mut self.views {
             if let Some(progress) = pass.step_startup_prewarm(gpu, budget)? {
                 return Ok(Some(progress));

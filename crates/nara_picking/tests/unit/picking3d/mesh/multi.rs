@@ -36,6 +36,7 @@ fn brute_force(world: &World, host: Entity, ray: Ray3d, max: f32) -> Option<RayP
                 max,
             )?;
             hit.instance_index = Some(index);
+            hit.instance_revision = Some(multi.instances.revision());
             Some(hit)
         })
         .min_by(|a, b| {

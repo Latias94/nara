@@ -113,8 +113,8 @@ pub use gpu::screen_lighting::{ScreenLightingFallbacks, contact_shadow_layout};
 pub use gpu::{
     CameraGeometry3d, CascadeRedraw, CascadeStats, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode,
     GpuDrivenStats, LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource,
-    MultiMesh3dUpdateMetrics, PsoPrewarmReport, PsoPrewarmTarget, ScalarAtlasStats,
-    SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d, ViewVisibility,
+    MultiMesh3dUpdateMetrics, PsoPrewarmOutcome, PsoPrewarmReport, PsoPrewarmTarget,
+    ScalarAtlasStats, SelectionMask3dPass, SelectionMesh3d, SelectionSnapshot3d, ViewVisibility,
     configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]

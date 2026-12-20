@@ -371,16 +371,18 @@ fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput
     let first = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
+    assert_eq!(first.resident, first.planned, "{first:?}");
     assert!(first.compiled > 0);
-    assert_eq!((first.skipped, first.failed), (0, 0));
+    assert_eq!((first.pending, first.failed), (0, 0));
     let second = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
+    assert_eq!(second.resident, second.planned, "{second:?}");
     assert_eq!(
         (
             second.compiled,
             second.cache_hits,
-            second.skipped,
+            second.pending,
             second.failed
         ),
         (0, first.compiled, 0, 0)
@@ -760,7 +762,8 @@ fn mrt_prewarm_avoids_cold_pipelines_on_first_opaque_frame() {
     let warm = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| None)
         .unwrap();
-    assert_eq!((warm.skipped, warm.failed), (0, 0));
+    assert_eq!(warm.resident, warm.planned, "{warm:?}");
+    assert_eq!((warm.pending, warm.failed), (0, 0));
     spawn_quad(
         &mut world,
         Vec2::splat(0.8),

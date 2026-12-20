@@ -27,6 +27,8 @@ mod msaa;
 mod output;
 pub mod pass;
 mod pipeline_cache;
+mod prewarm;
+pub use prewarm::{PsoPrewarmOutcome, PsoPrewarmQueue, PsoPrewarmReport};
 pub mod post_process;
 mod ray_tracing;
 pub use ray_tracing::{
