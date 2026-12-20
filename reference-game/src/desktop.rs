@@ -342,13 +342,20 @@ fn configure_presentation(
         settings_store,
     )
     .map_err(|error| error.to_string())?;
+    install_presentation_systems(app, target)
+}
+
+fn install_presentation_systems(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn Error>> {
     let controls = (menu::route, settings::apply, read_controls)
         .chain()
         .in_set(FrameIntentSet::Collect);
     #[cfg(target_arch = "wasm32")]
     let controls = controls.run_if(not(resource_exists::<web::PendingSaves>));
     if cfg!(not(target_arch = "wasm32")) {
-        app.add_systems(FrameCleanup, menu::save_on_exit)?;
+        app.add_systems(
+            FrameCleanup,
+            menu::save_on_exit.after(crate::campaign::checkpoint_progress),
+        )?;
     }
     app.add_systems(
         Startup,
@@ -357,7 +364,8 @@ fn configure_presentation(
             fonts::register_hud,
             hud::update,
         )
-            .chain(),
+            .chain()
+            .after(crate::simulation::setup_sounds),
     )?
     .add_systems(FrameIntent, controls)?
     .add_systems(Update, world::update_fade)?
@@ -376,7 +384,8 @@ fn configure_presentation(
                 propagate_spatial,
                 hud::update.run_if(not(resource_exists::<menu::MenuFlow>)),
             )
-                .after(world::dress_arena)
+                .chain()
+                .after(menu::settle_scene)
                 .run_if(resource_changed::<ArenaInstance>),
         ),
     )?
@@ -397,7 +406,33 @@ fn configure_presentation(
         ),
     )?;
     #[cfg(not(target_arch = "wasm32"))]
-    app.add_systems(CoreStage::TaskUpdate, poll_saves)?;
+    app.add_systems(CoreStage::TaskUpdate, poll_saves.before(resolve_switch))?;
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn night_relay_schedules_are_unambiguous() -> Result<(), Box<dyn Error>> {
+    // Inspect the game's actual registrations independently of engine plugin schedules.
+    let mut app = App::new();
+    install_presentation_systems(&mut app, RenderTarget::PrimaryWindow)?;
+    crate::simulation::install_systems(&mut app)?;
+    for report in [
+        app.inspect_schedule(Startup)?,
+        app.inspect_schedule(CoreStage::TaskUpdate)?,
+        app.inspect_schedule(FrameIntent)?,
+        app.inspect_schedule(FixedUpdate)?,
+        app.inspect_schedule(Update)?,
+        app.inspect_schedule(CoreStage::PostUpdate)?,
+        app.inspect_schedule(FrameCleanup)?,
+    ] {
+        assert!(!report.systems.is_empty());
+        assert_eq!(
+            report.health,
+            nara::app::ScheduleHealth::Clean,
+            "{report:#?}"
+        );
+    }
     Ok(())
 }
 

@@ -27,6 +27,53 @@ mod phase_ten;
 mod phase_three;
 mod phase_two;
 
+#[test]
+fn untrusted_tool_inspection_updates_the_console_without_starting_a_worker() {
+    use nara_editor_core::ToolHealth;
+    use nara_project::workflow::project_tools::TOOL_DESCRIPTOR_CACHE_PATH;
+    use std::fs;
+
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let root = project.path();
+        let cache = root.join(TOOL_DESCRIPTOR_CACHE_PATH);
+        fs::create_dir(root.join(".nara")).unwrap();
+        let valid = r#"{"protocol_major":1,"project_identity":"Relay Vault",
+            "manifest":{"target":"desktop","purpose":"runtime","host":"desktop",
+            "source":"vault","schema_providers":[],"products":[],
+            "tools":[{"owner":"vault","tool_id":"zones"}]}}"#;
+        fs::write(&cache, valid).unwrap();
+        let mut ui = Workbench::new(root);
+        let ws = ui.workspace();
+        assert_eq!(
+            ws.tool_status.active_health,
+            Some(ToolHealth::UntrustedCacheOnly)
+        );
+        assert_eq!(ws.tool_status.cached_tools.total, 1);
+        assert!(
+            ws.console
+                .entries()
+                .iter()
+                .any(|line| line.message.contains("Cached project tools: 1"))
+        );
+        fs::write(&cache, "{").unwrap();
+        ui.command(CMD_INSPECT_TOOLS);
+        let ws = ui.workspace();
+        ws.drain_background_jobs_for_test();
+        assert_eq!(ws.tool_status.active_health, Some(ToolHealth::Degraded));
+        assert_eq!(ws.tool_status.cached_tools.total, 0);
+        fs::remove_file(&cache).unwrap();
+        ui.command(CMD_INSPECT_TOOLS);
+        let ws = ui.workspace();
+        ws.drain_background_jobs_for_test();
+        assert_eq!(ws.tool_status.active_health, Some(ToolHealth::Unavailable));
+        assert_eq!(ws.status, JobStatus::Idle);
+        assert_eq!(ws.trust, ProjectTrust::Untrusted);
+        assert!(!root.join(".nara/tools.lock").exists());
+    })
+    .unwrap();
+}
+
 struct Workbench {
     app: EditorApp,
     console: HostedSurface,

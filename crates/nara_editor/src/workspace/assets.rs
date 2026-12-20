@@ -100,6 +100,10 @@ impl Workspace {
                 Err(_) => self.warn("Editor worker panicked"),
                 Ok(Background::Process | Background::Autosave(Ok(_))) => {}
                 Ok(Background::Autosave(Err(error))) => self.warn(error),
+                Ok(Background::ToolCache(snapshot)) => {
+                    self.tool_status = snapshot;
+                    self.report_tool_cache();
+                }
                 Ok(Background::Import(result)) => {
                     for warning in result.warnings {
                         self.warn(warning);

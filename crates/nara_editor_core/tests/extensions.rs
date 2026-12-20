@@ -10,6 +10,74 @@ fn id(name: &str) -> EditorExtensionId {
     EditorExtensionId::new(format!("mygame.tools.{name}")).unwrap()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod tool_cache {
+    use nara_editor_core::{ProjectToolStatusSnapshot, ToolHealth};
+    use nara_project::workflow::{ProjectTrust, project_tools::TOOL_DESCRIPTOR_CACHE_PATH};
+    use std::fs;
+
+    const CACHE: &str = r#"{
+        "protocol_major":1,"project_identity":"Game",
+        "manifest":{"target":"desktop","purpose":"runtime","host":"desktop","source":"game",
+        "schema_providers":[],"products":[],"tools":[
+            {"owner":"game","tool_id":"loot"},{"owner":"game","tool_id":"zones"}
+        ]}}"#;
+
+    #[test]
+    fn cached_descriptors_grant_no_execution_rights() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let read = |trust| ProjectToolStatusSnapshot::read_cache(root, "Game", trust);
+        assert_eq!(
+            read(ProjectTrust::Untrusted).active_health,
+            Some(ToolHealth::Unavailable)
+        );
+        assert!(!root.join(".nara").exists());
+        fs::create_dir(root.join(".nara")).unwrap();
+        let path = root.join(TOOL_DESCRIPTOR_CACHE_PATH);
+        fs::write(&path, CACHE).unwrap();
+        for (trust, health) in [
+            (ProjectTrust::Untrusted, ToolHealth::UntrustedCacheOnly),
+            (ProjectTrust::Trusted, ToolHealth::Healthy),
+        ] {
+            let status = read(trust);
+            assert_eq!(status.active_health, Some(health));
+            assert_eq!(status.cached_tools.total, 2);
+            assert_eq!(
+                status.cached_tools.untrusted_cache,
+                trust == ProjectTrust::Untrusted
+            );
+            assert_eq!(status.cached_tools.enabled, 0);
+            assert_eq!(status.cached_tools.invalid, 0);
+            assert!(status.active_tool.is_none() && status.diagnostic.is_none());
+        }
+        // The project worker acquires this lease before starting any executable.
+        assert!(!root.join(".nara/tools.lock").exists());
+        assert_eq!(fs::read_to_string(path).unwrap(), CACHE);
+    }
+
+    #[test]
+    fn invalid_cache_discards_every_descriptor() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        fs::create_dir(root.join(".nara")).unwrap();
+        for text in [
+            "{".to_owned(),
+            CACHE.replace("Game", "Other"),
+            CACHE.replace("zones", "loot"),
+        ] {
+            fs::write(root.join(TOOL_DESCRIPTOR_CACHE_PATH), text).unwrap();
+            let status =
+                ProjectToolStatusSnapshot::read_cache(root, "Game", ProjectTrust::Untrusted);
+            assert_eq!(status.active_health, Some(ToolHealth::Degraded));
+            assert_eq!(status.cached_tools.invalid, 1);
+            assert_eq!(status.cached_tools.total, 0);
+            assert!(status.diagnostic.is_some());
+            assert!(!root.join(".nara/tools.lock").exists());
+        }
+    }
+}
+
 fn menu(name: &str) -> EditorMenuExtension {
     EditorMenuExtension {
         id: id(name),

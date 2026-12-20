@@ -19,6 +19,29 @@ mod presentation;
 #[cfg(not(target_arch = "wasm32"))]
 mod probe;
 mod simulation;
+
+/// World-space sensor bounds and the action delivered on entry.
+#[derive(Clone, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "relay-vault.VaultTriggerZone",
+    version = 1,
+    alias = "Vault Trigger"
+)]
+pub struct VaultTriggerZone {
+    pub center: Vec3,
+    pub half_extents: Vec3,
+    pub action: String,
+}
+
+impl VaultTriggerZone {
+    /// Include points on the faces of the box. Invalid bounds cannot fire a trigger.
+    pub fn action_at(&self, point: Vec3) -> Option<&str> {
+        (self.half_extents.is_finite()
+            && (point - self.center).abs().cmple(self.half_extents).all())
+        .then_some(self.action.as_str())
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "editor-play"))]
 mod snapshot_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]

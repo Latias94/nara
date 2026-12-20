@@ -117,6 +117,7 @@ pub struct EditorPanelDescriptor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolHealth {
     Healthy,
+    UntrustedCacheOnly,
     Degraded,
     Unavailable,
 }
@@ -136,6 +137,56 @@ pub struct ProjectToolStatusSnapshot {
     pub cached_tools: CachedToolDescriptorSummary,
     pub active_tool: Option<EditorExtensionId>,
     pub active_health: Option<ToolHealth>,
+    pub diagnostic: Option<String>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl ProjectToolStatusSnapshot {
+    /// Inspect the cache using the project name from nara.toml as the discovery identity.
+    /// Even a trusted cache grants no execution rights or active worker.
+    pub fn read_cache(
+        root: &std::path::Path,
+        project_name: &str,
+        trust: nara_project::workflow::ProjectTrust,
+    ) -> Self {
+        use nara_project::workflow::{ProjectTrust, project_tools::ToolDescriptorCache};
+
+        let report = match ToolDescriptorCache::read(root, project_name) {
+            Ok(report) => report,
+            Err(error) => {
+                return Self {
+                    cached_tools: CachedToolDescriptorSummary {
+                        invalid: 1,
+                        ..Default::default()
+                    },
+                    active_health: Some(ToolHealth::Degraded),
+                    diagnostic: Some(error.to_string().chars().take(160).collect()),
+                    ..Default::default()
+                };
+            }
+        };
+        // Discovery validates the item budget before returning the manifest.
+        let total = report
+            .manifest
+            .map_or(0, |manifest| manifest.tools.len() as u32);
+        let untrusted_cache = report.from_cache && trust == ProjectTrust::Untrusted;
+        let health = if total == 0 {
+            ToolHealth::Unavailable
+        } else if untrusted_cache {
+            ToolHealth::UntrustedCacheOnly
+        } else {
+            ToolHealth::Healthy
+        };
+        Self {
+            cached_tools: CachedToolDescriptorSummary {
+                total,
+                untrusted_cache,
+                ..Default::default()
+            },
+            active_health: Some(health),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

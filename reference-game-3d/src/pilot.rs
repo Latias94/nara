@@ -126,6 +126,10 @@ pub(crate) fn install_footstep_audio(app: &mut App) -> GameResult<()> {
             ..SpatialAudio3d::default()
         },
     ));
+    install_footstep_system(app)
+}
+
+pub(crate) fn install_footstep_system(app: &mut App) -> GameResult<()> {
     app.add_systems(
         CoreStage::FixedUpdate,
         play_footsteps
@@ -157,7 +161,7 @@ fn play_footsteps(
     Ok(())
 }
 
-fn install_animation_tick(app: &mut App) -> GameResult<()> {
+pub(crate) fn install_animation_tick(app: &mut App) -> GameResult<()> {
     app.add_systems(
         CoreStage::FixedUpdate,
         animate

@@ -55,23 +55,27 @@ impl Plugin for GamePlugin {
             .and_then(SceneManager::main_instance)
             .ok_or_else(|| setup_error("Night Relay requires an active scene"))?;
         bind_arena(world, instance, true).map_err(setup_error)?;
-        app.add_systems(Startup, setup_sounds)?
-            .add_systems(CoreStage::TaskUpdate, resolve_switch.after(SceneUpdateSet))?
-            .add_systems(
-                FixedUpdate,
-                (advance_round, sync_actors)
-                    .chain()
-                    .in_set(FixedUpdateSet::Simulate)
-                    .after(Physics2dSet::Step)
-                    .run_if(gameplay_active),
-            )?;
-        #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
-        app.add_systems(
-            nara::app::FrameCleanup,
-            crate::campaign::checkpoint_progress,
-        )?;
-        Ok(())
+        install_systems(app)
     }
+}
+
+pub(crate) fn install_systems(app: &mut App) -> Result<(), PluginError> {
+    app.add_systems(Startup, setup_sounds)?
+        .add_systems(CoreStage::TaskUpdate, resolve_switch.after(SceneUpdateSet))?
+        .add_systems(
+            FixedUpdate,
+            (advance_round, sync_actors)
+                .chain()
+                .in_set(FixedUpdateSet::Simulate)
+                .after(Physics2dSet::Step)
+                .run_if(gameplay_active),
+        )?;
+    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+    app.add_systems(
+        nara::app::FrameCleanup,
+        crate::campaign::checkpoint_progress,
+    )?;
+    Ok(())
 }
 
 /// Application flow can suspend the game while keeping input and presentation live.
@@ -272,7 +276,7 @@ pub(crate) fn bind_arena(
     Ok(())
 }
 
-fn setup_sounds(world: &mut World) -> SystemResult {
+pub(crate) fn setup_sounds(world: &mut World) -> SystemResult {
     let mut mixer = world.resource_mut::<AudioMixer>();
     let effects = mixer
         .bus_settings(&AudioBusId::SFX)
