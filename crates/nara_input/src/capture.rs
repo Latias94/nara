@@ -15,6 +15,11 @@ use crate::{
     relative,
 };
 
+pub(crate) fn is_cancel_input(input: InputBinding) -> bool {
+    input == InputBinding::Key(KeyCode::Escape)
+        || input == InputBinding::GamepadButton(GamepadButton::East.code())
+}
+
 const AXIS_ACTIVATION: f32 = 0.5;
 
 type Endpoint = (InputWindowId, InputSeatId);
@@ -166,9 +171,7 @@ impl InputCapture {
             return true;
         }
 
-        let is_cancel = matches!(control.binding, InputBinding::Key(KeyCode::Escape))
-            || control.binding == InputBinding::GamepadButton(GamepadButton::East.code());
-        if is_cancel && previous.is_none() {
+        if is_cancel_input(control.binding) && previous.is_none() {
             request.pending_result = Some(InputCaptureResult::Cancelled);
         } else if request.opening_buttons.is_empty()
             && match (request.kind, sample) {

@@ -31,7 +31,7 @@ mod wire;
 pub use file::FileSaveBackend;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 pub use indexed_db::IndexedDbSaveBackend;
-pub use manager::SaveManager;
+pub use manager::{SaveFailure, SaveLifecycleEvent, SaveManager, SaveManagerConfig, SaveReadiness};
 pub use memory::{MemorySaveBackend, MemorySaveFault};
 pub use record::{PreparedSaveCommit, SaveSlotRecord, VerifiedSavePrimary};
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
@@ -56,7 +56,8 @@ pub use wire::{
 pub mod prelude {
     pub use crate::manager::{
         LastWriteWins, ManagedSaveSlot, RegisterSaveSlotError, ReplacedSaveSlot, SaveAppExt,
-        SaveManager, SaveManagerConfig, SaveMerge, SavePlugin, SaveRequestState, SaveSlotStatus,
+        SaveFailure, SaveLifecycleEvent, SaveManager, SaveManagerConfig, SaveMerge,
+        SavePersistence, SavePlugin, SaveReadiness, SaveRequestState, SaveSlotStatus,
         SaveStorageIdentity,
     };
     pub use crate::settings::*;
@@ -175,9 +176,15 @@ pub enum SaveDurability {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavePersistence {
+    /// Raw backend cross-session capabilities.
     Persistent,
     Ephemeral,
     Unknown,
+    /// Effective manager states, accounting for all registered slots.
+    Durable,
+    SessionOnly,
+    ReadOnly,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

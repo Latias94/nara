@@ -320,6 +320,8 @@ pub enum DeviceCalibrationKey {
     Seat(InputSeatId),
     DefaultGamepad,
     DefaultPointer,
+    SeatPointer(InputSeatId),
+    SeatGamepad(InputSeatId),
 }
 
 /// Versioned response profiles used by [`crate::InputPlugin`]. Unconfigured devices pass through.
@@ -343,6 +345,11 @@ impl Default for DeviceCalibrations {
 }
 
 impl DeviceCalibrations {
+    /// The exact configured profile, before device and seat fallback.
+    pub fn get(&self, key: DeviceCalibrationKey) -> Option<&DeviceCalibrationProfile> {
+        self.profiles.get(&key)
+    }
+
     /// Installs a validated profile, returning the previous profile for this key.
     pub fn set(
         &mut self,
@@ -364,18 +371,25 @@ impl DeviceCalibrations {
         seat: InputSeatId,
         device: InputDeviceKind,
     ) -> Option<&DeviceCalibrationProfile> {
-        let fallback = match device {
+        let (specific, fallback) = match device {
             InputDeviceKind::Gamepad(token) => {
                 if let Some(profile) = self.profiles.get(&DeviceCalibrationKey::DeviceToken(token))
                 {
                     return Some(profile);
                 }
-                DeviceCalibrationKey::DefaultGamepad
+                (
+                    DeviceCalibrationKey::SeatGamepad(seat),
+                    DeviceCalibrationKey::DefaultGamepad,
+                )
             }
-            InputDeviceKind::KeyboardMouse => DeviceCalibrationKey::DefaultPointer,
+            InputDeviceKind::KeyboardMouse => (
+                DeviceCalibrationKey::SeatPointer(seat),
+                DeviceCalibrationKey::DefaultPointer,
+            ),
         };
         self.profiles
-            .get(&DeviceCalibrationKey::Seat(seat))
+            .get(&specific)
+            .or_else(|| self.get(DeviceCalibrationKey::Seat(seat)))
             .or_else(|| self.profiles.get(&fallback))
     }
 

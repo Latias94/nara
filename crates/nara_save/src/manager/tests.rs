@@ -140,6 +140,162 @@ async fn recover_newer_revision_and_skip_redundant_write() {
 #[cfg(any(unix, windows))]
 mod native {
     #[test]
+    fn background_read_and_waiting_checkpoint_count_once_even_with_ready_snapshot() {
+        let mut slot = DesktopSaveSlot::with_store(
+            config(),
+            SaveStore::with_backend(MemorySaveBackend::default()),
+        );
+        // Model a cross-tab refresh: a read task owns the session while the
+        // previously verified snapshot is still published as Ready.
+        slot.view.status = SaveSlotStatus::Ready;
+        slot.view.capabilities = Some(MemorySaveBackend::default().capabilities());
+        let mut manager = SaveManager::from_slot(slot).unwrap();
+        assert!(!manager.get("progress").unwrap().has_pending_write());
+        assert_eq!(manager.readiness().pending_slots, 1);
+        assert!(!manager.is_ready("progress"));
+        manager.checkpoint("progress", Progress::new(3, 4)).unwrap();
+        assert!(manager.get("progress").unwrap().has_pending_write());
+        assert_eq!(manager.readiness().pending_slots, 1);
+        assert!(!manager.readiness().is_ready());
+        manager
+            .get_mut("progress")
+            .unwrap()
+            .flush_blocking()
+            .unwrap();
+        assert!(manager.readiness().is_ready());
+    }
+
+    #[test]
+    fn failure_snapshot_includes_rejected_outer_checkpoint() {
+        let key = config().slot;
+        let mut view = session::SaveView::<Progress>::default();
+        let mut worker = session::SaveView {
+            status: SaveSlotStatus::ReadOnly("denied".into()),
+            request_state: SaveRequestState::Idle,
+            ..Default::default()
+        };
+        view.publish(&key, &mut worker, true);
+        let expected = SaveRequestState::Rejected("denied".into());
+        assert_eq!(view.request_state, expected);
+        assert!(
+            matches!(view.events.pop_front(), Some(SaveLifecycleEvent::Failed(_, failure)) if failure.request_state == expected)
+        );
+    }
+
+    #[test]
+    fn latest_unconsumed_failure_survives_bounded_history() {
+        let mut view = session::SaveView::<Progress>::default();
+        let key = config().slot;
+        for reason in ["first", "latest"] {
+            view.transition(&key, SaveSlotStatus::Error(reason.into()));
+            view.transition(&key, SaveSlotStatus::Ready);
+            for _ in 0..512 {
+                view.emit(SaveLifecycleEvent::Ready(key.clone()));
+            }
+        }
+        assert_eq!(view.events.len(), 256);
+        assert!(
+            matches!(view.events.front(), Some(SaveLifecycleEvent::Failed(_, failure)) if failure.status == SaveSlotStatus::Error("latest".into()))
+        );
+    }
+
+    #[test]
+    fn removing_a_dynamic_slot_transfers_pending_io_and_events() {
+        let slot = DesktopSaveSlot::with_store_blocking(
+            config(),
+            SaveStore::with_backend(MemorySaveBackend::default()),
+        );
+        let mut manager = SaveManager::from_slot(slot).unwrap();
+        manager.checkpoint("progress", Progress::new(1, 2)).unwrap();
+        let mut removed = manager.remove("progress").unwrap();
+        assert!(removed.had_pending_write);
+        assert!(manager.remove("progress").is_none());
+        assert_eq!(manager.iter().len(), 0);
+        assert_eq!(
+            manager.readiness().persistence,
+            SavePersistence::Unavailable
+        );
+        assert_eq!(manager.drain_events().count(), 0);
+        // Stopping after one event leaves the rest available on the returned slot.
+        removed.slot.flush_blocking().unwrap();
+        assert!(matches!(
+            removed.slot.drain_events().next(),
+            Some(SaveLifecycleEvent::Ready(_))
+        ));
+        assert!(matches!(
+            removed.slot.drain_events().collect::<Vec<_>>().as_slice(),
+            [
+                SaveLifecycleEvent::Committed(..),
+                SaveLifecycleEvent::Ready(_)
+            ]
+        ));
+        assert_eq!(removed.slot.drain_events().count(), 0);
+    }
+
+    #[test]
+    fn readiness_and_events_follow_registration_writes_failure_and_retry() {
+        let mut manager = SaveManager::<Progress, MemorySaveBackend>::default();
+        assert_eq!(
+            manager.readiness().persistence,
+            SavePersistence::Unavailable
+        );
+        let backend = MemorySaveBackend::default();
+        for name in ["one", "two"] {
+            let config = SaveManagerConfig::for_app("test", name).unwrap();
+            manager
+                .try_insert(DesktopSaveSlot::with_store(
+                    config,
+                    SaveStore::with_backend(backend.clone()),
+                ))
+                .unwrap();
+        }
+        assert_eq!(manager.readiness().pending_slots, 2);
+        for name in ["one", "two"] {
+            manager.get_mut(name).unwrap().flush_blocking().unwrap();
+        }
+        assert!(manager.readiness().is_ready());
+        assert_eq!(
+            manager.readiness().persistence,
+            SavePersistence::SessionOnly
+        );
+        assert_eq!(manager.drain_events().count(), 2);
+        backend
+            .fail_next_commit(MemorySaveFault::QuotaExceeded)
+            .unwrap();
+        manager.checkpoint("one", Progress::new(1, 0)).unwrap();
+        assert_eq!(manager.readiness().pending_slots, 1);
+        assert!(matches!(
+            manager.get_mut("one").unwrap().flush_blocking(),
+            Err(SaveError::QuotaExceeded)
+        ));
+        assert_eq!(manager.readiness().failed_slots, 1);
+        assert!(manager.readiness().has_failures());
+        assert!(!manager.readiness().is_ready());
+        assert_eq!(manager.readiness().persistence, SavePersistence::ReadOnly);
+        assert!(
+            matches!(manager.drain_events().collect::<Vec<_>>().as_slice(),
+            [SaveLifecycleEvent::Failed(key, SaveFailure{status: SaveSlotStatus::ReadOnly(_), request_state: SaveRequestState::Rejected(_)})]
+            if key.as_str() == "one")
+        );
+        manager
+            .get_mut("one")
+            .unwrap()
+            .checkpoint_blocking(Progress::new(2, 0))
+            .unwrap();
+        assert!(manager.readiness().is_ready());
+        assert!(matches!(
+            manager.drain_events().collect::<Vec<_>>().as_slice(),
+            [
+                SaveLifecycleEvent::Committed(..),
+                SaveLifecycleEvent::Recovered(_),
+                SaveLifecycleEvent::Ready(_)
+            ]
+        ));
+        manager.poll(Duration::ZERO);
+        assert_eq!(manager.drain_events().count(), 0);
+    }
+
+    #[test]
     fn managed_slot_migrates_a_matching_same_version_hash_once() {
         #[derive(Schema)]
         #[schema(crate = "nara_reflect", id = "test.ManagedProgress", version = 1)]
@@ -166,7 +322,13 @@ mod native {
                 .unwrap();
             assert_eq!(session.view.snapshot.as_deref(), Some(&Progress::new(3, 0)));
             assert_eq!(session.view.receipt.unwrap().revision.revision, 2);
+            assert_eq!(
+                session.view.request_state,
+                SaveRequestState::Committed(session.view.receipt.unwrap())
+            );
             session.advance(|_| unreachable!(), true).await.unwrap();
+            assert!(matches!(session.view.events.make_contiguous(),
+                [SaveLifecycleEvent::Migrated(_), SaveLifecycleEvent::Committed(_, revision)] if revision.revision == 2));
         });
     }
 
@@ -263,6 +425,144 @@ mod native {
         level: u16,
         discoveries: u16,
         intro_complete: bool,
+    }
+
+    #[test]
+    fn damaged_primary_migrates_backup_even_after_losing_the_commit_receipt() {
+        struct MigrationStore {
+            backend: crate::FileSaveBackend,
+            lose_receipt: bool,
+        }
+
+        impl SaveBackend for MigrationStore {
+            fn capabilities(&self) -> SaveCapabilities {
+                self.backend.capabilities()
+            }
+
+            fn load_slot<'a>(
+                &'a self,
+                key: &'a SaveSlotKey,
+            ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+                self.backend.load_slot(key)
+            }
+
+            fn commit(
+                &self,
+                request: SaveCommitRequest,
+            ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+                Box::pin(async move {
+                    let receipt = self.backend.commit(request).await?;
+                    if self.lose_receipt {
+                        return Err(SaveError::Indeterminate {
+                            operation_id: receipt.operation_id,
+                        });
+                    }
+                    Ok(receipt)
+                })
+            }
+
+            fn inspect_operation<'a>(
+                &'a self,
+                key: &'a SaveSlotKey,
+                id: SaveOperationId,
+            ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+                self.backend.inspect_operation(key, id)
+            }
+        }
+
+        for lose_receipt in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let old = config();
+            let key = old.slot;
+            let store = SaveStore::in_dir(dir.path());
+            store.save(key.as_str(), &Progress::new(2, 1)).unwrap();
+            let latest = Progress::new(5, 1);
+            store.save(key.as_str(), &latest).unwrap();
+            let path = store.backend().path(&key, ".slot.nsav");
+            let mut bytes = std::fs::read(&path).unwrap();
+            let primary = SaveStore::<MemorySaveBackend>::encode_snapshot(&latest).unwrap();
+            let start = bytes
+                .windows(primary.len())
+                .position(|copy| copy == primary)
+                .unwrap();
+            bytes[start + wire::HEADER_BYTES] ^= 1;
+            std::fs::write(path, bytes).unwrap();
+
+            let config = SaveManagerConfig::with_namespace(old.namespace, key.clone())
+                .with_migration(|old: Progress| {
+                    Ok(ProgressV2 {
+                        level: old.level,
+                        discoveries: old.discoveries,
+                        intro_complete: true,
+                    })
+                });
+            let backend = MigrationStore {
+                backend: crate::FileSaveBackend::in_dir(dir.path()),
+                lose_receipt,
+            };
+            let mut slot =
+                DesktopSaveSlot::try_with_store_blocking(config, SaveStore::with_backend(backend))
+                    .unwrap();
+            assert_eq!(slot.snapshot().unwrap().level, 2);
+            let receipt = slot.last_receipt().unwrap();
+            assert_eq!(slot.request_state(), &SaveRequestState::Committed(receipt));
+            assert_eq!(
+                slot.drain_events().collect::<Vec<_>>(),
+                [
+                    SaveLifecycleEvent::Recovered(key.clone()),
+                    SaveLifecycleEvent::Migrated(key.clone()),
+                    SaveLifecycleEvent::Committed(key.clone(), receipt.revision),
+                    SaveLifecycleEvent::Ready(key),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn future_schema_stays_quarantined_without_repeated_failure_events() {
+        let backend = MemorySaveBackend::default();
+        let store = SaveStore::with_backend(backend.clone());
+        let newer = ProgressV2 {
+            level: 5,
+            discoveries: 9,
+            intro_complete: true,
+        };
+        let config = config().with_migration(|_: Progress| panic!("future schema"));
+        let key = config.slot.clone();
+        block_on(store.commit_async(&key, None, SaveOperationId(1), &newer)).unwrap();
+        let mut manager = SaveManager::default();
+        manager
+            .try_insert(DesktopSaveSlot::with_store_blocking(
+                config,
+                SaveStore::with_backend(backend),
+            ))
+            .unwrap();
+        assert_eq!(
+            manager.readiness().persistence,
+            SavePersistence::Unavailable
+        );
+        assert!(matches!(
+            manager.drain_events().collect::<Vec<_>>().as_slice(),
+            [SaveLifecycleEvent::Failed(
+                _,
+                SaveFailure {
+                    status: SaveSlotStatus::Error(_),
+                    ..
+                }
+            )]
+        ));
+        let slot = manager.get_mut(key.as_str()).unwrap();
+        assert!(matches!(
+            slot.checkpoint_blocking(Progress::new(0, 0)),
+            Err(SaveError::Quarantined { .. })
+        ));
+        assert_eq!(manager.drain_events().count(), 0);
+        assert_eq!(
+            block_on(store.load_async::<ProgressV2>(&key))
+                .unwrap()
+                .value,
+            Some(newer)
+        );
     }
 
     #[test]
@@ -443,8 +743,18 @@ mod native {
         };
         let slot = manager.get(old.slot.as_str()).unwrap();
         assert_eq!(slot.snapshot(), Some(&migrated));
-        assert_eq!(slot.last_receipt().unwrap().revision.revision, 2);
+        let revision = slot.last_receipt().unwrap().revision;
+        assert_eq!(revision.revision, 2);
         assert!(manager.is_ready(old.slot.as_str()));
+        assert_eq!(
+            manager.drain_events().collect::<Vec<_>>(),
+            [
+                SaveLifecycleEvent::Migrated(old.slot.clone()),
+                SaveLifecycleEvent::Committed(old.slot.clone(), revision),
+                SaveLifecycleEvent::Ready(old.slot.clone()),
+                SaveLifecycleEvent::Ready(other_key.clone()),
+            ]
+        );
         assert_eq!(
             manager.status(other_key.as_str()),
             Some(&SaveSlotStatus::Ready)
@@ -903,23 +1213,32 @@ mod native {
             .try_insert(slot)
             .unwrap();
         app.step_fixed(RETRY_INTERVAL).unwrap();
-        for _ in 0..200 {
-            if !app
-                .world()
-                .resource::<SaveManager<Progress>>()
-                .get("progress")
-                .unwrap()
-                .has_pending_write()
-            {
+        let start = std::time::Instant::now();
+        loop {
+            let manager = app.world().resource::<SaveManager<Progress>>();
+            let slot = manager.get("progress").unwrap();
+            if !slot.has_pending_write() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "checkpoint stalled: {:?}, {:?}",
+                slot.status(),
+                slot.request_state()
+            );
+            std::thread::yield_now();
             app.step_fixed(Duration::from_millis(16)).unwrap();
         }
-        let manager = app.world().resource::<SaveManager<Progress>>();
+        let mut manager = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SaveManager<Progress>>();
         let slot = manager.get("progress").unwrap();
         assert_eq!(slot.snapshot(), Some(&progress));
         assert!(!slot.has_pending_write());
+        assert!(manager.readiness().is_ready());
+        assert!(manager.drain_events().any(|event| matches!(event,
+            SaveLifecycleEvent::Recovered(key) if key.as_str() == "progress")));
     }
 
     #[test]

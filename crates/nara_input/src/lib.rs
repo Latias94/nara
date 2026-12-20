@@ -34,6 +34,7 @@ mod relative;
 #[cfg(feature = "replay")]
 pub mod replay;
 mod rumble;
+mod settings;
 mod state;
 mod trigger;
 
@@ -91,6 +92,7 @@ pub use overrides::{BindingOverride, RebindOverrideRecovery, RebindOverrides};
 pub use physical::{ButtonInput, ButtonTransition, PointerState};
 pub use plugin::{INPUT_PLUGIN_DECLARATION, INPUT_PLUGIN_ID, InputPlugin, InputSet};
 pub use rumble::{GamepadRumble, MAX_GAMEPAD_RUMBLE_DURATION};
+pub use settings::*;
 pub use state::{
     ActionMap, ActionMapInstallError, ActionMaps, InputContextLayer, InputContextStack,
     InputContextToken, MAX_SEAT_ACTION_MAPS, ModalPolicy,
@@ -101,6 +103,7 @@ pub use trigger::{ActionTrigger, PausePolicy};
 pub mod prelude {
     #[cfg(feature = "replay")]
     pub use crate::replay::{FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog};
+    pub use crate::settings::*;
     pub use crate::{
         ActionBinding, ActionBuffer, ActionContext, ActionContextDefinition, ActionEdge, ActionId,
         ActionIdError, ActionMap, ActionMapBuilder, ActionMapDefinition, ActionMapError,

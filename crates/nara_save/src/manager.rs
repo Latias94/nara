@@ -42,7 +42,10 @@ use crate::{
 
 #[cfg(any(unix, windows))]
 mod desktop;
+mod lifecycle;
 mod session;
+pub use crate::SavePersistence;
+pub use lifecycle::{SaveFailure, SaveLifecycleEvent, SaveReadiness};
 #[cfg(not(any(unix, windows)))]
 mod web;
 #[cfg(any(unix, windows))]
@@ -357,10 +360,13 @@ impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
         Ok(self
             .slots
             .insert(slot.key().as_str().to_owned(), slot)
-            .map(|slot| ReplacedSaveSlot {
-                had_pending_write: slot.has_pending_write(),
-                slot,
-            }))
+            .map(ReplacedSaveSlot::from_slot))
+    }
+
+    /// Unregister without deleting storage. Poll and drain the returned slot to
+    /// finish pending work and observe its remaining events.
+    pub fn remove(&mut self, name: &str) -> Option<ReplacedSaveSlot<T, B>> {
+        self.slots.remove(name).map(ReplacedSaveSlot::from_slot)
     }
 
     fn check_namespace(&self, namespace: &str) -> Result<(), SaveError> {
@@ -405,7 +411,8 @@ impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
 
     #[must_use]
     pub fn is_ready(&self, name: &str) -> bool {
-        self.status(name) == Some(&SaveSlotStatus::Ready)
+        self.get(name)
+            .is_some_and(|slot| slot.status() == &SaveSlotStatus::Ready && !slot.is_busy())
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &ManagedSaveSlot<T, B>)> {
@@ -427,6 +434,15 @@ pub struct ReplacedSaveSlot<T, B = PlatformBackend> {
     pub slot: ManagedSaveSlot<T, B>,
     /// A write was queued or awaiting confirmation when this slot left the manager.
     pub had_pending_write: bool,
+}
+
+impl<T: Schema, B: ManagedBackend> ReplacedSaveSlot<T, B> {
+    fn from_slot(slot: ManagedSaveSlot<T, B>) -> Self {
+        Self {
+            had_pending_write: slot.has_pending_write(),
+            slot,
+        }
+    }
 }
 
 /// Registers and polls typed save slots from independent game modules.

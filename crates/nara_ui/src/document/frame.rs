@@ -60,6 +60,7 @@ impl UiDocument {
                 families.into_iter().map(|(id, _)| id),
             );
         }
+        self.prioritize_language_fonts();
     }
 
     #[cfg(feature = "wgpu")]
@@ -107,6 +108,7 @@ impl UiDocument {
             GenericFamily::SansSerif,
             families.into_iter().map(|(id, _)| id),
         );
+        self.prioritize_language_fonts();
     }
 
     /// Flushes bindings, advances active motion, and prepares paint for a logical viewport.

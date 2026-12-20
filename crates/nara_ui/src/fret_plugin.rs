@@ -38,6 +38,7 @@ impl Plugin for UiPlugin {
             .add_message::<crate::binding::UiProjectionRejection>()?;
         crate::mounted_asset::install(app)?;
         crate::world_ui::install(app)?;
+        crate::world_hud::install(app)?;
         crate::ui_overlay::install(app)?;
         crate::binding::install_diagnostics(app)?;
         #[cfg(feature = "a11y")]

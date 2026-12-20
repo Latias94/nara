@@ -1,6 +1,6 @@
 #![cfg(any(unix, windows))]
 use nara_reflect::Schema;
-use nara_save::{SaveError, SaveLimits, SaveManager};
+use nara_save::{SaveError, SaveLifecycleEvent, SaveLimits, SaveManager, SavePersistence};
 use std::fs;
 
 #[derive(Debug, PartialEq, Schema)]
@@ -15,6 +15,8 @@ fn fresh_directory_and_failed_opens_preserve_both_revisions() {
     let path = temp.path().join("harbor/saves");
     let limits = SaveLimits::new(64, 8).unwrap();
     let mut manager = Saves::open_in_dir(&path, "west", limits).unwrap();
+    assert_eq!(manager.readiness().persistence, SavePersistence::Durable);
+    assert!(manager.readiness().is_ready());
     assert!(path.is_dir() && manager.is_ready("west"));
     assert_eq!(manager.snapshot("west"), None);
     let slot = manager.get_mut("west").unwrap();
@@ -22,6 +24,14 @@ fn fresh_directory_and_failed_opens_preserve_both_revisions() {
     let latest = Harbor(vec![1, 2, 3]);
     slot.checkpoint_blocking(Harbor(small.0.clone())).unwrap();
     slot.checkpoint_blocking(Harbor(latest.0.clone())).unwrap();
+    let key = slot.key().clone();
+    let receipt = slot.last_receipt().unwrap();
+    assert!(
+        matches!(manager.drain_events().collect::<Vec<_>>().as_slice(),
+        [SaveLifecycleEvent::Ready(_), SaveLifecycleEvent::Committed(_, first), SaveLifecycleEvent::Ready(_),
+         SaveLifecycleEvent::Committed(_, second), SaveLifecycleEvent::Ready(_)]
+        if second == &receipt.revision && first.revision + 1 == second.revision)
+    );
     drop(manager);
     let file = path.join(format!("{}.slot.nsav", blake3::hash(b"west")));
     let mut bytes = fs::read(&file).unwrap();
@@ -49,11 +59,14 @@ fn fresh_directory_and_failed_opens_preserve_both_revisions() {
     assert_eq!(copies.len(), 2);
     bytes[copies[0] + 64] ^= 1;
     fs::write(&file, &bytes).unwrap();
+    let mut recovered = Saves::open_in_dir_default(&path, "west").unwrap();
+    assert_eq!(recovered.snapshot("west"), Some(&small));
     assert_eq!(
-        Saves::open_in_dir_default(&path, "west")
-            .unwrap()
-            .snapshot("west"),
-        Some(&small)
+        recovered.drain_events().collect::<Vec<_>>(),
+        [
+            SaveLifecycleEvent::Recovered(key.clone()),
+            SaveLifecycleEvent::Ready(key)
+        ]
     );
     bytes[copies[1] + 64] ^= 1;
     fs::write(&file, &bytes).unwrap();

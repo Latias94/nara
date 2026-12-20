@@ -391,6 +391,48 @@ mod tests {
     use crate::{DeadZoneShape, DeviceCalibrationKey, StickCalibration};
 
     #[test]
+    fn pointer_only_settings_preserve_hardware_deadzone_after_round_trip() {
+        use crate::{ActionMaps, InputSettingsModel};
+        let mut maps = ActionMaps::default();
+        let mut profiles = DeviceCalibrations::default();
+        let seat = InputSeatId::PRIMARY;
+        let mut edit = InputSettingsModel::from_seat(seat, &maps, &profiles).unwrap();
+        edit.set_mouse_sensitivity(2.0).unwrap();
+        let saved = edit.overrides().unwrap();
+        #[cfg(feature = "serde")]
+        let saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let mut restored =
+            InputSettingsModel::from_overrides(maps.primary().unwrap().definition(), saved)
+                .unwrap();
+        restored.apply(&mut maps, &mut profiles).unwrap();
+        #[cfg(feature = "serde")]
+        let profiles: DeviceCalibrations =
+            serde_json::from_str(&serde_json::to_string(&profiles).unwrap()).unwrap();
+        assert_eq!(
+            profiles
+                .resolve_for_seat(seat, crate::InputDeviceKind::KeyboardMouse)
+                .unwrap()
+                .pointer
+                .sensitivity
+                .x,
+            2.0
+        );
+        let address = (InputWindowId::PRIMARY, seat, 1);
+        let mut input = CalibratedInput::default();
+        let axis = GamepadAxis::LeftStickX;
+        input.observe_axis(
+            address,
+            axis,
+            AxisValue::new(0.125).unwrap(),
+            false,
+            &profiles,
+            0.2,
+        );
+        assert!(input.gamepads[&address].profile.is_none());
+        assert_eq!(input.gamepads[&address].sample(axis).value, AxisValue::ZERO);
+    }
+
+    #[test]
     fn removing_the_last_profile_restores_each_hardware_deadzone_without_new_samples() {
         use GamepadAxis::{LeftStickX, LeftStickY};
 

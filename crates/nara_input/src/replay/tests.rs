@@ -810,9 +810,10 @@ fn fixed_vectors_canonicalize_signed_zero_on_both_axes() {
         assert_bits(merged.held()[0].3);
         let expected = snapshot(ActionValue::Axis2d(canonical));
         assert!(merged.matches(&expected));
-        let bytes = postcard::to_stdvec(&merged).unwrap();
-        assert_eq!(bytes, postcard::to_stdvec(&expected).unwrap());
-        let restored: RecordedActions = postcard::from_bytes(&bytes).unwrap();
+        let mut storage = [0; 256];
+        let bytes = postcard::to_slice(&merged, &mut storage).unwrap();
+        assert_eq!(bytes, postcard::to_slice(&expected, &mut [0; 256]).unwrap());
+        let restored: RecordedActions = postcard::from_bytes(bytes).unwrap();
         assert_bits(restored.held()[0].3);
     }
 }

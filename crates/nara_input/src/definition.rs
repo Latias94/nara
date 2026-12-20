@@ -347,6 +347,30 @@ impl ActionMapDefinition {
         self.data.slots.get(slot)?.id.as_ref()
     }
 
+    pub(crate) fn overridden(&self, index: usize) -> bool {
+        let slot = &self.data.slots[index];
+        !slot.active || slot.explicit_override || self.bindings()[index].input != slot.default_input
+    }
+
+    pub(crate) fn reset_action(
+        &self,
+        context: &ActionContext,
+        action: &ActionId,
+    ) -> Result<Self, ActionMapError> {
+        let mut builder = self.rebuild(self.limits())?;
+        for (binding, slot) in self.bindings().iter().zip(&self.data.slots) {
+            let mut binding = binding.clone();
+            let mut slot = slot.clone();
+            if &binding.context == context && &binding.action == action {
+                binding.input = slot.default_input;
+                slot.active = true;
+                slot.explicit_override = false;
+            }
+            builder.bind_slot(binding, slot)?;
+        }
+        builder.compile()
+    }
+
     #[must_use]
     pub fn binding_slot(&self, id: &BindingId) -> Option<usize> {
         self.data
@@ -372,7 +396,7 @@ impl ActionMapDefinition {
         {
             let change = if !slot.active {
                 BindingOverride::Unbound
-            } else if slot.explicit_override || binding.input != slot.default_input {
+            } else if self.overridden(index) {
                 BindingOverride::Input(binding.input)
             } else {
                 continue;

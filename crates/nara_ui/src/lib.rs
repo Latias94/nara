@@ -41,6 +41,14 @@ mod surface;
 #[cfg(feature = "runtime")]
 mod ui_overlay;
 #[cfg(feature = "runtime")]
+mod world_hud;
+#[cfg(feature = "runtime")]
+pub use document::{UiLanguageProfile, UiLocaleError, UiTextDirection};
+#[cfg(feature = "runtime")]
+pub use world_hud::{
+    FloatingText, ProjectedWorldHud, ProjectedWorldHudItem, WorldBar, WorldHudContent, WorldLabel,
+};
+#[cfg(feature = "runtime")]
 mod world_ui;
 
 #[cfg(all(
