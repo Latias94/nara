@@ -181,25 +181,20 @@ fn index_scene(record: &mut AuthoringDocRecord, scene: &SceneDocument, registry:
             PathHint,
         );
     }
-    if let Some(variant) = &scene.variant {
+    for (mount, asset) in prefabs::prefab_edges(scene) {
+        let (owner, field) = match mount {
+            Some(entity) => (entity.to_string(), "prefab.asset"),
+            None => (scene.id.to_string(), "variant.base_prefab"),
+        };
         edge(
             record,
-            scene.id.to_string(),
-            "variant.base_prefab".into(),
-            AuthoringRefTarget::AssetId(variant.base_prefab),
+            owner,
+            field.into(),
+            AuthoringRefTarget::AssetId(asset),
             ExactStructured,
         );
     }
     for row in prefabs::authored_rows(scene) {
-        if let Some(prefab) = &row.prefab {
-            edge(
-                record,
-                row.id.to_string(),
-                "prefab.asset".into(),
-                AuthoringRefTarget::AssetId(prefab.asset),
-                ExactStructured,
-            );
-        }
         for (id, component) in row
             .components
             .iter()

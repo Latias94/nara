@@ -91,6 +91,8 @@ pub struct UndoActionStatus {
 
 /// Owns open sessions so no caller can advance one side of a paired history or bypass save order.
 pub struct DocumentWorkspace {
+    #[cfg(any(unix, windows))]
+    pub(super) pending_saves: BTreeMap<DocumentId, EntityUuid>,
     identity: DocumentRevision,
     sessions: BTreeMap<DocumentId, EditorSession>,
     sources: BTreeMap<AssetId, DocumentId>,
@@ -104,6 +106,8 @@ pub struct DocumentWorkspace {
 impl Default for DocumentWorkspace {
     fn default() -> Self {
         Self {
+            #[cfg(any(unix, windows))]
+            pending_saves: BTreeMap::new(),
             identity: DocumentRevision::fresh(),
             sessions: BTreeMap::new(),
             sources: BTreeMap::new(),
@@ -246,11 +250,20 @@ impl DocumentWorkspace {
                     .extend(prefabs.clone());
             }
         }
+        self.publish_reloads(staged, &saved_changes)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn publish_reloads(
+        &mut self,
+        staged: BTreeMap<DocumentId, EditorSession>,
+        saved_changes: &BTreeSet<DocumentId>,
+    ) -> Result<bool, EditorError> {
         if staged.is_empty() {
             return Ok(false);
         }
         let replacements: Vec<_> = staged.iter().map(|(&id, session)| (id, session)).collect();
-        self.validate_saved_reloads(&replacements, &saved_changes)?;
+        self.validate_saved_reloads(&replacements, saved_changes)?;
         let projections = self.validate(&self.sources, &replacements, None, true)?;
         self.publish(staged, projections);
         self.prune_records();
@@ -460,6 +473,8 @@ impl DocumentWorkspace {
         let projections = self.validate(&self.sources, &[], Some(document), true)?;
         #[cfg(any(unix, windows))]
         self.session(document)?.clear_clean_autosave()?;
+        #[cfg(any(unix, windows))]
+        self.pending_saves.remove(&document);
         self.sessions.remove(&document);
         self.proposals.close_document(document);
         self.sources.retain(|_, id| *id != document);

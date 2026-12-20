@@ -78,7 +78,7 @@ impl EditorViewport {
             TileBrushMode::Paint => "Paint",
             TileBrushMode::Erase => "Erase",
             TileBrushMode::FloodFill => "Fill",
-            TileBrushMode::Autotile4Bit => "Auto",
+            TileBrushMode::Auto => "Auto",
         }
     }
     pub(crate) fn brush_hint(&self, session: &EditorSession) -> String {
@@ -163,10 +163,21 @@ impl EditorViewport {
             }
             return;
         }
-        let count = self.tile_count(ws);
         let id = ws.active_tab().id;
         let erase = button == PointerButton::Secondary || self.quick_erase;
-        let started = TileStroke::begin_with_erase(&mut ws.documents, id, self.brush, count, erase);
+        let started = if self.brush.mode == TileBrushMode::Auto {
+            let Some((_, map)) = self.brush_map(ws.session()) else {
+                return;
+            };
+            let Some(tileset) = ws.preview_assets().tilesets.get(&map.tileset).cloned() else {
+                ws.warn("Wait for the tileset to load before using Auto");
+                return;
+            };
+            TileStroke::begin_auto(&mut ws.documents, id, self.brush, tileset, erase)
+        } else {
+            let count = self.tile_count(ws);
+            TileStroke::begin_with_erase(&mut ws.documents, id, self.brush, count, erase)
+        };
         let mut stroke = match started {
             Ok(Some(stroke)) => stroke,
             Ok(None) => return,

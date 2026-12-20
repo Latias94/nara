@@ -31,6 +31,23 @@ impl FrameGrid {
         Ok(Duration::from_nanos(tick_to_ns(at)))
     }
 
+    /// Step strictly from the cursor, with the exact clip boundary as the final stop.
+    pub fn adjacent_frame(self, cursor: Duration, duration: Duration, forward: bool) -> Duration {
+        let stride = FLICKS_PER_SECOND / i64::from(self.fps().unwrap_or(60));
+        let current = tick(cursor.min(duration)).as_i64();
+        let frame = if forward {
+            current / stride + 1
+        } else {
+            (current - 1).max(0) / stride
+        };
+        let target = Tick::new(frame.saturating_mul(stride));
+        if target >= tick(duration) {
+            duration
+        } else {
+            Duration::from_nanos(tick_to_ns(target))
+        }
+    }
+
     fn step(self) -> i64 {
         FLICKS_PER_SECOND / i64::from(self.fps().unwrap_or(1000))
     }

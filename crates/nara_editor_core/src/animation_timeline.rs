@@ -319,11 +319,12 @@ fn curve_key(keys: &[PropertyKeyframe], index: usize, channel: usize) -> CurveKe
     CurveKey::new(time, value, tangent)
 }
 
-// Original IDs retain exact sub-tick times and imported derivatives across
-// undo, save and redo. Discrete payloads index the immutable source directly.
+// Original IDs retain imported derivatives. A hidden discrete lane stores only
+// sub-tick exceptions, in the same transaction as the synchronized curves.
 struct Binding {
     tracks: Vec<TrackId>,
     original_ids: Vec<KeyId>,
+    exact_times: Option<TrackId>,
 }
 
 impl Binding {
@@ -354,11 +355,41 @@ impl Binding {
             }
             tracks.push(doc.add_track(None, TrackKind::Discrete(discrete))?);
         }
+        let exact_times = if editable_channels(&keys[0].value) > 0 {
+            let mut lane = DiscreteTrack::default();
+            for (at, payload) in sub_tick_times(keys) {
+                lane.insert_key(at, payload)?;
+            }
+            Some(hidden_lane(doc, lane)?)
+        } else {
+            None
+        };
         Ok(Self {
             tracks,
             original_ids,
+            exact_times,
         })
     }
+}
+
+fn hidden_lane(doc: &mut TimelineDoc, lane: DiscreteTrack) -> Result<TrackId> {
+    let id = doc.add_track(None, TrackKind::Discrete(lane))?;
+    doc.set_track_properties(
+        id,
+        TrackProperties {
+            flags: TrackFlags::HIDDEN,
+            ..Default::default()
+        },
+    )?;
+    Ok(id)
+}
+
+fn sub_tick_times(keys: &[PropertyKeyframe]) -> impl Iterator<Item = (Tick, PayloadId)> + '_ {
+    keys.iter().filter_map(|key| {
+        let at = tick(key.time);
+        let ns = key.time.as_nanos() as u64;
+        (tick_to_ns(at) != ns).then_some((at, PayloadId(ns)))
+    })
 }
 
 pub struct AnimationTimelineSession {
@@ -397,14 +428,7 @@ impl AnimationTimelineSession {
         settings.insert_key(Tick::ZERO, PayloadId(clip.duration().as_nanos() as u64))?;
         settings.insert_key(Tick::new(1), PayloadId(clip.mode() as u64))?;
         settings.insert_key(Tick::new(2), PayloadId(0))?;
-        let settings = doc.add_track(None, TrackKind::Discrete(settings))?;
-        doc.set_track_properties(
-            settings,
-            TrackProperties {
-                flags: TrackFlags::HIDDEN,
-                ..Default::default()
-            },
-        )?;
+        let settings = hidden_lane(&mut doc, settings)?;
         Ok(Self {
             path: path.into(),
             #[cfg(any(unix, windows))]
@@ -641,7 +665,11 @@ impl AnimationTimelineSession {
     }
 
     fn settings(&self) -> Result<&DiscreteTrack> {
-        match self.kind(self.settings)? {
+        self.discrete_lane(self.settings)
+    }
+
+    fn discrete_lane(&self, id: TrackId) -> Result<&DiscreteTrack> {
+        match self.kind(id)? {
             TrackKind::Discrete(settings) => Ok(settings),
             _ => Err(Error::InvalidBinding),
         }
@@ -716,10 +744,13 @@ impl AnimationTimelineSession {
                             values[channel] = lane.values()[i] as f32;
                         }
                         let value = key_from_channels(template, &values[..binding.tracks.len()])?;
-                        let exact = source.map_or_else(
-                            || Duration::from_nanos(tick_to_ns(time)),
-                            |j| original[j].time,
-                        );
+                        let lane =
+                            self.discrete_lane(binding.exact_times.ok_or(Error::InvalidBinding)?)?;
+                        let ns = lane
+                            .times()
+                            .binary_search(&time)
+                            .map_or_else(|_| tick_to_ns(time), |j| lane.payloads()[j].0);
+                        let exact = Duration::from_nanos(ns);
                         let mut key = PropertyKeyframe::new(exact, value, Easing::Linear);
                         if original[0].tangents.is_some() {
                             // Moving an imported Hermite key keeps its derivatives by ID.
@@ -1103,6 +1134,34 @@ impl AnimationTimelineSession {
     ) -> Result<PropertyTrack> {
         let next = replace_keys(self.track(index)?, keys)?;
         let keys = next.keyframes();
+        if let Some(track) = self.bindings[index].exact_times {
+            let lane = self.discrete_lane(track)?;
+            let exact: Vec<_> = sub_tick_times(keys).collect();
+            for (i, &at) in lane.times().iter().enumerate() {
+                if exact.binary_search_by_key(&at, |&(time, _)| time).is_err() {
+                    ops.push(EditOp::RemoveDiscreteKey {
+                        track,
+                        id: lane.dense_to_key()[i],
+                    });
+                }
+            }
+            for (tick, payload) in exact {
+                match lane.times().binary_search(&tick) {
+                    Ok(i) if lane.payloads()[i] == payload => {}
+                    Ok(i) => ops.push(EditOp::UpdateDiscreteKey {
+                        track,
+                        id: lane.dense_to_key()[i],
+                        tick,
+                        payload,
+                    }),
+                    Err(_) => ops.push(EditOp::InsertDiscreteKey {
+                        track,
+                        tick,
+                        payload,
+                    }),
+                }
+            }
+        }
         for (channel, &track) in self.bindings[index].tracks.iter().enumerate() {
             match self.kind(track)? {
                 TrackKind::Curve(curve) => {
@@ -1541,6 +1600,48 @@ mod tests {
             AnimationTimelineSession::new("test.anim.ron", clip),
             Err(Error::TickCollision)
         ));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn free_edits_at_fractional_tick_end_replay_exactly_across_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("end.anim.ron");
+        let time = Duration::from_nanos(1_000_000_005);
+        assert_eq!(tick_to_ns(tick(time)), 1_000_000_006);
+        for command in [
+            MoveTo {
+                track_index: 0,
+                key_index: 1,
+                time,
+            },
+            InsertAt {
+                track_index: 0,
+                time,
+            },
+        ] {
+            std::fs::write(&path, SOURCE.replace("1000000001", "1000000005")).unwrap();
+            let mut editor = AnimationTimelineSession::open(&path).unwrap();
+            let before = editor.clip().clone();
+            assert!(editor.apply(command).unwrap());
+            let after = editor.clip().clone();
+            assert_eq!(after.duration(), time);
+            assert_eq!(after.tracks()[0].keyframes().last().unwrap().time, time);
+            assert_eq!(editor.to_clip().unwrap(), after);
+            editor.save().unwrap();
+            assert_eq!(
+                AnimationTimelineSession::open(&path).unwrap().clip(),
+                &after
+            );
+            assert!(editor.undo().unwrap());
+            assert_eq!(editor.to_clip().unwrap(), before);
+            assert!(editor.is_dirty());
+            assert!(editor.redo().unwrap());
+            assert_eq!(editor.to_clip().unwrap(), after);
+            assert_eq!(editor.clip(), &after);
+            assert!(!editor.is_dirty());
+            assert!(!editor.can_redo());
+        }
     }
 
     #[cfg(any(unix, windows))]
