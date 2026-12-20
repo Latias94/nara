@@ -201,6 +201,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn excluded_probe_falls_freely_while_one_tenth_meter_outside_floats() {
+        use crate::{WaterExclusion3d, WaterExclusionShape3d};
+        for shape in [
+            WaterExclusionShape3d::Box {
+                half_extents: Vec3::ONE,
+            },
+            WaterExclusionShape3d::Cylinder {
+                radius: 1.0,
+                half_height: 1.0,
+            },
+        ] {
+            let mut app = App::new();
+            app.add_plugin(Physics3dPlugin).unwrap();
+            crate::hydrology::install(&mut app).unwrap();
+            install(&mut app).unwrap();
+            let world = app.world_mut().unwrap();
+            world.spawn(
+                Water3d::default()
+                    .with_infinite_ocean(true)
+                    .with_wave_amplitude(0.0),
+            );
+            let center = Vec3::new(17.0, -0.75, 22.0);
+            let rotation = Quat::from_rotation_y(0.7);
+            world.spawn((
+                WaterExclusion3d {
+                    shape,
+                    ..Default::default()
+                },
+                Transform3d {
+                    translation: center,
+                    rotation,
+                    scale: Vec3::new(2.0, 1.0, 0.5),
+                },
+            ));
+            let [dry, wet, control] = [1.9, 2.1, 4.0].map(|x| {
+                world
+                    .spawn((
+                        Transform3d::from_translation(center + rotation * Vec3::X * x),
+                        RigidBody3d::Dynamic,
+                        Collider3d::Cuboid {
+                            half_extents: Vec3::splat(0.025),
+                        },
+                        MassProperties3d::mass(1.0),
+                        WaterFloater3d {
+                            enabled: x < 4.0,
+                            ..Default::default()
+                        },
+                    ))
+                    .id()
+            });
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            let velocity = |entity| app.world().get::<Velocity3d>(entity).unwrap().linear;
+            assert!(velocity(control).y < 0.0);
+            assert_eq!(velocity(dry), velocity(control));
+            assert!(velocity(wet).y > 0.0);
+        }
+    }
+
     fn run_hull(
         water: Water3d,
         start: Vec3,

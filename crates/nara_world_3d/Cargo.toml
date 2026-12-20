@@ -27,6 +27,7 @@ wgpu = { workspace = true, optional = true }
 default = ["render"]
 physics = ["dep:nara_physics3d"]
 render = ["dep:bytemuck", "dep:nara_pbr_shader", "dep:nara_render_3d", "dep:nara_render_core", "dep:nara_render_frame", "dep:nara_render_shaders", "dep:nara_shader_build", "dep:wgpu"]
+shader-wesl = ["render", "shader-reflect", "nara_render_core/shader-wesl"]
 shader-reflect = ["nara_pbr_shader?/shader-reflect", "nara_render_3d?/shader-reflect"]
 
 [dev-dependencies]

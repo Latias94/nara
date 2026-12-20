@@ -40,6 +40,7 @@ pub use froxel_fog::{MAX_FOG_VOLUMES, VolumetricFogFeature3d};
 pub use godrays::VolumetricGodraysFeature3d;
 #[cfg(feature = "render")]
 pub use hydrology::HydrologyFeature3d;
+pub use hydrology::MAX_WATER_EXCLUSIONS;
 pub use interactors::{
     GpuWorldInteractor3d, InteractorShape3d, MAX_WORLD_INTERACTORS, WorldInteractor3d,
     WorldInteractorState3d,
@@ -52,8 +53,8 @@ pub use nara_render_data::{
     DepthOfFieldSettings, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
     FoliageField3dSource, FoliageSettings3d, MotionBlurSettings, OceanSpectrumConfig, SsrSettings,
     TaaSettings, Terrain3dSource, TerrainLayer3d, TerrainSettings3d, VolumetricClouds3d,
-    VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WaterSurfaceSample,
-    WaterWaveModel,
+    VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterExclusion3d, WaterExclusionShape3d,
+    WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
 };
 pub use nara_render_data::{
     HydrologyField3d, HydrologySample3d, River3d, RiverControlPoint3d, SurfaceAccumulation3d,
@@ -80,7 +81,8 @@ pub use trees::{
 pub use water::{
     AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
     PlanarReflectionGuard, PlanarReflectionView3d, WaterFeature3d, WaterPlanarReflection,
-    WaterPlanarReflectionRig3d, WaterPlanarReflections, plan_planar_reflection_view,
+    WaterPlanarReflectionRig3d, WaterPlanarReflections, WaterSurfaceError, WaterSurfaceHook,
+    WaterSurfaceParams3d, plan_planar_reflection_view,
 };
 
 /// Terrain, foliage, water, and volumetric components for authoring 3D worlds.
@@ -92,8 +94,9 @@ pub mod prelude {
         AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
         PlanarReflectionGuard, PlanarReflectionView3d, PreparedTreeAssets,
         ProceduralTreeInstance3d, TreeSpawnError, TreeSpawnOptions, WaterPlanarReflection,
-        WaterPlanarReflectionRig3d, WaterPlanarReflections, World3dPlugin, World3dRenderPlugin,
-        plan_planar_reflection_view, spawn_procedural_tree,
+        WaterPlanarReflectionRig3d, WaterPlanarReflections, WaterSurfaceError, WaterSurfaceHook,
+        WaterSurfaceParams3d, World3dPlugin, World3dRenderPlugin, plan_planar_reflection_view,
+        spawn_procedural_tree,
     };
     pub use crate::{
         BranchSkeleton, CanopyCluster, FogGridDimensions, FogVolume3d, FogVolumeBlend3d,
@@ -105,9 +108,9 @@ pub mod prelude {
         SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d, Terrain3d, Terrain3dSource,
         TerrainLayer3d, TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSettings3d,
         TerrainSplatTexel3d, TreeBranch, TreeGenerationError, TreeParams, TreeSpecies3d,
-        VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d,
-        WaterPhase3d, WaterSurfaceQuery, WaterSurfaceSample, WaterWaveModel,
-        World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d,
+        VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterExclusion3d,
+        WaterExclusionShape3d, WaterFloater3d, WaterPhase3d, WaterSurfaceQuery, WaterSurfaceSample,
+        WaterWaveModel, World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d,
     };
     pub use crate::{CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d};
 }

@@ -344,6 +344,9 @@ pub struct HydrologyField3d {
     anchors: Vec<[f64; 3]>,
     river_layers: crate::RenderLayers,
     bodies: Vec<HydrologyWaterBody3d>,
+    exclusions: Vec<(crate::WaterExclusion3d, Affine3A)>,
+    exclusion_origin: [f64; 3],
+    channel_layers: Vec<crate::RenderLayers>,
     mean_bounds: Vec<[[f64; 2]; 2]>,
     cells: Vec<Vec<usize>>,
     min: [f64; 2],
@@ -359,6 +362,8 @@ impl HydrologyField3d {
         bodies: impl IntoIterator<Item = HydrologyWaterBody3d>,
         frame: EnvironmentFrame3d,
     ) {
+        self.exclusions.clear();
+        self.channel_layers.clear();
         self.segments.clear();
         self.anchors.clear();
         self.river_layers = crate::RenderLayers::NONE;
@@ -387,6 +392,7 @@ impl HydrologyField3d {
             }
             if self.segments.len() > first_segment {
                 self.anchors.push(anchor);
+                self.channel_layers.push(river.render_layers);
                 self.river_layers = self.river_layers.union(river.render_layers);
             }
         }
@@ -406,6 +412,42 @@ impl HydrologyField3d {
         }
     }
 
+    /// Replace the exclusions after rebuilding. Each inverse maps rebased world space to local.
+    pub fn set_exclusions(
+        &mut self,
+        origin_offset: [f64; 3],
+        exclusions: impl IntoIterator<Item = (crate::WaterExclusion3d, Affine3A)>,
+    ) {
+        self.exclusion_origin = origin_offset;
+        self.exclusions.clear();
+        self.exclusions.extend(exclusions);
+    }
+
+    fn excluded_layers(&self, world: [f64; 3]) -> crate::RenderLayers {
+        if self.exclusions.is_empty() {
+            return crate::RenderLayers::NONE;
+        }
+        let point = Vec3::from_array(std::array::from_fn(|i| {
+            (world[i] - self.exclusion_origin[i]) as f32
+        }));
+        self.exclusions
+            .iter()
+            .filter(|(volume, inverse)| volume.contains_world_point(point, *inverse))
+            .fold(crate::RenderLayers::NONE, |layers, (volume, _)| {
+                layers.union(volume.render_layers)
+            })
+    }
+
+    /// Whether an active volume covers this absolute point on any layer.
+    pub fn is_excluded(&self, world: [f64; 3]) -> bool {
+        self.excluded_layers(world) != crate::RenderLayers::NONE
+    }
+
+    /// Highest non-excluded surface at this absolute world point.
+    pub fn sample(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
+        self.sample_water(world)
+    }
+
     /// Absolute XZ bounds of the indexed river channels.
     pub fn river_bounds(&self) -> Option<[[f64; 2]; 2]> {
         (self.resolution != 0).then_some([self.min, self.max])
@@ -423,6 +465,14 @@ impl HydrologyField3d {
     }
 
     pub fn sample_river(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
+        self.sample_channel(world, self.excluded_layers(world))
+    }
+
+    fn sample_channel(
+        &self,
+        world: [f64; 3],
+        excluded: crate::RenderLayers,
+    ) -> Option<HydrologySample3d> {
         let point = [world[0], world[2]];
         if self.resolution == 0 || !(0..2).all(|i| (self.min[i]..=self.max[i]).contains(&point[i]))
         {
@@ -432,6 +482,9 @@ impl HydrologyField3d {
         let mut nearest: Option<(f32, HydrologySample3d)> = None;
         for &index in &self.cells[z * self.resolution + x] {
             let segment = self.segments[index];
+            if self.channel_layers[segment.river].intersects(excluded) {
+                continue;
+            }
             let [anchor_x, anchor_y, anchor_z] = self.anchors[segment.river];
             let point = Vec2::new((point[0] - anchor_x) as f32, (point[1] - anchor_z) as f32);
             let [a, b] = segment.points;
@@ -485,9 +538,11 @@ impl HydrologyField3d {
         if !world.into_iter().all(f64::is_finite) {
             return None;
         }
+        let excluded = self.excluded_layers(world);
         self.bodies
             .iter()
             .zip(&self.mean_bounds)
+            .filter(|(body, _)| !body.water.render_layers.intersects(excluded))
             .filter_map(|(body, &[min, max])| {
                 if world[0] < min[0] || world[0] > max[0] || world[2] < min[1] || world[2] > max[1]
                 {
@@ -497,7 +552,7 @@ impl HydrologyField3d {
                 sample.apply_freeze(self.potential, 0.5);
                 Some(sample)
             })
-            .chain(self.sample_river(world))
+            .chain(self.sample_channel(world, excluded))
             .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y))
     }
 
@@ -506,7 +561,8 @@ impl HydrologyField3d {
         if !world.into_iter().all(f64::is_finite) {
             return None;
         }
-        let river = self.sample_river(world).map(|mut sample| {
+        let excluded = self.excluded_layers(world);
+        let river = self.sample_channel(world, excluded).map(|mut sample| {
             sample.surface_y +=
                 f64::from(sample.ice_thickness) * f64::from(HydrologySample3d::ICE_FREEBOARD_RATIO);
             sample.submerged = world[1] <= sample.surface_y;
@@ -514,6 +570,7 @@ impl HydrologyField3d {
         });
         self.bodies
             .iter()
+            .filter(|body| !body.water.render_layers.intersects(excluded))
             .filter_map(|body| body.sample_frozen(world, self.potential))
             .chain(river)
             .max_by(|(a, _), (b, _)| a.surface_y.total_cmp(&b.surface_y))

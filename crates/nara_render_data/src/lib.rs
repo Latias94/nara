@@ -209,8 +209,8 @@ pub use global_shader_params::GlobalShaderParams;
 pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
 pub use world3d::{
     InteractorShape3d, OceanSpectrumConfig, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
-    WaterFloater3d, WaterSurfaceSample, WaterWaveModel, WorldInteractor3d,
-    resolve_water_subdivisions,
+    WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
+    WorldInteractor3d, resolve_water_subdivisions,
 };
 
 macro_rules! render_components {

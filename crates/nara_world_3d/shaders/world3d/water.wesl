@@ -16,6 +16,33 @@ import package::world3d::lighting::{
     world_cloud_shadow, world_cloud_shadow_sampler, world_csm, world_csm_sampler,
 };
 
+struct WaterExclusion {
+    row_x: vec4f,
+    row_y: vec4f,
+    row_z: vec4f,
+    half_size: vec4f, // Local half extents and cylinder flag.
+}
+
+@if(WATER_HOOK)
+struct WaterSurfaceInput {
+    world_pos: vec3f,
+    normal: vec3f,
+    view_dir: vec3f,
+    water_depth: f32,
+    foam_mask: f32,
+    fresnel: f32,
+    refraction_rgb: vec3f,
+    reflection_rgb: vec3f,
+    base_color: vec3f,
+    time: f32,
+    custom_params: vec4f,
+}
+
+@if(WATER_HOOK)
+fn water_surface(input: WaterSurfaceInput) -> vec3f {
+    return input.base_color;
+}
+
 struct Water {
     relative_from_local: mat4x4f,
     normal_from_local: mat3x3f,
@@ -47,6 +74,9 @@ struct Water {
     cloud_shadow_bounds: vec4f,
     cloud_shadow_direction: vec4f,
     hydrology: vec4f,
+    origin_count: vec4f, // Absolute raster origin and active exclusion count.
+    custom_params: vec4f,
+    exclusions: array<WaterExclusion, 32>,
 }
 
 @group(0) @binding(0) var<uniform> surface: Water;
@@ -662,7 +692,25 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     return vec2f(foam, ripple);
 }
 
+fn water_excluded(relative: vec3f) -> bool {
+    let point = vec4f(relative, 1.0);
+    for (var i = 0u; i < u32(surface.origin_count.w); i += 1u) {
+        let volume = surface.exclusions[i];
+        let local = vec3f(dot(volume.row_x, point), dot(volume.row_y, point), dot(volume.row_z, point));
+        if all(abs(local) <= volume.half_size.xyz) {
+            let radial = local.xz / volume.half_size.x;
+            if volume.half_size.w == 0.0 || dot(radial, radial) <= 1.0 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 @fragment fn fs_main(input: WaterVertex) -> @location(0) vec4f {
+    if water_excluded(input.relative) {
+        discard;
+    }
     let pixel = input.position.xy;
     let texel = viewport_texel(vec2i(pixel));
     let depth = textureLoad(opaque_depth, texel, 0);
@@ -783,9 +831,11 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     }
     var color = mix(transmitted, reflection * radiance_scale, reflectance)
         + (direct.specular + direct.subsurface) * radiance_scale;
+    @if(WATER_HOOK) var foam_mask = 0.0;
     let column_width = fwidth(column);
     if surface.foam.w > 0.0 && behind_water && facing > 0.0 && ice.y < 0.95 {
         let shore = shoreline(input.xz, column, footprint, column_width);
+        @if(WATER_HOOK) foam_mask = shore.x * (1.0 - ice.y);
         color = mix(color + shallow_radiance * (0.13 * shore.y * radiance_scale),
             foam_radiance * radiance_scale, shore.x * (1.0 - ice.y));
     }
@@ -793,6 +843,7 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     if river {
         let broken = 0.5 + 0.5 * sin(input.river_uv.y * 26.0 + input.river_uv.x * 5.7);
         let rapids = smoothstep(0.64, 0.96, river_ripple(input.river_uv, input.channel)) * input.channel.z * broken;
+        @if(WATER_HOOK) foam_mask = mix(foam_mask, 1.0, rapids * (1.0 - ice.y) * 0.72);
         color = mix(color, foam_radiance * radiance_scale, rapids * (1.0 - ice.y) * 0.72);
     } else if facing > 0.0 {
         let history_uv = (input.xz - surface.foam_region.xy) * surface.foam_region.zw;
@@ -803,11 +854,15 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
         let crests = max(0.78 * crest_foam, history.x) * surface.ocean.w;
         let wake_foam = max(0.72 * wake.foam, history.y);
         let foam = (1.0 - (1.0 - crests) * (1.0 - wake_foam)) * (1.0 - horizon);
+        @if(WATER_HOOK) foam_mask = mix(foam_mask, 1.0, foam);
         color = mix(color, foam_radiance * radiance_scale, foam);
     }
     // The circular rim merges into the already rendered atmosphere, including when fog is off.
     let frosting = vec3f(0.48, 0.68, 0.78) * diffuse * (0.66 + 0.16 * grain);
     color = mix(color, frosting * radiance_scale + direct.specular * radiance_scale, ice.y * 0.76);
+    @if(WATER_HOOK) color = water_surface(WaterSurfaceInput(
+        input.relative + surface.origin_count.xyz, n, v, column, clamp(foam_mask, 0.0, 1.0),
+        reflectance.x, refracted, reflection * radiance_scale, color, surface.wave.y, surface.custom_params));
     let bank = select(0.0, smoothstep(0.94, 1.0, abs(input.river_uv.y)), river);
     return vec4f(mix(color + front_scattering, background, max(horizon, bank)), 1.0);
 }

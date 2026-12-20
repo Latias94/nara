@@ -256,11 +256,18 @@ pub(super) struct FoamFrame {
     tiles: Vec<FoamTile>,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct WaterPipelineKey {
+    target: PipelineKey,
+    river: bool,
+    hook: Option<[u8; 32]>,
+}
+
 pub(super) struct WaterGpu {
     surface_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
-    pipelines: HashMap<(PipelineKey, bool), wgpu::RenderPipeline>,
+    pipelines: HashMap<WaterPipelineKey, wgpu::RenderPipeline>,
     pub(super) lighting: WorldLighting,
     parameters: Option<wgpu::Buffer>,
     pub(super) bindings: VecDeque<WaterBindings>,
@@ -404,17 +411,25 @@ impl WaterGpu {
         device: &wgpu::Device,
         view: &RenderFeature3dView<'_>,
         river: bool,
+        hook: Option<&super::surface::Shader>,
     ) -> wgpu::RenderPipeline {
+        let key = WaterPipelineKey {
+            target: view.into(),
+            river,
+            hook: hook.map(|shader| shader.digest),
+        };
         self.pipelines
-            .entry((view.into(), river))
+            .entry(key)
             .or_insert_with(|| {
+                let custom = hook.map(|hook| shader_module(device, WATER_LABEL, hook.source()));
+                let shader = custom.as_ref().unwrap_or(&self.shader);
                 nara_render_core::gpu::GpuContext::create_render_pipeline(
                     device,
                     &wgpu::RenderPipelineDescriptor {
                         label: Some(WATER_LABEL),
                         layout: Some(&self.pipeline_layout),
                         vertex: wgpu::VertexState {
-                            module: &self.shader,
+                            module: shader,
                             entry_point: Some("vs_main"),
                             compilation_options: Default::default(),
                             buffers: if river {
@@ -436,7 +451,7 @@ impl WaterGpu {
                             ..Default::default()
                         },
                         fragment: Some(wgpu::FragmentState {
-                            module: &self.shader,
+                            module: shader,
                             entry_point: Some("fs_main"),
                             compilation_options: Default::default(),
                             targets: &[Some(view.color_format.into())],

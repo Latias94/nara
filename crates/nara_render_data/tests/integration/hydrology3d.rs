@@ -6,6 +6,61 @@ use nara_render_data::{
 use nara_scene::EnvironmentFrame3d;
 
 #[test]
+fn dry_volumes_follow_affine_transforms_layers_and_world_rebases() {
+    use nara_core::Quat;
+    use nara_render_data::{RenderLayers, WaterExclusion3d, WaterExclusionShape3d};
+    let transform = Affine3A::from_scale_rotation_translation(
+        Vec3::new(2.0, 1.5, 0.5),
+        Quat::from_rotation_x(0.45),
+        Vec3::new(0.0, -0.25, 3.0),
+    );
+    let origin = [1.0e9, 0.0, -1.0e9];
+    let point = |local| {
+        let p = transform.transform_point3(local).to_array();
+        std::array::from_fn(|i| origin[i] + f64::from(p[i]))
+    };
+    let mut field = HydrologyField3d::default();
+    field.rebuild(
+        [],
+        [HydrologyWaterBody3d {
+            water: Water3d::default()
+                .with_infinite_ocean(true)
+                .with_wave_amplitude(0.0),
+            world_from_local: Affine3A::IDENTITY,
+            origin_offset: origin,
+            seconds: 0.0,
+            wind: None,
+        }],
+        EnvironmentFrame3d::default(),
+    );
+    let mut volume = WaterExclusion3d::default();
+    let inverse = transform.inverse();
+    let center = point(Vec3::ZERO);
+    let corner = point(Vec3::new(0.8, 0.0, 0.8));
+    field.set_exclusions(origin, [(volume, inverse)]);
+    assert!(field.is_excluded(corner));
+    assert!(field.sample(center).is_none());
+    assert!(field.sample_mean_water(center).is_none());
+    assert!(field.sample_with_vertical_speed(center).is_none());
+    assert!(field.sample(point(Vec3::Y * 1.01)).is_some());
+    volume.shape = WaterExclusionShape3d::Cylinder {
+        radius: 1.0,
+        half_height: 1.0,
+    };
+    field.set_exclusions(origin, [(volume, inverse)]);
+    assert!(!field.is_excluded(corner));
+    assert!(field.is_excluded(center));
+    assert!(!volume.contains_world_point(Vec3::ZERO, Affine3A::from_scale(Vec3::ZERO)));
+    assert!(!volume.contains_world_point(Vec3::ZERO, Affine3A::from_translation(Vec3::NAN)));
+    volume.render_layers = RenderLayers::layer(1);
+    field.set_exclusions(origin, [(volume, inverse)]);
+    assert!(field.sample(center).unwrap().submerged);
+    volume.enabled = false;
+    field.set_exclusions(origin, [(volume, inverse)]);
+    assert!(!field.is_excluded(center));
+}
+
+#[test]
 fn hydrology_stops_at_the_ribbon_endpoints() {
     let mut field = HydrologyField3d::default();
     let river = River3d::default();

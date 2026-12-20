@@ -168,6 +168,161 @@ impl Offscreen {
     }
 }
 
+#[cfg(feature = "shader-reflect")]
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn infinite_ocean_exclusion_and_custom_surface_reuse_pipelines() {
+    use nara_core::Vec4;
+    use nara_world_3d::{
+        WaterExclusion3d, WaterExclusionShape3d, WaterSurfaceHook, WaterSurfaceParams3d,
+    };
+
+    const EDGE: usize = 320;
+    let mut render = Offscreen::new(EDGE as u32, EDGE as u32).without_post_processing();
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    let pose = overhead_camera();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 8.0,
+        near: 0.1,
+        far: 40.0,
+    };
+    world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.9,
+    });
+    world.spawn((
+        Mesh3d::from_mesh(geometry::plane(Vec2::splat(20.0)).unwrap()),
+        StandardMaterial::unlit(Color::rgb(0.82, 0.37, 0.12)),
+        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, -3.0, 0.0)),
+    ));
+    let (floor, _) = render.render(&world, camera, pose, projection);
+    let ocean = world
+        .spawn((
+            Water3d {
+                infinite_ocean: true,
+                absorption: Vec3::splat(2.0),
+                deep_color: Color::rgb(0.025, 0.21, 0.55),
+                wave_amplitude: 0.12,
+                ssr_strength: 0.0,
+                ..Default::default()
+            },
+            GlobalTransform3d::IDENTITY,
+        ))
+        .id();
+    let dock = world
+        .spawn((
+            WaterExclusion3d {
+                shape: WaterExclusionShape3d::Box {
+                    half_extents: Vec3::new(1.5, 2.0, 1.0),
+                },
+                ..Default::default()
+            },
+            GlobalTransform3d::IDENTITY,
+        ))
+        .id();
+    let (cutout, _) = render.render(&world, camera, pose, projection);
+    render.capture("exclusion_cutout", &cutout);
+    // At 40 pixels per meter the edges fall between adjacent pixel centers.
+    let check_dock = |pixels: &[[u8; 4]]| {
+        for y in 10..EDGE - 10 {
+            for x in 10..EDGE - 10 {
+                let i = y * EDGE + x;
+                let delta = pixels[i][0].abs_diff(floor[i][0]);
+                if (100..220).contains(&x) && (120..200).contains(&y) {
+                    assert!(
+                        pixels[i]
+                            .iter()
+                            .zip(floor[i])
+                            .all(|(a, b)| a.abs_diff(b) <= 2),
+                        "dry {x} {y}"
+                    );
+                } else {
+                    assert!(delta > 45, "wet {x} {y} {:?} {:?}", pixels[i], floor[i]);
+                }
+            }
+        }
+    };
+    check_dock(&cutout);
+    let steady = |render: &mut Offscreen, world: &World| {
+        let (pixels, work) = render.render(world, camera, pose, projection);
+        assert_eq!(
+            (work.created_pipeline_calls, work.created_buffer_calls),
+            (0, 0),
+            "{work:?}"
+        );
+        check_dock(&pixels);
+        pixels
+    };
+    let stock = steady(&mut render, &world);
+    render.capture("stock_water", &stock);
+    let source = include_str!("shaders/lagoon.wesl");
+    #[cfg(feature = "shader-wesl")]
+    let hook = WaterSurfaceHook::from_wesl(
+        nara_render_core::shader::WeslSource::new("lagoon.wesl", source),
+        |path, _| Err(path.to_string()),
+    );
+    #[cfg(not(feature = "shader-wesl"))]
+    let hook = WaterSurfaceHook::from_wgsl(source);
+    let cooked = hook.encode_cooked().unwrap();
+    let hook = WaterSurfaceHook::from_cooked(&cooked);
+    assert!(hook.diagnostic().is_none(), "{:?}", hook.diagnostic());
+    world.entity_mut(ocean).insert((
+        hook,
+        WaterSurfaceParams3d {
+            custom_params: Vec4::new(0.02, 0.95, 0.65, 4.0),
+        },
+    ));
+    let _ = render.render(&world, camera, pose, projection);
+    let custom = steady(&mut render, &world);
+    render.capture("custom_hook_water", &custom);
+    let changed = stock
+        .iter()
+        .zip(&custom)
+        .filter(|(a, b)| a[1].abs_diff(b[1]) > 30)
+        .count();
+    assert!(changed > EDGE * EDGE / 3, "changed pixels: {changed}");
+    world
+        .entity_mut(ocean)
+        .insert(WaterSurfaceHook::from_cooked(&cooked));
+    world
+        .get_mut::<WaterSurfaceParams3d>(ocean)
+        .unwrap()
+        .custom_params
+        .y = 0.05;
+    let tinted = steady(&mut render, &world);
+    assert!(custom[40 * EDGE + 40][1] > tinted[40 * EDGE + 40][1] + 30);
+    world
+        .entity_mut(ocean)
+        .insert(WaterSurfaceHook::from_wgsl("broken"));
+    let fallback = steady(&mut render, &world);
+    assert_eq!(fallback, stock);
+
+    // Switch shape and pose without rebuilding the water pipeline.
+    world.get_mut::<WaterExclusion3d>(dock).unwrap().shape = WaterExclusionShape3d::Cylinder {
+        radius: 1.0,
+        half_height: 2.0,
+    };
+    let transform = Transform3d {
+        translation: Vec3::X * 0.5,
+        rotation: nara_core::Quat::from_rotation_y(FRAC_PI_4),
+        scale: Vec3::new(2.0, 1.0, 0.5),
+    };
+    world
+        .entity_mut(dock)
+        .insert(GlobalTransform3d::from_transform(transform));
+    let (ellipse, _) = render.render(&world, camera, pose, projection);
+    for (x, y, dry) in [
+        (180, 160, true),
+        (220, 120, true),
+        (220, 200, false),
+        (212, 160, false),
+    ] {
+        let i = y * EDGE + x;
+        assert_eq!(ellipse[i][0].abs_diff(floor[i][0]) <= 2, dry);
+    }
+}
+
 #[path = "wave21b_lighting.rs"]
 mod wave21b_lighting;
 

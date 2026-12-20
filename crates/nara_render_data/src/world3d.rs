@@ -654,6 +654,79 @@ pub enum WaterWaveModel {
     FftSpectrum(OceanSpectrumConfig),
 }
 
+/// Local dimensions before applying the full affine transform. Cylinders follow local Y.
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub enum WaterExclusionShape3d {
+    #[schema(discriminant = 0)]
+    Box { half_extents: Vec3 },
+    #[schema(discriminant = 1)]
+    Cylinder { radius: f32, half_height: f32 },
+}
+
+/// Keeps matching water surfaces and buoyancy probes dry inside the closed volume.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.WaterExclusion3d",
+    version = 1,
+    group = "World",
+    default,
+    authoring_initial
+)]
+#[require(Transform3d, nara_scene::spatial::Visibility)]
+pub struct WaterExclusion3d {
+    pub shape: WaterExclusionShape3d,
+    pub enabled: bool,
+    /// Affects water bodies and river ribbons sharing at least one layer.
+    pub render_layers: RenderLayers,
+}
+
+impl Default for WaterExclusion3d {
+    fn default() -> Self {
+        Self {
+            shape: WaterExclusionShape3d::Box {
+                half_extents: Vec3::ONE,
+            },
+            enabled: true,
+            render_layers: RenderLayers::ALL,
+        }
+    }
+}
+
+impl WaterExclusion3d {
+    /// Valid local bounds shared by simulation and render extraction.
+    pub fn half_extents(&self) -> Option<Vec3> {
+        let half = match self.shape {
+            WaterExclusionShape3d::Box { half_extents } => half_extents,
+            WaterExclusionShape3d::Cylinder {
+                radius,
+                half_height,
+            } => Vec3::new(radius, half_height, radius),
+        };
+        (self.enabled && half.is_finite() && half.min_element() > 0.0).then_some(half)
+    }
+
+    /// Both arguments must use the same world origin. Singular transforms never exclude water.
+    pub fn contains_world_point(&self, world_point: Vec3, inverse_transform: Affine3A) -> bool {
+        let Some(half) = self.half_extents() else {
+            return false;
+        };
+        let determinant = inverse_transform.matrix3.determinant();
+        if !inverse_transform.is_finite() || !determinant.is_finite() || determinant == 0.0 {
+            return false;
+        }
+        let local = inverse_transform.transform_point3(world_point);
+        if !local.abs().cmple(half).all() {
+            return false;
+        }
+        match self.shape {
+            WaterExclusionShape3d::Box { .. } => true,
+            WaterExclusionShape3d::Cylinder { radius, .. } => {
+                (horizontal(local) / radius).length_squared() <= 1.0
+            }
+        }
+    }
+}
+
 /// A local XZ water surface, optionally rendered as a camera-centered ocean.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
 #[schema(

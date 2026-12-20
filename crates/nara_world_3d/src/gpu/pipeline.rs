@@ -209,7 +209,7 @@ impl SurfacePipeline {
 pub(crate) fn shader_module(
     device: &wgpu::Device,
     label: &str,
-    source: &'static str,
+    source: &str,
 ) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),

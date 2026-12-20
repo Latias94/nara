@@ -3,6 +3,9 @@ mod gpu;
 mod ocean;
 mod reflection;
 mod river;
+mod surface;
+use crate::hydrology::{ExclusionQuery, Exclusions, MAX_WATER_EXCLUSIONS};
+pub use surface::{WaterSurfaceError, WaterSurfaceHook, WaterSurfaceParams3d};
 #[cfg(test)]
 mod sampling_tests;
 
@@ -88,12 +91,17 @@ struct WaterUniform {
     cloud_shadow_bounds: [f32; 4],
     cloud_shadow_direction: [f32; 4],
     hydrology: [f32; 4],
+    origin_count: [f32; 4],
+    custom_params: [f32; 4],
+    exclusions: [[[f32; 4]; 4]; MAX_WATER_EXCLUSIONS],
 }
 
 const _: () = {
     use std::mem::offset_of;
 
-    assert!(size_of::<WaterUniform>() == 768);
+    assert!(offset_of!(WaterUniform, exclusions) == 800);
+    assert!(size_of::<WaterUniform>() == 800 + 64 * MAX_WATER_EXCLUSIONS);
+    assert!(size_of::<WaterUniform>() <= 16 * 1024);
     assert!(offset_of!(WaterUniform, relative_from_local) == 0);
     assert!(offset_of!(WaterUniform, normal_from_local) == 64);
     assert!(offset_of!(WaterUniform, world_normal_to_view) == 112);
@@ -125,7 +133,36 @@ const _: () = {
     assert!(offset_of!(WaterUniform, cloud_shadow_direction) == 736);
 };
 
+impl WaterUniform {
+    fn pack_exclusions(
+        &mut self,
+        exclusions: &Exclusions,
+        origin: Vec3,
+        layers: nara_render_data::RenderLayers,
+    ) {
+        let mut count = 0;
+        for &(_, volume, inverse) in &exclusions.active {
+            if !volume.render_layers.intersects(layers) {
+                continue;
+            }
+            let mut relative = Mat4::from(inverse).as_dmat4();
+            relative.w_axis = relative * origin.as_dvec3().extend(1.0);
+            let mut rows = relative.as_mat4().transpose().to_cols_array_2d();
+            let cylinder = matches!(volume.shape, crate::WaterExclusionShape3d::Cylinder { .. });
+            rows[3] = volume
+                .half_extents()
+                .expect("active volume")
+                .extend(u32::from(cylinder) as f32)
+                .to_array();
+            self.exclusions[count] = rows;
+            count += 1;
+        }
+        self.origin_count[3] = count as f32;
+    }
+}
+
 struct WaterDraw {
+    pipeline: wgpu::RenderPipeline,
     entity: Entity,
     foam: wgpu::TextureView,
     foam_layer: Option<u32>,
@@ -171,7 +208,9 @@ pub struct WaterFeature3d {
     interactors: Vec<WorldInteractorSample>,
     gpu: Option<WaterGpu>,
     world_id: Option<WorldId>,
-    pipelines: [Option<wgpu::RenderPipeline>; 2],
+    exclusion_query: Option<QueryState<ExclusionQuery<'static>>>,
+    exclusions: Exclusions,
+    hooks: HashMap<Entity, (surface::Shader, WaterSurfaceParams3d)>,
     lighting: Option<wgpu::BindGroup>,
     bytes: Vec<u8>,
     pending: Vec<PendingWater>,
@@ -284,6 +323,7 @@ impl RenderFeature3d for WaterFeature3d {
             .copied()
             .unwrap_or_default();
         if self.world_id != Some(world.id()) {
+            self.exclusion_query = None;
             self.river_query = None;
             self.rivers.clear();
         }
@@ -324,6 +364,30 @@ impl RenderFeature3d for WaterFeature3d {
                         is_river: true,
                     })
                 }));
+        }
+        self.hooks.clear();
+        self.exclusions.active.clear();
+        if !self.surfaces.is_empty() {
+            if self.exclusion_query.is_none() {
+                self.exclusion_query = QueryState::try_new(world);
+            }
+            if let Some(query) = &mut self.exclusion_query {
+                query.update_archetypes(world);
+                self.exclusions.capture(query.iter_manual(world));
+            }
+            for ExtractedWater { surface, .. } in &self.surfaces {
+                let entity = surface.entity;
+                if let Some(shader) = world
+                    .get::<WaterSurfaceHook>(entity)
+                    .and_then(WaterSurfaceHook::shader)
+                {
+                    let params = world
+                        .get::<WaterSurfaceParams3d>(entity)
+                        .copied()
+                        .unwrap_or_default();
+                    self.hooks.insert(entity, (shader.clone(), params));
+                }
+            }
         }
         self.interactors.clear();
         if !self.surfaces.is_empty() {
@@ -479,7 +543,6 @@ impl RenderFeature3d for WaterFeature3d {
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        self.pipelines = [None, None];
         self.draws.clear();
         self.lighting = None;
         self.pending.clear();
@@ -617,7 +680,8 @@ impl RenderFeature3d for WaterFeature3d {
             } else {
                 water.size
             };
-            let uniform = WaterUniform {
+            let hook = self.hooks.get(&surface.entity);
+            let mut uniform = WaterUniform {
                 relative_from_local,
                 normal_from_local: padded_mat3(normal_from_local),
                 world_normal_to_view,
@@ -718,7 +782,18 @@ impl RenderFeature3d for WaterFeature3d {
                 cloud_shadow_bounds,
                 cloud_shadow_direction,
                 hydrology,
+                origin_count: [
+                    absolute_origin[0] as f32,
+                    absolute_origin[1] as f32,
+                    absolute_origin[2] as f32,
+                    0.0,
+                ],
+                custom_params: hook.map_or([0.0; 4], |(_, params)| {
+                    params.custom_params.to_array().map(|v| finite(v, 0.0))
+                }),
+                exclusions: Default::default(),
             };
+            uniform.pack_exclusions(&self.exclusions, origin, water.render_layers);
             let foam = FoamUniform {
                 relative_from_local,
                 up: up.extend(threshold).to_array(),
@@ -817,9 +892,8 @@ impl RenderFeature3d for WaterFeature3d {
                 let grid = state.grid(gpu, draw.grid)?;
                 (grid.indices.clone(), grid.count, grid.ring_start, None)
             };
-            let is_river = draw.is_river;
-            self.pipelines[usize::from(is_river)]
-                .get_or_insert_with(|| state.pipeline(gpu.device(), view, is_river));
+            let hook = self.hooks.get(&draw.entity).map(|(shader, _)| shader);
+            let pipeline = state.pipeline(gpu.device(), view, draw.is_river, hook);
             let (displacement, normal) = if let Some(config) = draw.spectrum {
                 let maps = state.ocean(
                     gpu,
@@ -885,6 +959,7 @@ impl RenderFeature3d for WaterFeature3d {
             }
             state.bindings.push_back(binding);
             self.draws.push(WaterDraw {
+                pipeline,
                 entity: draw.entity,
                 foam: foam.clone(),
                 foam_layer: use_foam.then_some(draw.uniform.control[1]),
@@ -926,10 +1001,7 @@ impl RenderFeature3d for WaterFeature3d {
                 pass.set_bind_group(1, lighting, &[]);
             }
             for draw in &self.draws {
-                let pipeline = self.pipelines[usize::from(draw.vertices.is_some())]
-                    .as_ref()
-                    .expect("prepared water pipeline");
-                pass.set_pipeline(pipeline);
+                pass.set_pipeline(&draw.pipeline);
                 pass.set_vertex_buffer(
                     0,
                     draw.vertices.as_ref().unwrap_or(grid_defaults).slice(..),
@@ -946,7 +1018,6 @@ impl RenderFeature3d for WaterFeature3d {
     }
 
     fn clear_caches(&mut self) {
-        self.pipelines = [None, None];
         self.rivers.clear();
         self.draws.clear();
         self.pending.clear();

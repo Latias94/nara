@@ -10,15 +10,21 @@ use nara_shader_build::build::{
 };
 
 #[cfg(feature = "render")]
-const PBR_FEATURES: &[(&str, bool)] = &[
-    ("PBR_LIT", true),
-    ("PBR_FULL", false),
-    ("CUSTOM_MATERIAL", false),
-    ("MATERIAL_HOOKS", false),
-    ("VIEW_CLOUD_SHADOW", false),
-    ("VIEW_WIND_FIELD", false),
-    ("COOK_MATERIAL_ABI", false),
-];
+const PBR_FEATURES: &[(&str, bool)] = &pbr_features(false);
+
+#[cfg(feature = "render")]
+const fn pbr_features(water_hook: bool) -> [(&'static str, bool); 8] {
+    [
+        ("WATER_HOOK", water_hook),
+        ("PBR_LIT", true),
+        ("PBR_FULL", false),
+        ("CUSTOM_MATERIAL", false),
+        ("MATERIAL_HOOKS", false),
+        ("VIEW_CLOUD_SHADOW", false),
+        ("VIEW_WIND_FIELD", false),
+        ("COOK_MATERIAL_ABI", false),
+    ]
+}
 
 #[cfg(feature = "render")]
 const SHADERS: &[BuiltinShader] = &[
@@ -44,7 +50,12 @@ const SHADERS: &[BuiltinShader] = &[
         ..BuiltinShader::stock("WATER_3D", "world3d::water")
     },
     BuiltinShader {
+        features: &pbr_features(true),
+        ..BuiltinShader::stock("WATER_CUSTOM", "world3d::water")
+    },
+    BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
+        features: PBR_FEATURES,
         ..BuiltinShader::stock("FFT_OCEAN_3D", "world3d::fft_ocean")
     },
     BuiltinShader {
