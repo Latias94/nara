@@ -1,0 +1,43 @@
+component AnimationGraphPreview() {
+    row(skin: BarSkin, gap: 4dp) {
+        TransportButton(command: "reset", caption: "Start", label: "Return to start")
+        TransportButton(command: "prev", caption: "‹", label: "Step back")
+        TransportButton(command: "play", caption: timeline_playing ? "Pause" : "Play", label: "Play or pause graph", active: timeline_playing)
+        TransportButton(command: "next", caption: "›", label: "Step forward")
+        text(timeline_clock, font_numeric: .tabular, selectable: false)
+        text(timeline_clip, w: 1fr, pad_x: 8dp, truncate: true, font_weight: 600, color: $Studio.accent.text, selectable: false)
+        text_input(key: "graph-time", skin: SmallInputSkin, w: 88dp, placeholder: "Time (ms)", value <=> anim_time_input using .change, a11y_label: "Preview time in milliseconds")
+        TransportButton(command: "scrub", caption: "Seek", label: "Seek graph")
+    }
+    row(skin: SubBarSkin, gap: 8dp) {
+        text(anim_path, w: 1fr, truncate: true, selectable: true)
+        text(anim_counts, color: $Studio.text.secondary, selectable: false)
+    }
+    studio::StudioScrollArea(w: .fill, h: 1fr, label: "Graph parameters") {
+        fill viewport {
+            scroll_view(w: 100%, h: 100%, axis: .y, overscroll: .contain, a11y_label: "Graph parameters") {
+                col(w: .fill, h: .fit, gap: 2dp) {
+                    for param in anim_tracks key param.id {
+                        button(skin: TabChipSkin(active: param.selected), w: .fill, h: 25dp, pad_x: 8dp, a11y_label: param.label) {
+                            on click => emit timeline_command(param.id)
+                            row(w: .fill, align_y: .center, gap: 12dp, hit: .none) {
+                                text(param.label, w: 172dp, truncate: true, selectable: false)
+                                text(param.count, w: 1fr, truncate: true, font_numeric: .tabular, color: $Studio.accent.text, selectable: false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if anim_editable {
+        row(skin: SubBarSkin, gap: 6dp) {
+            text_input(key: "graph-value", skin: SmallInputSkin, w: 1fr, placeholder: "Parameter value", value <=> anim_value_input using .change, a11y_label: "Parameter value")
+            TransportButton(command: "value", caption: "Apply", label: "Apply parameter")
+        }
+    }
+    row(skin: SubBarSkin, gap: 6dp) {
+        text("Root motion", font_weight: 600, selectable: false)
+        text(timeline_error == "" ? timeline_summary : timeline_error, w: 1fr, truncate: true, font_numeric: .tabular, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, selectable: true)
+    }
+}

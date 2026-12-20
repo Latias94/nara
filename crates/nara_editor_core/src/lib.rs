@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod jobs;
 pub use jobs::{CancellationFlag, EditorJobScheduler, JobLane, JobProgressSnapshot, JobStatusItem};
+pub mod animation_graph_preview;
 pub mod animation_timeline;
 #[cfg(any(unix, windows))]
 mod asset_baseline;

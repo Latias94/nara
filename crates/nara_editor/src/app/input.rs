@@ -859,6 +859,21 @@ impl EditorApp {
                                 payload.as_ref().and_then(UiValue::as_str),
                                 &mut self.workspace,
                             ) {
+                                if ws
+                                    .selected_asset
+                                    .as_ref()
+                                    .is_some_and(commands::animation_graph::is_graph)
+                                {
+                                    commands::animation_graph::update(
+                                        ws,
+                                        &mut ui.store,
+                                        0.,
+                                        Some(action),
+                                    );
+                                    self.panels.mark(ANIMATION);
+                                    commands.push(HostCommand::Redraw(ANIMATION));
+                                    continue;
+                                }
                                 self.inspector_panel
                                     .timeline_command(action, &mut ui.store, ws);
                                 if InspectorPanel::timeline_view_command(action) {
@@ -884,7 +899,9 @@ impl EditorApp {
                                 {
                                     ws.warn("Apply or revert import settings first");
                                 } else {
-                                    if crate::panels::assets::is_animation(&path) {
+                                    if crate::panels::assets::is_animation(&path)
+                                        || commands::animation_graph::is_graph(&path)
+                                    {
                                         commands.push(HostCommand::Show(ANIMATION));
                                     }
                                     ws.selected_asset = Some(path);
@@ -906,7 +923,9 @@ impl EditorApp {
                                 &mut self.workspace,
                             ) && let Some(path) = self.assets_panel.path_for_key(key).cloned()
                             {
-                                if crate::panels::assets::is_animation(&path) {
+                                if crate::panels::assets::is_animation(&path)
+                                    || commands::animation_graph::is_graph(&path)
+                                {
                                     if ws.selected_asset.as_ref() == Some(&path)
                                         || (!self.inspector_panel.animation_pending()
                                             && !self.inspector_panel.import_pending())

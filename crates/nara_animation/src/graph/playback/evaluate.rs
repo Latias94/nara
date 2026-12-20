@@ -147,6 +147,10 @@ impl<'a, 's> Evaluation<'a, 's> {
             Node::Clip(clip) => self.sample_clip(slot, *clip, span, None),
             Node::Blend1D { time_sync, .. } | Node::Blend2D { time_sync, .. } => {
                 let weights = self.blend_weights(slot);
+                #[cfg(feature = "authoring")]
+                if let Some(trace) = &mut self.scratch.preview_weights {
+                    trace.insert(slot, weights);
+                }
                 self.sample_blend(slot, weights, *time_sync, span)
             }
             Node::Layer {

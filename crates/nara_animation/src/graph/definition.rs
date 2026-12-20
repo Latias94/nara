@@ -21,7 +21,7 @@ pub(super) const MAX_DEPTH: usize = 32;
 
 /// A named runtime parameter. A trigger starts clear and stays set until a transition uses it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
 pub enum AnimParam {
     Bool(bool),
     Float(f32),
@@ -42,7 +42,7 @@ impl AnimParam {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct AnimParameter {
@@ -60,7 +60,7 @@ impl AnimParameter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
 pub enum AnimComparison {
     Equal,
     NotEqual,
@@ -87,7 +87,7 @@ impl AnimComparison {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub enum AnimCondition {
@@ -114,7 +114,7 @@ pub enum AnimCondition {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct ClipNode<C = Handle<PropertyAnimationClip>> {
@@ -149,7 +149,7 @@ impl<C> ClipNode<C> {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct Blend1DNode<C = Handle<PropertyAnimationClip>> {
@@ -184,7 +184,7 @@ impl<C> Blend1DNode<C> {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct Blend2DNode<C = Handle<PropertyAnimationClip>> {
@@ -198,7 +198,7 @@ pub struct Blend2DNode<C = Handle<PropertyAnimationClip>> {
 
 /// Clock policy for a blend space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
 pub enum BlendTimeSync {
     /// Each child advances at its own speed while it contributes to the blend.
     #[default]
@@ -212,7 +212,7 @@ pub enum BlendTimeSync {
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct BoneMask {
@@ -315,7 +315,7 @@ impl BoneMask {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
 pub enum LayerMode {
     /// Adds the layer's change relative to its time-zero sample.
     /// `Transform3d` scale multiplies by the blended change in magnitude.
@@ -324,7 +324,7 @@ pub enum LayerMode {
 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
 pub enum LayerWeight {
     Constant(f32),
     /// A float parameter clamped to `0..=1`.
@@ -334,7 +334,7 @@ pub enum LayerWeight {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct AddLayerNode<C = Handle<PropertyAnimationClip>> {
@@ -349,7 +349,7 @@ pub struct AddLayerNode<C = Handle<PropertyAnimationClip>> {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct AnimationState<C = Handle<PropertyAnimationClip>> {
@@ -376,7 +376,7 @@ impl<C> AnimationState<C> {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct StateAlias {
@@ -385,7 +385,7 @@ pub struct StateAlias {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "authoring", derive(serde::Deserialize))]
+#[cfg_attr(feature = "authoring", derive(serde::Deserialize, serde::Serialize))]
 pub enum TransitionSource {
     /// Any state other than the destination.
     #[default]
@@ -407,7 +407,7 @@ fn duration_ns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Dura
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct StateTransition {
@@ -427,7 +427,12 @@ pub struct StateTransition {
     /// resume a destination that still contributes to the current mixture.
     #[cfg_attr(
         feature = "authoring",
-        serde(default, rename = "crossfade_ns", deserialize_with = "duration_ns")
+        serde(
+            default,
+            rename = "crossfade_ns",
+            deserialize_with = "duration_ns",
+            serialize_with = "serialize_ns"
+        )
     )]
     pub crossfade: Duration,
 }
@@ -435,7 +440,7 @@ pub struct StateTransition {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub struct StateMachineNode<C = Handle<PropertyAnimationClip>> {
@@ -454,7 +459,7 @@ pub struct StateMachineNode<C = Handle<PropertyAnimationClip>> {
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",
-    derive(serde::Deserialize),
+    derive(serde::Deserialize, serde::Serialize),
     serde(deny_unknown_fields)
 )]
 pub enum AnimationNode<C = Handle<PropertyAnimationClip>> {
@@ -469,4 +474,14 @@ impl<C> From<ClipNode<C>> for AnimationNode<C> {
     fn from(node: ClipNode<C>) -> Self {
         Self::Clip(node)
     }
+}
+
+#[cfg(feature = "authoring")]
+fn serialize_ns<S: serde::Serializer>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(
+        value
+            .as_nanos()
+            .try_into()
+            .map_err(serde::ser::Error::custom)?,
+    )
 }

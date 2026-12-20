@@ -12,16 +12,16 @@ use super::{CookedAnimationGraph, blend_space::BlendSpace2d};
 
 pub use nara_asset::MAX_ANIMATION_GRAPH_SOURCE_BYTES;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename = "AnimationGraph", deny_unknown_fields)]
-struct Document {
+pub(super) struct Document {
     #[serde(default)]
-    parameters: Vec<AnimParameter>,
-    root: AnimationNode<ClipReference>,
+    pub(super) parameters: Vec<AnimParameter>,
+    pub(super) root: AnimationNode<ClipReference>,
 }
 
-#[derive(Deserialize)]
-enum ClipReference {
+#[derive(Deserialize, serde::Serialize)]
+pub(super) enum ClipReference {
     Asset(AssetId),
     Product(AssetProductRef),
 }
@@ -39,7 +39,7 @@ impl From<ClipReference> for AssetProductRef {
 /// authored order. State and alias references are zero-based within their containing machine.
 #[derive(Debug)]
 pub struct AnimationGraphSource {
-    data: GraphData<AssetProductRef, Vec<Vec2>>,
+    pub(super) data: GraphData<AssetProductRef, Vec<Vec2>>,
     dependencies: Vec<AssetProductRef>,
 }
 
@@ -66,6 +66,10 @@ impl AnimationGraphSource {
         let document: Document = ron::Options::default()
             .with_recursion_limit(MAX_DEPTH * 12)
             .from_str(source)?;
+        Self::compile(document)
+    }
+
+    pub(super) fn compile(document: Document) -> Result<Self, AnimationGraphError> {
         let data = GraphData::compile(
             document.root,
             document.parameters,

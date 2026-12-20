@@ -516,6 +516,7 @@ impl EditorApp {
     ) -> FrameRequests {
         let mut siblings = Vec::new();
         let has_drafts = self.draft_count() != 0;
+        let mut graph_playing = false;
         if id == SCENE {
             let started = Instant::now();
             let mut rendered = false;
@@ -670,6 +671,15 @@ impl EditorApp {
                             input.delta_seconds,
                             force,
                         );
+                        graph_playing = commands::animation_graph::update(
+                            ws,
+                            &mut ui.store,
+                            input.delta_seconds,
+                            None,
+                        );
+                        if graph_playing {
+                            self.panels.mark(ANIMATION);
+                        }
                         if playing || force {
                             siblings.push(SCENE);
                         }
@@ -698,6 +708,7 @@ impl EditorApp {
                     .any(|item| item.lane == nara_editor_core::JobLane::IoBounded)
             });
         let redraw = if io_progress
+            || graph_playing
             || (id == ANIMATION && self.inspector_panel.timeline_playing())
             || id == SCENE
                 && (self.viewport.has_requested_frames()

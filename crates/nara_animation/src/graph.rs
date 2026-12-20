@@ -4,6 +4,14 @@ mod blend_space;
 #[cfg(feature = "cooked")]
 mod cooked;
 mod definition;
+#[cfg(feature = "authoring")]
+mod edit;
+#[cfg(feature = "authoring")]
+pub use edit::*;
+#[cfg(feature = "authoring")]
+pub mod preview;
+#[cfg(all(feature = "authoring", feature = "runtime"))]
+pub use preview::{AnimationGraphPreviewSession, AnimationGraphPreviewSnapshot};
 #[cfg(all(test, feature = "runtime"))]
 #[path = "../tests/support/animation_graph.rs"]
 mod fixtures;
@@ -122,6 +130,9 @@ pub enum AnimationGraphError {
     #[cfg(feature = "authoring")]
     #[error("animation graph RON: {0}")]
     Source(#[from] ron::error::SpannedError),
+    #[cfg(feature = "authoring")]
+    #[error("animation graph export: {0}")]
+    Export(#[from] ron::Error),
     #[cfg(feature = "cooked")]
     #[error("invalid cooked animation graph: {0}")]
     InvalidCooked(&'static str),

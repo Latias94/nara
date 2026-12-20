@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(feature = "authoring")]
+mod preview;
+#[cfg(feature = "authoring")]
+pub(in crate::graph) use preview::preview_tick;
 
 pub(crate) fn advance_fixed(
     world: &mut World,

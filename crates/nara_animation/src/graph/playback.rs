@@ -39,6 +39,8 @@ mod reload;
 #[path = "../../tests/unit/animation/graph/playback/tests.rs"]
 mod tests;
 mod tick;
+#[cfg(feature = "authoring")]
+pub(super) use tick::preview_tick;
 
 use assets::{Candidate, request_clips, resolve_graph};
 use evaluate::{Evaluation, Influence};
@@ -251,6 +253,8 @@ pub(crate) type ActiveGraphs = QueryState<Entity, With<AnimationGraphPlayer>>;
 
 #[derive(Default)]
 pub(crate) struct TickScratch {
+    #[cfg(feature = "authoring")]
+    preview_weights: Option<HashMap<usize, [(usize, f64); 3]>>,
     entities: Vec<Entity>,
     nodes: Vec<NodeState>,
     parameters: Vec<Option<AnimParam>>,

@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod animation_graph;
 impl EditorApp {
     pub(super) fn animation_command(
         &mut self,

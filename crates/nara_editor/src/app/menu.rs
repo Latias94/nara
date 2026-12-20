@@ -335,6 +335,23 @@ pub(crate) fn editor_source(source: &str) -> String {
         "keymap {",
     );
     source
+        .replacen(
+            "export component AnimationPane()",
+            concat!(
+                include_str!("animation_graph.fret"),
+                "\nexport component AnimationPane()"
+            ),
+            1,
+        )
+        .replacen(
+            "if !timeline_ready {",
+            "if anim_visible { AnimationGraphPreview() } else if !timeline_ready {",
+            1,
+        )
+        .replace(
+            "Select a property animation or flipbook in Assets",
+            "Select an animation graph, property animation or flipbook in Assets",
+        )
         .replacen("keymap {", declarations, 1)
         .replace("    // Editor command shortcuts", &bindings)
 }
