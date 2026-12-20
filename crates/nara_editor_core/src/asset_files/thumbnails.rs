@@ -144,6 +144,11 @@ impl AssetThumbnailCache {
 }
 
 impl AssetThumbnailRequest {
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     pub fn cached(&self) -> Option<&Arc<AssetThumbnail>> {
         self.previous.as_ref().map(|entry| &entry.thumbnail)
     }

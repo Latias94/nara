@@ -638,8 +638,14 @@ impl SurfaceSources<'_> {
         }
         if key.is_primary() {
             let meta = self.meta(key, nara_asset::IMAGE_IMPORTER)?;
-            return Ok(decode_png_source(
-                &self.read(key.source_id(), MAX_PNG_BYTES)?,
+            let record = self
+                .database
+                .record_for_stable_id(key.source_id())
+                .context("image source is missing")?;
+            let bytes = self.read(key.source_id(), image_byte_limit(record.path().as_str()))?;
+            return Ok(decode_primary_image_bytes(
+                record.path().as_str(),
+                &bytes,
                 meta,
             )?);
         }

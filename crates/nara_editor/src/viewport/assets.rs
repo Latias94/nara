@@ -5,10 +5,11 @@ use std::{
     sync::Arc,
 };
 
-use nara_asset::tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset};
+use nara_asset::tilemap::TileSetAsset;
 use nara_asset::{
-    AssetPathScope, AssetProductRef, AssetRecord, AssetSourceKind, AssetSourcePath,
-    ProjectAssetDatabase,
+    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetSourceKind, AssetSourcePath,
+    IMAGE_IMPORTER, NpakEntryKind, ProjectAssetDatabase, SuffixClassification,
+    classify_authoring_filename,
     image::{ImageAsset, ImageColorSpace, ImageContentHash, MAX_PNG_BYTES, decode_png_source},
 };
 use nara_core::{
@@ -20,23 +21,75 @@ use nara_scene::authoring::{SceneDocument, SpriteSource};
 use nara_scene::components::TilemapSource;
 use nara_scene::components::{ModelScene3dSource, SkyboxSource};
 
-use super::{ViewportError, ViewportImageDecodeError, ViewportMaterialError, scene::typed};
+use super::{
+    ViewportError, ViewportImageDecodeError, ViewportKtx2DecodeError, ViewportMaterialError,
+    scene::typed,
+};
 
+mod ktx2;
 mod model;
+mod tilemap_products;
+pub use ktx2::Ktx2DecodeError;
+#[cfg(test)]
+pub(crate) use ktx2::encode_test_ktx2;
 pub(crate) use model::{CollisionModels, model_thumbnail};
 pub(super) use model::{PreparedModel, Surfaces};
 
-pub(crate) fn supports_image(path: &str) -> bool {
-    use nara_asset::{IMAGE_IMPORTER, SuffixClassification, classify_authoring_filename};
-    matches!(
-        classify_authoring_filename(path),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewImageKind {
+    Png,
+    Ktx2,
+}
+
+fn classify_preview_image(path: &str) -> Option<PreviewImageKind> {
+    match classify_authoring_filename(path) {
         Some(SuffixClassification::Importer {
             importer: IMAGE_IMPORTER,
-            suffix: "png",
+            primary_kind: Some(NpakEntryKind::Image),
+            suffix,
             ..
-        })
-    )
+        }) => match suffix {
+            "png" => Some(PreviewImageKind::Png),
+            "ktx2" => Some(PreviewImageKind::Ktx2),
+            _ => None,
+        },
+        _ => None,
+    }
 }
+
+pub(crate) fn supports_image(path: &str) -> bool {
+    classify_preview_image(path).is_some()
+}
+
+fn image_byte_limit(path: &str) -> usize {
+    match classify_preview_image(path) {
+        Some(PreviewImageKind::Ktx2) => ktx2::MAX_KTX2_BYTES,
+        _ => MAX_PNG_BYTES,
+    }
+}
+
+/// Decodes raw preview image bytes (PNG or KTX2) for thumbnail generation.
+pub(crate) fn decode_thumbnail_image(
+    path: &str,
+    bytes: &[u8],
+) -> Result<ImageAsset, io::Error> {
+    let image = match classify_preview_image(path) {
+        Some(PreviewImageKind::Png) => {
+            ImageAsset::from_png(bytes, ImageColorSpace::Srgb).map_err(io::Error::other)?
+        }
+        Some(PreviewImageKind::Ktx2) => {
+            ktx2::decode_ktx2(bytes, None).map_err(io::Error::other)?
+        }
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported image preview format: {path}"),
+            ));
+        }
+    };
+    image.decode_base_rgba8().map_err(io::Error::other)
+}
+
 const MAX_MATERIAL_BYTES: u64 = 64 * 1024;
 const MAX_SHADER_BYTES: u64 = 1024 * 1024;
 
@@ -97,7 +150,7 @@ impl PreviewAssets {
         };
         let same_root = previous.root == assets.root;
         let mut overrides = Vec::new();
-        let mut sky_products = Vec::new();
+        let mut image_products = Vec::new();
         for row in &document.entities {
             if let Some(model) = typed::<ModelScene3dSource>(row)? {
                 let key = model.model;
@@ -120,55 +173,120 @@ impl PreviewAssets {
                 }
             }
             let sky_image = typed::<SkyboxSource>(row)?.and_then(|sky| sky.image);
-            sky_products.extend(sky_image.filter(|key| !key.is_primary()));
+            image_products.extend(sky_image.filter(|key| !key.is_primary()));
             if let Some(key) = sky_image.filter(|key| key.is_primary())
-                && let Entry::Vacant(entry) = assets.images.entry(key.source_id())
+                && !assets.images.contains_key(&key.source_id())
+                && !assets.errors.contains_key(&key)
             {
                 match image_record(database, key.source_id())
-                    .and_then(|record| read_png(source, record))
+                    .and_then(|record| read_image_record(source, record))
                 {
                     Ok(image) => {
-                        entry.insert(image);
+                        let id = key.source_id();
+                        let image = reuse_cached_image(previous, same_root, id, image);
+                        assets.images.insert(id, image);
                     }
                     Err(error) => {
                         assets.errors.insert(key, Arc::new(error));
+                        if same_root
+                            && let Some(cached) = previous.images.get(&key.source_id())
+                        {
+                            assets.images.insert(key.source_id(), cached.clone());
+                        }
                     }
                 }
             }
             if let Some(map) = typed::<TilemapSource>(row)? {
-                let set = match assets.tilesets.entry(map.tileset) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let path =
-                            material_path(database, map.tileset, nara_asset::TILESET_IMPORTER)?;
-                        let text = read_text(source, path, MAX_TILESET_SOURCE_BYTES as u64)?;
-                        let set = TileSetAsset::from_ron(&text)
-                            .map_err(|error| ViewportError::Tilemap(format!("{path}: {error}")))?;
-                        if let Entry::Vacant(image) = assets.images.entry(set.image) {
-                            image.insert(read_png(source, image_record(database, set.image)?)?);
+                let tileset_key = AssetProductRef::primary(map.tileset);
+                if !assets.tilesets.contains_key(&map.tileset)
+                    && !assets.errors.contains_key(&tileset_key)
+                {
+                    match tilemap_products::load_tileset_product(
+                        source,
+                        database,
+                        &scope,
+                        map.tileset,
+                    ) {
+                        Ok(set) => {
+                            match load_image_diagnostic_fallback(
+                                &mut assets.images,
+                                &mut assets.errors,
+                                source,
+                                database,
+                                previous,
+                                same_root,
+                                set.image,
+                            ) {
+                                Ok(()) => {
+                                    assets.tilesets.insert(map.tileset, set);
+                                }
+                                Err(error) => {
+                                    assets
+                                        .errors
+                                        .entry(tileset_key)
+                                        .or_insert_with(|| Arc::new(error));
+                                    retain_cached_tileset(
+                                        &mut assets.tilesets,
+                                        &mut assets.images,
+                                        previous,
+                                        same_root,
+                                        map.tileset,
+                                    );
+                                }
+                            }
                         }
-                        entry.insert(set)
+                        Err(error) => {
+                            assets.errors.insert(tileset_key, Arc::new(error));
+                            retain_cached_tileset(
+                                &mut assets.tilesets,
+                                &mut assets.images,
+                                previous,
+                                same_root,
+                                map.tileset,
+                            );
+                        }
                     }
-                };
-                map.validate()
-                    .and_then(|()| map.validate_tile_indices(set.tiles.len()))
-                    .map_err(|error| ViewportError::Tilemap(error.to_string()))?;
+                }
+                if let Some(set) = assets.tilesets.get(&map.tileset)
+                    && let Err(error) = map
+                        .validate()
+                        .and_then(|()| map.validate_tile_indices(set.tiles.len()))
+                {
+                    assets
+                        .errors
+                        .entry(tileset_key)
+                        .or_insert_with(|| Arc::new(ViewportError::Tilemap(error.to_string())));
+                    assets.tilesets.remove(&map.tileset);
+                }
             }
             let Some(sprite) = typed::<SpriteSource>(row)? else {
                 continue;
             };
-            if let Some(id) = sprite.image
-                && let Entry::Vacant(entry) = assets.images.entry(id)
-            {
-                let record = image_record(database, id)?;
-                let image = read_png(source, record)?;
-                let image = previous
-                    .images
-                    .get(&id)
-                    .filter(|cached| same_root && cached.content_hash() == image.content_hash())
-                    .cloned()
-                    .unwrap_or(image);
-                entry.insert(image);
+            if let Some(id) = sprite.image {
+                load_sprite_image(
+                    &mut assets.images,
+                    &mut assets.errors,
+                    source,
+                    database,
+                    previous,
+                    same_root,
+                    id,
+                )?;
+            }
+            if let Some(key) = sprite.normal_map {
+                if key.is_primary() {
+                    load_sprite_image(
+                        &mut assets.images,
+                        &mut assets.errors,
+                        source,
+                        database,
+                        previous,
+                        same_root,
+                        key.source_id(),
+                    )?;
+                } else {
+                    image_products.push(key);
+                }
             }
             if let Some(id) = sprite.material
                 && let Entry::Vacant(entry) = assets.materials.entry(id)
@@ -209,7 +327,7 @@ impl PreviewAssets {
             &scope,
             same_root.then_some(previous),
             overrides,
-            sky_products,
+            image_products,
         );
         Ok(assets)
     }
@@ -283,6 +401,124 @@ impl PreviewAssets {
     }
 }
 
+fn reuse_cached_image(
+    previous: &PreviewAssets,
+    same_root: bool,
+    id: AssetId,
+    image: ImageAsset,
+) -> ImageAsset {
+    previous
+        .images
+        .get(&id)
+        .filter(|cached| same_root && cached.content_hash() == image.content_hash())
+        .cloned()
+        .unwrap_or(image)
+}
+
+fn retain_cached_tileset(
+    tilesets: &mut HashMap<AssetId, TileSetAsset>,
+    images: &mut HashMap<AssetId, ImageAsset>,
+    previous: &PreviewAssets,
+    same_root: bool,
+    id: AssetId,
+) {
+    if !same_root {
+        return;
+    }
+    let Some(prev_set) = previous.tilesets.get(&id) else {
+        return;
+    };
+    let Some(prev_image) = previous.images.get(&prev_set.image) else {
+        return;
+    };
+    images
+        .entry(prev_set.image)
+        .or_insert_with(|| prev_image.clone());
+    tilesets.insert(id, prev_set.clone());
+}
+
+fn load_sprite_image(
+    images: &mut HashMap<AssetId, ImageAsset>,
+    errors: &mut std::collections::BTreeMap<AssetProductRef, Arc<ViewportError>>,
+    source: &DirAssetSource,
+    database: &ProjectAssetDatabase,
+    previous: &PreviewAssets,
+    same_root: bool,
+    id: AssetId,
+) -> Result<(), ViewportError> {
+    let key = AssetProductRef::primary(id);
+    if images.contains_key(&id) || errors.contains_key(&key) {
+        return Ok(());
+    }
+    let record = image_record(database, id)?;
+    match classify_preview_image(record.path().as_str()) {
+        Some(PreviewImageKind::Png) => {
+            let image = read_png(source, record)?;
+            let image = reuse_cached_image(previous, same_root, id, image);
+            images.insert(id, image);
+            Ok(())
+        }
+        Some(PreviewImageKind::Ktx2) => match read_ktx2(source, record) {
+            Ok(image) => {
+                let image = reuse_cached_image(previous, same_root, id, image);
+                images.insert(id, image);
+                Ok(())
+            }
+            Err(error) => {
+                errors.insert(key, Arc::new(error));
+                if same_root
+                    && let Some(cached) = previous.images.get(&id)
+                {
+                    images.insert(id, cached.clone());
+                }
+                Ok(())
+            }
+        },
+        None => Err(ViewportError::UnsupportedImage(record.path().to_string())),
+    }
+}
+
+/// Loads a tileset backing image (PNG or KTX2), keeping the last valid image and
+/// recording a structured diagnostic on failure.
+fn load_image_diagnostic_fallback(
+    images: &mut HashMap<AssetId, ImageAsset>,
+    errors: &mut std::collections::BTreeMap<AssetProductRef, Arc<ViewportError>>,
+    source: &DirAssetSource,
+    database: &ProjectAssetDatabase,
+    previous: &PreviewAssets,
+    same_root: bool,
+    id: AssetId,
+) -> Result<(), ViewportError> {
+    if images.contains_key(&id) {
+        return Ok(());
+    }
+    let key = AssetProductRef::primary(id);
+    if let Some(existing_error) = errors.get(&key) {
+        return Err(ViewportError::Tilemap(existing_error.to_string()));
+    }
+    let result = image_record(database, id).and_then(|record| read_image_record(source, record));
+    match result {
+        Ok(image) => {
+            let image = reuse_cached_image(previous, same_root, id, image);
+            images.insert(id, image);
+            Ok(())
+        }
+        Err(error) => {
+            if same_root
+                && let Some(cached) = previous.images.get(&id)
+            {
+                errors.insert(key, Arc::new(error));
+                images.insert(id, cached.clone());
+                Ok(())
+            } else {
+                let message = error.to_string();
+                errors.insert(key, Arc::new(error));
+                Err(ViewportError::Tilemap(message))
+            }
+        }
+    }
+}
+
 fn image_record(
     database: &ProjectAssetDatabase,
     id: AssetId,
@@ -315,6 +551,39 @@ fn material_path<'a>(
         .ok_or(ViewportError::MaterialSource { id, importer })
 }
 
+fn read_image_record(
+    source: &DirAssetSource,
+    record: &AssetRecord,
+) -> Result<ImageAsset, ViewportError> {
+    match classify_preview_image(record.path().as_str()) {
+        Some(PreviewImageKind::Png) => read_png(source, record),
+        Some(PreviewImageKind::Ktx2) => read_ktx2(source, record),
+        None => Err(ViewportError::UnsupportedImage(record.path().to_string())),
+    }
+}
+
+pub(super) fn decode_primary_image_bytes(
+    path: &str,
+    bytes: &[u8],
+    meta: &AssetMeta,
+) -> Result<ImageAsset, ViewportError> {
+    match classify_preview_image(path) {
+        Some(PreviewImageKind::Png) => decode_png_source(bytes, meta).map_err(|source| {
+            ViewportError::DecodeImage(Box::new(ViewportImageDecodeError {
+                path: path.to_owned(),
+                source,
+            }))
+        }),
+        Some(PreviewImageKind::Ktx2) => ktx2::decode_ktx2(bytes, Some(meta)).map_err(|source| {
+            ViewportError::DecodeKtx2(Box::new(ViewportKtx2DecodeError {
+                path: path.to_owned(),
+                source,
+            }))
+        }),
+        None => Err(ViewportError::UnsupportedImage(path.to_owned())),
+    }
+}
+
 fn read_png(source: &DirAssetSource, record: &AssetRecord) -> Result<ImageAsset, ViewportError> {
     let path = record.path();
     let bytes = read_bytes(source, path, MAX_PNG_BYTES as u64, |source| {
@@ -335,6 +604,22 @@ fn read_png(source: &DirAssetSource, record: &AssetRecord) -> Result<ImageAsset,
     })
 }
 
+fn read_ktx2(source: &DirAssetSource, record: &AssetRecord) -> Result<ImageAsset, ViewportError> {
+    let path = record.path();
+    let bytes = read_bytes(source, path, ktx2::MAX_KTX2_BYTES as u64, |source| {
+        ViewportError::ReadImage {
+            path: path.to_string(),
+            source,
+        }
+    })?;
+    ktx2::decode_ktx2(&bytes, record.meta()).map_err(|source| {
+        ViewportError::DecodeKtx2(Box::new(ViewportKtx2DecodeError {
+            path: path.to_string(),
+            source,
+        }))
+    })
+}
+
 fn read_text(
     source: &DirAssetSource,
     path: &AssetSourcePath,
@@ -348,7 +633,7 @@ fn read_text(
     String::from_utf8(bytes).map_err(|error| read_error(io::Error::other(error)))
 }
 
-fn read_bytes(
+pub(super) fn read_bytes(
     source: &DirAssetSource,
     path: &AssetSourcePath,
     limit: u64,
