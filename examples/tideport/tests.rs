@@ -874,6 +874,23 @@ fn residents_never_walk_diagonally_across_water_or_bridge_piers() {
     install_navigation(&mut world).unwrap();
     crate::scene_visuals::install_routes(&mut world).unwrap();
 
+    // Verify every navmesh vertex sits on dry land and strictly excludes the canal water.
+    for &vertex in world
+        .resource::<NavMesh3dQuery>()
+        .mesh()
+        .expect("navmesh asset")
+        .vertices()
+    {
+        assert!(
+            vertex.x.abs() >= crate::world::NAV_SEAWALL_X - 1e-4,
+            "navmesh vertex {vertex:?} encroaches on seawall/water"
+        );
+        assert!(
+            crate::world::is_on_dry_land(vertex.x, vertex.z),
+            "navmesh vertex {vertex:?} lies outside dry island footprint"
+        );
+    }
+
     const STEPS_PER_SECOND: u32 = 4;
     let mut observed_bridge_queue = false;
     let mut observed_bridge_crossing = false;
@@ -894,19 +911,45 @@ fn residents_never_walk_diagonally_across_water_or_bridge_piers() {
         for resident in &sim.residents {
             let x = resident.position.x.abs();
             let z = resident.position.z.abs();
-            assert!(
-                !(x < 18.0 && z > 2.6),
-                "resident {} walked diagonally over open water at {:?} (t = {:.2}s)",
-                resident.id,
-                resident.position,
-                sim.sim_seconds
-            );
-            if x < 18.0 {
+            if x < crate::world::CHANNEL_RIGHT {
+                assert!(
+                    (simulation::BRIDGE_WALKWAY_MIN_Z..=simulation::BRIDGE_WALKWAY_MAX_Z)
+                        .contains(&z),
+                    "resident {} strayed outside bridge walkway corridor at {:?} (t = {:.2}s)",
+                    resident.id,
+                    resident.position,
+                    sim.sim_seconds
+                );
+                assert!(
+                    sim.bridge.progress() <= 0.10,
+                    "resident {} entered raised drawbridge gap (progress = {:.2}) at {:?} (t = {:.2}s)",
+                    resident.id,
+                    sim.bridge.progress(),
+                    resident.position,
+                    sim.sim_seconds
+                );
                 observed_bridge_crossing = true;
+            } else if x < simulation::BRIDGE_ENTRY_X {
+                assert!(
+                    (simulation::BRIDGE_WALKWAY_MIN_Z..=simulation::BRIDGE_WALKWAY_MAX_Z)
+                        .contains(&z),
+                    "resident {} cut diagonally across bridge ramp at {:?} (t = {:.2}s)",
+                    resident.id,
+                    resident.position,
+                    sim.sim_seconds
+                );
+            } else {
+                assert!(
+                    crate::world::is_on_dry_land(resident.position.x, resident.position.z),
+                    "resident {} stepped off dry land into harbor water at {:?} (t = {:.2}s)",
+                    resident.id,
+                    resident.position,
+                    sim.sim_seconds
+                );
             }
             if sim.bridge.policy() == OffMeshLinkPolicy::Closed
                 && simulation::crosses_channel(resident.origin, resident.destination)
-                && (20.0..=26.5).contains(&x)
+                && (23.5..=29.2).contains(&x)
                 && (1.5..=5.6).contains(&z)
             {
                 observed_bridge_queue = true;
@@ -931,6 +974,7 @@ fn storm_surge_floods_lower_piers_without_submerging_land() {
     let calm_water = crate::world::water_level(0.0);
     let storm_water = crate::world::water_level(1.0);
     let max_wave_amplitude = crate::world::wave_amplitude(1.0);
+    let max_crest = crate::world::max_water_crest_y();
     assert!(
         calm_water < crate::world::LOWER_PIER_Y,
         "calm tide ({calm_water}) must leave lower wooden piers dry ({})",
@@ -948,6 +992,106 @@ fn storm_surge_floods_lower_piers_without_submerging_land() {
         max_wave_amplitude,
         crate::world::LAND
     );
+    for &(surface, elevation) in crate::world::dry_land_elevations() {
+        assert!(
+            elevation >= max_crest + crate::world::DRY_QUAY_CLEARANCE_MIN,
+            "dry surface {surface} ({elevation:.3} m) lacks {:.2} m clearance above peak crest ({max_crest:.3} m)",
+            crate::world::DRY_QUAY_CLEARANCE_MIN
+        );
+    }
+    let mut peak_water = WaterPreset3d::CoastalHarbor.water();
+    peak_water.wave_amplitude = max_wave_amplitude;
+    let peak_sampler = crate::world::harbor_water_sampler(&peak_water, 1.0);
+    assert!(
+        peak_sampler.max_crest_height() + crate::world::DRY_QUAY_CLEARANCE_MIN
+            <= crate::world::LAND + 1e-4,
+        "sampler peak crest ({:.3} m) must stay strictly below dry quay ({:.3} m)",
+        peak_sampler.max_crest_height(),
+        crate::world::LAND
+    );
     assert!(crate::world::BRIDGE_Y > crate::world::LAND);
     assert!(crate::world::RAIL_SPLINE_Y > crate::world::BRIDGE_Y);
+}
+
+#[test]
+fn buoyant_vessels_reflection_rig_and_camera_tour_stay_coherent() {
+    let mut world = level();
+    let handles = *world.resource::<crate::world::TideportWorld>();
+    let visuals = *world.resource::<crate::scene_visuals::SceneVisuals>();
+
+    let rig = world
+        .get::<WaterPlanarReflectionRig3d>(handles.reflection_rig)
+        .expect("planar reflection rig");
+    assert_eq!(
+        rig.refresh_policy(),
+        PlanarReflectionRefreshPolicy::EveryNFrames(2)
+    );
+    assert!((rig.plane_origin.y - crate::world::SEA_LEVEL).abs() < 1e-5);
+
+    let calm_boat_y = world
+        .get::<Transform3d>(visuals.moored_boats[1].entity)
+        .unwrap()
+        .translation
+        .y;
+    let calm_buoy_y = world
+        .get::<Transform3d>(visuals.channel_buoys[1].entity)
+        .unwrap()
+        .translation
+        .y;
+
+    {
+        let mut sim = world.resource_mut::<TideportSimulation>();
+        sim.sim_seconds = 540.0;
+        sim.tide_height = 540.0 / 720.0;
+    }
+    crate::world::update_weather(&mut world, 540.0);
+    crate::scene_visuals::sync(&mut world);
+
+    let rig_after = world
+        .get::<WaterPlanarReflectionRig3d>(handles.reflection_rig)
+        .unwrap();
+    assert!((rig_after.plane_origin.y - crate::world::water_level(0.75)).abs() < 1e-4);
+
+    let surge_boat = world
+        .get::<Transform3d>(visuals.moored_boats[1].entity)
+        .unwrap();
+    let surge_buoy = world
+        .get::<Transform3d>(visuals.channel_buoys[1].entity)
+        .unwrap();
+    assert!(
+        surge_boat.translation.y > calm_boat_y + 0.8,
+        "moored boat should rise with storm surge: calm={calm_boat_y}, surge={}",
+        surge_boat.translation.y
+    );
+    assert!(
+        surge_buoy.translation.y > calm_buoy_y + 0.8,
+        "channel buoy should rise with storm surge: calm={calm_buoy_y}, surge={}",
+        surge_buoy.translation.y
+    );
+    assert!(surge_boat.rotation.is_normalized() && surge_buoy.rotation.is_normalized());
+
+    // All four camera presets must have distinct viewpoints and non-empty tour captions.
+    let mut positions = Vec::new();
+    for preset in 1_u8..=4 {
+        let (title, subtitle) = crate::hud::camera_tour_copy(preset);
+        assert!(!title.is_empty() && !subtitle.is_empty());
+        world.resource_mut::<TideportSimulation>().camera_preset = preset;
+        crate::scene_visuals::update_camera(&mut world);
+        let pose = *world.get::<Transform3d>(handles.camera).unwrap();
+        assert!(pose.translation.is_finite());
+        assert!(pose.translation.y > crate::world::max_water_crest_y());
+        positions.push(pose.translation);
+    }
+    for i in 0..positions.len() {
+        for j in (i + 1)..positions.len() {
+            assert!(
+                positions[i].distance(positions[j]) > 5.0,
+                "camera presets {} and {} overlap: {:?} vs {:?}",
+                i + 1,
+                j + 1,
+                positions[i],
+                positions[j]
+            );
+        }
+    }
 }

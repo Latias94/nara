@@ -10,6 +10,7 @@ pub use surface::{WaterSurfaceError, WaterSurfaceHook, WaterSurfaceParams3d};
 mod sampling_tests;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
@@ -24,7 +25,7 @@ use nara_render_3d::{
     WorldHydrologyFieldMetadata,
 };
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget,
+    ExtractedView, RenderFramePacket, RenderImage2d, RenderPresentationStamp, RenderTarget,
     gpu::{GpuAllocationId, WgpuRenderError},
 };
 use nara_render_data::world3d::{Gerstner, ocean_time, wave_speed};
@@ -44,15 +45,17 @@ use self::{
         wake_affects_surface,
     },
     gpu::{GridKey, WaterBindings, WaterGpu, WaterUploadLayout},
-    reflection::PlanarReflection,
+    reflection::{CachedReflectionOutput, PlanarReflection, ReflectionHistoryCache},
 };
 
+pub use crate::water_presets::{WaterPreset3d, WaterSurfaceSample3d, WaterSurfaceSampler3d};
 use crate::{OceanSpectrumConfig, River3d, Water3d, WaterPhase3d};
 pub(crate) use reflection::install_planar_reflection_extraction;
 pub use reflection::{
     AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
-    PlanarReflectionGuard, PlanarReflectionView3d, WaterPlanarReflection,
-    WaterPlanarReflectionRig3d, WaterPlanarReflections, plan_planar_reflection_view,
+    PlanarReflectionGuard, PlanarReflectionRefreshPolicy, PlanarReflectionView3d,
+    WaterPlanarReflection, WaterPlanarReflectionRig3d, WaterPlanarReflections,
+    plan_planar_reflection_view,
 };
 
 const CLIPMAP_RINGS: u32 = 10;
@@ -191,6 +194,12 @@ struct PendingWater {
     time: f32,
 }
 
+struct StagedReflection {
+    target: (RenderTarget, RenderPresentationStamp),
+    image: Handle<RenderImage2d>,
+    output: CachedReflectionOutput,
+}
+
 /// Composites water with the opaque scene's color and single-sample reverse-Z depth snapshots.
 #[derive(Default)]
 pub struct WaterFeature3d {
@@ -200,6 +209,8 @@ pub struct WaterFeature3d {
     foam_poses: Vec<FoamPose>,
     visible: HashMap<nara_render_core::RenderViewId, VisibleWater>,
     reflections: HashMap<Entity, (Handle<RenderImage2d>, PlanarReflection)>,
+    reflection_history: Option<Arc<Mutex<ReflectionHistoryCache>>>,
+    staged_reflections: Vec<StagedReflection>,
     elapsed: f64,
     phase: WaterPhase3d,
     river_query: Option<QueryState<(Entity, &'static River3d)>>,
@@ -296,11 +307,29 @@ impl RenderFeature3d for WaterFeature3d {
         if let Some(gpu) = &mut self.gpu {
             gpu.finish_target(frame, submitted);
         }
+        let target = (frame.target().logical_id(), frame.presentation_stamp());
+        let mut index = 0;
+        while index < self.staged_reflections.len() {
+            if self.staged_reflections[index].target == target {
+                let staged = self.staged_reflections.swap_remove(index);
+                if submitted && let Some(history) = &self.reflection_history {
+                    history
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .store_gpu(staged.image, staged.output);
+                }
+            } else {
+                index += 1;
+            }
+        }
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
         self.draws.clear();
         self.lighting = None;
+        if !submitted {
+            self.staged_reflections.clear();
+        }
         if let Some(gpu) = &mut self.gpu {
             gpu.finish_frame(submitted);
         }
@@ -504,6 +533,7 @@ impl RenderFeature3d for WaterFeature3d {
         if self.world_id != Some(world.id()) {
             self.phase = WaterPhase3d::default();
             self.elapsed = 0.0;
+            self.staged_reflections.clear();
         }
         if let Some(phase) = world.get_resource::<WaterPhase3d>() {
             self.phase = *phase;
@@ -523,6 +553,9 @@ impl RenderFeature3d for WaterFeature3d {
         }
         self.world_id = Some(world.id());
         self.reflections.clear();
+        self.reflection_history = world
+            .get_resource::<WaterPlanarReflections>()
+            .map(WaterPlanarReflections::history_handle);
         if let Some(reflections) = world.get_resource::<WaterPlanarReflections>() {
             for ExtractedWater { surface, .. } in &self.surfaces {
                 if let Some(&WaterPlanarReflection(handle)) =
@@ -592,6 +625,7 @@ impl RenderFeature3d for WaterFeature3d {
         let seconds = (view.temporal.time_seconds % 2048.0) as f32;
         let delta = view.temporal.delta_seconds.clamp(0.0, 3_600.0);
         let packet = gpu.frame_packet();
+        let target_key = (packet.target().logical_id(), packet.presentation_stamp());
         let Some(visible) = self.visible.get(&view.view.id) else {
             return Ok(());
         };
@@ -600,6 +634,8 @@ impl RenderFeature3d for WaterFeature3d {
             let is_river = *is_river;
             let foam_pose = self.foam_poses[index];
             let water = surface.component;
+            let mut retain_reflection = None;
+            let mut stage_reflection = None;
             let reflection = self
                 .reflections
                 .get(&surface.entity)
@@ -610,8 +646,40 @@ impl RenderFeature3d for WaterFeature3d {
                 .and_then(|(handle, reflection)| {
                     let (output, exposure) =
                         reflection.sample(packet, *handle, view.view.id, gpu.device())?;
-                    Some((output.native_view()?, exposure, output.allocation_id()))
+                    if reflection.retains_published_output() {
+                        retain_reflection = Some(output.clone());
+                    }
+                    if reflection.caches_history() {
+                        stage_reflection = Some((
+                            *handle,
+                            CachedReflectionOutput::new(
+                                gpu.device().clone(),
+                                output.clone(),
+                                exposure,
+                            ),
+                        ));
+                    }
+                    Some((
+                        output.native_view()?.clone(),
+                        exposure,
+                        output.allocation_id(),
+                    ))
                 });
+            if let Some(output) = retain_reflection {
+                gpu.retain_for_submission(output);
+            }
+            if let Some((handle, cached)) = stage_reflection
+                && !self
+                    .staged_reflections
+                    .iter()
+                    .any(|staged| staged.target == target_key && staged.image == handle)
+            {
+                self.staged_reflections.push(StagedReflection {
+                    target: target_key,
+                    image: handle,
+                    output: cached,
+                });
+            }
             let grid = GridKey::new(water);
             let (elapsed, wind) = water.environment_inputs(self.environment, self.elapsed);
             let time = ocean_time(wave_speed(&water), elapsed);
@@ -817,7 +885,7 @@ impl RenderFeature3d for WaterFeature3d {
                 absolute_foam_region,
                 foam_pose,
                 wakes,
-                reflection: reflection.map(|(view, _, residency)| (view.clone(), residency)),
+                reflection: reflection.map(|(view, _, residency)| (view, residency)),
                 spectrum,
                 time,
             });
@@ -1022,6 +1090,13 @@ impl RenderFeature3d for WaterFeature3d {
         self.draws.clear();
         self.pending.clear();
         self.reflections.clear();
+        self.staged_reflections.clear();
+        if let Some(history) = &self.reflection_history {
+            history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
         self.gpu = None;
         self.lighting = None;
     }

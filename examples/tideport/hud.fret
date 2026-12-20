@@ -8,7 +8,8 @@ extern readonly ferry: String = "tideport.ferry"
 extern readonly residents: String = "tideport.residents"
 extern readonly lod: String = "tideport.lod"
 extern readonly lod_legend: String = "tideport.lod_legend"
-extern readonly camera_focus: String = "tideport.camera_focus"
+extern readonly camera_title: String = "tideport.camera_title"
+extern readonly camera_subtitle: String = "tideport.camera_subtitle"
 extern readonly time_scale: String = "tideport.time_scale"
 extern readonly music: String = "tideport.music"
 extern readonly controls: String = "tideport.controls"
@@ -16,14 +17,14 @@ extern readonly controls: String = "tideport.controls"
 action bridge_toggle() = "tideport.bridge_toggle"
 action camera_overview() = "tideport.camera_overview"
 action camera_bridge() = "tideport.camera_bridge"
-action camera_train() = "tideport.camera_train"
-action camera_resident() = "tideport.camera_resident"
+action camera_quay() = "tideport.camera_quay"
+action camera_vessels() = "tideport.camera_vessels"
 action speed_down() = "tideport.speed_down"
 action speed_up() = "tideport.speed_up"
 
 skin Panel {
     margin: 16px
-    w: 446px
+    w: 500px
     pad: 14px
     gap: 5px
     bg: #101c27e8
@@ -58,7 +59,8 @@ export component TideportHud() {
             text(countdown, color: #f3c876, font_size: 17px, font_weight: 700, hit: .none)
             text(time_scale, color: #8be0f0, font_size: 13px, font_weight: 700, hit: .none)
         }
-        text(camera_focus, color: #f7d996, font_size: 12px, font_weight: 700, hit: .none)
+        text(camera_title, color: #f7d996, font_size: 13px, font_weight: 700, hit: .none)
+        text(camera_subtitle, color: #c8e5ee, font_size: 11px, hit: .none)
         frame(w: 100%, h: 1px, bg: #365666)
         Label(value: tide)
         Label(value: bridge)
@@ -80,13 +82,13 @@ export component TideportHud() {
                 on click => emit camera_bridge()
                 text("2 Bridge", color: #edf6f4, font_size: 12px, hit: .none)
             }
-            button(key: "train_view", skin: Button, w: 68px, h: 25px) {
-                on click => emit camera_train()
-                text("3 Train", color: #edf6f4, font_size: 12px, hit: .none)
+            button(key: "quay_view", skin: Button, w: 72px, h: 25px) {
+                on click => emit camera_quay()
+                text("3 Quay", color: #edf6f4, font_size: 12px, hit: .none)
             }
-            button(key: "resident_view", skin: Button, w: 90px, h: 25px) {
-                on click => emit camera_resident()
-                text("4 Sim-LOD", color: #edf6f4, font_size: 12px, hit: .none)
+            button(key: "vessels_view", skin: Button, w: 90px, h: 25px) {
+                on click => emit camera_vessels()
+                text("4 Vessels", color: #edf6f4, font_size: 12px, hit: .none)
             }
         }
         row(gap: 6px, align: .center) {

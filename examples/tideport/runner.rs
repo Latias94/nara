@@ -58,21 +58,28 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     runner.renderer_mut().set_idle_texture_budget_bytes(
         raster_bytes.max(nara::render_wgpu::TextureCache::DEFAULT_IDLE_BUDGET_BYTES),
     );
-    // Warm each camera and weather combination within the initial 16 submissions.
+    // Warm every camera preset and weather combination within the initial 16 submissions.
     runner.runtime_mut().apply_command(|world: &mut World| {
         set_capture_state(world, true, 2);
     })?;
-    runner.step_frames(4, FixedTime::DEFAULT_TIMESTEP)?;
+    runner.step_frames(3, FixedTime::DEFAULT_TIMESTEP)?;
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        set_capture_state(world, false, 3);
+    })?;
+    runner.step_frames(3, FixedTime::DEFAULT_TIMESTEP)?;
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        set_capture_state(world, false, 4);
+    })?;
+    runner.step_frames(3, FixedTime::DEFAULT_TIMESTEP)?;
     runner.runtime_mut().apply_command(|world: &mut World| {
         set_capture_state(world, true, 1);
     })?;
-    runner.step_frames(4, FixedTime::DEFAULT_TIMESTEP)?;
+    runner.step_frames(3, FixedTime::DEFAULT_TIMESTEP)?;
     runner.runtime_mut().apply_command(|world: &mut World| {
         set_capture_state(world, false, 1);
     })?;
-    // The first two presets consumed eight of the sixteen warmup submissions.
-    // Preserve the original sixteen overview steps and measure only the last eight.
-    runner.step_frames(WARMUP_FRAMES - 8, FixedTime::DEFAULT_TIMESTEP)?;
+    // Finish the remaining warmup submissions on overview before steady-state measurement.
+    runner.step_frames(WARMUP_FRAMES - 12, FixedTime::DEFAULT_TIMESTEP)?;
     let mut samples = Samples::default();
     let overview = samples.steps(&mut runner, 8, FixedTime::DEFAULT_TIMESTEP)?;
     let overview_pixels = runner.readback_primary(&overview)?;
@@ -105,8 +112,25 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
     let harbor = samples.steps(&mut runner, 8, FixedTime::DEFAULT_TIMESTEP)?;
     let pixels = runner.readback_primary(&harbor)?;
     save_capture(out_dir, "harbor_closeup.png", &pixels)?;
+    drop(harbor);
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        set_capture_state_at(world, 380.0, false, 3);
+    })?;
+    let shoreline = samples.steps(&mut runner, 8, FixedTime::DEFAULT_TIMESTEP)?;
+    let shoreline_pixels = runner.readback_primary(&shoreline)?;
+    save_capture(out_dir, "shoreline_quay.png", &shoreline_pixels)?;
+    drop(shoreline);
+    runner.runtime_mut().apply_command(|world: &mut World| {
+        world
+            .resource_mut::<simulation::TideportSimulation>()
+            .camera_preset = 4;
+        crate::scene_visuals::update_camera(world);
+    })?;
+    let vessels = samples.steps(&mut runner, 8, FixedTime::DEFAULT_TIMESTEP)?;
+    let vessels_pixels = runner.readback_primary(&vessels)?;
+    save_capture(out_dir, "harbor_vessels.png", &vessels_pixels)?;
     println!(
-        "Verified deterministic 512-resident round trip, Sim-LOD migration, three readbacks, and steady-state zero new buffers/textures/pipelines"
+        "Verified deterministic 512-resident round trip, Sim-LOD migration, five readbacks, and steady-state zero new buffers/textures/pipelines"
     );
     let timing = runner.timing_summary();
     println!("{timing}");
@@ -129,10 +153,14 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
 
 fn set_capture_state(world: &mut World, raised: bool, preset: u8) {
     let seconds = if raised { 555.0 } else { 0.0 };
+    set_capture_state_at(world, seconds, raised, preset);
+}
+
+fn set_capture_state_at(world: &mut World, seconds: f32, raised: bool, preset: u8) {
     {
         let mut simulation = world.resource_mut::<simulation::TideportSimulation>();
         simulation.sim_seconds = seconds;
-        simulation.tide_height = seconds / 720.0;
+        simulation.tide_height = (seconds / 720.0).clamp(0.0, 1.0);
         simulation.bridge.target_closed = raised;
         simulation
             .bridge

@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::Handle;
 use nara_core::{Color, Mat4, Vec3, Vec4, ViewMapping3d, ViewportRect};
 use nara_ecs::{
-    CachedQuery, Component, Entity, IntoScheduleConfigs, Query, QueryState, Res, Resource, World,
+    CachedQuery, Component, Entity, IntoScheduleConfigs, Query, QueryState, Res, ResMut, Resource,
+    World,
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
 };
 use nara_render_3d::{
@@ -38,6 +39,38 @@ pub struct WaterPlanarReflection(pub Handle<RenderImage2d>);
 #[derive(Clone, Copy, Debug, Default, Component)]
 pub struct AlwaysRenderPlanarReflection;
 
+/// Controls how often a managed [`WaterPlanarReflectionRig3d`] re-renders its
+/// mirrored HDR reflection producer view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlanarReflectionRefreshPolicy {
+    /// Render the planar reflection producer every frame (default).
+    #[default]
+    EveryFrame,
+    /// Re-render the planar reflection producer every `interval` frames (`>= 1`) and
+    /// reuse the last published HDR reflection image on skipped frames.
+    /// Automatically forces an immediate refresh on resize, reflection plane change,
+    /// camera cut / large camera jump, target/device reset, or missing history.
+    EveryNFrames(u32),
+}
+
+impl PlanarReflectionRefreshPolicy {
+    /// Returns the effective refresh cadence in frames (`>= 1`).
+    /// `EveryFrame`, `EveryNFrames(0)`, and `EveryNFrames(1)` all return `1`.
+    #[must_use]
+    pub const fn effective_interval(self) -> u32 {
+        match self {
+            Self::EveryFrame => 1,
+            Self::EveryNFrames(interval) => {
+                if interval <= 1 {
+                    1
+                } else {
+                    interval
+                }
+            }
+        }
+    }
+}
+
 /// Marks an auxiliary camera at reflection depth one.
 #[derive(Clone, Copy, Debug, Default, Component)]
 pub struct PlanarReflectionGuard;
@@ -62,17 +95,27 @@ impl OwnedPlanarReflectionCamera {
 struct RigLease {
     camera: Entity,
     handles: usize,
+    refresh_policy: PlanarReflectionRefreshPolicy,
 }
 
-type RigLeases = HashMap<(Handle<RenderImage2d>, RenderViewId), RigLease>;
-fn rig_leases() -> MutexGuard<'static, RigLeases> {
-    static LEASES: LazyLock<Mutex<RigLeases>> = LazyLock::new(Mutex::default);
-    LEASES.lock().unwrap_or_else(PoisonError::into_inner)
+#[derive(Default)]
+struct RigRegistry {
+    leases: HashMap<(Handle<RenderImage2d>, RenderViewId), RigLease>,
+    literal_policies:
+        HashMap<(Handle<RenderImage2d>, RenderViewId), (PlanarReflectionRefreshPolicy, usize)>,
+}
+
+fn rig_registry() -> MutexGuard<'static, RigRegistry> {
+    static REGISTRY: LazyLock<Mutex<RigRegistry>> = LazyLock::new(Mutex::default);
+    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for OwnedPlanarReflectionCamera {
     fn drop(&mut self) {
-        rig_leases().remove(&(self.image, self.view_id));
+        let mut registry = rig_registry();
+        let key = (self.image, self.view_id);
+        registry.leases.remove(&key);
+        registry.literal_policies.remove(&key);
     }
 }
 
@@ -105,10 +148,14 @@ pub struct WaterPlanarReflectionRig3d {
 
 impl Clone for WaterPlanarReflectionRig3d {
     fn clone(&self) -> Self {
-        if let Some(lease) = rig_leases().get_mut(&(self.target.image(), self.view_id))
+        let mut registry = rig_registry();
+        let key = (self.target.image(), self.view_id);
+        if let Some(lease) = registry.leases.get_mut(&key)
             && lease.camera == self.camera_entity
         {
             lease.handles += 1;
+        } else if let Some((_, handles)) = registry.literal_policies.get_mut(&key) {
+            *handles += 1;
         }
         Self {
             plane_origin: self.plane_origin,
@@ -123,10 +170,17 @@ impl Clone for WaterPlanarReflectionRig3d {
 
 impl Drop for WaterPlanarReflectionRig3d {
     fn drop(&mut self) {
-        if let Some(lease) = rig_leases().get_mut(&(self.target.image(), self.view_id))
+        let mut registry = rig_registry();
+        let key = (self.target.image(), self.view_id);
+        if let Some(lease) = registry.leases.get_mut(&key)
             && lease.camera == self.camera_entity
         {
             lease.handles = lease.handles.saturating_sub(1);
+        } else if let Some((_, handles)) = registry.literal_policies.get_mut(&key) {
+            *handles = handles.saturating_sub(1);
+            if *handles == 0 {
+                registry.literal_policies.remove(&key);
+            }
         }
     }
 }
@@ -338,11 +392,12 @@ impl WaterPlanarReflectionRig3d {
                 },
             ))
             .id();
-        rig_leases().insert(
+        rig_registry().leases.insert(
             (image, view_id),
             RigLease {
                 camera: camera_entity,
                 handles: 1,
+                refresh_policy: PlanarReflectionRefreshPolicy::EveryFrame,
             },
         );
         Ok(Self {
@@ -353,6 +408,51 @@ impl WaterPlanarReflectionRig3d {
             camera_entity,
             view_id,
         })
+    }
+
+    /// Configures how often this managed rig re-renders its planar reflection producer.
+    /// Defaults to [`PlanarReflectionRefreshPolicy::EveryFrame`].
+    #[must_use]
+    pub fn with_refresh_policy(mut self, policy: PlanarReflectionRefreshPolicy) -> Self {
+        self.set_refresh_policy(policy);
+        self
+    }
+
+    /// Updates how often this managed rig re-renders its planar reflection producer.
+    pub fn set_refresh_policy(&mut self, policy: PlanarReflectionRefreshPolicy) {
+        let mut registry = rig_registry();
+        let key = (self.target.image(), self.view_id);
+        if let Some(lease) = registry.leases.get_mut(&key)
+            && lease.camera == self.camera_entity
+        {
+            lease.refresh_policy = policy;
+        } else if policy == PlanarReflectionRefreshPolicy::EveryFrame {
+            registry.literal_policies.remove(&key);
+        } else {
+            registry
+                .literal_policies
+                .entry(key)
+                .and_modify(|(existing, _)| *existing = policy)
+                .or_insert((policy, 1));
+        }
+    }
+
+    /// Returns the configured planar reflection refresh policy.
+    #[must_use]
+    pub fn refresh_policy(&self) -> PlanarReflectionRefreshPolicy {
+        let registry = rig_registry();
+        let key = (self.target.image(), self.view_id);
+        if let Some(lease) = registry.leases.get(&key)
+            && lease.camera == self.camera_entity
+        {
+            return lease.refresh_policy;
+        }
+        registry
+            .literal_policies
+            .get(&key)
+            .map_or(PlanarReflectionRefreshPolicy::EveryFrame, |(policy, _)| {
+                *policy
+            })
     }
 
     /// Configures a receiver. Insert the returned binding on the water entity to exclude it
@@ -394,6 +494,7 @@ impl WaterPlanarReflectionRig3d {
             &'static Water3d,
             &'static WaterPlanarReflection,
         )>,
+        cache_history: bool,
     ) -> Result<PlanarReflectionView3d, PlanarReflectionError> {
         let plan = self.configure_producer_camera_with(world, main, Some(bindings_query))?;
         world.resource_mut::<WaterPlanarReflections>().0.insert(
@@ -401,6 +502,7 @@ impl WaterPlanarReflectionRig3d {
             PlanarReflection::Extracted {
                 consumer: main.id,
                 exposure: plan.exposure_ev.exp2(),
+                cache_history,
             },
         );
         Ok(plan)
@@ -552,6 +654,144 @@ type ReflectionReceiverQuery = (
     Option<&'static InheritedVisibility>,
 );
 
+const PLANE_ORIGIN_TOLERANCE_SQ: f32 = 1e-6;
+const PLANE_NORMAL_MIN_DOT: f32 = 0.9999;
+const CAMERA_JUMP_DISTANCE_SQ: f32 = 1.5 * 1.5;
+const CAMERA_JUMP_MIN_COS: f32 = 0.965_925_8; // cos(15 deg)
+const PROJECTION_DIFF_TOLERANCE: f32 = 0.05;
+const EXPOSURE_EV_TOLERANCE: f32 = 0.25;
+
+#[derive(Clone, Copy, Debug)]
+struct ReflectionCadenceSnapshot {
+    consumer_camera: Entity,
+    consumer_view: RenderViewId,
+    consumer_target: RenderTarget,
+    extent: Extent2d,
+    plane_origin: Vec3,
+    plane_normal: Vec3,
+    reflection_layer_exclude: RenderLayers,
+    main_layers: RenderLayers,
+    camera_eye: Vec3,
+    camera_forward: Vec3,
+    camera_up: Vec3,
+    projection: Mat4,
+    exposure_ev: f32,
+    geometry_cut_revision: Option<u64>,
+    lighting_cut_revision: Option<u64>,
+}
+
+impl ReflectionCadenceSnapshot {
+    fn matches_without_invalidation(self, previous: Self) -> bool {
+        if self.consumer_camera != previous.consumer_camera
+            || self.consumer_view != previous.consumer_view
+            || self.consumer_target != previous.consumer_target
+            || self.extent != previous.extent
+            || self.reflection_layer_exclude != previous.reflection_layer_exclude
+            || self.main_layers != previous.main_layers
+            || self.geometry_cut_revision != previous.geometry_cut_revision
+            || self.lighting_cut_revision != previous.lighting_cut_revision
+        {
+            return false;
+        }
+        let plane_delta_sq = (self.plane_origin - previous.plane_origin).length_squared();
+        if !plane_delta_sq.is_finite() || plane_delta_sq > PLANE_ORIGIN_TOLERANCE_SQ {
+            return false;
+        }
+        if self.plane_normal.dot(previous.plane_normal) < PLANE_NORMAL_MIN_DOT {
+            return false;
+        }
+        let eye_delta_sq = (self.camera_eye - previous.camera_eye).length_squared();
+        if !eye_delta_sq.is_finite() || eye_delta_sq > CAMERA_JUMP_DISTANCE_SQ {
+            return false;
+        }
+        if self.camera_forward.dot(previous.camera_forward) < CAMERA_JUMP_MIN_COS
+            || self.camera_up.dot(previous.camera_up) < CAMERA_JUMP_MIN_COS
+        {
+            return false;
+        }
+        if (self.exposure_ev - previous.exposure_ev).abs() > EXPOSURE_EV_TOLERANCE {
+            return false;
+        }
+        let current_cols = self.projection.to_cols_array();
+        let prev_cols = previous.projection.to_cols_array();
+        current_cols
+            .into_iter()
+            .zip(prev_cols)
+            .all(|(a, b)| (a - b).abs() <= PROJECTION_DIFF_TOLERANCE)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReflectionCadenceState {
+    snapshot: ReflectionCadenceSnapshot,
+    skipped_frames: u32,
+}
+
+impl ReflectionCadenceState {
+    fn can_skip(self, current: ReflectionCadenceSnapshot, interval: u32) -> bool {
+        interval > 1
+            && self.skipped_frames.saturating_add(1) < interval
+            && current.matches_without_invalidation(self.snapshot)
+    }
+}
+
+fn capture_cadence_snapshot(
+    world: &World,
+    main: &ExtractedView,
+    rig: &WaterPlanarReflectionRig3d,
+) -> Option<ReflectionCadenceSnapshot> {
+    let mapping = main.mapping_3d()?;
+    let camera_eye = mapping.camera_world_position()?;
+    let basis = mapping.world_to_view_normal_matrix()?.transpose();
+    let projection = mapping.view_to_clip_matrix()?;
+    let plane_normal = rig.plane_normal.try_normalize()?;
+    let camera_forward = (-basis.z_axis).try_normalize()?;
+    let camera_up = basis.y_axis.try_normalize()?;
+    let main_camera = world
+        .get::<Camera3d>(main.camera_entity)
+        .copied()
+        .unwrap_or_default();
+    let main_layers = world
+        .get::<RenderLayers>(main.camera_entity)
+        .copied()
+        .unwrap_or_default();
+    let exposure_ev = if main_camera.exposure.is_finite() {
+        main_camera.exposure.clamp(-32.0, 32.0)
+    } else {
+        0.0
+    };
+    let geometry_cut_revision = main_camera
+        .history_cut
+        .into_iter()
+        .chain(world.get::<CameraCut3d>(main.camera_entity).copied())
+        .map(CameraCut3d::revision)
+        .max();
+    let lighting_cut_revision = world
+        .get::<CameraLightingCut3d>(main.camera_entity)
+        .copied()
+        .map(CameraLightingCut3d::revision);
+    if !camera_eye.is_finite() || !rig.plane_origin.is_finite() || !projection.is_finite() {
+        return None;
+    }
+    Some(ReflectionCadenceSnapshot {
+        consumer_camera: main.camera_entity,
+        consumer_view: main.id,
+        consumer_target: main.target,
+        extent: rig.target.extent(),
+        plane_origin: rig.plane_origin,
+        plane_normal,
+        reflection_layer_exclude: rig.reflection_layer_exclude,
+        main_layers,
+        camera_eye,
+        camera_forward,
+        camera_up,
+        projection,
+        exposure_ev,
+        geometry_cut_revision,
+        lighting_cut_revision,
+    })
+}
+
 #[derive(Default, Resource)]
 struct ManagedPlanarReflections {
     rigs_query: CachedQuery<(Entity, &'static WaterPlanarReflectionRig3d)>,
@@ -563,6 +803,7 @@ struct ManagedPlanarReflections {
     bindings_query: CachedQuery<(Entity, &'static Water3d, &'static WaterPlanarReflection)>,
     active_consumers: HashMap<Handle<RenderImage2d>, RenderTarget>,
     owned_cameras: HashMap<Handle<RenderImage2d>, Entity>,
+    cadence: HashMap<Handle<RenderImage2d>, ReflectionCadenceState>,
     rigs_scratch: Vec<(Entity, WaterPlanarReflectionRig3d)>,
     receivers: Vec<(Handle<RenderImage2d>, Surface<Water3d>)>,
     seen_images: HashSet<Handle<RenderImage2d>>,
@@ -589,9 +830,13 @@ pub(crate) fn install_planar_reflection_extraction(app: &mut App) -> Result<(), 
 fn rebase_planar_reflection_rigs(
     event: Res<WorldOriginRebaseEvent>,
     mut rigs: Query<&mut WaterPlanarReflectionRig3d, nara_ecs::Allow<nara_ecs::Disabled>>,
+    mut managed: Option<ResMut<ManagedPlanarReflections>>,
 ) {
     for mut rig in &mut rigs {
         rig.plane_origin -= event.delta;
+    }
+    if let Some(managed) = managed.as_deref_mut() {
+        managed.cadence.clear();
     }
 }
 
@@ -633,7 +878,8 @@ fn extract_planar_reflections(world: &mut World) {
     // Also discover owned cameras whose rig was dropped before its first successful extract.
     for (entity, owned) in managed.owned_cameras_query.iter(world) {
         if owned.managed
-            || rig_leases()
+            || rig_registry()
+                .leases
                 .get(&(owned.image, owned.view_id))
                 .is_some_and(|lease| lease.camera == entity && lease.handles == 0)
         {
@@ -710,6 +956,11 @@ fn extract_planar_reflections(world: &mut World) {
         }
     }
 
+    enum ExtractedRigOutcome {
+        Refreshed(PlanarReflectionView3d, Option<ReflectionCadenceSnapshot>),
+        Reused(PlanarReflection),
+    }
+
     managed.seen_images.clear();
     managed.seen_views.clear();
     managed.extra_views.clear();
@@ -721,7 +972,8 @@ fn extract_planar_reflections(world: &mut World) {
             continue;
         }
         let forced = world.get::<AlwaysRenderPlanarReflection>(*owner).is_some();
-        let mut planned = None;
+        let interval = rig.refresh_policy().effective_interval();
+        let mut outcome = None;
         for view in &three_d_views {
             if world
                 .get::<PlanarReflectionGuard>(view.camera_entity)
@@ -745,33 +997,84 @@ fn extract_planar_reflections(world: &mut World) {
             {
                 continue;
             }
-            if let Ok(plan) =
-                rig.prepare_extracted_reflection_view(world, view, &mut managed.bindings_query)
+            if plan_planar_reflection_view(world, view, rig).is_err() {
+                continue;
+            }
+            let snapshot = capture_cadence_snapshot(world, view, rig);
+            if interval > 1
+                && let Some(snapshot) = snapshot
+                && let Some(previous) = managed.cadence.get(&image)
+                && previous.can_skip(snapshot, interval)
+                && let Some(reused) = world
+                    .get_resource::<WaterPlanarReflections>()
+                    .and_then(|reflections| reflections.live_history(image, rig.target.extent()))
             {
-                planned = Some(plan);
+                outcome = Some(ExtractedRigOutcome::Reused(reused));
+                break;
+            }
+            if let Ok(plan) = rig.prepare_extracted_reflection_view(
+                world,
+                view,
+                &mut managed.bindings_query,
+                interval > 1,
+            ) {
+                outcome = Some(ExtractedRigOutcome::Refreshed(plan, snapshot));
                 break;
             }
         }
 
-        if let Some(plan) = planned {
-            let prev_consumer = managed.active_consumers.get(&image).copied();
-            let mut targets = world.get_resource_or_init::<RenderImageTargets>();
-            if let Some(prev) = prev_consumer
-                && prev != plan.dependency.consumer
-            {
-                targets.remove_dependency(RenderTargetDependency {
-                    producer: image,
-                    consumer: prev,
-                });
+        match outcome {
+            Some(ExtractedRigOutcome::Refreshed(plan, snapshot)) => {
+                let prev_consumer = managed.active_consumers.get(&image).copied();
+                let mut targets = world.get_resource_or_init::<RenderImageTargets>();
+                if let Some(prev) = prev_consumer
+                    && prev != plan.dependency.consumer
+                {
+                    targets.remove_dependency(RenderTargetDependency {
+                        producer: image,
+                        consumer: prev,
+                    });
+                }
+                targets.insert(plan.target);
+                targets.add_dependency(plan.dependency);
+                managed
+                    .active_consumers
+                    .insert(image, plan.dependency.consumer);
+                if interval > 1
+                    && let Some(snapshot) = snapshot
+                {
+                    managed.cadence.insert(
+                        image,
+                        ReflectionCadenceState {
+                            snapshot,
+                            skipped_frames: 0,
+                        },
+                    );
+                } else {
+                    managed.cadence.remove(&image);
+                }
+                managed.extra_views.push(plan.view);
             }
-            targets.insert(plan.target);
-            targets.add_dependency(plan.dependency);
-            managed
-                .active_consumers
-                .insert(image, plan.dependency.consumer);
-            managed.extra_views.push(plan.view);
-        } else {
-            retire_managed_reflection(world, &mut managed, image, false);
+            Some(ExtractedRigOutcome::Reused(reused)) => {
+                if let Some(state) = managed.cadence.get_mut(&image) {
+                    state.skipped_frames = state.skipped_frames.saturating_add(1);
+                }
+                if let Some(prev_consumer) = managed.active_consumers.remove(&image)
+                    && let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>()
+                {
+                    targets.remove_dependency(RenderTargetDependency {
+                        producer: image,
+                        consumer: prev_consumer,
+                    });
+                }
+                world
+                    .get_resource_or_init::<WaterPlanarReflections>()
+                    .0
+                    .insert(image, reused);
+            }
+            None => {
+                retire_managed_reflection(world, &mut managed, image, false);
+            }
         }
     }
 
@@ -789,6 +1092,7 @@ fn retire_managed_reflection(
     image: Handle<RenderImage2d>,
     permanent: bool,
 ) {
+    managed.cadence.remove(&image);
     if let Some(prev_consumer) = managed.active_consumers.remove(&image)
         && let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>()
     {
@@ -836,6 +1140,112 @@ impl EnvironmentInheritance<'_> {
 }
 
 #[derive(Clone)]
+pub(super) struct CachedReflectionOutput {
+    pub(super) device: wgpu::Device,
+    pub(super) output: WgpuImageOutput,
+    pub(super) extent: Extent2d,
+    pub(super) exposure: f32,
+}
+
+impl CachedReflectionOutput {
+    pub(super) fn new(device: wgpu::Device, output: WgpuImageOutput, exposure: f32) -> Self {
+        let extent = output.extent();
+        Self {
+            device,
+            output,
+            extent,
+            exposure: if exposure.is_normal() && exposure > 0.0 {
+                exposure
+            } else {
+                1.0
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ReflectionHistoryEntry {
+    Gpu(CachedReflectionOutput),
+    #[cfg(test)]
+    MockLive {
+        extent: Extent2d,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct ReflectionHistoryCache {
+    entries: HashMap<Handle<RenderImage2d>, ReflectionHistoryEntry>,
+}
+
+impl ReflectionHistoryCache {
+    pub(super) fn store_gpu(
+        &mut self,
+        image: Handle<RenderImage2d>,
+        cached: CachedReflectionOutput,
+    ) {
+        if cached.output.extent() == cached.extent
+            && cached
+                .output
+                .native_texture()
+                .is_some_and(|texture| texture.format() == WgpuImageOutput::HDR_FORMAT)
+        {
+            self.entries
+                .insert(image, ReflectionHistoryEntry::Gpu(cached));
+        } else {
+            self.entries.remove(&image);
+        }
+    }
+
+    pub(super) fn remove(&mut self, image: Handle<RenderImage2d>) {
+        self.entries.remove(&image);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_mock_live(&mut self, image: Handle<RenderImage2d>, extent: Extent2d) {
+        self.entries
+            .insert(image, ReflectionHistoryEntry::MockLive { extent });
+    }
+
+    fn live_reflection(
+        &mut self,
+        image: Handle<RenderImage2d>,
+        expected_extent: Extent2d,
+    ) -> Option<PlanarReflection> {
+        let valid = match self.entries.get(&image) {
+            Some(ReflectionHistoryEntry::Gpu(entry)) => {
+                entry.extent == expected_extent
+                    && entry.output.extent() == expected_extent
+                    && reflection_is_live(&entry.output)
+                    && entry
+                        .output
+                        .native_texture()
+                        .is_some_and(|texture| texture.format() == WgpuImageOutput::HDR_FORMAT)
+            }
+            #[cfg(test)]
+            Some(ReflectionHistoryEntry::MockLive { extent }) => *extent == expected_extent,
+            None => false,
+        };
+        if !valid {
+            self.entries.remove(&image);
+            return None;
+        }
+        match self.entries.get(&image)? {
+            ReflectionHistoryEntry::Gpu(entry) => Some(PlanarReflection::Published {
+                device: entry.device.clone(),
+                output: entry.output.clone(),
+                exposure: entry.exposure,
+            }),
+            #[cfg(test)]
+            ReflectionHistoryEntry::MockLive { .. } => Some(PlanarReflection::MockReused),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) enum PlanarReflection {
     Frame {
         consumer: RenderViewId,
@@ -846,12 +1256,15 @@ pub(super) enum PlanarReflection {
     Extracted {
         consumer: RenderViewId,
         exposure: f32,
+        cache_history: bool,
     },
     Published {
         device: wgpu::Device,
         output: WgpuImageOutput,
         exposure: f32,
     },
+    #[cfg(test)]
+    MockReused,
 }
 
 impl PlanarReflection {
@@ -873,9 +1286,9 @@ impl PlanarReflection {
             {
                 Some((packet.frame_image_output(image)?, *exposure))
             }
-            Self::Extracted { consumer, exposure } if *consumer == view => {
-                Some((packet.frame_image_output(image)?, *exposure))
-            }
+            Self::Extracted {
+                consumer, exposure, ..
+            } if *consumer == view => Some((packet.frame_image_output(image)?, *exposure)),
             Self::Published {
                 device,
                 output,
@@ -884,14 +1297,46 @@ impl PlanarReflection {
             _ => None,
         }
     }
+
+    pub(super) fn caches_history(&self) -> bool {
+        matches!(
+            self,
+            Self::Extracted {
+                cache_history: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn retains_published_output(&self) -> bool {
+        matches!(self, Self::Published { .. })
+    }
 }
 
 /// Planar reflection inputs registered by a rig or supplied explicitly by the game.
 /// Water uses its environment and local reflection probes when an input is unavailable.
 #[derive(Default, Resource)]
-pub struct WaterPlanarReflections(pub(super) HashMap<Handle<RenderImage2d>, PlanarReflection>);
+pub struct WaterPlanarReflections(
+    pub(super) HashMap<Handle<RenderImage2d>, PlanarReflection>,
+    pub(super) Arc<Mutex<ReflectionHistoryCache>>,
+);
 
 impl WaterPlanarReflections {
+    pub(super) fn history_handle(&self) -> Arc<Mutex<ReflectionHistoryCache>> {
+        Arc::clone(&self.1)
+    }
+
+    fn live_history(
+        &self,
+        image: Handle<RenderImage2d>,
+        expected_extent: Extent2d,
+    ) -> Option<PlanarReflection> {
+        self.1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .live_reflection(image, expected_extent)
+    }
+
     pub fn publish(
         &mut self,
         image: Handle<RenderImage2d>,
@@ -911,6 +1356,10 @@ impl WaterPlanarReflections {
         gpu: &GpuContext,
         producer_exposure: f32,
     ) -> Result<(), WgpuRenderError> {
+        self.1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(image);
         if output
             .producer()
             .is_none_or(|producer| producer.ticket().epoch != gpu.epoch())
@@ -935,9 +1384,15 @@ impl WaterPlanarReflections {
     }
 
     pub fn remove(&mut self, image: Handle<RenderImage2d>) -> Option<WgpuImageOutput> {
+        self.1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(image);
         match self.0.remove(&image)? {
             PlanarReflection::Published { output, .. } => Some(output),
             PlanarReflection::Frame { .. } | PlanarReflection::Extracted { .. } => None,
+            #[cfg(test)]
+            PlanarReflection::MockReused => None,
         }
     }
 }
