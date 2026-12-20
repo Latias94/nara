@@ -92,11 +92,16 @@ pub mod prelude {
     };
     #[cfg(feature = "sprites")]
     pub use crate::{
-        mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dError, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex},
+        mesh2d::{
+            CacheStats, CachedPolygon2d, CachedPolyline2d, Mesh2d, Mesh2dAsset, Mesh2dError,
+            Mesh2dMaterial, Mesh2dMaterialError, Mesh2dMaterialExtension, Mesh2dPlugin,
+            Mesh2dSource, Mesh2dVertex, PolylineJoin2d, PolylineStyle2d, WebGpuFallbackPolicy,
+        },
         particles::{
-            EmissionShape2d, ParticleClock2d, ParticleColorRamp2d, ParticleColorStop2d,
+            EmissionShape2d, Particle2dLimits, Particle2dPreview, Particle2dPreviewBudgetReport,
+            Particle2dTier, ParticleClock2d, ParticleColorRamp2d, ParticleColorStop2d,
             ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d, ParticlePlugin,
-            ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d,
+            ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d, evaluate_particle2d_budget,
         },
         sprite::{NineSlice, Sprite, SpriteScaleMode},
     };

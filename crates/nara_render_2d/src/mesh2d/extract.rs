@@ -12,7 +12,7 @@ use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 use crate::sprite_render::{NormalMapState, PreparedTexture2d, subtrees::SubtreeAssets};
 
 use super::{
-    Mesh2d, Mesh2dAsset,
+    Mesh2d, Mesh2dAsset, Mesh2dMaterial,
     skin::{SkinError, SkinPalette, SkinScene},
 };
 
@@ -23,6 +23,7 @@ pub(crate) struct ExtractedMeshes2d(pub(crate) Vec<ExtractedMesh2d>);
 pub(crate) struct ExtractedMesh2d {
     pub(crate) entity: Entity,
     pub(crate) instance: Mesh2d,
+    pub(crate) material: Option<Mesh2dMaterial>,
     pub(crate) geometry: Mesh2dAsset,
     pub(crate) revision: AssetSlotRevision,
     pub(crate) image: Option<PreparedTexture2d>,
@@ -54,6 +55,7 @@ type MeshInstances<'w, 's> = Query<
         Has<Unlit2d>,
         Has<Pickable2d>,
         Option<&'static MeshSkin2d>,
+        Option<&'static Mesh2dMaterial>,
     ),
 >;
 
@@ -68,7 +70,7 @@ fn extract(
     extracted.0.clear();
     warnings.0.retain(|entity, _| entities.contains(*entity));
     extracted.0.extend(entities.iter().filter_map(
-        |(entity, mesh, global, visible, layers, unlit, pickable, skin)| {
+        |(entity, mesh, global, visible, layers, unlit, pickable, skin, material)| {
             if visible.is_some_and(|value| !value.get()) || !mesh.tint_is_finite() {
                 return None;
             }
@@ -89,9 +91,14 @@ fn extract(
                 .map_or((NormalMapState::Absent, 1.0), |skin| {
                     (images.normal(skin.normal_map.as_ref()), skin.normal_scale)
                 });
+            let mut instance = mesh.clone();
+            if let Some(material) = material.filter(|_| palette.is_none()) {
+                instance.alpha_mode = material.binding().generation().declaration().alpha_mode();
+            }
             Some(ExtractedMesh2d {
                 entity,
-                instance: mesh.clone(),
+                instance,
+                material: material.cloned(),
                 geometry,
                 revision: meshes.slot_revision(mesh.mesh),
                 image,

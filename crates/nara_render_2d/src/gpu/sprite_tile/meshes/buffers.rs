@@ -6,13 +6,17 @@ use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
 use crate::{
     material::SamplerDescriptor,
-    mesh2d::{Mesh2dAsset, Mesh2dVertex, extract::ExtractedMesh2d},
+    mesh2d::{
+        Mesh2dAsset, Mesh2dMaterialExtension, Mesh2dVertex, WebGpuFallbackPolicy,
+        extract::ExtractedMesh2d,
+    },
     sprite_render::NormalMapState,
 };
 
 use super::super::{
-    Draw, DrawGeometry, DrawPipelineKey, DrawPipelines, DrawSource, NativeScene, Projection,
-    ViewLighting, skin::SkinnedVertex,
+    Draw, DrawGeometry, DrawPipelineKey, DrawPipelines, DrawSource, MaterialDrawDiagnostic2d,
+    MaterialDrawStage2d, NativeScene, Projection, ViewLighting, pipeline::CustomPipelineKey,
+    skin::SkinnedVertex,
 };
 use super::MeshInstance;
 
@@ -151,17 +155,13 @@ fn upload(
     buffer
 }
 
-impl NativeScene {
-    pub(in super::super) fn prepare_mesh(
-        &mut self,
-        ctx: &mut RenderPassContext<'_>,
-        mesh: &ExtractedMesh2d,
-        transforms: &wgpu::Buffer,
-        instance_index: u32,
-        mesh_index: usize,
+impl ExtractedMesh2d {
+    pub(in super::super) fn pipeline_key(
+        &self,
+        format: wgpu::TextureFormat,
         lighting: &ViewLighting,
-    ) -> Result<Draw, WgpuRenderError> {
-        let buffers = self.meshes.prepare(ctx, mesh, self.frame)?;
+    ) -> DrawPipelineKey {
+        let mesh = self;
         let projection = if mesh.palette.is_some() {
             Projection::SkinnedMesh
         } else {
@@ -170,7 +170,7 @@ impl NativeScene {
         let normal_mapped =
             lighting.snapshot.is_some() && !matches!(mesh.normal, NormalMapState::Absent);
         let mut key = DrawPipelineKey::new(
-            lighting.draw_target(ctx.target.format),
+            lighting.draw_target(format),
             mesh.instance.alpha_mode,
             projection,
             mesh.unlit || normal_mapped,
@@ -179,9 +179,102 @@ impl NativeScene {
         key.normal_mapped = normal_mapped;
         key.flat_lit = lighting.forward() && !mesh.unlit && !key.normal_mapped;
         key.stencil = lighting.stencil;
-        let DrawPipelines { color, coverage } =
-            self.pipelines
-                .stock(ctx.device, &self.textures.layout, key, self.frame)?;
+        key.mesh_displacement = mesh.material.as_ref().is_some_and(|material| {
+            matches!(
+                material.extension(),
+                Mesh2dMaterialExtension::VertexDisplacement { .. }
+            )
+        });
+        key
+    }
+}
+
+impl NativeScene {
+    fn mesh_material(
+        &mut self,
+        ctx: &RenderPassContext<'_>,
+        mesh: &ExtractedMesh2d,
+        key: DrawPipelineKey,
+        uniform: Option<(&wgpu::Buffer, u32)>,
+    ) -> Result<Option<(DrawPipelines, wgpu::BindGroup)>, WgpuRenderError> {
+        let Some(material) = &mesh.material else {
+            return Ok(None);
+        };
+        let required = material.fallback() == WebGpuFallbackPolicy::Require;
+        if mesh.palette.is_some() {
+            return if required {
+                Err(WgpuRenderError::Validation(
+                    "mesh material conflicts with skin palette".into(),
+                ))
+            } else {
+                Ok(None)
+            };
+        }
+        let binding = material.binding();
+        let waker = ctx.gpu_context().callbacks().redraw_waker();
+        let pipelines = match self.pipelines.custom(
+            key,
+            binding.generation(),
+            self.frame,
+            ctx.epoch,
+            waker.as_ref(),
+            required,
+        ) {
+            Ok(Some(pipelines)) => pipelines,
+            Err(error) if required => return Err(error.clone()),
+            Err(error) => {
+                self.diagnostics.push(
+                    CustomPipelineKey::new(key, binding.generation()),
+                    self.frame,
+                    MaterialDrawDiagnostic2d {
+                        epoch: ctx.epoch,
+                        generation: binding.generation().clone(),
+                        error: error.clone(),
+                        stage: MaterialDrawStage2d::Pipeline,
+                        format: key.format,
+                        alpha: key.alpha,
+                        mixed: key.mixed,
+                    },
+                );
+                return Ok(None);
+            }
+            Ok(None) => return Ok(None),
+        };
+        let (buffer, offset) = uniform.ok_or(WgpuRenderError::Capacity("missing mesh material"))?;
+        let group = self.uniforms.bind(
+            ctx.device,
+            &pipelines.layout,
+            wgpu::BufferBinding {
+                buffer,
+                offset: u64::from(offset),
+                size: wgpu::BufferSize::new(binding.uniform_bytes().len() as u64),
+            },
+            Vec::new(),
+            self.frame,
+        );
+        Ok(Some((pipelines.draw.clone(), group)))
+    }
+
+    pub(in super::super) fn prepare_mesh(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        mesh: &ExtractedMesh2d,
+        (transforms, uniform): (&wgpu::Buffer, Option<(&wgpu::Buffer, u32)>),
+        instance_index: u32,
+        mesh_index: usize,
+        lighting: &ViewLighting,
+    ) -> Result<Draw, WgpuRenderError> {
+        let buffers = self.meshes.prepare(ctx, mesh, self.frame)?;
+        let key = mesh.pipeline_key(ctx.target.format, lighting);
+        let (pipelines, material) = match self.mesh_material(ctx, mesh, key, uniform)? {
+            Some((pipelines, group)) => (pipelines, Some(group)),
+            None => (
+                self.pipelines
+                    .stock(ctx.device, &self.textures.layout, key, self.frame)?,
+                None,
+            ),
+        };
+        let DrawPipelines { color, coverage } = pipelines;
         let texture = self.textures.bind_texture(
             ctx,
             mesh.image.as_ref(),
@@ -209,7 +302,7 @@ impl NativeScene {
             pipeline: color,
             coverage_pipeline: coverage,
             unlit: mesh.unlit || key.normal_mapped,
-            projection,
+            projection: key.projection,
             instances: instance_index..instance_index + 1,
             geometry: DrawGeometry::Indexed {
                 vertices: buffers.vertices,
@@ -220,7 +313,7 @@ impl NativeScene {
                 },
             },
             texture,
-            material: None,
+            material,
             normal_map,
             normal_binding: None,
             view_binding,

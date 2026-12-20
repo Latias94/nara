@@ -38,8 +38,10 @@ pub(in super::super) fn validate_capture(
 pub(super) fn validate_device(
     declaration: &Material2dDeclaration,
     limits: &wgpu::Limits,
-    normal_mapped: bool,
+    draw: super::DrawPipelineKey,
 ) -> Result<(), WgpuRenderError> {
+    let normal_mapped = draw.normal_mapped || draw.flat_lit;
+    let mesh = u64::from(draw.projection == super::Projection::Mesh);
     let uniform = u64::from(declaration.parameters().byte_size()).max(VIEW_UNIFORM_BYTES);
     let max_binding = declaration
         .textures()
@@ -73,7 +75,7 @@ pub(super) fn validate_device(
         ),
         (
             "max_bind_groups_plus_vertex_buffers",
-            4 + extra,
+            4 + extra + mesh,
             u64::from(limits.max_bind_groups_plus_vertex_buffers),
         ),
         (

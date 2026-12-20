@@ -93,6 +93,7 @@ pub(super) struct DrawPipelineKey {
     pub(super) preserve_additive_alpha: Option<bool>,
     pub(super) alpha: AlphaMode,
     pub(super) projection: Projection,
+    pub(super) mesh_displacement: bool,
     pub(super) normal_mapped: bool,
     pub(super) flat_lit: bool,
     pub(super) stencil: bool,
@@ -115,6 +116,7 @@ impl DrawPipelineKey {
             .then_some(unlit),
             alpha,
             projection,
+            mesh_displacement: false,
             normal_mapped: false,
             flat_lit: false,
             stencil: false,
@@ -317,11 +319,9 @@ impl Pipelines {
             return;
         }
         let device = gpu.device();
-        let validation = if let Err(error) = validate_device(
-            material.declaration(),
-            &device.limits(),
-            draw.normal_mapped || draw.flat_lit,
-        ) {
+        let limits = device.limits();
+        let validation = if let Err(error) = validate_device(material.declaration(), &limits, draw)
+        {
             ValidationState::Ready(Err(error))
         } else {
             #[cfg(all(test, not(target_family = "wasm")))]
@@ -341,8 +341,16 @@ impl Pipelines {
                 };
                 #[cfg(all(test, not(target_family = "wasm")))]
                 let source = test_shader.unwrap_or(source);
-                let shader = create_shader(device, "nara_material_2d", source);
-                let layout = material_layout(device, material.declaration());
+                let displaced = draw
+                    .mesh_displacement
+                    .then(|| crate::material::MaterialShaderArtifact::mesh_vertex_source(source));
+                let shader = create_shader(
+                    device,
+                    "nara_material_2d",
+                    displaced.as_deref().unwrap_or(source),
+                );
+                let layout =
+                    material_layout(device, material.declaration(), draw.mesh_displacement);
                 let pipeline_layout = create_layout(
                     device,
                     draw.projection,
@@ -364,7 +372,7 @@ impl Pipelines {
                         },
                         &pipeline_layout,
                         &shader,
-                        vertex.as_ref(),
+                        vertex.as_ref().filter(|_| !draw.mesh_displacement),
                     )
                 };
                 let (color, coverage) = draw.targets();
@@ -429,6 +437,7 @@ impl Pipelines {
         frame: u64,
         epoch: GpuEpoch,
         waker: Option<&Waker>,
+        required: bool,
     ) -> Result<Option<&CustomPipelines>, &WgpuRenderError> {
         let key = CustomPipelineKey::new(draw, material);
         if let Some((validation, _)) = self.validating.get_mut(&key) {
@@ -447,6 +456,7 @@ impl Pipelines {
         };
         match entry.validation.poll(frame, waker) {
             Poll::Ready(Ok(pipelines)) => Ok(Some(pipelines)),
+            Poll::Ready(Err(error)) if required => Err(error),
             Poll::Ready(Err(error)) if entry.reported_epoch != Some(epoch) => {
                 entry.reported_epoch = Some(epoch);
                 Err(error)
@@ -708,6 +718,7 @@ fn create_pipeline(
             vertex: wgpu::VertexState {
                 module: vertex.unwrap_or(shader),
                 entry_point: Some(match key.projection {
+                    Projection::Mesh if vertex.is_none() => "vs_mesh",
                     Projection::Clip
                     | Projection::Trail
                     | Projection::Mesh
@@ -794,10 +805,15 @@ fn create_tile_vertex(device: &wgpu::Device, projection: Projection) -> wgpu::Sh
 fn material_layout(
     device: &wgpu::Device,
     declaration: &Material2dDeclaration,
+    mesh_displacement: bool,
 ) -> wgpu::BindGroupLayout {
     let mut entries = vec![uniform_layout_entry(
         u64::from(declaration.parameters().byte_size()),
-        wgpu::ShaderStages::FRAGMENT,
+        if mesh_displacement {
+            wgpu::ShaderStages::VERTEX_FRAGMENT
+        } else {
+            wgpu::ShaderStages::FRAGMENT
+        },
         false,
     )];
     entries.extend(
