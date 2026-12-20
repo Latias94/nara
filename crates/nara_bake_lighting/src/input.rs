@@ -601,21 +601,7 @@ impl LightingInput {
                         "lightmap receiver {id} has UVs outside [0, 1]"
                     )));
                 }
-                let face = projected.len();
-                charts.push(face);
-                for mut edge in [
-                    [vertices[0], vertices[1]],
-                    [vertices[1], vertices[2]],
-                    [vertices[2], vertices[0]],
-                ] {
-                    edge.sort_unstable();
-                    if let Some(&other) = edges.get(&edge) {
-                        let (a, b) = (root(&mut charts, face), root(&mut charts, other));
-                        charts[a.max(b)] = a.min(b);
-                    } else {
-                        edges.insert(edge, face);
-                    }
-                }
+                connect_chart(&mut charts, &mut edges, vertices);
                 projected.push(UvTriangle {
                     triangle,
                     uv: uv.map(|uv| uv * binding.uv_rect.scale + binding.uv_rect.offset),
@@ -667,7 +653,29 @@ fn load_texture(
     })
 }
 
-fn root(charts: &mut [usize], mut i: usize) -> usize {
+pub(super) fn connect_chart(
+    charts: &mut Vec<usize>,
+    edges: &mut HashMap<[u32; 2], usize>,
+    vertices: [u32; 3],
+) {
+    let face = charts.len();
+    charts.push(face);
+    for mut edge in [
+        [vertices[0], vertices[1]],
+        [vertices[1], vertices[2]],
+        [vertices[2], vertices[0]],
+    ] {
+        edge.sort_unstable();
+        if let Some(&other) = edges.get(&edge) {
+            let (a, b) = (root(charts, face), root(charts, other));
+            charts[a.max(b)] = a.min(b);
+        } else {
+            edges.insert(edge, face);
+        }
+    }
+}
+
+pub(super) fn root(charts: &mut [usize], mut i: usize) -> usize {
     while charts[i] != i {
         charts[i] = charts[charts[i]];
         i = charts[i];

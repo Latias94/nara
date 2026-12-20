@@ -11,8 +11,16 @@ max-threads = 1
 [test-groups.heavy-compile]
 max-threads = 1
 
+[test-groups.subprocess-tools]
+max-threads = 4
+
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 4 }
+
+# Leave headroom for child process startup and handshake deadlines on Windows.
+[[profile.default.overrides]]
+filter = 'package(nara_project) & test(project_tools::)'
+test-group = "subprocess-tools"
 
 # Serialize GPU-heavy workspace binaries without throttling CPU-only tests.
 [[profile.default.overrides]]

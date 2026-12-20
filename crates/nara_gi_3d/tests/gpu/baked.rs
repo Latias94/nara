@@ -5,7 +5,7 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
 };
 use nara_core::{Color, EntityUuid, UVec3, Vec3};
-use nara_gi_3d::AmbientCubeGrid3d;
+use nara_gi_3d::{AmbientCubeGrid3d, DdgiVolume3d, GiDebugViewMode};
 use nara_render_3d::{
     IrradianceProbe3d, IrradianceSh3d, Lightmap3d, LightmapAtlas3d, LightmapUvSet, Mesh3d,
     Projection3d, geometry,
@@ -33,6 +33,34 @@ fn facade() -> RenderTest {
         far: 32.0,
     };
     scene
+}
+
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn disabled_probes_keep_an_indoor_floor_and_debug_colors_out_of_lit_frames() {
+    let mut scene = facade();
+    let center = Vec3::new(0., 0.65, 0.);
+    cuboid(&mut scene.world, center, Vec3::splat(1.), neutral());
+    scene.world.entity_mut(scene.camera).insert(DdgiVolume3d {
+        enabled: false,
+        ..Default::default()
+    });
+    let lit = scene.draw();
+    let pixel = lit.at(center);
+    assert!(pixel[0] > 0 && pixel[0] < 128, "{pixel:?}");
+    scene
+        .world
+        .entity_mut(scene.camera)
+        .insert(GiDebugViewMode::FallbackOnly);
+    let missing = scene.draw();
+    let amber = missing.at(center);
+    assert!(amber[0] > amber[1] && amber[1] > amber[2], "{amber:?}");
+    scene
+        .world
+        .entity_mut(scene.camera)
+        .insert(GiDebugViewMode::Off);
+    assert_eq!(scene.draw().at(center), pixel);
+    lit.save_side_by_side(&missing, "indoor_fallback_and_debug_mask");
 }
 
 #[test]

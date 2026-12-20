@@ -8,6 +8,35 @@ use nara_render_core::{
 use super::*;
 
 #[test]
+fn camera_debug_flags_use_aligned_existing_uniform_lanes() {
+    assert_eq!(GiDebugViewMode::default(), GiDebugViewMode::Off);
+    assert_eq!(size_of::<Update>(), 416);
+    assert_eq!(std::mem::offset_of!(Resolve, settings), 368);
+    assert_eq!(std::mem::offset_of!(Resolve, environment), 384);
+    assert_eq!(size_of::<Resolve>(), 384 + 16 + 16 * 64);
+    for (index, mode) in [
+        GiDebugViewMode::Off,
+        GiDebugViewMode::SourceAttribution,
+        GiDebugViewMode::ProbeIrradiance,
+        GiDebugViewMode::FallbackOnly,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let settings = ViewSettings {
+            mode,
+            volume: DdgiVolume3d::default(),
+            layers: RenderLayers::default(),
+            environment: Environment::default(),
+        };
+        let active = settings.resolve_settings(true);
+        assert_eq!(active[3], index as f32);
+        assert_eq!(active[2], settings.volume.intensity);
+        assert_eq!(settings.resolve_settings(false)[2..], [0., index as f32]);
+    }
+}
+
+#[test]
 fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
     let mut world = World::new();
     let camera = world.spawn(Camera3d::default()).id();
@@ -53,6 +82,7 @@ fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
                 stamp,
                 |_| false,
                 || Committed {
+                    mode: GiDebugViewMode::Off,
                     camera,
                     stamp,
                     states,

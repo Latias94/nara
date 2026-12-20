@@ -631,3 +631,223 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
         );
     }
 }
+
+#[test]
+fn shared_texture_survives_twenty_boundary_crossings_and_a_teleport() {
+    let mut app = app();
+    let [a, b, far, texture] = [1, 2, 3, 4].map(|i| {
+        format!("0193f100-2222-7000-8000-{i:012x}")
+            .parse::<AssetId>()
+            .unwrap()
+    });
+    let scenes = [a, b, far];
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+        &scenes,
+    )))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    for scene in scenes {
+        load_asset_sync::<SceneAsset>(world, scene).unwrap();
+    }
+    world.insert_resource(WorldPartitionGrid {
+        cell_size: 10.0,
+        load_radius: 1.0,
+        unload_radius: 1.5,
+        max_concurrent_preloads: 3,
+        max_activations_per_frame: 3,
+        cells: [0, 1, 50]
+            .into_iter()
+            .zip(scenes)
+            .map(|(x, scene)| WorldPartitionCell {
+                coord: [x, 0, 0],
+                scene,
+                bounds: None,
+                priority: 0,
+            })
+            .collect(),
+    });
+    let product = AssetProductRef::primary(texture);
+    let mut row =
+        WorldPartitionState::resource_account(product, nara_asset::AssetVersion::from_raw(9));
+    row.disk_payload_bytes = 13;
+    row.cpu_decoded_bytes = 32;
+    row.gpu_effective_bytes = 48;
+    row.gpu_allocated_page_bytes = 64;
+    row.gpu_staging_bytes = 7;
+    row.in_flight_retirement_bytes = 3;
+    let mut state = world.resource_mut::<WorldPartitionState>();
+    state.set_streaming_limits(None, None, Some(74));
+    state.set_streaming_resources(
+        5,
+        scenes.map(|owner| {
+            let mut entry = row.clone();
+            entry.owner_partitions = vec![owner, owner];
+            entry
+        }),
+    );
+    let source = world
+        .spawn((StreamingSource3d::default(), Transform3d::from_xyz(5., 5., 5.)))
+        .id();
+    let mut sample = |x: f32, expected: &[AssetId]| {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(source)
+            .unwrap()
+            .translation
+            .x = x;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        let report = world
+            .resource::<WorldPartitionState>()
+            .streaming_budget_report();
+        assert_eq!(report.device_generation, 5);
+        assert!(!report.over_budget);
+        let owners = report.entries.iter().find(|e| e.product_ref == product);
+        assert_eq!(
+            world.resource::<AssetServer>().leases().lease_count(product),
+            usize::from(!expected.is_empty())
+        );
+        if expected.is_empty() {
+            assert!(report.entries.is_empty());
+            assert_eq!(report.totals, accounting::StreamingTotals::default());
+            return;
+        }
+        assert_eq!(owners.unwrap().owner_partitions, expected);
+        assert_eq!(report.totals.gpu_allocated_page_bytes, 64);
+        assert_eq!(report.totals.gpu_effective_bytes, 48);
+        let payload = report
+            .entries
+            .iter()
+            .filter(|e| e.product_ref != product)
+            .map(|e| e.disk_payload_bytes)
+            .sum::<u64>();
+        assert_eq!(report.totals.disk_payload_bytes, payload + 13);
+        assert_eq!(report.totals.cpu_decoded_bytes, payload + 32);
+    };
+    sample(5., &[a]);
+    for step in 0..20 {
+        sample(10., &[a, b]);
+        if step % 2 == 0 {
+            sample(15., &[b]);
+        } else {
+            sample(5., &[a]);
+        }
+    }
+    sample(505., &[far]);
+    sample(1000., &[]);
+}
+
+#[test]
+fn disk_cpu_and_page_pressure_throttle_speculation_without_rebuilding_demand() {
+    let mut app = app();
+    let [big, small] = [1, 2].map(|i| {
+        format!("0193f100-2222-7000-8000-{i:012x}")
+            .parse::<AssetId>()
+            .unwrap()
+    });
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+        &[big, small],
+    )))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((StreamingSource3d::default(), Transform3d::from_xyz(9., 1., 1.)));
+    world.insert_resource(WorldPartitionGrid {
+        cell_size: 10.,
+        load_radius: 2.,
+        unload_radius: 3.,
+        max_concurrent_preloads: 2,
+        max_activations_per_frame: 0,
+        cells: [big, small]
+            .map(|scene| WorldPartitionCell {
+                coord: [1, 0, 0],
+                scene,
+                bounds: None,
+                priority: 0,
+            })
+            .to_vec(),
+    });
+    let mut state = world.resource_mut::<WorldPartitionState>();
+    state.set_streaming_resources(
+        1,
+        [big, small].map(|scene| {
+            let mut row = WorldPartitionState::resource_account(
+                AssetProductRef::primary(scene),
+                nara_asset::AssetVersion::ZERO,
+            );
+            row.owner_partitions = vec![scene];
+            row.disk_payload_bytes = 4;
+            row.cpu_decoded_bytes = 8;
+            row.gpu_allocated_page_bytes = if scene == big { 64 } else { 16 };
+            row
+        }),
+    );
+    for (disk, cpu, gpu, count) in [(3, 8, 64, 0), (4, 7, 64, 0), (4, 8, 15, 0), (8, 16, 64, 1)] {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<WorldPartitionState>()
+            .set_streaming_limits(Some(disk), Some(cpu), Some(gpu));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let state = app.world().resource::<WorldPartitionState>();
+        assert_eq!(state.index_build_count, 1);
+        assert_eq!(state.preload_count(), count);
+        assert!(!state.chunks.contains_key(&big));
+    }
+}
+
+#[test]
+fn equally_near_ready_scenes_activate_the_lower_pressure_revision_first() {
+    let mut app = app();
+    let [large, small, texture] = [1, 2, 3].map(|i| {
+        format!("0193f100-2222-7000-8000-{i:012x}")
+            .parse::<AssetId>()
+            .unwrap()
+    });
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+        &[large, small],
+    )))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let mut grid = grid_with_cell(0);
+    grid.max_concurrent_preloads = 2;
+    grid.max_activations_per_frame = 0;
+    grid.cells.push(WorldPartitionCell {
+        scene: small,
+        ..grid.cells[0]
+    });
+    world.insert_resource(grid);
+    world.spawn(StreamingSource3d::default());
+    for scene in [large, small] {
+        load_asset_sync::<SceneAsset>(world, scene).unwrap();
+    }
+    let mut state = world.resource_mut::<WorldPartitionState>();
+    state.set_streaming_limits(None, None, Some(64));
+    state.set_streaming_resources(
+        7,
+        [(large, 1, 64), (small, 2, 16)].map(|(scene, revision, bytes)| {
+            let mut row = WorldPartitionState::resource_account(
+                AssetProductRef::primary(texture),
+                nara_asset::AssetVersion::from_raw(revision),
+            );
+            row.owner_partitions.push(scene);
+            row.gpu_allocated_page_bytes = bytes;
+            row
+        }),
+    );
+    for _ in 0..3 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    let state = app.world().resource::<WorldPartitionState>();
+    assert_eq!(state.preload_count(), 2);
+    let report = state.streaming_budget_report();
+    assert_eq!(report.totals.gpu_allocated_page_bytes, 80);
+    assert!(report.over_budget);
+    app.insert_resource(WorldPartitionBudget {
+        max_activations_per_frame: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let state = app.world().resource::<WorldPartitionState>();
+    assert!(state.instance(small).is_some());
+    assert!(state.instance(large).is_none());
+}

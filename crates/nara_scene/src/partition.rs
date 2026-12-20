@@ -25,6 +25,7 @@ use crate::{
     },
 };
 
+mod accounting;
 mod index;
 
 use index::PartitionIndex;
@@ -135,6 +136,7 @@ struct PartitionCache {
 /// Runtime residency requests owned by the partition. Instances remain owned by `SceneManager`.
 #[derive(Default, Resource)]
 pub struct WorldPartitionState {
+    accounting: accounting::Accounting,
     chunks: BTreeMap<AssetId, Chunk>,
     cache: PartitionCache,
     // PostUpdate and exact TaskUpdate use the same grid revisions, index, and demand.
@@ -340,6 +342,7 @@ fn stream_chunks(
         if state.world_id.is_some() {
             // Residency handles belong to the previous world's scene manager.
             state.chunks.clear();
+            state.accounting = accounting::Accounting::default();
         }
         if state.cache.owner != Some(world_id) {
             state.cache = PartitionCache {
@@ -354,7 +357,9 @@ fn stream_chunks(
         state.index = PartitionIndex::default();
         state.demand = CachedDemand::default();
     }
+    let state = &mut *state;
     let WorldPartitionState {
+        accounting,
         chunks,
         cache,
         last_grid_tick,
@@ -362,12 +367,8 @@ fn stream_chunks(
         index,
         demand,
         frame,
-        #[cfg(test)]
-        index_build_count,
-        #[cfg(test)]
-        index_cell_comparisons,
         ..
-    } = &mut *state;
+    } = state;
     *frame = frame.saturating_add(1);
     let frame = *frame;
     let (grid, grid_changed) =
@@ -393,11 +394,11 @@ fn stream_chunks(
         && index.update(
             grid,
             #[cfg(test)]
-            index_cell_comparisons,
+            &mut state.index_cell_comparisons,
         );
     #[cfg(test)]
     if geometry_changed {
-        *index_build_count += 1;
+        state.index_build_count += 1;
     }
 
     let source_inputs = || {
@@ -442,6 +443,7 @@ fn stream_chunks(
             cache.revisions.entry(scene).or_default();
         }
     }
+    accounting.dirty |= !chunks.is_empty() && (server.is_changed() || asset_states.is_changed());
     let previous_chunks = chunks.len();
     let mut preloads = 0;
     chunks.retain(|scene, chunk| {
@@ -452,6 +454,7 @@ fn stream_chunks(
         match chunk.phase {
             ChunkPhase::Preloading(preload) => match manager.preload_progress(preload) {
                 Some(SceneLoadProgress::Failed(_)) => {
+                    accounting.dirty = true;
                     chunk.back_off(frame, manager.take_failed_preload_inputs(preload));
                 }
                 Some(SceneLoadProgress::Stale) | None => {
@@ -462,6 +465,7 @@ fn stream_chunks(
             },
             ChunkPhase::Activating(instance) => match manager.state(instance) {
                 Some(SceneLoadState::Failed(_)) => {
+                    accounting.dirty = true;
                     chunk.back_off(frame, manager.take_failed_activation_inputs(instance));
                 }
                 Some(SceneLoadState::Ready) => chunk.failures = 0,
@@ -474,6 +478,7 @@ fn stream_chunks(
         true
     });
     demand.residency_changed = chunks.len() != previous_chunks;
+    let admitted = accounting.plan(&mut demand.ordered, chunks);
 
     let budget = budget.as_deref().copied().unwrap_or_default();
     let mut activation_budget = budget
@@ -488,6 +493,7 @@ fn stream_chunks(
             && manager.preload_progress(preload) == Some(&SceneLoadProgress::Ready)
         {
             activation_budget -= 1;
+            accounting.dirty = true;
             preloads -= 1;
             if let Ok(instance) = manager.add_partition_scene(preload) {
                 chunk.phase = ChunkPhase::Activating(instance);
@@ -504,6 +510,9 @@ fn stream_chunks(
         if preload_budget == 0 {
             break;
         }
+        if admitted.as_ref().is_some_and(|set| !set.contains(&scene)) {
+            continue;
+        }
         match chunks.entry(scene) {
             Entry::Vacant(entry) => {
                 preload_budget -= 1;
@@ -519,6 +528,7 @@ fn stream_chunks(
                         .as_ref()
                         .is_some_and(|inputs| inputs.changed(&server, &asset_states));
                     if changed || frame >= *retry_at {
+                        accounting.dirty = true;
                         preload_budget -= 1;
                         let chunk = entry.get_mut();
                         if changed {
@@ -530,23 +540,27 @@ fn stream_chunks(
             }
         }
     }
+    accounting.dirty |= demand.residency_changed;
 }
 
 fn maintain_residency(
     world: &mut nara_ecs::World,
 ) -> Result<(), nara_ecs::bevy_ecs::error::BevyError> {
-    let Some(&PartitionResidencyBudget(policy)) = world.get_resource::<PartitionResidencyBudget>()
-    else {
-        return Ok(());
-    };
     world.resource_scope(|world, mut state: nara_ecs::Mut<WorldPartitionState>| {
         let WorldPartitionState {
+            accounting,
             cache,
             chunks,
             demand,
             frame,
             ..
         } = &mut *state;
+        accounting.sync(world, chunks);
+        let Some(&PartitionResidencyBudget(policy)) =
+            world.get_resource::<PartitionResidencyBudget>()
+        else {
+            return Ok(());
+        };
         let frame = *frame;
         let server = world.resource::<AssetServer>();
         let assets = world.resource::<Assets<SceneAsset>>();
