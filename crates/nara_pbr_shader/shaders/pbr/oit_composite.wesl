@@ -17,7 +17,7 @@ fn fs_composite(@builtin(position) position: vec4f) -> @location(0) vec4f {
         discard;
     }
     let accum = textureSampleLevel(accum_tex, oit_sampler, uv, 0.0);
-    // Match the weight scale in oit_accum, including for distant thin layers.
-    let rgb = accum.rgb / max(accum.a, 1e-5 / 1024.0);
+    // Guard zero without attenuating any nonzero Rgba16Float denominator.
+    let rgb = accum.rgb / max(accum.a, 1.0 / 16777216.0);
     return vec4f(clamp(rgb, vec3f(-65504.0), vec3f(65504.0)), 1.0 - revealage);
 }

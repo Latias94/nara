@@ -13,6 +13,10 @@ use std::time::Duration;
 
 #[test]
 fn render() {
+    benchmark(workload);
+}
+
+fn workload(bench: &mut Bench) {
     let mut app = App::new();
     app.add_plugin(Spatial3dPlugin).unwrap();
     install_camera3d_extraction(&mut app).unwrap();
@@ -20,7 +24,7 @@ fn render() {
     let mut targets = RenderImageTargets::default();
     targets.insert(RenderImagePacket::new(image, Extent2d::new(800, 600).unwrap()).unwrap());
     app.insert_resource(targets).unwrap();
-    let mut run = |measure: bool| {
+    let mut run = |measure: Option<&mut Bench>| {
         let camera = app
             .world_mut()
             .unwrap()
@@ -81,11 +85,11 @@ fn render() {
             std::hint::black_box(mesh.instances.local_bounds(mesh.size));
         };
         // Fill the 512-entry revision history, alternating changed and unchanged frames.
-        for _ in 0..if measure { 1024 } else { 8 } {
+        for _ in 0..if measure.is_some() { 1024 } else { 8 } {
             tick();
         }
-        if measure {
-            steady("render", 120, 0, 0, tick);
+        if let Some(bench) = measure {
+            bench.steady("render", 120, 0, 0, tick);
         }
         mesh.instances = MultiMesh2dInstances::default();
         slots = MultiMesh3dInstances::default();
@@ -100,6 +104,6 @@ fn render() {
                 .is_empty()
         );
     };
-    run(true);
-    soak("render", 3, || run(false));
+    run(Some(bench));
+    bench.soak("render", 3, || run(None));
 }

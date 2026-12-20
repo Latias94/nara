@@ -1018,6 +1018,99 @@ fn selection_mask_3d_pass_tracks_skin_and_charges_native_work() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn selection_triplanar_cutouts_match_stock_pbr_pixel_for_pixel() {
+    let gpu = request_gpu();
+    let mut world = World::new();
+    let camera = world
+        .spawn((
+            Camera3d::default()
+                .with_msaa(MsaaSamples::Off)
+                .with_projection(Projection3d::Orthographic {
+                    viewport_height: 4.0,
+                    near: 0.1,
+                    far: 20.0,
+                }),
+            Transform3d::from_xyz(0.0, 0.0, 3.0),
+            HdrSettings::linear(),
+        ))
+        .id();
+    let rear = world
+        .spawn(solid_quad(
+            Vec3::new(-2.0, -2.0, -1.0),
+            Vec3::new(2.0, 2.0, -1.0),
+            Color::BLACK,
+        ))
+        .id();
+    let mesh = quad(
+        Vec3::new(-1.0, -2.0, 0.0),
+        Vec3::new(1.0, 2.0, 0.0),
+        MeshAttributes {
+            normals: Some(vec![Vec3::new(1.6, 0.0, 1.0).normalize(); 4]),
+            tex_coords_0: Some(vec![Vec2::ONE; 4]),
+            ..Default::default()
+        },
+    );
+    let mut texture = half_coverage_texture(&mut world);
+    texture.uv_transform.offset = Vec2::new(0.25, 0.0);
+    let masked = |color| unlit(color, Some(texture.clone()), AlphaMode::Mask { cutoff: 0.34 });
+    let front = world
+        .spawn((
+            mesh,
+            masked(Color::WHITE),
+            Transform3d::default().with_scale(Vec3::new(2.0, 1.0, 1.0)),
+            nara_render_3d::StandardMaterial3d {
+                triplanar_scale: 0.25,
+                triplanar_sharpness: 2.0,
+                ..Default::default()
+            },
+        ))
+        .id();
+    propagate_scene(&mut world);
+    let extent = Extent2d::new(32, 32).unwrap();
+    let scene = single_view_frame(image_target(extent), camera);
+    let mask = image_target(extent).with_post_process_mode(PostProcessMode::Disabled);
+    let mut renderer = selection_renderer(&gpu, false);
+    renderer
+        .passes_mut()
+        .register_overlay(
+            OUTLINE,
+            nara_render_3d::SelectionMask3dPass::from_materials(mask.image(), camera, |mesh| {
+                mesh.material
+                    .as_ref()
+                    .is_some_and(|base| base.descriptor().base_color.r > 0.5)
+            }),
+        )
+        .unwrap();
+    let views = ExtractedViews::default();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for index in 1..=2 {
+        if index == 2 {
+            world.entity_mut(front).insert(masked(Color::BLACK));
+            world
+                .entity_mut(rear)
+                .insert(unlit(Color::WHITE, None, AlphaMode::Opaque));
+        }
+        let (visible, _) = render_image(&mut renderer, &world, &scene);
+        let mut frame = RenderFrameBuilder::new(source, index, &views);
+        frame.add_image(mask);
+        let rendered = renderer
+            .render_frame(&world, &frame.build().unwrap(), &[])
+            .unwrap();
+        let selected = read_image(&gpu, &rendered.images[0].1);
+        // UV0 is always transparent. Inverse scale gives YZ/XY weights
+        // 0.39/0.61, so either y < 1 or x < 1 suffices to pass the cutoff.
+        let count = visible.iter().filter(|p| p[0] > 127).count();
+        assert_eq!(count, if index == 1 { 960 } else { 64 });
+        assert_eq!(selected.len(), visible.len());
+        for (i, (mask, color)) in selected.iter().zip(&visible).enumerate() {
+            assert_eq!(mask[0] > 127, color[0] > 127, "frame {index}, pixel {i}");
+        }
+    }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn selection_cutouts_discard_both_occluder_depth_and_selected_coverage() {
     let gpu = request_gpu();
     let mut world = World::new();

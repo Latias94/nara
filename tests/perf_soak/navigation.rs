@@ -67,6 +67,10 @@ fn churn(app: &mut App, agents: &mut [(Entity, f32)]) {
 
 #[test]
 fn navigation() {
+    benchmark(workload);
+}
+
+fn workload(bench: &mut Bench) {
     let mut vertices = Vec::new();
     for (a, b) in [(-200., 0.), (10., 100.), (110., 200.)] {
         vertices.extend([
@@ -95,7 +99,7 @@ fn navigation() {
     app.insert_resource(NavRepathConfig::new(256)).unwrap();
     step(&mut app);
     let baseline = app.world().entity_count();
-    let mut run = |measure: bool| {
+    let mut run = |measure: Option<&mut Bench>| {
         let world = app.world_mut().unwrap();
         let mut agents = (0..2048)
             .map(|i| {
@@ -119,9 +123,9 @@ fn navigation() {
         for _ in 0..3 {
             churn(&mut app, &mut agents);
         }
-        if measure {
+        if let Some(bench) = measure {
             // Link records, revision tokens and obstacle lifecycle only, independent of crowd size.
-            steady("nav", 8, 74, 0, || churn(&mut app, &mut agents));
+            bench.steady("nav", 8, 74, 0, || churn(&mut app, &mut agents));
         }
         let world = app.world_mut().unwrap();
         for (id, _) in agents {
@@ -138,6 +142,6 @@ fn navigation() {
         assert_eq!(world.entity_count(), baseline);
         assert_eq!(world.resource::<NavStepMetrics3d>().active_agents, 0);
     };
-    run(true);
-    soak("nav", 3, || run(false));
+    run(Some(bench));
+    bench.soak("nav", 3, || run(None));
 }

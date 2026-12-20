@@ -56,6 +56,10 @@ fn exchange(hub: &mut UdpServerHub, clients: &mut [UdpPeerTransport]) {
 
 #[test]
 fn udp() {
+    benchmark(workload);
+}
+
+fn workload(bench: &mut Bench) {
     let config = UdpConfig {
         peer_timeout: Duration::ZERO,
         max_peers: 32,
@@ -64,18 +68,21 @@ fn udp() {
     };
     let mut hub = UdpServerHub::bind(LOCAL, config).unwrap();
     let addr = hub.local_addr().unwrap();
-    let mut run = |measure: bool| {
+    let mut run = |measure: Option<&mut Bench>| {
         let socket = UdpSocket::bind(LOCAL).unwrap();
         let mut clients =
             vec![UdpPeerTransport::from_socket(socket.try_clone().unwrap(), addr, config).unwrap()];
         clients.extend((1..32).map(|_| UdpPeerTransport::bind(LOCAL, addr, config).unwrap()));
         exchange(&mut hub, &mut clients);
         exchange(&mut hub, &mut clients);
-        if measure {
+        let check_retransmit = measure.as_ref().is_some_and(|b| !b.timing);
+        if let Some(bench) = measure {
             // One sender and two receiving payloads per echoed packet.
-            steady("udp", 5, 5 * 32 * 3 * 3, 0, || {
+            bench.steady("udp", 5, 5 * 32 * 3 * 3, 0, || {
                 exchange(&mut hub, &mut clients)
             });
+        }
+        if check_retransmit {
             let peer = socket.local_addr().unwrap();
             let client = &mut clients[0];
             // Consume the first datagram before the transport can see it.
@@ -131,6 +138,6 @@ fn udp() {
         assert_eq!(hub.connected_peers().len(), 0);
         assert!(hub.recv().is_none());
     };
-    run(true);
-    soak("udp", 3, || run(false));
+    run(Some(bench));
+    bench.soak("udp", 3, || run(None));
 }

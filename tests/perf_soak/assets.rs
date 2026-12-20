@@ -14,6 +14,10 @@ use nara_scene::{
 
 #[test]
 fn asset_scene() {
+    benchmark(workload);
+}
+
+fn workload(bench: &mut Bench) {
     let id = "0193f100-2222-7000-8000-000000000011".parse().unwrap();
     let mut doc = SceneDocument::new("681a78dc-b6ab-4f3a-8eb6-4742d2ced237".parse().unwrap());
     let root = "4f99b200-2a5e-4872-8d3d-000000000001".parse().unwrap();
@@ -84,6 +88,6 @@ fn asset_scene() {
         cycle();
     }
     // Each cold mount owns its source, decoded scene and sixteen spawned entities.
-    steady("asset_scene", 10, 1520, 90, &mut cycle);
-    soak("asset_scene", 300, cycle);
+    bench.steady("asset_scene", 10, 1520, 90, &mut cycle);
+    bench.soak("asset_scene", 300, cycle);
 }
