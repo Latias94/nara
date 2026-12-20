@@ -6,7 +6,7 @@
 
 mod scene;
 
-use nara_core::{Affine3A, Mat3, Quat};
+use nara_core::{Affine3A, Quat};
 use nara_scene::components::MeshCollider3d;
 use rapier3d::{
     math::Pose,
@@ -15,8 +15,7 @@ use rapier3d::{
 use thiserror::Error;
 
 use crate::{
-    Collider3d, CompoundCollider3d, PhysicsError3d, PhysicsPose3d,
-    collider::{collider_from_mesh, validate_shape_pose},
+    Collider3d, CompoundCollider3d, PhysicsError3d, PhysicsPose3d, collider::validate_shape_pose,
 };
 
 pub use nara_physics::{
@@ -72,11 +71,8 @@ pub fn mesh_collider(
     world_from_local: Affine3A,
     world_rotation: Quat,
 ) -> Result<Collider, CollisionError> {
-    let pose = PhysicsPose3d::new(world_from_local.translation.into(), world_rotation).native()?;
-    let rotation = PhysicsPose3d::from_native(&pose).rotation;
-    let residual = Mat3::from_quat(rotation.conjugate()) * Mat3::from(world_from_local.matrix3);
-    let (shape, local_offset) = collider_from_mesh(mesh, residual)?;
-    build_collider(shape.native_shape()?, pose * local_offset)
+    let (shape, pose) = Collider3d::from_mesh_collider(mesh, world_from_local, world_rotation)?;
+    build_collider(shape.native_shape()?, pose.native()?)
 }
 
 fn build_collider(shape: SharedShape, pose: Pose) -> Result<Collider, CollisionError> {

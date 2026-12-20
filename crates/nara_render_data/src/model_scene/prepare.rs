@@ -21,11 +21,13 @@ use nara_scene::{
 
 use nara_animation::{MeshSkin3d, ModelInstance3d};
 
-use crate::{Mesh3d, Projection3d, StandardMaterial};
+use crate::{
+    Mesh3d, NotShadowCaster, NotShadowReceiver, Projection3d, RenderLayers, StandardMaterial,
+};
 
 use super::{
     ModelAnimations, ModelCamera3d, ModelCameraInstantiator3d, ModelMorphWeights, ModelNode3d,
-    ModelScene3d, ModelSceneError,
+    ModelScene3d, ModelSceneError, PropagatedEntity, RootRenderProperties,
     assets::{linked_handle, share, value},
 };
 
@@ -169,7 +171,15 @@ impl PreparedModel {
         self,
         world: &mut World,
         root: Entity,
-    ) -> (ModelInstance3d, ModelAnimations) {
+    ) -> (
+        ModelInstance3d,
+        ModelAnimations,
+        RootRenderProperties,
+        Vec<PropagatedEntity>,
+    ) {
+        let root_properties = RootRenderProperties::from_world(world, root);
+        let propagated_layers =
+            (root_properties.layers != RenderLayers::DEFAULT).then_some(root_properties.layers);
         let objects: Vec<_> = self
             .nodes
             .iter()
@@ -185,6 +195,7 @@ impl PreparedModel {
             .collect();
         let mut roots = Vec::new();
         let mut primitives = Vec::new();
+        let mut propagated = Vec::new();
         let mut by_id = BTreeMap::new();
         for (node, &entity) in self.nodes.into_iter().zip(&objects) {
             let parent = node.parent.map_or(root, |parent| objects[parent]);
@@ -216,6 +227,15 @@ impl PreparedModel {
                     Transform3d::IDENTITY,
                     ChildOf(entity),
                 ));
+                if let Some(layers) = propagated_layers {
+                    primitive.insert(layers);
+                }
+                if root_properties.not_shadow_caster {
+                    primitive.insert(NotShadowCaster);
+                }
+                if root_properties.not_shadow_receiver {
+                    primitive.insert(NotShadowReceiver);
+                }
                 if let Some(skin) = &skin {
                     primitive.insert(skin.clone());
                 }
@@ -225,10 +245,18 @@ impl PreparedModel {
                 if has_morphs {
                     primitive.insert(ModelMorphWeights(entity));
                 }
-                primitives.push(primitive.id());
+                let primitive_id = primitive.id();
+                primitives.push(primitive_id);
+                propagated.push(PropagatedEntity::primitive(
+                    primitive_id,
+                    propagated_layers,
+                    root_properties.not_shadow_caster,
+                    root_properties.not_shadow_receiver,
+                ));
             }
             for attachment in node.attachments {
-                attachment.spawn(world, entity);
+                let child = attachment.spawn(world, entity, propagated_layers);
+                propagated.push(PropagatedEntity::attachment(child, propagated_layers));
             }
         }
         let animation_root = self
@@ -239,6 +267,8 @@ impl PreparedModel {
         (
             ModelInstance3d::new(roots, objects, primitives, by_id, animation_root),
             self.animations,
+            root_properties,
+            propagated,
         )
     }
 }
@@ -368,11 +398,14 @@ impl LocalAttachment {
         })
     }
 
-    fn spawn(self, world: &mut World, parent: Entity) {
+    fn spawn(self, world: &mut World, parent: Entity, layers: Option<RenderLayers>) -> Entity {
         let install_camera = world
             .get_resource::<ModelCameraInstantiator3d>()
             .map(|camera| camera.0);
         let mut child = world.spawn((self.pose, ChildOf(parent)));
+        if let Some(layers) = layers {
+            child.insert(layers);
+        }
         if let Some(name) = self.name {
             child.insert(Name::new(name));
         }
@@ -393,6 +426,7 @@ impl LocalAttachment {
                 child.insert(light);
             }
         }
+        child.id()
     }
 }
 

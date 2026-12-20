@@ -2,16 +2,20 @@ mod scene;
 mod source;
 mod tiled;
 
-pub use source::{bake_recipe_with_scene_overrides, register_nav_3d_importer};
+pub use scene::{NavSceneAssetError, NavSceneGeometryResolver};
+pub use source::{
+    bake_recipe_with_scene_overrides, bake_recipe_with_scene_overrides_and_resolver,
+    register_nav_3d_importer,
+};
 pub use tiled::RerecastTileBaker;
 
 use glam::Vec3A;
 use nara_asset::{
-    Heightfield3dAsset,
+    AssetProductRef, Heightfield3dAsset,
     model::{MeshAsset, MeshTopology},
 };
 use nara_core::{Affine3A, EntityUuid, UVec3, Vec3};
-use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsWorld3d};
+use nara_physics3d::{Collider3d, CompoundCollider3d, PhysicsPose3d, PhysicsWorld3d};
 use nara_scene::{
     authoring::{SceneComponentError, SceneDocumentError},
     spatial::Transform3d,
@@ -149,6 +153,19 @@ pub enum NavBakeError {
     InvalidSceneTransform(EntityUuid),
     #[error("navigation scene entity {entity} uses unsupported collider shape '{shape}'")]
     UnsupportedSceneCollider { entity: EntityUuid, shape: String },
+    #[error(
+        "navigation scene entity {entity} ({component}) could not resolve obstacle product {product}{}: {reason}",
+        source_path
+            .as_deref()
+            .map_or_else(String::new, |path| format!(" at '{path}'"))
+    )]
+    UnresolvedSceneObstacle {
+        entity: EntityUuid,
+        component: &'static str,
+        product: AssetProductRef,
+        source_path: Option<String>,
+        reason: String,
+    },
     #[error("navigation baking failed during {step}: {source}")]
     Recast {
         step: &'static str,
@@ -251,6 +268,25 @@ impl NavBake3dGeometry {
     ) -> Result<(), NavBakeError> {
         let mesh = collider.triangulate(pose)?;
         self.extend_triangles(&mesh.vertices, &mesh.triangles, Affine3A::IDENTITY)
+    }
+
+    /// Appends every convex part of a compound collider at its composed world pose.
+    /// On failure the geometry retains its previous contents.
+    pub fn extend_compound_collider(
+        &mut self,
+        compound: &CompoundCollider3d,
+        pose: PhysicsPose3d,
+    ) -> Result<(), NavBakeError> {
+        let vertex_count = self.vertices.len();
+        let triangle_count = self.indices.len();
+        for (part_pose, part) in compound.world_parts(pose)? {
+            if let Err(error) = self.extend_collider(part, part_pose) {
+                self.vertices.truncate(vertex_count);
+                self.indices.truncate(triangle_count);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Appends an indexed triangle list. A reflected transform preserves the source winding.

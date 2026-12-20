@@ -13,12 +13,12 @@ use nara_physics3d::{Collider3d, PhysicsPose3d};
 use nara_reflect::{ComponentSchemaCatalog, Schema};
 use nara_scene::{
     authoring::{SceneDocument, builtin_component_schemas, prefab::expand_prefabs_for_editor},
-    components::{Collider3dSource, RigidBody3d, Sensor3d},
+    components::{Collider3dSource, ModelScene3dSource, RigidBody3d, Sensor3d},
     spatial::Transform3d,
 };
 use serde::Deserialize;
 
-use super::{NavBake3dGeometry, NavBake3dSettings, NavBakeRegion};
+use super::{NavBake3dGeometry, NavBake3dSettings, NavBakeRegion, NavSceneGeometryResolver};
 use crate::{
     NavAreaId, NavMesh3dAsset, OffMeshLink3d,
     bake::recipe::{
@@ -95,13 +95,27 @@ pub fn bake_recipe_with_scene_overrides(
 ) -> Result<NavMesh3dAsset, ImportError> {
     let recipe: Recipe = parse_recipe(bytes)?;
     validate_version(recipe.version)?;
-    bake_3d(recipe, context, scene_overrides)
+    bake_3d(recipe, context, scene_overrides, None)
 }
 
-fn bake_3d(
+/// Bakes a `.nav3d.ron` recipe with optional unsaved scene replacements and a GPU-free resolver
+/// for model, mesh, and convex-hull collision products referenced by authored scenes.
+pub fn bake_recipe_with_scene_overrides_and_resolver(
+    bytes: &[u8],
+    context: &ImportContext<'_>,
+    scene_overrides: &[(&str, &SceneDocument)],
+    resolver: &mut dyn NavSceneGeometryResolver,
+) -> Result<NavMesh3dAsset, ImportError> {
+    let recipe: Recipe = parse_recipe(bytes)?;
+    validate_version(recipe.version)?;
+    bake_3d(recipe, context, scene_overrides, Some(resolver))
+}
+
+fn bake_3d<'r>(
     recipe: Recipe,
     context: &ImportContext<'_>,
     scene_overrides: &[(&str, &SceneDocument)],
+    mut resolver: Option<&mut (dyn NavSceneGeometryResolver + 'r)>,
 ) -> Result<NavMesh3dAsset, ImportError> {
     if recipe.scenes.len() > MAX_RECIPE_SCENES {
         return Err(ImportError::adapter(format!(
@@ -193,6 +207,7 @@ fn bake_3d(
                     edit.component.as_str(),
                     Transform3d::COMPONENT_ID
                         | Collider3dSource::COMPONENT_ID
+                        | ModelScene3dSource::COMPONENT_ID
                         | RigidBody3d::COMPONENT_ID
                         | Sensor3d::COMPONENT_ID
                 )
@@ -202,9 +217,9 @@ fn bake_3d(
                     edit.address, edit.target
                 )));
             }
-            geometry.extend_scene_document(&expanded.document)
+            geometry.extend_scene_document_inner(&expanded.document, resolver.as_deref_mut())
         } else {
-            geometry.extend_scene_document(&scene)
+            geometry.extend_scene_document_inner(&scene, resolver.as_deref_mut())
         }
         .map_err(ImportError::adapter)?;
     }

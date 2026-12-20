@@ -276,3 +276,247 @@ fn springs_and_spherical_cones_constrain_native_motion() {
     let swing = physics.body_pose(swinger).unwrap().rotation * Vec3::X;
     assert!(swing.angle_between(Vec3::X) <= 0.21, "{swing:?}");
 }
+
+#[test]
+fn headless_model_scene_colliders_work_without_render_3d_and_survive_reload_cycles() {
+    use std::sync::Arc;
+
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetProductRef, NpakEntryKind, RuntimeAssetSource,
+        convex_hull::{ConvexHull3d, ConvexHullSetAsset, convex_collision_kind},
+        cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak},
+        model::{MeshAsset, MeshAttributes, ModelAsset, ModelNode, ModelPrimitive},
+    };
+    use nara_core::{Affine3A, AssetId};
+    use nara_physics3d::{ModelColliderFailure3d, ModelColliderProvider};
+    use nara_scene::{
+        components::{Collider3dSource, ModelScene3dSource},
+        spatial::{Spatial3dPlugin, SpatialPlugin},
+    };
+
+    let source_id: AssetId = "0193cfee-1971-7000-8000-000000000077".parse().unwrap();
+    let model_ref = AssetProductRef::primary(source_id);
+    let mesh_ref = AssetProductRef::named(source_id, "mesh:wall:0").unwrap();
+    let wall_mesh = Collider3d::Cuboid {
+        half_extents: Vec3::new(0.4, 0.9, 1.6),
+    }
+    .triangulate(PhysicsPose3d::new(Vec3::new(0.0, 0.9, 0.0), Quat::IDENTITY))
+    .unwrap();
+    let wall_indices: Vec<u32> = wall_mesh.triangles.iter().flatten().copied().collect();
+    let mesh_asset = MeshAsset::new(
+        wall_mesh.vertices.clone(),
+        wall_indices.clone(),
+        MeshAttributes::default(),
+    )
+    .unwrap();
+    let hull_asset = ConvexHullSetAsset::new(vec![
+        ConvexHull3d::new(wall_mesh.vertices, wall_indices).unwrap(),
+    ])
+    .unwrap();
+    let node = ModelNode {
+        id: "0193cfee-1971-7000-8000-000000000078".parse().unwrap(),
+        name: "Wall".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: vec![ModelPrimitive {
+            mesh: mesh_ref,
+            material: None,
+        }],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    };
+    let hull_ref = node.convex_hull_product().unwrap();
+    let model_asset = ModelAsset::new(vec![node]).unwrap();
+
+    // Archive intentionally omits materials, images, skeletons, animations, and cameras.
+    let model_bytes = model_asset.encode_cooked().unwrap();
+    let mesh_bytes = mesh_asset.encode_cooked().unwrap();
+    let hull_bytes = hull_asset.encode_cooked();
+    let inputs = [
+        NpakInput::for_product(
+            model_ref,
+            NpakEntryKind::Model,
+            &model_bytes,
+            NpakCompression::None,
+        ),
+        NpakInput::for_product(
+            mesh_ref,
+            NpakEntryKind::Mesh,
+            &mesh_bytes,
+            NpakCompression::None,
+        ),
+        NpakInput::for_product(
+            hull_ref,
+            convex_collision_kind(),
+            &hull_bytes,
+            NpakCompression::None,
+        ),
+    ];
+    let archive = NpakArchive::from_bytes(encode_npak(&inputs).unwrap()).unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Spatial3dPlugin, Physics3dPlugin))
+        .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(Arc::new(archive)))
+        .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+
+    let total_colliders = |physics: &PhysicsWorld3d| {
+        physics.colliders().count() + physics.compound_colliders().count()
+    };
+    let settle_until = |app: &mut App, predicate: &dyn Fn(&App) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            app.update().unwrap();
+            app.step_fixed(STEP).unwrap();
+            if predicate(app) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for headless physics assets to settle"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    for (collider_kind, expected_count, should_hit) in [
+        ("none", 0, false),
+        ("bounds", 1, true),
+        ("trimesh", 1, true),
+        ("convex_hull_set", 1, true),
+    ] {
+        // Reload twice to verify zero leaked shapes or duplicate colliders across cycles.
+        for _cycle in 0..2 {
+            let root = app
+                .world_mut()
+                .unwrap()
+                .spawn((
+                    Transform3d::IDENTITY,
+                    ModelScene3dSource {
+                        model: model_ref,
+                        material: None,
+                        enable_cameras: false,
+                        enable_shadows: false,
+                        animation_root: None,
+                        collider: collider_kind.into(),
+                    },
+                ))
+                .id();
+            if expected_count > 0 {
+                settle_until(&mut app, &|app| {
+                    total_colliders(app.world().resource::<PhysicsWorld3d>()) == expected_count
+                });
+            } else {
+                for _ in 0..8 {
+                    app.update().unwrap();
+                    app.step_fixed(STEP).unwrap();
+                }
+            }
+            assert_eq!(
+                *app.world().resource::<ModelColliderProvider>(),
+                ModelColliderProvider::Headless
+            );
+            assert!(app.world().get::<ModelColliderFailure3d>(root).is_none());
+            let physics = app.world().resource::<PhysicsWorld3d>();
+            assert_eq!(
+                total_colliders(physics),
+                expected_count,
+                "collider_kind={collider_kind}"
+            );
+            let hit = physics
+                .cast_ray(
+                    Vec3::new(-4.0, 0.9, 0.0),
+                    Vec3::X,
+                    10.0,
+                    PhysicsQueryFilter3d::default(),
+                )
+                .unwrap();
+            assert_eq!(hit.is_some(), should_hit, "collider_kind={collider_kind}");
+            if let Some(hit) = hit {
+                assert!(
+                    (hit.distance - 3.6).abs() < 1e-4,
+                    "collider_kind={collider_kind}, distance={}",
+                    hit.distance
+                );
+                assert!(hit.point.abs_diff_eq(Vec3::new(-0.4, 0.9, 0.0), 1e-4));
+                assert!(hit.normal.abs_diff_eq(Vec3::NEG_X, 1e-4));
+            }
+            app.world_mut().unwrap().despawn(root);
+            settle_until(&mut app, &|app| {
+                total_colliders(app.world().resource::<PhysicsWorld3d>()) == 0
+            });
+            assert_eq!(
+                total_colliders(app.world().resource::<PhysicsWorld3d>()),
+                0,
+                "leaked collider after despawning {collider_kind}"
+            );
+        }
+    }
+
+    // Explicit Collider3dSource (`mesh_trimesh`) also hydrates cleanly headless.
+    let explicit = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::IDENTITY,
+            Collider3dSource {
+                shape: "mesh_trimesh".into(),
+                mesh: Some(mesh_ref),
+                ..Default::default()
+            },
+        ))
+        .id();
+    settle_until(&mut app, &|app| {
+        total_colliders(app.world().resource::<PhysicsWorld3d>()) == 1
+    });
+    let hit = app
+        .world()
+        .resource::<PhysicsWorld3d>()
+        .cast_ray(
+            Vec3::new(-4.0, 0.9, 0.0),
+            Vec3::X,
+            10.0,
+            PhysicsQueryFilter3d::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!((hit.distance - 3.6).abs() < 1e-4);
+    assert!(hit.normal.abs_diff_eq(Vec3::NEG_X, 1e-4));
+    app.world_mut().unwrap().despawn(explicit);
+    settle_until(&mut app, &|app| {
+        total_colliders(app.world().resource::<PhysicsWorld3d>()) == 0
+    });
+    assert_eq!(total_colliders(app.world().resource::<PhysicsWorld3d>()), 0);
+
+    // Invalid collider mode surfaces a structured diagnostic component instead of silent skip.
+    let invalid = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::IDENTITY,
+            ModelScene3dSource {
+                model: model_ref,
+                material: None,
+                enable_cameras: false,
+                enable_shadows: false,
+                animation_root: None,
+                collider: "invalid_mode".into(),
+            },
+        ))
+        .id();
+    settle_until(&mut app, &|app| {
+        app.world().get::<ModelColliderFailure3d>(invalid).is_some()
+    });
+    assert!(
+        app.world()
+            .get::<ModelColliderFailure3d>(invalid)
+            .is_some_and(|failure| failure.message.contains("collider"))
+    );
+}

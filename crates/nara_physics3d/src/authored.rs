@@ -1,3 +1,8 @@
+mod model;
+
+pub(crate) use model::hydrate_model_mesh_colliders;
+pub use model::{HeadlessModelNode3d, ModelColliderFailure3d, ModelColliderProvider};
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use nara_app::{App, PluginError};

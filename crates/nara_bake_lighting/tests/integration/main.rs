@@ -367,6 +367,185 @@ fn emissive_panel_bakes_a_penumbra_between_shadow_and_open_floor() {
     );
 }
 
+#[test]
+fn model_expansion_preserves_mask4_layers_and_shadow_flags_like_layers_scene() {
+    use nara_asset::model::{ModelAsset, ModelNode, ModelPrimitive};
+    use nara_core::Affine3A;
+    use nara_render_data::{NotShadowCaster, NotShadowReceiver, RenderLayers};
+    use nara_scene::components::ModelScene3dSource;
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let assets = root.join("assets");
+    fs::create_dir_all(&assets).unwrap();
+    fs::create_dir_all(root.join(".nara")).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        format!(
+            "[project]\nname = 'Layers'\nversion = '0.1.0'\n[delivery]\nscenes = ['{SCENE}']\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("layers.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{SCENE}", importer: "nara.scene", settings: ())"#),
+    )
+    .unwrap();
+
+    // Build a single-primitive wall model with clean lightmap UVs (modeled on wall-probe/assets/layers.scene.ron).
+    let wall_mesh = MeshAsset::new(
+        horizontal(1.0, 0.5, true).to_vec(),
+        vec![0, 1, 2, 0, 2, 3],
+        MeshAttributes {
+            tex_coords_0: Some(vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]),
+            tex_coords_1: Some(vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wall_material = Material3dAsset::new(Material3dDescriptor {
+        base_color: Color::WHITE,
+        ..Default::default()
+    })
+    .unwrap();
+    write_product(root, "mesh", 1, &wall_mesh.encode_cooked().unwrap());
+    write_product(root, "material", 2, &wall_material.encode_cooked().unwrap());
+    let wall_model = ModelAsset::new(vec![ModelNode {
+        id: entity(20),
+        name: "WallNode".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: vec![ModelPrimitive {
+            mesh: primary(1),
+            material: Some(primary(2)),
+        }],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    }])
+    .unwrap();
+    write_product(root, "model", 3, &wall_model.encode_cooked().unwrap());
+
+    let mask1 = RenderLayers::from_bits(1);
+    let mask4 = RenderLayers::from_bits(4);
+    let mask5 = RenderLayers::from_bits(5);
+
+    let mut scene = SceneDocument::new(SCENE.parse().unwrap());
+    let mut barrier = SceneEntity::new(entity(1), "Barrier");
+    barrier.set(&Transform3d::IDENTITY).unwrap();
+    barrier
+        .set(&ModelScene3dSource {
+            model: primary(3),
+            material: None,
+            enable_cameras: false,
+            enable_shadows: true,
+            animation_root: None,
+            collider: "none".into(),
+        })
+        .unwrap();
+    barrier.set(&mask4).unwrap();
+    barrier.set(&NotShadowCaster).unwrap();
+    barrier.set(&NotShadowReceiver).unwrap();
+    barrier.set(&Lightmap3dSource::default()).unwrap();
+    scene.entities.push(barrier);
+
+    let mut cam1 = SceneEntity::new(entity(2), "Mask1");
+    cam1.set(&mask1).unwrap();
+    cam1.set(&Transform3d::from_xyz(5.0, 3.8, 5.8)).unwrap();
+    cam1.set(&Camera3dSource::default()).unwrap();
+    scene.entities.push(cam1);
+
+    let mut cam4 = SceneEntity::new(entity(3), "Mask4");
+    cam4.set(&mask4).unwrap();
+    cam4.set(&Transform3d::from_xyz(5.0, 3.8, 5.8)).unwrap();
+    cam4.set(&Camera3dSource {
+        enabled: false,
+        order: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    scene.entities.push(cam4);
+
+    let mut sun = SceneEntity::new(entity(4), "Sun");
+    sun.set(&mask5).unwrap();
+    sun.set(
+        &Transform3d::from_translation(Vec3::new(0.2, 4.0, 0.2))
+            .try_looking_at(Vec3::ZERO, Vec3::Z)
+            .unwrap(),
+    )
+    .unwrap();
+    sun.set(&DirectionalLight {
+        intensity: 2.0,
+        shadows_enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    scene.entities.push(sun);
+
+    let mut schemas = builtin_component_schemas().unwrap();
+    schemas.extend(builtin_subsystem_schemas().unwrap());
+    fs::write(
+        assets.join("layers.scene.ron"),
+        scene.to_ron_with(&schemas).unwrap(),
+    )
+    .unwrap();
+    cook(root);
+
+    let report = json(run(
+        root,
+        BakeLightingOptions {
+            samples: 16,
+            bounces: 0,
+            atlas_size: 32,
+            ..Default::default()
+        },
+    ));
+    let bytes = read_output(root, &report);
+    let cooked = CookedScene::parse(&bytes).unwrap();
+    let registry = registry();
+    let prepared = cooked.prepare(&registry).unwrap();
+
+    // Verify lighting bake actually expanded the model and removed ModelScene3dSource on Barrier.
+    let barrier_row = prepared.row(entity(1)).unwrap();
+    assert!(
+        barrier_row.get::<ModelScene3dSource>().is_none(),
+        "expected lighting bake to retain the expanded model primitives"
+    );
+
+    let mut expanded_draws = 0usize;
+    for row in prepared.rows() {
+        if row.get::<Mesh3d>().is_some() {
+            expanded_draws += 1;
+            let layers = row.get::<RenderLayers>().copied().unwrap_or_default();
+            assert_eq!(layers, mask4, "expanded draw must remain strictly on Mask4");
+            assert!(
+                !layers.intersects(mask1),
+                "expanded draw must be invisible to Mask1"
+            );
+            assert!(
+                layers.intersects(mask4),
+                "expanded draw must be visible to Mask4"
+            );
+            assert!(
+                row.get::<NotShadowCaster>().is_some(),
+                "expanded draw must preserve NotShadowCaster"
+            );
+            assert!(
+                row.get::<NotShadowReceiver>().is_some(),
+                "expanded draw must preserve NotShadowReceiver"
+            );
+            assert!(
+                row.get::<Lightmap3dSource>()
+                    .and_then(|lm| lm.atlas)
+                    .is_some(),
+                "expanded draw must carry a bound lightmap"
+            );
+        }
+    }
+    assert_eq!(expanded_draws, 1);
+}
+
 fn assert_delivered(root: &Path, baked: &str, expected: &[u8]) {
     fs::write(
         root.join("nara.toml"),

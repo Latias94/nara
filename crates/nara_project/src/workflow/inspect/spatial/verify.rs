@@ -123,9 +123,14 @@ pub(in crate::workflow) fn verify_static_spatial_with_context(
             None,
         ));
     }
-    let mut external_asset_digests = meshes.into_digests();
-    let navmesh_reachability =
-        navigation::verify(&scene, &mut external_asset_digests, &mut diagnostics);
+    let mut external_asset_digests = BTreeMap::new();
+    let navmesh_reachability = navigation::verify(
+        &scene,
+        &mut meshes,
+        &mut external_asset_digests,
+        &mut diagnostics,
+    );
+    external_asset_digests.extend(meshes.into_digests());
     let navmesh_reachable = if navmesh_reachability
         .values()
         .any(|result| *result == Some(false))

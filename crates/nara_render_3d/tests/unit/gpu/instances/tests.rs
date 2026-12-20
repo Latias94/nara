@@ -1484,3 +1484,177 @@ fn static_mesh_textured_custom_material_keeps_authored_generation() {
     assert_ne!(generation(&table), resident);
     assert_eq!(table.mesh_calls, 0);
 }
+
+#[test]
+fn model_scene_and_baked_draws_share_mask4_visibility_and_shadow_flag_semantics() {
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetProductRef, NpakEntryKind, RuntimeAssetSource,
+        cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak},
+        model::{ModelAsset, ModelNode, ModelPrimitive},
+    };
+    use nara_core::{Affine3A, AssetId};
+    use nara_render_data::{
+        NotShadowCaster, NotShadowReceiver, RenderLayers,
+        model_scene::{ModelScene3d, ModelScene3dPlugin},
+    };
+    use nara_scene::{
+        components::ModelScene3dSource,
+        spatial::{Spatial3dPlugin, SpatialPlugin},
+    };
+
+    use crate::gpu::scene::ViewVisibility;
+
+    let mask1 = RenderLayers::from_bits(1);
+    let mask4 = RenderLayers::from_bits(4);
+    let source_id: AssetId = "0193cfee-1971-7000-8000-00000000012e".parse().unwrap();
+    let model_ref = AssetProductRef::primary(source_id);
+    let mesh_ref = AssetProductRef::named(source_id, "mesh:wall:0").unwrap();
+    let mesh = triangle(MeshAttributes::default());
+    let model = ModelAsset::new(vec![ModelNode {
+        id: "0193cfee-1971-7000-8000-00000000012f".parse().unwrap(),
+        name: "Wall".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: vec![ModelPrimitive {
+            mesh: mesh_ref,
+            material: None,
+        }],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    }])
+    .unwrap();
+    let model_bytes = model.encode_cooked().unwrap();
+    let mesh_bytes = mesh.encode_cooked().unwrap();
+    let archive = NpakArchive::from_bytes(
+        encode_npak(&[
+            NpakInput::for_product(
+                model_ref,
+                NpakEntryKind::Model,
+                &model_bytes,
+                NpakCompression::None,
+            ),
+            NpakInput::for_product(
+                mesh_ref,
+                NpakEntryKind::Mesh,
+                &mesh_bytes,
+                NpakCompression::None,
+            ),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Live runtime world modeled on wall-probe/assets/layers.scene.ron.
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        ModelScene3dPlugin,
+    ))
+    .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(Arc::new(archive)))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let cam_mask1 = world.spawn((Transform3d::IDENTITY, mask1)).id();
+    let cam_mask4 = world.spawn((Transform3d::IDENTITY, mask4)).id();
+    let barrier = world
+        .spawn((
+            Transform3d::IDENTITY,
+            ModelScene3dSource {
+                model: model_ref,
+                material: None,
+                enable_cameras: false,
+                enable_shadows: true,
+                animation_root: None,
+                collider: "none".into(),
+            },
+            mask4,
+            NotShadowCaster,
+            NotShadowReceiver,
+        ))
+        .id();
+    ModelScene3d::instantiate_authored(world, barrier).unwrap();
+    app.update().unwrap();
+
+    let mut live_table = InstanceTable::default();
+    refresh(&mut live_table, app.world());
+    let live_view1 = ViewVisibility::capture(app.world(), cam_mask1);
+    let live_view4 = ViewVisibility::capture(app.world(), cam_mask4);
+    let live_summary: Vec<_> = live_table
+        .draws
+        .iter()
+        .enumerate()
+        .map(|(slot, draw)| {
+            (
+                live_view1.sees(draw.entity, draw.layers),
+                live_view4.sees(draw.entity, draw.layers),
+                draw.layers,
+                draw.no_shadow_caster,
+                live_table.data[slot].flags & NO_SHADOW_RECEIVER != 0,
+            )
+        })
+        .collect();
+    assert_eq!(live_summary, vec![(false, true, mask4, true, true)]);
+
+    // 2. Lighting-baked expanded draw entity world (matches nara_bake_lighting/src/model.rs).
+    let mut baked_world = World::new();
+    let baked_cam1 = baked_world.spawn((Transform3d::IDENTITY, mask1)).id();
+    let baked_cam4 = baked_world.spawn((Transform3d::IDENTITY, mask4)).id();
+    baked_world.spawn((
+        Mesh3d::from_mesh(Arc::new(mesh)),
+        Transform3d::IDENTITY,
+        mask4,
+        NotShadowCaster,
+        NotShadowReceiver,
+    ));
+    propagate(&mut baked_world);
+    let mut baked_table = InstanceTable::default();
+    refresh(&mut baked_table, &baked_world);
+    let baked_view1 = ViewVisibility::capture(&baked_world, baked_cam1);
+    let baked_view4 = ViewVisibility::capture(&baked_world, baked_cam4);
+    let baked_summary: Vec<_> = baked_table
+        .draws
+        .iter()
+        .enumerate()
+        .map(|(slot, draw)| {
+            (
+                baked_view1.sees(draw.entity, draw.layers),
+                baked_view4.sees(draw.entity, draw.layers),
+                draw.layers,
+                draw.no_shadow_caster,
+                baked_table.data[slot].flags & NO_SHADOW_RECEIVER != 0,
+            )
+        })
+        .collect();
+    assert_eq!(live_summary, baked_summary);
+
+    // 3. Updating root RenderLayers and NotShadowCaster at runtime updates InstanceTable extraction.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(barrier)
+        .insert(mask1)
+        .remove::<NotShadowCaster>();
+    app.update().unwrap();
+    refresh(&mut live_table, app.world());
+    let updated_view1 = ViewVisibility::capture(app.world(), cam_mask1);
+    let updated_view4 = ViewVisibility::capture(app.world(), cam_mask4);
+    let updated_summary: Vec<_> = live_table
+        .draws
+        .iter()
+        .enumerate()
+        .map(|(slot, draw)| {
+            (
+                updated_view1.sees(draw.entity, draw.layers),
+                updated_view4.sees(draw.entity, draw.layers),
+                draw.layers,
+                draw.no_shadow_caster,
+                live_table.data[slot].flags & NO_SHADOW_RECEIVER != 0,
+            )
+        })
+        .collect();
+    assert_eq!(updated_summary, vec![(true, false, mask1, false, true)]);
+}

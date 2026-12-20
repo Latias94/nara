@@ -175,3 +175,54 @@ impl<'a> MeshSources<'a> {
         Ok(&product.bytes)
     }
 }
+
+#[cfg(feature = "delivery")]
+impl MeshSources<'_> {
+    fn nav_error(
+        &self,
+        reference: AssetProductRef,
+        error: MeshSourceError,
+    ) -> nara_nav::bake::NavSceneAssetError {
+        let indexed_path = self
+            .index
+            .record_for_id(reference.source_id())
+            .map(|record| record.path().as_str().to_owned());
+        match error {
+            MeshSourceError::Unavailable(reason) => nara_nav::bake::NavSceneAssetError {
+                source_path: indexed_path,
+                reason,
+            },
+            MeshSourceError::Import(diagnostic) => nara_nav::bake::NavSceneAssetError {
+                source_path: diagnostic.path.clone().or(indexed_path),
+                reason: diagnostic.message.clone(),
+            },
+        }
+    }
+}
+
+#[cfg(feature = "delivery")]
+impl nara_nav::bake::NavSceneGeometryResolver for MeshSources<'_> {
+    fn resolve_model(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Arc<ModelAsset>, nara_nav::bake::NavSceneAssetError> {
+        self.model(reference)
+            .map_err(|error| self.nav_error(reference, error))
+    }
+
+    fn resolve_mesh(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Arc<MeshAsset>, nara_nav::bake::NavSceneAssetError> {
+        self.mesh(reference)
+            .map_err(|error| self.nav_error(reference, error))
+    }
+
+    fn resolve_convex_hull_set(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Arc<ConvexHullSetAsset>, nara_nav::bake::NavSceneAssetError> {
+        self.hull_set(reference)
+            .map_err(|error| self.nav_error(reference, error))
+    }
+}

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nara_asset::{convex_hull::ConvexHullSetAsset, model::MeshTopology};
-use nara_core::{Affine3A, Mat3, Vec3};
+use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_ecs::Component;
 use nara_physics::CollisionGroups3d;
 use nara_reflect::Schema;
@@ -102,6 +102,21 @@ impl Collider3d {
             half_height,
             radius,
         }
+    }
+
+    /// Builds a local collider and composed world pose from an authored rest-pose mesh collider,
+    /// baking the residual non-rigid affine (scale/shear/reflection) identically to fixed physics.
+    pub fn from_mesh_collider(
+        source: &MeshCollider3d,
+        world_from_local: Affine3A,
+        world_rotation: Quat,
+    ) -> Result<(Self, PhysicsPose3d), PhysicsError3d> {
+        let pose =
+            PhysicsPose3d::new(world_from_local.translation.into(), world_rotation).native()?;
+        let rotation = PhysicsPose3d::from_native(&pose).rotation;
+        let residual = Mat3::from_quat(rotation.conjugate()) * Mat3::from(world_from_local.matrix3);
+        let (shape, local_offset) = collider_from_mesh(source, residual)?;
+        Ok((shape, PhysicsPose3d::from_native(&(pose * local_offset))))
     }
 
     pub(super) fn is_concave(&self) -> bool {
@@ -263,6 +278,24 @@ impl CompoundCollider3d {
     #[must_use]
     pub fn parts(&self) -> &[(PhysicsPose3d, Collider3d)] {
         &self.parts
+    }
+
+    /// Iterates each convex part paired with its composed world pose.
+    pub fn world_parts(
+        &self,
+        pose: PhysicsPose3d,
+    ) -> Result<impl Iterator<Item = (PhysicsPose3d, &Collider3d)> + '_, PhysicsError3d> {
+        let native = pose.native()?;
+        let world = PhysicsPose3d::from_native(&native);
+        Ok(self.parts.iter().map(move |(local, part)| {
+            (
+                PhysicsPose3d::new(
+                    world.translation + world.rotation * local.translation,
+                    world.rotation * crate::normalize_rotation(local.rotation),
+                ),
+                part,
+            )
+        }))
     }
 }
 

@@ -44,7 +44,9 @@ use rapier3d::math::{Pose, Rotation, Vector};
 use thiserror::Error;
 
 pub use area::{Buoyancy3d, PhysicsArea3d, PointGravity3d};
-pub use authored::AuthoredCollider;
+pub use authored::{
+    AuthoredCollider, HeadlessModelNode3d, ModelColliderFailure3d, ModelColliderProvider,
+};
 pub use character::{
     CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterMovement3d,
 };
@@ -90,11 +92,12 @@ pub mod prelude {
         ContactForceEvent3d, ContactPair, CoyoteTimer, Damping3d, Dominance3d, ExternalForce3d,
         ExternalForceAtPoint3d, ExternalImpulse3d, ExternalImpulseAtPoint3d, GravityScale3d,
         Joint3d, JointKind3d, JointMotor3d, JumpBuffer, JumpTimers, LockedAxes3d, MassProperties3d,
-        Physics3dPlugin, Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
-        PhysicsBodyOwner3d, PhysicsError3d, PhysicsInterpolation, PhysicsInterpolationSettings,
-        PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
-        PointProjection3d, PreparedShape3d, RayHit3d, RaycastVehicle3d, RigidBody3d, RigidBodyMode,
-        Sensor3d, SensorEvent3d, ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d,
+        ModelColliderFailure3d, ModelColliderProvider, Physics3dPlugin, Physics3dSet,
+        PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode, PhysicsBodyOwner3d,
+        PhysicsError3d, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial3d,
+        PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d, PointProjection3d,
+        PreparedShape3d, RayHit3d, RaycastVehicle3d, RigidBody3d, RigidBodyMode, Sensor3d,
+        SensorEvent3d, ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d,
         VehicleWheel3d, VehicleWheelState3d, Velocity3d,
     };
     #[cfg(feature = "debug-draw")]
@@ -139,6 +142,7 @@ impl Plugin for Physics3dPlugin {
         events::install_messages(app)?;
         install_physics_schedule(app)?;
         app.init_resource::<PhysicsWorld3d>()?
+            .init_resource::<ModelColliderProvider>()?
             .add_systems(
                 WorldOriginRebase,
                 simulation::rebase_physics.in_set(WorldOriginRebaseSet),
@@ -169,6 +173,7 @@ impl Plugin for Physics3dPlugin {
                 (
                     motor::drive_characters.in_set(Physics3dSet::DriveCharacters),
                     (
+                        authored::hydrate_model_mesh_colliders,
                         propagate_physics_spatial,
                         (
                             ParamBuilder,
@@ -197,6 +202,18 @@ impl Plugin for Physics3dPlugin {
                         .in_set(Physics3dSet::SimulateBodies),
                 ),
             )?;
+        #[cfg(feature = "scene-runtime")]
+        app.add_systems(
+            CoreStage::TaskUpdate,
+            authored::hydrate_model_mesh_colliders
+                .after(nara_asset::AssetLoadSet::Publish)
+                .after(nara_scene::SceneUpdateSet),
+        )?;
+        #[cfg(not(feature = "scene-runtime"))]
+        app.add_systems(
+            CoreStage::TaskUpdate,
+            authored::hydrate_model_mesh_colliders.after(nara_asset::AssetLoadSet::Publish),
+        )?;
         let world = app.world_mut()?;
         register_spatial_3d(world);
         simulation::register_structural_edits(world);
@@ -218,7 +235,13 @@ impl Plugin for Physics3dPlugin {
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
         authored::register_asset_loaders(app)?;
-        register_schemas(app)
+        register_schemas(app)?;
+        if app.has_plugin(PluginId::new("nara.render.3d.core"))
+            || app.has_plugin(PluginId::new("nara.model_scene_3d"))
+        {
+            app.insert_resource(ModelColliderProvider::External)?;
+        }
+        Ok(())
     }
 }
 

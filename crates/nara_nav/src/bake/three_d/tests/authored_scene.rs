@@ -1,21 +1,29 @@
-use std::{f32::consts::FRAC_PI_2, sync::Arc};
+use std::{collections::BTreeMap, f32::consts::FRAC_PI_2, sync::Arc};
 
 use nara_app::{App, FixedTime};
-use nara_asset::{AssetMeta, AssetProductRef, ImportContext, ImportError};
-use nara_core::{Quat, Vec3};
+use nara_asset::{
+    AssetMeta, AssetProductRef, ImportContext, ImportError,
+    convex_hull::{ConvexHull3d, ConvexHullSetAsset},
+    model::{MeshAsset, MeshAttributes, ModelAsset, ModelNode, ModelPrimitive},
+};
+use nara_core::{Affine3A, AssetId, Quat, Vec3, vfs::VfsPath};
 use nara_physics3d::{Collider3d, Physics3dPlugin, PhysicsPose3d, PhysicsWorld3d};
 use nara_reflect::{ComponentSchemaVersion, ComponentTypeId, Schema};
 use nara_scene::{
     authoring::{
-        RawRon, SceneComponent, SceneComponentError, SceneDocument, SceneEntity, UnknownComponent,
+        RawRon, SceneAssetRecord, SceneComponent, SceneComponentError, SceneDocument, SceneEntity,
+        UnknownComponent,
     },
-    components::{Collider3dSource, RigidBody3d, Sensor3d},
+    components::{Collider3dSource, ModelScene3dSource, RigidBody3d, Sensor3d},
     spatial::{ChildOf, Transform3d},
 };
 
 use crate::{
     NavAreaId, NavAreaMask, NavMesh3dAsset, NavMesh3dQuery, NavQueryFilter, NavRaycastOutcome3d,
-    bake::{NavBake3dGeometry, NavBake3dSettings, NavBakeError, bake_recipe_with_scene_overrides},
+    bake::{
+        NavBake3dGeometry, NavBake3dSettings, NavBakeError, NavSceneAssetError,
+        NavSceneGeometryResolver, bake_recipe_with_scene_overrides,
+    },
 };
 
 fn row(index: u8) -> SceneEntity {
@@ -149,21 +157,38 @@ fn a_later_invalid_collider_rolls_back_every_scene_append() {
     let mut geometry = super::obstacle();
     let before = geometry.clone();
     let valid = cuboid(1, Vec3::Y, Vec3::ONE);
+    let asset_id: AssetId = "0193f300-657f-7000-8000-000000000042".parse().unwrap();
+    let product = AssetProductRef::primary(asset_id);
     let mut invalid = row(2);
     invalid
         .set(&Collider3dSource {
             shape: "mesh_trimesh".into(),
-            mesh: Some(AssetProductRef::primary(
-                "0193f300-657f-7000-8000-000000000042".parse().unwrap(),
-            )),
+            mesh: Some(product),
             ..Default::default()
         })
         .unwrap();
     let invalid_id = invalid.id;
+    let mut document = scene([valid, invalid]);
+    document.assets.insert(
+        "wall".into(),
+        SceneAssetRecord {
+            id: asset_id,
+            hint: VfsPath::new("wall.glb").unwrap(),
+        },
+    );
 
     assert!(matches!(
-        geometry.extend_scene_document(&scene([valid, invalid])),
-        Err(NavBakeError::UnsupportedSceneCollider { entity, .. }) if entity == invalid_id
+        geometry.extend_scene_document(&document),
+        Err(NavBakeError::UnresolvedSceneObstacle {
+            entity,
+            component,
+            product: failed,
+            source_path: Some(path),
+            ..
+        }) if entity == invalid_id
+            && component == Collider3dSource::COMPONENT_ID
+            && failed == product
+            && path == "wall.glb"
     ));
     assert_eq!(geometry.vertices, before.vertices);
     assert_eq!(geometry.indices, before.indices);
@@ -398,4 +423,300 @@ fn recipe_validates_all_override_keys_and_paths_before_matching() {
             .to_string()
             .contains("duplicate navigation scene override")
     );
+}
+
+#[derive(Default)]
+struct MemoryGeometryResolver {
+    models: BTreeMap<AssetProductRef, Arc<ModelAsset>>,
+    meshes: BTreeMap<AssetProductRef, Arc<MeshAsset>>,
+    hulls: BTreeMap<AssetProductRef, Arc<ConvexHullSetAsset>>,
+}
+
+impl NavSceneGeometryResolver for MemoryGeometryResolver {
+    fn resolve_model(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Arc<ModelAsset>, NavSceneAssetError> {
+        self.models
+            .get(&reference)
+            .cloned()
+            .ok_or_else(|| NavSceneAssetError::new(format!("missing model {reference}")))
+    }
+
+    fn resolve_mesh(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Arc<MeshAsset>, NavSceneAssetError> {
+        self.meshes
+            .get(&reference)
+            .cloned()
+            .ok_or_else(|| NavSceneAssetError::new(format!("missing mesh {reference}")))
+    }
+
+    fn resolve_convex_hull_set(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Arc<ConvexHullSetAsset>, NavSceneAssetError> {
+        self.hulls
+            .get(&reference)
+            .cloned()
+            .ok_or_else(|| NavSceneAssetError::new(format!("missing hull set {reference}")))
+    }
+}
+
+fn box_mesh_and_hull(
+    center: Vec3,
+    half_extents: Vec3,
+) -> (Arc<MeshAsset>, Arc<ConvexHullSetAsset>) {
+    let mesh = Collider3d::Cuboid { half_extents }
+        .triangulate(PhysicsPose3d::new(center, Quat::IDENTITY))
+        .unwrap();
+    let indices: Vec<u32> = mesh.triangles.iter().flatten().copied().collect();
+    let render_mesh = Arc::new(
+        MeshAsset::new(
+            mesh.vertices.clone(),
+            indices.clone(),
+            MeshAttributes::default(),
+        )
+        .unwrap(),
+    );
+    let hull = Arc::new(
+        ConvexHullSetAsset::new(vec![ConvexHull3d::new(mesh.vertices, indices).unwrap()]).unwrap(),
+    );
+    (render_mesh, hull)
+}
+
+fn wall_model_fixture() -> (
+    AssetId,
+    AssetProductRef,
+    AssetProductRef,
+    AssetProductRef,
+    MemoryGeometryResolver,
+) {
+    let source_id: AssetId = "0193f300-657f-7000-8000-000000000099".parse().unwrap();
+    let model_ref = AssetProductRef::primary(source_id);
+    let mesh_ref = AssetProductRef::named(source_id, "mesh:wall:0").unwrap();
+    let (wall_mesh, wall_hull) =
+        box_mesh_and_hull(Vec3::new(0.0, 0.9, 0.0), Vec3::new(0.4, 0.9, 1.6));
+    let node = ModelNode {
+        id: "0193f300-657f-7000-8000-00000000009a".parse().unwrap(),
+        name: "WallNode".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: vec![ModelPrimitive {
+            mesh: mesh_ref,
+            material: None,
+        }],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    };
+    let hull_ref = node.convex_hull_product().unwrap();
+    let model = Arc::new(ModelAsset::new(vec![node]).unwrap());
+    let mut resolver = MemoryGeometryResolver::default();
+    resolver.models.insert(model_ref, model);
+    resolver.meshes.insert(mesh_ref, wall_mesh);
+    resolver.hulls.insert(hull_ref, wall_hull);
+    (source_id, model_ref, mesh_ref, hull_ref, resolver)
+}
+
+fn bake_query(document: &SceneDocument, resolver: &mut MemoryGeometryResolver) -> NavMesh3dQuery {
+    let mut geometry = NavBake3dGeometry::default();
+    geometry
+        .extend_scene_document_with(document, resolver)
+        .unwrap();
+    let mesh = geometry
+        .bake(NavBake3dSettings {
+            agent_radius: 0.24,
+            agent_height: 0.72,
+            max_step_height: 0.16,
+            ..Default::default()
+        })
+        .unwrap();
+    NavMesh3dQuery::new(Arc::new(mesh)).unwrap()
+}
+
+fn model_entity(index: u8, model: AssetProductRef, collider: &str) -> SceneEntity {
+    let mut entity = row(index);
+    entity.set(&Transform3d::IDENTITY).unwrap();
+    entity
+        .set(&ModelScene3dSource {
+            model,
+            material: None,
+            enable_cameras: false,
+            enable_shadows: true,
+            animation_root: None,
+            collider: collider.into(),
+        })
+        .unwrap();
+    entity
+}
+
+#[test]
+fn model_scene_and_asset_backed_colliders_block_and_detour_paths() {
+    let (_id, model_ref, mesh_ref, hull_ref, mut resolver) = wall_model_fixture();
+    let floor = cuboid(1, Vec3::new(0.0, -0.2, 0.0), Vec3::new(6.0, 0.2, 5.0));
+    let (start, goal) = (Vec3::new(-4.0, 0.0, 0.09), Vec3::new(4.0, 0.0, 0.09));
+
+    let clear_query = bake_query(
+        &scene([floor.clone(), model_entity(2, model_ref, "none")]),
+        &mut resolver,
+    );
+    assert_eq!(
+        clear_query.raycast_outcome(start, goal),
+        NavRaycastOutcome3d::Clear
+    );
+
+    let cases: [(&str, SceneEntity); 6] = [
+        ("model:trimesh", model_entity(2, model_ref, "trimesh")),
+        ("model:bounds", model_entity(2, model_ref, "bounds")),
+        (
+            "model:convex_hull_set",
+            model_entity(2, model_ref, "convex_hull_set"),
+        ),
+        ("collider:mesh_trimesh", {
+            let mut entity = row(2);
+            entity.set(&Transform3d::IDENTITY).unwrap();
+            entity
+                .set(&Collider3dSource {
+                    shape: "mesh_trimesh".into(),
+                    mesh: Some(mesh_ref),
+                    ..Default::default()
+                })
+                .unwrap();
+            entity
+        }),
+        ("collider:mesh_bounds", {
+            let mut entity = row(2);
+            entity.set(&Transform3d::IDENTITY).unwrap();
+            entity
+                .set(&Collider3dSource {
+                    shape: "mesh_bounds".into(),
+                    mesh: Some(mesh_ref),
+                    ..Default::default()
+                })
+                .unwrap();
+            entity
+        }),
+        ("collider:convex_hull_set", {
+            let mut entity = row(2);
+            entity.set(&Transform3d::IDENTITY).unwrap();
+            entity
+                .set(&Collider3dSource {
+                    shape: "convex_hull_set".into(),
+                    mesh: Some(hull_ref),
+                    ..Default::default()
+                })
+                .unwrap();
+            entity
+        }),
+    ];
+
+    for (label, obstacle) in cases {
+        let query = bake_query(&scene([floor.clone(), obstacle]), &mut resolver);
+        assert!(
+            matches!(
+                query.raycast_outcome(start, goal),
+                NavRaycastOutcome3d::Hit(_)
+            ),
+            "{label}: expected direct raycast to be blocked by wall"
+        );
+        let path = query.find_path(start, goal, 0.45).unwrap();
+        assert!(
+            path.points().len() > 2,
+            "{label}: expected detour path, got {:?}",
+            path.points()
+        );
+        assert!(
+            path.points().iter().any(|point| point.z.abs() > 1.5),
+            "{label}: detour did not clear wall footprint: {:?}",
+            path.points()
+        );
+    }
+}
+
+#[test]
+fn model_obstacles_respect_sensor_body_filters_and_scaled_parents() {
+    let (_id, model_ref, _mesh_ref, _hull_ref, mut resolver) = wall_model_fixture();
+    let floor = cuboid(1, Vec3::new(0.0, -0.2, 0.0), Vec3::new(6.0, 0.2, 5.0));
+    let (start, goal) = (Vec3::new(-4.0, 0.0, 0.09), Vec3::new(4.0, 0.0, 0.09));
+
+    let mut sensor_wall = model_entity(2, model_ref, "trimesh");
+    sensor_wall.set(&Sensor3d).unwrap();
+    let mut dynamic_wall = model_entity(3, model_ref, "bounds");
+    dynamic_wall.set(&RigidBody3d::Dynamic).unwrap();
+    let mut kinematic_wall = model_entity(4, model_ref, "convex_hull_set");
+    kinematic_wall.set(&RigidBody3d::KinematicPosition).unwrap();
+
+    let filtered = bake_query(
+        &scene([floor.clone(), sensor_wall, dynamic_wall, kinematic_wall]),
+        &mut resolver,
+    );
+    assert_eq!(
+        filtered.raycast_outcome(start, goal),
+        NavRaycastOutcome3d::Clear
+    );
+
+    // Non-uniform + negative parent scale stretches wall along Z and mirrors X without inverting
+    // winding or dropping geometry.
+    let mut parent = row(10);
+    parent
+        .set(&Transform3d {
+            translation: Vec3::new(0.0, 0.0, 0.0),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::new(-1.0, 1.0, 2.0),
+        })
+        .unwrap();
+    let mut scaled_wall = model_entity(11, model_ref, "trimesh");
+    scaled_wall.parent = Some(parent.id);
+    let scaled_query = bake_query(&scene([floor, parent, scaled_wall]), &mut resolver);
+    // Original half-Z was 1.6; with Z scale 2.0 it reaches z = +-3.2, so z = 2.4 is now blocked!
+    assert!(matches!(
+        scaled_query.raycast_outcome(Vec3::new(-4.0, 0.0, 2.4), Vec3::new(4.0, 0.0, 2.4)),
+        NavRaycastOutcome3d::Hit(_)
+    ));
+}
+
+#[test]
+fn missing_model_obstacle_dependency_fails_with_source_path_and_rolls_back() {
+    let (source_id, model_ref, mesh_ref, _hull_ref, mut resolver) = wall_model_fixture();
+    let mut geometry = super::obstacle();
+    let before = geometry.clone();
+    let floor = cuboid(1, Vec3::new(0.0, -0.2, 0.0), Vec3::new(6.0, 0.2, 5.0));
+    let wall = model_entity(2, model_ref, "trimesh");
+    let wall_id = wall.id;
+    let mut doc = scene([floor, wall]);
+    doc.assets.insert(
+        "barrier".into(),
+        SceneAssetRecord {
+            id: source_id,
+            hint: VfsPath::new("models/wall.glb").unwrap(),
+        },
+    );
+
+    // Drop the mesh product so model resolves but primitive mesh fails cleanly.
+    resolver.meshes.remove(&mesh_ref);
+    let error = geometry
+        .extend_scene_document_with(&doc, &mut resolver)
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            NavBakeError::UnresolvedSceneObstacle {
+                entity,
+                component,
+                product,
+                source_path: Some(path),
+                reason,
+            } if *entity == wall_id
+                && *component == ModelScene3dSource::COMPONENT_ID
+                && *product == mesh_ref
+                && path == "models/wall.glb"
+                && reason.contains("missing mesh")
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(geometry.vertices, before.vertices);
+    assert_eq!(geometry.indices, before.indices);
 }

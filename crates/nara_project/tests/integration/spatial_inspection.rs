@@ -810,3 +810,156 @@ fn mesh_edits_change_asset_digests_without_changing_scene_revisions() {
     assert_eq!(before.spatial_read_revs, after.spatial_read_revs);
     assert_ne!(before.external_asset_digests, after.external_asset_digests);
 }
+
+#[cfg(feature = "baozi-importer")]
+#[test]
+fn model_scene_wall_participates_in_spatial_nav_bake_and_tracks_model_edits() {
+    use nara_asset::AssetProductRef;
+    use nara_scene::components::ModelScene3dSource;
+
+    const NAV_ID: &str = "f2ccaa32-2020-7000-8000-000000000009";
+    const WALL_OBJ: &str = concat!(
+        "v -0.4 0.0 -1.6\n",
+        "v  0.4 0.0 -1.6\n",
+        "v  0.4 1.8 -1.6\n",
+        "v -0.4 1.8 -1.6\n",
+        "v -0.4 0.0  1.6\n",
+        "v  0.4 0.0  1.6\n",
+        "v  0.4 1.8  1.6\n",
+        "v -0.4 1.8  1.6\n",
+        "f 1 4 3\nf 1 3 2\n",
+        "f 5 6 7\nf 5 7 8\n",
+        "f 1 2 6\nf 1 6 5\n",
+        "f 4 8 7\nf 4 7 3\n",
+        "f 1 5 8\nf 1 8 4\n",
+        "f 2 3 7\nf 2 7 6\n",
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let model_id = AUX.parse().unwrap();
+    asset(root, "wall.obj", AUX, "nara.baozi", WALL_OBJ);
+
+    let mut deck = entity(70, "Deck");
+    deck.set(&Transform3d::from_xyz(0.0, -0.2, 0.0)).unwrap();
+    deck.set(&Collider3dSource {
+        shape: "cuboid".into(),
+        half_extents: Vec3::new(6.0, 0.2, 5.0),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut barrier = entity(71, "Barrier");
+    barrier.set(&Transform3d::IDENTITY).unwrap();
+    barrier
+        .set(&ModelScene3dSource {
+            model: AssetProductRef::primary(model_id),
+            material: None,
+            enable_cameras: false,
+            enable_shadows: true,
+            animation_root: None,
+            collider: "trimesh".into(),
+        })
+        .unwrap();
+    let mut scene = SceneDocument::new(DOCUMENT.parse().unwrap());
+    scene.assets.insert(
+        "wall".into(),
+        SceneAssetRecord {
+            id: model_id,
+            hint: VfsPath::new("wall.obj").unwrap(),
+        },
+    );
+    scene.entities = vec![deck, barrier];
+    asset(
+        root,
+        SCENE_FILE,
+        SCENE,
+        "nara.scene",
+        &scene.to_ron().unwrap(),
+    );
+    asset(
+        root,
+        "room.nav3d.ron",
+        NAV_ID,
+        "nara.nav-mesh-3d",
+        r#"(settings: (agent_radius: 0.24, agent_height: 0.72, max_step_height: 0.16), scenes: ["room.scene.ron"], geometry: [])"#,
+    );
+
+    let ray_spec: SpatialQuerySpec = serde_json::from_value(json!({
+        "kind": "nav_raycast",
+        "start": [-4.0, 0.0, 0.09],
+        "end": [4.0, 0.0, 0.09],
+        "navmesh": "room.nav3d.ron"
+    }))
+    .unwrap();
+    let ray_report = inspect_spatial_query(root, Some(SCENE_FILE), &ray_spec).unwrap();
+    assert!(ray_report.ok, "{:?}", ray_report.diagnostics);
+    assert!(matches!(
+        ray_report.result,
+        SpatialQueryResult::NavRaycast {
+            outcome: SpatialNavRaycast::Hit { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        ray_report.external_asset_digests[&model_id],
+        blake3::hash(WALL_OBJ.as_bytes()).to_hex().as_str()
+    );
+
+    let path_spec: SpatialQuerySpec = serde_json::from_value(json!({
+        "kind": "nav_path",
+        "start": [-4.0, 0.0, 0.09],
+        "goal": [4.0, 0.0, 0.09],
+        "max_snap_distance": 0.45,
+        "navmesh": "room.nav3d.ron"
+    }))
+    .unwrap();
+    let path_report = inspect_spatial_query(root, Some(SCENE_FILE), &path_spec).unwrap();
+    assert!(path_report.ok, "{:?}", path_report.diagnostics);
+    let SpatialQueryResult::NavPath {
+        reachability,
+        points,
+        ..
+    } = path_report.result
+    else {
+        panic!("expected NavPath result");
+    };
+    assert_eq!(reachability, SpatialReachability::Reachable);
+    assert!(points.len() > 2, "expected detour around wall: {points:?}");
+    assert!(
+        points.iter().any(|point| point[2].abs() > 1.5),
+        "detour did not route around wall: {points:?}"
+    );
+
+    // Moving the OBJ wall out of the corridor updates both the baked navmesh and external digest.
+    let shifted_obj = WALL_OBJ
+        .replace("0.0 -1.6", "0.0 2.6")
+        .replace("1.8 -1.6", "1.8 2.6")
+        .replace("0.0  1.6", "0.0  3.6")
+        .replace("1.8  1.6", "1.8  3.6");
+    fs::write(root.join("assets/wall.obj"), &shifted_obj).unwrap();
+    let shifted_ray = inspect_spatial_query(root, Some(SCENE_FILE), &ray_spec).unwrap();
+    assert!(shifted_ray.ok, "{:?}", shifted_ray.diagnostics);
+    assert!(matches!(
+        shifted_ray.result,
+        SpatialQueryResult::NavRaycast {
+            outcome: SpatialNavRaycast::Clear,
+            ..
+        }
+    ));
+    assert_eq!(
+        shifted_ray.external_asset_digests[&model_id],
+        blake3::hash(shifted_obj.as_bytes()).to_hex().as_str()
+    );
+
+    // Deleting the referenced model fails with a diagnostic instead of silently skipping the wall.
+    fs::remove_file(root.join("assets/wall.obj")).unwrap();
+    let missing_report = inspect_spatial_query(root, Some(SCENE_FILE), &ray_spec).unwrap();
+    assert!(!missing_report.ok);
+    assert!(matches!(
+        missing_report.result,
+        SpatialQueryResult::Unknown {
+            reason: SpatialUnknownReason::NavmeshUnavailable
+        }
+    ));
+}

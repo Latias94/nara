@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use nara_core::AssetId;
 
+#[cfg(not(feature = "delivery"))]
+use super::collision::MeshSources;
 use super::{
     Diagnostic, DiagnosticSeverity, SpatialScene,
     query::{SpatialQueryResult, SpatialQuerySpec, SpatialUnknownReason},
@@ -23,6 +25,7 @@ fn feature_diagnostic(scene: &SpatialScene) -> Diagnostic {
 #[cfg(not(feature = "delivery"))]
 pub(super) fn query(
     scene: &SpatialScene,
+    _meshes: &mut MeshSources<'_>,
     _spec: &SpatialQuerySpec,
     _digests: &mut BTreeMap<AssetId, String>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -36,6 +39,7 @@ pub(super) fn query(
 #[cfg(not(feature = "delivery"))]
 pub(super) fn verify(
     scene: &SpatialScene,
+    _meshes: &mut MeshSources<'_>,
     _digests: &mut BTreeMap<AssetId, String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> BTreeMap<AssetId, Option<bool>> {
@@ -51,12 +55,13 @@ mod available {
     use nara_core::Vec3;
     use nara_nav::{
         NavMesh3dQuery, NavRaycastOutcome3d, NavReachability,
-        bake::{MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides},
+        bake::{MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides_and_resolver},
     };
 
     use super::{
         super::{
             super::IndexedAsset,
+            collision::MeshSources,
             query::{SpatialNavLink, SpatialNavRaycast, SpatialReachability},
             unique_scene,
         },
@@ -67,6 +72,7 @@ mod available {
 
     pub(in super::super) fn query(
         scene: &SpatialScene,
+        meshes: &mut MeshSources<'_>,
         spec: &SpatialQuerySpec,
         digests: &mut BTreeMap<AssetId, String>,
         diagnostics: &mut Vec<Diagnostic>,
@@ -108,7 +114,7 @@ mod available {
             }
         };
         let navmesh = asset.id();
-        let Some(query) = load(scene, &asset, digests, diagnostics) else {
+        let Some(query) = load(scene, meshes, &asset, digests, diagnostics) else {
             return unknown;
         };
         match spec {
@@ -180,6 +186,7 @@ mod available {
 
     pub(in super::super) fn verify(
         scene: &SpatialScene,
+        meshes: &mut MeshSources<'_>,
         digests: &mut BTreeMap<AssetId, String>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> BTreeMap<AssetId, Option<bool>> {
@@ -189,7 +196,7 @@ mod available {
         }
         let mut results = BTreeMap::new();
         for asset in assets {
-            let reachability = load(scene, &asset, digests, diagnostics)
+            let reachability = load(scene, meshes, &asset, digests, diagnostics)
                 .map(|query| query.first_unreachable_triangle(0));
             let reachable = match reachability {
                 Some(Ok(None)) => Some(true),
@@ -225,6 +232,7 @@ mod available {
 
     fn load(
         scene: &SpatialScene,
+        meshes: &mut MeshSources<'_>,
         asset: &IndexedAsset<'_>,
         digests: &mut BTreeMap<AssetId, String>,
         diagnostics: &mut Vec<Diagnostic>,
@@ -260,10 +268,11 @@ mod available {
             .record_for_id(scene.asset_id)
             .and_then(|record| scope.relative_path(record.path()));
         let overrides = relative.map(|relative| [(relative, scene.document())]);
-        let result = bake_recipe_with_scene_overrides(
+        let result = bake_recipe_with_scene_overrides_and_resolver(
             &bytes,
             &context,
             overrides.as_ref().map_or(&[][..], |items| &items[..]),
+            meshes,
         )
         .map_err(|error| {
             let code = if import_tool_error(&error) {

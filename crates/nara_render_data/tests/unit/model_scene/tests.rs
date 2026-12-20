@@ -1071,3 +1071,151 @@ fn removing_a_source_keeps_a_preexisting_model_request_and_instance() {
     assert_eq!(world.get::<ModelScene3d>(root).unwrap().model, handle);
     assert_eq!(world.get::<ModelInstance3d>(root).unwrap().nodes(), nodes);
 }
+
+#[test]
+fn root_render_layers_and_shadow_flags_propagate_with_explicit_override_precedence() {
+    let (reference, asset_source) = test_model();
+    let mut app = model_app(asset_source);
+    let mask4 = RenderLayers::from_bits(4);
+    let mask8 = RenderLayers::from_bits(8);
+    let mask1 = RenderLayers::from_bits(1);
+
+    let root = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            authored_model(reference, None),
+            mask4,
+            NotShadowCaster,
+            NotShadowReceiver,
+        ))
+        .id();
+    // Arbitrary ECS child of a non-model entity must NOT implicitly inherit layers or shadow flags.
+    let unrelated_parent = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::IDENTITY,
+            mask4,
+            NotShadowCaster,
+            NotShadowReceiver,
+        ))
+        .id();
+    let unrelated_child = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform3d::IDENTITY, ChildOf(unrelated_parent)))
+        .id();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        if app.world().get::<ModelInstance3d>(root).is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "model did not instantiate");
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let draw = app
+        .world()
+        .get::<ModelInstance3d>(root)
+        .unwrap()
+        .node(DRAW.parse().unwrap())
+        .unwrap();
+    let primitives: Vec<_> = app
+        .world()
+        .get::<Children>(draw)
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|&child| app.world().get::<Mesh3d>(child).is_some())
+        .collect();
+    assert_eq!(primitives.len(), 2);
+    for &primitive in &primitives {
+        let entity = app.world().entity(primitive);
+        assert_eq!(entity.get::<RenderLayers>().copied(), Some(mask4));
+        assert!(entity.contains::<NotShadowCaster>());
+        assert!(entity.contains::<NotShadowReceiver>());
+    }
+    // Model camera & light attachments also receive root RenderLayers (matching lighting bake).
+    let world = app.world_mut().unwrap();
+    let camera_layers: Vec<_> = world
+        .query_filtered::<Option<&RenderLayers>, With<ModelCamera3d>>()
+        .iter(world)
+        .map(|layers| layers.copied())
+        .collect();
+    let light_layers: Vec<_> = world
+        .query_filtered::<Option<&RenderLayers>, With<PointLight>>()
+        .iter(world)
+        .map(|layers| layers.copied())
+        .collect();
+    assert_eq!(camera_layers, vec![Some(mask4)]);
+    assert_eq!(light_layers, vec![Some(mask4)]);
+
+    // Arbitrary ECS child stays unaffected.
+    assert!(app.world().get::<RenderLayers>(unrelated_child).is_none());
+    assert!(
+        !app.world()
+            .entity(unrelated_child)
+            .contains::<NotShadowCaster>()
+    );
+    assert!(
+        !app.world()
+            .entity(unrelated_child)
+            .contains::<NotShadowReceiver>()
+    );
+
+    // Override the second primitive explicitly: pin to mask8, allow casting shadows, keep receiver.
+    let overridden = primitives[1];
+    let inherited = primitives[0];
+    app.world_mut()
+        .unwrap()
+        .entity_mut(overridden)
+        .insert(mask8)
+        .remove::<NotShadowCaster>();
+
+    // Mutate root at runtime: switch layers back to default (mask1) and clear NotShadowCaster.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(root)
+        .insert(mask1)
+        .remove::<NotShadowCaster>();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+
+    // Un-overridden primitive tracks the root's live changes.
+    let inherited_ref = app.world().entity(inherited);
+    assert_eq!(
+        inherited_ref
+            .get::<RenderLayers>()
+            .copied()
+            .unwrap_or_default(),
+        RenderLayers::DEFAULT
+    );
+    assert!(!inherited_ref.contains::<NotShadowCaster>());
+    assert!(inherited_ref.contains::<NotShadowReceiver>());
+
+    // Overridden primitive preserves its explicit RenderLayers override.
+    let overridden_ref = app.world().entity(overridden);
+    assert_eq!(overridden_ref.get::<RenderLayers>().copied(), Some(mask8));
+    assert!(!overridden_ref.contains::<NotShadowCaster>());
+    assert!(overridden_ref.contains::<NotShadowReceiver>());
+
+    // Re-adding NotShadowCaster and RenderLayers(mask4) on the root must NOT clobber the override.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(root)
+        .insert((mask4, NotShadowCaster))
+        .remove::<NotShadowReceiver>();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+
+    let inherited_ref = app.world().entity(inherited);
+    assert_eq!(inherited_ref.get::<RenderLayers>().copied(), Some(mask4));
+    assert!(inherited_ref.contains::<NotShadowCaster>());
+    assert!(!inherited_ref.contains::<NotShadowReceiver>());
+
+    let overridden_ref = app.world().entity(overridden);
+    assert_eq!(overridden_ref.get::<RenderLayers>().copied(), Some(mask8));
+    assert!(!overridden_ref.contains::<NotShadowCaster>());
+    assert!(!overridden_ref.contains::<NotShadowReceiver>());
+}

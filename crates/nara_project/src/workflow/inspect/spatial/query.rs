@@ -445,6 +445,7 @@ pub(in crate::workflow) fn query_interruptible(
         | SpatialQuerySpec::NavReachability { .. }
         | SpatialQuerySpec::NavRaycast { .. } => Ok(navigation::query(
             &scene,
+            &mut meshes,
             spec,
             &mut external_asset_digests,
             &mut diagnostics,
