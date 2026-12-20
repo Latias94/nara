@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -8,16 +9,17 @@ use nara_app::{App, RealTime, RuntimeInstance};
 #[cfg(test)]
 use nara_asset::ProjectAssetDatabase;
 use nara_asset::{
-    AssetBatch, AssetPlugin, AssetProductRef, AssetServer, Assets, Handle,
-    allocate_anonymous_handle,
+    AssetBatch, AssetPlugin, AssetProductRef, AssetServer, AssetSlot, Assets, Handle, TextureRef,
+    allocate_anonymous_handle, image::ImageFormat,
 };
 #[cfg(test)]
 use nara_core::vfs::DirAssetSource;
 use nara_core::{Aabb3d, Affine2, Affine3A, AssetId, Color, EntityUuid, Vec2, Vec3};
 use nara_ecs::{Component, Entity, EntityWorldMut, World};
 use nara_editor_core::viewport::{
-    LocalBounds2D, PickCandidate2D, Preview2dSupportReport, Preview3dParityReport,
-    Preview3dSkippedEntry, Preview3dViewMode, ViewportCamera2D,
+    LocalBounds2D, PickAlphaMask2D, PickCandidate2D, PickClipMask2D, PickEntry2D, PickOrder2D,
+    PickTileGrid2D, Preview2dSupportReport, Preview3dParityReport, Preview3dSkippedEntry,
+    Preview3dViewMode, ViewportCamera2D,
 };
 use nara_editor_core::{SceneChangeSet, viewport3d::ViewportCamera3D};
 use nara_editor_gizmo::{
@@ -27,8 +29,8 @@ use nara_reflect::Schema;
 use nara_render_2d::{
     Camera2d, Camera2dPlugin,
     material::{AlphaMode, BlendMode, Material2dBinding},
-    sprite::{NineSlice, Sprite, SpriteScaleMode},
-    sprite_render::{SpriteRenderPlugin, SpriteRenderStats, batching::QueuedSpriteItems},
+    sprite::{NineSlice, PainterOrder, Sprite, SpriteScaleMode, painter_hierarchy_root},
+    sprite_render::{SpriteRenderPlugin, SpriteRenderStats},
     tilemap::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, Tilemap},
 };
 use nara_render_3d::{
@@ -42,8 +44,8 @@ use nara_render_core::{
     image::{ImageAsset, ImagePlugin, ImagePreparePlugin},
 };
 use nara_render_data::{
-    LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, PointLight2d, SpotLight2d,
-    Unlit2d,
+    CanvasGroup2d, ClipMask2d, LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d,
+    PointLight2d, SpotLight2d, TextureRegion, Unlit2d,
 };
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SceneEntity, SpriteSource},
@@ -105,6 +107,7 @@ pub(crate) struct PreviewScene {
 
 struct PreviewImage {
     handle: Handle<ImageAsset>,
+    alpha_pixels: Option<(u32, u32, Arc<[u8]>)>,
 }
 
 impl PreviewScene {
@@ -294,12 +297,25 @@ impl PreviewScene {
                             Some(cached) => cached.handle,
                             None => allocate_anonymous_handle()?,
                         };
-                        if installed.get(handle).is_none_or(|previous| {
-                            previous.content_hash() != prepared.content_hash()
-                        }) {
+                        let unchanged = installed.get(handle).is_some_and(|previous| {
+                            previous.content_hash() == prepared.content_hash()
+                        });
+                        if !unchanged {
                             pending.push((handle, prepared.clone()));
                         }
-                        entry.insert(PreviewImage { handle });
+                        let alpha_pixels = if unchanged {
+                            self.images
+                                .get(&id)
+                                .filter(|_| same_root)
+                                .and_then(|cached| cached.alpha_pixels.clone())
+                                .or_else(|| rgba8_alpha_pixels(prepared))
+                        } else {
+                            rgba8_alpha_pixels(prepared)
+                        };
+                        entry.insert(PreviewImage {
+                            handle,
+                            alpha_pixels,
+                        });
                     }
                 }
                 if let Some(id) = sprite.and_then(|sprite| sprite.material)
@@ -853,21 +869,127 @@ impl PreviewScene {
         *self.runtime.world().resource::<SpriteRenderStats>()
     }
 
+    #[cfg(test)]
     pub(crate) fn collect_picks(&self, output: &mut Vec<PickCandidate2D>) {
-        let world = self.runtime.world();
+        let mut entries = Vec::new();
+        self.collect_pick_entries(|_| false, &mut entries);
         output.clear();
-        output.extend(
-            self.entities
-                .values()
-                .filter_map(|&entity| tile_quad(world, entity)),
-        );
-        output.extend(
-            world
-                .resource::<QueuedSpriteItems>()
-                .as_slice()
-                .iter()
-                .filter_map(|item| sprite_quad(world, item.entity)),
-        );
+        output.extend(entries.into_iter().map(|entry| entry.quad));
+    }
+
+    /// Collects unified 2D pick entries across sprites and tilemap layers in exact back-to-front
+    /// renderer draw order (`layer`, `z`, `sort_key`, descending `sort_y`, hierarchy tie-break).
+    pub(crate) fn collect_pick_entries(
+        &self,
+        is_locked: impl Fn(EntityUuid) -> bool,
+        output: &mut Vec<PickEntry2D>,
+    ) {
+        struct StagedPick2D {
+            painter: PainterOrder,
+            hierarchy: (u32, Vec<usize>),
+            entity_index: u32,
+            id: EntityUuid,
+            entry: PickEntry2D,
+        }
+
+        let world = self.runtime.world();
+        let max_depth = self.entities.len();
+        let mut staged: Vec<StagedPick2D> = Vec::new();
+        for (&id, &entity) in &self.entities {
+            let Some(affine) = visible_affine(world, entity) else {
+                continue;
+            };
+            let Some(global) = world.get::<GlobalTransform2d>(entity) else {
+                continue;
+            };
+            if !global.z().is_finite() {
+                continue;
+            }
+            let locked = is_locked(id);
+            let clip_masks = collect_clip_masks(world, entity, max_depth);
+            let mut path = Vec::new();
+            let root = painter_hierarchy_root(world, entity, &mut path);
+            let hierarchy = (root, path);
+
+            if let Some(sprite) = world.get::<Sprite>(entity) {
+                let center = sprite.local_center();
+                let half_size = sprite.visible_size().abs() * 0.5;
+                if let Some(bounds) = LocalBounds2D::new(center - half_size, center + half_size) {
+                    let painter = sprite_painter_order(world, entity, sprite, global);
+                    if let Some(mut entry) =
+                        PickEntry2D::new(id, bounds, affine, PickOrder2D::default())
+                    {
+                        entry.alpha_mask = sprite_alpha_mask(world, sprite, &self.images);
+                        entry.clip_masks = clip_masks.clone();
+                        entry.locked = locked;
+                        staged.push(StagedPick2D {
+                            painter,
+                            hierarchy: hierarchy.clone(),
+                            entity_index: entity.index_u32(),
+                            id,
+                            entry,
+                        });
+                    }
+                }
+            }
+
+            if let Some(map) = world.get::<TilemapSource>(entity) {
+                let min = Vec2::new(map.origin_x as f32, map.origin_y as f32) * map.tile_size;
+                let max = min + Vec2::new(map.width as f32, map.height as f32) * map.tile_size;
+                if let Some(bounds) = LocalBounds2D::new(min, max) {
+                    let (layer, sort_key) = world
+                        .get::<Tilemap>(entity)
+                        .map_or((map.layer, 0), |tm| (tm.layer.index, tm.sort_key));
+                    let painter = PainterOrder {
+                        layer,
+                        z: global.z(),
+                        sort_key,
+                        sort_y: 0.0,
+                    };
+                    if let Some(mut entry) =
+                        PickEntry2D::new(id, bounds, affine, PickOrder2D::default())
+                    {
+                        entry.tile_grid = Some(PickTileGrid2D {
+                            tile_size: map.tile_size,
+                            origin_x: map.origin_x,
+                            origin_y: map.origin_y,
+                            width: map.width,
+                            height: map.height,
+                            cells: Arc::from(map.cells.0.as_slice()),
+                        });
+                        entry.clip_masks = clip_masks;
+                        entry.locked = locked;
+                        staged.push(StagedPick2D {
+                            painter,
+                            hierarchy,
+                            entity_index: entity.index_u32(),
+                            id,
+                            entry,
+                        });
+                    }
+                }
+            }
+        }
+        staged.sort_by(|left, right| {
+            left.painter
+                .compare(&right.painter)
+                .then_with(|| left.hierarchy.cmp(&right.hierarchy))
+                .then_with(|| left.entity_index.cmp(&right.entity_index))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        output.clear();
+        output.reserve(staged.len());
+        for (index, item) in staged.into_iter().enumerate() {
+            let mut entry = item.entry;
+            entry.order = PickOrder2D {
+                layer: item.painter.layer,
+                z: item.painter.z,
+                sort_key: item.painter.sort_key,
+                sort_y: item.painter.sort_y,
+                tie_break: index as u64,
+            };
+            output.push(entry);
+        }
     }
 
     pub(crate) fn selection_quad(&self, entity: EntityUuid) -> Option<PickCandidate2D> {
@@ -1183,6 +1305,8 @@ struct SceneRow {
     sprite: Option<SpriteSource>,
     collider: Option<ColliderSource>,
     geometry: Option<nara_scene::components::ColliderGeometrySource>,
+    clip_mask: Option<ClipMask2d>,
+    canvas_group: Option<CanvasGroup2d>,
     lighting_2d: Lighting2dRow,
 }
 
@@ -1224,6 +1348,8 @@ impl SceneRow {
             sprite: typed::<SpriteSource>(entity)?,
             collider: typed::<ColliderSource>(entity)?,
             geometry: typed(entity)?,
+            clip_mask: typed(entity)?,
+            canvas_group: typed(entity)?,
             lighting_2d: Lighting2dRow::read(entity)?,
         })
     }
@@ -1365,6 +1491,8 @@ fn apply_rows(
         );
         set_optional(&mut entity, row.collider);
         set_optional(&mut entity, row.geometry);
+        set_optional(&mut entity, row.clip_mask);
+        set_optional(&mut entity, row.canvas_group);
         row.lighting_2d.apply(&mut entity);
         if let (Some(source), Some(handle)) = (&row.map, row.tileset) {
             sync_tiles(&mut entity, source, row.orientations.as_ref(), handle);
@@ -1483,6 +1611,128 @@ fn sprite_quad(world: &World, entity: Entity) -> Option<PickCandidate2D> {
     let half_size = sprite.visible_size().abs() * 0.5;
     let bounds = LocalBounds2D::new(center - half_size, center + half_size)?;
     PickCandidate2D::new(id, bounds, visible_affine(world, entity)?)
+}
+
+fn rgba8_alpha_pixels(image: &ImageAsset) -> Option<(u32, u32, Arc<[u8]>)> {
+    if image.format() != ImageFormat::Rgba8 {
+        return None;
+    }
+    let extent = image.extent();
+    if extent.width == 0 || extent.height == 0 {
+        return None;
+    }
+    Some((extent.width, extent.height, Arc::from(image.pixels())))
+}
+
+fn sprite_painter_order(
+    world: &World,
+    entity: Entity,
+    sprite: &Sprite,
+    global: &GlobalTransform2d,
+) -> PainterOrder {
+    if sprite.inherit_sort
+        && sprite.y_sort_anchor.is_none()
+        && let Some(parent) = world.get::<ChildOf>(entity).map(ChildOf::parent)
+        && let (Some(parent_sprite), Some(parent_global)) = (
+            world.get::<Sprite>(parent),
+            world.get::<GlobalTransform2d>(parent),
+        )
+        && parent_sprite.sort_key == sprite.sort_key
+    {
+        return PainterOrder {
+            layer: parent_sprite.layer,
+            z: parent_global.z(),
+            sort_key: sprite.sort_key,
+            sort_y: parent_sprite
+                .y_sort_anchor
+                .map_or(0.0, |anchor| parent_global.affine().transform_point2(anchor).y),
+        };
+    }
+    PainterOrder {
+        layer: sprite.layer,
+        z: global.z(),
+        sort_key: sprite.sort_key,
+        sort_y: sprite
+            .y_sort_anchor
+            .map_or(0.0, |anchor| global.affine().transform_point2(anchor).y),
+    }
+}
+
+fn sprite_alpha_mask(
+    world: &World,
+    sprite: &Sprite,
+    cached_images: &HashMap<AssetId, PreviewImage>,
+) -> Option<PickAlphaMask2D> {
+    let TextureRef::Image(slot) = sprite.material.texture.as_ref()? else {
+        return None;
+    };
+    let (width, height, rgba8) = match slot {
+        AssetSlot::Handle(handle) => cached_images
+            .values()
+            .find(|image| image.handle == *handle)
+            .and_then(|image| image.alpha_pixels.clone())
+            .or_else(|| {
+                world
+                    .get_resource::<Assets<ImageAsset>>()
+                    .and_then(|assets| assets.get(*handle))
+                    .and_then(rgba8_alpha_pixels)
+            })?,
+        AssetSlot::Inline(image) => rgba8_alpha_pixels(image)?,
+        AssetSlot::Product(product) => world
+            .get_resource::<AssetServer>()
+            .and_then(|server| server.get_product_handle::<ImageAsset>(*product))
+            .and_then(|handle| world.get_resource::<Assets<ImageAsset>>()?.get(handle))
+            .and_then(rgba8_alpha_pixels)?,
+    };
+    let region = sprite.texture_region.unwrap_or(TextureRegion::FULL);
+    Some(PickAlphaMask2D {
+        width,
+        height,
+        rgba8,
+        uv_min: region.min,
+        uv_max: region.min + region.size,
+        flip_x: sprite.flip_x,
+        flip_y: sprite.flip_y,
+        tint_alpha: sprite.material.tint.a,
+    })
+}
+
+fn collect_clip_masks(world: &World, entity: Entity, max_depth: usize) -> Vec<PickClipMask2D> {
+    let mut masks = Vec::new();
+    let mut cursor = Some(entity);
+    let mut depth = 0;
+    while let Some(current) = cursor {
+        if let Some(global) = world.get::<GlobalTransform2d>(current) {
+            let affine = global.affine();
+            if affine.is_finite() {
+                if let Some(&clip) = world.get::<ClipMask2d>(current) {
+                    masks.push(PickClipMask2D {
+                        world_from_local: affine,
+                        size: clip.size,
+                        corner_radius: clip.corner_radius,
+                        inverted: clip.inverted,
+                    });
+                }
+                if let Some(size) = world
+                    .get::<CanvasGroup2d>(current)
+                    .and_then(|group| group.clip_rect)
+                {
+                    masks.push(PickClipMask2D {
+                        world_from_local: affine,
+                        size,
+                        corner_radius: 0.0,
+                        inverted: false,
+                    });
+                }
+            }
+        }
+        depth += 1;
+        if depth > max_depth {
+            break;
+        }
+        cursor = world.get::<ChildOf>(current).map(ChildOf::parent);
+    }
+    masks
 }
 
 fn append_collider(

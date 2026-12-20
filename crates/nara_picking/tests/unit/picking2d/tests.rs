@@ -508,3 +508,268 @@ fn ray_pick_2d_plugin_routes_presses_respects_ui_layers_dpi_and_stale_windows() 
     ));
     assert!(hits.is_empty());
 }
+
+#[test]
+fn unified_2d_picking_orders_sprites_and_tilemaps_and_skips_empty_cells() {
+    let mut app = App::new();
+    app.add_plugins(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    // 2x2 grid covering [0, 32] x [0, 32]: cell (0,0) occupied, cell (1,0) empty, (0,1) & (1,1) occupied.
+    let lower_tiles = world
+        .spawn((
+            PickTileLayer2d::new(Vec2::splat(16.0), 2, 2, 0, vec![1, 1, 1, 1]),
+            Transform2d::IDENTITY,
+            Pickable2d,
+        ))
+        .id();
+    let upper_tiles = world
+        .spawn((
+            PickTileLayer2d::new(Vec2::splat(16.0), 2, 2, 2, vec![1, 0, 1, 1]),
+            Transform2d::IDENTITY,
+            Pickable2d,
+        ))
+        .id();
+    let sprite = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(32.0), Color::WHITE).with_layer(1),
+            Transform2d::from_xy(16.0, 16.0),
+            Pickable2d,
+        ))
+        .id();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+
+    let world = app.world();
+    let occupied_cell = Vec2::new(8.0, 8.0);
+    let empty_upper_cell = Vec2::new(24.0, 8.0);
+    let policy = Pick2dPolicy::strict();
+
+    // Order is lower_tiles (0) < sprite (1) < upper_tiles (2).
+    assert_eq!(
+        pick_2d_with_policy(world, occupied_cell, RenderLayers::DEFAULT, policy),
+        Some(upper_tiles)
+    );
+    // Empty cell in upper_tiles (2) passes through to sprite (1).
+    assert_eq!(
+        pick_2d_with_policy(world, empty_upper_cell, RenderLayers::DEFAULT, policy),
+        Some(sprite)
+    );
+    // Disabling skip_empty_tiles lets upper_tiles capture even its empty cell.
+    assert_eq!(
+        pick_2d_with_policy(
+            world,
+            empty_upper_cell,
+            RenderLayers::DEFAULT,
+            policy.with_skip_empty_tiles(false),
+        ),
+        Some(upper_tiles)
+    );
+
+    // Swapping sprite layer above upper_tiles flips the winner on the occupied cell.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Sprite>(sprite)
+        .unwrap()
+        .layer = 5;
+    assert_eq!(
+        pick_2d_with_policy(app.world(), occupied_cell, RenderLayers::DEFAULT, policy),
+        Some(sprite)
+    );
+    // Swapping lower_tiles above both flips the winner again.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<PickTileLayer2d>(lower_tiles)
+        .unwrap()
+        .layer = 10;
+    assert_eq!(
+        pick_2d_with_policy(app.world(), occupied_cell, RenderLayers::DEFAULT, policy),
+        Some(lower_tiles)
+    );
+    assert_eq!(
+        pick_2d_with_policy(app.world(), empty_upper_cell, RenderLayers::DEFAULT, policy),
+        Some(lower_tiles)
+    );
+}
+
+#[test]
+fn unified_2d_picking_respects_alpha_holes_clip_masks_locks_and_camera_zoom() {
+    use std::sync::Arc;
+
+    use nara_asset::{
+        TextureRef,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    };
+    use nara_render_data::{CanvasGroup2d, ClipMask2d};
+    use nara_scene::spatial::ChildOf;
+
+    // 4x4 RGBA8 donut texture: opaque border, transparent 2x2 center hole.
+    let mut pixels = vec![255u8; 4 * 4 * 4];
+    for y in 1..3 {
+        for x in 1..3 {
+            pixels[(y * 4 + x) * 4 + 3] = 0;
+        }
+    }
+    let donut = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(4, 4),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            pixels,
+        )
+        .unwrap(),
+    );
+
+    let mut app = App::new();
+    app.add_plugins(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let back = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(40.0), Color::WHITE).with_layer(0),
+            Transform2d::IDENTITY,
+            Pickable2d,
+        ))
+        .id();
+    let front_donut = world
+        .spawn((
+            Sprite::from_image(TextureRef::inline(donut), Vec2::splat(40.0)).with_layer(1),
+            Transform2d::IDENTITY,
+            Pickable2d,
+        ))
+        .id();
+    let clip_parent = world
+        .spawn((
+            ClipMask2d {
+                size: Vec2::new(10.0, 40.0),
+                corner_radius: 0.0,
+                inverted: false,
+            },
+            Transform2d::from_xy(-10.0, 0.0),
+        ))
+        .id();
+    let clipped_top = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(40.0), Color::WHITE).with_layer(2),
+            Transform2d::from_xy(10.0, 0.0),
+            ChildOf(clip_parent),
+            Pickable2d,
+        ))
+        .id();
+    let locked_overlay = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(40.0), Color::WHITE).with_layer(3),
+            Transform2d::IDENTITY,
+            Pickable2d,
+            PickLocked2d,
+        ))
+        .id();
+    let group_parent = world
+        .spawn((
+            CanvasGroup2d::default().with_clip_rect(Vec2::new(8.0, 8.0)),
+            Transform2d::from_xy(15.0, 15.0),
+        ))
+        .id();
+    let group_child = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(20.0), Color::WHITE).with_layer(4),
+            Transform2d::IDENTITY,
+            ChildOf(group_parent),
+            Pickable2d,
+        ))
+        .id();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+
+    let world = app.world();
+    let strict = Pick2dPolicy::strict();
+
+    // Locked overlay at layer 3 is skipped by default, hit only when skip_locked is false.
+    assert_eq!(
+        pick_2d_with_policy(
+            world,
+            Vec2::ZERO,
+            RenderLayers::DEFAULT,
+            strict.with_skip_locked(false),
+        ),
+        Some(locked_overlay)
+    );
+    // At center (0, 0): locked_overlay skipped, clipped_top clipped out (mask covers x in [-15, -5]),
+    // front_donut has alpha=0 hole -> hits back!
+    assert_eq!(
+        pick_2d_with_policy(world, Vec2::ZERO, RenderLayers::DEFAULT, strict),
+        Some(back)
+    );
+    // Disabling alpha_threshold lets front_donut catch the transparent hole.
+    assert_eq!(
+        pick_2d_with_policy(
+            world,
+            Vec2::ZERO,
+            RenderLayers::DEFAULT,
+            strict.with_alpha_threshold(None),
+        ),
+        Some(front_donut)
+    );
+    // On front_donut's opaque right rim (15, 0): outside clip_parent & outside group_parent clip.
+    assert_eq!(
+        pick_2d_with_policy(world, Vec2::new(15.0, 0.0), RenderLayers::DEFAULT, strict),
+        Some(front_donut)
+    );
+    // Inside clip_parent's mask at (-10, 0): hits clipped_top (layer 2).
+    assert_eq!(
+        pick_2d_with_policy(world, Vec2::new(-10.0, 0.0), RenderLayers::DEFAULT, strict),
+        Some(clipped_top)
+    );
+    // Disabling respect_masks lets clipped_top win even at (0, 0).
+    assert_eq!(
+        pick_2d_with_policy(
+            world,
+            Vec2::ZERO,
+            RenderLayers::DEFAULT,
+            strict.with_respect_masks(false),
+        ),
+        Some(clipped_top)
+    );
+    // Inside group_parent's CanvasGroup2d clip_rect at (15, 15) hits group_child; at (22, 15) misses it.
+    assert_eq!(
+        pick_2d_with_policy(world, Vec2::new(15.0, 15.0), RenderLayers::DEFAULT, strict),
+        Some(group_child)
+    );
+    assert_ne!(
+        pick_2d_with_policy(world, Vec2::new(22.0, 15.0), RenderLayers::DEFAULT, strict),
+        Some(group_child)
+    );
+
+    // Zoom and pan invariance through ExtractedView projection.
+    let viewport = ViewportRect::new(0, 0, 200, 150).unwrap();
+    let camera = Entity::PLACEHOLDER;
+    for (pan, zoom) in [
+        (Vec2::ZERO, 1.0_f32),
+        (Vec2::new(7.5, -4.25), 0.5),
+        (Vec2::new(-12.0, 6.0), 2.5),
+        (Vec2::new(3.25, 2.75), 4.0),
+    ] {
+        let mapping = ViewMapping2d::orthographic(
+            nara_core::Mat3::from_translation(pan),
+            viewport.physical_height as f32 / zoom,
+            viewport,
+        )
+        .unwrap();
+        let view = ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: camera,
+            target: RenderTarget::PrimaryWindow,
+            viewport,
+            mapping: mapping.into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        };
+        for (world_pt, expected) in [
+            (Vec2::ZERO, back),
+            (Vec2::new(15.0, 0.0), front_donut),
+            (Vec2::new(-10.0, 0.0), clipped_top),
+            (Vec2::new(15.0, 15.0), group_child),
+        ] {
+            let screen_pt = view.world_to_viewport(world_pt).unwrap();
+            let hit = RayPickQuery2d::pick_pointer_with_policy(world, &view, screen_pt, strict)
+                .expect("expected pointer hit at zoomed/panned view");
+            assert_eq!(hit.entity, expected);
+        }
+    }
+}

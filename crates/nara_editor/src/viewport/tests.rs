@@ -1698,3 +1698,101 @@ fn timeline_previews_relay_scale_only_in_the_viewport() {
     panel.sync_timeline(&mut store, &ws, 0., true);
     check(&mut viewport, &panel, &ws, Vec2::ONE);
 }
+
+#[test]
+fn viewport_2d_framing_guide_and_3d_clearance_overlays_default_off_and_emit_when_enabled() {
+    use nara_core::UVec2;
+    use nara_editor_core::spatial_ai::{CapsuleProbe3d, ClearanceBlockKind};
+    use nara_editor_gizmo::{DoorwayCalloutOverlay3d, JointOverlay3d};
+    use nara_scene::{
+        authoring::{SceneDocument, SceneEntity},
+        components::Collider3dSource,
+        spatial::Transform3d,
+    };
+
+    let (_tmp, ws) = crate::workspace::fixture();
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_workspace(&ws);
+
+    // 2D framing guide is disabled by default so Studio captures stay untouched.
+    assert!(!viewport.framing_guide_2d.enabled);
+    let baseline_2d = viewport.build_overlay(ws.session()).primitives.len();
+    viewport.set_framing_guide_2d(
+        CameraFramingGuide2d::pixel_art(UVec2::new(320, 180)).with_safe_inset(Some(0.05)),
+    );
+    let guided_2d = viewport.build_overlay(ws.session()).primitives.len();
+    assert_eq!(guided_2d, baseline_2d + 2);
+    assert!(!viewport.toggle_framing_guide_2d());
+    assert_eq!(
+        viewport.build_overlay(ws.session()).primitives.len(),
+        baseline_2d
+    );
+
+    // 3D local clearance probe detects a narrow doorway and populates 3D debug overlays cleanly.
+    let mut doc = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7839100".parse().unwrap());
+    let mut left = SceneEntity::new(
+        "91c87da8-b82a-4a5f-90d0-ab6ea3881001".parse().unwrap(),
+        "LeftJamb",
+    );
+    left.set(&Transform3d::from_translation(Vec3::new(-1.35, 1.5, 0.0)))
+        .unwrap();
+    left.set(&Collider3dSource {
+        shape: "cuboid".into(),
+        half_extents: Vec3::new(1.0, 1.5, 0.2),
+        ..Collider3dSource::default()
+    })
+    .unwrap();
+    let mut right = SceneEntity::new(
+        "91c87da8-b82a-4a5f-90d0-ab6ea3881002".parse().unwrap(),
+        "RightJamb",
+    );
+    right
+        .set(&Transform3d::from_translation(Vec3::new(1.35, 1.5, 0.0)))
+        .unwrap();
+    right
+        .set(&Collider3dSource {
+            shape: "cuboid".into(),
+            half_extents: Vec3::new(1.0, 1.5, 0.2),
+            ..Collider3dSource::default()
+        })
+        .unwrap();
+    doc.entities = vec![left, right];
+
+    let probe = CapsuleProbe3d::standing_at(Vec3::ZERO, 0.5, 0.45);
+    let report = viewport.probe_character_clearance_3d(&doc, probe);
+    assert!(!report.clear);
+    assert_eq!(report.block_kind, Some(ClearanceBlockKind::Radius));
+
+    let layout = Layout {
+        origin: Vec2::ZERO,
+        size: viewport.camera_3d.panel_size(),
+        scale: 1.0,
+    };
+    viewport.mode = ViewportMode::ThreeD;
+    let snapshot = viewport.snapshot(ws.session(), layout).unwrap();
+    assert!(viewport.debug_overlays_3d.is_empty());
+    let baseline_3d = viewport.overlay_3d(&snapshot).primitives.len();
+
+    viewport.set_debug_overlays_3d(DebugOverlays3d {
+        joints: vec![JointOverlay3d {
+            anchor_a: Vec3::new(0.0, 1.0, 0.0),
+            anchor_b: Vec3::new(0.5, 1.0, 0.0),
+            axis: Vec3::Y,
+            angular_limits: Some((-0.8, 0.8)),
+            scale: 0.5,
+            selected: false,
+        }],
+        clearance_probes: vec![clearance_overlay_from_report(probe, report)],
+        doorway_callouts: vec![DoorwayCalloutOverlay3d {
+            center: Vec3::ZERO,
+            width_axis: Vec3::X,
+            opening_width: 0.7,
+            opening_height: 2.2,
+            required_width: 0.9,
+            required_height: 1.9,
+            walkable: false,
+        }],
+    });
+    let with_debug_3d = viewport.overlay_3d(&snapshot).primitives.len();
+    assert!(with_debug_3d > baseline_3d);
+}

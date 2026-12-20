@@ -24,9 +24,11 @@ use crate::{OverlayStroke, upload};
 
 use crate::pipeline::PipelineCache;
 pub use debug::{
-    BoneOverlay3d, ColliderOverlay3d, LightOverlay3d, NavMeshOverlay3d,
-    camera_frustum_3d_primitives, collider_3d_primitives, light_3d_primitives,
-    navmesh_3d_primitives, skeleton_3d_primitives,
+    BoneOverlay3d, CharacterClearanceOverlay3d, ClearanceBlockKind3d, ColliderOverlay3d,
+    DoorwayCalloutOverlay3d, JointOverlay3d, LightOverlay3d, NavMeshOverlay3d,
+    camera_frustum_3d_primitives, character_clearance_3d_primitives, collider_3d_primitives,
+    doorway_callout_3d_primitives, joint_3d_primitives, light_3d_primitives, navmesh_3d_primitives,
+    skeleton_3d_primitives,
 };
 pub use geometry::OrientationTriadLayout;
 use geometry::Vertex;

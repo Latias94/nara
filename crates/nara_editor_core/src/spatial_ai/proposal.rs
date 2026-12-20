@@ -14,7 +14,7 @@ use nara_scene::authoring::{
 };
 
 use super::{
-    NoopSpatialQueryProvider, PlacementChecks, PlacementQuery, SpatialQueryProvider,
+    LocalSceneSpatialQuery, PlacementChecks, PlacementQuery, SpatialQueryProvider,
     SpatialQueryResult,
 };
 use crate::viewport_common::GizmoLease;
@@ -111,7 +111,7 @@ pub struct ProposalStore {
 
 impl Default for ProposalStore {
     fn default() -> Self {
-        Self::new(NoopSpatialQueryProvider)
+        Self::new(LocalSceneSpatialQuery::default())
     }
 }
 

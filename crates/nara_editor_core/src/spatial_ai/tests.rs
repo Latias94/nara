@@ -79,3 +79,291 @@ fn geometry_preserves_view_key_bounds_displacement_and_anchor() {
         (offset - Vec3::X * 0.25, offset + Vec3::X * 0.25)
     );
 }
+
+fn spatial_entity_id(suffix: u16) -> EntityUuid {
+    format!("91c87da8-b82a-4a5f-90d0-ab6ea388{suffix:04x}")
+        .parse()
+        .unwrap()
+}
+
+fn box_entity(
+    id: EntityUuid,
+    name: &str,
+    transform: nara_scene::spatial::Transform3d,
+    half_extents: Vec3,
+) -> nara_scene::authoring::SceneEntity {
+    use nara_scene::{authoring::SceneEntity, components::Collider3dSource};
+    let mut entity = SceneEntity::new(id, name);
+    entity.set(&transform).unwrap();
+    entity
+        .set(&Collider3dSource {
+            shape: "cuboid".into(),
+            half_extents,
+            ..Collider3dSource::default()
+        })
+        .unwrap();
+    entity
+}
+
+#[test]
+fn local_scene_spatial_query_pinpoints_narrow_and_low_doorway_capsule_clearance_failures() {
+    use nara_scene::{authoring::SceneDocument, spatial::Transform3d};
+
+    let query = LocalSceneSpatialQuery::default();
+    let left_jamb = spatial_entity_id(1);
+    let right_jamb = spatial_entity_id(2);
+    let lintel = spatial_entity_id(3);
+
+    // 1. Visually open 0.70m doorway (x in [-0.35, +0.35], height 3.0m) at z = 0:
+    // character capsule has radius 0.45m (diameter 0.90m > 0.70m), half_height 0.50m (total 1.90m).
+    let mut narrow_doc =
+        SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7839001".parse().unwrap());
+    narrow_doc.entities = vec![
+        box_entity(
+            left_jamb,
+            "LeftJamb",
+            Transform3d::from_translation(Vec3::new(-1.35, 1.5, 0.0)),
+            Vec3::new(1.0, 1.5, 0.2),
+        ),
+        box_entity(
+            right_jamb,
+            "RightJamb",
+            Transform3d::from_translation(Vec3::new(1.35, 1.5, 0.0)),
+            Vec3::new(1.0, 1.5, 0.2),
+        ),
+    ];
+
+    let doorway_probe = CapsuleProbe3d::standing_at(Vec3::ZERO, 0.50, 0.45);
+    let report = query.check_capsule_clearance(&narrow_doc, doorway_probe, None);
+    assert!(!report.clear);
+    assert_eq!(report.block_kind, Some(ClearanceBlockKind::Radius));
+    assert!((report.clearance_deficit - 0.10).abs() < 1e-3);
+    assert!(
+        report.blocking_entity == Some(left_jamb) || report.blocking_entity == Some(right_jamb)
+    );
+    let contact = report.contact_point.expect("contact point on jamb");
+    assert!((contact.x.abs() - 0.35).abs() < 1e-3);
+    let normal = report.contact_normal.expect("outward jamb normal");
+    assert!(normal.x.abs() > 0.99 && normal.y.abs() < 1e-3);
+
+    // Sweeping from z = -2.0 (clear room) through z = 0.0 (narrow doorway) to z = +2.0 pinpoints
+    // the exact doorway blockage zone rather than start/end rooms.
+    let sweep = query.probe_capsule_path(
+        &narrow_doc,
+        Vec3::new(0.0, 0.95, -2.0),
+        Vec3::new(0.0, 0.95, 2.0),
+        0.50,
+        0.45,
+        40,
+        None,
+    );
+    assert!(!sweep.clear);
+    assert_eq!(sweep.block_kind, Some(ClearanceBlockKind::Radius));
+    assert!(
+        sweep.probe_center.z.abs() <= 0.65,
+        "expected block near doorway z=0, got {:?}",
+        sweep.probe_center
+    );
+
+    // 2. Wide 1.20m doorway (x in [-0.60, +0.60]) with a low lintel at y = 1.65m
+    // (visually open, but shorter than the 1.90m character capsule!).
+    let mut low_doc = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7839002".parse().unwrap());
+    low_doc.entities = vec![
+        box_entity(
+            left_jamb,
+            "LeftJamb",
+            Transform3d::from_translation(Vec3::new(-1.60, 1.5, 0.0)),
+            Vec3::new(1.0, 1.5, 0.2),
+        ),
+        box_entity(
+            right_jamb,
+            "RightJamb",
+            Transform3d::from_translation(Vec3::new(1.60, 1.5, 0.0)),
+            Vec3::new(1.0, 1.5, 0.2),
+        ),
+        box_entity(
+            lintel,
+            "LowLintel",
+            Transform3d::from_translation(Vec3::new(0.0, 2.15, 0.0)),
+            Vec3::new(0.60, 0.50, 0.2),
+        ),
+    ];
+
+    let low_report = query.check_capsule_clearance(&low_doc, doorway_probe, None);
+    assert!(!low_report.clear);
+    assert_eq!(low_report.block_kind, Some(ClearanceBlockKind::Headroom));
+    assert_eq!(low_report.blocking_entity, Some(lintel));
+    assert!((low_report.clearance_deficit - 0.25).abs() < 1e-3);
+    let lintel_contact = low_report.contact_point.expect("contact on lintel underside");
+    assert!((lintel_contact.y - 1.65).abs() < 1e-3);
+    let lintel_normal = low_report.contact_normal.expect("downward lintel normal");
+    assert!(lintel_normal.y < -0.99);
+
+    // Raising the lintel underside to y = 2.05m clears the 1.90m capsule with +0.15m margin.
+    low_doc.entities[2]
+        .set(&Transform3d::from_translation(Vec3::new(0.0, 2.55, 0.0)))
+        .unwrap();
+    let clear_report = query.check_capsule_clearance(&low_doc, doorway_probe, None);
+    assert!(clear_report.clear);
+    assert_eq!(clear_report.clearance_deficit, 0.0);
+    assert!((clear_report.clearance - 0.15).abs() < 1e-3);
+}
+
+#[test]
+fn local_scene_spatial_query_handles_parent_chains_negative_scale_raycasts_and_missing_nav() {
+    use nara_reflect::{ComponentSchemaCatalog, Schema as _};
+    use nara_scene::{
+        authoring::{SceneDocument, SceneEntity},
+        components::Collider3dSource,
+        spatial::Transform3d,
+    };
+
+    use crate::{EditorDocument, EditorRegistry, EditorSession};
+
+    let parent_id = spatial_entity_id(10);
+    let mirrored_wall_id = spatial_entity_id(11);
+    let floor_id = spatial_entity_id(12);
+    let actor_id = spatial_entity_id(13);
+    let sphere_id = spatial_entity_id(14);
+    let capsule_id = spatial_entity_id(15);
+
+    let mut parent = SceneEntity::new(parent_id, "MirroredFrame");
+    parent
+        .set(&Transform3d {
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::new(-1.0, 1.0, 1.0),
+        })
+        .unwrap();
+
+    // Local x = +2.0 under parent scale (-1, 1, 1) places this wall at world x = -2.0!
+    let mut mirrored_wall = box_entity(
+        mirrored_wall_id,
+        "MirroredWall",
+        Transform3d::from_translation(Vec3::new(2.0, 1.0, 0.0)),
+        Vec3::new(0.25, 1.0, 1.0),
+    );
+    mirrored_wall.parent = Some(parent_id);
+
+    let floor = box_entity(
+        floor_id,
+        "Floor",
+        Transform3d::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+        Vec3::new(10.0, 0.5, 10.0),
+    );
+    let actor = box_entity(
+        actor_id,
+        "Crate",
+        Transform3d::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+        Vec3::splat(0.5),
+    );
+    let mut sphere = SceneEntity::new(sphere_id, "Orb");
+    sphere
+        .set(&Transform3d::from_translation(Vec3::new(4.0, 1.0, 0.0)))
+        .unwrap();
+    sphere
+        .set(&Collider3dSource {
+            shape: "sphere".into(),
+            radius: 0.5,
+            ..Collider3dSource::default()
+        })
+        .unwrap();
+    let mut pillar = SceneEntity::new(capsule_id, "PillarCapsule");
+    pillar
+        .set(&Transform3d::from_translation(Vec3::new(0.0, 1.0, 4.0)))
+        .unwrap();
+    pillar
+        .set(&Collider3dSource {
+            shape: "capsule_y".into(),
+            half_height: 0.5,
+            radius: 0.4,
+            ..Collider3dSource::default()
+        })
+        .unwrap();
+
+    let mut doc = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7839003".parse().unwrap());
+    doc.entities = vec![parent, mirrored_wall, floor, actor, sphere, pillar];
+
+    let query = LocalSceneSpatialQuery::default();
+    // Ray along -X hits the mirrored wall at x = -1.75 (distance 1.75), NOT at +2.0!
+    let hit_wall = query
+        .raycast(
+            &doc,
+            Ray3d::new(Vec3::new(0.0, 1.0, 0.0), Vec3::NEG_X).unwrap(),
+            10.0,
+            Some(actor_id),
+        )
+        .expect("mirrored wall raycast hit");
+    assert_eq!(hit_wall.entity, mirrored_wall_id);
+    assert!((hit_wall.distance - 1.75).abs() < 1e-4);
+    assert!(hit_wall.normal.abs_diff_eq(Vec3::X, 1e-4));
+
+    // Ray along +X hits sphere at x = 3.5 (distance 3.5).
+    let hit_sphere = query
+        .raycast(
+            &doc,
+            Ray3d::new(Vec3::new(0.0, 1.0, 0.0), Vec3::X).unwrap(),
+            10.0,
+            Some(actor_id),
+        )
+        .expect("sphere raycast hit");
+    assert_eq!(hit_sphere.entity, sphere_id);
+    assert!((hit_sphere.distance - 3.5).abs() < 1e-4);
+
+    // Ray along +Z hits capsule at z = 3.6 (distance 3.6).
+    let hit_capsule = query
+        .raycast(
+            &doc,
+            Ray3d::new(Vec3::new(0.0, 1.0, 0.0), Vec3::Z).unwrap(),
+            10.0,
+            Some(actor_id),
+        )
+        .expect("capsule raycast hit");
+    assert_eq!(hit_capsule.entity, capsule_id);
+    assert!((hit_capsule.distance - 3.6).abs() < 1e-4);
+
+    // SpatialQueryProvider checks via EditorSession snapshot:
+    // resting actor on floor -> support Clear, overlap Clear, reachability Unknown with explicit reason!
+    let registry = EditorRegistry::new(
+        [
+            Transform3d::type_schema().unwrap(),
+            Collider3dSource::type_schema().unwrap(),
+        ],
+        ComponentSchemaCatalog::default(),
+    )
+    .unwrap();
+    let session = EditorSession::new(EditorDocument::new(doc.clone()).unwrap(), registry);
+    let snapshot = session.authoring_snapshot();
+    let placement = PlacementQuery {
+        entity: snapshot.entity(actor_id).unwrap(),
+        before: &snapshot,
+        proposed: &snapshot,
+        before_scene: &doc,
+        proposed_scene: &doc,
+    };
+    assert_eq!(query.support(placement), SpatialQueryResult::Clear);
+    assert_eq!(query.overlap(placement), SpatialQueryResult::Clear);
+    assert_eq!(
+        query.reachability(placement),
+        SpatialQueryResult::Unknown {
+            reason: "no navigation mesh provider installed".into(),
+        }
+    );
+
+    // Move actor into the mirrored wall at (-2.0, 1.0, 0.0) -> overlap Conflict!
+    let mut colliding_doc = doc.clone();
+    colliding_doc.entities[3]
+        .set(&Transform3d::from_translation(Vec3::new(-2.0, 1.0, 0.0)))
+        .unwrap();
+    let colliding_placement = PlacementQuery {
+        entity: snapshot.entity(actor_id).unwrap(),
+        before: &snapshot,
+        proposed: &snapshot,
+        before_scene: &doc,
+        proposed_scene: &colliding_doc,
+    };
+    assert!(matches!(
+        query.overlap(colliding_placement),
+        SpatialQueryResult::Conflict { .. }
+    ));
+}

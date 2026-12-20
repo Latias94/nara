@@ -8,6 +8,7 @@ use nara_editor_core::viewport::{
 };
 use nara_editor_core::viewport3d::GizmoSelection3d;
 use spatial::{Layout, Snapshot, SpatialDrag, orientation_axis_at};
+pub use spatial::{DebugOverlays3d, clearance_overlay_from_report};
 use std::rc::Rc;
 
 use std::{io, path::Path};
@@ -24,8 +25,9 @@ use nara_core::{AssetId, Color, EntityUuid, Vec2, Vec3};
 use nara_editor_core::{
     EditorSession,
     viewport::{
-        Gizmo2D, GizmoDrag2D, GizmoGeometry2D, GizmoSelection2D, GizmoSnap, GridSnap, PanelPoint,
-        PanelSize, PickCandidate2D, ToolMode, ViewportCamera2D, WorldPoint,
+        CameraFramingGuide2d, Gizmo2D, GizmoDrag2D, GizmoGeometry2D, GizmoSelection2D, GizmoSnap,
+        GridSnap, PanelPoint, PanelSize, Pick2dPolicy, PickEntry2D, ToolMode, ViewportCamera2D,
+        WorldPoint,
     },
     viewport3d::{ViewportCamera3D, ViewportProjection3D},
 };
@@ -320,6 +322,8 @@ pub struct EditorViewport {
     pub snap_angle_deg: f32,
     pub show_grid: bool,
     pub show_colliders: bool,
+    pub framing_guide_2d: CameraFramingGuide2d,
+    pub debug_overlays_3d: DebugOverlays3d,
     pub dirty: bool,
     requested_frames: u32,
     drop_preview: Option<nara_editor_core::viewport3d::PlacementPreview3D>,
@@ -327,7 +331,8 @@ pub struct EditorViewport {
     last_extent: Option<Extent2d>,
     last_selection: Vec<EntityUuid>,
     filter_revision: u64,
-    picks: Vec<PickCandidate2D>,
+    pub pick_policy_2d: Pick2dPolicy,
+    pick_entries: Vec<PickEntry2D>,
     drag: Option<ActiveDrag>,
     stats: ViewportStats,
     pub last_error: Option<String>,
@@ -372,6 +377,8 @@ impl EditorViewport {
             snap_angle_deg: 15.,
             show_grid: true,
             show_colliders: true,
+            framing_guide_2d: CameraFramingGuide2d::default(),
+            debug_overlays_3d: DebugOverlays3d::default(),
             dirty: true,
             requested_frames: 0,
             drop_preview: None,
@@ -379,7 +386,8 @@ impl EditorViewport {
             last_extent: None,
             last_selection: Vec::new(),
             filter_revision: 0,
-            picks: Vec::new(),
+            pick_policy_2d: Pick2dPolicy::default(),
+            pick_entries: Vec::new(),
             drag: None,
             stats: ViewportStats::default(),
             last_error: None,
@@ -457,6 +465,32 @@ impl EditorViewport {
                 false
             }
         }
+    }
+
+    pub fn set_framing_guide_2d(&mut self, guide: CameraFramingGuide2d) {
+        if self.framing_guide_2d != guide {
+            self.framing_guide_2d = guide;
+            self.dirty = true;
+        }
+    }
+
+    pub fn toggle_framing_guide_2d(&mut self) -> bool {
+        self.framing_guide_2d.enabled = !self.framing_guide_2d.enabled;
+        self.dirty = true;
+        self.framing_guide_2d.enabled
+    }
+
+    pub fn pick_2d(&self, point: PanelPoint) -> Option<EntityUuid> {
+        self.pick_2d_with_policy(point, self.pick_policy_2d)
+    }
+
+    pub fn pick_2d_with_policy(
+        &self,
+        point: PanelPoint,
+        policy: Pick2dPolicy,
+    ) -> Option<EntityUuid> {
+        self.camera_2d
+            .pick_with_policy(point, &self.pick_entries, policy)
     }
 
     pub fn residency_snapshot(&self) -> Option<nara_render_core::gpu::GpuResidencySnapshot> {
@@ -842,9 +876,12 @@ impl EditorViewport {
         let overlay = if spatial {
             OverlayFrame::default()
         } else {
-            self.scene.collect_picks(&mut self.picks);
-            self.picks
-                .retain(|candidate| session.selection().selectable(candidate.entity()));
+            self.scene.collect_pick_entries(
+                |id| session.selection().is_locked(id),
+                &mut self.pick_entries,
+            );
+            self.pick_entries
+                .retain(|entry| !session.selection().hidden().contains(&entry.entity()));
             self.build_overlay(session)
         };
         let extraction = self.scene.extraction();
@@ -969,6 +1006,18 @@ impl EditorViewport {
                 &mut frame,
                 OverlayStroke::new(Color::rgba(0.28, 0.85, 0.56, 0.72), 1.5),
             );
+        }
+        if let Some(corners) = self.framing_guide_2d.world_corners() {
+            frame.primitives.push(OverlayPrimitive::Rect {
+                corners,
+                stroke: OverlayStroke::new(Color::rgba(1.0, 0.78, 0.24, 0.90), 1.5),
+            });
+            if let Some(safe) = self.framing_guide_2d.safe_corners() {
+                frame.primitives.push(OverlayPrimitive::Rect {
+                    corners: safe,
+                    stroke: OverlayStroke::new(Color::rgba(1.0, 0.78, 0.24, 0.45), 1.0),
+                });
+            }
         }
         let selection_stroke = OverlayStroke::new(Color::rgba(0.32, 0.74, 1.0, 0.95), 2.0);
         for &entity in session.selection().entities() {
@@ -1360,7 +1409,7 @@ impl EditorViewport {
                         response.consumed = true;
                     } else {
                         let picked = match self.mode {
-                            ViewportMode::TwoD => self.camera_2d.pick(panel_pt, &self.picks),
+                            ViewportMode::TwoD => self.pick_2d(panel_pt),
                             ViewportMode::ThreeD => self.pick_3d(panel_pt),
                         };
                         let next = if modifiers.shift {

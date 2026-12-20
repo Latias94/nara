@@ -2505,3 +2505,178 @@ fn model_embedded_light_and_camera_respect_enable_cameras_toggle() {
             .abs_diff_eq(Vec3::new(1.0, 1.5, 4.0), 1e-4)
     );
 }
+
+#[test]
+fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_masks_and_locks() {
+    use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+    use nara_editor_core::viewport::{Pick2dPolicy, PickEntry2D};
+    use nara_reflect::PackedU16;
+
+    let lower_map_id = entity_id(101);
+    let sprite_id = entity_id(102);
+    let upper_map_id = entity_id(103);
+    let donut_id = entity_id(104);
+    let clipped_id = entity_id(105);
+    let locked_id = entity_id(106);
+    let donut_image_id = asset_id(104);
+
+    // 4x4 RGBA8 texture: opaque rim, transparent 2x2 center hole.
+    let mut pixels = vec![255u8; 4 * 4 * 4];
+    for y in 1..3 {
+        for x in 1..3 {
+            pixels[(y * 4 + x) * 4 + 3] = 0;
+        }
+    }
+    let donut_image = ImageAsset::new(
+        ImageExtent::new(4, 4),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        pixels,
+    )
+    .unwrap();
+    let mut assets = PreviewAssets::default();
+    assets.images.insert(donut_image_id, donut_image);
+
+    let tilemap_entity = |id: EntityUuid, layer: i32, cells: Vec<u16>| {
+        let mut row = SceneEntity::new(id, "Tilemap");
+        row.set(&Transform2d::IDENTITY).unwrap();
+        row.set(&TilemapSource {
+            tileset: asset_id(200),
+            tile_size: Vec2::splat(16.0),
+            width: 2,
+            height: 2,
+            origin_x: 0,
+            origin_y: 0,
+            layer,
+            cells: PackedU16(cells),
+        })
+        .unwrap();
+        row
+    };
+    let positioned_sprite = |id: EntityUuid, layer: i32, image: Option<AssetId>| {
+        let mut row = SceneEntity::new(id, "Sprite");
+        row.set(&Transform2d::from_xy(16.0, 16.0)).unwrap();
+        row.set(&SpriteSource {
+            size: Vec2::splat(32.0),
+            layer,
+            image,
+            ..SpriteSource::default()
+        })
+        .unwrap();
+        row
+    };
+
+    let lower_map = tilemap_entity(lower_map_id, 0, vec![1, 1, 1, 1]);
+    let sprite = positioned_sprite(sprite_id, 1, None);
+    let upper_map = tilemap_entity(upper_map_id, 2, vec![1, 0, 1, 1]);
+    let donut = positioned_sprite(donut_id, 3, Some(donut_image_id));
+    let mut clipped = positioned_sprite(clipped_id, 4, None);
+    clipped
+        .set(&ClipMask2d {
+            size: Vec2::splat(8.0),
+            corner_radius: 0.0,
+            inverted: false,
+        })
+        .unwrap();
+    let locked = positioned_sprite(locked_id, 5, None);
+
+    let mut doc = document(vec![lower_map, sprite, upper_map, donut, clipped, locked]);
+    let mut scene = PreviewScene::new().unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+
+    let mut entries: Vec<PickEntry2D> = Vec::new();
+    scene.collect_pick_entries(|id| id == locked_id, &mut entries);
+    let policy = Pick2dPolicy::default();
+
+    for (center, zoom) in [
+        (Vec2::splat(16.0), 1.0_f32),
+        (Vec2::new(10.0, 18.0), 2.5),
+        (Vec2::new(20.0, 12.0), 0.75),
+    ] {
+        let camera = ViewportCamera2D::new(
+            PanelSize::new(240.0, 180.0).unwrap(),
+            WorldPoint(center),
+            zoom,
+        )
+        .unwrap();
+        let pick_at = |world: Vec2, active_policy: Pick2dPolicy| {
+            let cursor = camera.world_to_panel(WorldPoint(world)).unwrap();
+            camera.pick_with_policy(cursor, &entries, active_policy)
+        };
+
+        // At center (16, 16): locked_id skipped; clipped_id clip mask covers [12, 20] x [12, 20] -> hits clipped_id!
+        assert_eq!(pick_at(Vec2::new(16.0, 16.0), policy), Some(clipped_id));
+        // With skip_locked = false, locked_id wins at (16, 16).
+        assert_eq!(
+            pick_at(Vec2::new(16.0, 16.0), policy.with_skip_locked(false)),
+            Some(locked_id)
+        );
+        // At (2, 2): outside clip mask, on donut's opaque border -> hits donut_id!
+        assert_eq!(pick_at(Vec2::new(2.0, 2.0), policy), Some(donut_id));
+        // At (10, 10): outside clip mask [12, 20], inside donut transparent hole [8, 24],
+        // on upper_map occupied cell (0, 0) -> passes through donut to hit upper_map_id!
+        assert_eq!(pick_at(Vec2::new(10.0, 10.0), policy), Some(upper_map_id));
+        // At (22, 10): outside clip mask [12, 20], inside donut transparent hole [8, 24],
+        // on upper_map empty cell (1, 0) -> passes through donut AND empty tile to hit sprite_id!
+        assert_eq!(pick_at(Vec2::new(22.0, 10.0), policy), Some(sprite_id));
+        // Disabling alpha cutoff lets donut catch its transparent hole at (22, 10).
+        assert_eq!(
+            pick_at(Vec2::new(22.0, 10.0), policy.with_alpha_threshold(None)),
+            Some(donut_id)
+        );
+        // Disabling respect_masks lets clipped_id catch (22, 10).
+        assert_eq!(
+            pick_at(Vec2::new(22.0, 10.0), policy.with_respect_masks(false)),
+            Some(clipped_id)
+        );
+    }
+
+    // Swap sprite layer above upper_map, then lower_map above both, and verify winner flips.
+    doc.entities
+        .retain(|row| [lower_map_id, sprite_id, upper_map_id].contains(&row.id));
+    doc.entities
+        .iter_mut()
+        .find(|row| row.id == sprite_id)
+        .unwrap()
+        .set(&SpriteSource {
+            size: Vec2::splat(32.0),
+            layer: 6,
+            ..SpriteSource::default()
+        })
+        .unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    scene.collect_pick_entries(|_| false, &mut entries);
+    let camera = ViewportCamera2D::new(
+        PanelSize::new(240.0, 180.0).unwrap(),
+        WorldPoint(Vec2::splat(16.0)),
+        2.0,
+    )
+    .unwrap();
+    let occupied = camera.world_to_panel(WorldPoint(Vec2::new(8.0, 8.0))).unwrap();
+    assert_eq!(
+        camera.pick_with_policy(occupied, &entries, policy),
+        Some(sprite_id)
+    );
+
+    doc.entities
+        .iter_mut()
+        .find(|row| row.id == lower_map_id)
+        .unwrap()
+        .set(&TilemapSource {
+            tileset: asset_id(200),
+            tile_size: Vec2::splat(16.0),
+            width: 2,
+            height: 2,
+            origin_x: 0,
+            origin_y: 0,
+            layer: 10,
+            cells: PackedU16(vec![1, 1, 1, 1]),
+        })
+        .unwrap();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    scene.collect_pick_entries(|_| false, &mut entries);
+    assert_eq!(
+        camera.pick_with_policy(occupied, &entries, policy),
+        Some(lower_map_id)
+    );
+}
