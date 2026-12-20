@@ -199,11 +199,15 @@ pub(super) fn record_component_links(
                 demand == AssetReferenceDemand::Immediate,
             ));
         });
+        let detail_uv = row
+            .get::<nara_render_data::DetailLayer3d>()
+            .and_then(nara_render_data::DetailLayer3d::required_uv_set)
+            .map(|set| (row.id(), set));
         let material = row
             .get::<StandardMaterial>()
             .and_then(|source| source.0.product_ref());
         if let Some(mesh) = row.get::<Mesh3d>().and_then(|mesh| mesh.0.product_ref()) {
-            links.record_draw(owner, mesh, material);
+            links.record_draw(owner, mesh, material, detail_uv);
         }
         if let Some(multi) = row.get::<MultiMesh3d>() {
             let multi_material = multi
@@ -212,10 +216,17 @@ pub(super) fn record_component_links(
                 .and_then(nara_asset::AssetSlot::product_ref);
             for mesh in std::iter::once(&multi.mesh)
                 .chain(multi.lods.iter().map(|lod| &lod.mesh))
-                .chain(multi.shadow_proxy.iter())
                 .filter_map(nara_asset::AssetSlot::product_ref)
             {
-                links.record_draw(owner, mesh, multi_material.or(material));
+                links.record_draw(owner, mesh, multi_material.or(material), detail_uv);
+            }
+            // Shadow coverage uses the base material only.
+            if let Some(proxy) = multi
+                .shadow_proxy
+                .as_ref()
+                .and_then(nara_asset::AssetSlot::product_ref)
+            {
+                links.record_draw(owner, proxy, multi_material.or(material), None);
             }
         }
         if let Some(model) = row.get::<ModelScene3dSource>() {
@@ -250,7 +261,7 @@ pub(super) fn record_component_links(
                     .as_ref()
                     .and_then(nara_asset::AssetSlot::product_ref);
                 if let Some(mesh) = level.mesh.product_ref() {
-                    links.record_draw(owner, mesh, override_material.or(material));
+                    links.record_draw(owner, mesh, override_material.or(material), detail_uv);
                 }
             }
         }

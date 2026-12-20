@@ -8,6 +8,7 @@ pub(super) struct BatchKey {
     pub(super) mesh: usize,
     pub(super) host: Option<Entity>,
     pub(super) surface: Option<usize>,
+    pub(super) detail: Option<usize>,
     pub(super) material: FrameMaterial,
     pub(super) layer: DrawLayer,
     pub(super) double_sided: bool,
@@ -344,6 +345,8 @@ impl BatchScratch {
                     .then(|| BatchKey {
                         mesh: Arc::as_ptr(&draw.mesh.0) as usize,
                         surface: material.surface_binding(),
+                        // One batch binds a single scalar atlas, even for a shared base asset.
+                        detail: material.images.has_detail().then_some(draw.material),
                         host: (indirect && standalone_indirect(scene, draw)).then_some(draw.entity),
                         material: material
                             .custom

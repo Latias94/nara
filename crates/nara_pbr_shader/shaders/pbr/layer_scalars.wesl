@@ -12,13 +12,13 @@ fn scalar_address(pixel: i32, size: i32, mode: u32) -> i32 {
 }
 
 fn scalar_texel(pixel: vec2i, extent: vec2u, start: u32, source: ScalarSource) -> f32 {
-    let x = u32(scalar_address(pixel.x, i32(extent.x), source.address_u));
-    let y = u32(scalar_address(pixel.y, i32(extent.y), source.address_v));
+    let x = u32(scalar_address(pixel.x, i32(extent.x), (source.filters >> 12u) & 3u));
+    let y = u32(scalar_address(pixel.y, i32(extent.y), (source.filters >> 14u) & 3u));
     let component = (source.filters >> 4u) & 3u;
     let wide = (source.filters & 64u) != 0u;
     let lanes = select(4u, 2u, wide);
     let pixels = (source.filters >> 7u) & 7u;
-    let words = source.filters >> 10u;
+    let words = (source.filters >> 10u) & 3u;
     let atlas = textureDimensions(layer_scalars);
     let row_words = (extent.x + pixels - 1u) / pixels * words;
     let linear = start + y * row_words + x / pixels * words + component / lanes;
@@ -34,7 +34,7 @@ fn scalar_mip(source: ScalarSource, uv: vec2f, level: u32, linear: bool) -> f32 
     var size = vec2u(source.width, source.height);
     var start = source.first_texel;
     let pixels = (source.filters >> 7u) & 7u;
-    let words = source.filters >> 10u;
+    let words = (source.filters >> 10u) & 3u;
     for (var mip = 0u; mip < level; mip += 1u) {
         start += ((size.x + pixels - 1u) / pixels) * words * size.y;
         size = max(size >> vec2u(1), vec2u(1));
@@ -86,7 +86,7 @@ fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradi
     let dy = length(gradient_y * size);
     let major = max(dx, dy);
     let minor = max(min(dx, dy), 1.0);
-    let taps = min(source.anisotropy, max(1u, u32(ceil(major / minor))));
+    let taps = min(source.filters >> 16u, max(1u, u32(ceil(major / minor))));
     let lod = log2(max(major / f32(taps), 1e-6)) + lod_bias;
     let axis = select(gradient_y, gradient_x, dx >= dy);
     var sum = 0.0;
@@ -95,6 +95,14 @@ fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradi
         sum += scalar_lod(source, uv + offset * axis, lod);
     }
     return sum / f32(taps);
+}
+
+// The atlas stores contiguous detail channels in RGB order, starting at lane zero.
+// Select the lane before filtering so every channel shares addressing and explicit LOD.
+fn detail_channel(source: ScalarSource, channel: u32) -> ScalarSource {
+    var selected = source;
+    selected.filters = source.filters | (channel << 4u);
+    return selected;
 }
 
 // March from the top of the height field, then refine the bracket of the first intersection.

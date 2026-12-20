@@ -456,6 +456,115 @@ fn transmission_absorption_uses_the_geometric_interface_under_nonuniform_scale()
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn detail_roughness_generates_the_transmission_mips_it_samples() {
+    use nara_render_3d::{DetailLayer3d, StandardMaterial3d};
+
+    let mut fixture = Fixture::new(false, 16);
+    fixture.mesh(Vec2::ONE, Vec3::NEG_Z * 6.0, 0.0, unlit(Color::WHITE));
+    let glass = Material3dDescriptor {
+        transmission_factor: 1.0,
+        ior: 1.5,
+        roughness: 0.0,
+        ..Default::default()
+    };
+    let pane = fixture.mesh(Vec2::ONE, Vec3::NEG_Z * 3.0, 0.0, glass.clone());
+    let roughness = fixture.map(34, &[[255; 4]]).texture;
+    // At the center, both procedural sine waves peak, adding 2/3 * 0.75.
+    // Together with the map they saturate roughness and sample the last mip.
+    fixture.world.entity_mut(pane).insert((
+        StandardMaterial3d {
+            detail_uv_scale: 0.5,
+            detail_roughness_strength: 0.75,
+            ..Default::default()
+        },
+        DetailLayer3d {
+            roughness: Some(roughness),
+            ..Default::default()
+        },
+    ));
+    let detailed = fixture.render(MsaaSamples::Off, "detail-transmission", true);
+    fixture
+        .world
+        .entity_mut(pane)
+        .remove::<(DetailLayer3d, StandardMaterial3d)>();
+    fixture.update(
+        pane,
+        Material3dDescriptor {
+            roughness: 1.0,
+            ..glass
+        },
+    );
+    let reference = fixture.render(MsaaSamples::Off, "detail-transmission-reference", true);
+    let center = fixture.pixel(&reference, 32, 32);
+    assert!(center[0] > 200, "{center:?}");
+    assert_eq!(fixture.pixel(&detailed, 32, 32), center);
+}
+
+#[cfg(feature = "shader-reflect")]
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn detail_preserves_degenerate_uv1_normals_and_continuous_positive_weights() {
+    use nara_render_3d::{DetailLayer3d, Material3d, SurfaceMapping3d};
+
+    let mut fixture = Fixture::new(false, 16);
+    // The UV derivatives span XY but the vertex normal lies in that same plane.
+    // The UV1 tangent is valid along X while the handedness is zero.
+    let mesh = MeshAsset::new(
+        vec![
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(3.0, -1.0, 0.0),
+            Vec3::new(-1.0, 3.0, 0.0),
+        ],
+        vec![0, 1, 2],
+        MeshAttributes {
+            normals: Some(vec![Vec3::Y; 3]),
+            tex_coords_1: Some(vec![Vec2::ZERO, Vec2::X, Vec2::Y]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let shader = Material3d::from_wgsl(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            return vec3f((input.base_color.r - 0.5) * 8000.0, input.world_normal.y, abs(input.world_normal.x));
+        }",
+    ).unwrap();
+    let actor = fixture
+        .world
+        .spawn((
+            Mesh3d::from_mesh(Arc::new(mesh)),
+            pose(Vec3::NEG_Z * 3.0, 0.0),
+            InheritedVisibility::VISIBLE,
+            material(Material3dDescriptor {
+                base_color: Color::rgb(0.5, 0.5, 0.5),
+                ..Default::default()
+            }),
+            shader,
+        ))
+        .id();
+    let mut layer = DetailLayer3d {
+        albedo: Some(fixture.map(41, &[[255; 4]]).texture),
+        normal: Some(fixture.map(42, &[[230, 128, 255, 255]]).texture),
+        mapping: SurfaceMapping3d::Uv1,
+        ..Default::default()
+    };
+    let mut previous = None;
+    for strength in [0.0, 0.00005, 0.0001, 0.0002, 1.0] {
+        layer.strength = strength;
+        fixture.world.entity_mut(actor).insert(layer.clone());
+        let frame = fixture.render(MsaaSamples::Off, "detail-weight", false);
+        let [red, green, blue, _] = fixture.pixel(&frame, 32, 32);
+        assert!(green > 250 && blue < 2, "{strength}: {green} {blue}");
+        if let Some(last) = previous {
+            assert!(red > last, "{strength}: {last} -> {red}");
+        } else {
+            assert_eq!(red, 0);
+        }
+        previous = Some(red);
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn stock_transmission_refracts_absorbs_and_blurs_a_view_local_snapshot() {
     let mut fixture = Fixture::new(true, 14);
     for (x, color) in [

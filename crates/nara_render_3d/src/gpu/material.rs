@@ -39,36 +39,26 @@ fn target_encoder(frame: &RenderFramePacket) -> TargetEncoder {
     (frame.target().logical_id(), frame.presentation_stamp())
 }
 
-trait AtlasAllocation {
-    fn allocation(&self, limits: &wgpu::Limits) -> Result<(wgpu::Extent3d, u64), WgpuRenderError>;
+fn scalar_allocation(
+    layout: &ScalarLayout,
+    limits: &wgpu::Limits,
+) -> Result<(wgpu::Extent3d, u64), WgpuRenderError> {
+    let ([width, height, depth_or_array_layers], bytes) = layout
+        .atlas_size(
+            limits.max_texture_dimension_2d,
+            limits.max_texture_array_layers,
+        )
+        .ok_or(WgpuRenderError::Capacity("3D packed scalar textures"))?;
+    Ok((
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers,
+        },
+        bytes,
+    ))
 }
-impl AtlasAllocation for ScalarLayout {
-    fn allocation(&self, limits: &wgpu::Limits) -> Result<(wgpu::Extent3d, u64), WgpuRenderError> {
-        let limit = u64::from(limits.max_texture_dimension_2d);
-        // Two layers also keep the resource an array on OpenGL.
-        let layers = self.words.div_ceil(limit * limit).max(2);
-        let page = self.words.div_ceil(layers);
-        let width = page.isqrt().max(1);
-        let height = page.div_ceil(width).max(1);
-        let (width, height) = if height > limit {
-            (limit, page.div_ceil(limit))
-        } else {
-            (width, height)
-        };
-        let words = width * height * layers;
-        if words > u64::from(u32::MAX) || layers > u64::from(limits.max_texture_array_layers) {
-            return Err(WgpuRenderError::Capacity("3D packed scalar textures"));
-        }
-        Ok((
-            wgpu::Extent3d {
-                width: width as u32,
-                height: height as u32,
-                depth_or_array_layers: layers as u32,
-            },
-            words * 4,
-        ))
-    }
-}
+
 pub(super) struct ImageBindings {
     views: HashMap<Option<ImageContentHash>, wgpu::TextureView>,
     materials: HashMap<MaterialKey, MaterialBinding>,
@@ -309,7 +299,7 @@ impl ImageBindings {
             } else {
                 if !self.pending.contains_key(&hashes) {
                     let layout = ScalarLayout::new(&images.slots);
-                    let (size, bytes) = layout.allocation(&context.device.limits())?;
+                    let (size, bytes) = scalar_allocation(&layout, &context.device.limits())?;
                     let reservation = self.reserve_scalar_bytes(bytes, frame)?;
                     for page in &layout.pages {
                         Self::cache_view(
@@ -544,29 +534,13 @@ impl ScalarPacker {
         let mut dispatches = Vec::new();
         let mut bytes = Vec::new();
         for page in &layout.pages {
-            let mut offset = page.first_word as u32;
-            let channels = (0..4)
-                .filter(|&channel| page.channels & (1 << channel) != 0)
-                .enumerate()
-                .map(|(lane, channel)| channel << (2 * lane))
-                .sum::<u32>();
-            for (mip, [width, height]) in page.mips().enumerate() {
-                let row_words = page.row_words(width);
-                let parameters = [
-                    offset,
-                    mip as u32,
-                    width,
-                    height,
-                    row_words,
-                    channels,
-                    page.packing(),
-                    0,
-                ];
+            page.visit_mips(|parameters| {
+                let [_, _, _, height, row_words, ..] = parameters;
                 bytes.extend_from_slice(bytemuck::bytes_of(&parameters));
                 bytes.resize(bytes.len() + (stride - PARAM_BYTES) as usize, 0);
                 dispatches.push((&views[&Some(page.image)], [row_words, height]));
-                offset += row_words * height;
-            }
+            })
+            .ok_or(WgpuRenderError::Capacity("3D packed scalar textures"))?;
         }
         let parameters = (!bytes.is_empty())
             .then(|| {
@@ -584,6 +558,7 @@ impl ScalarPacker {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("nara_pbr_scalar_layers"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });

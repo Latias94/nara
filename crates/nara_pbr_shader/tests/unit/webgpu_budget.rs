@@ -73,6 +73,65 @@ fn webgpu_core_pbr_binding_budget() {
 }
 
 #[test]
+fn webgpu_core_full_pbr_detail_uses_the_stock_scalar_atlas() {
+    use naga::TypeInner;
+    assert_eq!(crate::binding_budget::WEBGPU_CORE, [16, 16, 8, 4, 12]);
+    let compiled = compile_material_3d(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
+        None,
+        Material3dOptions {
+            uses_scene_color: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for cloud in [false, true] {
+        let source = compiled.gpu_source(cloud);
+        let module = naga::front::wgsl::parse_str(&source).unwrap();
+        // These lobes and the detail flags are runtime branches of the same FullPbr shader.
+        for function in [
+            "authored_detail",
+            "parallax_depth",
+            "coat_layer",
+            "sheen_layer",
+            "transmit_scene",
+        ] {
+            assert!(
+                module.functions.iter().any(|(_, f)| f
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with(function))),
+                "{function}"
+            );
+        }
+        let mut bindings: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, var)| {
+                var.binding
+                    .as_ref()
+                    .filter(|b| b.group == 2)
+                    .map(|b| b.binding)
+            })
+            .collect();
+        bindings.sort_unstable();
+        assert_eq!(bindings, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17]);
+        let surface = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("SurfaceData"))
+            .unwrap()
+            .1;
+        let TypeInner::Struct { span, ref members } = surface.inner else {
+            panic!()
+        };
+        assert_eq!(span, 960);
+        assert_eq!(members.last().unwrap().offset, 920);
+        assert_webgpu_core("full_detail", &source, true);
+    }
+}
+
+#[test]
 fn webgpu_core_full_pbr_lighting_hooks_reuse_all_stock_bindings() {
     let baseline = compile_material_3d(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",

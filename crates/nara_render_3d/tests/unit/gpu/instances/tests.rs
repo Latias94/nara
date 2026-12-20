@@ -1039,6 +1039,170 @@ fn static_mesh_tracks_catalogue_remaps_publication_and_store_edits_without_ecs_t
     assert!(table.authored_slot(actor).is_some());
 }
 
+#[cfg(feature = "shader-reflect")]
+#[test]
+fn detail_tier_warnings_survive_empty_sync_and_skip_singular_draws() {
+    use crate::{DetailLayer3d, MaterialLayoutTier, TextureRef};
+    use nara_pbr_shader::DetailLayerIssue;
+
+    let mut world = World::new();
+    let mut table = InstanceTable::default();
+    for tier in [MaterialLayoutTier::LeanPbr, MaterialLayoutTier::UnlitCustom] {
+        let shader = Material3d::from_wgsl_with_options(
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
+            crate::Material3dOptions { tier, ..Default::default() }
+        ).unwrap();
+        let actor = world
+            .spawn((
+                Mesh3d::from_mesh(triangle(MeshAttributes::default())),
+                Transform3d {
+                    scale: Vec3::ZERO,
+                    ..Default::default()
+                },
+                DetailLayer3d {
+                    albedo: Some(TextureRef::product(
+                        nara_asset::AssetProductRef::from_bytes([8; 32]).unwrap(),
+                    )),
+                    ..Default::default()
+                },
+                shader,
+            ))
+            .id();
+        let issue = DetailLayerIssue::UnsupportedTier(tier);
+        propagate(&mut world);
+        refresh(&mut table, &world);
+        assert!(table.draws.is_empty());
+        assert!(!table.materials.reported.contains(&issue));
+        for _ in 0..2 {
+            world.entity_mut(actor).insert(Transform3d::default());
+            propagate(&mut world);
+            refresh(&mut table, &world);
+            let material = table.materials.get(table.draws[0].material);
+            assert_eq!(material.tier(), tier);
+            assert!(!material.images.has_detail());
+            assert!(table.materials.reported.contains(&issue));
+            world.get_mut::<Transform3d>(actor).unwrap().scale = Vec3::ZERO;
+            propagate(&mut world);
+            refresh(&mut table, &world);
+            assert!(table.draws.is_empty());
+            assert!(table.materials.reported.contains(&issue));
+        }
+        assert_eq!(
+            issue.warning().code.as_deref(),
+            Some("render3d.material.detail_requires_full_pbr")
+        );
+        assert!(issue.warning().message.contains(&format!("{tier:?}")));
+        world.despawn(actor);
+    }
+    assert_eq!(table.materials.reported.len(), 2);
+    refresh(&mut table, &World::new());
+    assert!(table.materials.reported.is_empty());
+}
+
+#[test]
+fn detail_render_target_warnings_name_only_active_fields_once() {
+    use crate::{DetailLayer3d, TextureRef};
+    use nara_pbr_shader::DetailLayerIssue;
+    let mut world = World::new();
+    let mut table = InstanceTable::default();
+    let target = TextureRef::RenderTarget(nara_asset::RenderImage2d::allocate_handle().unwrap());
+    let layer = DetailLayer3d {
+        albedo: Some(target.clone()),
+        normal: Some(target.clone()),
+        roughness: Some(target.clone()),
+        mask: Some(target),
+        normal_strength: 0.0,
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        world.spawn((
+            Mesh3d::from_mesh(triangle(MeshAttributes::default())),
+            layer.clone(),
+        ));
+        propagate(&mut world);
+        refresh(&mut table, &world);
+        assert!(
+            !table
+                .materials
+                .get(table.draws[0].material)
+                .images
+                .has_detail()
+        );
+        assert_eq!(table.materials.reported.len(), 3);
+        for field in ["albedo", "roughness", "mask"] {
+            let issue = DetailLayerIssue::ScalarAtlasRenderTarget(field);
+            assert!(table.materials.reported.contains(&issue));
+            assert!(
+                issue
+                    .warning()
+                    .message
+                    .contains(&format!("DetailLayer3d.{field}"))
+            );
+            assert_eq!(
+                issue.warning().code.as_deref(),
+                Some("render3d.material.detail_render_target")
+            );
+        }
+    }
+}
+
+#[test]
+fn detail_image_residency_splits_and_rejoins_shared_stock_surfaces() {
+    use crate::{DetailLayer3d, MaterialLayoutTier, TextureRef};
+    use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+    let mut world = World::new();
+    world.init_resource::<Assets<ImageAsset>>();
+    let handle = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    let mesh = Mesh3d::from_mesh(triangle(MeshAttributes::default()));
+    let base = StandardMaterial::from_asset(Arc::new(Material3dAsset::default()));
+    let plain = world.spawn((mesh.clone(), base.clone())).id();
+    let actor = world
+        .spawn((
+            mesh,
+            base,
+            DetailLayer3d {
+                albedo: Some(TextureRef::handle(handle)),
+                ..Default::default()
+            },
+        ))
+        .id();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    let slot =
+        |table: &InstanceTable, entity| table.draws[table.authored_slot(entity).unwrap()].material;
+    refresh(&mut table, &world);
+    assert_eq!(slot(&table, plain), slot(&table, actor));
+    world.increment_change_tick();
+    for value in [80, 170] {
+        world.resource_mut::<Assets<ImageAsset>>().insert(
+            handle,
+            ImageAsset::new(
+                ImageExtent::new(1, 1),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                vec![value; 4],
+            )
+            .unwrap(),
+        );
+        refresh(&mut table, &world);
+        let material = table.materials.get(slot(&table, actor));
+        assert_eq!(material.tier(), MaterialLayoutTier::FullPbr);
+        assert_eq!(
+            material.images.slots[15].image.as_ref().unwrap().pixels()[0],
+            value
+        );
+        assert_eq!(
+            table.materials.get(slot(&table, plain)).tier(),
+            MaterialLayoutTier::LeanPbr
+        );
+        world.increment_change_tick();
+    }
+    world.resource_mut::<Assets<ImageAsset>>().remove(handle);
+    refresh(&mut table, &world);
+    assert_eq!(slot(&table, plain), slot(&table, actor));
+    assert_eq!(table.materials.surfaces.len(), 1);
+}
+
 #[test]
 fn static_mesh_image_refresh_only_invalidates_shadow_coverage_and_survives_tick_wrap() {
     use nara_asset::{

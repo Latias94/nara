@@ -93,10 +93,10 @@ pub use nara_ibl_3d::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d
 pub use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
 #[cfg(feature = "runtime")]
 pub use nara_render_data::{
-    AlphaMode, BlendMode, Mesh3dExt, Mesh3dSpawn, MeshletCullingSeam, MeshletData3d, PortalLink3d,
-    PortalRoom3d, PortalRoomId, PortalVisibilityCamera3d, PortalVisibilityConfig,
-    RenderQualityTier, SoftwareOccluder3d, SoftwareOccluderConfig, StandardMaterial, TextureRef,
-    register_visibility_schemas,
+    AlphaMode, BlendMode, DetailLayer3d, Mesh3dExt, Mesh3dSpawn, MeshletCullingSeam, MeshletData3d,
+    PortalLink3d, PortalRoom3d, PortalRoomId, PortalVisibilityCamera3d, PortalVisibilityConfig,
+    RenderQualityTier, SoftwareOccluder3d, SoftwareOccluderConfig, StandardMaterial,
+    SurfaceMapping3d, TextureRef, register_visibility_schemas,
 };
 #[cfg(feature = "runtime")]
 pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =
@@ -181,7 +181,7 @@ pub use sky::{
 /// Common cameras, meshes, materials, lighting, and world-space effects for 3D scenes.
 pub mod prelude {
     #[cfg(feature = "runtime")]
-    pub use crate::{AmbientCubeGrid3d, SsilSettings};
+    pub use crate::{AmbientCubeGrid3d, DetailLayer3d, SsilSettings, SurfaceMapping3d};
     #[cfg(feature = "wgpu")]
     pub use crate::{
         AmbientLight, AreaLight3d, AtmosphereLut, AtmosphericSky3d, AutoExposure3d,

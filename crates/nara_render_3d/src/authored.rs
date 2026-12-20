@@ -16,8 +16,8 @@ use nara_scene::{
 };
 
 use crate::{
-    Camera3d, EnvironmentMap, Fog3d, LightCookie3d, Mesh3d, MsaaSamples, MultiMesh3d,
-    ProceduralSky, Projection3d, ReflectionProbe3d, Skybox, StandardMaterial,
+    Camera3d, DetailLayer3d, EnvironmentMap, Fog3d, LightCookie3d, Mesh3d, MsaaSamples,
+    MultiMesh3d, ProceduralSky, Projection3d, ReflectionProbe3d, Skybox, StandardMaterial,
 };
 
 pub(super) fn register_dependency_kinds(app: &mut App) -> Result<(), PluginError> {
@@ -95,6 +95,7 @@ pub(crate) fn hydrate(world: &mut World) {
 type Dirty = Or<(
     Changed<Mesh3d>,
     Changed<StandardMaterial>,
+    Changed<DetailLayer3d>,
     Changed<MultiMesh3d>,
     Changed<crate::Material3d>,
 )>;
@@ -103,6 +104,7 @@ type AuthoredChanges = SystemState<(
     Query<'static, 'static, Entity, Dirty>,
     Removed<Mesh3d>,
     Removed<StandardMaterial>,
+    Removed<DetailLayer3d>,
     Removed<MultiMesh3d>,
     Removed<crate::Material3d>,
 )>;
@@ -113,11 +115,12 @@ pub(super) fn request_mesh_products(
     mut prep: Local<crate::prep::Prep>,
 ) {
     prep.begin(world);
-    let (changed, mut meshes, mut materials, mut batches, mut shaders) =
+    let (changed, mut meshes, mut materials, mut details, mut batches, mut shaders) =
         changes.get(world).expect("component change readers");
     prep.dirty.extend(changed.iter());
     prep.dirty.extend(meshes.read());
     prep.dirty.extend(materials.read());
+    prep.dirty.extend(details.read());
     prep.dirty.extend(batches.read());
     prep.dirty.extend(shaders.read());
     let mut dirty = std::mem::take(&mut prep.dirty);
@@ -145,6 +148,12 @@ pub(super) fn request_mesh_products(
             .get::<crate::Material3d>()
             .into_iter()
             .flat_map(crate::Material3d::textures)
+            .chain(
+                row.get::<DetailLayer3d>()
+                    .into_iter()
+                    .flat_map(DetailLayer3d::textures)
+                    .map(|(_, texture)| texture),
+            )
             .filter_map(image_slot)
             .collect::<Vec<_>>();
         if let Some(slot) = mesh {

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "detail_showcase.rs"]
+mod detail_showcase;
 use nara_asset::image::{ImageColorSpace, ImageFormat};
 
 fn scalar_images(extent: u32, value: u8, mips: u32) -> MaterialImages {
@@ -26,7 +28,7 @@ fn scalar_atlas_accounts_for_packed_mips_padding_and_live_replacements() {
     assert_eq!(layout.pages.len(), 1);
     assert_eq!(layout.pages[0].channels, 0b0111);
     assert_eq!(layout.words, 16 + 4 + 1);
-    let (size, cost) = layout.allocation(&wgpu::Limits::default()).unwrap();
+    let (size, cost) = scalar_allocation(&layout, &wgpu::Limits::default()).unwrap();
     assert_eq!(
         cost,
         u64::from(size.width * size.height * size.depth_or_array_layers) * 4
