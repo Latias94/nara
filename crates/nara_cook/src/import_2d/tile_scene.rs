@@ -473,17 +473,14 @@ impl LdtkLowerer<'_> {
                 let span = (col_end - col_start + 1) as f32;
                 let center_x = offset.x + ((col_start + col_end + 1) as f32 * 0.5) * tile_side;
                 let center_y = offset.y - (row_y as f32 + 0.5) * tile_side;
-                let transform = Transform2d::from_xy(
-                    center_x,
-                    if center_y == 0.0 { 0.0 } else { center_y },
-                );
+                let transform =
+                    Transform2d::from_xy(center_x, if center_y == 0.0 { 0.0 } else { center_y });
                 let collider = ColliderSource {
                     half_extents: Vec2::new(span * tile_side * 0.5, tile_side * 0.5),
                     radius: None,
                 };
-                let key = format!(
-                    "tilemap/ldtk/intgrid/{layer_iid}/r{row_y}_c{col_start}_{col_end}"
-                );
+                let key =
+                    format!("tilemap/ldtk/intgrid/{layer_iid}/r{row_y}_c{col_start}_{col_end}");
                 let name = format!("{full_name}/intgrid_r{row_y}_c{col_start}_{col_end}");
                 let tags = Tags::from(["blocker", "solid", "intgrid"].as_slice());
                 self.scene.push_semantic_entity(
@@ -531,7 +528,10 @@ impl LdtkLowerer<'_> {
         let rule = self
             .config
             .match_rule(full_name, &entity.identifier)
-            .or_else(|| self.config.match_rule(&layer.identifier, &entity.identifier));
+            .or_else(|| {
+                self.config
+                    .match_rule(&layer.identifier, &entity.identifier)
+            });
         let Some(rule) = rule else {
             self.scene.report.unmapped.push(UnmappedSemanticItem {
                 kind: UnmappedSemanticKind::LdtkEntity,
@@ -571,10 +571,7 @@ impl LdtkLowerer<'_> {
                     return Ok(());
                 }
                 Some(ColliderSource {
-                    half_extents: Vec2::new(
-                        entity.width as f32 * 0.5,
-                        entity.height as f32 * 0.5,
-                    ),
+                    half_extents: Vec2::new(entity.width as f32 * 0.5, entity.height as f32 * 0.5),
                     radius: None,
                 })
             }

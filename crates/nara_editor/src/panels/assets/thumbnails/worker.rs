@@ -38,9 +38,8 @@ impl ThumbJob {
     fn render(self) -> Option<AssetThumbnailEntry> {
         let assets = SafeDir::open_root(&self.root).ok()?;
         let request = self.request;
-        let decode_path = |path: &str, bytes: &[u8]| {
-            crate::viewport::assets::decode_thumbnail_image(path, bytes)
-        };
+        let decode_path =
+            |path: &str, bytes: &[u8]| crate::viewport::assets::decode_thumbnail_image(path, bytes);
         match self.preview {
             Preview::Image => {
                 let path = request.path().to_owned();

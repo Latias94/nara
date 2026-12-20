@@ -69,17 +69,12 @@ fn image_byte_limit(path: &str) -> usize {
 }
 
 /// Decodes raw preview image bytes (PNG or KTX2) for thumbnail generation.
-pub(crate) fn decode_thumbnail_image(
-    path: &str,
-    bytes: &[u8],
-) -> Result<ImageAsset, io::Error> {
+pub(crate) fn decode_thumbnail_image(path: &str, bytes: &[u8]) -> Result<ImageAsset, io::Error> {
     let image = match classify_preview_image(path) {
         Some(PreviewImageKind::Png) => {
             ImageAsset::from_png(bytes, ImageColorSpace::Srgb).map_err(io::Error::other)?
         }
-        Some(PreviewImageKind::Ktx2) => {
-            ktx2::decode_ktx2(bytes, None).map_err(io::Error::other)?
-        }
+        Some(PreviewImageKind::Ktx2) => ktx2::decode_ktx2(bytes, None).map_err(io::Error::other)?,
         None => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -188,9 +183,7 @@ impl PreviewAssets {
                     }
                     Err(error) => {
                         assets.errors.insert(key, Arc::new(error));
-                        if same_root
-                            && let Some(cached) = previous.images.get(&key.source_id())
-                        {
+                        if same_root && let Some(cached) = previous.images.get(&key.source_id()) {
                             assets.images.insert(key.source_id(), cached.clone());
                         }
                     }
@@ -466,9 +459,7 @@ fn load_sprite_image(
             }
             Err(error) => {
                 errors.insert(key, Arc::new(error));
-                if same_root
-                    && let Some(cached) = previous.images.get(&id)
-                {
+                if same_root && let Some(cached) = previous.images.get(&id) {
                     images.insert(id, cached.clone());
                 }
                 Ok(())
@@ -504,9 +495,7 @@ fn load_image_diagnostic_fallback(
             Ok(())
         }
         Err(error) => {
-            if same_root
-                && let Some(cached) = previous.images.get(&id)
-            {
+            if same_root && let Some(cached) = previous.images.get(&id) {
                 errors.insert(key, Arc::new(error));
                 images.insert(id, cached.clone());
                 Ok(())

@@ -96,6 +96,7 @@ fn record_importer(record: &AssetRecord) -> &str {
         AssetSourceKind::Scene => nara_asset::SCENE_IMPORTER,
         AssetSourceKind::Prefab => nara_asset::PREFAB_IMPORTER,
         AssetSourceKind::Other(importer) => importer.as_str(),
+        AssetSourceKind::Unknown => "",
     }
 }
 
@@ -225,7 +226,7 @@ fn parse_tiled_tileset(bytes: &[u8]) -> Result<ParsedTileset, String> {
         .get("tilesets")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| "missing Tiled tilesets array".to_owned())?;
-    let [tileset_val] = tilesets.as_slice() else {
+    let [tileset_val] = tilesets else {
         return Err("Tiled preview requires one embedded atlas tileset".into());
     };
     let ts = tileset_val
@@ -291,7 +292,7 @@ fn parse_ldtk_tileset(bytes: &[u8]) -> Result<ParsedTileset, String> {
         .get("tilesets")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| "missing LDtk defs.tilesets array".to_owned())?;
-    let [tileset_val] = tilesets.as_slice() else {
+    let [tileset_val] = tilesets else {
         return Err("LDtk preview requires one atlas tileset".into());
     };
     let ts = tileset_val
@@ -317,9 +318,7 @@ fn parse_ldtk_tileset(bytes: &[u8]) -> Result<ParsedTileset, String> {
         return Err("invalid LDtk tileset padding or spacing".into());
     }
     let axis = |size: u32| {
-        size.saturating_sub(2 * padding)
-            .saturating_add(spacing)
-            / (tile_grid_size + spacing)
+        size.saturating_sub(2 * padding).saturating_add(spacing) / (tile_grid_size + spacing)
     };
     let columns = axis(px_wid);
     let rows = axis(px_hei);
@@ -431,7 +430,8 @@ fn parse_json(bytes: &[u8]) -> Result<JsonValue, String> {
             "JSON source exceeds {MAX_TILESET_SOURCE_BYTES} bytes"
         ));
     }
-    let text = std::str::from_utf8(bytes).map_err(|error| format!("invalid UTF-8 JSON: {error}"))?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|error| format!("invalid UTF-8 JSON: {error}"))?;
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         pos: 0,
@@ -480,7 +480,10 @@ impl<'a> JsonParser<'a> {
     fn parse_value(&mut self, depth: u8) -> Result<JsonValue, String> {
         self.consume_budget(depth)?;
         self.skip_ws();
-        match self.peek().ok_or_else(|| "unexpected end of JSON".to_owned())? {
+        match self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON".to_owned())?
+        {
             b'{' => self.parse_object(depth),
             b'[' => self.parse_array(depth),
             b'"' => self.parse_string().map(JsonValue::String),

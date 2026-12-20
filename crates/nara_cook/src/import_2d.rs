@@ -62,10 +62,7 @@ pub enum Import2dError {
         reason: &'static str,
     },
     #[error("missing stable {format} layer id on '{layer}'")]
-    MissingLayerId {
-        format: &'static str,
-        layer: String,
-    },
+    MissingLayerId { format: &'static str, layer: String },
     #[error("duplicate {format} layer id '{id}' on '{layer}'")]
     DuplicateLayerId {
         format: &'static str,

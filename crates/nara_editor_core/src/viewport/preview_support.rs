@@ -15,9 +15,7 @@ use nara_render_data::{
 };
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SpriteSource},
-    components::{
-        AnimationSource, Camera2dSource, Spline2d, SpriteAnimatorSource, TilemapSource,
-    },
+    components::{AnimationSource, Camera2dSource, Spline2d, SpriteAnimatorSource, TilemapSource},
     spatial::{Transform2d, Visibility},
 };
 
@@ -369,11 +367,7 @@ impl Preview2dSupportReport {
                             unsupported
                                 .entry(id.to_owned())
                                 .or_insert_with(|| {
-                                    (
-                                        capability.support,
-                                        capability.reason.to_owned(),
-                                        Vec::new(),
-                                    )
+                                    (capability.support, capability.reason.to_owned(), Vec::new())
                                 })
                                 .2
                                 .push(entity.id);
@@ -400,14 +394,14 @@ impl Preview2dSupportReport {
             overlay_components: overlay.into_iter().collect(),
             unsupported: unsupported
                 .into_iter()
-                .map(|(component_id, (support, reason, entity_ids))| {
-                    Preview2dUnsupportedEntry {
+                .map(
+                    |(component_id, (support, reason, entity_ids))| Preview2dUnsupportedEntry {
                         component_id,
                         entity_ids,
                         support,
                         reason,
-                    }
-                })
+                    },
+                )
                 .collect(),
         }
     }
@@ -429,13 +423,13 @@ impl Preview2dSupportReport {
             .map(|entry| {
                 let count = entry.entity_ids.len();
                 let noun = if count == 1 { "entity" } else { "entities" };
-                format!(
-                    "{} ({count} {noun}: {})",
-                    entry.component_id, entry.reason
-                )
+                format!("{} ({count} {noun}: {})", entry.component_id, entry.reason)
             })
             .collect();
-        Some(format!("2D preview Play-only components: {}", items.join("; ")))
+        Some(format!(
+            "2D preview Play-only components: {}",
+            items.join("; ")
+        ))
     }
 }
 
@@ -503,8 +497,7 @@ mod tests {
 
     #[test]
     fn report_distinguishes_supported_overlay_play_only_and_unknown_2d_components() {
-        let mut doc =
-            SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7838399".parse().unwrap());
+        let mut doc = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7838399".parse().unwrap());
         let mut lamp = SceneEntity::new(entity_id(1), "Lamp");
         lamp.set(&Transform2d::IDENTITY).unwrap();
         lamp.set(&SpriteSource::default()).unwrap();

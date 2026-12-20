@@ -28,7 +28,9 @@ pub enum Ktx2DecodeError {
         vk_format: u32,
         reason: &'static str,
     },
-    #[error("unsupported KTX2 supercompression scheme {scheme} (only uncompressed KTX2 is supported for preview)")]
+    #[error(
+        "unsupported KTX2 supercompression scheme {scheme} (only uncompressed KTX2 is supported for preview)"
+    )]
     UnsupportedSupercompression { scheme: u32 },
     #[error("unsupported KTX2 texture layout: {0}")]
     UnsupportedLayout(&'static str),
@@ -212,10 +214,12 @@ pub(super) fn decode_ktx2(
                 reason: "mip payload overlaps the KTX2 header or level index",
             });
         }
-        let end = start.checked_add(len).ok_or(Ktx2DecodeError::InvalidLevel {
-            level,
-            reason: "mip range overflows",
-        })?;
+        let end = start
+            .checked_add(len)
+            .ok_or(Ktx2DecodeError::InvalidLevel {
+                level,
+                reason: "mip range overflows",
+            })?;
         if end > bytes.len() {
             return Err(Ktx2DecodeError::InvalidLevel {
                 level,
@@ -269,11 +273,7 @@ pub(super) fn decode_ktx2(
 
 /// Builds a spec-compliant uncompressed 2D KTX2 byte buffer for unit tests.
 #[cfg(test)]
-pub(crate) fn encode_test_ktx2(
-    extent: ImageExtent,
-    vk_format: u32,
-    mips: &[&[u8]],
-) -> Vec<u8> {
+pub(crate) fn encode_test_ktx2(extent: ImageExtent, vk_format: u32, mips: &[&[u8]]) -> Vec<u8> {
     let levels = mips.len() as u32;
     let index_end = KTX2_HEADER_BYTES + mips.len() * KTX2_LEVEL_INDEX_ENTRY_BYTES;
     let total_payload: usize = mips.iter().map(|mip| mip.len()).sum();

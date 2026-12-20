@@ -169,9 +169,9 @@ impl TiledLayer {
     #[must_use]
     pub const fn id(&self) -> Option<u32> {
         match self {
-            Self::TileLayer { id, .. }
-            | Self::ObjectGroup { id, .. }
-            | Self::Group { id, .. } => *id,
+            Self::TileLayer { id, .. } | Self::ObjectGroup { id, .. } | Self::Group { id, .. } => {
+                *id
+            }
         }
     }
 

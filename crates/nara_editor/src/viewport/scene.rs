@@ -31,15 +31,15 @@ use nara_render_2d::{
     tilemap::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, Tilemap},
 };
 use nara_render_3d::{Camera3d, CameraShading3d, Render3dCorePlugin};
-use nara_render_data::{
-    LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, PointLight2d, SpotLight2d,
-    Unlit2d,
-};
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
     ViewMapping2d, ViewportRect, build_image_render_frame_packet,
     gpu::RenderInput,
     image::{ImageAsset, ImagePlugin, ImagePreparePlugin},
+};
+use nara_render_data::{
+    LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, PointLight2d, SpotLight2d,
+    Unlit2d,
 };
 use nara_scene::{
     authoring::{ColliderSource, SceneDocument, SceneEntity, SpriteSource},
@@ -179,7 +179,7 @@ impl PreviewScene {
         // not yet installed, or retire a previously hidden entity.
         let mut changes = Vec::new();
         for &id in self.hidden.symmetric_difference(hidden) {
-            let (Some(_), Some(&entity)) = (&self.document, self.entities.get(&id)) else {
+            let Some(&entity) = self.entities.get(&id) else {
                 self.hidden.clone_from(hidden);
                 self.document = None;
                 return Ok(true);
@@ -598,6 +598,7 @@ impl PreviewScene {
                     let entity = *self.entities.get(id)?;
                     world
                         .get::<InheritedVisibility>(entity)
+                        .copied()
                         .is_some_and(InheritedVisibility::get)
                         .then_some(*lighting)
                 });

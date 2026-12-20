@@ -171,9 +171,7 @@ impl MapImportSemanticConfig {
     pub fn match_rule(&self, layer_name: &str, item_type: &str) -> Option<&MapSemanticRule> {
         self.rules
             .iter()
-            .find(|rule| {
-                rule.layer.as_deref() == Some(layer_name) && rule.match_type == item_type
-            })
+            .find(|rule| rule.layer.as_deref() == Some(layer_name) && rule.match_type == item_type)
             .or_else(|| {
                 self.rules
                     .iter()

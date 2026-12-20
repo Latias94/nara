@@ -320,10 +320,22 @@ fn audit2d_layer(root: &Path, map: &Value, layer: i32) -> (nara_core::EntityUuid
     let prepared = scene.prepare(&registry).unwrap();
     let rows: Vec<_> = prepared
         .rows()
-        .filter(|row| row.get::<TilemapSource>().is_some_and(|grid| grid.layer == layer))
-        .map(|row| (row.id(), row.get::<Transform2d>().unwrap().translation.to_array()))
+        .filter(|row| {
+            row.get::<TilemapSource>()
+                .is_some_and(|grid| grid.layer == layer)
+        })
+        .map(|row| {
+            (
+                row.id(),
+                row.get::<Transform2d>().unwrap().translation.to_array(),
+            )
+        })
         .collect();
-    assert_eq!(rows.len(), 1, "the observed layer must remain a single logical row");
+    assert_eq!(
+        rows.len(),
+        1,
+        "the observed layer must remain a single logical row"
+    );
     rows[0]
 }
 
@@ -340,7 +352,10 @@ fn audit2d_tiled_flip_in_another_layer_keeps_upper_uuid() {
     let before = audit2d_layer(root, &map, 1);
     map["layers"][0]["data"][0] = json!(0x8000_0007u32);
     let after = audit2d_layer(root, &map, 1);
-    assert_eq!(before.0, after.0, "unrelated orientation changed the canopy UUID");
+    assert_eq!(
+        before.0, after.0,
+        "unrelated orientation changed the canopy UUID"
+    );
 }
 
 #[test]
@@ -982,13 +997,16 @@ fn ldtk_px_offset_intgrid_solid_cells_and_entity_semantics() {
     let parsed = import_ldtk_json(&serde_json::to_vec(&ldtk_json).unwrap()).unwrap();
 
     // Visual-only mode reports both IntGrid values (1, 2) and both entities as unmapped.
-    let visual =
-        lower_ldtk_scene(source_id, &parsed, &MapImportSemanticConfig::default()).unwrap();
+    let visual = lower_ldtk_scene(source_id, &parsed, &MapImportSemanticConfig::default()).unwrap();
     assert_eq!(visual.report.visual_layers, 1);
     assert_eq!(visual.report.unmapped.len(), 4);
-    assert!(visual.report.unmapped.iter().all(|item| {
-        item.reason == UnmappedSemanticReason::VisualOnlyMode
-    }));
+    assert!(
+        visual
+            .report
+            .unmapped
+            .iter()
+            .all(|item| { item.reason == UnmappedSemanticReason::VisualOnlyMode })
+    );
 
     // Strict mode without handling IntGrid value 2 rejects the unmapped IntGrid value.
     let partial_strict = MapImportSemanticConfig::strict()

@@ -1504,7 +1504,9 @@ fn audit2d_preview_installs_authored_point_light() {
     let mut scene = PreviewScene::new().unwrap();
     scene.set_document(&document(vec![row]), None).unwrap();
     assert_eq!(
-        scene.world().get::<nara_render_data::PointLight2d>(scene.entities[&id]),
+        scene
+            .world()
+            .get::<nara_render_data::PointLight2d>(scene.entities[&id]),
         Some(&light)
     );
 }
@@ -1615,7 +1617,9 @@ fn preview_2d_lighting_updates_removes_and_surfaces_support_manifest() {
 
     let [lamp_id, blocker_id, fx_id] = [330, 331, 332].map(entity_id);
     let mut lamp = SceneEntity::new(lamp_id, "Lamp");
-    let initial_point = PointLight2d::default().with_radius(48.0).with_intensity(1.5);
+    let initial_point = PointLight2d::default()
+        .with_radius(48.0)
+        .with_intensity(1.5);
     let spot = SpotLight2d::default().with_radius(72.0);
     let shadow = LightShadow2d::default().with_source_radius(3.0);
     let ambient = Lighting2d {
